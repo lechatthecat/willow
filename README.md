@@ -79,14 +79,37 @@ See [deadlock detection](#runtime-channelawait-deadlock-detection).
 
 ### Compiler-owned semantic evidence
 
-The CLI answers from the same analysis that `willow check` uses, so a tool
-or coding agent doesn't have to guess the rules from source text.
+```mermaid
+flowchart TD
+    src[Willow source] --> fe
+    subgraph fe[Shared compiler frontend]
+        tc[Type checking]
+        cc[Concurrency checks]
+        ea[Effect analysis]
+        cv[Contract verification]
+        db[(Compiler DB)]
+    end
+    fe --> cg[Code generation] --> bin[Native binary]
+    fe --> cli[Semantic CLI] --> agent[Coding agent]
+```
+
+The semantic CLI runs on the same compiler frontend and query database as
+`willow check` and `willow build`. Language servers usually keep their own
+analysis next to the compiler: rust-analyzer has a frontend separate from
+rustc, and gopls uses `go/types` while the Go compiler uses `types2`. In
+Willow a query answer and a compile result come from the same code, so a
+tool or coding agent doesn't have to guess the rules from source text.
+
+Besides symbols, types and references, the CLI reports what the compiler
+decided about safety:
 
 - `willow check --format ndjson`: diagnostics with spans, the location that
   caused them, and fix suggestions.
 - `effects`: what a function may do (wait, allocate, panic, ...) and the
-  source location that causes it. `UNKNOWN` is treated as possible.
-- `impact`: the callers and callees an edit can reach.
+  source location that causes it, as `MAY`, `NONE` or `UNKNOWN`. `UNKNOWN`
+  is treated as possible. Unresolved calls and trusted native declarations
+  are listed.
+- `impact`: the callers and callees an edit can reach, across modules.
 - [Contract comparison](#compare-scalar-contracts-across-an-edit): whether
   an edit keeps a function's contracts.
 - `willow edit prepare / preview / validate / apply / recover`: structured
@@ -96,6 +119,9 @@ or coding agent doesn't have to guess the rules from source text.
 - `willow agent instructions <codex|claude>` prints agent instructions from
   the current binary; `willow agent sync` writes them into `AGENTS.md` or
   `CLAUDE.md`. See [agent instructions](protocol/ai_toolchain/AGENT_INSTRUCTIONS.md).
+
+With the experimental persistent cache (`WILLOW_QUERY_CACHE=1`), later
+queries reuse checked results saved by earlier runs.
 
 ## Project status
 
