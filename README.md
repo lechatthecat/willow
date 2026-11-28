@@ -201,7 +201,7 @@ called functions; console output is the one exception. See the
 
 A function, method or block lambda returns its final expression when it has no
 trailing semicolon. Each branch of a final `if` / `else` or `match` can supply
-the value. `return value;` is still available for early returns. A semicolon
+the value. Use `return value;` for early returns. A semicolon
 discards a value; a non-void function that can reach its end without one
 reports E0205. Loop and `defer` bodies never return from the enclosing function.
 
@@ -219,11 +219,10 @@ fn main() {
 }
 ```
 
-Objects are created only with `new User(args...)`. Writing `User(args...)` is
-error E0843, and its fix keeps the qualifier and type arguments you wrote, such
-as `new model::Box<i64>(...)`. Calls to enum variants, static factories,
-functions and callable values are unchanged; a function or local callable
-named like a class is still an ordinary call.
+Objects are created with `new`, as in `new User(args...)` or
+`new model::Box<i64>(...)`; `User(args...)` without `new` is error E0843. Enum
+variants, static factories, functions and callable values are called without
+`new`, even when a function or local callable is named like a class.
 
 `print` and `println` are ordinary functions from `std::io`, available without
 an import. They can be imported, aliased, shadowed or called as
@@ -235,7 +234,7 @@ panic path to the caller.
 `f64` values print with a decimal point when integral: `2.0`, `0.0`, `-0.0`.
 This applies to output, `.to_string()`, `format` and array display. Values
 outside `1e-6 <= abs(x) < 1e21` use scientific notation (`1e30`), and finite
-values round-trip exactly. Integers still print as `2`. JSON numbers keep
+values round-trip exactly. Integers print as `2`. JSON numbers keep
 their source spelling, so parsing and writing `2` yields `2`. See the
 [language example](example/concise_surface.wi) and
 [float display example](example/f64_integral_display.wi).
@@ -429,8 +428,8 @@ explicit constructors are shown as `Point { x: -4 }`. The values come from the
 solver, so with loops or abstracted calls they may not reproduce the failure
 when run. `UNKNOWN` also fails the proof.
 
-Verification JSON (`willow.verification.v1`) keeps its existing fields. Each
-failed obligation also gets a `presentation` object
+In verification JSON (`willow.verification.v1`), each failed obligation has a
+`presentation` object
 (`willow.verification.presentation.v1`) with `evidence: "CANDIDATE"`, the
 failing `location` and `obligation`, source-named `inputs`, an optional
 `result`, and an `incomplete` reason when values can't be shown. Preconditions
