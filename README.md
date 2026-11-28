@@ -83,17 +83,32 @@ Rust and Go: the language server has its own analysis next to the compiler.
 
 ```mermaid
 flowchart TD
-    src[Source] --> c["Compiler<br/>rustc / Go compiler"] --> bin[Native binary]
-    src --> l["Language server<br/>rust-analyzer / gopls<br/><i>own analysis</i>"] --> ide[Editor or coding agent]
+    src[Source] --> cfe
+    src --> lfe
+    subgraph cfe["Compiler: rustc / types2"]
+        ctc["Type checking<br/>and borrow checks"]
+    end
+    subgraph lfe["Language server: rust-analyzer / gopls"]
+        ltc["Own parsing,<br/>name resolution<br/>and type inference"]
+    end
+    cfe --> cg[Code generation] --> bin[Native binary]
+    lfe --> ide[Editor or coding agent]
 ```
 
 Willow: one frontend serves both the build and the semantic CLI.
 
 ```mermaid
 flowchart TD
-    src[Willow source] --> fe["Compiler frontend<br/>types, concurrency<br/>effects, contracts<br/><i>one compiler DB</i>"]
-    fe --> bin[Native binary]
-    fe --> cli[Semantic CLI] --> agent[Editor or coding agent]
+    src[Willow source] --> fe
+    subgraph fe[Shared compiler frontend]
+        tc[Type checking]
+        cc[Concurrency checks]
+        ea[Effect analysis]
+        cv[Contract verification]
+        db[(Compiler DB)]
+    end
+    fe --> cg[Code generation] --> bin[Native binary]
+    fe --> cli[Semantic CLI] --> agent[Coding agent]
 ```
 
 The semantic CLI runs on the same compiler frontend and query database as
