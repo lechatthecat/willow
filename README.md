@@ -79,6 +79,24 @@ See [deadlock detection](#runtime-channelawait-deadlock-detection).
 
 ### Compiler-owned semantic evidence
 
+Rust and Go: the language server has its own analysis next to the compiler.
+
+```mermaid
+flowchart TD
+    src[Source] --> cfe
+    src --> lfe
+    subgraph cfe[Compiler frontend: rustc / types2]
+        ctc[Type checking and borrow checks]
+    end
+    subgraph lfe[Language server frontend: rust-analyzer / go/types in gopls]
+        ltc[Own parsing, name resolution and type inference]
+    end
+    cfe --> cg[Code generation] --> bin[Native binary]
+    lfe --> ide[Editor or coding agent]
+```
+
+Willow: one frontend serves both the build and the semantic CLI.
+
 ```mermaid
 flowchart TD
     src[Willow source] --> fe
