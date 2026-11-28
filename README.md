@@ -51,12 +51,9 @@ error[E2604]: cannot call a waiting helper while holding a Willow lock
   |         ^^^^^ `audit` may suspend the task before returning
 ```
 
-The checks are conservative and can reject safe code. `willow check
---format ndjson` gives the diagnostics as structured output, so a coding
-agent can read them and fix the code. Before an edit, `impact` and `effects`
-show what the change can reach. After it,
-[contract comparison](#compare-scalar-contracts-across-an-edit) checks that
-the contracts still hold.
+The checks are conservative and can reject safe code. Each diagnostic says
+where and why, so the author, or a coding agent, can change the code and
+check again.
 
 `willow check` and `willow build` reject programs that break these rules:
 
@@ -92,6 +89,13 @@ or coding agent doesn't have to guess the rules from source text.
 - `impact`: the callers and callees an edit can reach.
 - [Contract comparison](#compare-scalar-contracts-across-an-edit): whether
   an edit keeps a function's contracts.
+- `willow edit prepare / preview / validate / apply / recover`: structured
+  edits run as a transaction. The candidate is checked against the current
+  source revision and validated before it is written; a failed apply rolls
+  back the files it wrote.
+- `willow agent instructions <codex|claude>` prints agent instructions from
+  the current binary; `willow agent sync` writes them into `AGENTS.md` or
+  `CLAUDE.md`. See [agent instructions](protocol/ai_toolchain/AGENT_INSTRUCTIONS.md).
 
 ## Project status
 
