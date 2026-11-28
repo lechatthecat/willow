@@ -82,13 +82,14 @@ See [deadlock detection](#runtime-channelawait-deadlock-detection).
 Rust and Go: the language server has its own analysis next to the compiler.
 
 ```mermaid
+%%{init: {'flowchart': {'subGraphTitleMargin': {'top': 4, 'bottom': 28}}}}%%
 flowchart TD
     src[Source] --> cfe
     src --> lfe
-    subgraph cfe["Compiler: rustc / types2"]
+    subgraph cfe["Compiler<br/>rustc / types2"]
         ctc["Type checking<br/>and borrow checks"]
     end
-    subgraph lfe["Language server: rust-analyzer / gopls"]
+    subgraph lfe["Language server<br/>rust-analyzer / gopls"]
         ltc["Own parsing,<br/>name resolution<br/>and type inference"]
     end
     cfe --> cg[Code generation] --> bin[Native binary]
