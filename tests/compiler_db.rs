@@ -746,8 +746,9 @@ fn compiler_db_queries_never_emit_diagnostics() {
     let mut files = Vec::new();
     rust_files(&root, &mut files);
     assert!(!files.is_empty(), "no sources under {}", root.display());
-    // A `#[cfg(test)] #[path = "x_tests.rs"] mod tests;` file is test code as
-    // a whole, like an inline `#[cfg(test)] mod tests { ... }`.
+    // A `#[cfg(test)] #[path = "x_tests.rs"] mod tests;` or out-of-line
+    // `#[cfg(test)] mod tests;` file is test code as a whole, like an inline
+    // `#[cfg(test)] mod tests { ... }`.
     let sources: Vec<_> = files
         .into_iter()
         .map(|file| {
@@ -769,6 +770,21 @@ fn compiler_db_queries_never_emit_diagnostics() {
                 .and_then(|tail| tail.split_once('"'))
             {
                 test_modules.insert(file.parent().unwrap().join(path));
+            } else if let Some(name) = rest
+                .strip_prefix("mod ")
+                .and_then(|tail| tail.split_once(';'))
+                .map(|(name, _)| name.trim())
+                .filter(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            {
+                // An out-of-line `mod name;` lives beside `mod.rs`, or in the
+                // directory named after any other file.
+                let dir = if file.file_name().is_some_and(|n| n == "mod.rs") {
+                    file.parent().unwrap().to_path_buf()
+                } else {
+                    file.with_extension("")
+                };
+                test_modules.insert(dir.join(format!("{name}.rs")));
+                test_modules.insert(dir.join(name).join("mod.rs"));
             }
         }
     }

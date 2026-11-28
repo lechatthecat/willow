@@ -49,7 +49,16 @@ pub(crate) fn type_key(symbols: &SymbolTable, ty: &Type) -> Option<String> {
             }
             Type::Void => out.push('v'),
             Type::Never => out.push('!'),
-            Type::Named(name) if name.contains("$mono$") => return None,
+            // An argument alias names one declaration exactly, unless it
+            // aliases another instantiation whose key drops type arguments.
+            Type::Named(name) if name.contains("$mono$") => {
+                if !name.starts_with("$type$mono$")
+                    || symbols.nominal_declared_name(name)?.contains("$mono$")
+                {
+                    return None;
+                }
+                out.push_str(&symbols.type_key(ty)?);
+            }
             _ => out.push_str(&symbols.type_key(ty)?),
         }
         Some(())

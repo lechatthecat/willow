@@ -59,6 +59,9 @@ pub enum SymbolInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FunctionRecord {
+    pub synthetic_kind: crate::qualified_name::SyntheticKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
     pub identity: Option<SymbolIdentity>,
     pub id: String,
     pub module: String,
@@ -78,6 +81,8 @@ pub struct FunctionRecord {
 impl From<&Function> for FunctionRecord {
     fn from(f: &Function) -> Self {
         Self {
+            synthetic_kind: f.synthetic_kind,
+            source_name: f.source_name.clone(),
             identity: f.identity.clone(),
             id: f.id.clone(),
             module: f.module.clone(),
@@ -190,6 +195,10 @@ pub struct EffectResult {
     pub compiler_witnesses: Option<Option<Vec<super::evidence::ExplainedEffect>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meaning: Option<&'static str>,
+    /// Function-value calls whose precise flow fell back to the workspace
+    /// candidate bucket, with the reason flow could not narrow them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub flow_fallbacks: Vec<super::semantic::EffectCall>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -256,7 +265,14 @@ impl ReferenceRecord {
             identity: f.identity.clone(),
             target: e.target.clone(),
             location: e.location.clone(),
-            role: "call".into(),
+            // A resolved target without a call operation is a function value
+            // (`let f = imported;`), not a call of it.
+            role: if e.operation.is_some() {
+                "call"
+            } else {
+                "value"
+            }
+            .into(),
             ty: Some(e.ty.clone()),
             certainty: Some(if resolved {
                 ReferenceCertainty::Resolved

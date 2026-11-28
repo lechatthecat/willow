@@ -514,6 +514,15 @@ impl SymbolTable {
         Some(key)
     }
 
+    /// Declared name of the class, enum or interface `name` resolves to,
+    /// including `$type$mono$` instantiation aliases.
+    pub(crate) fn nominal_declared_name(&self, name: &str) -> Option<&str> {
+        self.lookup_class(name)
+            .map(|info| info.name.as_str())
+            .or_else(|| self.lookup_enum(name).map(|info| info.name.as_str()))
+            .or_else(|| self.lookup_interface(name).map(|info| info.name.as_str()))
+    }
+
     /// The key of a generic interface instantiation written `I<A, ..>`:
     /// the interface declaration plus each argument's [`Self::type_key`].
     /// Interfaces keep this spelling for receivers and `implements` clauses;

@@ -14,7 +14,9 @@ pub(super) struct Inputs {
 
 type Key = (UnitId, FunctionId);
 type Calls = HashMap<Key, BTreeSet<String>>;
-pub(super) type Sites = HashMap<(UnitId, FunctionId, Span), String>;
+/// Candidate bucket of each function-value call site, with the reasons
+/// precise function flow fell back to that bucket.
+pub(super) type Sites = HashMap<(UnitId, FunctionId, Span), (String, Vec<String>)>;
 pub(super) struct Inferred {
     pub functions: Vec<Function>,
     pub calls: Calls,
@@ -80,7 +82,10 @@ pub(super) fn infer(
                     hash(format!("{opaque}:{callees:?}"))
                 );
                 caller.insert(id.clone());
-                sites.insert((unit, call.caller, call.span), id.clone());
+                sites.insert(
+                    (unit, call.caller, call.span),
+                    (id.clone(), call.unknown_reasons.clone()),
+                );
                 precise
                     .entry(id.clone())
                     .or_insert_with(|| bucket(id, slot, call.key.as_deref(), callees, opaque));
@@ -97,7 +102,10 @@ pub(super) fn infer(
                     bucket_id(slot)
                 }
             };
-            sites.insert((unit, call.caller, call.span), bucket.clone());
+            sites.insert(
+                (unit, call.caller, call.span),
+                (bucket.clone(), call.unknown_reasons.clone()),
+            );
             calls
                 .entry(resolve(unit, call.caller))
                 .or_default()

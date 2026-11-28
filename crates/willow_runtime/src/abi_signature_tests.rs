@@ -237,6 +237,12 @@ const WORD_PINS: &[(&str, &[AbiTy], Option<AbiTy>)] = &[
     ("willow_async_mutex_new", &[Word, I64], Some(Ptr)),
     ("willow_async_mutex_load", &[Ptr, I64], Some(Word)),
     ("willow_async_mutex_commit", &[Ptr, I64, Word], Some(I32)),
+    // (frame, handle_off, token_off, phase_off, next, storage_word) -> status.
+    (
+        "willow_async_mutex_handoff",
+        &[Ptr, I64, I64, I64, Ptr, Word],
+        Some(I32),
+    ),
     ("willow_lock_group_load", &[Ptr, I64], Some(Word)),
     ("willow_lock_group_commit", &[Ptr, I64, Word], Some(I32)),
     (

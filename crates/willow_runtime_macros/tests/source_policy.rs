@@ -52,9 +52,14 @@ impl<'ast> Visit<'ast> for Scan {
                         || (abi == "system" && name == "exception_handler"));
                 // Generated-code entry bridges: a catch boundary would add a
                 // NativeFrameGuard around task polls, so they stay panic-free.
-                let bridge = self.path.ends_with("generated_context.rs")
+                let bridge = (self.path.ends_with("generated_context.rs")
                     && abi == "C"
-                    && (name == "invoke" || name == "invoke_word");
+                    && (name == "invoke" || name == "invoke_word"))
+                    // Compiled into generated Rust bridge crates, which do not
+                    // depend on the macro crate; it must stay panic-free.
+                    || (self.path.ends_with("rust_bridge_abi/handles.rs")
+                        && abi == "C"
+                        && name == "report_unclosed");
                 let mut risky = Risky::default();
                 risky.visit_block(&function.block);
                 self.raw_unwraps += risky.unwraps;
@@ -165,8 +170,8 @@ fn runtime_c_boundaries_are_guarded_including_unwrap_and_expect() {
         "only the two audited native handlers are exempt"
     );
     assert_eq!(
-        scan.bridges, 2,
-        "only the two audited generated-code bridges are exempt"
+        scan.bridges, 3,
+        "only the two audited generated-code bridges and the unclosed-handle exit report are exempt"
     );
     println!(
         "guarded_functions={} native_handlers={} contained_unwrap_expect={}",

@@ -311,7 +311,8 @@ fn main() { use_i(); use_f(); }",
 
 #[test]
 fn closure_impact_fn_and_closure_types_share_a_key() {
-    // P15 `fn` and `closure` of one signature stay conservatively merged.
+    // P15 `fn` and `closure` share one key, but bounded value flow shows
+    // `inc` never reaches `apply_closure`.
     let snapshot = single(
         "fn inc(x: i64) -> i64 { return x + 1; }
 fn apply_fn(f: fn(i64) -> i64) -> i64 { return f(1); }
@@ -320,12 +321,12 @@ fn main() { let k = 1; apply_fn(inc); apply_closure(|x: i64| x + k); }",
     );
     let (names, _) = callers(&snapshot, "main::inc");
     assert!(names.contains("main::apply_fn"), "{names:?}");
-    assert!(names.contains("main::apply_closure"), "{names:?}");
+    assert!(!names.contains("main::apply_closure"), "{names:?}");
 }
 
 #[test]
 fn closure_impact_same_key_values_stay_conservative() {
-    // P16 two lambdas of one type: a call cannot tell them apart.
+    // P16 two lambdas of one type: value flow keeps each at its own call.
     let snapshot = single(
         "fn target(x: i64) -> bool { return x > 0; }
 fn first(f: fn(i64) -> bool) -> bool { return f(1); }
@@ -334,7 +335,7 @@ fn main() { let k = 1; first(|x: i64| target(x + k)); second(|x: i64| x < k); }"
     );
     let (names, _) = callers(&snapshot, "main::target");
     assert!(names.contains("main::first"), "{names:?}");
-    assert!(names.contains("main::second"), "{names:?}");
+    assert!(!names.contains("main::second"), "{names:?}");
 }
 
 #[test]
@@ -352,7 +353,8 @@ fn main() { apply(pow); apply(add); }",
 
 #[test]
 fn closure_impact_unkeyed_value_reaches_every_typed_call() {
-    // P18 a value whose type has no key (builtin container) is a wildcard.
+    // P18 a value whose type has no key (builtin container) still flows only
+    // to the call it is passed to.
     let snapshot = single(
         "import std::collections::Map;
 fn target() -> i64 { return 1; }
@@ -363,14 +365,13 @@ fn main() { let k = 1; apply_map(count); apply_int(|x: i64| x + k); }",
     );
     let (names, _) = callers(&snapshot, "main::target");
     assert!(names.contains("main::apply_map"), "{names:?}");
-    assert!(names.contains("main::apply_int"), "{names:?}");
+    assert!(!names.contains("main::apply_int"), "{names:?}");
 }
 
 #[test]
 fn closure_impact_class_arguments_merge_and_arrays_split_keys() {
-    // P19 class type arguments are not part of a function key (an instance
-    // name `Wrap$mono$..` carries none to compare), so they stay merged;
-    // P20 array element types still split keys.
+    // P19 class type arguments: bounded value flow keeps `target` at
+    // `apply_a` only; P20 array element types still split keys.
     let snapshot = single(
         "import std::collections::Array;
 class Wrap<T> { pub v: T; }
@@ -386,7 +387,7 @@ fn main() { apply_a(target); apply_b(on_b); apply_arr(on_arr); }",
     );
     let (names, unknown) = callers(&snapshot, "main::target");
     assert!(names.contains("main::apply_a"), "{names:?}");
-    assert!(names.contains("main::apply_b"), "{names:?}");
+    assert!(!names.contains("main::apply_b"), "{names:?}");
     assert!(!names.contains("main::apply_arr"), "{names:?}");
     assert!(!unknown);
 }

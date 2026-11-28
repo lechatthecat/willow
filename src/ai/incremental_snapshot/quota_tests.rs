@@ -91,6 +91,7 @@ fn fixture(n: usize, start: usize, end: usize) -> Snapshot {
         vec![
             semantic::EffectCall {
                 indirect: None,
+                fallback: Vec::new(),
                 target: "f".into(),
                 location: location.clone()
             };

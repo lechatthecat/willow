@@ -997,7 +997,7 @@ fn user_methods_named_like_builtins_rename_without_touching_builtin_calls() {
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "11\nv33abc\n14\n",
+            "11.0\nv3.03abc\n14\n",
             "{selector}"
         );
     }

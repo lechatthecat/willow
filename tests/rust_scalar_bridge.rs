@@ -1073,17 +1073,17 @@ fn aggregate_bridge_panics_and_invalid_bytes_are_diagnostics() {
         (
             "fail()",
             "pub fn fail() -> String { panic!(\"panic text 日本語\") }",
-            "RustPanic: rust_bridge_panic: panic text 日本語",
+            "RustPanic: panic text 日本語",
         ),
         (
             "fail()",
             "pub fn fail() -> Result<bool,String> { panic!(\"result panic\") }",
-            "RustPanic: rust_bridge_panic: result panic",
+            "RustPanic: result panic",
         ),
         (
             "fail()",
             "struct Bad; impl Drop for Bad { fn drop(&mut self) { panic!(\"BAD_DROP\") } } pub fn fail() -> Option<i64> { std::panic::panic_any(Bad) }",
-            "RustPanic: rust_bridge_panic: non-string panic payload",
+            "RustPanic: non-string panic payload",
         ),
         ("fail([-1])", "pub fn fail(_: &[u8]) {}", "u8"),
         ("fail([256])", "pub fn fail(_: &[u8]) {}", "u8"),
@@ -1094,7 +1094,15 @@ fn aggregate_bridge_panics_and_invalid_bytes_are_diagnostics() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
         assert!(stderr.contains(expected), "{stderr}");
-        assert!(!stderr.contains("BAD_DROP"), "{stderr}");
+        // Pool calls drain a panicking payload destructor inside the native
+        // region; the reported failure stays the original panic.
+        assert!(
+            stderr
+                .lines()
+                .filter(|line| line.starts_with("runtime panic:"))
+                .all(|line| !line.contains("BAD_DROP")),
+            "{stderr}"
+        );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("987654321"));
     }
 }
@@ -1315,8 +1323,9 @@ fn aggregate_wrapper_emission_is_linear_and_shared_per_declaration() {
         assert_eq!(source.matches("let adapter:").count(), count);
         assert_eq!(source.matches("struct BridgeFrame").count(), 1);
         assert_eq!(source.matches("catch_unwind(").count(), count + 3);
-        // Native execution/disposal and caller-frame handle release are shared.
-        assert_eq!(source.matches("BridgeRegion::enter()").count(), 3);
+        // Native execution/disposal, caller-frame handle release and the
+        // consumed-handle drop guard are shared.
+        assert_eq!(source.matches("BridgeRegion::enter()").count(), 4);
         // The region holds only the foreign body: decoding reads managed
         // objects before it, and encoding allocates them after it.
         let body = source.find("let adapter:").unwrap();
@@ -1603,10 +1612,7 @@ fn opaque_handle_survives_gc_and_destructor_panic_is_structured() {
     let output = f.command(&["run", "--offline"]);
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("RustPanic: rust_bridge_panic: handle destructor"),
-        "{error}"
-    );
+    assert!(error.contains("RustPanic: handle destructor"), "{error}");
 }
 
 #[test]
@@ -1632,8 +1638,12 @@ fn opaque_wrapper_counts_share_table_and_nominal_tags() {
         assert_eq!(source.matches("pub struct r#Handle;").count(), 1);
         assert_eq!(source.matches("pub struct Table {").count(), 1);
         assert_eq!(source.matches("let adapter:").count(), count);
+        // Unreviewed calls run on the blocking pool, so each one decodes
+        // its handle into an owned lease that outlives the caller frame.
         assert_eq!(
-            source.matches("frame.handle::<bridge::r#Handle>").count(),
+            source
+                .matches("AsyncHandle::<bridge::r#Handle>::new(")
+                .count(),
             count
         );
         let base = wrappers(&[], &abi, willow_abi::ffi::WILLOW_RUST_BRIDGE_ABI_REVISION).len();
@@ -1745,10 +1755,11 @@ fn foreign_admission_effects_and_generated_paths_agree() {
                     if bounded { 0 } else { count }
                 );
                 assert_eq!(source.matches("let adapter:").count(), count);
-                // Aggregate support includes one shared handle-release region.
+                // Aggregate support includes shared handle-release and
+                // consumed-handle drop regions.
                 assert_eq!(
                     source.matches("BridgeRegion::enter()").count(),
-                    (if bounded { count } else { 2 }) + usize::from(ty == Scalar::String)
+                    (if bounded { count } else { 2 }) + 2 * usize::from(ty == Scalar::String)
                 );
                 assert_eq!(
                     source.matches("std::panic::catch_unwind").count(),

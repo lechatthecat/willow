@@ -137,7 +137,17 @@ impl Body {
         entry
     }
     fn capture(&mut self, e: &Expr, node: usize, types: &CaptureContext<'_>) {
+        let target = types.calls.get(&e.id()).copied().flatten();
         let operation = match e {
+            // `print`/`println` parse as calls; their resolved builtin target
+            // (never a user shadow) is the same IO operation as `Expr::Print`.
+            Expr::Call(_)
+                if target.is_some_and(|t| {
+                    t.is_method_of("$output") && matches!(t.name().as_ref(), "print" | "println")
+                }) =>
+            {
+                Some("io:print".into())
+            }
             Expr::Call(c) => Some(Operation::Call(c.callee.clone())),
             Expr::StaticCall(c) => {
                 Some(Operation::Static(QualifiedName::join(&c.class, &c.method)))
@@ -152,7 +162,7 @@ impl Body {
         self.expressions.push((
             e.span(),
             types.get(&e.id()).cloned(),
-            types.calls.get(&e.id()).copied().flatten(),
+            target,
             operation,
             node,
         ));

@@ -211,7 +211,19 @@ fn assert_contracts_unproven(report: &Value) {
             .iter()
             .find(|cause| cause["side"] == "target" && cause["effect"][0] == effect)
             .unwrap();
-        assert_eq!(cause["certainty"], "conservative-bound", "{report}");
+        // An unreviewed call parks the task on the blocking pool at the call
+        // site, so suspension is a compiler fact; I/O stays an external bound.
+        let certainty = if effect == "may-suspend" {
+            "compiler-proven"
+        } else {
+            "conservative-bound"
+        };
+        assert_eq!(cause["certainty"], certainty, "{report}");
+        if effect == "may-suspend" {
+            let start = cause["location"]["start"].as_u64().unwrap() as usize;
+            let end = cause["location"]["end"].as_u64().unwrap() as usize;
+            assert_eq!(&CALLING[start..end], "native::answer()", "{report}");
+        }
     }
 }
 

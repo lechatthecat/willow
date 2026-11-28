@@ -2021,6 +2021,7 @@ mod tests {
                                         UnknownReasonCode::MissingBody
                                     },
                                     callee: None,
+                                    fallback: Vec::new(),
                                     location: None,
                                 }],
                                 witness: None,
@@ -2202,6 +2203,7 @@ mod tests {
                     witness: None,
                     compiler_witnesses: None,
                     meaning: None,
+                    flow_fallbacks: Vec::new(),
                 };
                 let mut result = DirectQueryResult::new(
                     Status::Ok,

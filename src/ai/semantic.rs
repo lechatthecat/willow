@@ -51,6 +51,9 @@ pub struct EffectCall {
     /// Source callee of a function-value call into a shared candidate bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indirect: Option<String>,
+    /// Why precise function flow fell back to the candidate bucket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<String>,
     pub location: Location,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,7 +385,7 @@ pub(super) fn finish(
         for (caller, span, target, operation) in &captures[&unit].semantic.call_sites {
             // Prefer the checked implementation (which may belong to a base
             // class). A receiver-qualified name need not have its own body.
-            if let Some(target) = call_sites.indirect.get(&(unit, *caller, *span))
+            if let Some((target, fallback)) = call_sites.indirect.get(&(unit, *caller, *span))
                 && let Some(caller) = functions.get(&resolve(unit, *caller))
             {
                 result
@@ -392,6 +395,7 @@ pub(super) fn finish(
                     .push(EffectCall {
                         target: target.clone(),
                         indirect: Some(operation.clone()),
+                        fallback: fallback.clone(),
                         location: location(*span)?,
                     });
                 continue;
@@ -413,6 +417,7 @@ pub(super) fn finish(
                     .or_default()
                     .push(EffectCall {
                         indirect: None,
+                        fallback: Vec::new(),
                         target: target.id.clone(),
                         location: location(*span)?,
                     });
@@ -429,6 +434,7 @@ pub(super) fn finish(
                     .or_default()
                     .push(EffectCall {
                         indirect: None,
+                        fallback: Vec::new(),
                         target: dispatch.clone(),
                         location: site,
                     });
@@ -1505,7 +1511,7 @@ impl QuerySession {
                         "This interface contract has no executable body. Query an implementing method for its effects; dispatch effects depend on the implementation."
                     } else { "No executable body is available for this symbol in the selected source graph." }.into()),
                     assumptions: None, unknown_causes: None, bounds: None, effect_evidence: None,
-                    no_panic: None, witness: None, compiler_witnesses: None, meaning: None,
+                    no_panic: None, witness: None, compiler_witnesses: None, meaning: None, flow_fallbacks: Vec::new(),
                 }),
             };
         };
@@ -1571,6 +1577,7 @@ impl QuerySession {
                 effect_evidence: Some(evidence), no_panic: Some(self.snapshot.semantic.panic_evidence.get(&f.id).cloned()),
                 witness: Some(witness), compiler_witnesses: Some(compiler_witnesses),
                 meaning: Some("compiler facts and conservative runtime capability bounds; indirect-call bounds cover checked function values in this workspace, not arbitrary values supplied by future callers; external business effects and predicate feasibility are not implied"),
+                flow_fallbacks: self.snapshot.semantic.effect_calls.get(&f.id).into_iter().flatten().filter(|site| !site.fallback.is_empty()).cloned().collect(),
             }),
         }
     }

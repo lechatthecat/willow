@@ -1542,6 +1542,7 @@ mod tests {
                 assert_eq!(meaning, "");
                 ""
             }),
+            flow_fallbacks: Vec::new(),
         }
     }
     fn fixture_selected() -> willow_compiler::ai::direct::SelectedSymbol {

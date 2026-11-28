@@ -1026,7 +1026,8 @@ fn main() {{ println(exercise()); }}
         );
         let missing = f.review_query();
         assert_eq!(missing["schema"], 2);
-        assert_eq!(missing["bridges"].as_array().unwrap().len(), 4);
+        // make, answer, Handle_read, Handle_close and its scope-exit cleanup entry.
+        assert_eq!(missing["bridges"].as_array().unwrap().len(), 5);
         for bridge in missing["bridges"].as_array().unwrap() {
             assert_eq!(bridge["schema"], 2);
             assert_eq!(bridge["assumptions"]["no_io"], true);
@@ -1122,9 +1123,9 @@ fn main() {{ println(exercise()); }}
                 .output()
                 .unwrap();
             let query: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            // Native allocation/panic bounds remain unknown; the query can
-            // still report precise reviewed absence and source locations.
-            assert_eq!(query["result"]["status"], "incomplete", "{query}");
+            // Native allocation/panic bounds remain unknown external interop;
+            // the query still reports precise reviewed absence and locations.
+            assert_eq!(query["result"]["status"], "unknown", "{query}");
             let assumptions = &query["result"]["assumptions"];
             assert_eq!(
                 assumptions["no_suspend"]["location"]["path"], "src/native.rs",

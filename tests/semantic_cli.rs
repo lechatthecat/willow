@@ -689,9 +689,13 @@ fn effects_human_decodes_masks_and_retains_source_evidence() {
     }
     let out = f.run(&["effects", "main::main", "--format=json"]);
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // `println(1)` carries the scalar output ABI mask, not every effect.
+    use willow_compiler::semantic::effects::RuntimeEffects;
     assert_eq!(
         value["result"]["bounds"]["runtime"],
-        willow_compiler::semantic::effects::RuntimeEffects::ALL.bits()
+        RuntimeEffects::MAY_BLOCK
+            .union(RuntimeEffects::MAY_IO)
+            .bits()
     );
     assert!(value["result"]["effect_evidence"].is_array());
     assert!(value["result"].get("compiler_witnesses").is_none());
@@ -5019,11 +5023,11 @@ fn channel_effect_sites_and_unresolved_callee_locations() {
     assert!(
         causes
             .iter()
-            .all(|cause| cause["name"] != "unresolved_relay")
+            .all(|cause| cause["name"] != "main::unresolved_relay")
     );
     let cause = causes
         .iter()
-        .find(|cause| cause["name"] == "apply")
+        .find(|cause| cause["name"] == "main::apply")
         .unwrap();
     assert_eq!(cause["call_sites"][0]["operation"], "f");
     assert_eq!(cause["call_sites"][0]["location"]["line"], 1);
@@ -6667,7 +6671,7 @@ fn sentinel_diagnostics_concurrency_independent_errors() {
         (
             "fn main() { let bad = absent; let ch = Channel<(i64, i64)>::new(); select { ch.send((bad, true)) => {} } }",
             2,
-            "select send value",
+            "tuple element expects `i64`, found `bool`",
         ),
         (
             "fn main() { let o = Option::Some(1); o.expect(1); }",
@@ -8234,9 +8238,16 @@ fn dispatch_effects_keep_local_panics_and_unresolved_calls() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r["code"] == "unresolved-callee")
+            .find(|r| r["code"] == "indirect-call")
             .unwrap();
+        // An unbounded function parameter is a named indirect site; the
+        // flow fallback explains why no candidate bucket applies.
         assert_eq!(reason["callee"], "f", "{value}");
+        assert_eq!(
+            reason["fallback"],
+            serde_json::json!(["function-flow-unresolved-source"]),
+            "{value}"
+        );
         assert_eq!(reason["location"]["path"], "src/main.wi");
         assert!(reason["location"]["line"].is_number() && reason["location"]["column"].is_number());
     }

@@ -607,6 +607,16 @@ fn capture_body_roots<'a>(
     pending
 }
 
+/// Whether `id` is a call resolved to the builtin `print`/`println`.
+fn is_output_call(calls: &HashMap<ExprId, Option<FunctionId>>, id: ExprId) -> bool {
+    calls
+        .get(&id)
+        .and_then(Option::as_ref)
+        .is_some_and(|target| {
+            target.is_method_of("$output") && matches!(target.name().as_ref(), "print" | "println")
+        })
+}
+
 struct CaptureExpressionContext<'a> {
     id: FunctionId,
     is_async: bool,
@@ -721,6 +731,15 @@ impl CaptureExpressionContext<'_> {
                     crate::semantic::intrinsics::builtin_static_effects(target, builtin_aliases)
                 })
                 .map_or(0, |effects| effects.bits()),
+            // `print`/`println` parse as calls to the resolved `$output`
+            // builtin; a user function of the same name never resolves here.
+            Expr::Call(c) if is_output_call(calls, c.id) => calls
+                .get(&c.id)
+                .and_then(|target| target.as_ref())
+                .and_then(crate::semantic::intrinsics::builtin_target_effects)
+                .map_or(0, |effects| {
+                    effects.intersection(RuntimeEffects::ALL).bits()
+                }),
             Expr::Call(c)
                 if symbols
                     .lookup_func(&c.callee)
@@ -865,6 +884,7 @@ impl CaptureExpressionContext<'_> {
             Expr::Await(_) => "await",
             Expr::Select(_) => "select",
             Expr::Print(..) => "print",
+            Expr::Call(c) if is_output_call(calls, c.id) => "print",
             Expr::Binary(b) if matches!(types.get(&b.id), Some(Type::String)) => {
                 "string-concatenation"
             }
@@ -2048,6 +2068,7 @@ fn attach_interface_calls(
                 .or_default()
                 .push(semantic::EffectCall {
                     indirect: None,
+                    fallback: Vec::new(),
                     target,
                     location: Location {
                         display: None,

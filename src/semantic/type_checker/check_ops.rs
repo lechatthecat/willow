@@ -127,9 +127,10 @@ impl TypeChecker {
                         let ty = context.unwrap_or(Type::I64);
                         if let Some(layout) = ty.integer_layout() {
                             if !layout.contains(-*n) {
+                                let message = self.negative_literal_message(*n, &ty, layout);
                                 self.push_error(
                                     ErrorCode::E0201,
-                                    "negative integer literal out of range",
+                                    message,
                                     unary.span,
                                     "integer literal out of range",
                                 );
@@ -525,6 +526,15 @@ impl TypeChecker {
         None
     }
 
+    fn negative_literal_message(&self, value: i128, ty: &Type, layout: IntegerLayout) -> String {
+        format!(
+            "integer literal `-{value}` is outside {}..={} for `{}`",
+            layout.min(),
+            layout.max(),
+            self.diagnostic_type_name(ty)
+        )
+    }
+
     fn finish_unary(&mut self, u: &UnaryExpr, ty: Type) -> Type {
         if Self::contains_error_type(&ty) {
             return Self::error_type();
@@ -535,9 +545,10 @@ impl TypeChecker {
                     && let Expr::Integer(value, _, _) = u.expr
                     && !layout.contains(-value)
                 {
+                    let message = self.negative_literal_message(value, &ty, layout);
                     self.push_error(
                         ErrorCode::E0201,
-                        "negative integer literal out of range",
+                        message,
                         u.span,
                         "integer literal out of range",
                     );

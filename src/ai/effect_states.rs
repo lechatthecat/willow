@@ -25,6 +25,18 @@ const REASONS: [UnknownReasonCode; 12] = [
     UnknownReasonCode::FunctionFlowUnresolvedSource,
 ];
 
+/// The call site in `sites` (sorted by start) that contains `location`.
+fn containing<'a>(
+    sites: &[&'a super::semantic::EffectCall],
+    location: &Location,
+) -> Option<&'a super::semantic::EffectCall> {
+    let after = sites.partition_point(|site| site.location.start <= location.start);
+    sites[..after]
+        .iter()
+        .rev()
+        .copied()
+        .find(|site| site.location.path == location.path && location.end <= site.location.end)
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UnknownReasonCode {
@@ -60,6 +72,10 @@ pub struct UnknownReason {
     pub code: UnknownReasonCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callee: Option<String>,
+    /// For an indirect call bounded by its candidate bucket: why precise
+    /// function flow could not narrow the call to its reaching values.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<String>,
     pub location: Option<Location>,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -185,6 +201,17 @@ impl Analysis {
             }
             result.call_reasons(snapshot, &index, i);
             let ranges = super::semantic::local_ranges(&f.locations);
+            // Function-value calls whose precise flow fell back to a
+            // candidate bucket, sorted by start for one lookup per witness.
+            let mut fallbacks: Vec<_> = snapshot
+                .semantic
+                .effect_calls
+                .get(&f.id)
+                .into_iter()
+                .flatten()
+                .filter(|site| site.indirect.is_some() && !site.fallback.is_empty())
+                .collect();
+            fallbacks.sort_unstable_by_key(|site| site.location.start);
             if let Some(facts) = snapshot.semantic.witnesses.get(&f.id) {
                 for fact in facts {
                     let w = &fact.witness;
@@ -211,7 +238,15 @@ impl Analysis {
                         None
                     };
                     if let Some(reason) = reason {
-                        result.reason(i, bits, reason, location.as_ref());
+                        let id = result.named_reason(i, bits, reason, location.as_ref(), None);
+                        if reason == 0
+                            && let Some(id) = id
+                            && let Some(site) = location
+                                .as_ref()
+                                .and_then(|location| containing(&fallbacks, location))
+                        {
+                            result.reasons[id].fallback.clone_from(&site.fallback);
+                        }
                         continue;
                     }
                     // Compiler summaries may cite another body's operation.
@@ -316,7 +351,11 @@ impl Analysis {
                         }
                         let bits = target
                             .map_or(RuntimeEffects::ALL.bits(), |target| target.runtime_effects);
-                        self.named_reason(i, bits, 0, Some(&site.location), Some(callee));
+                        if let Some(id) =
+                            self.named_reason(i, bits, 0, Some(&site.location), Some(callee))
+                        {
+                            self.reasons[id].fallback.clone_from(&site.fallback);
+                        }
                     }
                 }
             }
@@ -415,16 +454,17 @@ impl Analysis {
         reason: usize,
         location: Option<&Location>,
         callee: Option<&dyn std::fmt::Display>,
-    ) {
+    ) -> Option<usize> {
         if !(0..COUNT).any(|bit| {
             bits & (1 << bit) != 0 && self.facts[function][bit].reasons[reason].is_none()
         }) {
-            return;
+            return None;
         }
         let id = self.reasons.len();
         self.reasons.push(UnknownReason {
             code: REASONS[reason],
             callee: callee.map(ToString::to_string),
+            fallback: Vec::new(),
             location: location.cloned(),
         });
         for bit in 0..COUNT {
@@ -432,6 +472,7 @@ impl Analysis {
                 self.facts[function][bit].reasons[reason] = Some(id);
             }
         }
+        Some(id)
     }
     pub fn typed_assumptions(
         &self,
@@ -506,6 +547,7 @@ impl Analysis {
                 unknown_reasons: vec![UnknownReason {
                     code: UnknownReasonCode::MissingBody,
                     callee: None,
+                    fallback: Vec::new(),
                     location: None,
                 }],
             })
@@ -683,6 +725,7 @@ mod tests {
             "f0".into(),
             vec![semantic::EffectCall {
                 indirect: None,
+                fallback: Vec::new(),
                 target: "absent::method".into(),
                 location: Location {
                     display: None,
