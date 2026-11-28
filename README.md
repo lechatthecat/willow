@@ -80,6 +80,19 @@ At run time, when an unfinished `async main` and all of its tasks are stuck on
 channels or `await`, the program prints a wait witness and exits with status 1.
 See [deadlock detection](#runtime-channelawait-deadlock-detection).
 
+### Compiler-owned semantic evidence
+
+The CLI answers from the same analysis that `willow check` uses, so a tool
+or coding agent doesn't have to guess the rules from source text.
+
+- `willow check --format ndjson`: diagnostics with spans, the location that
+  caused them, and fix suggestions.
+- `effects`: what a function may do (wait, allocate, panic, ...) and the
+  source location that causes it. `UNKNOWN` is treated as possible.
+- `impact`: the callers and callees an edit can reach.
+- [Contract comparison](#compare-scalar-contracts-across-an-edit): whether
+  an edit keeps a function's contracts.
+
 ## Project status
 
 Willow is a research project on compiler-enforced concurrency rules and
