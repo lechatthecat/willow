@@ -54,8 +54,9 @@ error[E2604]: cannot call a waiting helper while holding a Willow lock
 The checks are conservative and can reject safe code. `willow check
 --format ndjson` gives the diagnostics as structured output, so a coding
 agent can read them and fix the code. Before an edit, `impact` and `effects`
-show what the change can reach. After it, contract comparison checks that
-the contracts still hold; it doesn't prove the behavior is unchanged.
+show what the change can reach. After it,
+[contract comparison](#compare-scalar-contracts-across-an-edit) checks that
+the contracts still hold.
 
 `willow check` and `willow build` reject programs that break these rules:
 
