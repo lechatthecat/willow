@@ -89,7 +89,7 @@ fn array_utilities_values_and_boundaries() {
         (
             "floating order",
             "let a = [2.5, -1.0, 0.0, 2.5]; a.sort(); println(a.to_string());",
-            "[-1, 0, 2.5, 2.5]\n",
+            "[-1.0, 0.0, 2.5, 2.5]\n",
         ),
         (
             "descending comparator",

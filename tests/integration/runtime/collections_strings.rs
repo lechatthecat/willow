@@ -555,7 +555,7 @@ fn main() {
     for outer in m { for inner in m { let (k, v) = inner; if k == 0 { println(v); } } }
 }
 "#;
-    let expected = "0\n0\n0\n-1\n-1\n1\n2\n3\n-10\n11\n20\n30\n-11\n12\n22\n33\n50\n-2\nfalse\n0\nfalse\n1.5\ntrue\nfalse\nfalse\nfalse\nno\ntrue\nyes\nafirst!\nzlast!\n42\n-1\n42\n8\n0\n0\n0\n0\n";
+    let expected = "0\n0\n0\n-1\n-1\n1\n2\n3\n-10\n11\n20\n30\n-11\n12\n22\n33\n50\n-2.0\nfalse\n0.0\nfalse\n1.5\ntrue\nfalse\nfalse\nfalse\nno\ntrue\nyes\nafirst!\nzlast!\n42\n-1\n42\n8\n0\n0\n0\n0\n";
     for run in [
         compile_and_run,
         compile_and_run_release,

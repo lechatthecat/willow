@@ -448,6 +448,21 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "33\n200\n2101\nleft-right\n36\n9\n5\n8\n42\n12\n79990\ncaught\n",
         ),
         ("example/arrays.wi", "4\n10\n40\n100\n99\n2\nbob\ntrue\n"),
+        (
+            "example/concise_surface.wi",
+            "score=2\n4\n7\n5\n2.0\n-0.0\n",
+        ),
+        ("example/function_field_effects.wi", "1\n2\n3\n"),
+        (
+            "example/function_value_flow.wi",
+            "42\n42\n42\n42\n42\n42\n42\n42\n42\n",
+        ),
+        ("example/semantic_await_types.wi", "42\n"),
+        (
+            "example/string_literal_effects.wi",
+            "hello\nhello\nargument\nlabel\ngeneric label\nhello suffix\nleftright\n",
+        ),
+        ("example/verification_diagnostics.wi", "0\n5\n"),
         ("example/async_sleep.wi", "42\n"),
         ("example/async_sleep_ordering.wi", "1\n2\n3\n6\ntrue\n210\n"),
         ("example/async_yield.wi", "1\n2\n11\n12\n3\n"),

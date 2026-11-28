@@ -1671,19 +1671,20 @@ fn main() {
 }
 
 #[test]
-fn rsm_81_release_send_on_closed_channel_remains_noop() {
-    let (out, ok) = compile_and_run_release(
+fn rsm_81_release_send_on_closed_channel_panics() {
+    let out = assert_unhandled_fault(
         r#"
 fn main() {
     let channel = Channel<i64>::with_capacity(1);
     channel.close();
     channel.send(7);
-    println("still-running");
+    println("unreachable");
 }
 "#,
+        true,
+        "send on closed channel",
     );
-    assert!(ok, "closed send changed semantics: {out}");
-    assert_eq!(out, "still-running\n");
+    assert!(!out.contains("unreachable"), "{out}");
 }
 
 #[test]

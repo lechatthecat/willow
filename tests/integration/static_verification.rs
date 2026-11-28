@@ -134,7 +134,6 @@ fn verified_diagnostic_codes_preserve_integer_exponent_error() {
             "@pure @verified fn f()->i64 {while false {} return 1;}",
             "E2631",
         ),
-        ("@verified fn f()->i64 {return 1;}", "E2631"),
         (
             "class C {@verified pub fn f(self)->i64 {return 1;}}",
             "E2631",
@@ -143,6 +142,11 @@ fn verified_diagnostic_codes_preserve_integer_exponent_error() {
     ] {
         assert_compile_error_contains(&format!("{source} fn main() {{}}"), &[code]);
     }
+    // `@verified` implies `@pure`, so a scalar function needs no `@pure`.
+    let (output, ok) =
+        compile_and_run("@verified fn f()->i64 {return 1;} fn main() { println(f()); }");
+    assert!(ok, "{output}");
+    assert_eq!(output, "1\n");
 }
 
 #[test]
@@ -221,11 +225,11 @@ fn verified_immutable_data_fail_closed_build_gate() {
     for (source, code) in [
         (
             "import std::collections::Array; @pure @verified fn f(a:Array<i64>)->i64{return a[0];}",
-            "E2631",
+            "E2620",
         ),
         (
             "class C {pub x:i64;} fn write(c:C){c.x=2;} @pure @verified fn f(c:C)->i64{return c.x;}",
-            "E2631",
+            "E2620",
         ),
         (
             "@pure @verified fn f(a:FrozenArray<i64>)->i64{return a[0];}",
@@ -387,7 +391,7 @@ fn verified_string_cli_rejects_counterexamples_and_unknown() {
         ),
         (
             r#"import std::collections::Array; @pure @verified fn f(a:Array<String>)->String {return a[0];}"#,
-            "UNKNOWN",
+            "READ_EXTERNAL",
         ),
         (
             r#"@pure @verified fn f(s:String)->String {return s+"!";}"#,

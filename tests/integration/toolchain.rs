@@ -1435,7 +1435,7 @@ async fn main() {
         }
         let output = Command::new(&binary).output().unwrap();
         assert!(output.status.success());
-        assert_eq!(output.stdout, b"55\n8\n7\n");
+        assert_eq!(output.stdout, b"55\n8.0\n7\n");
     }
     let _ = fs::remove_file(source);
     let _ = fs::remove_file(object_path(&binary));

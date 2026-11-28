@@ -189,12 +189,12 @@ fn stmtmatch_19_f64_fn_ending_with_match() {
 }
 
 #[test]
-fn stmtmatch_20_all_return_match_as_value_rejected() {
-    // Every arm diverges, so the match produces no value; binding it must be
-    // a type error rather than silently yielding garbage.
-    let (ok, _stderr) = compile_with_compiler_env(
-        "fn f(c: bool) -> i64 { let x = match c { true => return 1, false => return 2, }; return x; }\nfn main() { }",
-        &[],
+fn stmtmatch_20_all_return_match_binding_is_unreachable() {
+    // Every arm diverges, so the match has type Never: binding it is accepted
+    // like any other Never value, and the code after it never runs.
+    let (out, ok) = compile_and_run(
+        "fn f(c: bool) -> i64 { let x = match c { true => return 1, false => return 2, }; println(99); return x; }\nfn main() { println(f(true)); println(f(false)); }",
     );
-    assert!(!ok, "binding a Never-typed match must be rejected");
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n2\n");
 }

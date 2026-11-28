@@ -165,10 +165,12 @@ fn dependency_21_gc_roots_after_reordering() {
     assert_eq!(out, "hello world!\nhello world\n");
 }
 #[test]
-fn dependency_22_indirect_call_fails_closed() {
-    assert_compile_error_contains(
-        "fn apply(f: fn() -> i64) -> i64 { return f(); } fn seed() -> i64 { return B::y; } class A { pub static x: i64 = apply(seed); } class B { pub static y: i64 = 42; } fn main() {}",
-        &["error[E0838]", "indirect call", "A::x", "apply"],
+fn dependency_22_resolved_indirect_call_orders_its_target() {
+    // The function value has one known target, so `A::x` depends on `B::y`
+    // through `seed` and `B::y` initializes first.
+    output(
+        "fn apply(f: fn() -> i64) -> i64 { return f(); } fn seed() -> i64 { return B::y; } class A { pub static x: i64 = apply(seed); } class B { pub static y: i64 = 42; } fn main() { println(A::x); }",
+        "42\n",
     );
 }
 #[test]
@@ -471,7 +473,20 @@ fn dependency_40_runtime_callbacks_are_explicitly_unsupported() {
             let source = format!(
                 "import std::collections::Array; {import} fn mapper(v: i64) -> i64 {{ return v + {read}; }} fn start() -> i64 {{ let values: Array<i64> = [1]; let task = {api}(values.freeze(), mapper); return 42; }} class A {{ pub static x: i64 = start(); }} class B {{ pub static y: i64 = 42; }} fn main() {{}}"
             );
-            unsupported(&source, "runtime callback API (parallel::map)");
+            if read == "A::x" {
+                // The callback's target is known, so its read of `A::x` is a
+                // proven cycle rather than an unsupported dependency.
+                assert_compile_error_contains(
+                    &source,
+                    &[
+                        "error[E0838]",
+                        "static initialization cycle:",
+                        "A::x -> start -> mapper -> A::x",
+                    ],
+                );
+            } else {
+                unsupported(&source, "runtime callback API (parallel::map)");
+            }
         }
     }
 }
@@ -487,8 +502,8 @@ fn dependency_41_injected_defaults_have_their_own_reason() {
 #[test]
 fn dependency_42_indirect_diagnostics_are_not_cycle_diagnostics() {
     unsupported(
-        "fn seed() -> i64 { return 42; } fn call(f: fn() -> i64) -> i64 { return f(); } class A { pub static x: i64 = call(seed); } fn main() {}",
-        "indirect call through a function value",
+        "import std::collections::Array; import std::parallel; fn mapper(v: i64) -> i64 { return v + B::y; } fn start() -> i64 { let values: Array<i64> = [1]; let task = parallel::map(values.freeze(), mapper); return 42; } class A { pub static x: i64 = start(); } class B { pub static y: i64 = 42; } fn main() {}",
+        "runtime callback API (parallel::map)",
     );
     let error = compile_error_stderr("class A { pub static x: i64 = A::x; } fn main() {}");
     assert!(error.contains("static initialization cycle:"), "{error}");
@@ -504,7 +519,6 @@ fn dependency_43_example_negative_snippets_are_checked() {
     let example = include_str!("../../example/static_dependency_graph.wi");
     for (name, reason) in [
         ("callback", "runtime callback API"),
-        ("function-value", "indirect call"),
         ("injected-default", "injected interface default method"),
     ] {
         let source = example

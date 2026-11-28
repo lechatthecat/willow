@@ -2101,11 +2101,22 @@ impl TypeChecker {
         // Module values take precedence over same-named classes, as in calls.
         if let Some(info) = self.symbols.lookup_module_func(class_name, field).cloned() {
             self.record_method_use(field, "function", span, info.declaration_span, &[]);
+            if info.constant.is_some() {
+                if !info.public {
+                    self.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            ErrorCode::E0402,
+                            format!("constant `{class_name}::{field}` is private"),
+                        )
+                        .with_label(Label::primary(span, "private constant"))
+                        .with_help(format!("make it public with `pub const {field}`")),
+                    );
+                }
+                return info.return_type;
+            }
             if !info.public {
                 self.push_private_module_function(field, &info, span);
-            }
-            if info.constant.is_some() {
-                return info.return_type;
             }
             let result = if info.is_async {
                 self.push(Diagnostic::new(Severity::Error, ErrorCode::E1012,

@@ -604,16 +604,19 @@ fn dfr_74_overridden_method_dispatch() {
 }
 
 #[test]
-fn dfr_75_static_call_rejected() {
-    assert_dfr_compile_error(
-        "class C { pub static fn cleanup() {} }\nfn main() { defer C::cleanup(); }",
-        "E0905",
+fn dfr_75_static_call_runs_at_scope_exit() {
+    assert_dfr_runs(
+        "class C { pub static fn cleanup() { println(2); } }\nfn main() { defer C::cleanup(); println(1); }",
+        "1\n2\n",
     );
 }
 
 #[test]
-fn dfr_76_static_constructor_call_rejected() {
-    assert_dfr_compile_error("fn main() { defer Channel<i64>::new(); }", "E0905");
+fn dfr_76_static_constructor_call_runs_at_scope_exit() {
+    assert_dfr_runs(
+        "fn main() { defer Channel<i64>::new(); println(1); }",
+        "1\n",
+    );
 }
 
 #[test]

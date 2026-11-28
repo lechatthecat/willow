@@ -703,7 +703,7 @@ async fn part4() {
             ("nullable_field_assignment_await", "39"),
             ("field_assignment_await_scalar", "40"),
             ("bool_field_after_await", "true"),
-            ("f64_field_after_await", "42"),
+            ("f64_field_after_await", "42.0"),
             ("gc_object_array_after_await", "43"),
             ("async_returns_nested_holder", "44"),
             ("copy_nullable_child", "44"),

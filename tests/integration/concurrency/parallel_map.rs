@@ -218,7 +218,7 @@ async fn main() {
     let result = await parallel::map(values.freeze(), |value| { seen = seen + 1; return value; });
 }
 "#,
-        &["error[E1011]", "task-local", "seen"],
+        &["error[E2402]", "task-local", "seen"],
     );
 }
 
