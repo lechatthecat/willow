@@ -206,17 +206,24 @@ async fn main() {{ {starts} let p = progress(); await p; {joins} }}
         std::thread::yield_now();
     }
     let progressed = fs::read_to_string(&marker).ok().as_deref() == Some("progress");
+    // Read one line's worth while the writer is still alive. On Windows the
+    // peeked byte count includes a pending write, and killing the writer
+    // cancels that write, so its bytes would never arrive.
+    let mut printed = vec![0; 4096];
+    let reached = full && std::io::Read::read_exact(&mut stdout, &mut printed).is_ok();
     let _ = child.kill();
     let output = child.wait_with_output().unwrap();
     drop(writer);
-    let mut printed = Vec::new();
-    std::io::Read::read_to_end(&mut stdout, &mut printed).unwrap();
     let _ = fs::remove_file(&source_path);
     let _ = fs::remove_file(&marker);
     let _ = fs::remove_file(&release);
     remove_output_artifacts(&binary);
     assert!(full, "writer never filled stdout ({writers} writers)");
-    assert!(printed.len() >= 4096, "writer never reached stdout");
+    assert!(reached, "writer never reached stdout");
+    assert!(
+        printed.iter().all(|&byte| byte == b'x'),
+        "unexpected stdout bytes"
+    );
     assert!(
         progressed,
         "worker stalled behind stdout ({writers} writers): {}",
