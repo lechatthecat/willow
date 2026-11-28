@@ -1,10 +1,9 @@
 // Integer overflow policy.
 //
-// A debug build (the default) checks `+`, `-`, `*`, `**` and prefix `-` on
-// `i64` and panics on overflow; `willow build --release` wraps instead. The
-// explicit methods below behave the same way in both builds.
-// Override with --overflow-checks=true (also in release) or
-// --overflow-checks=false (also in debug). See README.md for the full setting and scope.
+// Every build mode checks `+`, `-`, `*`, `**` and prefix `-` on `i64` and
+// panics on overflow. `--overflow-checks=false` makes them wrap instead. The
+// explicit methods below behave the same way either way.
+// See README.md for the full setting and scope.
 
 fn add(a: i64, b: i64) -> i64 {
     return a + b;

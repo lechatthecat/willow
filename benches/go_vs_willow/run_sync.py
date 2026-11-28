@@ -102,6 +102,8 @@ def build(languages: tuple[str, ...] = DEFAULT_LANGUAGES) -> None:
                     "-o",
                     str(BUILD / f"willow-{case}"),
                     "--release",
+                    # Go and Java do not check integer overflow either.
+                    "--overflow-checks=false",
                 ],
                 cwd=ROOT,
                 check=True,

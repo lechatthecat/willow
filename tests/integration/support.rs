@@ -157,6 +157,15 @@ pub(super) fn compile_and_run(source: &str) -> (String, bool) {
 /// Compile and run a program with `--release`, for perspectives that must hold
 /// with optimizations on (debug-only instrumentation absent).
 pub(super) fn compile_and_run_release(source: &str) -> (String, bool) {
+    compile_and_run_with_build_args(source, &["--release"])
+}
+
+/// Release build with overflow checks turned off, the opt-out that wraps.
+pub(super) fn compile_and_run_release_unchecked(source: &str) -> (String, bool) {
+    compile_and_run_with_build_args(source, &["--release", "--overflow-checks=false"])
+}
+
+fn compile_and_run_with_build_args(source: &str, build_args: &[&str]) -> (String, bool) {
     let id = unique_test_id();
     let src_path = temp_path(format!("willow_test_{}.wi", id));
     let bin_path = temp_path(format!("willow_test_{}", id));
@@ -165,7 +174,8 @@ pub(super) fn compile_and_run_release(source: &str) -> (String, bool) {
 
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
-        .args(["build", &src_path, "-o", &bin_path, "--release"])
+        .args(["build", &src_path, "-o", &bin_path])
+        .args(build_args)
         .output()
         .expect("failed to run compiler");
 
@@ -709,6 +719,14 @@ pub(super) fn collect_codegen_events_with_overflow(
 /// sizes (Mach-O and COFF record none), so this measures generated-code growth
 /// portably.
 pub(super) fn compile_and_measure_text_bytes(source: &str, release: bool) -> u64 {
+    compile_and_measure_text_bytes_with_overflow(source, release, None)
+}
+
+pub(super) fn compile_and_measure_text_bytes_with_overflow(
+    source: &str,
+    release: bool,
+    overflow_checks: Option<bool>,
+) -> u64 {
     use object::SectionKind;
     use object::read::{Object, ObjectSection};
 
@@ -725,6 +743,9 @@ pub(super) fn compile_and_measure_text_bytes(source: &str, release: bool) -> u64
         .env("WILLOW_KEEP_OBJECT", "1");
     if release {
         command.arg("--release");
+    }
+    if let Some(checks) = overflow_checks {
+        command.arg(format!("--overflow-checks={checks}"));
     }
     let output = command.output().expect("failed to run compiler");
     assert!(
@@ -1127,30 +1148,30 @@ impl TestProject {
         entry: &str,
         env: &[(&str, &str)],
     ) -> std::process::Output {
-        let src_path = self.root.join(entry);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
-        command.args(["build", path_str(&src_path), "-o", path_str(&self.bin_path)]);
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        command.output().expect("failed to run compiler")
+        self.compile_with_build_args_env(entry, &[], env)
     }
 
-    /// [`Self::compile_with_env`] with `--release`.
-    pub(super) fn compile_release_with_env(
+    /// [`Self::compile_with_env`] with `--release --overflow-checks=false`,
+    /// for a perspective that needs arithmetic which cannot panic.
+    pub(super) fn compile_release_unchecked_with_env(
         &self,
         entry: &str,
         env: &[(&str, &str)],
     ) -> std::process::Output {
+        self.compile_with_build_args_env(entry, &["--release", "--overflow-checks=false"], env)
+    }
+
+    fn compile_with_build_args_env(
+        &self,
+        entry: &str,
+        build_args: &[&str],
+        env: &[(&str, &str)],
+    ) -> std::process::Output {
         let src_path = self.root.join(entry);
         let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
-        command.args([
-            "build",
-            path_str(&src_path),
-            "-o",
-            path_str(&self.bin_path),
-            "--release",
-        ]);
+        command
+            .args(["build", path_str(&src_path), "-o", path_str(&self.bin_path)])
+            .args(build_args);
         for (key, value) in env {
             command.env(key, value);
         }
@@ -1427,23 +1448,35 @@ pub(super) fn assert_compile_error_contains(source: &str, expected_parts: &[&str
     }
 }
 
+/// A compile helper taking compiler environment: `(succeeded, stderr)`.
+pub(super) type CompileWithEnv = fn(&str, &[(&str, &str)]) -> (bool, String);
+
 pub(super) fn compile_with_compiler_env(source: &str, env: &[(&str, &str)]) -> (bool, String) {
-    compile_with_compiler_env_mode(source, env, false)
+    compile_with_compiler_env_mode(source, env, &[])
 }
 
-/// [`compile_with_compiler_env`] for a `--release` build, where `i64`
-/// arithmetic carries no debug overflow checks.
+/// [`compile_with_compiler_env`] for a `--release` build. Overflow checks stay
+/// on, as in every build mode by default.
 pub(super) fn compile_release_with_compiler_env(
     source: &str,
     env: &[(&str, &str)],
 ) -> (bool, String) {
-    compile_with_compiler_env_mode(source, env, true)
+    compile_with_compiler_env_mode(source, env, &["--release"])
+}
+
+/// [`compile_release_with_compiler_env`] with `--overflow-checks=false`, where
+/// `i64` arithmetic cannot panic.
+pub(super) fn compile_release_unchecked_with_compiler_env(
+    source: &str,
+    env: &[(&str, &str)],
+) -> (bool, String) {
+    compile_with_compiler_env_mode(source, env, &["--release", "--overflow-checks=false"])
 }
 
 fn compile_with_compiler_env_mode(
     source: &str,
     env: &[(&str, &str)],
-    release: bool,
+    build_args: &[&str],
 ) -> (bool, String) {
     let id = unique_test_id();
     let src_path = temp_path(format!("willow_drc_{}.wi", id));
@@ -1451,10 +1484,8 @@ fn compile_with_compiler_env_mode(
     fs::write(&src_path, source).unwrap();
     let compiler = env!("CARGO_BIN_EXE_willow");
     let mut cmd = Command::new(compiler);
-    cmd.args(["build", &src_path, "-o", &bin_path]);
-    if release {
-        cmd.arg("--release");
-    }
+    cmd.args(["build", &src_path, "-o", &bin_path])
+        .args(build_args);
     cmd.env_remove("WILLOW_DATA_RACE_CHECK");
     cmd.env_remove("WILLOW_WORKERS");
     // The only backend switch left is the log (the lowered-IR cutover retired the
@@ -1841,10 +1872,20 @@ pub(super) fn compile_and_collect_panic_events_mode(
     env: &[(&str, &str)],
     release: bool,
 ) -> Vec<String> {
-    let mut events: Vec<_> = collect_codegen_events(source, env, release, true)
-        .into_iter()
-        .map(|(_, event)| event)
-        .collect();
+    compile_and_collect_panic_events_with_overflow(source, env, release, None)
+}
+
+pub(super) fn compile_and_collect_panic_events_with_overflow(
+    source: &str,
+    env: &[(&str, &str)],
+    release: bool,
+    overflow_checks: Option<bool>,
+) -> Vec<String> {
+    let mut events: Vec<_> =
+        collect_codegen_events_with_overflow(source, env, release, true, overflow_checks)
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
     events.sort();
     events
 }

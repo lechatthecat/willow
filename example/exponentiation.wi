@@ -5,7 +5,8 @@
 // constant expression like `1 + 2`, since nothing folds those yet — becomes a
 // bounded loop that squares its way through the exponent's bits. Both give the
 // same value; only the emitted code differs. Overflow follows an ordinary
-// `*`: debug builds panic, release builds wrap modulo 2^64.
+// `*`: it panics by default and wraps modulo 2^64 with
+// `--overflow-checks=false`.
 //
 // Rules the code below relies on:
 //
@@ -67,8 +68,8 @@ fn main() {
     let exponent = 3;
     println(4 ** exponent);
 
-    // Overflow panics in debug builds and wraps in release builds, exactly
-    // like `*`. `wrapping_mul` wraps in every build: 2**32 * 2**32 is 0.
+    // Overflow panics unless overflow checks are off, exactly like `*`.
+    // `wrapping_mul` wraps in every build: 2**32 * 2**32 is 0.
     let half = 2 ** 32;
     println(half.wrapping_mul(half));
 

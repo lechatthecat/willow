@@ -3,8 +3,9 @@
 //! Precedence, loosest to tightest: `||`, `&&`, comparisons, `|`, `^`, `&`,
 //! `<<`/`>>`, `+`/`-`, `*`/`/`/`%`, prefix `-`/`!`, `**`. `!` on `i64` is the
 //! bitwise complement. `>>` is arithmetic (sign-extending). A shift amount
-//! outside `0..64` panics recoverably in debug builds and is masked to its low
-//! six bits in release builds; `<<` never checks for lost high bits.
+//! outside `0..64` panics recoverably in every build mode by default; with
+//! `--overflow-checks=false` it is masked to its low six bits. `<<` never
+//! checks for lost high bits.
 //!
 //! Perspectives:
 //!   1  `&`, `|`, `^` on positive, negative and runtime operands
@@ -15,8 +16,10 @@
 //!   6  `x & mask == 0` is `(x & mask) == 0` (bitwise binds tighter than `==`)
 //!   7  `1 << n - 1` is `1 << (n - 1)`; `|` < `^` < `&` < shifts
 //!   8  compound `&= |= ^= <<= >>=` on locals, fields and array elements
-//!   9  debug: an out-of-range amount (64, -1, runtime) panics recoverably
-//!  10  release: an out-of-range amount is masked to its low six bits
+//!   9  debug and default release: an out-of-range amount (64, -1, runtime)
+//!      panics recoverably
+//!  10  `--overflow-checks=false`: an out-of-range amount is masked to its
+//!      low six bits
 //!  11  constant-foldable expressions (incl. module consts) give runtime values
 //!  12  nested generic `>>` (`Option<Option<i64>>`) still closes types
 //!  13  `< <` with a space is not a shift
@@ -28,18 +31,19 @@
 //!  18  `&` reference call arguments still work next to binary `&`
 //!  19  bitwise operators inside an `async fn` and a class method
 //!  20  a xorshift hash matches the same computation in Rust
-//!  21  an unused out-of-range shift still panics in debug only
+//!  21  an unused out-of-range shift still panics unless checks are off
 //!  22  a bitset popcount loop
 //!  23  an uncaught shift panic exits non-zero and reports `file:line:col`
-//!  24  generated code: one raiser call per variable-amount shift in debug,
-//!      none for in-range literal amounts or `& | ^ !`, none in release
+//!  24  generated code: one raiser call per variable-amount shift in debug
+//!      and default release, none for in-range literal amounts or
+//!      `& | ^ !`, none with `--overflow-checks=false`
 
 use std::fs;
 use std::process::Command;
 
 use crate::support::*;
 
-/// `(guarded statement, debug output, release output)`. Each statement runs in
+/// `(guarded statement, checked output, unchecked output)`. Each statement runs in
 /// its own scope with a `recover()` defer.
 const SHIFT_CASES: &[(&str, &str, &str)] = &[
     // 9 / 10
@@ -101,10 +105,10 @@ fn shift_matrix_source() -> String {
     source
 }
 
-fn shift_expected(release: bool) -> String {
+fn shift_expected(unchecked: bool) -> String {
     let mut out = String::new();
-    for (_, debug, masked) in SHIFT_CASES {
-        out.push_str(if release { masked } else { debug });
+    for (_, checked, masked) in SHIFT_CASES {
+        out.push_str(if unchecked { masked } else { checked });
         out.push('\n');
     }
     out.push_str("end\n");
@@ -153,9 +157,13 @@ fn main() {
 
 #[test]
 fn bitwise_05_09_10_shift_amount_policy() {
-    let (debug, release) = run_both(&shift_matrix_source());
+    let source = shift_matrix_source();
+    let (debug, release) = run_both(&source);
     assert_eq!(debug, shift_expected(false));
-    assert_eq!(release, shift_expected(true));
+    assert_eq!(release, shift_expected(false));
+    let (unchecked, ok) = compile_and_run_release_unchecked(&source);
+    assert!(ok, "unchecked release run failed: {unchecked}");
+    assert_eq!(unchecked, shift_expected(true));
 }
 
 #[test]
@@ -425,7 +433,7 @@ fn main() {
 }
 
 #[test]
-fn bitwise_21_unused_out_of_range_shift_still_faults_in_debug() {
+fn bitwise_21_unused_out_of_range_shift_faults_unless_checks_are_off() {
     let source = r#"
 fn amount() -> i64 { return 99; }
 
@@ -438,8 +446,12 @@ fn main() {
 }
 "#;
     let (debug, release) = run_both(source);
-    assert_eq!(debug, "integer overflow: `<<` shift amount outside 0..64\n");
-    assert_eq!(release, "after\n");
+    let fault = "integer overflow: `<<` shift amount outside 0..64\n";
+    assert_eq!(debug, fault);
+    assert_eq!(release, fault);
+    let (unchecked, ok) = compile_and_run_release_unchecked(source);
+    assert!(ok, "unchecked release run failed: {unchecked}");
+    assert_eq!(unchecked, "after\n");
 }
 
 #[test]
@@ -505,10 +517,10 @@ fn bitwise_23_uncaught_shift_panic_reports_location() {
 
 #[test]
 fn bitwise_24_shift_guards_scale_with_variable_shift_sites() {
-    let raisers = |source: &str, release| {
-        compile_and_collect_relocation_targets_mode(source, &[], release)
+    let raisers = |source: &str, release, checks| {
+        collect_codegen_events_with_overflow(source, &[], release, false, checks)
             .iter()
-            .filter(|name| *name == "willow_int_overflow_panic")
+            .filter(|(_, name)| name == "willow_int_overflow_panic")
             .count()
     };
     for sites in [4, 32] {
@@ -531,8 +543,26 @@ fn bitwise_24_shift_guards_scale_with_variable_shift_sites() {
             }
             source.push_str("}\n");
         }
-        assert_eq!(raisers(&variable, false), sites, "debug sites={sites}");
-        assert_eq!(raisers(&variable, true), 0, "release sites={sites}");
-        assert_eq!(raisers(&literal, false), 0, "literal sites={sites}");
+        assert_eq!(
+            raisers(&variable, false, None),
+            sites,
+            "debug sites={sites}"
+        );
+        assert_eq!(
+            raisers(&variable, true, None),
+            sites,
+            "release sites={sites}"
+        );
+        assert_eq!(
+            raisers(&variable, true, Some(false)),
+            0,
+            "unchecked sites={sites}"
+        );
+        assert_eq!(raisers(&literal, false, None), 0, "literal sites={sites}");
+        assert_eq!(
+            raisers(&literal, true, None),
+            0,
+            "literal release sites={sites}"
+        );
     }
 }

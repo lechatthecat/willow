@@ -935,7 +935,8 @@ impl TypeChecker {
             return true;
         }
         // Read the profile-independent summary: checked arithmetic that this
-        // build wraps still counts, so E0842 is the same in debug and release.
+        // build wraps still counts, so E0842 does not depend on
+        // `--overflow-checks`.
         let panics = crate::compiler_db::effects::ANY_PANIC;
         match facts.get(target) {
             Some(summary) => summary.intersects(panics),

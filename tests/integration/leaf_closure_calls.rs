@@ -9,10 +9,13 @@
 //! because every target roots its GC parameters before its first safepoint.
 //!
 //! Perspectives:
-//!   01 a comparison leaf body adds no root and no poll (debug and release)
-//!   02 an arithmetic leaf body is a leaf in release; debug overflow checks
-//!      give it a panic path, so debug keeps the roots
-//!   03 debug overflow inside an expression lambda still panics; release wraps
+//!   01 a comparison leaf body adds no root and no poll (checked and
+//!      unchecked)
+//!   02 an arithmetic leaf body is a leaf with `--overflow-checks=false`;
+//!      overflow checks (the default in debug and release) give it a panic
+//!      path, so checked builds keep the roots
+//!   03 overflow inside an expression lambda panics by default in both
+//!      profiles and wraps with checks off
 //!   04 a closure call site pushes no caller root
 //!   05 a `fn` value call retains a checked fallback on every site
 //!   06 an allocating closure body keeps its roots
@@ -36,8 +39,9 @@
 //!   23 panics raised by a closure are recoverable by the caller's `recover`
 //!   24 the runnable example
 use super::support::{
-    compile_and_collect_panic_events_mode, compile_and_measure_text_bytes, compile_and_run,
-    compile_and_run_gc_stress_all, compile_and_run_release, compile_and_run_with_env,
+    compile_and_collect_panic_events_with_overflow, compile_and_measure_text_bytes_with_overflow,
+    compile_and_run, compile_and_run_gc_stress_all, compile_and_run_release,
+    compile_and_run_release_unchecked, compile_and_run_with_env,
 };
 
 const ROOT: &str = "root_push";
@@ -45,27 +49,35 @@ const POLL: &str = "inline_sync_gate";
 const PANIC_DEPTH: &str = "inline_panic_depth";
 const NO_EFFECTS: [(&str, &str); 1] = [("WILLOW_PANIC_EFFECTS", "0")];
 
-fn count(source: &str, release: bool, symbol: &str) -> usize {
-    compile_and_collect_panic_events_mode(source, &[], release)
+/// `(release, --overflow-checks)`: debug, default release, and release with
+/// overflow checks off. Only the last one wraps.
+type Mode = (bool, Option<bool>);
+const DEBUG: Mode = (false, None);
+const RELEASE: Mode = (true, None);
+const UNCHECKED: Mode = (true, Some(false));
+const MODES: [Mode; 3] = [DEBUG, RELEASE, UNCHECKED];
+
+fn count(source: &str, (release, checks): Mode, symbol: &str) -> usize {
+    compile_and_collect_panic_events_with_overflow(source, &[], release, checks)
         .iter()
         .filter(|name| name.as_str() == symbol)
         .count()
 }
 
-/// `[debug, release]` cost of four extra lambdas `|x: i64| <body>` capturing
+/// `[debug, release, unchecked]` cost of four extra lambdas `|x: i64| <body>` capturing
 /// an object `p` (`p.n` is 3), each built and called once by `main`, beyond
 /// four comparison-only leaf lambdas with the same captures built and called
 /// the same way. Only the lambda bodies differ.
-fn lambda_delta(body: &str, symbol: &str) -> [usize; 2] {
+fn lambda_delta(body: &str, symbol: &str) -> [usize; 3] {
     let with = raw_lambda_delta(body, symbol);
     let base = raw_lambda_delta(BASE_BODY, symbol);
-    [with[0] - base[0], with[1] - base[1]]
+    [0, 1, 2].map(|i| with[i] - base[i])
 }
 
 const BASE_BODY: &str = "x > p.n ? x : p.n";
 
-fn raw_lambda_delta(body: &str, symbol: &str) -> [usize; 2] {
-    [false, true].map(|release| {
+fn raw_lambda_delta(body: &str, symbol: &str) -> [usize; 3] {
+    MODES.map(|mode| {
         let source = |count: usize| {
             let makers: String = (0..count)
                 .map(|i| {
@@ -81,13 +93,13 @@ fn raw_lambda_delta(body: &str, symbol: &str) -> [usize; 2] {
                 "class P {{ pub n: i64; pub s: String; }}\n{makers}fn main() {{\nlet p = new P(3, \"s\");\n{calls}}}"
             )
         };
-        count(&source(5), release, symbol) - count(&source(1), release, symbol)
+        count(&source(5), mode, symbol) - count(&source(1), mode, symbol)
     })
 }
 
-/// `[debug, release]` cost of four extra call sites through `f`.
-fn call_site_delta(ty: &str, value: &str, symbol: &str) -> [usize; 2] {
-    [false, true].map(|release| {
+/// `[debug, release, unchecked]` cost of four extra call sites through `f`.
+fn call_site_delta(ty: &str, value: &str, symbol: &str) -> [usize; 3] {
+    MODES.map(|mode| {
         let source = |sites: usize| {
             let body = "total = total + f(total);".repeat(sites);
             format!(
@@ -96,7 +108,7 @@ fn call_site_delta(ty: &str, value: &str, symbol: &str) -> [usize; 2] {
                  fn main() {{ let n = 1; println(run({value})); }}"
             )
         };
-        count(&source(5), release, symbol) - count(&source(1), release, symbol)
+        count(&source(5), mode, symbol) - count(&source(1), mode, symbol)
     })
 }
 
@@ -109,28 +121,32 @@ fn comparison_leaf_lambda_has_no_root_or_poll() {
     // Relative to the comparison baseline; a looping body adds polls and an
     // allocating one adds roots on the same scale (perspectives 06/07).
     let body = "x > p.n && x != 100 ? 1 : 0";
-    assert_eq!(lambda_delta(body, POLL), [0, 0]);
-    assert_eq!(lambda_delta(body, ROOT), [0, 0]);
+    assert_eq!(lambda_delta(body, POLL), [0, 0, 0]);
+    assert_eq!(lambda_delta(body, ROOT), [0, 0, 0]);
 }
 
 #[test]
-fn arithmetic_leaf_lambda_is_a_leaf_in_release_only() {
+fn arithmetic_leaf_lambda_is_a_leaf_only_without_overflow_checks() {
     let body = "x * p.n + 3 - x";
-    let [debug, release] = lambda_delta(body, ROOT);
-    assert_eq!(release, 0);
+    // Overflow checks (the default in both profiles) give the body a panic
+    // path, so only the unchecked build drops the roots.
+    let [debug, release, unchecked] = lambda_delta(body, ROOT);
+    assert_eq!(unchecked, 0);
     assert!(debug >= 4, "debug={debug}");
-    assert_eq!(lambda_delta(body, POLL)[1], 0);
+    assert!(release >= 4, "release={release}");
+    assert_eq!(lambda_delta(body, POLL)[2], 0);
 }
 
 #[test]
-fn debug_overflow_in_expression_lambda_still_panics() {
+fn overflow_in_expression_lambda_panics_unless_checks_are_off() {
     let source = "fn make(n: i64) -> fn(i64) -> i64 { return |x| x + n; }\n\
          fn main() { let f = make(1); println(f(41)); println(f(9223372036854775807)); println(\"after\"); }";
-    let (out, ok) = compile_and_run(source);
-    assert!(!ok, "{out}");
-    assert!(out.starts_with("42\n"), "{out}");
-    assert!(!out.contains("after"), "{out}");
-    let (out, ok) = compile_and_run_release(source);
+    for (out, ok) in both(source) {
+        assert!(!ok, "{out}");
+        assert!(out.starts_with("42\n"), "{out}");
+        assert!(!out.contains("after"), "{out}");
+    }
+    let (out, ok) = compile_and_run_release_unchecked(source);
     assert!(ok, "{out}");
     assert_eq!(out, "42\n-9223372036854775808\nafter\n");
 }
@@ -138,9 +154,9 @@ fn debug_overflow_in_expression_lambda_still_panics() {
 #[test]
 fn closure_call_site_pushes_no_root() {
     let closure = call_site_delta("fn(i64) -> i64", "|x| x + n", ROOT);
-    assert_eq!(closure, [0, 0]);
+    assert_eq!(closure, [0, 0, 0]);
     let function = call_site_delta("fn(i64) -> i64", "double", ROOT);
-    assert_eq!(function, [0, 0]);
+    assert_eq!(function, [0, 0, 0]);
 }
 
 #[test]
@@ -182,9 +198,9 @@ fn calling_lambda_keeps_root_and_poll() {
             "fn helper(a: i64, b: i64) -> i64 {{ return a + b; }}\n{makers}fn main() {{\n{calls}}}"
         )
     };
-    for release in [false, true] {
-        let delta = count(&source(5), release, ROOT) - count(&source(1), release, ROOT);
-        assert!(delta >= 4, "release={release}: {delta}");
+    for mode in MODES {
+        let delta = count(&source(5), mode, ROOT) - count(&source(1), mode, ROOT);
+        assert!(delta >= 4, "{mode:?}: {delta}");
     }
 }
 
@@ -427,7 +443,7 @@ async fn main() { println(await work("abc" + "d")); }
 
 #[test]
 fn panic_protocol_references_scale_linearly_with_call_sites() {
-    for release in [false, true] {
+    for mode in MODES {
         let source = |sites: usize| {
             let body = "total = total + f(total);".repeat(sites);
             format!(
@@ -435,10 +451,10 @@ fn panic_protocol_references_scale_linearly_with_call_sites() {
                  fn main() {{ let n = 1; println(run(|x| x + n)); }}"
             )
         };
-        let refs = [1, 2, 8].map(|sites| count(&source(sites), release, PANIC_DEPTH));
+        let refs = [1, 2, 8].map(|sites| count(&source(sites), mode, PANIC_DEPTH));
         let per_site = refs[1] - refs[0];
-        assert!(per_site > 0, "release={release}");
-        assert_eq!(refs[2] - refs[0], 7 * per_site, "release={release}");
+        assert!(per_site > 0, "{mode:?}");
+        assert_eq!(refs[2] - refs[0], 7 * per_site, "{mode:?}");
     }
 }
 
@@ -454,13 +470,15 @@ fn chained_call_site_code_grows_linearly() {
              fn main() {{ let n = 1; println(run(|x| x + n)); }}"
         )
     };
-    for release in [false, true] {
-        let bytes = [1, 9, 65].map(|sites| compile_and_measure_text_bytes(&source(sites), release));
+    for mode in MODES {
+        let bytes = [1, 9, 65].map(|sites| {
+            compile_and_measure_text_bytes_with_overflow(&source(sites), mode.0, mode.1)
+        });
         let short = (bytes[1] - bytes[0]) / 8;
         let long = (bytes[2] - bytes[1]) / 56;
         assert!(
             long * 4 <= short * 5,
-            "release={release}: {short} bytes/site at 1..9 sites, {long} at 9..65 ({bytes:?})"
+            "{mode:?}: {short} bytes/site at 1..9 sites, {long} at 9..65 ({bytes:?})"
         );
     }
 }
@@ -554,12 +572,13 @@ fn main() {
 }
 
 #[test]
-fn promoted_function_values_preserve_debug_overflow_and_release_wrap() {
+fn promoted_function_values_preserve_checked_overflow_and_unchecked_wrap() {
     let source = "fn run(f: fn(i64) -> i64) -> i64 { return f(9223372036854775807); } fn main() { println(run(|x: i64| x + 1)); println(\"after\"); }";
-    let (out, ok) = compile_and_run(source);
-    assert!(!ok, "{out}");
-    assert!(!out.contains("after"), "{out}");
-    let (out, ok) = compile_and_run_release(source);
+    for (out, ok) in both(source) {
+        assert!(!ok, "{out}");
+        assert!(!out.contains("after"), "{out}");
+    }
+    let (out, ok) = compile_and_run_release_unchecked(source);
     assert!(ok, "{out}");
     assert_eq!(out, "-9223372036854775808\nafter\n");
 }
@@ -572,22 +591,25 @@ fn promoted_function_values_keep_linear_generated_code() {
             "fn run(f: fn(i64) -> i64) -> i64 {{ let mut total = 1; {body} return total; }} fn main() {{ println(run(|x: i64| x + 1)); }}"
         )
     };
-    for release in [false, true] {
-        let expansions =
-            [1, 2, 8].map(|sites| count(&source(sites), release, "indirect_leaf_expand"));
-        assert_eq!(expansions, [usize::from(release); 3]);
+    for mode in MODES {
+        // Only a target that cannot raise is expanded inline; `x + 1` can
+        // overflow unless checks are off.
+        let expansions = [1, 2, 8].map(|sites| count(&source(sites), mode, "indirect_leaf_expand"));
+        assert_eq!(expansions, [usize::from(mode == UNCHECKED); 3]);
         // After the single promoted site's merge, ordinary adjacent sites
         // resume snapshot reuse. Measure that steady per-site slope.
-        let refs = [2, 3, 9].map(|sites| count(&source(sites), release, PANIC_DEPTH));
+        let refs = [2, 3, 9].map(|sites| count(&source(sites), mode, PANIC_DEPTH));
         assert!(refs[1] > refs[0]);
         assert_eq!(refs[2] - refs[0], 7 * (refs[1] - refs[0]));
-        let bytes = [1, 9, 65].map(|sites| compile_and_measure_text_bytes(&source(sites), release));
+        let bytes = [1, 9, 65].map(|sites| {
+            compile_and_measure_text_bytes_with_overflow(&source(sites), mode.0, mode.1)
+        });
         let short = (bytes[1] - bytes[0]) / 8;
         let long = (bytes[2] - bytes[1]) / 56;
         println!(
-            "fn-value scaling release={release}: refs={refs:?} expansions={expansions:?} text_bytes={bytes:?}"
+            "fn-value scaling {mode:?}: refs={refs:?} expansions={expansions:?} text_bytes={bytes:?}"
         );
-        assert!(long * 4 <= short * 5, "release={release}: {bytes:?}");
+        assert!(long * 4 <= short * 5, "{mode:?}: {bytes:?}");
     }
 }
 
@@ -608,10 +630,11 @@ fn promoted_function_values_bound_candidate_fanout() {
         let source = format!(
             "{definitions}fn apply(f: fn(i64) -> i64) -> i64 {{ return f(10); }} fn main() {{ println(apply(leaf0)); }}"
         );
-        let expansions = count(&source, true, "indirect_leaf_expand");
+        let expansions = count(&source, UNCHECKED, "indirect_leaf_expand");
         assert_eq!(expansions, usize::from(candidates == 1));
+        assert_eq!(count(&source, RELEASE, "indirect_leaf_expand"), 0);
         println!("fn-value fanout candidates={candidates}: expansions={expansions}");
-        let (out, ok) = compile_and_run_release(&source);
+        let (out, ok) = compile_and_run_release_unchecked(&source);
         assert!(ok, "{out}");
         assert_eq!(out, "10\n");
     }
@@ -631,6 +654,10 @@ fn promoted_function_values_reject_faulting_effectful_and_large_bodies() {
         let source = format!(
             "fn leaf(x: i64) -> i64 {{ {body} }} fn apply(f: fn(i64) -> i64) -> i64 {{ return f(2); }} fn main() {{ println(apply(leaf)); }}"
         );
-        assert_eq!(count(&source, true, "indirect_leaf_expand"), 0, "{body}");
+        assert_eq!(
+            count(&source, UNCHECKED, "indirect_leaf_expand"),
+            0,
+            "{body}"
+        );
     }
 }

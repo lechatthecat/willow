@@ -1,4 +1,4 @@
-//! Integer values, precedence, release wrapping, and literal/dynamic agreement.
+//! Integer values, precedence, unchecked wrapping, and literal/dynamic agreement.
 
 use crate::support::*;
 
@@ -135,11 +135,11 @@ fn main() {
 // ── 6. Wrapping overflow ─────────────────────────────────────────────────────
 
 #[test]
-fn pow_int_06_release_overflow_wraps_like_multiplication() {
-    // `**` is a multiplication chain, so a release build wraps it modulo 2^64
-    // exactly as `*` — it must not trap and must not saturate. Debug builds
-    // raise `integer overflow` instead (checked integer arithmetic, integer_overflow.rs).
-    let (out, ok) = compile_and_run_release(
+fn pow_int_06_unchecked_overflow_wraps_like_multiplication() {
+    // `**` is a multiplication chain, so with `--overflow-checks=false` it wraps
+    // modulo 2^64 exactly as `*`; it must not trap and must not saturate. With
+    // checks on (the default) it raises `integer overflow` (integer_overflow.rs).
+    let (out, ok) = compile_and_run_release_unchecked(
         r#"
 fn pow(base: i64, exponent: i64) -> i64 {
     return base ** exponent;
@@ -328,9 +328,9 @@ fn main() {
 // ── 24. Extreme bases ────────────────────────────────────────────────────────
 
 #[test]
-fn pow_int_24_extreme_bases_wrap_in_release_builds() {
-    // Debug builds report these as `integer overflow`.
-    let (out, ok) = compile_and_run_release(
+fn pow_int_24_extreme_bases_wrap_without_overflow_checks() {
+    // Checked builds (the default) report these as `integer overflow`.
+    let (out, ok) = compile_and_run_release_unchecked(
         r#"
 fn pow(base: i64, exponent: i64) -> i64 {
     return base ** exponent;

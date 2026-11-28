@@ -1,8 +1,8 @@
 //! Integer overflow policy.
 //!
-//! Debug builds check `+ - * **` and prefix `-` on `i64` and raise a
-//! recoverable panic; release builds wrap. `wrapping_*` / `checked_*` behave
-//! the same in both modes.
+//! Debug and release builds check `+ - * **` and prefix `-` on `i64` and raise
+//! a recoverable panic by default; `--overflow-checks=false` makes them wrap.
+//! `wrapping_*` / `checked_*` behave the same under every policy.
 //!
 //! Perspectives:
 //!   1  `+` overflow panics in debug with the operator and its location
@@ -14,7 +14,8 @@
 //!   7  `**` overflow (literal exponent) panics in debug
 //!   8  constant-foldable overflow is not folded away: debug panics
 //!   9  compound assignment `+= -= *=` is checked
-//!  10  release builds wrap every one of the above
+//!  10  release builds panic on every one of the above by default; with
+//!      `--overflow-checks=false` they wrap
 //!  11  overflow panics are recoverable, and `defer` runs
 //!  12  boundary values that fit never panic (incl. `(-2)**63`, `3**39`)
 //!  13  loops that reach `i64::MAX` exactly do not panic
@@ -23,13 +24,13 @@
 //!  16  methods on literal and chained receivers
 //!  17  an uncaught overflow exits non-zero and reports `file:line:col`
 //!  18  the faulting leaf keeps its call-stack frame (no debug inlining)
-//!  19  an unused overflowing binding still panics in debug only
+//!  19  an unused overflowing binding panics unless checks are disabled
 //!  20  overflow inside an `async fn` faults its task
 //!  21  overflow inside a class method
 //!  22  `f64` arithmetic is unaffected
 //!  23  checker rejects wrong arity / argument types / misuse of the result
-//!  24  debug objects reference the overflow raiser; release and
-//!      explicit-method-only programs do not
+//!  24  default debug and release objects reference the overflow raiser;
+//!      unchecked and explicit-method-only programs do not
 //!  25  division overflow (`MIN / -1`) still panics in release
 
 use std::fs;
@@ -177,10 +178,10 @@ fn overflow_matrix_source() -> String {
     source
 }
 
-fn expected(release: bool) -> String {
+fn expected(wrapped: bool) -> String {
     let mut out = String::new();
-    for (_, debug, wrapped) in CASES {
-        out.push_str(if release { wrapped } else { debug });
+    for (_, debug, wrapped_out) in CASES {
+        out.push_str(if wrapped { wrapped_out } else { debug });
         out.push('\n');
     }
     out.push_str("end\n");
@@ -196,8 +197,11 @@ fn integer_overflow_01_to_09_debug_panics_recoverably() {
 }
 
 #[test]
-fn integer_overflow_10_release_wraps() {
+fn integer_overflow_10_release_panics_by_default_and_opt_out_wraps() {
     let (out, err, ok) = run_mode(&overflow_matrix_source(), true);
+    assert!(ok, "{out}\n{err}");
+    assert_eq!(out, expected(false));
+    let (out, err, ok) = run_policy(&overflow_matrix_source(), true, Some(false));
     assert!(ok, "{out}\n{err}");
     assert_eq!(out, expected(true));
 }
@@ -328,12 +332,21 @@ fn integer_overflow_17_18_uncaught_reports_location_and_frame() {
     assert!(err.contains("1: mid at "), "{err}");
 
     let (out, err, ok) = run_mode(source, true);
-    assert!(ok, "release wraps: {out}\n{err}");
+    assert!(!ok, "release overflow must exit non-zero: {out}");
+    assert_eq!(out, "start\n");
+    assert!(
+        err.contains("runtime panic: integer overflow: `*` at "),
+        "{err}"
+    );
+    assert!(err.contains(".wi:1:40"), "location of `a * b`: {err}");
+
+    let (out, err, ok) = run_policy(source, true, Some(false));
+    assert!(ok, "unchecked release wraps: {out}\n{err}");
     assert_eq!(out, "start\n1\n");
 }
 
 #[test]
-fn integer_overflow_19_unused_binding_is_still_checked_in_debug() {
+fn integer_overflow_19_unused_binding_is_checked_by_default() {
     let source = "fn main() {\n\
                       let max = 9223372036854775807;\n\
                       if true {\n\
@@ -347,6 +360,9 @@ fn integer_overflow_19_unused_binding_is_still_checked_in_debug() {
     assert!(ok, "{out}\n{err}");
     assert_eq!(out, "integer overflow: `+`\nend\n");
     let (out, err, ok) = run_mode(source, true);
+    assert!(ok, "{out}\n{err}");
+    assert_eq!(out, "integer overflow: `+`\nend\n");
+    let (out, err, ok) = run_policy(source, true, Some(false));
     assert!(ok, "{out}\n{err}");
     assert_eq!(out, "not reached in debug\nend\n");
 }
@@ -365,6 +381,9 @@ fn integer_overflow_20_async_task_faults() {
     assert!(err.contains("integer overflow: `+` at "), "{err}");
     assert!(err.contains("async bump"), "{err}");
     let (out, err, ok) = run_mode(source, true);
+    assert!(!ok, "{out}");
+    assert!(err.contains("integer overflow: `+` at "), "{err}");
+    let (out, err, ok) = run_policy(source, true, Some(false));
     assert!(ok, "{out}\n{err}");
     assert_eq!(out, "-9223372036854775808\n");
 }
@@ -390,6 +409,9 @@ fn integer_overflow_21_22_methods_and_floats() {
     assert!(ok, "{out}\n{err}");
     assert_eq!(out, "42\ntrue\ntrue\ninteger overflow: `*`\n");
     let (out, err, ok) = run_mode(source, true);
+    assert!(ok, "{out}\n{err}");
+    assert_eq!(out, "42\ntrue\ntrue\ninteger overflow: `*`\n");
+    let (out, err, ok) = run_policy(source, true, Some(false));
     assert!(ok, "{out}\n{err}");
     assert_eq!(out, "42\ntrue\ntrue\n-2\n");
 }
@@ -419,24 +441,21 @@ fn integer_overflow_23_checker_rejects_misuse() {
 }
 
 #[test]
-fn integer_overflow_24_raiser_is_debug_only() {
+fn integer_overflow_24_raiser_follows_policy() {
     const CHECKED: &str = "fn add(a: i64, b: i64) -> i64 { return a + b; }\n\
                            fn main() { println(add(1, 2)); }\n";
-    let debug = compile_and_collect_relocation_targets_mode(CHECKED, &[], false);
-    assert!(
-        debug.iter().any(|name| name == "willow_int_overflow_panic"),
-        "{debug:?}"
-    );
-    let release = compile_and_collect_relocation_targets_mode(CHECKED, &[], true);
-    assert!(
-        !release
+    let raisers = |release, checks| {
+        collect_codegen_events_with_overflow(CHECKED, &[], release, false, checks)
             .iter()
-            .any(|name| name == "willow_int_overflow_panic"),
-        "{release:?}"
-    );
+            .filter(|(_, name)| name == "willow_int_overflow_panic")
+            .count()
+    };
+    assert!(raisers(false, None) > 0, "debug default is checked");
+    assert!(raisers(true, None) > 0, "release default is checked");
+    assert_eq!(raisers(true, Some(false)), 0, "unchecked release");
 
     // Generated code is linear in the number of checked sites: one raiser
-    // call per site in debug, none in release.
+    // call per site when checked, none when unchecked.
     for sites in [4, 32] {
         let mut source = String::new();
         for i in 0..sites {
@@ -447,14 +466,15 @@ fn integer_overflow_24_raiser_is_debug_only() {
             source.push_str(&format!("    println(f{i}(1));\n"));
         }
         source.push_str("}\n");
-        let count = |release| {
-            compile_and_collect_relocation_targets_mode(&source, &[], release)
+        let count = |release, checks| {
+            collect_codegen_events_with_overflow(&source, &[], release, false, checks)
                 .iter()
-                .filter(|name| *name == "willow_int_overflow_panic")
+                .filter(|(_, name)| name == "willow_int_overflow_panic")
                 .count()
         };
-        assert_eq!(count(false), sites, "debug sites={sites}");
-        assert_eq!(count(true), 0, "release sites={sites}");
+        assert_eq!(count(false, None), sites, "debug sites={sites}");
+        assert_eq!(count(true, None), sites, "release sites={sites}");
+        assert_eq!(count(true, Some(false)), 0, "unchecked sites={sites}");
     }
 
     const EXPLICIT: &str = "fn f(a: i64, b: i64) -> i64 { return a.wrapping_mul(b); }\n\
@@ -610,7 +630,7 @@ fn overflow_override_arithmetic_matrix() {
         assert!(ok, "release={release} checks={checks:?}: {err}");
         assert_eq!(
             out,
-            expected(!checks.unwrap_or(!release)),
+            expected(!checks.unwrap_or(true)),
             "release={release} checks={checks:?}"
         );
     }
@@ -657,7 +677,7 @@ fn main() {
     }
     source.push_str("println(\"done\"); }");
     for &(release, checks) in POLICIES {
-        let checked = checks.unwrap_or(!release);
+        let checked = checks.unwrap_or(true);
         let (out, err, ok) = run_policy(&source, release, checks);
         assert!(ok, "release={release} checks={checks:?}: {err}");
         assert_eq!(out.matches("cleanup\n").count(), statements.len(), "{out}");
@@ -676,7 +696,7 @@ fn main() {
 }
 
 #[test]
-fn overflow_override_keeps_other_guards_and_shift_policy() {
+fn overflow_override_keeps_other_guards_and_covers_shifts() {
     let source = r#"
 fn shl(a: i64, b: i64) -> i64 { return a << b; }
 fn shr(a: i64, b: i64) -> i64 { return a >> b; }
@@ -703,7 +723,7 @@ fn main() {
     for &(release, checks) in POLICIES {
         let (out, err, ok) = run_policy(source, release, checks);
         assert!(ok, "release={release} checks={checks:?}: {err}");
-        let shifts = if release {
+        let shifts = if checks == Some(false) {
             "1\n-128\nafter shift\n-128\n"
         } else {
             "left shift\nright shift\nunused shift\nnarrow overflow\n"
@@ -722,7 +742,7 @@ fn overflow_override_async_fault_and_uncaught_location() {
     let source = "async fn bump(a: i64) -> i64 { return a + 1; } async fn main() { println(await bump(9223372036854775807)); }";
     for &(release, checks) in POLICIES {
         let (out, err, ok) = run_policy(source, release, checks);
-        if checks.unwrap_or(!release) {
+        if checks.unwrap_or(true) {
             assert!(!ok, "{out}");
             assert!(err.contains("integer overflow: `+` at "), "{err}");
             assert!(err.contains(".wi:1:"), "{err}");
@@ -840,7 +860,7 @@ fn overflow_override_example_runs_in_all_policies() {
             out.starts_with("-9223372036854775808\n9223372036854775807\n-2\n"),
             "{out}"
         );
-        let end = if checks.unwrap_or(!release) {
+        let end = if checks.unwrap_or(true) {
             "recovered: integer overflow: `+`\ndone\n"
         } else {
             "-9223372036854775808\nno overflow\ndone\n"

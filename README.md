@@ -241,25 +241,25 @@ their source spelling, so parsing and writing `2` yields `2`. See the
 
 ## Integer overflow checks
 
-`i64` arithmetic is checked in debug builds (the default) and wraps in release
-builds. `--overflow-checks` changes this independently of the build profile:
+Integer arithmetic is checked in debug and release builds. Turn the checks off
+with `--overflow-checks=false`; arithmetic then wraps:
 
 ```sh
-willow run example/integer_overflow.wi --release --overflow-checks=true
-willow run example/integer_overflow.wi --debug --overflow-checks=false
+willow run example/integer_overflow.wi --release
+willow run example/integer_overflow.wi --release --overflow-checks=false
 ```
 
 `build`, `run` and `debug` accept `--overflow-checks=true|false` or
 `--overflow-checks true|false`; the last value wins. In the library API, set
-`options.target.overflow_checks: Option<bool>`, where `None` uses the profile
-default.
+`options.target.overflow_checks: Option<bool>`, where `None` means checked.
 
-The setting covers `+`, `-`, `*`, `**`, unary `-`, `+=`, `-=` and `*=` on
-`i64`, in every compiled module. A failed check raises a recoverable
-`integer overflow` panic with the source location and runs `defer`. With checks
-off, arithmetic wraps in two's complement. `wrapping_*` and `checked_*` methods,
-division, remainder, shifts, other integer widths and array bounds keep their
-own behavior. See the [example](example/integer_overflow.wi).
+The setting covers `+`, `-`, `*`, `**`, unary `-`, `+=`, `-=` and `*=` on every
+integer width, and shift amounts outside the type's bit width, in every
+compiled module. A failed check raises a recoverable `integer overflow` panic
+with the source location and runs `defer`. With checks off, arithmetic wraps in
+two's complement and shift amounts are masked. `wrapping_*` and `checked_*`
+methods, division, remainder and array bounds keep their own behavior. See the
+[example](example/integer_overflow.wi).
 
 ## Runtime channel/await deadlock detection
 
@@ -510,7 +510,10 @@ owner. See the [type parameter example](example/semantic_type_parameters.wi).
 
 Measured on 2026-11-28 (commit `e0e602a7`): Ryzen 7 7800X3D, Linux, release
 builds, Go 1.27.0, OpenJDK 26.0.2, 8 workers, median of 5 runs. Some cases time
-the whole process, so their Java numbers include JVM startup.
+the whole process, so their Java numbers include JVM startup. Willow builds use
+`--overflow-checks=false`, since Go and Java don't check overflow either. With
+checks on, fibonacci takes about 3.7x as long, closure_call and virtual_dispatch
+about 1.7x; the other cases are within a few percent.
 
 | Case | Work | Willow (ms) | Go (ms) | Java (ms) | vs Go | vs Java |
 |---|---|---:|---:|---:|---|---|

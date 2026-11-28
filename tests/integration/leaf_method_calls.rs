@@ -7,8 +7,9 @@
 //!
 //! Perspectives:
 //!   01 a field getter adds no root and no poll per method
-//!   02 arithmetic and comparisons stay leaves in release; debug overflow
-//!      checks add a panic path, so debug keeps the root/poll
+//!   02 arithmetic and comparisons stay leaves with `--overflow-checks=false`;
+//!      overflow checks (the default in debug and release) add a panic path,
+//!      so checked builds keep the root/poll
 //!   03 a literal divisor other than 0/-1 stays a leaf and keeps no guard
 //!   04 a parameter divisor keeps the guard and the entry root
 //!   05 a literal 0 divisor still panics
@@ -38,20 +39,27 @@
 //!   29 promoted calls evaluate reference arguments once
 //!   30 a promoted panicking target preserves its failure edge
 use super::support::{
-    compile_and_collect_panic_events_mode, compile_and_run, compile_and_run_gc_stress_all,
+    compile_and_collect_panic_events_with_overflow, compile_and_run, compile_and_run_gc_stress_all,
     compile_and_run_release,
 };
 
-fn count(source: &str, env: &[(&str, &str)], release: bool, symbol: &str) -> usize {
-    compile_and_collect_panic_events_mode(source, env, release)
+/// `(release, --overflow-checks)`: debug, default release, and release with
+/// overflow checks off. Only the last one wraps.
+type Mode = (bool, Option<bool>);
+const RELEASE: Mode = (true, None);
+const UNCHECKED: Mode = (true, Some(false));
+const MODES: [Mode; 3] = [(false, None), RELEASE, UNCHECKED];
+
+fn count(source: &str, env: &[(&str, &str)], (release, checks): Mode, symbol: &str) -> usize {
+    compile_and_collect_panic_events_with_overflow(source, env, release, checks)
         .iter()
         .filter(|name| name.as_str() == symbol)
         .count()
 }
 
 /// Per-method cost: the class declares `n` copies of a method with `body`.
-fn method_delta(signature: &str, body: &str, symbol: &str) -> [usize; 2] {
-    [false, true].map(|release| {
+fn method_delta(signature: &str, body: &str, symbol: &str) -> [usize; 3] {
+    MODES.map(|mode| {
         let source = |n: usize| {
             let methods: String = (0..n)
                 .map(|i| format!("pub {signature} m{i}{body}\n"))
@@ -61,7 +69,7 @@ fn method_delta(signature: &str, body: &str, symbol: &str) -> [usize; 2] {
                  fn main() {{ let c = new C(1, \"s\"); println(c.n); }}"
             )
         };
-        count(&source(5), &[], release, symbol) - count(&source(1), &[], release, symbol)
+        count(&source(5), &[], mode, symbol) - count(&source(1), &[], mode, symbol)
     })
 }
 
@@ -101,7 +109,7 @@ fn bounded_interface_promotion_preserves_every_target() {
 fn interface_promotion_code_growth_is_bounded_and_linear() {
     for n in [1, 2, 4, 5, 64] {
         let refs =
-            [1, 2, 8].map(|calls| count(&polymorphic_source(n, calls), &[], true, "C0.area"));
+            [1, 2, 8].map(|calls| count(&polymorphic_source(n, calls), &[], RELEASE, "C0.area"));
         let per_site = refs[1] - refs[0];
         assert_eq!(refs[2] - refs[0], 7 * per_site, "targets={n}");
         if n <= 4 {
@@ -150,30 +158,31 @@ fn main() { run(new Good()); run(new Bad()); println("unreachable"); }
 fn field_getter_adds_no_root_or_poll() {
     let sig = "fn";
     let body = "(self) -> i64 { return self.n; }";
-    assert_eq!(method_delta(sig, body, ROOT), [0, 0]);
-    assert_eq!(method_delta(sig, body, POLL), [0, 0]);
+    assert_eq!(method_delta(sig, body, ROOT), [0, 0, 0]);
+    assert_eq!(method_delta(sig, body, POLL), [0, 0, 0]);
 }
 
 #[test]
 fn arithmetic_and_comparison_stay_leaves() {
     let body = "(self, k: i64) -> bool { return (self.n * k + 3 - k) > (self.n * 2); }";
-    // `[debug, release]`: checked debug arithmetic can panic, so the method
-    // is not a leaf there; release wraps and stays a leaf.
+    // `[debug, release, unchecked]`: checked arithmetic can panic, so the
+    // method is not a leaf there; without checks it wraps and stays a leaf.
     for symbol in [ROOT, POLL] {
-        let [debug, release] = method_delta("fn", body, symbol);
-        assert_eq!(release, 0, "{symbol}");
+        let [debug, release, unchecked] = method_delta("fn", body, symbol);
+        assert_eq!(unchecked, 0, "{symbol}");
         assert!(debug >= 4, "{symbol}: debug={debug}");
+        assert!(release >= 4, "{symbol}: release={release}");
     }
     let compare = "(self, k: i64) -> bool { return self.n > k; }";
-    assert_eq!(method_delta("fn", compare, ROOT), [0, 0]);
-    assert_eq!(method_delta("fn", compare, POLL), [0, 0]);
+    assert_eq!(method_delta("fn", compare, ROOT), [0, 0, 0]);
+    assert_eq!(method_delta("fn", compare, POLL), [0, 0, 0]);
 }
 
 #[test]
 fn literal_divisor_stays_a_leaf() {
     let body = "(self) -> bool { return self.n / 7 > self.n % 3; }";
-    assert_eq!(method_delta("fn", body, ROOT), [0, 0]);
-    assert_eq!(method_delta("fn", body, POLL), [0, 0]);
+    assert_eq!(method_delta("fn", body, ROOT), [0, 0, 0]);
+    assert_eq!(method_delta("fn", body, POLL), [0, 0, 0]);
 }
 
 #[test]
@@ -192,7 +201,7 @@ fn loop_keeps_poll() {
 fn call_keeps_root_and_poll() {
     let body = "(self) -> i64 { return helper(self.n); }";
     let with_helper = |symbol| {
-        [false, true].map(|release| {
+        MODES.map(|mode| {
             let source = |n: usize| {
                 let methods: String = (0..n).map(|i| format!("pub fn m{i}{body}\n")).collect();
                 format!(
@@ -201,7 +210,7 @@ fn call_keeps_root_and_poll() {
                      fn main() {{ let c = new C(1); println(c.m0()); }}"
                 )
             };
-            count(&source(5), &[], release, symbol) - count(&source(1), &[], release, symbol)
+            count(&source(5), &[], mode, symbol) - count(&source(1), &[], mode, symbol)
         })
     };
     // The callee polls at its own entry, so only the receiver root is pinned.
@@ -240,7 +249,7 @@ fn reference_parameter_keeps_root() {
 
 #[test]
 fn free_leaf_function_has_no_poll() {
-    for release in [false, true] {
+    for mode in MODES {
         let source = |n: usize| {
             let fns: String = (0..n)
                 .map(|i| {
@@ -253,16 +262,16 @@ fn free_leaf_function_has_no_poll() {
             format!("{fns}fn main() {{ println(f0(2, 3)); }}")
         };
         assert_eq!(
-            count(&source(5), &[], release, POLL),
-            count(&source(1), &[], release, POLL),
-            "release={release}"
+            count(&source(5), &[], mode, POLL),
+            count(&source(1), &[], mode, POLL),
+            "{mode:?}"
         );
     }
 }
 
 #[test]
 fn direct_leaf_calls_have_no_panic_bracket() {
-    for release in [false, true] {
+    for mode in MODES {
         let source = |calls: usize| {
             // `wrapping_add` keeps the caller free of debug overflow checks.
             let body = "total = total.wrapping_add(c.get());".repeat(calls);
@@ -272,9 +281,9 @@ fn direct_leaf_calls_have_no_panic_bracket() {
             )
         };
         assert_eq!(
-            count(&source(8), &[], release, PANIC_DEPTH),
-            count(&source(1), &[], release, PANIC_DEPTH),
-            "release={release}"
+            count(&source(8), &[], mode, PANIC_DEPTH),
+            count(&source(1), &[], mode, PANIC_DEPTH),
+            "{mode:?}"
         );
     }
 }
@@ -291,10 +300,10 @@ fn interface_source(implementers: &str, calls: usize) -> String {
     )
 }
 
-fn interface_delta(implementers: &str, env: &[(&str, &str)], symbol: &str) -> [usize; 2] {
-    [false, true].map(|release| {
-        count(&interface_source(implementers, 8), env, release, symbol)
-            - count(&interface_source(implementers, 1), env, release, symbol)
+fn interface_delta(implementers: &str, env: &[(&str, &str)], symbol: &str) -> [usize; 3] {
+    MODES.map(|mode| {
+        count(&interface_source(implementers, 8), env, mode, symbol)
+            - count(&interface_source(implementers, 1), env, mode, symbol)
     })
 }
 
@@ -441,16 +450,12 @@ fn interface_leaf_calls_survive_gc_stress() {
 
 #[test]
 fn field_only_function_is_no_panic_for_callers() {
-    for release in [false, true] {
+    for mode in MODES {
         let source = "class C { pub n: i64; }\n\
              fn read(c: C) -> i64 { return c.n; }\n\
              fn twice(c: C) -> i64 { return read(c).wrapping_add(read(c)); }\n\
              fn main() { println(twice(new C(4))); }";
-        assert_eq!(
-            count(source, &[], release, PANIC_DEPTH),
-            0,
-            "release={release}"
-        );
+        assert_eq!(count(source, &[], mode, PANIC_DEPTH), 0, "{mode:?}");
     }
 }
 
@@ -468,7 +473,7 @@ fn runnable_example() {
 
 #[test]
 fn implicit_interface_return_keeps_poll_and_receiver_root() {
-    for release in [false, true] {
+    for mode in MODES {
         let source = |n| {
             let methods: String = (0..n)
                 .map(|i| format!("pub fn boxed{i}(self) -> Shape {{ return self; }}\n"))
@@ -477,13 +482,13 @@ fn implicit_interface_return_keeps_poll_and_receiver_root() {
                 "interface Shape {{ fn area(self) -> i64; }} class C implements Shape {{ pub n: i64; pub fn area(self) -> i64 {{ return self.n; }} {methods} }} fn main() {{ println(new C(7).boxed0().area()); }}"
             )
         };
-        assert!(count(&source(5), &[], release, POLL) >= count(&source(1), &[], release, POLL) + 4);
+        assert!(count(&source(5), &[], mode, POLL) >= count(&source(1), &[], mode, POLL) + 4);
     }
 }
 
 #[test]
 fn implicit_interface_local_keeps_poll_and_receiver_root() {
-    for release in [false, true] {
+    for mode in MODES {
         let source = |n| {
             let methods: String = (0..n)
                 .map(|i| {
@@ -494,7 +499,7 @@ fn implicit_interface_local_keeps_poll_and_receiver_root() {
                 "interface Shape {{ fn area(self) -> i64; }} class C implements Shape {{ pub n: i64; pub fn area(self) -> i64 {{ return self.n; }} {methods} }} fn main() {{ println(new C(7).boxed0().area()); }}"
             )
         };
-        assert!(count(&source(5), &[], release, POLL) >= count(&source(1), &[], release, POLL) + 4);
+        assert!(count(&source(5), &[], mode, POLL) >= count(&source(1), &[], mode, POLL) + 4);
         let (out, ok) = compile_and_run_gc_stress_all(&source(1));
         assert!(ok, "{out}");
         assert_eq!(out, "7\n");
@@ -533,7 +538,6 @@ fn main() {
 
 #[test]
 fn leaf_method_and_call_counts_scale_without_runtime_overhead() {
-    use super::support::compile_and_collect_panic_events_mode as relocations;
     for n in [1, 8, 64] {
         let methods: String = (0..n).map(|i| format!("pub fn m{i}(self, k: i64) -> i64 {{ if k > 0 {{ return self.n * k; }} return self.n; }}\n")).collect();
         let calls: String = (0..n)
@@ -542,11 +546,12 @@ fn leaf_method_and_call_counts_scale_without_runtime_overhead() {
         let source = format!(
             "class C {{ pub n: i64; {methods} }} fn main() {{ let c = new C(2); let mut sum = 0; {calls} println(sum); }}"
         );
-        let names = relocations(&source, &[], true);
-        let counts = [ROOT, POLL, PANIC_DEPTH]
-            .map(|symbol| names.iter().filter(|name| name.as_str() == symbol).count());
+        // `self.n * k` can overflow, so only the unchecked build has leaves.
+        let counts = [ROOT, POLL, PANIC_DEPTH].map(|symbol| count(&source, &[], UNCHECKED, symbol));
         // Call-site roots share reused entry slots, so the
         // root count does not grow with the number of calls.
         assert_eq!(counts, [3, 1, 0], "methods/calls={n}");
+        let checked = [ROOT, POLL, PANIC_DEPTH].map(|symbol| count(&source, &[], RELEASE, symbol));
+        assert!(checked[2] > 0, "methods/calls={n}: {checked:?}");
     }
 }

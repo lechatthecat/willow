@@ -1,8 +1,10 @@
 //! Panic-effect analysis — conservative may-panic analysis and fast-path coverage.
 
 use super::support::{
-    TestProject, compile_and_collect_panic_events, compile_and_collect_panic_events_all,
-    compile_and_collect_panic_events_mode, compile_and_run_release, compile_and_run_with_env,
+    CompileWithEnv, TestProject, compile_and_collect_panic_events,
+    compile_and_collect_panic_events_all, compile_and_collect_panic_events_mode,
+    compile_and_collect_panic_events_with_overflow, compile_and_run_release,
+    compile_and_run_with_env, compile_release_unchecked_with_compiler_env,
     compile_release_with_compiler_env, compile_with_compiler_env,
 };
 
@@ -53,9 +55,9 @@ fn panic_snapshots_reduce_three_surviving_straight_line_reads() {
 
 #[test]
 fn panic_snapshots_do_not_add_reads_to_pure_calls() {
-    // Pure only in release: debug overflow checks make `fib` may-panic.
-    //
-    let targets = compile_and_collect_panic_events_mode(PURE_RECURSION, &[], true);
+    // Pure only with overflow checks off: checked `+`/`-` make `fib` may-panic.
+    let targets =
+        compile_and_collect_panic_events_with_overflow(PURE_RECURSION, &[], true, Some(false));
     assert!(!has_target(&targets, "inline_panic_depth"));
     let targets = compile_and_collect_panic_events_mode(PURE_RECURSION, &[], false);
     assert!(has_target(&targets, "inline_panic_depth"));
@@ -241,19 +243,20 @@ fn has_target(targets: &[String], name: &str) -> bool {
 
 #[test]
 fn pe_01_pure_recursive_function_is_reported_no_panic() {
-    // Release: `i64` arithmetic has no overflow check, so `fib` is pure.
-    let (ok, stderr) =
-        compile_release_with_compiler_env(PURE_RECURSION, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+    // With overflow checks off, `i64` arithmetic cannot panic, so `fib` is pure.
+    let log = [("WILLOW_PANIC_EFFECTS_LOG", "1")];
+    let (ok, stderr) = compile_release_unchecked_with_compiler_env(PURE_RECURSION, &log);
     assert!(ok, "{stderr}");
     assert!(stderr.contains("[panic-effects] fib: no-panic"), "{stderr}");
-    // Debug: checked `+`/`-` can raise an overflow panic.
-    let (ok, stderr) =
-        compile_with_compiler_env(PURE_RECURSION, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
-    assert!(ok, "{stderr}");
-    assert!(
-        stderr.contains("[panic-effects] fib: may-panic"),
-        "{stderr}"
-    );
+    // Checked `+`/`-` can raise an overflow panic in every build mode.
+    for compile in [compile_with_compiler_env, compile_release_with_compiler_env] {
+        let (ok, stderr) = compile(PURE_RECURSION, &log);
+        assert!(ok, "{stderr}");
+        assert!(
+            stderr.contains("[panic-effects] fib: may-panic"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -276,7 +279,8 @@ fn main() {}
 
 #[test]
 fn pe_03_proven_pure_call_graph_emits_no_panic_depth_relocation() {
-    let targets = compile_and_collect_panic_events_mode(PURE_RECURSION, &[], true);
+    let targets =
+        compile_and_collect_panic_events_with_overflow(PURE_RECURSION, &[], true, Some(false));
     assert!(!has_target(&targets, "inline_panic_depth"), "{targets:?}");
     // Task-aware synchronous cancellation restores GC roots independently of
     // panic propagation. Its root-depth relocation does not make this pure
@@ -443,7 +447,7 @@ fn pe_08_safe_static_method_omits_its_call_check() {
 class Math { pub static fn twice(n: i64) -> i64 { return n * 2; } }
 fn main() { println(Math::twice(21)); }
 "#;
-    let targets = compile_and_collect_panic_events_mode(source, &[], true);
+    let targets = compile_and_collect_panic_events_with_overflow(source, &[], true, Some(false));
     assert!(!has_target(&targets, "inline_panic_depth"), "{targets:?}");
 }
 
@@ -569,7 +573,8 @@ fn pe_15_cross_module_pure_summary_reaches_entry_call_site() {
             ),
         ],
     );
-    let compile = project.compile_release_with_env("main.wi", &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+    let compile =
+        project.compile_release_unchecked_with_env("main.wi", &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
     let stderr = String::from_utf8_lossy(&compile.stderr);
     assert!(compile.status.success(), "{stderr}");
     assert!(
@@ -596,7 +601,8 @@ fn pe_16_cross_module_static_method_alias_carries_no_panic_summary() {
             ),
         ],
     );
-    let compile = project.compile_release_with_env("main.wi", &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+    let compile =
+        project.compile_release_unchecked_with_env("main.wi", &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
     let stderr = String::from_utf8_lossy(&compile.stderr);
     assert!(compile.status.success(), "{stderr}");
     assert!(
@@ -763,8 +769,10 @@ control <- clean\n\
 
 #[test]
 fn pe_25_walk_reaches_a_hazard_in_every_nested_expression_slot() {
-    let (ok, stderr) =
-        compile_release_with_compiler_env(SHARED_AST_WALK, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+    let (ok, stderr) = compile_release_unchecked_with_compiler_env(
+        SHARED_AST_WALK,
+        &[("WILLOW_PANIC_EFFECTS_LOG", "1")],
+    );
     assert!(ok, "{stderr}");
     for function in [
         "hidden_in_ternary",
@@ -881,7 +889,7 @@ fn main() {
 }
 "#;
     let (ok, stderr) =
-        compile_release_with_compiler_env(source, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+        compile_release_unchecked_with_compiler_env(source, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
     assert!(ok, "{stderr}");
     for function in [
         "in_while_body",
@@ -920,7 +928,7 @@ fn main() {
 }
 "#;
     let (ok, stderr) =
-        compile_release_with_compiler_env(source, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+        compile_release_unchecked_with_compiler_env(source, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
     assert!(ok, "{stderr}");
     assert!(
         stderr.contains("[panic-effects] defines_only: no-panic"),
@@ -1160,7 +1168,8 @@ fn main() { println(safe_wrapper()); }
             ),
         ],
     );
-    let compile = project.compile_release_with_env("main.wi", &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+    let compile =
+        project.compile_release_unchecked_with_env("main.wi", &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
     let stderr = String::from_utf8_lossy(&compile.stderr);
     assert!(compile.status.success(), "{stderr}");
     assert!(
@@ -1191,8 +1200,10 @@ fn nested() {{
 fn main() {{ nested(); println(1); }}
 "#
         );
-        let (ok, stderr) =
-            compile_release_with_compiler_env(&source, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+        let (ok, stderr) = compile_release_unchecked_with_compiler_env(
+            &source,
+            &[("WILLOW_PANIC_EFFECTS_LOG", "1")],
+        );
         assert!(ok, "{stderr}");
         // Both nested identities have checked bodies: the outer reaches the
         // inner's actual bound. Constructing them does not execute either.
@@ -1226,7 +1237,7 @@ fn main() {
 }
 "#;
     let (ok, stderr) =
-        compile_release_with_compiler_env(source, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+        compile_release_unchecked_with_compiler_env(source, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
     assert!(ok, "{stderr}");
     assert!(
         stderr.contains("[panic-effects] $lambda.0: may-panic"),
@@ -1401,12 +1412,13 @@ fn main() {
 }
 "#;
     let env = [("WILLOW_PANIC_EFFECTS_LOG", "1")];
-    for release in [false, true] {
-        let (ok, stderr) = if release {
-            compile_release_with_compiler_env(source, &env)
-        } else {
-            compile_with_compiler_env(source, &env)
-        };
+    let modes: [(CompileWithEnv, bool); 3] = [
+        (compile_with_compiler_env, false),
+        (compile_release_with_compiler_env, false),
+        (compile_release_unchecked_with_compiler_env, true),
+    ];
+    for (compile, unchecked) in modes {
+        let (ok, stderr) = compile(source, &env);
         assert!(ok, "{stderr}");
         let fact = |name: &str| {
             stderr
@@ -1430,13 +1442,13 @@ fn main() {
             ("ivar", true),
             ("gi", true),
             ("$lambda.1", true),
-            // Literal exponents only multiply, which release wraps.
-            ("ilit", !release),
+            // Literal exponents only multiply, which wraps with checks off.
+            ("ilit", !unchecked),
             ("ione", false),
             ("izero", false),
         ] {
             let expected = if panics { "may-panic" } else { "no-panic" };
-            assert_eq!(fact(function), expected, "{function} release={release}");
+            assert_eq!(fact(function), expected, "{function} unchecked={unchecked}");
         }
     }
     let (stdout, ok) = compile_and_run_release(source);

@@ -692,9 +692,22 @@ fn rfs_31_debug_info_keeps_release_semantics() {
     for source in [SYNC_ARRAY_LOOP, SYNC_MAP_LOOP, SYNC_CALLS] {
         assert_eq!(run_flags(source, DEBUG_INFO), run_mode(source, true));
     }
-    // Release arithmetic wraps; debug info adds no overflow check.
-    let wrap = "fn main() { let mut x = 9223372036854775807; x = x + 1; println(x < 0); }\n";
-    assert_eq!(run_flags(wrap, DEBUG_INFO), run_mode(wrap, true));
+    // Debug info changes neither overflow policy: the default checks in both,
+    // and `--overflow-checks=false` wraps in both.
+    let overflow = "fn main() { let mut x = 9223372036854775807; x = x + 1; println(x < 0); }\n";
+    for (out, ok) in [run_flags(overflow, DEBUG_INFO), run_mode(overflow, true)] {
+        assert!(!ok, "{out}");
+        assert!(out.contains("integer overflow: `+`"), "{out}");
+    }
+    let unchecked = ["--release", "--debug-info", "--overflow-checks=false"];
+    assert_eq!(
+        run_flags(overflow, &unchecked),
+        run_flags(overflow, &["--release", "--overflow-checks=false"])
+    );
+    assert_eq!(
+        run_flags(overflow, &unchecked),
+        ("true\n".to_string(), true)
+    );
 }
 
 #[test]

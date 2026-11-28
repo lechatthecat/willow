@@ -3,8 +3,9 @@
 //! Integer exponentiation is a compiler primitive, not a runtime call: a
 //! non-negative *literal* exponent unrolls into a multiplication chain and
 //! everything else becomes a bounded exponentiation-by-squaring loop. Overflow
-//! follows an ordinary Willow `*`: release builds wrap modulo
-//! 2^64 and debug builds raise a recoverable `integer overflow: `**`` panic.
+//! follows an ordinary Willow `*`: checked builds (the default) raise a
+//! recoverable `integer overflow: `**`` panic and `--overflow-checks=false`
+//! wraps modulo 2^64.
 //!
 //! The debug check is exact. The schedule squares the accumulator only while
 //! exponent bits remain, so every square and every folded partial product is a
@@ -403,8 +404,8 @@ mod tests {
         assert_eq!(evaluate(&pow_unroll_steps(0), -3), 1);
     }
 
-    /// Perspective 8: in release builds overflow wraps modulo 2^64, exactly
-    /// like repeated `*` (debug builds check each step instead).
+    /// Perspective 8: with overflow checks off, overflow wraps modulo 2^64,
+    /// exactly like repeated `*` (checked builds check each step instead).
     #[test]
     fn pow_plan_08_overflow_wraps_like_multiplication() {
         let steps = pow_unroll_steps(21);

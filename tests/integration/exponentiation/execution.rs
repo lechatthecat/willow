@@ -174,9 +174,9 @@ fn main() {
 }
 "#;
 
-    // `pow(2, 64)` wraps to 0 only in release; debug builds panic on the
-    // overflow.
-    let (out, ok) = compile_and_run_release(SOURCE);
+    // `pow(2, 64)` wraps to 0 only with overflow checks off; checked builds
+    // (the default in both profiles) panic on the overflow.
+    let (out, ok) = compile_and_run_release_unchecked(SOURCE);
     assert!(ok, "{out}");
     assert_eq!(out, "1024\n243\n243\n0\n-8\n512\n-32\n1\n");
     let (out, ok) = compile_and_run_check_exit(SOURCE);

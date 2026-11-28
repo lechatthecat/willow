@@ -2,9 +2,9 @@
 //!
 //! Only pure scalar subtrees are replaced. Faulting arithmetic stays in the IR
 //! so runtime panic/recovery behavior and source locations remain intact. An
-//! overflowing `+ - * **` or negation is such a fault in debug builds and
-//! wraps in release builds; folding is build-mode
-//! independent, so it leaves both for the backend.
+//! overflowing `+ - * **` or negation is such a fault with overflow checks on
+//! (the default) and wraps with `--overflow-checks=false`; folding does not
+//! depend on that setting, so it leaves both for the backend.
 use crate::driver::OverflowChecks;
 mod devirtualize;
 mod recursive_inline;
@@ -341,8 +341,8 @@ pub(crate) fn eliminate_dead_values(
         .iter()
         .map(|local| (local.name.as_str(), local.id))
         .collect();
-    // Debug builds check integer `+ - * **` and negation for overflow, so a dead one still
-    // reports its fault. Release keeps a
+    // Checked builds test integer `+ - * **` and negation for overflow, so a dead one still
+    // reports its fault. An unchecked build keeps a
     // dead wrapping op only until Cranelift's own dead-code elimination.
     let pure = |value: &LirRvalue| {
         !value.has_overflow_check()
@@ -1404,7 +1404,7 @@ fn mid(a: i64, x: f64) -> f64 { println(d(a, a)); return f(x, x); }
     #[test]
     fn tail_recursion_removes_only_safe_tail_calls() {
         use super::super::lowered::LirRvalue;
-        // Release: debug overflow checks keep `fib` out of line.
+        // Overflow checks off: checked arithmetic would keep `fib` out of line.
         let program = lowered_with(
             r#"
 fn sum(n: i64, acc: i64) -> i64 { if n == 0 { return acc; } return sum(n - 1, acc + n); }
@@ -1436,7 +1436,7 @@ fn managed(n: i64, s: String) -> String { if n == 0 { return s; } return managed
     #[test]
     fn recursive_inlining_is_bounded_and_excludes_effects_faults_and_large_bodies() {
         use super::super::lowered::LirRvalue;
-        // Release: debug overflow checks make `small` a faulting body, covered by
+        // Overflow checks off: checked arithmetic makes `small` a faulting body, covered by
         // `debug_overflow_checks_keep_faulting_leaves_out_of_line`.
         let program = lowered_with(
             r#"
@@ -1729,7 +1729,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
     fn inlines_small_scalar_leaves_but_preserves_faulting_calls() {
         use super::super::lowered::LirRvalue;
         let source = "fn twice(x: i64) -> i64 { return x * 2; } fn divide(x: i64, y: i64) -> i64 { return x / y; } fn f(x: i64, y: i64) -> i64 { return twice(x) + divide(x, y); }";
-        // Debug overflow checks make `twice` faulting too.
+        // Overflow checks make `twice` faulting too.
         for (overflow_checks, expected) in [(false, &["divide"][..]), (true, &["twice", "divide"])]
         {
             let program = lowered_with(source, overflow_checks);
@@ -1760,9 +1760,9 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
 
     #[test]
     fn dce_removes_dead_scalar_dependency_chains() {
-        // DCE runs per function before the build mode is known, so a checked
-        // `i64` chain stays in both modes: debug must still report its
-        // overflow and release leaves the dead wrapping op to
+        // DCE runs per function before the overflow policy is known, so a
+        // checked `i64` chain stays either way: checked builds must still
+        // report its overflow and unchecked builds leave the dead wrapping op to
         // Cranelift's own dead-code elimination.
         for (source, kept) in [
             (

@@ -2557,7 +2557,7 @@ impl<N> HazardVisitor<'_, N> {
                     && !float_pow
                     && integer.is_none_or(|layout| layout.signed)
                     && pow_literal.is_none();
-                // Debug builds check integer `+ - *` for overflow and a shift
+                // Checked builds test integer `+ - *` for overflow and a shift
                 // amount outside `0..64` unless it is an in-range literal.
                 let checked = matches!(expr.op, BinOp::Add | BinOp::Sub | BinOp::Mul)
                     && !matches!(ty, Some(Type::F64))
@@ -2583,7 +2583,7 @@ impl<N> HazardVisitor<'_, N> {
                     );
                 }
             }
-            // Debug builds check integer negation of `i64::MIN`; a negated
+            // Checked builds test integer negation of `i64::MIN`; a negated
             // literal is at least `-i64::MAX` and cannot overflow.
             Expr::Unary(unary)
                 if unary.op == UnaryOp::Neg

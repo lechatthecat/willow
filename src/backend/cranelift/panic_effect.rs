@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(effects.get("odd"), Some(&false));
     }
 
-    // Standalone analysis assumes debug overflow checks.
+    // Standalone analysis assumes overflow checks are on.
     #[test]
     fn checked_integer_arithmetic_is_may_panic() {
         let effects = analyze(

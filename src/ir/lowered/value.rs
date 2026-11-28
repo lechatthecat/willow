@@ -427,11 +427,12 @@ pub enum LirRvalue {
     },
 }
 
-/// Integer operators that debug builds check for signed overflow. Release builds wrap them;
+/// Integer operators checked for signed overflow by default. With
+/// `--overflow-checks=false` they wrap;
 /// `**` additionally keeps its
 /// negative-exponent guard in both modes. A shift checks its amount against
 /// `0..64`, so a literal amount in range needs no check;
-/// release builds mask the amount to its low six bits.
+/// with checks off the amount is masked to its low six bits.
 pub fn is_overflow_checked_binary(op: &BinOp, rhs: &LirOperand, operand_ty: &Type) -> bool {
     operand_ty.integer_layout().is_some()
         && match op {
@@ -470,7 +471,7 @@ impl LirRvalue {
         enabled && self.has_overflow_check()
     }
 
-    /// Whether debug overflow checks give this operation a fault path.
+    /// Whether overflow checks give this operation a fault path.
     pub fn has_overflow_check(&self) -> bool {
         match self {
             Self::Binary {

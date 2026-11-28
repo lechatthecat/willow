@@ -48,7 +48,16 @@ def build(languages: tuple[str, ...] = DEFAULT_LANGUAGES) -> None:
         subprocess.run(["cargo", "build", "--release", "--bin", "willow"], cwd=ROOT, check=True)
         for source in (SUITE / "willow").glob("*.wi"):
             subprocess.run(
-                [str(WILLOWC), "build", str(source), "-o", str(BUILD / source.stem), "--release"],
+                # Go and Java do not check integer overflow either.
+                [
+                    str(WILLOWC),
+                    "build",
+                    str(source),
+                    "-o",
+                    str(BUILD / source.stem),
+                    "--release",
+                    "--overflow-checks=false",
+                ],
                 cwd=ROOT,
                 check=True,
             )

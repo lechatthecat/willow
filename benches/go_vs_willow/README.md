@@ -11,7 +11,9 @@ python3 benches/go_vs_willow/compare.py run \
   --baseline benches/go_vs_willow/MEASUREMENT_2026-10-25.jsonl
 ```
 
-`compare.py run` builds the release compiler and the Go/Java benchmark programs,
+`compare.py run` builds the release compiler and the Go/Java benchmark programs
+(Willow programs with `--release --overflow-checks=false`, since Go and Java
+don't check integer overflow),
 runs `run_sync.py` (all cases) and `run.py` (the seven standard scheduler cases
 and the integrated `server_sim` case at three connection counts)
 for the selected languages, writes `MEASUREMENT_<label>.jsonl` with every trial

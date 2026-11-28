@@ -258,11 +258,12 @@ remain `i64`.
 - `integer.wrapping_to_u8()` keeps the low eight bits (`-1` becomes 255).
 - `integer.checked_to_u8()` returns `Option<u8>`; values below 0 or above 255
   produce `None` in either build mode.
-- `+`, `-`, `*`, `**`, and unary `-` panic recoverably on overflow in debug,
-  and wrap modulo 256 in release. Division/remainder by zero panic in both.
-- Comparisons and `>>` are unsigned. Shift amounts have type `u8`: debug
-  requires 0 through 7; release masks to the low three bits. Left shifts
-  discard high bits in both modes. `&`, `|`, `^`, and `!` operate on eight bits.
+- `+`, `-`, `*`, `**`, and unary `-` panic recoverably on overflow, and wrap
+  modulo 256 with `--overflow-checks=false`. Division/remainder by zero always
+  panic.
+- Comparisons and `>>` are unsigned. Shift amounts have type `u8`: checked
+  builds require 0 through 7; with checks off they mask to the low three bits.
+  Left shifts discard high bits in every mode. `&`, `|`, `^`, and `!` operate on eight bits.
 - `wrapping_add/sub/mul/neg` return `u8`; `checked_add/sub/mul/neg` return
   `Option<u8>`. Their behavior is independent of the build mode.
 
@@ -271,19 +272,19 @@ the existing storage-slot representation.
 
 [Integer overflow](integer_overflow.wi) shows the `i64` overflow policy:
 
-- Debug builds (the default `willow build`) check `+`, `-`, `*`, `**` and
+- Debug and release builds check `+`, `-`, `*`, `**` and
   prefix `-` on `i64`. On overflow they raise the recoverable panic
   ``integer overflow: `<op>` `` (for negation, ``integer overflow: negation of
   `i64::MIN` ``) at the operator's `file:line:col`. `defer` and `recover()`
   can catch it, as they can a division by zero.
-- `willow build --release` does not check these operators: they wrap modulo
-  2^64 (two's complement).
+- With `--overflow-checks=false` these operators are not checked: they wrap
+  modulo 2^64 (two's complement).
 - Division and remainder by zero, and `i64::MIN / -1` and `i64::MIN % -1`,
   panic in every build.
 - Constant expressions fold only when the result fits. An overflowing constant
-  expression follows the same per-build rule at run time.
+  expression follows the same rule at run time.
 
-The explicit methods behave the same in both builds:
+The explicit methods behave the same with checks on or off:
 
 | Method | Result and semantics |
 | --- | --- |
@@ -478,9 +479,9 @@ never widen implicitly. `value.to_i32()` (and other integer destinations)
 is available when every source value fits; `checked_to_i32()` returns an
 `Option`, and `wrapping_to_i32()` keeps the low destination bits. These
 conversions share one implementation across widths. Ordinary arithmetic
-panics on overflow in debug and wraps in release; `wrapping_*` and `checked_*`
-methods retain their behavior in both modes. Division by zero and signed
-minimum divided or reduced modulo `-1` panic in both modes.
+panics on overflow and wraps with `--overflow-checks=false`; `wrapping_*` and
+`checked_*` methods keep their behavior either way. Division by zero and signed
+minimum divided or reduced modulo `-1` always panic.
 
 Character literals contain one Unicode scalar, for example `'猫'`, `'🌲'`,
 `'\n'`, or `'\u{10ffff}'`. Surrogates are invalid. Characters support

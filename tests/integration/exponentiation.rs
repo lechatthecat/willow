@@ -25,7 +25,8 @@
 //!   3  exponent 0 is 1 for every base, including 0 and negatives
 //!   4  exponent 1 returns the base unchanged
 //!   5  negative base parity (odd exponent negative, even exponent positive)
-//!   6  release overflow wraps modulo 2^64, exactly like `*` (debug panics)
+//!   6  with `--overflow-checks=false` overflow wraps modulo 2^64, exactly
+//!      like `*` (checked builds panic)
 //!   7  right associativity
 //!   8  precedence over `*`, `/`, `%`, `+`, `-`
 //!   9  binds tighter than prefix `-`
@@ -43,7 +44,7 @@
 //!  21  powers compose with recursion and loop accumulation
 //!  22  GC-managed values stay live across a power under allocation stress
 //!  23  `await` binds tighter than `**` inside an `async fn`
-//!  24  extreme bases (i64::MIN / i64::MAX) wrap instead of trapping
+//!  24  extreme bases (i64::MIN / i64::MAX) wrap when checks are off
 //!  25  the runtime ABI declares the panic raiser, and integer powers stay exact
 //!  26  the emitted object has no call relocation for an integer power
 //!

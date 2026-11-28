@@ -1,7 +1,8 @@
 //! End-to-end proof of path-sensitive field initialization.
 use super::support::{
-    TestProject, assert_compile_error_contains, compile_and_run, compile_and_run_gc_stress,
-    compile_and_run_release, compile_file_and_run, compile_release_with_compiler_env,
+    CompileWithEnv, TestProject, assert_compile_error_contains, compile_and_run,
+    compile_and_run_gc_stress, compile_and_run_release, compile_file_and_run,
+    compile_release_unchecked_with_compiler_env, compile_release_with_compiler_env,
     compile_temp_project_and_run, compile_temp_project_error_stderr, compile_with_compiler_env,
 };
 
@@ -251,10 +252,10 @@ fn main() {{ println(new C(new shapes::Base()).x); }}
 }
 
 /// E0842 is a language rule, so it must not depend on the build profile.
-/// Debug overflow checks make `n + 1` a recoverable panic. Release wraps it,
-/// but the checker reads the profile-independent checked-panic summary and
-/// rejects in both modes, including through a call chain and an import.
-/// Wrapping-only or literal-shift arithmetic is accepted in both modes.
+/// Overflow checks make `n + 1` a recoverable panic. `--overflow-checks=false`
+/// wraps it, but the checker reads the policy-independent checked-panic
+/// summary and rejects in every mode, including through a call chain and an
+/// import. Wrapping-only or literal-shift arithmetic is accepted in every mode.
 #[test]
 fn constructor_flow_checked_arithmetic_is_profile_independent() {
     let program = |helpers: &str, call: &str| {
@@ -281,14 +282,14 @@ fn main() {{ println(new C().x); }}
         program("fn grow(n: i64) -> i64 { return n << n; }", "grow(1)"),
     ];
     for source in &rejected {
-        for release in [false, true] {
-            let (ok, stderr) = if release {
-                compile_release_with_compiler_env(source, &[])
-            } else {
-                compile_with_compiler_env(source, &[])
-            };
-            assert!(!ok, "release={release} accepted:\n{source}");
-            assert!(stderr.contains("E0842"), "release={release}: {stderr}");
+        for (mode, compile) in [
+            ("debug", compile_with_compiler_env as CompileWithEnv),
+            ("release", compile_release_with_compiler_env),
+            ("unchecked", compile_release_unchecked_with_compiler_env),
+        ] {
+            let (ok, stderr) = compile(source, &[]);
+            assert!(!ok, "{mode} accepted:\n{source}");
+            assert!(stderr.contains("E0842"), "{mode}: {stderr}");
         }
     }
     let accepted = program("fn calm(n: i64) -> i64 { return n << 3; }", "calm(1)");

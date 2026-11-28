@@ -121,5 +121,8 @@ fn main() {
     assert_eq!(out, "integer overflow: `+`\n");
     let (out, ok) = compile_and_run_release(source);
     assert!(ok, "{out}");
+    assert_eq!(out, "integer overflow: `+`\n");
+    let (out, ok) = compile_and_run_release_unchecked(source);
+    assert!(ok, "{out}");
     assert_eq!(out, "-808\n");
 }

@@ -18,7 +18,7 @@ class Point {
     pub y: i64;
 }
 
-// Leaf: two field loads, a multiply-add (wrapping in release builds).
+// Leaf: two field loads, a multiply-add (wrapping with overflow checks off).
 fn dot(p: Point) -> fn(i64, i64) -> i64 {
     return |a, b| p.x * a + p.y * b;
 }

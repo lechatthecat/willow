@@ -12,7 +12,7 @@ pub enum BuildMode {
 #[derive(Debug, Clone)]
 pub struct TargetOptions {
     pub build_mode: BuildMode,
-    /// Override i64 arithmetic overflow checks; None uses the build-mode default.
+    /// Integer overflow checks; None means checked in every build mode.
     pub overflow_checks: Option<bool>,
     pub emit_debug_info: bool,
     pub emit_source_map: bool,
@@ -21,8 +21,8 @@ pub struct TargetOptions {
     pub cargo_target_dir: Option<PathBuf>,
 }
 
-/// Resolved at compile time. Shifts and other integer widths retain their
-/// build-mode policy; only i64 arithmetic accepts the explicit override.
+/// Resolved at compile time from one setting that covers i64 arithmetic,
+/// other integer widths and shifts alike.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OverflowChecks {
     pub(crate) i64_arithmetic: bool,
@@ -50,11 +50,7 @@ impl OverflowChecks {
 
 impl TargetOptions {
     pub(crate) fn resolved_overflow_checks(&self) -> OverflowChecks {
-        let default = self.build_mode == BuildMode::Debug;
-        OverflowChecks {
-            i64_arithmetic: self.overflow_checks.unwrap_or(default),
-            other: default,
-        }
+        self.overflow_checks.unwrap_or(true).into()
     }
 }
 
@@ -193,9 +189,9 @@ mod compiler_options_tests {
             for checks in [None, Some(true), Some(false)] {
                 options.target.overflow_checks = checks;
                 let resolved = options.target.resolved_overflow_checks();
-                let debug = options.target.build_mode == BuildMode::Debug;
-                assert_eq!(resolved.i64_arithmetic, checks.unwrap_or(debug));
-                assert_eq!(resolved.other, debug);
+                // Checks are on unless explicitly disabled, in every profile.
+                assert_eq!(resolved.i64_arithmetic, checks.unwrap_or(true));
+                assert_eq!(resolved.other, checks.unwrap_or(true));
                 // Unrelated environment resolution must preserve the explicit policy.
                 let resolved_env = options
                     .clone()

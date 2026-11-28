@@ -13,6 +13,8 @@ fn depth(n: i64) -> i64 {
 }
 "#;
 
+const UNCHECKED_RELEASE: &[&str] = &["--release", "--overflow-checks=false"];
+
 /// Keep a fixed stack budget instead of inferring bytes/frame from a crash.
 /// Windows' executable stack reserve is set with the MSVC image editor.
 fn compile_fixture(source: &str, flags: &[&str]) -> (String, String) {
@@ -109,6 +111,8 @@ fn enum_reduction_depth_sync_and_async_same_eight_mib_stack() {
     // Keep its plain-recursion control below that bound; the enum target is
     // 500k on every platform, using the same 8 MiB budget as its control.
     let plain_depth = if cfg!(windows) { 250000 } else { 500000 };
+    // Checked arithmetic keeps every recursive frame for its fault, so the
+    // frame-saving rewrites apply only with overflow checks off.
     for entry in ["fn", "async fn"] {
         let source = format!(
             r#"
@@ -122,7 +126,7 @@ import std::collections::Array;
     println(sum(c));
 }}"#
         );
-        let (path, binary) = compile_fixture(&source, &["--release"]);
+        let (path, binary) = compile_fixture(&source, UNCHECKED_RELEASE);
         let deep_output = format!("{plain_depth}\n500000\n");
         for (args, expected) in [(&[][..], "0\n0\n"), (&["deep"][..], deep_output.as_str())] {
             let output = run_fixture(&binary, args, &[]);
@@ -164,7 +168,7 @@ fn main() {{
     println(sum(deep));
 }}"#
     );
-    let (path, binary) = compile_fixture(&source, &["--release"]);
+    let (path, binary) = compile_fixture(&source, UNCHECKED_RELEASE);
     for stress in ["", "minor", "alloc", "relocate"] {
         let output = run_fixture(&binary, &[], &[("WILLOW_GC_STRESS", stress)]);
         assert!(output.status.success(), "{stress}: {output:?}");
@@ -180,7 +184,7 @@ fn main() {{
     // parameter is live. Use explicit scheduler stress and a one-step budget.
     let (path, binary) = compile_fixture(
         &source.replace("fn main()", "async fn main()"),
-        &["--release"],
+        UNCHECKED_RELEASE,
     );
     let output = run_fixture(
         &binary,
@@ -230,11 +234,12 @@ fn main() {{
         &["--debug"][..],
         &["--release", "--overflow-checks", "true"][..],
         &["--release"][..],
+        UNCHECKED_RELEASE,
     ] {
         let (path, binary) = compile_fixture(&source, flags);
         let output = run_fixture(&binary, &[], &[]);
         assert!(output.status.success(), "{flags:?}: {output:?}");
-        let first = if flags == ["--release"] {
+        let first = if flags == UNCHECKED_RELEASE {
             "-9223372036854775808"
         } else {
             "recovered"

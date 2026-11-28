@@ -4,7 +4,7 @@
 //! checked conversions; unsigned comparisons; add/sub/mul; div/rem; negation;
 //! bitwise/complement; shifts; power; compound assignment; recovery; wrapping
 //! methods; checked methods; closure capture; task/await; channel; display;
-//! debug/release parity; no_panic; proof bounds; AI type output; native I8 ABI.
+//! debug/release parity; unchecked wrap; no_panic; proof bounds; AI type output; native I8 ABI.
 use super::support::*;
 
 fn run(source: &str, release: bool) -> String {
@@ -13,6 +13,12 @@ fn run(source: &str, release: bool) -> String {
     } else {
         compile_and_run(source)
     };
+    assert!(ok, "{out}");
+    out
+}
+
+fn run_unchecked(source: &str) -> String {
+    let (out, ok) = compile_and_run_release_unchecked(source);
     assert!(ok, "{out}");
     out
 }
@@ -61,7 +67,7 @@ fn main() {
 }
 
 #[test]
-fn u8_scalar_overflow_recovery_and_release_wrap() {
+fn u8_scalar_overflow_recovery_and_unchecked_wrap() {
     let mut source = String::from(
         r#"
 fn add(a: u8, b: u8) -> u8 { return a + b; }
@@ -99,13 +105,19 @@ fn main() {
         source.push_str(" }\n");
     }
     source.push_str("println(\"end\"); }");
-    assert_eq!(run(&source, false), "panic\n".repeat(cases.len()) + "end\n");
+    // Checked in every build mode by default.
+    for release in [false, true] {
+        assert_eq!(
+            run(&source, release),
+            "panic\n".repeat(cases.len()) + "end\n"
+        );
+    }
     let expected = cases
         .iter()
         .map(|(_, value)| format!("{value}\n"))
         .collect::<String>()
         + "end\n";
-    assert_eq!(run(&source, true), expected);
+    assert_eq!(run_unchecked(&source), expected);
 }
 
 #[test]

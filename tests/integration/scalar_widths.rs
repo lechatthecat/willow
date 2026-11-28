@@ -8,7 +8,7 @@
 //! 23 generic identity; 24 class fields; 25 Option/Result; 26 packed arrays;
 //! 27 fixed arrays; 28 mutable references; 29 closures/function values;
 //! 30 tasks; 31 channels; 32 array growth/slice/freeze; 33 GC retention;
-//! 34 debug overflow/release wrap; 35 zero division; 36 signed division
+//! 34 checked overflow by default, wrap with checks off; 35 zero division; 36 signed division
 //! overflow; 37 runtime contracts; 38 effect contracts/proofs;
 //! 39 type query; 40 deterministic generated overflow-call counts.
 use super::support::*;
@@ -355,11 +355,11 @@ fn scalar_widths_async_select_scalar_transport() {
 }
 
 #[test]
-fn scalar_widths_debug_recovery_and_release_wrapping() {
+fn scalar_widths_checked_recovery_and_unchecked_wrapping() {
     let mut source = String::new();
     let mut main = String::from("fn main() {\n");
-    let mut debug = String::new();
-    let mut release = String::new();
+    let mut checked = String::new();
+    let mut unchecked = String::new();
     for &(ty, bits, signed) in NEW_INTEGERS {
         let (min, max) = bounds(bits, signed);
         for (name, expr) in [
@@ -410,19 +410,22 @@ fn scalar_widths_debug_recovery_and_release_wrapping() {
         }
         for (expr, value) in cases {
             writeln!(main,"if true {{ defer match recover() {{ Some(info) => println(\"panic\"), None => {{}} }} println({expr}); }}").unwrap();
-            debug.push_str("panic\n");
-            writeln!(release, "{value}").unwrap();
+            checked.push_str("panic\n");
+            writeln!(unchecked, "{value}").unwrap();
         }
         writeln!(main,"if true {{ defer match recover() {{ Some(info) => println(\"panic\"), None => {{}} }} let mut x: {ty} = {max}; x += 1; println(x); }}").unwrap();
-        debug.push_str("panic\n");
-        writeln!(release, "{min}").unwrap();
+        checked.push_str("panic\n");
+        writeln!(unchecked, "{min}").unwrap();
     }
     main.push_str("println(\"end\"); }");
-    debug.push_str("end\n");
-    release.push_str("end\n");
+    checked.push_str("end\n");
+    unchecked.push_str("end\n");
     source.push_str(&main);
-    assert_eq!(run(&source, false), debug);
-    assert_eq!(run(&source, true), release);
+    assert_eq!(run(&source, false), checked);
+    assert_eq!(run(&source, true), checked);
+    let (out, ok) = compile_and_run_release_unchecked(&source);
+    assert!(ok, "{out}");
+    assert_eq!(out, unchecked);
 }
 
 #[test]

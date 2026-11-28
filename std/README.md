@@ -53,7 +53,8 @@ Concurrency types (`Channel`, `Mutex`, `RwLock`, `TaskScope`,
 | `i64::abs(x)`, `i64::min(a, b)`, `i64::max(a, b)`, `i64::clamp(x, lo, hi)` | `i64` | |
 | `i64::parse(s)` | `Result<i64, ParseIntError>` | |
 
-Plain `+ - *` overflow panics in debug builds and wraps with `--release`.
+Plain `+ - *` overflow panics in every build mode. With
+`--overflow-checks=false` it wraps.
 
 ### `f64`
 
