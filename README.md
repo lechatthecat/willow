@@ -15,6 +15,42 @@ analysis to people and coding agents. Willow is not ready for production use.
 
 ## What the compiler checks
 
+Willow has two levels of checking:
+
+1. Checks that run on all code, with no annotations: what a task captures,
+   whether a lock body can wait (also inside the functions it calls), and
+   lock order.
+2. Contracts you add where you want them: `@effects(...)`,
+   `requires` / `ensures` and `@verified`.
+
+This program has no annotations and is still rejected:
+
+```willow
+fn audit(ch: Channel<i64>) {
+    let v = ch.recv();
+}
+
+async fn main() {
+    let balance = Mutex::new(100);
+    let ch = Channel<i64>::new();
+    lock balance as mut value {
+        audit(ch); // E2604
+        value = value + 5;
+    }
+}
+```
+
+```text
+error[E2604]: cannot call a waiting helper while holding a Willow lock
+ --> main.wi:9:9
+  |
+2 |     let v = ch.recv();
+  |                ---- `Channel.recv` causes this transitive effect
+...
+9 |         audit(ch); // E2604
+  |         ^^^^^ `audit` may suspend the task before returning
+```
+
 `willow check` and `willow build` reject programs that break these rules:
 
 | Check | Accepted code | Limits |
