@@ -239,7 +239,7 @@ fn resolution_changes(
     let bytes = fs::read(directory.join("Cargo.lock"))?;
     let _: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)?;
     anyhow::ensure!(
-        hash(&bytes) == resolution.cargo_lock_hash,
+        hash_source_bytes(&bytes) == resolution.cargo_lock_hash,
         "Cargo candidate lock changed"
     );
     let summary =
@@ -1083,7 +1083,8 @@ fn canonical_output_path(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn hash_source_bytes(bytes: &[u8]) -> String {
+/// SHA-256 of text with each CRLF read as LF (source files, `Cargo.lock`).
+pub(crate) fn hash_source_bytes(bytes: &[u8]) -> String {
     let mut digest = Sha256::new();
     let mut rest = bytes;
     // Feed each CRLF as LF without allocating a normalized copy.
@@ -1096,16 +1097,39 @@ fn hash_source_bytes(bytes: &[u8]) -> String {
     format!("{:x}", crate::hex::Hex(&digest.finalize()))
 }
 
+/// Hash of a text file with each CRLF read as LF, so a Windows checkout of a
+/// committed `Cargo.lock` keeps the fingerprint recorded in `project.lock`.
 fn hash_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 8192];
+    // A `\r` at the end of one read may pair with a `\n` in the next.
+    let mut pending_cr = false;
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
         }
-        digest.update(&buffer[..count]);
+        let mut rest = &buffer[..count];
+        if pending_cr {
+            if rest[0] != b'\n' {
+                digest.update(b"\r");
+            }
+            pending_cr = false;
+        }
+        while let Some(at) = rest.windows(2).position(|pair| pair == b"\r\n") {
+            digest.update(&rest[..at]);
+            digest.update(b"\n");
+            rest = &rest[at + 2..];
+        }
+        if let Some(head) = rest.strip_suffix(b"\r") {
+            pending_cr = true;
+            rest = head;
+        }
+        digest.update(rest);
+    }
+    if pending_cr {
+        digest.update(b"\r");
     }
     Ok(format!("{:x}", crate::hex::Hex(&digest.finalize())))
 }
@@ -1406,6 +1430,30 @@ mod tests {
             let bytes = vec![42; size];
             fs::write(&path, &bytes).unwrap();
             assert_eq!(hash_file(&path).unwrap(), hash(&bytes));
+        }
+        // CRLF reads as LF, including a pair split across two reads; a lone
+        // `\r` (mid-file, before a read boundary, or at the end) is kept.
+        for lf_at in [1, 8191, 8192, 8193] {
+            let mut lf = vec![b'a'; lf_at + 4];
+            lf[lf_at] = b'\n';
+            let mut crlf = lf[..lf_at].to_vec();
+            crlf.extend_from_slice(b"\r\n");
+            crlf.extend_from_slice(&lf[lf_at + 1..]);
+            fs::write(&path, &crlf).unwrap();
+            assert_eq!(hash_file(&path).unwrap(), hash(&lf), "{lf_at}");
+            let mut lone = lf.clone();
+            lone[lf_at] = b'\r';
+            fs::write(&path, &lone).unwrap();
+            assert_eq!(hash_file(&path).unwrap(), hash(&lone), "{lf_at}");
+        }
+        for lone in [&b"x\r"[..], b"\r", b"\r\r\n"] {
+            fs::write(&path, lone).unwrap();
+            let expected = if lone == b"\r\r\n" {
+                &b"\r\n"[..]
+            } else {
+                lone
+            };
+            assert_eq!(hash_file(&path).unwrap(), hash(expected));
         }
         fs::remove_file(path).unwrap();
     }
