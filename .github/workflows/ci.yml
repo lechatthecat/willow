@@ -20,9 +20,10 @@ jobs:
     name: ${{ matrix.os }} / ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     # Ubuntu runners spend ~73 min in the integration binary alone, and macOS
-    # and Windows runners vary by about 1.7x between runs. A full job can pass
-    # 180 min on a slow runner, so this limit only guards against hangs.
-    timeout-minutes: 300
+    # and Windows runners vary by about 1.7x between runs. A macos-15-intel job
+    # takes ~225 min on a normal runner and passed 300 min on a slow one, so
+    # this uses the hosted-runner maximum and only guards against hangs.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
