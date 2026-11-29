@@ -3514,13 +3514,10 @@ fn t9ha4_21_wake_between_snapshot_and_wait_is_not_lost() {
 
     let generation = current_wake_generation();
     assert!(try_wake_parked_task(id));
-    let parks_before = crate::runtime::current().parking.park_calls_for_test();
+    let parks_before = thread_park_calls_for_test();
     assert!(wait_for_wake_since(generation, Duration::from_secs(5)));
 
-    assert_eq!(
-        crate::runtime::current().parking.park_calls_for_test(),
-        parks_before
-    );
+    assert_eq!(thread_park_calls_for_test(), parks_before);
     reset_global_scheduler_for_test();
 }
 
@@ -3608,12 +3605,9 @@ fn t9ha4_24_cancelling_a_sleeper_clears_its_deadline_and_the_drive_terminates() 
         None,
         "cancellation must clear the deadline so the entry is stale"
     );
-    let parks_before = crate::runtime::current().parking.park_calls_for_test();
+    let parks_before = thread_park_calls_for_test();
     assert_eq!(willow_sched_run(), 0, "a cancelled task never completes");
-    assert_eq!(
-        crate::runtime::current().parking.park_calls_for_test(),
-        parks_before
-    );
+    assert_eq!(thread_park_calls_for_test(), parks_before);
     assert_eq!(willow_sched_task_state(id), -1);
     assert_eq!(global_timers().len(), 0);
     reset_global_scheduler_for_test();
@@ -3888,15 +3882,12 @@ fn deadline_01_empty_scheduler_returns_immediately() {
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
     reset_global_scheduler_for_test();
-    let parks_before = crate::runtime::current().parking.park_calls_for_test();
+    let parks_before = thread_park_calls_for_test();
     assert_eq!(
         willow_sched_run_until_deadline(willow_monotonic_millis() + 5_000),
         0
     );
-    assert_eq!(
-        crate::runtime::current().parking.park_calls_for_test(),
-        parks_before
-    );
+    assert_eq!(thread_park_calls_for_test(), parks_before);
     reset_global_scheduler_for_test();
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
     // or subsequent access relies on the discarded heap.
@@ -3967,12 +3958,9 @@ fn deadline_04_past_deadline_returns_promptly() {
     // SAFETY: The supplied callback matches this frame layout; the frame storage remains live
     // across scheduling and callback execution.
     unsafe { willow_sched_spawn(poll_long_sleep_then_ready, frame) };
-    let parks_before = crate::runtime::current().parking.park_calls_for_test();
+    let parks_before = thread_park_calls_for_test();
     willow_sched_run_until_deadline(willow_monotonic_millis() - 1);
-    assert_eq!(
-        crate::runtime::current().parking.park_calls_for_test(),
-        parks_before
-    );
+    assert_eq!(thread_park_calls_for_test(), parks_before);
     reset_global_scheduler_for_test();
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
     // or subsequent access relies on the discarded heap.
@@ -3994,12 +3982,9 @@ fn deadline_05_bounded_drive_leaves_no_scheduler_state_behind() {
         with_global(|sched| sched.next_timer_deadline()).is_none(),
         "a bounded drive must leave no timer behind"
     );
-    let parks_before = crate::runtime::current().parking.park_calls_for_test();
+    let parks_before = thread_park_calls_for_test();
     assert_eq!(willow_sched_run(), 0);
-    assert_eq!(
-        crate::runtime::current().parking.park_calls_for_test(),
-        parks_before
-    );
+    assert_eq!(thread_park_calls_for_test(), parks_before);
     reset_global_scheduler_for_test();
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
     // or subsequent access relies on the discarded heap.
@@ -5819,7 +5804,7 @@ fn idle_timer_wait_observes_work_published_after_empty_probe() {
     let task = with_global_for_test(RuntimeScheduler::spawn_parked_placeholder);
     let generation = current_wake_generation();
     assert!(try_wake_parked_task(task));
-    let parks_before = crate::runtime::current().parking.park_calls_for_test();
+    let parks_before = thread_park_calls_for_test();
     assert!(scheduler_idle_step(
         crate::runtime::current(),
         global_components(),
@@ -5829,10 +5814,7 @@ fn idle_timer_wait_observes_work_published_after_empty_probe() {
         None,
         generation
     ));
-    assert_eq!(
-        crate::runtime::current().parking.park_calls_for_test(),
-        parks_before
-    );
+    assert_eq!(thread_park_calls_for_test(), parks_before);
     assert!(global_run_queues().contains(task));
     reset_global_scheduler_for_test();
 }

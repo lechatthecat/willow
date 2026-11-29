@@ -3,9 +3,9 @@ use run_queues::*;
 #[path = "scheduler_parking.rs"]
 mod parking;
 pub(crate) use parking::Parking;
-#[cfg(test)]
-use parking::notify_all_idle_waiters;
 use parking::{current_wake_generation, wait_for_wake_since};
+#[cfg(test)]
+use parking::{notify_all_idle_waiters, thread_park_calls_for_test};
 mod task_api;
 pub use task_api::*;
 mod drive;

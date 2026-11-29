@@ -81,12 +81,9 @@ fn select_timed_idle_rechecks_newly_queued_work() {
     reset_global_scheduler_for_test();
     assert_eq!(willow_select_drive_is_quiescent(), 1);
     global_run_queues().push_global(73);
-    let before = crate::runtime::current().parking.park_calls_for_test();
+    let before = thread_park_calls_for_test();
     willow_select_wait_until(willow_monotonic_millis() + 60_000);
-    assert_eq!(
-        crate::runtime::current().parking.park_calls_for_test(),
-        before
-    );
+    assert_eq!(thread_park_calls_for_test(), before);
     assert_eq!(global_run_queues().pop_for_worker(0), Some(73));
 }
 
@@ -94,12 +91,9 @@ fn select_timed_idle_rechecks_newly_queued_work() {
 fn select_timed_idle_expired_deadline_never_parks() {
     let _runtime = crate::gc::isolated_runtime();
     reset_global_scheduler_for_test();
-    let before = crate::runtime::current().parking.park_calls_for_test();
+    let before = thread_park_calls_for_test();
     willow_select_wait_until(willow_monotonic_millis());
-    assert_eq!(
-        crate::runtime::current().parking.park_calls_for_test(),
-        before
-    );
+    assert_eq!(thread_park_calls_for_test(), before);
 }
 
 #[test]

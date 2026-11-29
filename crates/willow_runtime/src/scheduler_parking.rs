@@ -71,6 +71,19 @@ impl WaitList {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Parks by this thread alone. Idle workers of a pooled test runtime may
+    /// still park on the shared counter while a later test runs.
+    static THREAD_PARK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Idle-list parks made by the calling thread, for "the caller never waited" checks.
+#[cfg(test)]
+pub(super) fn thread_park_calls_for_test() -> usize {
+    THREAD_PARK_CALLS.with(std::cell::Cell::get)
+}
+
 #[derive(Debug, Default)]
 struct IdleWaiters {
     generation: AtomicU64,
@@ -186,7 +199,12 @@ impl IdleWaiters {
         let deadline = timeout.map(|duration| Instant::now() + duration);
         loop {
             #[cfg(test)]
-            self.park_calls.fetch_add(1, Ordering::Relaxed);
+            {
+                self.park_calls.fetch_add(1, Ordering::Relaxed);
+                if std::ptr::eq(self, &owner.parking.idle) {
+                    THREAD_PARK_CALLS.with(|calls| calls.set(calls.get() + 1));
+                }
+            }
             if let Some(deadline) = deadline {
                 std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
             } else {
