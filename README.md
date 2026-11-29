@@ -242,7 +242,7 @@ their source spelling, so parsing and writing `2` yields `2`. See the
 ## Integer overflow checks
 
 Integer arithmetic is checked in debug and release builds. Turn the checks off
-with `--overflow-checks=false`; arithmetic then wraps:
+with `--overflow-checks=false`:
 
 ```sh
 willow run example/integer_overflow.wi --release
@@ -256,8 +256,7 @@ willow run example/integer_overflow.wi --release --overflow-checks=false
 The setting covers `+`, `-`, `*`, `**`, unary `-`, `+=`, `-=` and `*=` on every
 integer width, and shift amounts outside the type's bit width, in every
 compiled module. A failed check raises a recoverable `integer overflow` panic
-with the source location and runs `defer`. With checks off, arithmetic wraps in
-two's complement and shift amounts are masked. `wrapping_*` and `checked_*`
+with the source location and runs `defer`. `wrapping_*` and `checked_*`
 methods, division, remainder and array bounds keep their own behavior. See the
 [example](example/integer_overflow.wi).
 
