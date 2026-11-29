@@ -26,13 +26,8 @@ impl Fixture {
         ));
         let root = temp.join("project with spaces");
         fs::create_dir_all(root.join("src")).unwrap();
-        // Reported paths are canonical (macOS /var -> /private/var), without
-        // the Windows `\\?\` verbatim prefix that Cargo `file://` URLs reject.
+        // Reported paths are canonical (macOS /var -> /private/var).
         let root = fs::canonicalize(root).unwrap();
-        let root = match root.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
-            Some(path) => PathBuf::from(path),
-            None => root,
-        };
         fs::create_dir_all(root.join("native/src")).unwrap();
         fs::write(root.join("project.toml"), "[project]\nname='r6'\nversion='0.1.0'\n[willow]\nmanifest-version=1\n[rust-dependencies]\nregex={path='native'}\n").unwrap();
         fs::write(

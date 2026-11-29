@@ -9,6 +9,14 @@ struct Fixture {
     temp: PathBuf,
     root: PathBuf,
 }
+/// `file://` URL of a local Git repository. Cargo rejects the Windows `\\?\`
+/// verbatim prefix that canonical fixture paths carry.
+fn file_url(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    format!("file://{}", path.replace('\\', "/"))
+}
+
 impl Fixture {
     fn new(name: &str) -> Self {
         let temp = std::env::temp_dir().join(format!(
@@ -18,13 +26,8 @@ impl Fixture {
         ));
         let root = temp.join("project with spaces");
         fs::create_dir_all(&root).unwrap();
-        // Reported paths are canonical (macOS /var -> /private/var), without
-        // the Windows `\\?\` verbatim prefix that Cargo `file://` URLs reject.
+        // Reported paths are canonical (macOS /var -> /private/var).
         let root = fs::canonicalize(root).unwrap();
-        let root = match root.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
-            Some(path) => PathBuf::from(path),
-            None => root,
-        };
         if name == "plain" {
             fs::write(
                 root.join("project.toml"),
@@ -640,7 +643,7 @@ fn git_rev_and_tag_add_build_remove() {
             .output()
             .unwrap();
         let rev = String::from_utf8(revision.stdout).unwrap();
-        let url = format!("file://{}", native.to_string_lossy().replace('\\', "/"));
+        let url = file_url(&native);
         let added = success(&f.run(&[
             "rust",
             "add",
@@ -999,7 +1002,7 @@ fn breaking_update_retains_moving_git_revision() {
         "initial",
     ]);
     let old_revision = git(&["rev-parse", "HEAD"]);
-    let url = format!("file://{}", native.to_string_lossy().replace('\\', "/"));
+    let url = file_url(&native);
     success(&f.run(&[
         "rust",
         "add",
