@@ -20,7 +20,7 @@ async fn main() {
     let rounds = benchmark_rounds();
     let ping_channel = Channel<i64>::with_capacity(1);
     let pong_channel = Channel<i64>::with_capacity(1);
-    let worker = pong(ping_channel, pong_channel, rounds);
+    let worker = spawn pong(ping_channel, pong_channel, rounds);
 
     println("START");
     let mut i = 0;

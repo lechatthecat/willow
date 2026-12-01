@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn tmig_01_join_on_a_task_reports_e0812() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn w() -> i64 { return 1; }\nfn main() { let v = w().join(); }",
+        "async fn w() -> i64 { return 1; }\nfn main() { let v = (spawn w()).join(); }",
         &[],
     );
     assert!(!ok);
@@ -20,7 +20,7 @@ fn tmig_01_join_on_a_task_reports_e0812() {
 #[test]
 fn tmig_02_join_in_a_select_case_reports_e0812() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn w() -> i64 { return 1; }\nasync fn main() { let h = w(); select { let v = h.join() => { println(v); } } }",
+        "async fn w() -> i64 { return 1; }\nasync fn main() { let h = spawn w(); select { let v = h.join() => { println(v); } } }",
         &[],
     );
     assert!(!ok);
@@ -32,7 +32,7 @@ fn tmig_02_join_in_a_select_case_reports_e0812() {
 #[test]
 fn bare_join_select_case_reports_e0812() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn w() -> i64 { return 1; } async fn main() { let h = w(); select { h.join() => { println(1); } } }",
+        "async fn w() -> i64 { return 1; } async fn main() { let h = spawn w(); select { h.join() => { println(1); } } }",
         &[],
     );
     assert!(!ok);
@@ -43,7 +43,7 @@ fn bare_join_select_case_reports_e0812() {
 #[test]
 fn tmig_03_try_join_on_a_task_reports_e0813() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn w() -> i64 { return 1; }\nfn main() { let value = w().try_join(); }",
+        "async fn w() -> i64 { return 1; }\nfn main() { let value = (spawn w()).try_join(); }",
         &[],
     );
     assert!(!ok);
@@ -67,7 +67,7 @@ fn tmig_04_try_join_on_a_join_handle_reports_e0813() {
 #[test]
 fn tmig_05_try_join_in_a_select_case_reports_e0813() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn w() -> i64 { return 1; }\nasync fn main() { let h = w(); select { let v = h.try_join() => { println(1); } } }",
+        "async fn w() -> i64 { return 1; }\nasync fn main() { let h = spawn w(); select { let v = h.try_join() => { println(1); } } }",
         &[],
     );
     assert!(!ok);
@@ -79,7 +79,7 @@ fn tmig_05_try_join_in_a_select_case_reports_e0813() {
 #[test]
 fn tmig_06_bare_try_join_select_case_reports_e0813() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn w() -> i64 { return 1; }\nasync fn main() { let h = w(); select { h.try_join() => { println(1); } } }",
+        "async fn w() -> i64 { return 1; }\nasync fn main() { let h = spawn w(); select { h.try_join() => { println(1); } } }",
         &[],
     );
     assert!(!ok);

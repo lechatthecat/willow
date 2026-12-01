@@ -76,7 +76,7 @@ fn deferred_await_reports_one_error_with_the_async_cleanup_help() {
         ),
         (
             "task variable",
-            "let t = bump(1); defer await t; println(1);",
+            "let t = spawn bump(1); defer await t; println(1);",
             AWAIT,
         ),
         (
@@ -130,7 +130,7 @@ fn awaited_calls_inside_a_deferred_block_report_the_suspension_once() {
             "awaited method",
             "let s = new Svc(1); defer { await s.stop(); }",
         ),
-        ("awaited task", "let t = bump(1); defer { await t; }"),
+        ("awaited task", "let t = spawn bump(1); defer { await t; }"),
         ("two awaits", "defer { await bump(1); await bump(2); }"),
         (
             "await in a nested branch",
@@ -163,11 +163,11 @@ fn deferred_select_reports_one_error() {
 #[test]
 fn unawaited_async_calls_keep_their_own_error() {
     for (name, body, covered) in [
-        ("direct call", "defer bump(4);", "bump"),
-        ("call in a block", "defer { bump(4); }", "bump"),
+        ("direct call", "defer spawn bump(4);", "bump"),
+        ("call in a block", "defer { spawn bump(4); }", "bump"),
         (
             "method in a block",
-            "let s = new Svc(1); defer { s.stop(); }",
+            "let s = new Svc(1); defer { spawn s.stop(); }",
             "stop",
         ),
     ] {
@@ -183,7 +183,7 @@ fn unawaited_async_calls_keep_their_own_error() {
 fn separate_mistakes_are_each_reported() {
     for (body, expected) in [
         (
-            "defer { await bump(1); bump(2); }",
+            "defer { await bump(1); spawn bump(2); }",
             vec![SUSPEND, ASYNC_CALL],
         ),
         (
@@ -191,7 +191,7 @@ fn separate_mistakes_are_each_reported() {
             vec![ASYNC_CALL, ASYNC_CALL],
         ),
         (
-            "let t = bump(0); defer await t; defer bump(1); println(0);",
+            "let t = spawn bump(0); defer await t; defer spawn bump(1); println(0);",
             vec![AWAIT, ASYNC_CALL],
         ),
     ] {
@@ -225,7 +225,7 @@ fn synchronous_cleanup_and_the_suggested_rewrite_are_accepted() {
         "defer tidy(1); println(0);",
         "defer { tidy(1); tidy(2); }",
         "println(await bump(1)); defer tidy(2);",
-        "let t = bump(1); defer tidy(0); println(await t);",
+        "let t = spawn bump(1); defer tidy(0); println(await t);",
     ] {
         let (_, errors) = in_async_main(body);
         assert!(errors.is_empty(), "{body}: {errors:?}");

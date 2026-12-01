@@ -119,11 +119,11 @@ async fn main() {
     let m = Mutex::new(0);
     let victim_entered = AtomicBool::new(false);
     let contender_entered = AtomicBool::new(false);
-    let stopped = victim(m, victim_entered, contender_entered);
+    let stopped = spawn victim(m, victim_entered, contender_entered);
     while !victim_entered.load() {
         await yield();
     }
-    let next = contender(m, contender_entered);
+    let next = spawn contender(m, contender_entered);
     stopped.cancel();
     match await stopped.result() {
         Ok(_) => println("unexpected completion"),
@@ -169,7 +169,7 @@ async fn main() {
     let m = Mutex::new(new Box(1));
     let read_done = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
-    let reader = read_then_stay_alive(m, read_done, stop);
+    let reader = spawn read_then_stay_alive(m, read_done, stop);
     while !read_done.load() {
         await yield();
     }
@@ -230,11 +230,11 @@ async fn main() {
     let started = AtomicBool::new(false);
     let proceed = Channel<i64>::new();
 
-    let owner = holder(m, holding, release);
+    let owner = spawn holder(m, holding, release);
     while !holding.load() {
         await yield();
     }
-    let stopped = contender(m, started, proceed);
+    let stopped = spawn contender(m, started, proceed);
     while !started.load() {
         await yield();
     }
@@ -572,7 +572,7 @@ async fn main() {
     ch.send(4);
     lock m as mut value {
         // Eager: a Task is created here, nothing waits here.
-        let pending = waiter(ch);
+        let _pending = spawn waiter(ch);
         value = value + 1;
     }
     println(1);
@@ -622,7 +622,7 @@ fn blocking(ch: Channel<i64>) -> i64 {
 }
 
 fn mixed(ch: Channel<i64>) -> i64 {
-    let pending = spawned(ch);
+    let _pending = spawn spawned(ch);
     return blocking(ch);
 }
 
@@ -883,7 +883,7 @@ async fn read(r: RwLock<i64>) -> i64 {
 }
 async fn main() {
     let r = RwLock::new(7);
-    let a = read(r); let b = read(r); let c = read(r); let d = read(r);
+    let a = spawn read(r); let b = spawn read(r); let c = spawn read(r); let d = spawn read(r);
     println(await a + await b + await c + await d);
 }
 "#,
@@ -919,9 +919,9 @@ async fn main() {
     let entered = AtomicI64::new(0);
     let progressed = AtomicI64::new(0);
     let ready = Channel<i64>::new();
-    let owner = hold(r, entered, progressed);
-    let waiter = wait_for_read(r, entered, ready);
-    let bystander = unrelated(ready, progressed);
+    let owner = spawn hold(r, entered, progressed);
+    let waiter = spawn wait_for_read(r, entered, ready);
+    let bystander = spawn unrelated(ready, progressed);
     await owner;
     await bystander;
     println(progressed.load());
@@ -1055,9 +1055,9 @@ async fn main() {
     let started = AtomicI64::new(0);
     let ready = Channel<i64>::new();
     let collected = AtomicBool::new(false);
-    let owner = hold(r, started, collected);
-    let waiter = wait_read(r, started, ready);
-    let collector = collect_when_held(ready, collected);
+    let owner = spawn hold(r, started, collected);
+    let waiter = spawn wait_read(r, started, ready);
+    let collector = spawn collect_when_held(ready, collected);
     await owner;
     await collector;
     println(await waiter);
@@ -1077,7 +1077,7 @@ async fn main() {
 #[test]
 fn async_reference_escape_reports_e1708() {
     let (ok, diagnostics) = compile_with_compiler_env(
-        "async fn read(x: &i64) -> i64 { return x; } async fn main() { let x = 1; let task = read(&x); }",
+        "async fn read(x: &i64) -> i64 { return x; } async fn main() { let x = 1; let _task = spawn read(&x); }",
         &[],
     );
     assert!(!ok, "escaping async borrow unexpectedly compiled");
@@ -1095,7 +1095,7 @@ fn imported_synchronous_reference_call_returns_independent_task() {
         &[
             (
                 "factory.wi",
-                "async fn other() -> i64 { return 42; } pub fn make(x: &i64) -> Task<i64> { return other(); }",
+                "async fn other() -> i64 { return 42; } pub fn make(x: &i64) -> Task<i64> { return spawn other(); }",
             ),
             (
                 "main.wi",
@@ -1119,7 +1119,7 @@ fn imported_asynchronous_reference_call_still_rejects_escape() {
             ),
             (
                 "main.wi",
-                "import factory; fn consume(task: Task<i64>) {} fn main() { let x = 1; let task = factory::make(&x); consume(task); }",
+                "import factory; fn consume(task: Task<i64>) {} fn main() { let x = 1; let task = spawn factory::make(&x); consume(task); }",
             ),
         ],
     );
@@ -1155,7 +1155,7 @@ fn lock_imported_callable_effects() {
             "free async",
             "pub async fn run(ch: Channel<i64>) { ch.recv(); }",
             "import worker;",
-            "let task = worker::run(ch);",
+            "let task = spawn worker::run(ch);",
             false,
         ),
         (
@@ -1183,7 +1183,7 @@ fn lock_imported_callable_effects() {
             "item async",
             "pub async fn run(ch: Channel<i64>) { ch.recv(); }",
             "import worker::run;",
-            "let task = run(ch);",
+            "let task = spawn run(ch);",
             false,
         ),
         (
@@ -1211,7 +1211,7 @@ fn lock_imported_callable_effects() {
             "method async",
             "pub class Runner { pub async fn run(self, ch: Channel<i64>) { ch.recv(); } }",
             "import worker;",
-            "let runner = new worker::Runner(); let task = runner.run(ch);",
+            "let runner = new worker::Runner(); let task = spawn runner.run(ch);",
             false,
         ),
         (
@@ -1223,7 +1223,7 @@ fn lock_imported_callable_effects() {
         ),
         (
             "sync spawn",
-            "async fn wait(ch: Channel<i64>) { ch.recv(); } pub fn run(ch: Channel<i64>) { let task = wait(ch); }",
+            "async fn wait(ch: Channel<i64>) { ch.recv(); } pub fn run(ch: Channel<i64>) { let _task = spawn wait(ch); }",
             "import worker;",
             "worker::run(ch);",
             false,
@@ -1238,7 +1238,7 @@ fn lock_imported_callable_effects() {
         (
             "local spawn wrapper",
             "pub async fn run(ch: Channel<i64>) { ch.recv(); }",
-            "import worker; fn wrapper(ch: Channel<i64>) { let task = worker::run(ch); }",
+            "import worker; fn wrapper(ch: Channel<i64>) { let task = spawn worker::run(ch); }",
             "wrapper(ch);",
             false,
         ),

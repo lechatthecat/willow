@@ -175,12 +175,12 @@ async fn worker(tag: i64) -> i64 {
 }
 
 async fn main() {
-    let a = worker(0);
-    let b = worker(1);
-    let c = worker(2);
-    let d = worker(3);
-    let e = worker(4);
-    let f = worker(5);
+    let a = spawn worker(0);
+    let b = spawn worker(1);
+    let c = spawn worker(2);
+    let d = spawn worker(3);
+    let e = spawn worker(4);
+    let f = spawn worker(5);
     let mut total = 0;
     total = total + await a;
     total = total + await b;
@@ -233,8 +233,8 @@ async fn spin(tag: i64) -> i64 {
 }
 
 async fn main() {
-    let first = spin(1);
-    let second = spin(2);
+    let first = spawn spin(1);
+    let second = spawn spin(2);
     println(await first + await second);
 }
 "#;
@@ -469,8 +469,8 @@ async fn serve(input: i64) -> i64 {
 }
 
 async fn main() {
-    let good = serve(21);
-    let bad = serve(-1);
+    let good = spawn serve(21);
+    let bad = spawn serve(-1);
     println(await good);
     println(await bad);
 }
@@ -632,7 +632,7 @@ async fn slow() -> i64 {
 }
 
 async fn main() {
-    let task = slow();
+    let task = spawn slow();
     await sleep(5);
     task.cancel();
     if true {
@@ -677,8 +677,8 @@ async fn recovering() -> i64 {
 }
 
 async fn main() {
-    let task = cleaned();
-    let peer = recovering();
+    let task = spawn cleaned();
+    let peer = spawn recovering();
     await sleep(10);
     task.cancel();
     println(await peer);
@@ -717,7 +717,7 @@ async fn producer(ch: Channel<i64>) {
 
 async fn main() {
     let ch = Channel<i64>::with_capacity(1);
-    let task = producer(ch);
+    let task = spawn producer(ch);
     let mut total = 0;
     let mut received = 0;
     while received < 3 {
@@ -904,8 +904,8 @@ async fn healthy() -> i64 {
 }
 
 async fn main() {
-    let bad = faulty();
-    let good = healthy();
+    let bad = spawn faulty();
+    let good = spawn healthy();
     println(await good);
     await bad;
     println("unreachable");

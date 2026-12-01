@@ -93,7 +93,7 @@ async fn main() {
     if env::arg(2).unwrap_or("") == "cancel" {
         let before = tls_drops();
         let waiting = Channel<bool>::new();
-        let server = serve(listener, cert, key, Some(waiting));
+        let server = spawn serve(listener, cert, key, Some(waiting));
         let client = (await net::connect_async(net::local_addr(listener).unwrap())).unwrap();
         select {
             let ready = waiting.recv() => {}
@@ -112,9 +112,9 @@ async fn main() {
         println(eof.len() == 0);
         return;
     }
-    let server = serve(listener, cert, key, None);
+    let server = spawn serve(listener, cert, key, None);
     let mode = env::arg(2).unwrap_or("");
-    let client = request(net::local_addr(listener).unwrap(), cert, mode);
+    let client = spawn request(net::local_addr(listener).unwrap(), cert, mode);
     if mode != "" {
         println((await client).is_err());
         println((await server).is_err());

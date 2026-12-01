@@ -737,13 +737,19 @@ impl Parser {
             .with_label(Label::primary(name_span, "`fn init` is not a method"))
             .with_help("choose a different method name; constructors are class-only `init(self, ...)` declarations"));
         }
-        let (has_self, params) = self.parse_method_params(false).await?;
+        let (has_self, mut params) = self.parse_method_params(false).await?;
 
-        let return_type = if self.eat(TokenKind::Arrow) {
+        let mut return_type = if self.eat(TokenKind::Arrow) {
             self.parse_type_cont().await?
         } else {
             Type::Void
         };
+        // `-> Task<T>` is how an interface declares an async method: an
+        // `async fn` implements it, so its function values carry the same
+        // shareable contract as that async signature.
+        if matches!(&return_type, Type::Generic(name, _) if name == "Task") {
+            sync_callable_signature(&mut params, &mut return_type);
+        }
 
         // A method with a body (`{ ... }`) is a DEFAULT method;
         // a method ending in `;` is signature-only (required). A default method

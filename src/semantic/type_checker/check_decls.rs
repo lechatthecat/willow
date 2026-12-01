@@ -207,6 +207,7 @@ impl TypeChecker {
             );
         }
         self.check_block(body);
+        self.warn_unused_spawned_tasks(body);
         self.check_all_paths_return(
             body,
             &self.local.current_return_type.clone(),
@@ -376,6 +377,7 @@ impl TypeChecker {
         // `return <value>` is reported as E0841 by the Stmt::Return check while
         // `in_constructor` is set.
         self.check_block(&ctor.body);
+        self.warn_unused_spawned_tasks(&ctor.body);
 
         // E0842: every successful exit must initialize every instance field;
         // E0852/E0853: no use of `self` may observe an unassigned part.
@@ -1478,7 +1480,7 @@ impl TypeChecker {
                     .params
                     .iter()
                     .zip(&req.params)
-                    .all(|(a, b)| self.same_type_identity(b, a))
+                    .all(|(a, b)| self.same_param_contract(b, a))
                 && method.param_infos.len() == req.param_infos.len()
                 && method
                     .param_infos
@@ -1929,6 +1931,7 @@ impl TypeChecker {
         }
 
         self.check_block(&m.body);
+        self.warn_unused_spawned_tasks(&m.body);
         self.check_all_paths_return(
             &m.body,
             &return_type,
@@ -2047,6 +2050,7 @@ impl TypeChecker {
             )),
         );
         self.check_block(&f.body);
+        self.warn_unused_spawned_tasks(&f.body);
         self.local.sending_body = previous_sending;
         // Entry-point status comes from WHICH PROGRAM this is, never from the
         // name: a module's `main` is called and compiled like any other
@@ -2058,7 +2062,9 @@ impl TypeChecker {
         };
         self.check_all_paths_return(&f.body, &return_type, f.span, site);
         let locals = self.local.async_local_types.split_off(async_locals_before);
-        if f.is_async() {
+        // A compiler-generated join only holds `Task<T>` handles, and every
+        // task result type already passed this check at its own async fn.
+        if f.is_async() && !crate::parser::joins::is_join(&f.name) {
             self.check_async_task_send(
                 f.span,
                 &f.body,

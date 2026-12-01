@@ -5,12 +5,13 @@
 //! state.
 
 use crate::ir::ir_variants;
-use crate::ir::lowered::{LirDeferId, LirFunction, LirInst, LirLocalId};
+use crate::ir::lowered::{LirDeferId, LirFunction, LirInst, LirLocalId, SuspendOp, Terminator};
 use crate::parser::ast::Modifiers;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 use anyhow::Result;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, condcodes::IntCC, types};
+use cranelift_frontend::Switch;
 use cranelift_module::Module;
 use willow_abi::runtime_symbols::names as rt;
 
@@ -50,11 +51,59 @@ struct CoopPollBody<'a> {
     lir_defer_offsets: HashMap<LirDeferId, i32>,
     lir_send_offsets: HashMap<LirLocalId, i32>,
     cleanup: Option<(&'a LirFunction, bool)>,
+    /// Locals whose call starts a direct-await callee, computed once per body.
+    direct_await_calls: std::rc::Rc<HashSet<LirLocalId>>,
     boundary: Option<(
         LirLocalId,
         &'a crate::ir::lowered::LirRvalue,
         crate::diagnostics::Span,
     )>,
+}
+
+/// Locals that receive the callee frame of a direct `await f(..)`: the awaited
+/// task locals plus the `Compute` temporaries copied into them. One pass over
+/// the body, shared by the poll function and its boundary callbacks.
+fn direct_await_call_locals(lir: &LirFunction) -> HashSet<LirLocalId> {
+    use crate::ir::lowered::LirOperand;
+    let mut calls: HashSet<LirLocalId> = lir
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
+            Terminator::Suspend {
+                operation:
+                    SuspendOp::AwaitTask {
+                        task,
+                        drive: Some(_),
+                        ..
+                    },
+                ..
+            } => Some(*task),
+            _ => None,
+        })
+        .collect();
+    if calls.is_empty() {
+        return calls;
+    }
+    let sources: Vec<LirLocalId> = lir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter_map(|inst| match inst {
+            LirInst::Let {
+                local,
+                value: LirOperand::Local(source),
+                ..
+            }
+            | LirInst::Assign {
+                local,
+                value: LirOperand::Local(source),
+                ..
+            } if calls.contains(local) => Some(*source),
+            _ => None,
+        })
+        .collect();
+    calls.extend(sources);
+    calls
 }
 
 /// Physical frame details the generated async-main driver shares with its poll
@@ -484,6 +533,7 @@ impl UnitCodegenContext<'_> {
             lir_offsets,
             &param_bindings,
             CoopPollBody {
+                direct_await_calls: std::rc::Rc::new(direct_await_call_locals(&lir)),
                 boundary: None,
                 cleanup: None,
                 current_class: None,
@@ -761,53 +811,76 @@ impl UnitCodegenContext<'_> {
         let poll_addr = builder
             .ins()
             .func_addr(reference_type(self.output.module.target_config()), poll_ref);
-        let spawn_fid = self.func_id(rt::willow_sched_spawn_cooperative);
-        let spawn_ref = self
-            .output
-            .module
-            .declare_func_in_func(spawn_fid, builder.func);
-        // Record the scheduler task id in slot 1 (TASK_ID) so an awaiter can
-        // willow_sched_await it.
-        let spawn_call = builder.ins().call(spawn_ref, &[poll_addr, frame]);
-        let task_id = builder.inst_results(spawn_call)[0];
-        builder
-            .ins()
-            .store(MemFlagsData::trusted(), task_id, frame, task_id_offset);
-        // No cleanup callback is needed for a task without deferred actions
-        // or lexical locks; cancellation must not allocate a native stack just
-        // to invoke an empty callback.
-        if lir
+        // Frame words of this function's direct-await sites. While one of
+        // them holds a nested frame stack, cancelling this frame must unwind
+        // that stack first, so such a function always gets a cleanup entry.
+        let direct_stacks: Vec<i32> = lir
             .blocks
             .iter()
-            .flat_map(|block| &block.instrs)
-            .any(|inst| {
-                matches!(
-                    inst,
-                    LirInst::Defer { .. } | LirInst::EnterDeferScope { lock: Some(_), .. }
-                )
+            .filter_map(|block| match &block.terminator {
+                Terminator::Suspend {
+                    operation:
+                        SuspendOp::AwaitTask {
+                            drive: Some(drive), ..
+                        },
+                    ..
+                } => Some(lir_offsets[drive]),
+                _ => None,
             })
-        {
-            // Attach the cancellation cleanup entry.
+            .collect();
+        // No cleanup callback is needed for a task without deferred actions,
+        // lexical locks or direct-await sites; cancellation must not allocate
+        // a native stack just to invoke an empty callback.
+        let has_cleanup = !direct_stacks.is_empty()
+            || lir
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instrs)
+                .any(|inst| {
+                    matches!(
+                        inst,
+                        LirInst::Defer { .. } | LirInst::EnterDeferScope { lock: Some(_), .. }
+                    )
+                });
+        let ptr = reference_type(self.output.module.target_config());
+        let cancel_addr = if has_cleanup {
             let cancel_ref = self
                 .output
                 .module
                 .declare_func_in_func(cancel_fid, builder.func);
-            let cancel_addr = builder.ins().func_addr(
-                reference_type(self.output.module.target_config()),
-                cancel_ref,
-            );
-            let native_cleanup = lir.blocks.iter().flat_map(|block| &block.instrs).any(|inst|
+            builder.ins().func_addr(ptr, cancel_ref)
+        } else {
+            builder.ins().iconst(ptr, 0)
+        };
+        // Only this frame's own cleanups decide here. Frames parked inside it
+        // through a direct await are counted by the runtime while they are on
+        // its nested stack, so a frame whose callee is not parked never pays
+        // for a native cleanup stack.
+        let native_cleanup = lir.blocks.iter().flat_map(|block| &block.instrs).any(|inst|
                 matches!(inst, LirInst::Defer { body, .. } if super::lir_gen::cleanup_needs_task_stack(&body.function)));
-            let needs_stack = builder.ins().iconst(types::I32, i64::from(native_cleanup));
-            let set_fid = self.func_id(rt::willow_sched_set_cancel_fn_cooperative);
-            let set_ref = self
-                .output
-                .module
-                .declare_func_in_func(set_fid, builder.func);
-            builder
-                .ins()
-                .call(set_ref, &[task_id, cancel_addr, needs_stack]);
-        }
+        let needs_stack = builder.ins().iconst(types::I32, i64::from(native_cleanup));
+        // The constructor's own address: a direct-await call site arms exactly
+        // this address, so only that call starts the frame inside the caller.
+        let this_ref = self
+            .output
+            .module
+            .declare_func_in_func(ctor_fid, builder.func);
+        let this_addr = builder.ins().func_addr(ptr, this_ref);
+        let start_fid = self.func_id(rt::willow_frame_start);
+        let start_ref = self
+            .output
+            .module
+            .declare_func_in_func(start_fid, builder.func);
+        // Record the scheduler task id in slot 1 (TASK_ID) so an awaiter can
+        // wait on it; a frame started nested has no task and records 0.
+        let start_call = builder.ins().call(
+            start_ref,
+            &[this_addr, poll_addr, frame, cancel_addr, needs_stack],
+        );
+        let task_id = builder.inst_results(start_call)[0];
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), task_id, frame, task_id_offset);
         builder.ins().return_(&[frame]);
         builder.finalize(self.output.module.target_config());
         self.define_with_diagnostics(ctor_fid, &mut ctx)?;
@@ -821,6 +894,7 @@ impl UnitCodegenContext<'_> {
             lir_offsets,
             &param_bindings,
             CoopPollBody {
+                direct_await_calls: std::rc::Rc::new(direct_await_call_locals(&lir)),
                 boundary: None,
                 cleanup: None,
                 current_class: method.map(|(class, _)| class),
@@ -832,7 +906,13 @@ impl UnitCodegenContext<'_> {
             },
         )?;
         let diagnostic_function = self.runtime_name(&f.name);
-        self.compile_async_cancel_fn(cancel_fid, &diagnostic_function, &sites, &lock_sites)?;
+        self.compile_async_cancel_fn(
+            cancel_fid,
+            &diagnostic_function,
+            &sites,
+            &lock_sites,
+            &direct_stacks,
+        )?;
         Ok(())
     }
 
@@ -1093,6 +1173,7 @@ impl UnitCodegenContext<'_> {
                                 lir_send_offsets: HashMap::new(),
                                 boundary: Some((*local, value, *span)),
                                 cleanup: None,
+                                direct_await_calls: body.direct_await_calls.clone(),
                             },
                         )?;
                     }
@@ -1158,6 +1239,7 @@ impl UnitCodegenContext<'_> {
                                 lir_send_offsets: HashMap::new(),
                                 boundary: None,
                                 cleanup: Some((&action.function, recovery)),
+                                direct_await_calls: Default::default(),
                             },
                         )?;
                     }
@@ -1241,6 +1323,7 @@ impl UnitCodegenContext<'_> {
             fg.suspension.cleanup_selector_offset = body.cleanup_selector;
             fg.suspension.lir_defer_offsets = body.lir_defer_offsets.clone();
             fg.suspension.lir_send_offsets = body.lir_send_offsets.clone();
+            fg.suspension.direct_await_tasks = body.direct_await_calls.clone();
             fg.locals.current_class = body.current_class;
             fg.roots.coop_shadow_roots = Some(CoopShadowRoots {
                 poll_counter: Some(poll_counter),
@@ -1303,23 +1386,60 @@ impl UnitCodegenContext<'_> {
         let state = builder
             .ins()
             .load(types::I64, MemFlagsData::new(), frame, 0i32);
-        for (k, suspend) in suspends.0.borrow().iter().enumerate() {
-            let want = builder.ins().iconst(types::I64, (k + 1) as i64);
-            let is_k = builder.ins().icmp(IntCC::Equal, state, want);
-            let restore = builder.create_block();
-            let next = builder.create_block();
-            builder.ins().brif(is_k, restore, &[], next, &[]);
-            builder.switch_to_block(restore);
-            let push_id = self.func_id(rt::willow_push_root);
-            let push_ref = self
-                .output
-                .module
-                .declare_func_in_func(push_id, builder.func);
-            let ptr_ty = reference_type(self.output.module.target_config());
-            for slot in &suspend.roots {
+        // Suspension points that share a root list share one restore block, so
+        // re-registration code is O(roots + suspensions), not their product:
+        // a poll function roots its GC temporaries at entry, so most points
+        // see the same list. `Switch` lowers the dense state range to jump
+        // tables: one indexed branch per resume instead of a compare chain.
+        let push_id = self.func_id(rt::willow_push_root);
+        let push_ref = self
+            .output
+            .module
+            .declare_func_in_func(push_id, builder.func);
+        let suspends = suspends.0.borrow();
+        let mut group_of = HashMap::<&[cranelift_codegen::ir::StackSlot], usize>::new();
+        type ResumeCases = Vec<(u128, cranelift_codegen::ir::Block)>;
+        let mut groups: Vec<(&[cranelift_codegen::ir::StackSlot], ResumeCases)> = Vec::new();
+        let mut posts = Vec::with_capacity(suspends.len());
+        for (k, suspend) in suspends.iter().enumerate() {
+            let post = builder.create_block();
+            posts.push(post);
+            let group = *group_of.entry(suspend.roots.as_slice()).or_insert_with(|| {
+                groups.push((suspend.roots.as_slice(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[group].1.push(((k + 1) as u128, post));
+        }
+        let group_blocks: Vec<_> = groups.iter().map(|_| builder.create_block()).collect();
+        let mut top = Switch::new();
+        for (group, (_, members)) in groups.iter().enumerate() {
+            for &(member, _) in members {
+                top.set_entry(member, group_blocks[group]);
+            }
+        }
+        top.emit(&mut builder, state, body_start);
+        for (group, (roots, members)) in groups.iter().enumerate() {
+            builder.switch_to_block(group_blocks[group]);
+            for slot in *roots {
                 let addr = builder.ins().stack_addr(ptr_ty, *slot, 0);
                 builder.ins().call(push_ref, &[addr]);
             }
+            if let [(_, post)] = members.as_slice() {
+                builder.ins().jump(*post, &[]);
+            } else {
+                // `state` selected this group, so it is one of its members.
+                let unreachable = builder.create_block();
+                let mut inner = Switch::new();
+                for &(member, post) in members {
+                    inner.set_entry(member, post);
+                }
+                inner.emit(&mut builder, state, unreachable);
+                builder.switch_to_block(unreachable);
+                builder.ins().trap(TrapCode::unwrap_user(1));
+            }
+        }
+        for (suspend, &post) in suspends.iter().zip(&posts) {
+            builder.switch_to_block(post);
             for (_, span) in &suspend.call_frames {
                 let name_data = *self
                     .output
@@ -1356,9 +1476,7 @@ impl UnitCodegenContext<'_> {
             builder
                 .ins()
                 .jump(suspend.reference_restore.unwrap_or(suspend.resume), &[]);
-            builder.switch_to_block(next);
         }
-        builder.ins().jump(body_start, &[]);
         builder.seal_all_blocks();
 
         builder.finalize(self.output.module.target_config());
@@ -1379,6 +1497,7 @@ impl UnitCodegenContext<'_> {
         diagnostic_function: &str,
         sites: &[AsyncDeferSite],
         lock_sites: &[AsyncLockSite],
+        direct_stacks: &[i32],
     ) -> Result<()> {
         let mut sig = self.output.module.make_signature();
         sig.params.push(AbiParam::new(reference_type(
@@ -1403,9 +1522,18 @@ impl UnitCodegenContext<'_> {
             // A single order is essential here. Running all defers before all
             // locks would execute an enclosing defer while an inner lock was
             // still held, unlike every normal exit path.
-            //
+
+            // Frames running inside this one through a direct await are
+            // innermost: unwind them before this frame's own defers and locks.
+            // At most one site holds a stack; the others are null words.
+            for &offset in direct_stacks {
+                let stack = fg.builder.ins().iadd_imm_s(frame, i64::from(offset));
+                fg.emit_void_runtime_call(rt::willow_frame_unwind, &[stack]);
+            }
             // Cleanup runs without a poll entry, which is where the task's name
             // is otherwise published; tag it so a cleanup panic names the task.
+            // Tagged after the nested unwind: each nested cleanup tags its own
+            // function, and this frame's defers must report under this name.
             if let Some((name_ptr, name_len)) = fg.emit_static_str_bytes(diagnostic_function) {
                 fg.emit_void_runtime_call(rt::willow_sched_tag_current_task, &[name_ptr, name_len]);
             }
@@ -1859,6 +1987,112 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder.ins().return_(&[pending]);
         self.record_coop_suspend(suspends, check);
         self.builder.switch_to_block(resume_b);
+    }
+
+    /// `await f(args)` without `spawn`: run the callee frame inside this task.
+    ///
+    /// `willow_frame_enter` answers 1 when the callee finished, -1 when the
+    /// callee was not started nested (it is a scheduler task: await it like
+    /// one), 4 when it panicked (the panic continues here), and otherwise the
+    /// poll code to return with the resume state set to a block that
+    /// continues through `willow_frame_resume`. Both runtime
+    /// entries keep the nested frame stack in the `drive_slot` word.
+    pub(super) fn emit_coop_direct_await(
+        &mut self,
+        awaited_slot: i32,
+        drive_slot: i32,
+        suspends: &mut CoopSuspendPoints,
+        frame: cranelift_codegen::ir::Value,
+    ) {
+        let ptr = reference_type(self.module.target_config());
+        let awaited = self
+            .builder
+            .ins()
+            .load(ptr, MemFlagsData::new(), frame, awaited_slot);
+        let stack = self.builder.ins().iadd_imm_s(frame, i64::from(drive_slot));
+        let entered =
+            self.emit_value_runtime_call(rt::willow_frame_enter, &[frame, stack, awaited]);
+        let done_b = self.builder.create_block();
+        let fallback_b = self.builder.create_block();
+        let not_done_b = self.builder.create_block();
+        let not_task_b = self.builder.create_block();
+        let panic_b = self.builder.create_block();
+        let suspend_b = self.builder.create_block();
+        self.builder.append_block_param(suspend_b, types::I32);
+        let ready = self.builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            entered,
+            willow_abi::RuntimePollResult::Ready as i64,
+        );
+        self.builder.ins().brif(ready, done_b, &[], not_done_b, &[]);
+        self.builder.switch_to_block(not_done_b);
+        let task = self.builder.ins().icmp_imm_s(IntCC::Equal, entered, -1);
+        self.builder
+            .ins()
+            .brif(task, fallback_b, &[], not_task_b, &[]);
+        self.builder.switch_to_block(not_task_b);
+        self.emit_direct_await_panic_branch(entered, panic_b, suspend_b);
+
+        // The callee was started as a scheduler task: await it as one.
+        self.builder.switch_to_block(fallback_b);
+        self.emit_coop_frame_await(awaited_slot, suspends, frame);
+        self.builder.ins().jump(done_b, &[]);
+
+        // Suspended inside the nested stack: return its poll code and resume
+        // by driving the stack again.
+        self.builder.switch_to_block(suspend_b);
+        let code = self.builder.block_params(suspend_b)[0];
+        let state = (suspends.len() + 1) as i64;
+        let st = self.builder.ins().iconst(types::I64, state);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), st, frame, 0i32);
+        self.emit_coop_unwind_poll_roots();
+        self.builder.ins().return_(&[code]);
+        let resume_b = self.builder.create_block();
+        self.record_coop_suspend(suspends, resume_b);
+        self.builder.switch_to_block(resume_b);
+        let stack = self.builder.ins().iadd_imm_s(frame, i64::from(drive_slot));
+        // The callee frame carries its own terminal status: a popped callee's
+        // panic is read back from it, wherever this resume runs.
+        let callee = self
+            .builder
+            .ins()
+            .load(ptr, MemFlagsData::new(), frame, awaited_slot);
+        let resumed = self.emit_value_runtime_call(rt::willow_frame_resume, &[stack, callee]);
+        let ready = self.builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            resumed,
+            willow_abi::RuntimePollResult::Ready as i64,
+        );
+        let not_ready_b = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(ready, done_b, &[], not_ready_b, &[]);
+        self.builder.switch_to_block(not_ready_b);
+        self.emit_direct_await_panic_branch(resumed, panic_b, suspend_b);
+
+        // The callee panicked and left its panic active: continue unwinding
+        // here, exactly as after a panicking synchronous call.
+        self.builder.switch_to_block(panic_b);
+        self.emit_sync_panic_unwind();
+        self.builder.switch_to_block(done_b);
+    }
+
+    fn emit_direct_await_panic_branch(
+        &mut self,
+        code: cranelift_codegen::ir::Value,
+        panic_b: cranelift_codegen::ir::Block,
+        suspend_b: cranelift_codegen::ir::Block,
+    ) {
+        let panicked = self.builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            code,
+            willow_abi::RuntimePollResult::Panicked as i64,
+        );
+        self.builder
+            .ins()
+            .brif(panicked, panic_b, &[], suspend_b, &[code.into()]);
     }
 
     /// Read a completed callee frame's RESULT slot. A CANCELLED callee has no
@@ -2859,5 +3093,46 @@ mod task_boundary_callback_tests {
     fn printing_emits_a_boundary_even_without_user_calls() {
         let (_, count, copies, bindings) = callback_work("async fn main() { println(1); }");
         assert_eq!((count, copies, bindings), (1, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod resume_dispatch_tests {
+    use super::super::emit_interface::tests::{
+        compile_fixture_with, runtime_relocations_in_symbol,
+    };
+    use willow_abi::runtime_symbols::names as rt;
+
+    /// Root re-registration calls in `main`'s poll function for `sites`
+    /// sequential awaits written as `form(i)`.
+    fn push_root_calls(form: &str, sites: usize) -> usize {
+        let mut source = String::from(
+            "async fn leaf(x: i64) -> i64 { await yield(); return x + 1; }\nasync fn main() {\n    let mut s = 0;\n",
+        );
+        for i in 0..sites {
+            source.push_str(&format!("    s += {form}({i});\n"));
+        }
+        source.push_str("    println(s);\n}\n");
+        let bytes = compile_fixture_with(&source, &crate::CompilerOptions::release());
+        runtime_relocations_in_symbol(&bytes, "willow_user_main$poll", rt::willow_push_root)
+    }
+
+    /// Every GC temporary of a poll function is rooted at entry, so suspension
+    /// points share one root list. Their restore code is shared too: push
+    /// calls grow linearly in the await count, never with its square.
+    #[test]
+    fn resume_root_restores_are_shared_across_suspension_points() {
+        for form in ["await leaf", "await spawn leaf"] {
+            let counts: Vec<_> = [8, 16, 32, 64]
+                .into_iter()
+                .map(|sites| push_root_calls(form, sites))
+                .collect();
+            let steps: Vec<_> = counts.windows(2).map(|w| w[1] - w[0]).collect();
+            // Doubling the sites doubles the step: an exactly linear count.
+            assert_eq!(steps[1], 2 * steps[0], "{form}: {counts:?}");
+            assert_eq!(steps[2], 2 * steps[1], "{form}: {counts:?}");
+            // One entry registration and one shared restore per temporary.
+            assert!(counts[3] <= 2 * 64 + 8, "{form}: {counts:?}");
+        }
     }
 }

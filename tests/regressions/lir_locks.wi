@@ -202,10 +202,10 @@ async fn main() {
     println(await take(counter, 100));      // false — value untouched
 
     // Four tasks on one mutex: every increment survives.
-    let t0 = bump_many(counter, 200);
-    let t1 = bump_many(counter, 200);
-    let t2 = bump_many(counter, 200);
-    let t3 = bump_many(counter, 200);
+    let t0 = spawn bump_many(counter, 200);
+    let t1 = spawn bump_many(counter, 200);
+    let t2 = spawn bump_many(counter, 200);
+    let t3 = spawn bump_many(counter, 200);
     await t0;
     await t1;
     await t2;

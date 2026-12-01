@@ -167,7 +167,7 @@ async fn say() {
     println("hi");
 }
 async fn main() {
-    let h = say();
+    let h = spawn say();
     gc_collect();
     await h;
     println("done");
@@ -191,7 +191,7 @@ async fn ratio() -> f64 {
     return 2.5;
 }
 async fn main() {
-    let f = number();
+    let f = spawn number();
     gc_collect();
     println(await f);
     println(await ratio());
@@ -216,7 +216,7 @@ async fn work() -> String {
 }
 
 async fn main() {
-    match await work().result() {
+    match await (spawn work()).result() {
         Ok(value) => {
             gc_collect();
             println(value);
@@ -243,7 +243,7 @@ async fn producer(ch: Channel<i64>) {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let h = producer(ch);
+    let h = spawn producer(ch);
     gc_collect();
     println(ch.recv());
     println(ch.recv());

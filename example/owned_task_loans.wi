@@ -18,8 +18,8 @@ async fn main() {
     println(alias[0]);
 
     let second = [20];
-    let left = add(first, 2);
-    let right = add(second, 3);
+    let left = spawn add(first, 2);
+    let right = spawn add(second, 3);
     await left;
     println(first[0]);
     await right;

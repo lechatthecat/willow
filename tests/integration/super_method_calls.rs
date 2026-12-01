@@ -410,7 +410,7 @@ class B extends A {
 async fn main() {
     let b = new B(4);
     println(await b.delayed(1));
-    let t = b.delayed(2);
+    let t = spawn b.delayed(2);
     println(await t);
 }
 "#,

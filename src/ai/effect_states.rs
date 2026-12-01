@@ -733,6 +733,7 @@ mod tests {
                     start: 3,
                     end: 7,
                 },
+                task_site: None,
             }],
         );
         for i in [0, 1] {

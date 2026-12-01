@@ -483,7 +483,9 @@ impl TypeChecker {
             }
         }
         self.check_mut_reference_aliases(&param_infos, call_args);
-        self.check_async_call_captures(&param_infos, call_args, template.is_async());
+        let direct = self.is_direct_await(id, template.is_async());
+        self.check_async_call_captures(&param_infos, call_args, template.is_async(), direct);
+        self.note_async_call(id, template.is_async());
         let result = imported
             .as_ref()
             .map_or(&template.return_type, |info| &info.return_type)

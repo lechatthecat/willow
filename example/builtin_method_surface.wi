@@ -25,6 +25,6 @@ async fn main() {
     println(entries.len().to_string());
     println("abc".find("b").unwrap_or(-1).to_string());
     let channel = Channel<i64>::with_capacity(1);
-    let task = round_trip(channel, new Counter(5));
+    let task = spawn round_trip(channel, new Counter(5));
     println(await task);
 }

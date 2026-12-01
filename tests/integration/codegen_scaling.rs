@@ -315,7 +315,7 @@ async fn normal() { defer { match cleanup(false) { Ok(_) => {}, Err(_) => printl
 async fn waiting() { defer { match cleanup(false) { Ok(_) => {}, Err(_) => println(\"cancel cleanup\"), } } await sleep(5000); }
 async fn main() {
     await normal();
-    let task = waiting();
+    let task = spawn waiting();
     await sleep(20);
     task.cancel();
     await sleep(50);

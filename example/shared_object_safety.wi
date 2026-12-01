@@ -18,14 +18,14 @@ async fn lend(counter: Counter) { counter.add(1); }
 
 async fn main() {
     let shared = Mutex::new(new Counter(0));
-    let first = add(shared, 1);
-    let second = add(shared, 2);
+    let first = spawn add(shared, 1);
+    let second = spawn add(shared, 2);
     await first;
     await second;
     lock shared as counter { println(counter.value); }
 
     let channel: Channel<Counter> = Channel::new();
-    let receiver = receive(channel);
+    let receiver = spawn receive(channel);
     let outgoing = new Counter(7);
     channel.send(outgoing);
     // outgoing belongs to the receiver now; use its returned scalar result.

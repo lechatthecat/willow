@@ -1745,7 +1745,7 @@ fn async_retention_select_commit_unwinds_before_case() {
                     ""
                 };
                 let source = format!(
-                    "async fn slow() -> i64 {{ await sleep(1000); return 1; }} async fn check() {{ let t = slow(); t.cancel(); let mut op: fn(i64) -> i64 = |x| x; await sleep(0); if true {{ defer {{ recover(); }} {before} select {{ {arm} => {{ op = |x| x + 1; }} {default} }} }} println(op(1)); }}"
+                    "async fn slow() -> i64 {{ await sleep(1000); return 1; }} async fn check() {{ let t = spawn slow(); t.cancel(); let mut op: fn(i64) -> i64 = |x| x; await sleep(0); if true {{ defer {{ recover(); }} {before} select {{ {arm} => {{ op = |x| x + 1; }} {default} }} }} println(op(1)); }}"
                 );
                 let program = parse(&source);
                 let mut checker = TypeChecker::new();

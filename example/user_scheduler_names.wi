@@ -16,6 +16,6 @@ async fn main() {
     let doubled = await sleep(21);
     println(doubled);
     await yield();
-    let stored = sleep(5);
+    let stored = spawn sleep(5);
     println(await stored);
 }

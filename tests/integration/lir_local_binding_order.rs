@@ -542,8 +542,8 @@ async fn claim(m: Mutex<i64>, tag: i64) -> i64 {
 }
 async fn main() {
     let m = Mutex::new(0);
-    let a = claim(m, 1);
-    let b = claim(m, 2);
+    let a = spawn claim(m, 1);
+    let b = spawn claim(m, 2);
     let first = await a;
     let second = await b;
     println(first + second);

@@ -498,15 +498,29 @@ impl Parser {
         Ok(lhs)
     }
 
-    /// Prefix `await`, which binds tighter than `**` and looser than postfix.
+    /// Prefix `await` and `spawn`, which bind tighter than `**` and looser
+    /// than postfix. `spawn` marks the call it prefixes as a task start; it
+    /// accepts only a call, so `spawn x` or `spawn await t` is reported here
+    /// and parsing continues with the operand.
     pub(super) fn parse_await(&mut self) -> Result<Expr, Diagnostic> {
-        let mut spans = Vec::new();
-        while self.check(TokenKind::Await) {
-            spans.push(self.current_span());
+        let mut prefixes = Vec::new();
+        loop {
+            let spawn = if self.check(TokenKind::Await) {
+                false
+            } else if self.check(TokenKind::Spawn) {
+                true
+            } else {
+                break;
+            };
+            prefixes.push((spawn, self.current_span()));
             self.advance();
         }
         let mut expr = self.parse_postfix()?;
-        for span in spans.into_iter().rev() {
+        for (spawn, span) in prefixes.into_iter().rev() {
+            if spawn {
+                self.mark_spawn(&mut expr, span);
+                continue;
+            }
             expr = Expr::Await(Box::new(AwaitExpr {
                 expr,
                 span,
@@ -516,8 +530,52 @@ impl Parser {
         Ok(expr)
     }
 
+    /// Attach a `spawn` keyword to the call it prefixes.
+    fn mark_spawn(&mut self, expr: &mut Expr, keyword: Span) {
+        let slot = match expr {
+            Expr::Call(call) => &mut call.spawn,
+            Expr::MethodCall(call) => &mut call.spawn,
+            Expr::StaticCall(call) if !call.is_bare_member() => &mut call.spawn,
+            _ => {
+                let operand = expr.span();
+                self.recovered_errors.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0815,
+                        "`spawn` must be followed by a call of an async function",
+                    )
+                    .with_label(Label::primary(keyword, "`spawn` needs an async call"))
+                    .with_label(Label::secondary(operand, "this is not a call"))
+                    .with_help("write `spawn f(args)` where `f` is an `async fn`"),
+                );
+                return;
+            }
+        };
+        if let Some(inner) = *slot {
+            self.recovered_errors.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0815,
+                    "this call is already started with `spawn`",
+                )
+                .with_label(Label::primary(keyword, "repeated `spawn`"))
+                .with_fix(FixSuggestion::new(
+                    Span {
+                        end: inner.start,
+                        ..keyword
+                    },
+                    "",
+                    "remove the repeated `spawn`",
+                )),
+            );
+            return;
+        }
+        *slot = Some(keyword);
+    }
+
     /// Parse a primary expression then consume any postfix `.field` / `.method(args)` chains.
     pub(super) fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
+        let chain_start = self.current_span();
         let mut lhs = self.parse_primary()?;
         loop {
             if self.eat(TokenKind::Dot) {
@@ -530,6 +588,8 @@ impl Parser {
                         self.tuple_arities.insert(2);
                     }
                     lhs = Expr::MethodCall(Box::new(MethodCallExpr {
+                        spawn: None,
+                        chain_start: Some(chain_start),
                         object: lhs,
                         method: member,
                         args,
@@ -560,8 +620,9 @@ impl Parser {
                 let args = self.parse_call_args_after_lparen()?;
                 lhs = match &mut lhs {
                     Expr::Var(callee, span, _) => Expr::Call(Box::new(CallExpr {
+                        spawn: None,
                         type_args: vec![],
-                        callee: std::mem::take(callee),
+                        callee: self.join_callee(std::mem::take(callee), args.len()),
                         args,
                         span: *span,
                         id: ExprId::fresh(),
@@ -585,6 +646,7 @@ impl Parser {
                                 },
                                 guard: Vec::new(),
                                 body: MatchBody::Expr(Box::new(Expr::Call(Box::new(CallExpr {
+                                    spawn: None,
                                     type_args: vec![],
                                     callee: name,
                                     args,
@@ -752,6 +814,7 @@ impl Parser {
                             // Module-qualified enum variant used as a value:
                             // e.g. `geom::Color::Red`.
                             Ok(Expr::StaticCall(Box::new(StaticCallExpr {
+                                spawn: None,
                                 class,
                                 type_args: vec![],
                                 method,
@@ -772,6 +835,7 @@ impl Parser {
                             self.expect(TokenKind::LParen)?;
                             let args = self.parse_call_args_after_lparen()?;
                             Ok(Expr::StaticCall(Box::new(StaticCallExpr {
+                                spawn: None,
                                 class,
                                 type_args: vec![],
                                 method,
@@ -791,6 +855,7 @@ impl Parser {
                     {
                         // Enum variant used as a value (no args): e.g. `Color::Red`
                         Ok(Expr::StaticCall(Box::new(StaticCallExpr {
+                            spawn: None,
                             class: name,
                             type_args: vec![],
                             method: member,
@@ -811,6 +876,7 @@ impl Parser {
                         self.expect(TokenKind::LParen)?;
                         let args = self.parse_call_args_after_lparen()?;
                         Ok(Expr::StaticCall(Box::new(StaticCallExpr {
+                            spawn: None,
                             class: name,
                             type_args: vec![],
                             method: member,
@@ -825,8 +891,9 @@ impl Parser {
                         .reference(&name, ReferenceKind::Value);
                     let args = self.parse_call_args_after_lparen()?;
                     Ok(Expr::Call(Box::new(CallExpr {
+                        spawn: None,
                         type_args: Vec::new(),
-                        callee: name,
+                        callee: self.join_callee(name, args.len()),
                         args,
                         span,
                         id: ExprId::fresh(),
@@ -866,6 +933,7 @@ impl Parser {
                 self.expect(TokenKind::RParen)?;
                 self.tuple_arities.insert(args.len());
                 Ok(Expr::StaticCall(Box::new(StaticCallExpr {
+                    spawn: None,
                     class: super::tuples::name(args.len()),
                     type_args: vec![],
                     method: super::tuples::VARIANT.into(),
@@ -896,6 +964,7 @@ impl Parser {
         self.expect(TokenKind::LParen)?;
         let args = self.parse_call_args_after_lparen()?;
         Ok(Expr::StaticCall(Box::new(StaticCallExpr {
+            spawn: None,
             class,
             type_args: vec![],
             method,
@@ -924,6 +993,7 @@ impl Parser {
                 return Err(self.err(ErrorCode::E0102, "expected std item path"));
             }
             return Ok(Expr::StaticCall(Box::new(StaticCallExpr {
+                spawn: None,
                 class: parts.join("::"),
                 type_args: vec![],
                 method,
@@ -937,6 +1007,7 @@ impl Parser {
         if parts.len() >= 4 {
             let method = parts.pop().unwrap();
             return Ok(Expr::StaticCall(Box::new(StaticCallExpr {
+                spawn: None,
                 class: parts.join("::"),
                 type_args: vec![],
                 method,
@@ -992,6 +1063,7 @@ impl Parser {
                 .reference(&class, ReferenceKind::Value);
             let args = self.parse_call_args_after_lparen()?;
             return Ok(Some(Expr::Call(Box::new(CallExpr {
+                spawn: None,
                 callee: class,
                 type_args,
                 args,
@@ -1022,6 +1094,7 @@ impl Parser {
         self.expect(TokenKind::LParen)?;
         let args = self.parse_call_args_after_lparen()?;
         Ok(Some(Expr::StaticCall(Box::new(StaticCallExpr {
+            spawn: None,
             class,
             type_args,
             method,

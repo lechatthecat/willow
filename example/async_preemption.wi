@@ -15,7 +15,7 @@ async fn delayed(done: AtomicBool) -> i64 {
 
 async fn main() {
     let done = AtomicBool::new(false);
-    let background = spin(done);
+    let background = spawn spin(done);
     await delayed(done);
     await background;
 }

@@ -373,7 +373,7 @@ fn integer_overflow_20_async_task_faults() {
                       return a + 1;\n\
                   }\n\
                   async fn main() {\n\
-                      let task = bump(9223372036854775807);\n\
+                      let task = spawn bump(9223372036854775807);\n\
                       println(await task);\n\
                   }\n";
     let (out, err, ok) = run_mode(source, false);

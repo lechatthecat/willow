@@ -10,7 +10,7 @@ fn receive(channel: Channel<i64>) -> i64 {
 }
 async fn main() {
     let channel = Channel<i64>::new();
-    let producer = produce(channel);
+    let producer = spawn produce(channel);
     println(receive(channel));
     await producer;
 }

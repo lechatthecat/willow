@@ -19,8 +19,8 @@ async fn fill(wrapper: Mutex<Map<i64, i64>>, base: i64) {
 async fn exercise(extra_writer: bool) {
     let values: Map<i64, i64> = Map::new();
     let shared = Mutex::new(values);
-    let first = fill(shared, 0);
-    let second = fill(shared, 4096);
+    let first = spawn fill(shared, 0);
+    let second = spawn fill(shared, 4096);
     let mut expected = 8192;
     if extra_writer {
         let mut i = 8192;

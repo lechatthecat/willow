@@ -1436,7 +1436,7 @@ fn contract_diagnostics_locate_offset_witnesses() {
             "f -> allocation",
         ),
         (
-            "async fn h() -> i64 { return 1; }\n@effects(no_alloc) fn k() {\n  let _ = h();\n}\nfn main() {}",
+            "async fn h() -> i64 { return 1; }\n@effects(no_alloc) fn k() {\n  let _ = spawn h();\n}\nfn main() {}",
             "main.wi:3:",
             "k -> allocation",
         ),

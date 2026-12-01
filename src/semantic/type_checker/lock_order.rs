@@ -959,7 +959,7 @@ mod tests {
     }
     #[test]
     fn lock_order_22_async_task_creation_is_not_acquisition() {
-        assert!(check("async fn worker(a: Mutex<i64>) { lock a as x {} } async fn main() { let a = Mutex::new(1); lock a as x { let task = worker(a); } }").is_empty());
+        assert!(check("async fn worker(a: Mutex<i64>) { lock a as x {} } async fn main() { let a = Mutex::new(1); lock a as x { let _task = spawn worker(a); } }").is_empty());
     }
     #[test]
     fn lock_order_23_recursive_helpers_without_locks() {

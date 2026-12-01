@@ -184,9 +184,9 @@ async fn churn(seed: i64) -> i64 {
     return p.a.value % 1000 + p.b.value % 1000;
 }
 async fn main() {
-    let a = churn(0);
-    let b = churn(1000000);
-    let c = churn(2000000);
+    let a = spawn churn(0);
+    let b = spawn churn(1000000);
+    let c = spawn churn(2000000);
     let mut k = 0;
     while k < 20 {
         gc_collect();

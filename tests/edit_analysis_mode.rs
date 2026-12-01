@@ -181,7 +181,7 @@ fn verification_disk_cache_both_workflows(cases: &[(&str, &str, i32)]) {
                 } else { format!("fn unrelated{i}(v: {ty}) -> {ty} {{ return v; }}\n") })
                 .collect::<String>();
             if ty == "borrow" {
-                source += "async fn borrow(x: &i64) -> i64 { return x; } async fn consumer() { let x = 1; let t = borrow(&x); await t; }";
+                source += "async fn borrow(x: &i64) -> i64 { return x; } async fn consumer() { let x = 1; let t = spawn borrow(&x); await t; }";
             }
             if import_change == 2 || import_change == -2 {
                 let library = (0..n)

@@ -974,7 +974,7 @@ fn panic_recover_45_strict_cancelled_await_can_be_recovered() {
         r#"
 async fn waiting() -> i64 { await sleep(10000); return 7; }
 async fn main() {
-    let task = waiting();
+    let task = spawn waiting();
     task.cancel();
     await sleep(1);
     if true {
@@ -996,7 +996,7 @@ fn panic_recover_46_task_result_cancellation_remains_an_err_not_a_panic() {
         r#"
 async fn waiting() -> i64 { await sleep(10000); return 7; }
 async fn main() {
-    let task = waiting();
+    let task = spawn waiting();
     task.cancel();
     await sleep(1);
     match await task.result() {
@@ -1024,7 +1024,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::new();
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     task.cancel();
     let _ = await task.result();
@@ -1049,7 +1049,7 @@ async fn waiting() {
     await sleep(10000);
 }
 async fn main() {
-    let task = waiting();
+    let task = spawn waiting();
     await sleep(1);
     task.cancel();
     await sleep(1);
@@ -1105,7 +1105,7 @@ async fn waiting() {
     await sleep(10000);
 }
 async fn main() {
-    let task = waiting();
+    let task = spawn waiting();
     await sleep(1);
     task.cancel();
     await sleep(10);
@@ -1176,7 +1176,7 @@ async fn work(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::new();
-    let task = work(ready);
+    let task = spawn work(ready);
     ready.recv();
     task.cancel();
     let _ = await task.result();

@@ -104,7 +104,7 @@ fn task_effect_dispatch_mixed_candidates_scale_without_cross_products() {
             "interface Reading<T> { fn read(self, ch: Channel<i64>) -> Task<()>; }\nasync fn done() {}\n",
         );
         for i in 0..n {
-            source.push_str(&format!("class Sync{i} implements Reading<i64> {{ pub fn read(self, ch: Channel<i64>) -> Task<()> {{ ch.send(10); return done(); }} }}\nclass Async{i} implements Reading<i64> {{ pub async fn read(self, ch: Channel<i64>) {{ ch.send(20); }} }}\n"));
+            source.push_str(&format!("class Sync{i} implements Reading<i64> {{ pub fn read(self, ch: Channel<i64>) -> Task<()> {{ ch.send(10); return spawn done(); }} }}\nclass Async{i} implements Reading<i64> {{ pub async fn read(self, ch: Channel<i64>) {{ ch.send(20); }} }}\n"));
         }
         source.push_str("fn invoke(r: Reading<i64>, ch: Channel<i64>) -> Task<()> { return r.read(ch); }\nfn main() {}\n");
         std::fs::write(&path, &source).unwrap();
@@ -184,15 +184,15 @@ fn task_effect_evidence_scales_with_sites_and_reachable_edges() {
                 format!("relay{}", i - 1)
             };
             source.push_str(&format!(
-                "async fn relay{i}(ch: Channel<i64>) {{ {callee}(ch); {callee}(ch); }}\n"
+                "async fn relay{i}(ch: Channel<i64>) {{ spawn {callee}(ch); spawn {callee}(ch); }}\n"
             ));
         }
         source.push_str("fn main() { let ch = Channel<i64>::new();");
         for i in 0..n {
-            source.push_str(&format!("relay{i}(ch);"));
+            source.push_str(&format!("spawn relay{i}(ch);"));
         }
         source.push('}');
-        std::fs::write(&path, source).unwrap();
+        std::fs::write(&path, &source).unwrap();
         let snapshot = crate::CompilerSession::new(
             path.to_str().unwrap(),
             "",
@@ -235,6 +235,17 @@ fn task_effect_evidence_scales_with_sites_and_reachable_edges() {
                 .iter()
                 .all(|fact| fact["task_relationship"]["kind"] == "spawn")
         );
+        // The task site starts at the `spawn` keyword and covers the callee.
+        for fact in &sends {
+            let location = &fact["task_relationship"]["location"];
+            let start = location["start"].as_u64().unwrap() as usize;
+            let end = location["end"].as_u64().unwrap() as usize;
+            let site = &source[start..end];
+            assert!(
+                site == "spawn leaf" || site.starts_with("spawn relay"),
+                "{site}"
+            );
+        }
         assert_eq!(session.effect_edge_visits, 2 * n);
         println!(
             "task sites={} send sites={n} emitted sends={} edge visits={}",

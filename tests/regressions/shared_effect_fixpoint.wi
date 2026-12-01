@@ -122,7 +122,7 @@ class Meter {
     // it is accepted. Writing `await self.slow_reading(ch)` between the braces
     // would be E2604 instead.
     pub async fn record(self, ch: Channel<i64>) {
-        let pending = self.slow_reading(ch);
+        let pending = spawn self.slow_reading(ch);
         lock self.reading as mut value {
             value = value + quadruple(1);
         }

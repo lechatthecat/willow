@@ -56,6 +56,20 @@ its bases) lets `self` escape, for example by calling an overridable method,
 because that method may read the subclass fields. See
 `constructor_self_use.wi`.
 
+## Awaiting and spawning
+
+`await f()` runs an async function inside the current task: it gets no task ID
+of its own, and arguments are only borrowed for the call. `spawn f()` starts a
+separate task and returns a `Task<T>`. `await join(a, b)` waits for several
+tasks and returns their results as a tuple. Calling an async function without
+`await` or `spawn` is an error (E0814). See
+[same_task_await.wi](same_task_await.wi).
+
+```willow
+let n = await depth(10);
+let (sum, name) = await join(spawn total([10, 20]), spawn label(7));
+```
+
 ## Sharing mutable objects
 
 For safe shared mutation, see [shared_object_safety.wi](shared_object_safety.wi):
@@ -189,19 +203,19 @@ from a child back to its parent:
 
 ```willow
 let token = CancellationToken::new();
-let first = token.attach(work());
-let second = token.attach(work());
+let first = token.attach(spawn work());
+let second = token.attach(spawn work());
 token.cancel();
 ```
 
-`TaskScope` explicitly owns Tasks and nested scopes. Async calls are still eager;
+`TaskScope` explicitly owns Tasks and nested scopes. `spawn` still starts a Task eagerly;
 `add` adopts and returns the same Task rather than spawning another frame.
 `finish` closes the scope to new Tasks and returns a Task that waits for every
 owned child:
 
 ```willow
 let scope = TaskScope::new();
-let task = scope.add(work());
+let task = scope.add(spawn work());
 match await scope.finish() {
     Ok(done) => println("all children completed"),
     Err(Cancelled) => println("a child was cancelled"),

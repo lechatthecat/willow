@@ -1473,7 +1473,7 @@ mod tests {
         for (receiver, open) in [("Base", true), ("D", true), ("Base", false)] {
             let modifier = if open { "open" } else { "" };
             let source = format!(
-                "open class Base {{ pub {modifier} async fn run(self) -> i64 {{ return 1; }} }} class D extends Base {{ {} }} @effects(no_alloc) fn f(x: {receiver}) {{ let _ = x.run(); }} fn main() {{}}",
+                "open class Base {{ pub {modifier} async fn run(self) -> i64 {{ return 1; }} }} class D extends Base {{ {} }} @effects(no_alloc) fn f(x: {receiver}) {{ let _ = spawn x.run(); }} fn main() {{}}",
                 if open {
                     "pub override async fn run(self) -> i64 { return 2; }"
                 } else {
@@ -1975,7 +1975,7 @@ mod tests {
             ),
             (
                 "task allocation",
-                "async fn child() {} @effects(no_alloc) fn f() { child(); }",
+                "async fn child() {} @effects(no_alloc) fn f() { spawn child(); }",
                 Some(ErrorCode::E2610),
             ),
             (
@@ -2477,7 +2477,7 @@ mod tests {
             ),
             (
                 "async creation",
-                "async fn wait() { await sleep(1); } @effects(no_wait) fn guard() { wait(); }",
+                "async fn wait() { await sleep(1); } @effects(no_wait) fn guard() { spawn wait(); }",
                 None,
             ),
             (
@@ -2686,7 +2686,7 @@ mod tests {
             ),
             (
                 "async method creation",
-                "class C { pub async fn f(self) { await sleep(1); } } @effects(no_wait) fn task(c: C) { c.f(); }",
+                "class C { pub async fn f(self) { await sleep(1); } } @effects(no_wait) fn task(c: C) { spawn c.f(); }",
                 false,
             ),
             (
@@ -2751,12 +2751,12 @@ mod tests {
             ),
             (
                 "task creation",
-                "async fn child() { await sleep(1); } @effects(no_wait) fn f() { child(); }",
+                "async fn child() { await sleep(1); } @effects(no_wait) fn f() { spawn child(); }",
                 false,
             ),
             (
                 "async body",
-                "@effects(no_wait) async fn child() { await sleep(1); } fn f() { child(); }",
+                "@effects(no_wait) async fn child() { await sleep(1); } fn f() { spawn child(); }",
                 true,
             ),
             (

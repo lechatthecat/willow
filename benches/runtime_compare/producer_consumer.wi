@@ -4,7 +4,7 @@ async fn consumer(ch: Channel<i64>, n: i64) -> i64 { let mut i = 0; let mut sum 
 async fn main() {
     let ch = Channel<i64>::with_capacity(64);
     println("@start work");
-    let p = producer(ch, 200000); let c = consumer(ch, 200000);
+    let p = spawn producer(ch, 200000); let c = spawn consumer(ch, 200000);
     await p; let sum = await c;
     println("@end work"); println(sum);
 }

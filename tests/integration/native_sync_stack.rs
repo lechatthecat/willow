@@ -44,8 +44,8 @@ fn native_sync_stack_more_busy_helpers_than_workers_do_not_starve_timers() {
 fn busy() { while true {} }
 async fn worker() { busy(); }
 async fn main() {
-    let a = worker(); let b = worker(); let c = worker();
-    let d = worker(); let e = worker(); let f = worker();
+    let a = spawn worker(); let b = spawn worker(); let c = spawn worker();
+    let d = spawn worker(); let e = spawn worker(); let f = spawn worker();
     await sleep(20);
     println(42);
     a.cancel(); b.cancel(); c.cancel(); d.cancel(); e.cancel(); f.cancel();
@@ -69,7 +69,7 @@ fn helper() {
 }
 async fn worker() { defer { println(2); } helper(); }
 async fn main() {
-    let task = worker();
+    let task = spawn worker();
     await sleep(20);
     task.cancel();
     let _ = await task.result();
@@ -113,7 +113,7 @@ fn native_sync_stack_panic_in_cancellation_defer_is_fatal() {
 fn helper() { defer { panic("cancel-cleanup-panic"); } while true {} }
 async fn worker() { helper(); }
 async fn main() {
-    let task = worker(); await sleep(20); task.cancel(); let _ = await task.result();
+    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result();
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "3")],
@@ -138,7 +138,7 @@ fn cleanup() {
 fn helper() { defer { cleanup(); } while true {} }
 async fn worker() { helper(); println("must not resume"); }
 async fn main() {
-    let task = worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
+    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "3")],
@@ -200,7 +200,7 @@ async fn worker() {
     println("must not resume");
 }
 async fn main() {
-    let task = worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
+    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -244,7 +244,7 @@ class Sink { pub init(self) {} pub fn waiting_method(self, value: i64) -> i64 { 
 async fn slow() -> i64 { await sleep(10000); return 1; }
 async fn parked() { let sink = new Sink(); println(sink.waiting_method(await slow())); }
 fn unrelated_failure() { panic("separate-task"); }
-async fn main() { let task = parked(); await sleep(20); unrelated_failure(); }
+async fn main() { let _task = spawn parked(); await sleep(20); unrelated_failure(); }
 "#,
         &[("WILLOW_WORKERS", "1"), ("WILLOW_TASK_BUDGET", "1")],
         Duration::from_secs(20),
@@ -272,7 +272,7 @@ fn run(ready: Channel<i64>) {
 async fn worker(ready: Channel<i64>) { defer { println("async cleanup"); } run(ready); }
 async fn main() {
     let ready = Channel<i64>::new();
-    let task = worker(ready);
+    let task = spawn worker(ready);
     ready.recv();
     task.cancel();
     await task.result();
@@ -353,7 +353,7 @@ async fn worker() {
     defer { println("cleanup start"); busy(); println("must not resume"); }
 }
 async fn main() {
-    let task = worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
+    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -436,7 +436,7 @@ fn native_sync_stack_option_callback_is_cancellable() {
 fn busy(n: i64) -> i64 { while true {} return n; }
 async fn worker() { let value: Option<i64> = Some(1); value.map(busy); }
 async fn main() {
-    let task = worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
+    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -461,7 +461,7 @@ async fn worker() -> Result<i64, Converted> {
     return Ok(number);
 }
 async fn main() {
-    let task = worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
+    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -480,7 +480,7 @@ async fn worker() {
     defer { println("cleanup start"); while true {} }
 }
 async fn main() {
-    let task = worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
+    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -540,7 +540,7 @@ fn start(done: AtomicBool, started: AtomicBool) {{ started.store(true); busy(don
 async fn worker(done: AtomicBool, started: AtomicBool) {{ start(done, started); }}
 async fn main() {{
     let done = AtomicBool::new(false); let started = AtomicBool::new(false);
-    let task = worker(done, started);
+    let task = spawn worker(done, started);
     while !started.load() {{ await yield(); }}
     await sleep(1); done.store(true); await task; println(42);
 }}

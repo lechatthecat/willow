@@ -1930,6 +1930,21 @@ impl TypeChecker {
     /// Structural equality through imported declaration aliases. Containers stay
     /// invariant: subtype conversion of an element does not convert its array.
     /// Visit each pair once, without allocating normalized copies of the types.
+    /// Whether an implementing method's parameter `actual` accepts every
+    /// argument the interface parameter `expected` admits. Types match by
+    /// identity, except that a task-local `fn(...)` parameter accepts the
+    /// shareable kind an interface requires: the kinds share one runtime
+    /// representation, and a callee that assumes less is sound.
+    fn same_param_contract(&self, expected: &Type, actual: &Type) -> bool {
+        match (expected, actual) {
+            (Type::Fn(ep, er), Type::Closure(ap, ar)) => self.same_type_identity(
+                &Type::Closure(ep.clone(), er.clone()),
+                &Type::Closure(ap.clone(), ar.clone()),
+            ),
+            _ => self.same_type_identity(expected, actual),
+        }
+    }
+
     fn same_type_identity(&self, mut expected: &Type, mut actual: &Type) -> bool {
         let name_eq = |a: &str, b: &str| {
             a == b
@@ -2359,7 +2374,9 @@ impl TypeChecker {
         };
         let awaited = text.map_or_else(
             || "`await` it".to_string(),
-            |t| format!("write `await {t}`"),
+            // `spawn` is only ever the outermost prefix; the direct await of
+            // the same call waits for the result without a separate task.
+            |t| format!("write `await {}`", t.strip_prefix("spawn ").unwrap_or(&t)),
         );
         if self.local.current_async_context {
             diagnostic.with_help(format!(
@@ -2626,6 +2643,7 @@ mod continuation_depth_tests {
                             id: ExprId::fresh(),
                             callee: "id".into(),
                             args: vec![CallArg::value(expression)],
+                            spawn: None,
                             span,
                         }))
                     } else {
@@ -2876,6 +2894,8 @@ mod diagnostic_recovery_tests;
 
 #[cfg(test)]
 mod discarded_task_tests;
+#[cfg(test)]
+mod task_start_tests;
 
 #[cfg(test)]
 mod generic_lambda_tests;

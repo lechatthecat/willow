@@ -116,7 +116,9 @@ impl TypeChecker {
                             .with_help("make the enclosing function `async`"),
                         );
                     }
+                    let outer_join = self.local.select_join_operand.replace(task.id());
                     let task_ty = self.check_expr(task);
+                    self.local.select_join_operand = outer_join;
                     // Cancellation-awareness follows the awaited TYPE, not the
                     // syntax. An inline `t.result()`, a held `TaskResult<T>`,
                     // and a user-defined `result()` returning `Task<T>` are

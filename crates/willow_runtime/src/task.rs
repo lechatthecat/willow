@@ -226,6 +226,9 @@ pub(crate) struct TaskDebugInfo {
     /// panic/debug traces.
     spawn_site: Option<(String, u32)>,
     execution_site: Option<crate::stack_trace::ExecutionSite>,
+    /// Same-task callers of the function the task is suspended in, saved when
+    /// it registered as an awaiter from inside a direct-await chain.
+    nested_callers: Option<Box<crate::scheduler::NestedCallers>>,
 }
 
 /// A scheduler-owned task. Inspect it by borrowing; copying the record would
@@ -262,6 +265,10 @@ pub struct RuntimeTask {
     pub cancel: Option<RuntimeCancelFn>,
     /// Cancellation may call synchronous helpers requiring a native stack.
     pub(crate) native_cancel_cleanup: bool,
+    /// Frames parked on this task's same-task nested stacks whose own
+    /// cleanup needs a native stack. Cancellation unwinds them, so it takes
+    /// the native-stack path while this is non-zero.
+    pub(crate) nested_native_cleanups: u32,
     /// Heap async frame passed to `poll`. Kept alive via a GC runtime root while
     /// the task is pending; `null` for placeholders.
     pub frame: *mut c_void,
@@ -327,6 +334,7 @@ impl RuntimeTask {
             worker_affinity: None,
             cancel: None,
             native_cancel_cleanup: true,
+            nested_native_cleanups: 0,
             frame: std::ptr::null_mut(),
             frame_rooted: false,
             wake_deadline: None,
@@ -633,6 +641,21 @@ impl RuntimeTask {
 
     pub fn name(&self) -> Option<&str> {
         self.debug.as_ref().and_then(|debug| debug.name.as_deref())
+    }
+
+    pub(crate) fn nested_callers(&self) -> Option<&crate::scheduler::NestedCallers> {
+        self.debug
+            .as_ref()
+            .and_then(|debug| debug.nested_callers.as_deref())
+    }
+
+    pub(crate) fn set_nested_callers(
+        &mut self,
+        callers: Option<Box<crate::scheduler::NestedCallers>>,
+    ) {
+        if callers.is_some() || self.debug.is_some() {
+            self.debug.get_or_insert_with(Box::default).nested_callers = callers;
+        }
     }
 
     pub fn set_name(&mut self, name: impl Into<std::borrow::Cow<'static, str>>) {

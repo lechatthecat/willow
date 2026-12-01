@@ -41,7 +41,7 @@ const WORKER: &str =
     "async fn waiter(inbox: Channel<Task<void>>) { let task = inbox.recv(); await task; }";
 fn self_wait(suffix: &str) -> String {
     format!(
-        "{WORKER} async fn main() {{ let ch = Channel<Task<void>>::new(); let t = waiter(ch); ch.send(t); {suffix} }}"
+        "{WORKER} async fn main() {{ let ch = Channel<Task<void>>::new(); let t = spawn waiter(ch); ch.send(t); {suffix} }}"
     )
 }
 
@@ -88,24 +88,24 @@ case!(self_await, self_wait("await t;"), 1);
 case!(self_result_await, self_wait("await t.result();"), 1);
 case!(
     worker_result_view,
-    "async fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); let view = t.result(); await view; } async fn main() { let c = Channel<Task<void>>::new(); let t = waiter(c); c.send(t); await t; }",
+    "async fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); let view = t.result(); await view; } async fn main() { let c = Channel<Task<void>>::new(); let t = spawn waiter(c); c.send(t); await t; }",
     1
 );
 case!(
     cyclic_await,
     format!(
-        "{WORKER} async fn main() {{ let a = Channel<Task<void>>::new(); let b = Channel<Task<void>>::new(); let x = waiter(a); let y = waiter(b); a.send(y); b.send(x); await x; }}"
+        "{WORKER} async fn main() {{ let a = Channel<Task<void>>::new(); let b = Channel<Task<void>>::new(); let x = spawn waiter(a); let y = spawn waiter(b); a.send(y); b.send(x); await x; }}"
     ),
     1
 );
 case!(
     awaited_worker_without_sender,
-    "async fn worker(ch: Channel<i64>) { ch.recv(); } async fn main() { let ch = Channel<i64>::new(); let t = worker(ch); await t; }",
+    "async fn worker(ch: Channel<i64>) { ch.recv(); } async fn main() { let ch = Channel<i64>::new(); let t = spawn worker(ch); await t; }",
     1
 );
 case!(
     sender_in_other_task,
-    "async fn producer(ch: Channel<i64>) { ch.send(1); } async fn main() { let ch = Channel<i64>::new(); let p = producer(ch); println(ch.recv()); await p; }",
+    "async fn producer(ch: Channel<i64>) { ch.send(1); } async fn main() { let ch = Channel<i64>::new(); let p = spawn producer(ch); println(ch.recv()); await p; }",
     0
 );
 case!(
@@ -130,7 +130,7 @@ case!(
 );
 case!(
     close_in_other_task,
-    "async fn closer(ch: Channel<i64>) { ch.close(); } async fn main() { let ch = Channel<i64>::new(); let t = closer(ch); ch.recv_opt(); await t; }",
+    "async fn closer(ch: Channel<i64>) { ch.close(); } async fn main() { let ch = Channel<i64>::new(); let t = spawn closer(ch); ch.recv_opt(); await t; }",
     0
 );
 case!(
@@ -216,7 +216,7 @@ fn linear_operation_counts_for_channels_tasks_and_wait_edges() {
         let mut source = format!("{WORKER} async fn main() {{");
         for i in 0..n {
             source.push_str(&format!(
-                "let c{i} = Channel<Task<void>>::new(); let t{i} = waiter(c{i});"
+                "let c{i} = Channel<Task<void>>::new(); let t{i} = spawn waiter(c{i});"
             ));
         }
         for i in 0..n {
@@ -243,7 +243,7 @@ fn repeated_calls_do_not_repeat_scalar_body_walks() {
         }
         source.push_str("ch.send(1); } async fn main() { let ch = Channel<i64>::new();");
         for i in 0..n {
-            source.push_str(&format!("let t{i} = leaf(ch);"));
+            source.push_str(&format!("let t{i} = spawn leaf(ch);"));
         }
         source.push_str("ch.recv(); }");
         let result = analyze(&source);
@@ -261,7 +261,7 @@ case!(
 );
 case!(
     bounded_send_before_cycle,
-    "async fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); await t; } async fn main() { let c = Channel<Task<void>>::with_capacity(1); let t = waiter(c); c.send(t); await t; }",
+    "async fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); await t; } async fn main() { let c = Channel<Task<void>>::with_capacity(1); let t = spawn waiter(c); c.send(t); await t; }",
     0
 );
 
@@ -310,7 +310,7 @@ case!(
 );
 case!(
     worker_timeout_breaks_cycle,
-    "async fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); select { let v = await t => {} sleep(1) => {} } } async fn main() { let c = Channel<Task<void>>::new(); let t = waiter(c); c.send(t); await t; }",
+    "async fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); select { let v = await t => {} sleep(1) => {} } } async fn main() { let c = Channel<Task<void>>::new(); let t = spawn waiter(c); c.send(t); await t; }",
     0
 );
 
@@ -344,32 +344,32 @@ case!(
 );
 case!(
     peer_close_may_prevent_later_wait,
-    "async fn closer(ch: Channel<i64>) { ch.close(); } async fn main() { let closed = Channel<i64>::new(); let t = closer(closed); closed.send(1); let empty = Channel<i64>::new(); empty.recv(); }",
+    "async fn closer(ch: Channel<i64>) { ch.close(); } async fn main() { let closed = Channel<i64>::new(); let _t = spawn closer(closed); closed.send(1); let empty = Channel<i64>::new(); empty.recv(); }",
     0
 );
 case!(
     outer_timeout_allows_local_blocked_task,
-    "async fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn main() { let t = blocked(); select { let v = await t => {} sleep(1) => {} } }",
+    "async fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn main() { let t = spawn blocked(); select { let v = await t => {} sleep(1) => {} } }",
     0
 );
 case!(
     outer_timeout_allows_sync_helper,
-    "fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn wrapper() { blocked(); } async fn main() { let t = wrapper(); select { let v = await t => {} sleep(1) => {} } }",
+    "fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn wrapper() { blocked(); } async fn main() { let t = spawn wrapper(); select { let v = await t => {} sleep(1) => {} } }",
     0
 );
 case!(
     outer_cancellation_allows_local_blocked_task,
-    "async fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn main() { let t = blocked(); t.cancel(); await t.result(); }",
+    "async fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn main() { let t = spawn blocked(); t.cancel(); await t.result(); }",
     0
 );
 case!(
     detached_local_blocked_task,
-    "async fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn main() { let t = blocked(); }",
+    "async fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn main() { let _t = spawn blocked(); }",
     0
 );
 case!(
     awaited_local_blocked_task,
-    "async fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn main() { let t = blocked(); await t; }",
+    "async fn blocked() { let c = Channel<i64>::new(); c.recv(); } async fn main() { let t = spawn blocked(); await t; }",
     1
 );
 
@@ -418,7 +418,7 @@ fn repeated_send_summaries_saturate_before_instantiation() {
             source.push_str(&"ch.send(1);".repeat(sends));
             source.push_str("} async fn main() { let ch = Channel<i64>::new();");
             for i in 0..tasks {
-                source.push_str(&format!("let t{i} = producer(ch);"));
+                source.push_str(&format!("let t{i} = spawn producer(ch);"));
             }
             source.push_str("ch.recv(); }");
             let result = analyze(&source);

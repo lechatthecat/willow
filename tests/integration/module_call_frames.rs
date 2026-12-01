@@ -694,7 +694,7 @@ async fn work(n: i64) -> i64 {
 }
 
 async fn main() {
-    let task = work(-1);
+    let task = spawn work(-1);
     println(await task);
 }
 "#,
@@ -904,7 +904,7 @@ fn panic_frames_cancel_cleanup_explicit_panic_debug_and_release() {
     let worker = "pub async fn waiting(ready: AtomicBool) {\n    defer println(42);\n    defer panic(\"cancel-unhandled\");\n    ready.store(true);\n    await sleep(10000);\n}\n";
     assert_cancel_cleanup_frames(
         worker,
-        "worker::waiting(ready)",
+        "spawn worker::waiting(ready)",
         "waiting",
         "cancel-unhandled",
         3,
@@ -916,7 +916,7 @@ fn panic_frames_cancel_cleanup_method_runtime_fault_debug_and_release() {
     let worker = "import std::collections::Array;\npub class Worker {\n    pub async fn waiting(self, ready: AtomicBool) {\n        let xs: Array<i64> = [1];\n        defer {\n            println(xs[2]);\n        }\n        ready.store(true);\n        await sleep(10000);\n    }\n}\n";
     assert_cancel_cleanup_frames(
         worker,
-        "new worker::Worker().waiting(ready)",
+        "spawn new worker::Worker().waiting(ready)",
         "worker::Worker::waiting",
         "index out of bounds",
         6,
@@ -1073,14 +1073,14 @@ fn source_runtime_names_generic_async() {
 fn source_runtime_names_generic_cancellation() {
     assert_cancel_cleanup_frames(
         "pub async fn waiting<T>(ready: AtomicBool) {\n    defer panic(\"cancel-named\");\n    ready.store(true);\n    await sleep(10000);\n}\n",
-        "worker::waiting<i64>(ready)",
+        "spawn worker::waiting<i64>(ready)",
         "waiting<i64>",
         "cancel-named",
         2,
     );
     assert_cancel_cleanup_frames(
         "pub class Worker<T> {\n    pub async fn waiting(self, ready: AtomicBool) {\n        defer panic(\"cancel-named\");\n        ready.store(true);\n        await sleep(10000);\n    }\n}\n",
-        "new worker::Worker<i64>().waiting(ready)",
+        "spawn new worker::Worker<i64>().waiting(ready)",
         "worker::Worker<i64>::waiting",
         "cancel-named",
         3,

@@ -2744,7 +2744,7 @@ mod lambda_capture_tests {
             // ... but one that may run on another task may not capture a
             // receiver that is not Sync.
             let diagnostics = check(&format!(
-                "import std::collections::Array; async fn run(f: fn() -> i64) -> i64 {{ return f(); }} class C {{ pub v: i64; pub items: Array<i64>; pub fn m(self) {{ let me = self; let t = run(|| {receiver}.v); }} }} fn main() {{}}"
+                "import std::collections::Array; async fn run(f: fn() -> i64) -> i64 {{ return f(); }} class C {{ pub v: i64; pub items: Array<i64>; pub fn m(self) {{ let me = self; let _t = spawn run(|| {receiver}.v); }} }} fn main() {{}}"
             ));
             assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
             assert_eq!(diagnostics[0].code, crate::diagnostics::ErrorCode::E2402);
@@ -2839,7 +2839,7 @@ mod lambda_capture_tests {
     fn c33_a_task_local_lambda_is_not_a_shareable_value() {
         err(
             "async fn apply(g: fn(i64) -> i64, v: i64) -> i64 { return g(v); } \
-             fn main() { let mut y = 1; let t = apply(|x: i64| { y = y + x; return y; }, 2); }",
+             fn main() { let mut y = 1; let t = spawn apply(|x: i64| { y = y + x; return y; }, 2); }",
             "E2402",
         );
     }

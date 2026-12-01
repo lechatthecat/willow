@@ -230,19 +230,19 @@ fn cleanup_cfg_async_emission_orders() {
     // adfr_05_cancel_only_registered_sites
     check_orders(
         "adfr_05_cancel_only_registered_sites",
-        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(10); ready.store(true); await sleep(5000); defer c(20); await sleep(1); }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(10); ready.store(true); await sleep(5000); defer c(20); await sleep(1); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
         "10\n0\n",
     );
     // adfr_06_cancel_before_registration
     check_orders(
         "adfr_06_cancel_before_registration",
-        "fn c() { println(99); }\nasync fn w(ready: AtomicBool, proceed: AtomicBool) { ready.store(true); while !proceed.load() { await yield(); } defer c(); }\nasync fn main() { let ready = AtomicBool::new(false); let proceed = AtomicBool::new(false); let h = w(ready, proceed); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn c() { println(99); }\nasync fn w(ready: AtomicBool, proceed: AtomicBool) { ready.store(true); while !proceed.load() { await yield(); } defer c(); }\nasync fn main() { let ready = AtomicBool::new(false); let proceed = AtomicBool::new(false); let h = spawn w(ready, proceed); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
         "0\n",
     );
     // adfr_11_string_operand_gc_stress_cancel
     check_orders(
         "adfr_11_string_operand_gc_stress_cancel",
-        "fn c(s: String) { println(s); }\nasync fn w(ready: AtomicBool) { let name = \"a\" + \"b\"; defer c(name + \"!\"); ready.store(true); await sleep(5000); }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(\"end\"); }",
+        "fn c(s: String) { println(s); }\nasync fn w(ready: AtomicBool) { let name = \"a\" + \"b\"; defer c(name + \"!\"); ready.store(true); await sleep(5000); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(\"end\"); }",
         "ab!\nend\n",
     );
     // adfr_30_return_unwinds_nested_scopes
@@ -288,7 +288,7 @@ async fn main() {
     let entered = AtomicBool::new(false);
     let released = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
-    let task = worker(entered, released, finished);
+    let task = spawn worker(entered, released, finished);
     while !entered.load() { await yield(); }
     task.cancel();
     while !finished.load() { await yield(); }
@@ -433,11 +433,11 @@ async fn contender(m: Mutex<i64>) {
 async fn main() {
     let m = Mutex::new(0);
     let victim_entered = AtomicBool::new(false);
-    let stopped = victim(m, victim_entered);
+    let stopped = spawn victim(m, victim_entered);
     while !victim_entered.load() {
         await yield();
     }
-    let next = contender(m);
+    let next = spawn contender(m);
     stopped.cancel();
     match await stopped.result() {
         Ok(_) => println("unexpected completion"),

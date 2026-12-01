@@ -9,6 +9,8 @@ use parking::{notify_all_idle_waiters, thread_park_calls_for_test};
 mod task_api;
 pub use task_api::*;
 mod drive;
+mod nested_await;
+pub use nested_await::*;
 #[cfg(all(test, debug_assertions))]
 #[path = "scheduler_worker_failure_tests.rs"]
 mod worker_failure_tests;
@@ -477,10 +479,11 @@ fn register_waiter_sharded(
     // A registering task is suspending at its latest published site; copy its
     // diagnostics where an awaitee's panic chain can read them from another
     // thread.
-    let (name, site) = if current_task_id() == Some(waiter) {
-        crate::stack_trace::async_trace_of(waiter)
+    let (name, site, callers) = if current_task_id() == Some(waiter) {
+        let (name, site) = crate::stack_trace::async_trace_of(waiter);
+        (name, site, Some(nested_await::saved_nested_callers()))
     } else {
-        (None, None)
+        (None, None, None)
     };
     tasks.with_two_mut(awaitee, waiter, |awaitee_task, waiter_task| {
         let Some(awaitee_task) = awaitee_task else {
@@ -499,6 +502,9 @@ fn register_waiter_sharded(
             }
             if let Some(site) = site {
                 task.set_execution_site(crate::stack_trace::ExecutionSite::Published(site));
+            }
+            if let Some(callers) = callers {
+                task.set_nested_callers(callers);
             }
         }
         true
@@ -1954,7 +1960,9 @@ fn claimed_task_work(
             None
         },
         direct_poll: task.cooperative_poll && !cleanup,
-        direct_cancel: task.cooperative_poll && !task.native_cancel_cleanup,
+        direct_cancel: task.cooperative_poll
+            && !task.native_cancel_cleanup
+            && task.nested_native_cleanups == 0,
     };
     TaskExecution::claim(task, cancel_epoch);
     work

@@ -2,7 +2,7 @@
 async fn value() -> i64 { return 4242; }
 async fn batch() -> i64 {
     let scope = TaskScope::new();
-    let handle = value();
+    let handle = spawn value();
     scope.add(handle);
     await scope.finish();
     await yield();

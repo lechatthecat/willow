@@ -21,10 +21,10 @@ async fn serve(tag: i64) -> i64 {
 }
 
 async fn main() {
-    let ok = serve(1);
+    let ok = spawn serve(1);
     println(await ok);
 
-    let cancelled = serve(100);
+    let cancelled = spawn serve(100);
     await sleep(20);
     cancelled.cancel();
     await sleep(60);

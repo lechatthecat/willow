@@ -164,6 +164,13 @@ mod tests {
     fn tuple_let_lookup_probes_scale_linearly() {
         use crate::ir::lower::{SemanticFacts, lower_program_with};
         use crate::semantic::scopes::LOOKUP_PROBES;
+        // The first check in a process parses the bundled std source once;
+        // do that before measuring so the counts do not depend on test order.
+        TypeChecker::new().check_program(
+            &Parser::new(Lexer::new("fn main() {}").tokenize().unwrap())
+                .parse()
+                .0,
+        );
         for lambda in [false, true] {
             let mut samples = Vec::new();
             for count in [8, 16, 32, 64, 128] {

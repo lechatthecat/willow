@@ -137,6 +137,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             None => {
                 let fid = self.func_ids[mangled];
                 let fref = self.module.declare_func_in_func(fid, self.builder.func);
+                self.emit_direct_await_arm_func(fref);
                 self.builder.ins().call(fref, &call_args)
             }
             Some(fnptr) => {
@@ -164,6 +165,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     sig.returns.push(AbiParam::new(self.clif_type(&ret_type)));
                 }
                 let sig_ref = self.builder.import_signature(sig);
+                self.emit_direct_await_arm(fnptr);
                 self.builder.ins().call_indirect(sig_ref, fnptr, &call_args)
             }
         };
@@ -337,6 +339,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             None
         };
         if let Some(fref) = exact {
+            self.emit_direct_await_arm_func(fref);
             let call = self.builder.ins().call(fref, &call_args);
             let values = self
                 .builder
@@ -356,6 +359,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     reference_type(self.module.target_config()).bytes(),
                 ) as i32,
             );
+            // Every guarded target below is the loaded address itself.
+            self.emit_direct_await_arm(fnptr);
 
             for fid in direct_targets.into_iter().flatten() {
                 let fref = self.module.declare_func_in_func(fid, self.builder.func);

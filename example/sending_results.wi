@@ -28,7 +28,7 @@ async fn worker(out: Channel<Gradients>) {
 
 async fn main() {
     let results: Channel<Gradients> = Channel::new();
-    let task = worker(results);
+    let task = spawn worker(results);
     let g = results.recv();
     println(g.steps);
     println(g.values.len());

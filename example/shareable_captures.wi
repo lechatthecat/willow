@@ -24,7 +24,7 @@ async fn main() {
     println(await invoke(operation.apply, 10)); // 20
 
     let channel = Channel<fn(i64) -> i64>::with_capacity(1);
-    let task = receive(channel);
+    let task = spawn receive(channel);
     channel.send(operation.apply);
     println(await task); // 20
 

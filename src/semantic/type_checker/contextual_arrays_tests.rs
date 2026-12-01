@@ -541,7 +541,7 @@ fn empty_array_binding_annotation_diagnostic() {
         ("A", "new A()", "", "t.value();"),
         (
             "Task<i64>",
-            "worker()",
+            "spawn worker()",
             "async fn worker() -> i64 { return 1; }",
             "let result = await t;",
         ),

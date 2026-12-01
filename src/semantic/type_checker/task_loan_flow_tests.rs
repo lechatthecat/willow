@@ -1,5 +1,8 @@
 //! Task loans inside blocks, branches and loops.
 //!
+//! These cases use `spawn`: a direct `await f(x)` runs in the same task and
+//! only borrows its arguments for the call instead of taking task loans.
+//!
 //! A loan ends at an `await` that runs unconditionally in the same block
 //! instance as the call that lent the value. Inside a loop only values created
 //! in the current iteration can be lent.
@@ -34,60 +37,60 @@ fn task_loans_follow_blocks_and_iterations() {
     for (name, body) in [
         (
             "iteration literal",
-            "for i in 0..2 { let c: Array<i64> = [i]; println(await take(c)); }",
+            "for i in 0..2 { let c: Array<i64> = [i]; println(await spawn take(c)); }",
         ),
         (
             "iteration task awaited later",
-            "for i in 0..2 { let c = [i]; let t = take(c); println(i); println(await t); println(c[0]); }",
+            "for i in 0..2 { let c = [i]; let t = spawn take(c); println(i); println(await t); println(c[0]); }",
         ),
         (
             "while iteration",
-            "let mut i = 0; while i < 2 { let c = [i]; await take(c); c.push(1); i += 1; }",
+            "let mut i = 0; while i < 2 { let c = [i]; await spawn take(c); c.push(1); i += 1; }",
         ),
         (
             "nested loop value",
-            "for i in 0..2 { for j in 0..2 { let c = [i, j]; await take(c); println(c[1]); } }",
+            "for i in 0..2 { for j in 0..2 { let c = [i, j]; await spawn take(c); println(c[1]); } }",
         ),
         (
             "branch loan",
-            "let a = [1]; if a.len() > 0 { await take(a); } println(a[0]);",
+            "let a = [1]; if a.len() > 0 { await spawn take(a); } println(a[0]);",
         ),
         (
             "else branch loan",
-            "let a = [1]; if a.len() > 5 { println(0); } else { let t = take(a); await t; } println(a[0]);",
+            "let a = [1]; if a.len() > 5 { println(0); } else { let t = spawn take(a); await t; } println(a[0]);",
         ),
         (
             "match arm loan",
-            "let a = [1]; match a.len() { 1 => { await take(a); } _ => {} } println(a[0]);",
+            "let a = [1]; match a.len() { 1 => { await spawn take(a); } _ => {} } println(a[0]);",
         ),
         (
             "detached iteration task",
-            "let tasks: Array<Task<i64>> = []; for i in 0..3 { let c = [i]; tasks.push(take(c)); } for t in tasks { println(await t); }",
+            "let tasks: Array<Task<i64>> = []; for i in 0..3 { let c = [i]; tasks.push(spawn take(c)); } for t in tasks { println(await t); }",
         ),
         (
             "sending result",
-            "let a = mk(); println(await take(a)); println(a[0]);",
+            "let a = mk(); println(await spawn take(a)); println(a[0]);",
         ),
-        ("sending argument", "println(await take(mk()));"),
+        ("sending argument", "println(await spawn take(mk()));"),
         (
             "sending result per iteration",
-            "for i in 0..2 { let a = mk(); await take(a); a.push(i); }",
+            "for i in 0..2 { let a = mk(); await spawn take(a); a.push(i); }",
         ),
         (
             "continue before await",
-            "for i in 0..3 { let c = [i]; let t = take(c); if i == 1 { continue; } await t; println(c[0]); }",
+            "for i in 0..3 { let c = [i]; let t = spawn take(c); if i == 1 { continue; } await t; println(c[0]); }",
         ),
         (
             "break after await",
-            "for i in 0..3 { let c = [i]; await take(c); if c[0] == 1 { break; } }",
+            "for i in 0..3 { let c = [i]; await spawn take(c); if c[0] == 1 { break; } }",
         ),
         (
             "class per iteration",
-            "for i in 0..2 { let b = new Box(i); println(await boxed(b)); println(b.n); }",
+            "for i in 0..2 { let b = new Box(i); println(await spawn boxed(b)); println(b.n); }",
         ),
         (
             "if-let branch value",
-            "if let Option::Some(n) = Option::Some(1) { let a = [n]; let t = take(a); await t; println(a[0]); }",
+            "if let Option::Some(n) = Option::Some(1) { let a = [n]; let t = spawn take(a); await t; println(a[0]); }",
         ),
     ] {
         let found = errors(body);
@@ -100,79 +103,79 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
     for (name, body, message, help) in [
         (
             "outer value in loop",
-            "let a = [1]; for i in 0..2 { await take(a); }",
+            "let a = [1]; for i in 0..2 { await spawn take(a); }",
             "created outside this loop iteration",
             "inside the loop body",
         ),
         (
             "outer iteration value in inner loop",
-            "for i in 0..2 { let c = [i]; for j in 0..2 { await take(c); } }",
+            "for i in 0..2 { let c = [i]; for j in 0..2 { await spawn take(c); } }",
             "created outside this loop iteration",
             "inside the loop body",
         ),
         (
             "outer class value in loop",
-            "let b = new Box(0); for i in 0..2 { println(await boxed(b)); }",
+            "let b = new Box(0); for i in 0..2 { println(await spawn boxed(b)); }",
             "created outside this loop iteration",
             "inside the loop body",
         ),
         (
             "iteration value joined with outer alias",
-            "let mut o = [0]; for i in 0..2 { let c = [i]; o = c; await take(c); }",
+            "let mut o = [0]; for i in 0..2 { let c = [i]; o = c; await spawn take(c); }",
             "created outside this loop iteration",
             "inside the loop body",
         ),
         (
             "await only in nested branch",
-            "for i in 0..2 { let c = [i]; let t = take(c); if i > 0 { await t; } println(c[0]); }",
+            "for i in 0..2 { let c = [i]; let t = spawn take(c); if i > 0 { await t; } println(c[0]); }",
             "stays lent",
             "same block",
         ),
         (
             "branch loan awaited after branch",
-            "let a = [1]; let mut t = take([0]); if a.len() > 0 { t = take(a); } await t; println(a[0]);",
+            "let a = [1]; let mut t = spawn take([0]); if a.len() > 0 { t = spawn take(a); } await t; println(a[0]);",
             "stays lent",
             "same block",
         ),
         (
             "lent task variable reassigned before await",
-            "let a = [1]; let mut t = take(a); t = take([0]); await t; a.push(2);",
+            "let a = [1]; let mut t = spawn take(a); t = spawn take([0]); await t; a.push(2);",
             "stays lent",
             "same block",
         ),
         (
             "await in short-circuit operand",
-            "let a = [1]; let t = take(a); let ok = a.len() > 5 && (await t) > 0; println(a[0]);",
+            "let a = [1]; let t = spawn take(a); let ok = a.len() > 5 && (await t) > 0; println(a[0]);",
             "",
             "",
         ),
         (
             "use before await in iteration",
-            "for i in 0..2 { let c = [i]; let t = take(c); println(c[0]); await t; }",
+            "for i in 0..2 { let c = [i]; let t = spawn take(c); println(c[0]); await t; }",
             "unavailable until its task has been awaited",
             "await the task",
         ),
         (
             "second loan in iteration",
-            "for i in 0..2 { let c = [i]; let t = take(c); let u = take(c); await t; await u; }",
+            "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(c); await t; await u; }",
             "outstanding task loan",
             "await the task",
         ),
         (
             "unannotated call result",
-            "let d = plain(); println(await take(d));",
+            "let d = plain(); println(await spawn take(d));",
             "cannot lend a borrowed non-Sync value",
             "`@sending`",
         ),
         (
             "unannotated argument",
-            "println(await take(plain()));",
+            "println(await spawn take(plain()));",
             "cannot lend a borrowed non-Sync value",
             "`@sending`",
         ),
         (
             "escaped alias in branch",
-            "let a = [1]; let h: Array<Array<i64>> = []; if a.len() > 0 { h.push(a); await take(a); }",
+            "let a = [1]; let h: Array<Array<i64>> = []; if a.len() > 0 { h.push(a); await spawn take(a); }",
             "alias may have escaped",
             "await the task",
         ),
@@ -197,9 +200,9 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
 #[test]
 fn task_loans_report_one_primary_error_per_value() {
     for body in [
-        "let a = [1]; for i in 0..2 { await take(a); }",
-        "for i in 0..2 { let c = [i]; let t = take(c); let u = take(c); await t; await u; }",
-        "let d = plain(); for i in 0..2 { await take(d); }",
+        "let a = [1]; for i in 0..2 { await spawn take(a); }",
+        "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(c); await t; await u; }",
+        "let d = plain(); for i in 0..2 { await spawn take(d); }",
     ] {
         let found = errors(body);
         let mut spans: Vec<_> = found
@@ -223,13 +226,13 @@ fn task_loan_flow_scales_linearly() {
         // loop nest `size` deep.
         for i in 0..size {
             body.push_str(&format!(
-                "for k{i} in 0..2 {{ let c{i} = [k{i}]; let t{i} = take(c{i}); await t{i}; if c{i}[0] > 0 {{ await take(c{i}); }} }}"
+                "for k{i} in 0..2 {{ let c{i} = [k{i}]; let t{i} = spawn take(c{i}); await t{i}; if c{i}[0] > 0 {{ await spawn take(c{i}); }} }}"
             ));
         }
         for i in 0..size {
             body.push_str(&format!("for d{i} in 0..2 {{ "));
         }
-        body.push_str("let deep = [1]; await take(deep);");
+        body.push_str("let deep = [1]; await spawn take(deep);");
         for _ in 0..size {
             body.push('}');
         }

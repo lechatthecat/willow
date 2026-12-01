@@ -169,7 +169,7 @@ async fn main() {
         let pg_before = pg_drops();
         let params_before = param_drops();
         let waiting = Channel<bool>::new();
-        let task = database(address, cert, user, password, db, "", mode, Some(waiting));
+        let task = spawn database(address, cert, user, password, db, "", mode, Some(waiting));
         select {
             let ready = waiting.recv() => {}
             let result = await task => {
@@ -195,7 +195,7 @@ async fn main() {
         return;
     }
     let listener = net::bind("127.0.0.1:0").unwrap();
-    let server = serve_db(listener, cert, key, address, user, password, db);
+    let server = spawn serve_db(listener, cert, key, address, user, password, db);
     let value = "{\"message\":\"quote: '; DROP TABLE users; -- 日本語\"}";
     println((await client(net::local_addr(listener).unwrap(), cert, value)).unwrap());
     println((await server).unwrap());

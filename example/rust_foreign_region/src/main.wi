@@ -11,8 +11,8 @@ async fn progress() {
 
 fn main() {
     remember_thread();
-    let first = progress();
+    spawn progress();
     println(unknown("unknown input survives"));
-    let second = progress();
+    spawn progress();
     println(blocking("blocking input survives"));
 }

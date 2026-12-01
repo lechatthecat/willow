@@ -252,7 +252,7 @@ fn async_tasks_case() -> BenchmarkCase {
         "async fn work(value: i64) -> i64 { await sleep(0); return value; }\nasync fn main() {\n",
     );
     for index in 0..32 {
-        source.push_str(&format!("let task_{index} = work({index});\n"));
+        source.push_str(&format!("let task_{index} = spawn work({index});\n"));
     }
     source.push_str("let mut total = 0;\n");
     for index in 0..32 {

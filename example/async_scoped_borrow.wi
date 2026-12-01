@@ -16,11 +16,11 @@ async fn main() {
 
     let scope = TaskScope::new();
     let child = scope.child();
-    let first = scope.add(read(&value));
-    let pending = read(&value);
+    let first = scope.add(spawn read(&value));
+    let pending = spawn read(&value);
     let second = child.add(pending);
     let mut counter = 1;
-    child.add(increment(&counter));
+    child.add(spawn increment(&counter));
     await scope.finish();
     println(await first + await second);
     await increment(&counter);
@@ -30,7 +30,7 @@ async fn main() {
     if true {
         let local = 42;
         let nested = parent.child();
-        let task = nested.add(read(&local));
+        let task = nested.add(spawn read(&local));
         await nested.finish();
         println(await task);
     }

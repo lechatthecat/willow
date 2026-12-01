@@ -84,7 +84,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let _p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -250,7 +250,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let _p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v * 6); }
     }
@@ -278,7 +278,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let _p = spawn producer(ch);
     let mut seen = 0;
     while seen < 5 {
         select {
@@ -307,7 +307,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let _p = spawn producer(ch);
     println(ch.recv());
 }
 "#,
@@ -377,7 +377,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -404,8 +404,8 @@ async fn worker(id: i64) -> i64 {
     return id * 10;
 }
 async fn main() {
-    let a = worker(1);
-    let b = worker(2);
+    let a = spawn worker(1);
+    let b = spawn worker(2);
     let x = await a;
     println(x);
     let y = await b;
@@ -436,7 +436,7 @@ async fn producer(ch: Channel<i64>, n: i64) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch, 4);
+    let p = spawn producer(ch, 4);
     let mut seen = 0;
     while seen < 4 {
         select {
@@ -472,7 +472,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let _p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -497,7 +497,7 @@ async fn producer(ch: Channel<String>) -> i64 {
 }
 async fn main() {
     let ch = Channel<String>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -522,7 +522,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let _p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }

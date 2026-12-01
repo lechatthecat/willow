@@ -12,9 +12,9 @@ async fn compute(n: i64) -> i64 {
     return n * n;
 }
 async fn main() {
-    let a = compute(1);
-    let b = compute(2);
-    let c = compute(3);
+    let a = spawn compute(1);
+    let b = spawn compute(2);
+    let c = spawn compute(3);
     println(await a + await b + await c);
 }
 "#;
@@ -47,7 +47,7 @@ async fn main() {
 const NONSYNC_ARG_SRC: &str = r#"
 import std::collections::Array;
 async fn use_xs(xs: Array<i64>) -> i64 { await sleep(1); return xs[0]; }
-async fn forward(xs: Array<i64>) { println(await use_xs(xs)); }
+async fn forward(xs: Array<i64>) { println(await spawn use_xs(xs)); }
 async fn main() { await forward([1, 2, 3]); }
 "#;
 
@@ -78,7 +78,7 @@ async fn worker(id: i64) -> i64 {
 async fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut id = 1;
-    while id <= 30 { tasks.push(worker(id)); id = id + 1; }
+    while id <= 30 { tasks.push(spawn worker(id)); id = id + 1; }
     let mut k = 0;
     let mut mismatches = 0;
     let mut total = 0;
@@ -118,10 +118,10 @@ async fn read(r: RwLock<i64>) -> i64 {
 }
 async fn main() {
     let r = RwLock::new(0);
-    let a = bump(r, 250);
-    let b = bump(r, 250);
-    let c = bump(r, 250);
-    let d = bump(r, 250);
+    let a = spawn bump(r, 250);
+    let b = spawn bump(r, 250);
+    let c = spawn bump(r, 250);
+    let d = spawn bump(r, 250);
     await a; await b; await c; await d;
     println(await read(r));
 }
@@ -141,10 +141,10 @@ async fn bump(m: Mutex<i64>, times: i64) {
 }
 async fn main() {
     let m = Mutex::new(0);
-    let t0 = bump(m, 250);
-    let t1 = bump(m, 250);
-    let t2 = bump(m, 250);
-    let t3 = bump(m, 250);
+    let t0 = spawn bump(m, 250);
+    let t1 = spawn bump(m, 250);
+    let t2 = spawn bump(m, 250);
+    let t3 = spawn bump(m, 250);
     await t0;
     await t1;
     await t2;
@@ -266,6 +266,8 @@ mod panic_policy;
 mod preemption;
 #[path = "concurrency/safepoints.rs"]
 mod safepoints;
+#[path = "concurrency/same_task_await.rs"]
+mod same_task_await;
 #[path = "concurrency/scheduler_locks.rs"]
 mod scheduler_locks;
 #[path = "concurrency/select_evaluation.rs"]

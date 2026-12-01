@@ -439,7 +439,7 @@ fn module_type_parameters_shadow_enum_names_at_runtime() {
 #[test]
 fn missing_task_arguments_render_actionable_help_without_cascade() {
     let stderr = compile_error_stderr(
-        "import std::collections::Array; async fn work() {} async fn main() { let ts: Array<Task> = []; ts.push(work()); for t in ts { await t; } }",
+        "import std::collections::Array; async fn work() {} async fn main() { let ts: Array<Task> = []; ts.push(spawn work()); for t in ts { await t; } }",
     );
     assert!(stderr.contains("error[E0201]"), "{stderr}");
     assert!(

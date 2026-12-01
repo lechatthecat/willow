@@ -96,7 +96,7 @@ fn spin(ready: Channel<i64>) {
 async fn worker(ready: Channel<i64>) { spin(ready); }
 async fn main() {
     let ready = Channel<i64>::new();
-    let task = worker(ready);
+    let task = spawn worker(ready);
     ready.recv();
     task.cancel();
     await task.result();
@@ -199,7 +199,7 @@ async fn worker(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::new();
-    let task = worker(ready);
+    let task = spawn worker(ready);
     ready.recv();
     await sleep(10);
     task.cancel();

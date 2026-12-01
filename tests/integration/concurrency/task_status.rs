@@ -35,7 +35,7 @@ async fn work(n: i64) -> i64 {
 }
 
 async fn main() {
-    let t = work(1);
+    let t = spawn work(1);
     println(t.is_cancelled());
     println(await t);
     println(t.is_cancelled());
@@ -65,7 +65,7 @@ async fn work(runs: Channel<i64>) -> i64 {
 
 async fn main() {
     let runs = Channel<i64>::with_capacity(8);
-    let t = work(runs);
+    let t = spawn work(runs);
     println(await t);
     println(await t);
     println(await t);
@@ -99,7 +99,7 @@ async fn slow() -> i64 {
 }
 
 async fn main() {
-    let t = slow();
+    let t = spawn slow();
     println(t.is_cancelled());
     t.cancel();
     println(t.is_cancelled());
@@ -124,7 +124,7 @@ async fn work() -> i64 {
 }
 
 async fn main() {
-    let t = work();
+    let t = spawn work();
     println(await t);
     t.cancel();
     println(t.is_cancelled());
@@ -152,8 +152,8 @@ async fn work(n: i64) -> i64 {
 }
 
 async fn main() {
-    let fine = work(2);
-    let stopped = work(5000);
+    let fine = spawn work(2);
+    let stopped = spawn work(5000);
     stopped.cancel();
     match await fine.result() {
         Ok(v) => println(v),
@@ -190,7 +190,7 @@ async fn main() {
     let mut cancelled_count = 0;
     let mut sum = 0;
     while spawned < 40 {
-        let t = work(spawned);
+        let t = spawn work(spawned);
         if spawned % 2 == 0 {
             t.cancel();
             if t.is_cancelled() {
@@ -230,12 +230,12 @@ async fn work(n: i64) -> i64 {
 }
 
 async fn main() {
-    let early = work(99);
+    let early = spawn work(99);
     println(await early);
 
     let mut spawned = 0;
     while spawned < 300 {
-        let t = work(spawned);
+        let t = spawn work(spawned);
         let _ = await t;
         spawned = spawned + 1;
     }
@@ -265,16 +265,16 @@ async fn work(n: i64, pending: bool) -> i64 {
 }
 
 async fn main() {
-    let done = work(4, false);
+    let done = spawn work(4, false);
     println(await done);
 
-    let stopped = work(5000, true);
+    let stopped = spawn work(5000, true);
     stopped.cancel();
 
     let mut spawned = 0;
     let mut sum = 0;
     while spawned < 20 {
-        let t = work(spawned, false);
+        let t = spawn work(spawned, false);
         sum = sum + await t;
         spawned = spawned + 1;
     }
@@ -307,7 +307,7 @@ async fn slow() -> i64 {
 }
 
 async fn main() {
-    let stopped = slow();
+    let stopped = spawn slow();
     stopped.cancel();
     println(await stopped);
 }
@@ -334,7 +334,7 @@ async fn slow() -> i64 {
 }
 
 async fn main() {
-    let stopped = slow();
+    let stopped = spawn slow();
     stopped.cancel();
     let value = await stopped;
     println(value);

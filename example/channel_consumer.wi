@@ -16,12 +16,12 @@ async fn consume(ch: Channel<i64>, tag: i64) -> i64 {
 async fn main() {
     let ch = Channel<i64>::new();
 
-    let served = consume(ch, 1);
+    let served = spawn consume(ch, 1);
     await sleep(20);
     ch.send(40);
     println(await served + 2);
 
-    let starved = consume(ch, 2);
+    let starved = spawn consume(ch, 2);
     await sleep(20);
     starved.cancel();
     await sleep(40);

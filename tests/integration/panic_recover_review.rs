@@ -209,7 +209,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 
 fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     if true {
         defer match recover() {
             Some(info) => {
@@ -244,7 +244,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 
 fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let _p = spawn producer(ch);
     if true {
         defer match recover() {
             Some(info) => { println("recovered:" + info.message); },
@@ -277,13 +277,13 @@ async fn faulty() {
 }
 
 async fn watcher() {
-    let bad = faulty();
+    let bad = spawn faulty();
     await bad;
     println("watcher-resumed");
 }
 
 async fn main() {
-    let w = watcher();
+    let w = spawn watcher();
     await w;
     println("main-resumed");
 }
@@ -311,7 +311,7 @@ async fn faulty() {
 }
 
 async fn main() {
-    let bad = faulty();
+    let bad = spawn faulty();
     await bad;
     println("unreachable");
 }
@@ -613,7 +613,7 @@ async fn slow() -> i64 {
 }
 
 async fn main() {
-    let t = slow();
+    let t = spawn slow();
     t.cancel();
     if true {
         defer match recover() {

@@ -7,8 +7,8 @@ async fn work() -> i64 {
 
 async fn main() {
     await sleep(1);
-    let task = work();
+    let task = spawn work();
     println(await task);
     // Explicitly acknowledge an intentionally unused task handle.
-    let _ = work();
+    let _ = spawn work();
 }

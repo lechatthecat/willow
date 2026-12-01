@@ -424,7 +424,7 @@ mod tests {
                     "String"
                 };
                 let returned = if flavor.ends_with("_task") {
-                    "value(x)"
+                    "spawn value(x)"
                 } else {
                     "x"
                 };
@@ -498,7 +498,7 @@ mod tests {
             );
             for i in 0..count {
                 source.push_str(&format!(
-                    "let p{i}: String = \"value\"; let t{i} = read(&p{i});"
+                    "let p{i}: String = \"value\"; let t{i} = spawn read(&p{i});"
                 ));
             }
             for i in 0..count {

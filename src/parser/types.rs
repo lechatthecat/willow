@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn unit_task_annotation_has_no_cascades() {
         let errors = check(
-            "async fn work() {} async fn main() { let ts: Array<Task<()>> = []; ts.push(work()); for t in ts { await t; } }",
+            "async fn work() {} async fn main() { let ts: Array<Task<()>> = []; ts.push(spawn work()); for t in ts { await t; } }",
         );
         assert!(errors.is_empty(), "{errors:?}");
     }
@@ -311,9 +311,9 @@ mod tests {
             "fn main() -> () {}",
             "fn main() -> void {}",
             "async fn main() -> () {}",
-            "async fn work() -> () {} async fn main() { let t: Task<()> = work(); await t; }",
-            "async fn work() {} async fn main() { let t: Task<void> = work(); await t; }",
-            "async fn work() {} async fn main() { let t: JoinHandle<()> = work(); await t; }",
+            "async fn work() -> () {} async fn main() { let t: Task<()> = spawn work(); await t; }",
+            "async fn work() {} async fn main() { let t: Task<void> = spawn work(); await t; }",
+            "async fn work() {} async fn main() { let t: JoinHandle<()> = spawn work(); await t; }",
             "fn consume(t: Task<()>) {} fn main() {}",
             "fn consume(ts: Array<Task<()>>) {} fn main() {}",
             "fn consume(ts: Array<Array<Task<()>>>) {} fn main() {}",
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn bare_task_declaration_does_not_cascade() {
         let errors = check(
-            "async fn work() {} async fn main() { let ts: Array<Task> = []; ts.push(work()); for t in ts { await t; } }",
+            "async fn work() {} async fn main() { let ts: Array<Task> = []; ts.push(spawn work()); for t in ts { await t; } }",
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
     }

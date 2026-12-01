@@ -9,7 +9,7 @@ fn dispatch_reference_source(interface: bool, mode: &str, ty: &str, body: &str) 
             open class Parent {{ pub async fn read(self, text: {mode} {ty}) -> String {{ await yield(); return \"done\"; }} }}
             class Reader extends Parent implements Reading {{}}")
     } else {
-        format!("open class Reading {{ pub open fn read(self, text: {mode} {ty}) -> Task<String> {{ return value(); }} }}
+        format!("open class Reading {{ pub open fn read(self, text: {mode} {ty}) -> Task<String> {{ return spawn value(); }} }}
             class Reader extends Reading {{ pub override async fn read(self, text: {mode} {ty}) -> String {{ await yield(); return \"done\"; }} }}")
     };
     format!(
@@ -30,7 +30,7 @@ fn importer_dispatch_project(
         )
     } else {
         format!(
-            "pub open class Reading {{ pub open fn read(self, text: {mode} {ty}) -> Task<String> {{ return value(); }} }} async fn value() -> String {{ return \"independent\"; }}"
+            "pub open class Reading {{ pub open fn read(self, text: {mode} {ty}) -> Task<String> {{ return spawn value(); }} }} async fn value() -> String {{ return \"independent\"; }}"
         )
     };
     let api = format!("module api; {declaration} fn inspect(x: &String) {{}} fn replace(x: &mut String) {{ x = \"changed\"; }}
@@ -218,7 +218,7 @@ fn async_gc_reference_dispatch_independent_tasks() {
         );
         let source = source.replace(
             "async fn read(self, text: &mut String) -> String { await yield(); return \"done\"; }",
-            "fn read(self, text: &mut String) -> Task<String> { return value(); }",
+            "fn read(self, text: &mut String) -> Task<String> { return spawn value(); }",
         );
         let (out, ok) = compile_and_run_gc_stress_mode(&source, "relocate");
         assert!(ok, "interface={interface}: {out}");
@@ -226,7 +226,7 @@ fn async_gc_reference_dispatch_independent_tasks() {
     }
     let source = r#"
         async fn value() -> String { return "done"; }
-        open class Base { pub open fn read(self, text: &mut String) -> Task<String> { return value(); } }
+        open class Base { pub open fn read(self, text: &mut String) -> Task<String> { return spawn value(); } }
         class Child extends Base {
             pub override async fn read(self, text: &mut String) -> String { return text; }
             pub fn independent(self, text: &mut String) -> Task<String> { return super.read(&text); }
@@ -246,21 +246,25 @@ fn async_gc_reference_method_without_later_caller_read() {
     for mode in ["&", "&mut"] {
         for shape in ["instance", "inherited", "suspending_argument", "static"] {
             let (declaration, receiver, call) = match shape {
-                "static" => ("static async fn read(text", "", "Reader::read(&text, 0)"),
+                "static" => (
+                    "static async fn read(text",
+                    "",
+                    "spawn Reader::read(&text, 0)",
+                ),
                 "inherited" => (
                     "async fn read(self, text",
                     "let reader = new Child();",
-                    "reader.read(&text, 0)",
+                    "spawn reader.read(&text, 0)",
                 ),
                 "suspending_argument" => (
                     "async fn read(self, text",
                     "let reader = new Reader();",
-                    "reader.read(&text, await token())",
+                    "spawn reader.read(&text, await token())",
                 ),
                 _ => (
                     "async fn read(self, text",
                     "let reader = new Reader();",
-                    "reader.read(&text, 0)",
+                    "spawn reader.read(&text, 0)",
                 ),
             };
             let source = format!(
@@ -288,7 +292,7 @@ fn async_gc_reference_method_without_later_caller_read() {
             ),
             (
                 "main.wi",
-                "import reader; async fn main() { let text = \"module\" + \" string\"; let task = reader::read(&text); let result = await task; println(result); }",
+                "import reader; async fn main() { let text = \"module\" + \" string\"; let task = spawn reader::read(&text); let result = await task; println(result); }",
             ),
         ],
         "main.wi",
@@ -298,7 +302,7 @@ fn async_gc_reference_method_without_later_caller_read() {
     let source = r#"
         async fn value(text: String) -> String { return text; }
         open class Base {
-            pub open fn read(self, text: &String) -> Task<String> { return value(text); }
+            pub open fn read(self, text: &String) -> Task<String> { return spawn value(text); }
         }
         class Reader extends Base {
             pub override async fn read(self, text: &String) -> String {
@@ -365,11 +369,11 @@ fn async_gc_reference_paths() {
         for shape in 0..8 {
             let body = match shape {
                 0 => "await update(&x);",
-                1 => "let t = update(&x); await yield(); await t;",
+                1 => "let t = spawn update(&x); await yield(); await t;",
                 2 => "await forward(&x);",
                 3 => "await sync_forward(&x);",
                 4 => "await deferred(&x);",
-                5 => "let s = TaskScope::new(); s.add(update(&x)); await s.finish();",
+                5 => "let s = TaskScope::new(); s.add(spawn update(&x)); await s.finish();",
                 6 => "let mut i = 0; while i < 3 { await update(&x); i = i + 1; }",
                 _ => "await update(&x); await read(&x);",
             };
@@ -466,9 +470,9 @@ fn async_gc_reference_diagnostics() {
         ("let x = \"old\"; await update(&x);", "E1701"),
         ("let mut x = \"old\"; await update(x);", "E1702"),
         ("await update(&(\"old\"));", "E1704"),
-        ("let mut x = \"old\"; let t = update(&x);", "E1708"),
+        ("let mut x = \"old\"; let t = spawn update(&x);", "E1708"),
         (
-            "let mut x = \"old\"; let t = update(&x); let u = update(&x); await t; await u;",
+            "let mut x = \"old\"; let t = spawn update(&x); let u = spawn update(&x); await t; await u;",
             "E1706",
         ),
     ] {
@@ -478,17 +482,33 @@ fn async_gc_reference_diagnostics() {
         assert!(out.contains(code), "{body}: {out}");
         assert!(!out.contains("E1707"), "{out}");
     }
+    // Non-Sync references are only rejected at a task boundary: a direct await
+    // runs in the current task, while `spawn` still reports E2402.
     for mode in ["&", "&mut"] {
-        let source = format!(
-            "import std::collections::Array; async fn use_array(x: {mode} Array<String>) {{ await yield(); }} async fn main() {{ let mut x: Array<String> = [\"old\"]; await use_array(&x); }}"
+        let callee = format!(
+            "import std::collections::Array; async fn use_array(x: {mode} Array<String>) -> i64 {{ await yield(); return x.len(); }}"
         );
-        let out = compile_error_stderr(&source);
+        let (out, ok) = compile_and_run(&format!(
+            "{callee} async fn main() {{ let mut x: Array<String> = [\"old\"]; println(await use_array(&x)); }}"
+        ));
+        assert!(ok, "{out}");
+        assert_eq!(out, "1\n");
+        let out = compile_error_stderr(&format!(
+            "{callee} async fn main() {{ let mut x: Array<String> = [\"old\"]; let t = spawn use_array(&x); await t; }}"
+        ));
         assert!(out.contains("E2402") && out.contains("not `Sync`"), "{out}");
         assert!(!out.contains("E1707"), "{out}");
     }
-    let out = compile_error_stderr(
-        "class Box { pub value: String; } async fn update(x: &mut Box) { x.value = \"changed\"; } async fn main() { let mut x = new Box(\"old\"); await update(&x); }",
-    );
+    let class =
+        "class Box { pub value: String; } async fn update(x: &mut Box) { x.value = \"changed\"; }";
+    let (out, ok) = compile_and_run(&format!(
+        "{class} async fn main() {{ let mut x = new Box(\"old\"); await update(&x); println(x.value); }}"
+    ));
+    assert!(ok, "{out}");
+    assert_eq!(out, "changed\n");
+    let out = compile_error_stderr(&format!(
+        "{class} async fn main() {{ let mut x = new Box(\"old\"); let t = spawn update(&x); await t; }}"
+    ));
     assert!(out.contains("E2402"), "{out}");
 }
 
@@ -538,7 +558,7 @@ fn async_gc_reference_shared_aliases() {
             let mut b = new Box("old"); let alias = b;
             await replace(&b, alias); println(b.value); println(alias.value);
             let text = "shared" + " string";
-            let a = read(&text); let c = read(&text);
+            let a = spawn read(&text); let c = spawn read(&text);
             let first = await a; let second = await c; println(first); println(second);
         }
     "#;
@@ -588,7 +608,7 @@ fn async_gc_reference_panic_and_cancel() {
             defer {{ x = \"cleanup\" + \" value\"; gc_collect(); println(x); }}
             await yield(); {trigger}
         }} async fn main() {{ let mut x = \"old\"; let ready = Channel<i64>::new();
-            let s = TaskScope::new(); s.add(work(&x, ready)); {join} println(x); }}"
+            let s = TaskScope::new(); s.add(spawn work(&x, ready)); {join} println(x); }}"
         );
         let (out, ok) = compile_and_run_gc_stress_mode(&source, "relocate");
         assert!(ok, "cancel={cancel}: {out}");

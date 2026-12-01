@@ -22,7 +22,7 @@ fn tone_01_indexed_await_evaluates_the_subscript_once() {
         "import std::collections::Array;\n\
          async fn w(n: i64, caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return n; }\n\
          fn pick(i: i64) -> i64 { println(\"pick\"); return i; }\n\
-         async fn main() { let tasks: Array<Task<i64>> = [w(20, test_current_task()), w(1, test_current_task())]; let v = await tasks[pick(0)]; println(v); }",
+         async fn main() { let tasks: Array<Task<i64>> = [spawn w(20, test_current_task()), spawn w(1, test_current_task())]; let v = await tasks[pick(0)]; println(v); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -37,7 +37,7 @@ fn tone_02_indexed_await_yields_the_task_it_suspended_on() {
     let (out, ok) = compile_and_run_with_test_sync(
         "import std::collections::Array;\n\
          async fn w(n: i64, caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return n; }\n\
-         async fn main() { let mut i = 0; let tasks: Array<Task<i64>> = [w(20, test_current_task()), w(1, test_current_task())]; \
+         async fn main() { let mut i = 0; let tasks: Array<Task<i64>> = [spawn w(20, test_current_task()), spawn w(1, test_current_task())]; \
          let v = await tasks[i]; i = 1; println(v); }",
         &[("WILLOW_WORKERS", "5")],
     );
@@ -50,7 +50,7 @@ fn tone_03_field_read_await_resumes_on_the_same_task() {
     let (out, ok) = compile_and_run_with_test_sync(
         "class Holder { pub t: Task<i64>; }\n\
          async fn w(n: i64, caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return n; }\n\
-         async fn main() { let h = new Holder(w(20, test_current_task())); println(await h.t); }",
+         async fn main() { let h = new Holder(spawn w(20, test_current_task())); println(await h.t); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -61,7 +61,7 @@ fn tone_03_field_read_await_resumes_on_the_same_task() {
 fn tone_04_ternary_await_resumes_on_the_same_task() {
     let (out, ok) = compile_and_run_with_test_sync(
         "async fn w(n: i64, caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return n; }\n\
-         async fn main() { let a = w(20, test_current_task()); let b = w(1, test_current_task()); let flag = true; \
+         async fn main() { let a = spawn w(20, test_current_task()); let b = spawn w(1, test_current_task()); let flag = true; \
          println(await (flag ? a : b)); }",
         &[("WILLOW_WORKERS", "5")],
     );
@@ -73,7 +73,7 @@ fn tone_04_ternary_await_resumes_on_the_same_task() {
 fn tone_05_task_result_in_a_local_is_awaitable() {
     let (out, ok) = compile_and_run_with_test_sync(
         "async fn w(caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return 7; }\n\
-         async fn main() { let t = w(test_current_task()); let view = t.result(); \
+         async fn main() { let t = spawn w(test_current_task()); let view = t.result(); \
          match await view { Ok(v) => println(v), Err(e) => println(-1), } }",
         &[("WILLOW_WORKERS", "5")],
     );
@@ -87,7 +87,7 @@ fn tone_06_task_result_in_a_local_is_selectable() {
     // `.result()` via the awaited type.
     let (out, ok) = compile_and_run_with_test_sync(
         "async fn w(caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return 7; }\n\
-         async fn main() { let t = w(test_current_task()); let view = t.result(); \
+         async fn main() { let t = spawn w(test_current_task()); let view = t.result(); \
          select { let r = await view => { match r { Ok(v) => println(v), Err(e) => println(-1), } } \
          sleep(60000) => { println(\"late\"); } } }",
         &[("WILLOW_WORKERS", "5")],
@@ -100,7 +100,7 @@ fn tone_06_task_result_in_a_local_is_selectable() {
 fn tone_07_task_result_local_maps_cancellation_to_err() {
     let (out, ok) = compile_and_run(
         "async fn w() -> i64 { let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv(); return 7; }\n\
-         async fn main() { let t = w(); let view = t.result(); t.cancel(); \
+         async fn main() { let t = spawn w(); let view = t.result(); t.cancel(); \
          match await view { Ok(v) => println(v), Err(e) => println(-1), } }",
     );
     assert!(ok, "{out}");
@@ -112,7 +112,7 @@ fn tone_08_plain_task_select_case_still_binds_the_bare_value() {
     // The type-driven decision must not make every case cancel-aware.
     let (out, ok) = compile_and_run_with_test_sync(
         "async fn w(caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return 7; }\n\
-         async fn main() { let t = w(test_current_task()); \
+         async fn main() { let t = spawn w(test_current_task()); \
          select { let v = await t => { println(v + 1); } sleep(60000) => { println(\"late\"); } } }",
         &[("WILLOW_WORKERS", "5")],
     );
@@ -126,7 +126,7 @@ fn tone_09_join_handle_is_awaitable() {
     // the same handle under a legacy name, so it must await.
     let (out, ok) = compile_and_run_with_test_sync(
         "async fn w(caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return 7; }\n\
-         async fn main() { let h: JoinHandle<i64> = w(test_current_task()); println(await h); }",
+         async fn main() { let h: JoinHandle<i64> = spawn w(test_current_task()); println(await h); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -137,7 +137,7 @@ fn tone_09_join_handle_is_awaitable() {
 fn tone_10_join_handle_is_selectable() {
     let (out, ok) = compile_and_run_with_test_sync(
         "async fn w(caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return 7; }\n\
-         async fn main() { let h: JoinHandle<i64> = w(test_current_task()); \
+         async fn main() { let h: JoinHandle<i64> = spawn w(test_current_task()); \
          select { let v = await h => { println(v); } sleep(60000) => { println(\"late\"); } } }",
         &[("WILLOW_WORKERS", "5")],
     );
@@ -151,7 +151,7 @@ fn tone_11_user_result_method_returning_task_stays_plain_in_select() {
     // type is Task<i64>, so the binding is the bare i64 value.
     let (out, ok) = compile_and_run_with_test_sync(
         "async fn w(caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return 7; }\n\
-         class Wrapper { pub fn result(self) -> Task<i64> { return w(test_current_task()); } }\n\
+         class Wrapper { pub fn result(self) -> Task<i64> { return spawn w(test_current_task()); } }\n\
          async fn main() { let wrapper = new Wrapper(); \
          select { let v = await wrapper.result() => { println(v + 1); } \
          sleep(60000) => { println(0); } } }",
@@ -167,7 +167,7 @@ fn tone_12_user_method_returning_task_result_is_evaluated_before_await() {
     // itself must still run; the Wrapper receiver is not the task frame.
     let (out, ok) = compile_and_run_with_test_sync(
         "async fn w(caller: i64) -> i64 { while !test_task_parked(caller) { await yield(); } return 7; }\n\
-         class Wrapper { pub fn view(self) -> TaskResult<i64> { return w(test_current_task()).result(); } }\n\
+         class Wrapper { pub fn view(self) -> TaskResult<i64> { return (spawn w(test_current_task())).result(); } }\n\
          async fn main() { let wrapper = new Wrapper(); \
          match await wrapper.view() { Ok(v) => println(v + 1), Err(e) => println(0), } }",
         &[("WILLOW_WORKERS", "5")],

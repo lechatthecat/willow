@@ -7,7 +7,7 @@ async fn relay(request: Channel<i64>, reply: Channel<i64>) {
 async fn main() {
     let request = Channel<i64>::with_capacity(1);
     let reply = Channel<i64>::with_capacity(1);
-    let worker = relay(request, reply);
+    let worker = spawn relay(request, reply);
     request.send(41);
     println(reply.recv());
     await worker;

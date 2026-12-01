@@ -26,9 +26,9 @@ async fn tick(n: i64) -> i64 {
 
 async fn main() {
     // Started longest-sleep first: spawn order is the REVERSE of wake order.
-    let slow = worker(3, 90);
-    let medium = worker(2, 60);
-    let fast = worker(1, 30);
+    let slow = spawn worker(3, 90);
+    let medium = spawn worker(2, 60);
+    let fast = spawn worker(1, 30);
 
     let a = await fast;
     let b = await medium;
@@ -38,7 +38,7 @@ async fn main() {
     // A sleeper that is cancelled after it has already registered its
     // wake-deadline: the pending timer is dropped, so the program does NOT sit
     // out the five-second sleep, and the task is never polled again.
-    let abandoned = worker(4, 5000);
+    let abandoned = spawn worker(4, 5000);
     await sleep(5);           // let it run far enough to register its timer
     abandoned.cancel();
     println(abandoned.is_cancelled());
@@ -48,7 +48,7 @@ async fn main() {
     let ticks: Array<Task<i64>> = [];
     let mut i = 1;
     while i <= 20 {
-        ticks.push(tick(i));
+        ticks.push(spawn tick(i));
         i = i + 1;
     }
 

@@ -128,9 +128,9 @@ async fn main() {
     println(await label_for(doc, 2));               // final
 
     let shared = Mutex::new(0);
-    let a = contend(shared, 40);
-    let b = contend(shared, 40);
-    let c = contend(shared, 40);
+    let a = spawn contend(shared, 40);
+    let b = spawn contend(shared, 40);
+    let c = spawn contend(shared, 40);
     await a;
     await b;
     await c;

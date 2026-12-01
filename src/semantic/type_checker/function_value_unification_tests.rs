@@ -88,11 +88,11 @@ fn every_function_value_is_accepted_wherever_a_function_type_is() {
         // A mutable binding first holding a named function takes a lambda later.
         "let k = 5; let mut g = inc; g = |x: i64| x + k; println(g(1));",
         // An annotated immutable binding keeps what the value can do.
-        "let f: fn(i64) -> i64 = inc; let t = in_task(f, 1);",
+        "let f: fn(i64) -> i64 = inc; let _t = spawn in_task(f, 1);",
         // Passing to a task: a named function, a captureless and an immutably capturing lambda.
-        "let t = in_task(inc, 1);",
-        "let t = in_task(|x: i64| x * 2, 1);",
-        "let k = 9; let t = in_task(|x: i64| x + k, 1);",
+        "let _t = spawn in_task(inc, 1);",
+        "let _t = spawn in_task(|x: i64| x * 2, 1);",
+        "let k = 9; let _t = spawn in_task(|x: i64| x + k, 1);",
         // A class that promises to be shareable holds shareable function values.
         "let k = 1; let s = new SharedStage(|x: i64| x + k); let f = s.run; println(f(1));",
         "let s = new SharedStage(double); let f = s.run; println(f(1));",
@@ -108,12 +108,12 @@ fn every_function_value_is_accepted_wherever_a_function_type_is() {
 fn only_task_local_function_values_are_kept_from_other_tasks() {
     // A lambda that mutates a capture is task-local wherever it is written.
     rejected(
-        "let mut n = 0; let t = in_task(|x: i64| { n = n + x; return n; }, 1);",
+        "let mut n = 0; let _t = spawn in_task(|x: i64| { n = n + x; return n; }, 1);",
         ErrorCode::E2402,
         "task-local",
     );
     rejected(
-        "let mut n = 0; let f = |x: i64| { n = n + x; return n; }; let t = in_task(f, 1);",
+        "let mut n = 0; let f = |x: i64| { n = n + x; return n; }; let _t = spawn in_task(f, 1);",
         ErrorCode::E2402,
         "task-local",
     );

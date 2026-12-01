@@ -118,9 +118,9 @@ async fn bump(m: Mutex<i64>, n: i64) -> i64 {
 }
 async fn main() {
     let m = Mutex::new(0);
-    let a = bump(m, 3);
+    let a = spawn bump(m, 3);
     await a;
-    let b = bump(m, 4);
+    let b = spawn bump(m, 4);
     await b;
     lock m as cell {
         println(cell);   // 7
@@ -231,7 +231,7 @@ fn test_async_call_is_awaitable_without_spawn() {
         r#"
 async fn work(x: i64) -> i64 { await yield(); return x * 2; }
 async fn main() {
-    let t = work(21);
+    let t = spawn work(21);
     println(await t);
 }
 "#,
@@ -250,8 +250,8 @@ async fn work(id: i64, ticks: i64) -> i64 {
     return id * 100 + i;
 }
 async fn main() {
-    let a = work(1, 2);
-    let b = work(2, 3);
+    let a = spawn work(1, 2);
+    let b = spawn work(2, 3);
     println(await a);
     println(await b);
 }
@@ -286,10 +286,10 @@ fn test_await_returns_when_target_completes_not_draining_all() {
 async fn a_task() -> i64 { return 1; }
 async fn b_task(gate: Channel<i64>, ready: Channel<i64>) -> i64 { println(91); ready.send(test_current_task()); gate.recv(); println(92); return 2; }
 async fn main() {
-    let a = a_task();
+    let a = spawn a_task();
     let gate = Channel<i64>::new();
     let ready = Channel<i64>::new();
-    let b = b_task(gate, ready);
+    let b = spawn b_task(gate, ready);
     let id = ready.recv();
     while !test_task_parked(id) { await yield(); }
     println(await a);
@@ -317,8 +317,8 @@ fn test_unrelated_task_is_still_awaitable_afterwards() {
 async fn a_task() -> i64 { return 1; }
 async fn b_task() -> i64 { println(91); await yield(); println(92); return 2; }
 async fn main() {
-    let a = a_task();
-    let b = b_task();
+    let a = spawn a_task();
+    let b = spawn b_task();
     println(await a);
     println(await b);
     println(99);
@@ -346,8 +346,8 @@ fn test_await_drives_target_dependencies() {
     let (out, ok) = compile_and_run(
         r#"
 async fn c_task() -> i64 { await yield(); return 5; }
-async fn a_task() -> i64 { let c = c_task(); return await c + 1; }
-async fn main() { let a = a_task(); println(await a); }
+async fn a_task() -> i64 { let c = spawn c_task(); return await c + 1; }
+async fn main() { let a = spawn a_task(); println(await a); }
 "#,
     );
     assert!(ok);
@@ -366,10 +366,10 @@ async fn slow(gate: Channel<i64>, ready: Channel<i64>) -> i64 {
     return gate.recv();
 }
 async fn main() {
-    let a = quick();
+    let a = spawn quick();
     let gate = Channel<i64>::new();
     let ready = Channel<i64>::new();
-    let b = slow(gate, ready);
+    let b = spawn slow(gate, ready);
     let id = ready.recv();
     while !test_task_parked(id) { await yield(); }
     println(await a);
@@ -411,7 +411,7 @@ async fn worker(id: i64) -> i64 {
 async fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut id = 1;
-    while id <= 30 { tasks.push(worker(id)); id = id + 1; }
+    while id <= 30 { tasks.push(spawn worker(id)); id = id + 1; }
     let mut total = 0;
     let mut k = 0;
     while k < tasks.len() { total = total + await tasks[k]; k = k + 1; }
@@ -438,8 +438,8 @@ async fn worker(id: i64, ticks: i64) -> i64 {
     return id * 100 + i;
 }
 async fn main() {
-    let a = worker(1, 2);
-    let b = worker(2, 3);
+    let a = spawn worker(1, 2);
+    let b = spawn worker(2, 3);
     println(await a);
     println(await b);
 }
@@ -559,7 +559,7 @@ async fn word() -> String {
 }
 
 async fn main() {
-    let number_task = number();
+    let number_task = spawn number();
     let value = await number_task;
     println(value);
     println(await flag());
@@ -619,7 +619,7 @@ async fn work(x: i64) -> i64 {
 }
 
 async fn main() {
-    let h = work(21);
+    let h = spawn work(21);
     println(await h);
 }
 "#,
@@ -637,9 +637,9 @@ async fn square(x: i64) -> i64 {
 }
 
 async fn main() {
-    let a = square(3);
-    let b = square(4);
-    let c = square(5);
+    let a = spawn square(3);
+    let b = spawn square(4);
+    let c = spawn square(5);
     println(await a);
     println(await b);
     println(await c);

@@ -311,7 +311,9 @@ impl TypeChecker {
         for arg in args.iter().skip(params.len()) {
             self.check_expr(&arg.expr);
         }
-        self.check_async_call_captures(params, args, info.is_async);
+        let direct = self.is_direct_await(id, info.is_async);
+        self.check_async_call_captures(params, args, info.is_async, direct);
+        self.note_async_call(id, info.is_async);
         if info.foreign {
             self.check_foreign_call(span, info.is_async);
         }

@@ -93,7 +93,8 @@ fn fixture(n: usize, start: usize, end: usize) -> Snapshot {
                 indirect: None,
                 fallback: Vec::new(),
                 target: "f".into(),
-                location: location.clone()
+                location: location.clone(),
+                task_site: None,
             };
             n
         ],

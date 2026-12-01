@@ -4,6 +4,26 @@ use cranelift_codegen::ir::{InstBuilder, Value, types};
 use willow_abi::runtime_symbols::names as rt;
 
 impl<'a, 'b> FuncGen<'a, 'b> {
+    /// Immediately before the call instruction of a direct `await f(args)`,
+    /// arm `target`, the exact address that instruction calls. Only an async
+    /// constructor at that address starts its frame inside the current task.
+    pub(super) fn emit_direct_await_arm(&mut self, target: Value) {
+        if std::mem::take(&mut self.suspension.direct_await_arm) {
+            self.emit_void_runtime_call(rt::willow_frame_arm, &[target]);
+        }
+    }
+
+    /// [`Self::emit_direct_await_arm`] for a direct call of `fref`.
+    pub(super) fn emit_direct_await_arm_func(&mut self, fref: cranelift_codegen::ir::FuncRef) {
+        if self.suspension.direct_await_arm {
+            let target = self
+                .builder
+                .ins()
+                .func_addr(reference_type(self.module.target_config()), fref);
+            self.emit_direct_await_arm(target);
+        }
+    }
+
     pub(super) fn emit_flat_start_task(
         &mut self,
         callee: crate::semantic::ids::FunctionId,
@@ -17,6 +37,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let fref = self.module.declare_func_in_func(fid, self.builder.func);
         let pushed = self.emit_callstack_push(&callee.to_string(), span);
         let depth = self.emit_pre_user_call_panic_depth(&callee.to_string());
+        self.emit_direct_await_arm_func(fref);
         let call = self.builder.ins().call(fref, args);
         let frame = self.builder.inst_results(call)[0];
         if pushed {

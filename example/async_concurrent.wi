@@ -25,7 +25,7 @@ async fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut id = 1;
     while id <= 30 {
-        tasks.push(worker(id));
+        tasks.push(spawn worker(id));
         id = id + 1;
     }
 

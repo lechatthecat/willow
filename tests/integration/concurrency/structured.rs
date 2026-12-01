@@ -21,8 +21,8 @@ async fn main() {
     let done = AtomicI64::new(0);
     let ready = AtomicI64::new(0);
     let token = CancellationToken::new();
-    let first = token.attach(worker(done, ready));
-    let second = token.attach(worker(done, ready));
+    let first = token.attach(spawn worker(done, ready));
+    let second = token.attach(spawn worker(done, ready));
     while ready.load() < 2 { await yield(); }
     token.cancel();
     match await first.result() { Ok(value) => println("bad"), Err(Cancelled) => println("first"), }
@@ -44,7 +44,7 @@ async fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; 
 async fn main() {
     let token = CancellationToken::new();
     token.cancel();
-    let task = token.attach(slow());
+    let task = token.attach(spawn slow());
     match await task.result() { Ok(value) => println(value), Err(Cancelled) => println("cancelled"), }
     println(token.is_cancelled());
 }
@@ -62,7 +62,7 @@ async fn slow() { let gate = Channel<i64>::new(); gate.recv(); }
 async fn main() {
     let parent = CancellationToken::new();
     let child = parent.child();
-    let task = child.attach(slow());
+    let task = child.attach(spawn slow());
     parent.cancel();
     match await task.result() { Ok(value) => println("bad"), Err(Cancelled) => println("child"), }
     println(child.is_cancelled());
@@ -81,7 +81,7 @@ async fn value() -> i64 { await yield(); return 7; }
 async fn main() {
     let parent = CancellationToken::new();
     let child = parent.child();
-    let parent_task = parent.attach(value());
+    let parent_task = parent.attach(spawn value());
     child.cancel();
     println(await parent_task);
     println(parent.is_cancelled());
@@ -104,8 +104,8 @@ async fn main() {
     let total = AtomicI64::new(0);
     let gate = Channel<i64>::new();
     let scope = TaskScope::new();
-    let first = scope.add(add(total, 10, gate));
-    let second = scope.add(add(total, 20, gate));
+    let first = scope.add(spawn add(total, 10, gate));
+    let second = scope.add(spawn add(total, 20, gate));
     test_observe_next_task();
     let finishing = scope.finish();
     let id = test_observed_task();
@@ -132,7 +132,7 @@ async fn slow(ready: AtomicBool) { await yield(); ready.store(true); let gate = 
 async fn main() {
     let ready = AtomicBool::new(false);
     let scope = TaskScope::new();
-    let task = scope.add(slow(ready));
+    let task = scope.add(spawn slow(ready));
     while !ready.load() { await yield(); }
     scope.cancel();
     match await scope.finish() { Ok(value) => println("bad"), Err(Cancelled) => println("cancelled"), }
@@ -155,8 +155,8 @@ async fn main() {
     let gate = Channel<i64>::new();
     let parent = TaskScope::new();
     let child = parent.child();
-    parent.add(set(value, gate));
-    child.add(set(value, gate));
+    parent.add(spawn set(value, gate));
+    child.add(spawn set(value, gate));
     test_observe_next_task();
     let finishing = parent.finish();
     let id = test_observed_task();
@@ -181,7 +181,7 @@ async fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; 
 async fn main() {
     let scope = TaskScope::new();
     let finishing = scope.finish();
-    let late = scope.add(slow());
+    let late = scope.add(spawn slow());
     match await finishing { Ok(value) => println("finished"), Err(Cancelled) => println("bad"), }
     match await late.result() { Ok(value) => println(value), Err(Cancelled) => println("late-cancelled"), }
 }
@@ -200,7 +200,7 @@ async fn main() {
     let channel = Channel<i64>::new();
     let scope = TaskScope::new();
     test_observe_next_task();
-    scope.add(receive(channel));
+    scope.add(spawn receive(channel));
     let id = test_observed_task();
     if id <= 0 { panic("channel receiver did not spawn its task"); }
     while !test_task_parked(id) { await yield(); }
@@ -274,8 +274,8 @@ async fn text(value: String) -> String { await yield(); return value + "!"; }
 async fn main() {
     let parent = TaskScope::new();
     let child = parent.child();
-    let first = parent.add(text("a" + "b"));
-    let second = child.add(text("c" + "d"));
+    let first = parent.add(spawn text("a" + "b"));
+    let second = child.add(spawn text("c" + "d"));
     match await parent.finish() { Ok(value) => println("done"), Err(Cancelled) => println("bad"), }
     println(await first);
     println(await second);
@@ -308,7 +308,7 @@ fn structured_14_concurrent_finish_calls_report_one_cancelled_outcome() {
 async fn slow() { let gate = Channel<i64>::new(); gate.recv(); }
 async fn main() {
     let scope = TaskScope::new();
-    scope.add(slow());
+    scope.add(spawn slow());
     let first = scope.finish();
     let second = scope.finish();
     scope.cancel();
@@ -334,7 +334,7 @@ async fn text(ready: Channel<i64>) -> String {
 async fn main() {
     let scope = TaskScope::new();
     let ready = Channel<i64>::new();
-    scope.add(text(ready));
+    scope.add(spawn text(ready));
     let id = ready.recv();
     while !test_task_finished(id) { await yield(); }
     gc_collect();

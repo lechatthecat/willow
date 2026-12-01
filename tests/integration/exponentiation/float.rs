@@ -302,7 +302,7 @@ async fn value() -> f64 {
     return 2.0;
 }
 async fn main() {
-    let task = value();
+    let task = spawn value();
     println(await task ** 0.5);
 }
 "#;

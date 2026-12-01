@@ -1124,7 +1124,7 @@ mod tests {
                 let declaration = if interface {
                     "pub interface Reading extends Sync { fn read(self, x: &mut String) -> Task<String>; }"
                 } else {
-                    "pub open class Reading { pub open fn read(self, x: &mut String) -> Task<String> { return value(); } }"
+                    "pub open class Reading { pub open fn read(self, x: &mut String) -> Task<String> { return spawn value(); } }"
                 };
                 let join = if joined { "await task;" } else { "" };
                 f.write("api.wi", &format!("module api; async fn value() -> String {{ return \"v\"; }} {declaration} pub async fn use_reader(reader: Reading) {{ let mut text = \"local\"; let task = reader.read(&text); {join} }}"));
@@ -1133,7 +1133,7 @@ mod tests {
                 let method = if asynchronous {
                     "async fn read(self, x: &mut String) -> String { return x; }"
                 } else {
-                    "fn read(self, x: &mut String) -> Task<String> { return value(); }"
+                    "fn read(self, x: &mut String) -> Task<String> { return spawn value(); }"
                 };
                 f.write("main.wi", &format!("import api::Reading; import api::use_reader; async fn value() -> String {{ return \"v\"; }} class Reader {relation} Reading {{ pub {modifier} {method} }} async fn main() {{ await use_reader(new Reader()); }}"));
                 assert_eq!(
@@ -1154,14 +1154,14 @@ mod tests {
                 let declaration = if interface {
                     "interface Base extends Sync { fn read(self, x: &mut String) -> Task<String>; }"
                 } else {
-                    "open class Base { pub open fn read(self, x: &mut String) -> Task<String> { return value(); } }"
+                    "open class Base { pub open fn read(self, x: &mut String) -> Task<String> { return spawn value(); } }"
                 };
                 let relation = if interface { "implements" } else { "extends" };
                 let override_kw = if interface { "" } else { "override" };
                 let signature = if asynchronous {
                     "async fn read(self, x: &mut String) -> String { return x; }"
                 } else {
-                    "fn read(self, x: &mut String) -> Task<String> { return value(); }"
+                    "fn read(self, x: &mut String) -> Task<String> { return spawn value(); }"
                 };
                 f.write("main.wi", &format!("async fn value() -> String {{ return \"v\"; }} {declaration} class Child {relation} Base {{ pub {override_kw} {signature} }} fn use_base(c: Base) {{ let mut text = \"local\"; let task = c.read(&text); }} fn main() {{ use_base(new Child()); }}"));
                 assert_eq!(
@@ -2268,23 +2268,34 @@ mod tests {
 
     #[test]
     fn revision_imported_lock_wait_async_and_witness_edits_match_cold() {
-        let f = Fixture::new();
-        f.write("main.wi", "import worker; async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); lock m as value { worker::run(ch); } }");
-        let mut warm = AnalysisRevision::default();
-        let _symbols = warm.symbols.enter();
-        for (body, allowed) in [
-            ("pub fn run(ch: Channel<i64>) {}", true),
-            ("pub fn run(ch: Channel<i64>) { ch.recv(); }", false),
-            ("\n\n pub fn run(ch: Channel<i64>) { ch.recv(); }", false),
-            // Keep body offsets identical across sync/async signature edits.
-            ("pub       fn run(ch: Channel<i64>) { ch.recv(); }", false),
-            ("pub async fn run(ch: Channel<i64>) { ch.recv(); }", true),
-            ("pub       fn run(ch: Channel<i64>) { ch.recv(); }", false),
-            ("pub fn run(ch: Channel<i64>) {}", true),
-        ] {
-            f.write("worker.wi", body);
-            assert_eq!(f.compare(&mut warm), allowed);
-            assert_eq!(f.compare(&mut warm), allowed);
+        // `main.wi` stays fixed per call form; only the imported signature
+        // changes, so every flip must invalidate main through the import.
+        // A bare call accepts only a sync callee (async is E0814); a spawned
+        // call accepts only an async callee (sync is E0815).
+        for (start, sync_ok, async_ok) in [("", None, false), ("spawn ", Some(false), true)] {
+            let f = Fixture::new();
+            let mut warm = AnalysisRevision::default();
+            let _symbols = warm.symbols.enter();
+            f.write("main.wi", &format!("import worker; async fn main() {{ let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); lock m as value {{ {start}worker::run(ch); }} }}"));
+            for (body, sync_allowed) in [
+                ("pub fn run(ch: Channel<i64>) {}", true),
+                ("pub fn run(ch: Channel<i64>) { ch.recv(); }", false),
+                ("\n\n pub fn run(ch: Channel<i64>) { ch.recv(); }", false),
+                // Keep body offsets identical across sync/async signature edits.
+                ("pub       fn run(ch: Channel<i64>) { ch.recv(); }", false),
+                ("pub async fn run(ch: Channel<i64>) { ch.recv(); }", true),
+                ("pub       fn run(ch: Channel<i64>) { ch.recv(); }", false),
+                ("pub fn run(ch: Channel<i64>) {}", true),
+            ] {
+                let allowed = if body.contains("async") {
+                    async_ok
+                } else {
+                    sync_ok.unwrap_or(sync_allowed)
+                };
+                f.write("worker.wi", body);
+                assert_eq!(f.compare(&mut warm), allowed, "{start}{body}");
+                assert_eq!(f.compare(&mut warm), allowed, "{start}{body}");
+            }
         }
     }
 

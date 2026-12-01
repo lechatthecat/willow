@@ -72,7 +72,7 @@ fn coop_gc_04_joinhandle_keeps_result_alive() {
         r#"
 async fn tag(n: i64) -> String { return "tag"; }
 async fn main() {
-    let h = tag(7);
+    let h = spawn tag(7);
     gc_collect();
     gc_collect();
     println(await h);
@@ -118,7 +118,7 @@ async fn work(x: i64) -> i64 {
     return x + 1;
 }
 async fn main() {
-    let h = work(41);
+    let h = spawn work(41);
     println(await h);
 }
 "#,
@@ -142,9 +142,9 @@ async fn tag(name: String) -> String {
     return "hi " + name;
 }
 async fn main() {
-    let h1 = add(40, 2);
-    let h2 = add(10, 5);
-    let h3 = tag("willow");
+    let h1 = spawn add(40, 2);
+    let h2 = spawn add(10, 5);
+    let h3 = spawn tag("willow");
     println(await h1);
     println(await h2);
     println(await h3);
@@ -187,7 +187,7 @@ async fn work(x: i64) -> i64 {
 }
 async fn main() {
     println(1);
-    let h = work(42);
+    let h = spawn work(42);
     println(2);
     let r = await h;
     println(3);
@@ -241,8 +241,8 @@ async fn worker(id: i64) -> i64 {
     return id;
 }
 async fn main() {
-    let a = worker(1);
-    let b = worker(2);
+    let a = spawn worker(1);
+    let b = spawn worker(2);
     println(await a + await b);
 }
 "#,
@@ -290,8 +290,8 @@ async fn worker(id: i64) -> i64 {
     return id;
 }
 async fn main() {
-    let a = worker(1);
-    let b = worker(2);
+    let a = spawn worker(1);
+    let b = spawn worker(2);
     println(await a + await b);
 }
 "#,
@@ -325,7 +325,7 @@ async fn keep(text: String) -> String {
     return held + "?";
 }
 async fn main() {
-    let task = keep("yield");
+    let task = spawn keep("yield");
     gc_collect();
     println(await task);
 }
@@ -346,9 +346,9 @@ async fn worker(id: i64) -> i64 {
     return id;
 }
 async fn main() {
-    let a = worker(1);
-    let b = worker(2);
-    let c = worker(3);
+    let a = spawn worker(1);
+    let b = spawn worker(2);
+    let c = spawn worker(3);
     println(await a + await b + await c);
 }
 "#,
@@ -384,7 +384,7 @@ async fn f() -> i64 {
     return 42;
 }
 async fn main() {
-    let h = bg();
+    let h = spawn bg();
     let x = await f();
     println(x);
     await h;

@@ -36,7 +36,7 @@ async fn main() {
 #[test]
 fn shareable_captures_cli_rejections_keep_capture_labels() {
     for (setup, operation) in [
-        ("let a = [1]; let f = || a.len();", "let _ = run(f);"),
+        ("let a = [1]; let f = || a.len();", "let _ = spawn run(f);"),
         ("let a = [1]; let f = || a.len();", "channel.send(f);"),
         (
             "let a = [1]; let f = || a.len();",
@@ -44,7 +44,7 @@ fn shareable_captures_cli_rejections_keep_capture_labels() {
         ),
         (
             "let mut a = 0; let f = || a; let writer = || { a = a + 1; };",
-            "let _ = run(f); writer();",
+            "let _ = spawn run(f); writer();",
         ),
     ] {
         let source = format!(
@@ -72,7 +72,7 @@ fn shareable_captures_cli_reassignment_replaces_capture_labels() {
         "match choice { true => { f = || b.len(); }, false => { f = || b.len(); } };",
     ] {
         for transfer in [
-            "let _ = run(f);",
+            "let _ = spawn run(f);",
             "channel.send(f);",
             "select { channel.send(f) => {} }",
         ] {
@@ -121,7 +121,7 @@ fn shareable_captures_cli_deferred_and_loop_exits_keep_causal_labels() {
         ),
     ] {
         for transfer in [
-            "let _ = run(f);",
+            "let _ = spawn run(f);",
             "channel.send(f);",
             "select { channel.send(f) => {} }",
         ] {
@@ -234,7 +234,7 @@ fn shareable_captures_cli_match_and_call_effects_keep_causal_labels() {
             "f"
         };
         for transfer in [
-            format!("let _ = run({value});"),
+            format!("let _ = spawn run({value});"),
             format!("channel.send({value});"),
             format!("select {{ channel.send({value}) => {{}} }}"),
         ] {

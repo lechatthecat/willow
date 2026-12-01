@@ -155,7 +155,7 @@ fn lirreq_48_async_functions_without_language_suspension_are_lir() {
     let (ok, stderr) = compile_with_compiler_env(
         r#"
 async fn work(n: i64) -> i64 { return n + 1; }
-async fn main() { work(1); }
+async fn main() { spawn work(1); }
 "#,
         LIR_LOG,
     );

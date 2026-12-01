@@ -23,9 +23,9 @@ async fn count_to(id: i64) -> i64 {
 
 async fn main() {
     // Start all three tasks (each async call schedules an eager Task)...
-    let a = count_to(1);
-    let b = count_to(2);
-    let c = count_to(3);
+    let a = spawn count_to(1);
+    let b = spawn count_to(2);
+    let c = spawn count_to(3);
 
     // ...then wait for them. The interleaving happens while we drive the
     // scheduler here.

@@ -115,6 +115,11 @@ impl Model {
         let args = self.args(to);
         match edge.kind {
             Kind::Direct | Kind::Imported => writeln!(source, "{prefix}f{to}({args});"),
+            // An async override starts a task the caller never waits for.
+            Kind::Virtual if self.async_virtual => writeln!(
+                source,
+                "let o{serial}: {prefix}B{to} = new {prefix}D{to}(); let _ = spawn o{serial}.run({args});"
+            ),
             Kind::Virtual => writeln!(
                 source,
                 "let o{serial}: {prefix}B{to} = new {prefix}D{to}(); o{serial}.run({args});"

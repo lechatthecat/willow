@@ -61,6 +61,9 @@ pub(crate) fn analyze_with(
         match &block.terminator {
             SourceTerminator::Suspend { operation, .. } => {
                 framed.extend(liveness.live_out.iter(block.id.0));
+                // Pinned operands get exclusive slots. A direct await's
+                // nested-stack word depends on this: resume and the cancel
+                // entry read it as null-or-stack at every suspension point.
                 operation.for_each_local(|id| {
                     pinned.insert(id);
                 });

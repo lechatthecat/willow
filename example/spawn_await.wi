@@ -1,9 +1,12 @@
-// Eager task creation and awaiting. Calling an `async fn` returns a Task that
-// runs on the cooperative scheduler; `await task` waits for it and yields the
-// result. (Willow has no `spawn` keyword — an async call *is* the task.)
+// Starting and waiting for tasks.
 //
-// `await` is the ONE way to wait for a task, so the waiting function must be
-// `async` — hence `async fn main()`.
+// `spawn f(args)` starts an async call as a task and gives a `Task<T>` that
+// runs on the cooperative scheduler; `await task` waits for it and yields the
+// result. `await f(args)` calls and waits in one step. An async call written
+// any other way is a compile error (E0814), so every task start is visible.
+//
+// `await` waits, so the waiting function must be `async` — hence
+// `async fn main()`.
 
 async fn square(x: i64) -> i64 {
     return x * x;
@@ -13,15 +16,30 @@ async fn add(a: i64, b: i64) -> i64 {
     return a + b;
 }
 
+async fn report(done: Channel<String>) {
+    done.send("detached task finished");
+}
+
 async fn main() {
-    let a = square(3);
-    let b = square(4);
-    let c = square(5);
+    // Three tasks run alongside main until each is awaited.
+    let a = spawn square(3);
+    let b = spawn square(4);
+    let c = spawn square(5);
 
     println(await a);
     println(await b);
     println(await c);
 
-    let x = add(10, 32);
-    println(await x);
+    // Call and wait directly: no task handle in the code.
+    println(await add(10, 32));
+
+    // A task can be started inside the arguments of another.
+    let total = spawn add(await square(2), await square(3));
+    println(await total);
+
+    // `spawn f(args);` as a statement detaches the task on purpose; this
+    // one reports back through a channel instead of a handle.
+    let done = Channel<String>::new();
+    spawn report(done);
+    println(done.recv());
 }

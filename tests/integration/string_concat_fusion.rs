@@ -409,8 +409,8 @@ async fn label(id: i64) -> String {
     return acc;
 }
 async fn main() {
-    let a = label(1);
-    let b = label(2);
+    let a = spawn label(1);
+    let b = spawn label(2);
     let ra = await a;
     let rb = await b;
     println(ra.len() + rb.len());

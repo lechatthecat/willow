@@ -1517,7 +1517,9 @@ impl FuncGen<'_, '_> {
                 .push_back(im::Vector::new());
         }
         self.diagnostics.fault_site_span = Some(span);
+        self.suspension.direct_await_arm = self.suspension.direct_await_tasks.contains(&local);
         let result = self.emit_lir_rvalue(function, value, span);
+        self.suspension.direct_await_arm = false;
         if !self.locals.terminated {
             if function.locals[local.0 as usize].is_gc_owner()
                 || !matches!(

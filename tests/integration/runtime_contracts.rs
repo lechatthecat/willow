@@ -340,22 +340,43 @@ fn contracts_native_check_sites_do_not_multiply_with_returns() {
 
 #[test]
 fn contracts_async_failure_matches_ordinary_task_panic() {
-    let source = r#"
+    // A direct await runs the callee in the awaiting task, so its failure
+    // propagates like a plain call's and the caller's recover catches it.
+    let direct = r#"
 async fn f()->i64 ensures false { await yield(); return 1; }
 async fn main() {
  if true { defer match recover() { Some(info) => println(info.message), None => {} } println(await f()); }
  println("after");
 }
 "#;
-    for release in [false, true] {
-        let (out, err, ok) = run(source, release);
-        assert!(!ok, "{out}\n{err}");
-        assert!(err.contains("contract violation: ensures"), "{err}");
-        let ordinary = source
+    // A spawned task is a separate task: its failure is not recovered by the
+    // awaiting task and ends the program.
+    let spawned = direct.replace(
+        "println(await f());",
+        "let t = spawn f(); println(await t);",
+    );
+    let ordinary = |source: &str| {
+        source
             .replace("ensures false", "")
-            .replace("return 1;", "panic(\"ordinary task panic\"); return 1;");
-        let (out, err, ok) = run(&ordinary, release);
-        assert!(!ok, "{out}\n{err}");
-        assert!(err.contains("ordinary task panic"), "{err}");
+            .replace("return 1;", "panic(\"ordinary task panic\"); return 1;")
+    };
+    for release in [false, true] {
+        for (source, message) in [
+            (direct.to_string(), "contract violation: ensures"),
+            (ordinary(direct), "ordinary task panic"),
+        ] {
+            let (out, err, ok) = run(&source, release);
+            assert!(ok, "{out}\n{err}");
+            assert_eq!(out, format!("{message}\nafter\n"), "{err}");
+        }
+        for (source, message) in [
+            (spawned.clone(), "contract violation: ensures"),
+            (ordinary(&spawned), "ordinary task panic"),
+        ] {
+            let (out, err, ok) = run(&source, release);
+            assert!(!ok, "{out}\n{err}");
+            assert!(err.contains(message), "{err}");
+            assert!(!out.contains("after"), "{out}");
+        }
     }
 }

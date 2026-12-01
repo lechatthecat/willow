@@ -6,7 +6,7 @@ async fn work(shared: Mutex<i64>, n: i64) {
 async fn main() {
     let shared = Mutex::new(0);
     println("@start work");
-    let task = work(shared, 1600000);
+    let task = spawn work(shared, 1600000);
     await task;
     println("@end work");
     lock shared as value { println(value); }

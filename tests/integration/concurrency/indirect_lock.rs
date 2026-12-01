@@ -150,7 +150,7 @@ fn indirect_lock_08_waiting_lambda_local_call() {
 fn indirect_lock_09_async_call_lambda_accepted() {
     accepted(
         "ind09",
-        "async fn work(x: i64) -> i64 { await sleep(1); return x; }\nasync fn main() { let m = Mutex::new(0); let f = |x: i64| work(x); let mut t = work(0); lock m as v { t = f(1); } println(await t); }\n",
+        "async fn work(x: i64) -> i64 { await sleep(1); return x; }\nasync fn main() { let m = Mutex::new(0); let f = |x: i64| spawn work(x); let mut t = spawn work(0); lock m as v { t = f(1); } println(await t); }\n",
     );
 }
 

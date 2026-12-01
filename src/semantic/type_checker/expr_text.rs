@@ -12,6 +12,15 @@ pub(crate) fn simple_expr_text(expr: &Expr) -> Option<String> {
     write_expr(expr, 0, &mut out).then_some(out)
 }
 
+/// [`simple_expr_text`] of an expression quoted before `.member`: a spawned
+/// call would need parentheses there, so it is not quoted.
+pub(super) fn simple_receiver_text(expr: &Expr) -> Option<String> {
+    if expr.spawn_keyword().is_some() {
+        return None;
+    }
+    simple_expr_text(expr)
+}
+
 /// The rendered arguments of a call, without the parentheses.
 pub(super) fn simple_args_text(args: &[CallArg]) -> Option<String> {
     let mut out = String::new();
@@ -26,6 +35,14 @@ fn write_expr(expr: &Expr, depth: usize, out: &mut String) -> bool {
         return false;
     }
     let depth = depth + 1;
+    if expr.spawn_keyword().is_some() {
+        // Only the outermost call carries `spawn`: a spawned receiver needs
+        // parentheses, which this renderer does not produce.
+        if depth > 1 {
+            return false;
+        }
+        out.push_str("spawn ");
+    }
     match expr {
         Expr::Integer(n, ..) => out.push_str(&n.to_string()),
         Expr::Bool(b, ..) => out.push_str(if *b { "true" } else { "false" }),

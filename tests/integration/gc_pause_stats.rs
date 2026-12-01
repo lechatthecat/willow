@@ -231,8 +231,8 @@ fn gcpause_16_stops_from_other_tasks_are_visible() {
 async fn main() {{
     let minors = gc_minor_collections();
     let before = gc_pause_count();
-    let first = worker(1000000);
-    let second = worker(1000000);
+    let first = spawn worker(1000000);
+    let second = spawn worker(1000000);
     let done = await first + await second;
     let collected = gc_minor_collections() - minors;
     println(done == 2000000 && collected > 0 && gc_pause_count() - before >= collected);

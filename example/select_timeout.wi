@@ -19,7 +19,7 @@ async fn slow_worker() -> i64 {
 // up to the nearest timeout deadline, so a slow task cannot make a near
 // timeout wait for it.
 async fn wait_with_timeout() {
-    let t = slow_worker();
+    let t = spawn slow_worker();
     select {
         let v = await t => { println(v); }
         sleep(30) => { println("gave up on the slow worker"); }
@@ -34,7 +34,7 @@ async fn main() {
         sleep(25) => { println("no message in time"); }
     }
 
-    let t = worker();
+    let t = spawn worker();
     select {
         let v = await t => { println(v); }
         sleep(5000) => { println("worker too slow"); }

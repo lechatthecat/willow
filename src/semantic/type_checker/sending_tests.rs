@@ -99,7 +99,7 @@ fn sending_results_are_owned_by_the_caller() {
         ),
         (
             "sending parameter into task",
-            "async fn eat(@sending r: Res) { println(r.n); } async fn main() { let t = eat(new Res([], 1)); await t; }",
+            "async fn eat(@sending r: Res) { println(r.n); } async fn main() { let t = spawn eat(new Res([], 1)); await t; }",
         ),
         (
             "fresh branches",
@@ -186,8 +186,20 @@ fn sending_rejects_aliased_values() {
         ),
         (
             "loan and transfer in one call",
-            "async fn both(a: Array<i64>, @sending b: Array<i64>) {} async fn main() { let a = [1]; await both(a, a); }",
+            "async fn both(a: Array<i64>, @sending b: Array<i64>) {} async fn main() { let a = [1]; await spawn both(a, a); }",
             "after permanent transfer",
+        ),
+        (
+            // A direct await lends nothing to a task, but the callee still
+            // holds its first argument while it owns the second.
+            "alias and transfer in one direct await",
+            "async fn both(a: Array<i64>, @sending b: Array<i64>) {} async fn main() { let a = [1]; await both(a, a); }",
+            "same direct await also borrows",
+        ),
+        (
+            "aliased transfer in one direct await",
+            "async fn both(@sending b: Array<i64>, a: Array<i64>) {} async fn main() { let a = [1]; let c = a; await both(c, a); }",
+            "same direct await also borrows",
         ),
     ] {
         let found = errors(body);

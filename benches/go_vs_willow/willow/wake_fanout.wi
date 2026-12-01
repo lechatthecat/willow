@@ -22,7 +22,7 @@ async fn main() {
     while i < count {
         let wake = Channel<i64>::with_capacity(1);
         wakes.push(wake);
-        parked_worker(wake, done);
+        spawn parked_worker(wake, done);
         i = i + 1;
     }
 

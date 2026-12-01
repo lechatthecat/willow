@@ -99,10 +99,10 @@ async fn main() {
 
     // Four tasks hammering the same mutex. Without the lock this would lose
     // updates; with it the total is exact.
-    let t0 = deposit_many(account, 250);
-    let t1 = deposit_many(account, 250);
-    let t2 = deposit_many(account, 250);
-    let t3 = deposit_many(account, 250);
+    let t0 = spawn deposit_many(account, 250);
+    let t1 = spawn deposit_many(account, 250);
+    let t2 = spawn deposit_many(account, 250);
+    let t3 = spawn deposit_many(account, 250);
     await t0;
     await t1;
     await t2;

@@ -2,7 +2,7 @@ use super::*;
 
 // ----------------------------------------------------------------------------
 // Cooperative task await (willow: async work migrated off one-OS-thread-per
-// task onto the cooperative scheduler). Calling an async fn queues a
+// task onto the cooperative scheduler). `spawn f(args)` queues a
 // lightweight task; `await` suspends until its target completes.
 // ----------------------------------------------------------------------------
 
@@ -13,9 +13,9 @@ fn coop_spawn_01_await_order_independent() {
         r#"
 async fn sq(x: i64) -> i64 { return x * x; }
 async fn main() {
-    let a = sq(2);
-    let b = sq(3);
-    let c = sq(4);
+    let a = spawn sq(2);
+    let b = spawn sq(3);
+    let c = spawn sq(4);
     println(await c);
     println(await a);
     println(await b);
@@ -33,14 +33,14 @@ fn coop_spawn_02_many_tasks() {
         r#"
 async fn id(x: i64) -> i64 { return x; }
 async fn main() {
-    let a = id(1);
-    let b = id(2);
-    let c = id(3);
-    let d = id(4);
-    let e = id(5);
-    let f = id(6);
-    let g = id(7);
-    let h = id(8);
+    let a = spawn id(1);
+    let b = spawn id(2);
+    let c = spawn id(3);
+    let d = spawn id(4);
+    let e = spawn id(5);
+    let f = spawn id(6);
+    let g = spawn id(7);
+    let h = spawn id(8);
     let total = await a + await b + await c + await d
         + await e + await f + await g + await h;
     println(total);
@@ -65,7 +65,7 @@ async fn producer(ch: Channel<i64>) {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let h = producer(ch);
+    let h = spawn producer(ch);
     println(ch.recv());
     println(ch.recv());
     println(ch.recv());
@@ -92,8 +92,8 @@ async fn value(b: Box) -> i64 {
 }
 async fn main() {
     let b = Box::new(7);
-    let h1 = label(b, "tag");
-    let h2 = value(b);
+    let h1 = spawn label(b, "tag");
+    let h2 = spawn value(b);
     println(await h1);
     println(await h2);
 }
@@ -110,8 +110,8 @@ fn coop_spawn_05_bool_result() {
         r#"
 async fn positive(x: i64) -> bool { return x > 0; }
 async fn main() {
-    let a = positive(5);
-    let b = positive(-5);
+    let a = spawn positive(5);
+    let b = spawn positive(-5);
     println(await a);
     println(await b);
 }

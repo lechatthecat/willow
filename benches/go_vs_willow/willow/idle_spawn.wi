@@ -21,7 +21,7 @@ async fn main() {
     println("SPAWN_START");
     let mut i = 0;
     while i < count {
-        idle_worker(gate);
+        spawn idle_worker(gate);
         i = i + 1;
     }
     println("SPAWN_DONE");

@@ -158,7 +158,7 @@ fn count() -> i64 {
 async fn main() {
     let mut k: i64 = 0;
     while k < 1000 { Store::values.push(1); k = k + 1; }
-    let task = grow();
+    let task = spawn grow();
     let n = count();
     println(n);
     await task;
@@ -204,7 +204,7 @@ fn spin(ready: Channel<i64>) -> i64 {
 async fn worker(ready: Channel<i64>) { spin(ready); }
 async fn main() {
     let ready = Channel<i64>::new();
-    let task = worker(ready);
+    let task = spawn worker(ready);
     ready.recv();
     task.cancel();
     await task.result();
@@ -264,7 +264,7 @@ async fn main() {
     let start = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let xs: Array<i64> = [1, 2, 3, 4];
-    let task = churn(start, ready);
+    let task = spawn churn(start, ready);
     ready.recv();
     let before = gc_major_collections();
     start.send(1);

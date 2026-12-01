@@ -75,8 +75,8 @@ async fn nested_plus_ten(values: FrozenArray<i64>) -> Array<i64> {
 async fn main() {
     let left: Array<i64> = [1, 2, 3, 4];
     let right: Array<i64> = [9, 8, 7];
-    let first = nested_twice(left.freeze());
-    let second = nested_plus_ten(right.freeze());
+    let first = spawn nested_twice(left.freeze());
+    let second = spawn nested_plus_ten(right.freeze());
     println((await second).to_string());
     println((await first).to_string());
 }

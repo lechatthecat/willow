@@ -35,7 +35,7 @@ fn stmo_01_coop_timeout_fires() {
 #[test]
 fn stmo_02_coop_recv_beats_timeout() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn feed(ch: Channel<i64>, owner: i64) { while !test_task_parked(owner) { await yield(); } ch.send(5); }\nasync fn main() { let ch = Channel<i64>::new(); let f = feed(ch, test_current_task()); select { let v = ch.recv() => { println(v); } sleep(60000) => { println(\"t\"); } } await f; }",
+        "async fn feed(ch: Channel<i64>, owner: i64) { while !test_task_parked(owner) { await yield(); } ch.send(5); }\nasync fn main() { let ch = Channel<i64>::new(); let f = spawn feed(ch, test_current_task()); select { let v = ch.recv() => { println(v); } sleep(60000) => { println(\"t\"); } } await f; }",
         &[],
     );
     assert!(ok, "{out}");
@@ -54,7 +54,7 @@ fn stmo_04_sync_recv_beats_timeout() {
 #[test]
 fn stmo_05_coop_task_await_beats_timeout() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn quick(owner: i64) -> i64 { while !test_task_parked(owner) { await yield(); } return 7; }\nasync fn main() { let t = quick(test_current_task()); select { let v = await t => { println(v); } sleep(60000) => { println(\"late\"); } } }",
+        "async fn quick(owner: i64) -> i64 { while !test_task_parked(owner) { await yield(); } return 7; }\nasync fn main() { let t = spawn quick(test_current_task()); select { let v = await t => { println(v); } sleep(60000) => { println(\"late\"); } } }",
         &[],
     );
     assert!(ok, "{out}");
@@ -66,7 +66,7 @@ fn stmo_06_sync_task_case_is_rejected() {
     // A task case IS an `await`, so a sync `select` cannot wait on a task; its channel and
     // `sleep` cases stay legal.
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn quick() -> i64 { await sleep(10); return 9; }\nfn main() { let t = quick(); select { let v = await t => { println(v); } sleep(60000) => { println(\"late\"); } } }",
+        "async fn quick() -> i64 { await sleep(10); return 9; }\nfn main() { let t = spawn quick(); select { let v = await t => { println(v); } sleep(60000) => { println(\"late\"); } } }",
         &[],
     );
     assert!(!ok);
@@ -90,7 +90,7 @@ fn stmo_06b_sync_select_still_allows_channel_and_sleep_cases() {
 #[test]
 fn stmo_07_await_binding_typed() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn quick(owner: i64) -> i64 { while !test_task_parked(owner) { await yield(); } return 20; }\nasync fn main() { let t = quick(test_current_task()); select { let v = await t => { println(v + 1); } sleep(60000) => { } } }",
+        "async fn quick(owner: i64) -> i64 { while !test_task_parked(owner) { await yield(); } return 20; }\nasync fn main() { let t = spawn quick(test_current_task()); select { let v = await t => { println(v + 1); } sleep(60000) => { } } }",
         &[],
     );
     assert!(ok, "{out}");
@@ -100,7 +100,7 @@ fn stmo_07_await_binding_typed() {
 #[test]
 fn stmo_08_discard_await_binding() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn quick(owner: i64) { while !test_task_parked(owner) { await yield(); } }\nasync fn main() { let t = quick(test_current_task()); select { await t => { println(8); } sleep(60000) => { } } }",
+        "async fn quick(owner: i64) { while !test_task_parked(owner) { await yield(); } }\nasync fn main() { let t = spawn quick(test_current_task()); select { await t => { println(8); } sleep(60000) => { } } }",
         &[],
     );
     assert!(ok, "{out}");
@@ -128,7 +128,7 @@ async fn advance() {
 }
 fn exercise() {
     let ch = Channel<i64>::new();
-    advance();
+    spawn advance();
     select {
         let v = ch.recv() => { println(v); }
         sleep(5000) => { println("far"); }
@@ -146,7 +146,7 @@ async fn main() { test_set_time(0); test_observe_next_task(); exercise(); }
 #[test]
 fn stmo_11_completed_task_immediate() {
     let (out, ok) = compile_and_run(
-        "async fn quick() -> i64 { return 3; }\nasync fn main() { let t = quick(); await t; select { let v = await t => { println(v); } sleep(60000) => { println(\"late\"); } } }",
+        "async fn quick() -> i64 { return 3; }\nasync fn main() { let t = spawn quick(); await t; select { let v = await t => { println(v); } sleep(60000) => { println(\"late\"); } } }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "3\n");
@@ -155,7 +155,7 @@ fn stmo_11_completed_task_immediate() {
 #[test]
 fn stmo_12_cancelled_await_panics() {
     let (out, ok) = compile_and_run_check_exit(
-        "async fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nasync fn main() { let t = slow(); t.cancel(); await t.result(); select { let v = await t => { println(v); } sleep(60000) => { } } }",
+        "async fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nasync fn main() { let t = spawn slow(); t.cancel(); await t.result(); select { let v = await t => { println(v); } sleep(60000) => { } } }",
     );
     assert!(!ok);
     assert!(out.contains("cancelled task"), "{out}");
@@ -203,7 +203,7 @@ async fn main() {
     let ch = Channel<i64>::new();
     let gate = Channel<i64>::new();
     let calls = AtomicI64::new(0);
-    let p = poke(ch, gate, test_current_task());
+    let p = spawn poke(ch, gate, test_current_task());
     select {
         let v = ch.recv() => { println(v); }
         sleep(delay(calls)) => { println("t"); }
@@ -241,7 +241,7 @@ fn stmo_17_gc_stress_timeout_string_channel() {
 #[test]
 fn stmo_18_await_string_result() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn name(owner: i64) -> String { while !test_task_parked(owner) { await yield(); } return \"wil\" + \"low\"; }\nasync fn main() { let t = name(test_current_task()); select { let v = await t => { println(v); } sleep(60000) => { } } }",
+        "async fn name(owner: i64) -> String { while !test_task_parked(owner) { await yield(); } return \"wil\" + \"low\"; }\nasync fn main() { let t = spawn name(test_current_task()); select { let v = await t => { println(v); } sleep(60000) => { } } }",
         &[],
     );
     assert!(ok, "{out}");
@@ -262,8 +262,8 @@ async fn feed(ch: Channel<i64>, owner: i64) {
 async fn main() {
     let ch = Channel<i64>::new();
     let gate = Channel<i64>::new();
-    let t = slow(gate);
-    let f = feed(ch, test_current_task());
+    let t = spawn slow(gate);
+    let f = spawn feed(ch, test_current_task());
     select {
         let v = ch.recv() => { println(v); }
         let w = await t => { println(w); }

@@ -58,7 +58,7 @@ async fn main() {
     let stats = new Stats(AtomicI64::new(0), Mutex::new(0));
     let tally = Mutex::new(new Tally(0));
     let tasks: Array<Task<i64>> = [];
-    for i in 0..8 { tasks.push(work(cfg, stats, tally, 100)); }
+    for i in 0..8 { tasks.push(spawn work(cfg, stats, tally, 100)); }
     for t in tasks { await t; }
     println(cfg.labels[0] + " " + stats.hits.load().to_string());
     lock stats.total as t { println(cfg.labels[1] + " " + t.to_string()); }

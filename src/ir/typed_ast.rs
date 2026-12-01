@@ -491,7 +491,7 @@ impl HirExpr {
             HirExprKind::ObjectLiteral { fields, .. } => fields.iter().map(|(_, e)| e).collect(),
             HirExprKind::ReferenceArg { place } => vec![place],
             HirExprKind::Range { start, end } => vec![start, end],
-            HirExprKind::Await { inner } | HirExprKind::TryPropagate { inner } => vec![inner],
+            HirExprKind::Await { inner, .. } | HirExprKind::TryPropagate { inner } => vec![inner],
             HirExprKind::Lambda { body, .. } => nested_exprs(body),
             HirExprKind::Match { scrutinee, arms } => {
                 let mut out = vec![&**scrutinee];
@@ -807,6 +807,9 @@ pub enum HirExprKind {
     /// `await task`; `ty` is the `T` of the awaited `Task<T>`/`Future<T>`.
     Await {
         inner: Box<HirExpr>,
+        /// `await f(args)` of a call not started with `spawn`: the callee runs
+        /// inside the awaiting task instead of as a scheduler task.
+        direct: bool,
     },
     /// `expr?`; `ty` is the success `T` of the inner `Result<T, E>`/`Option<T>`.
     TryPropagate {

@@ -401,12 +401,18 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 result,
                 result_ty,
                 cancel_aware,
+                drive,
             } => {
-                self.emit_coop_frame_await(
-                    self.suspension.lir_frame_offsets[task],
-                    suspends,
-                    frame,
-                );
+                let task_slot = self.suspension.lir_frame_offsets[task];
+                match drive {
+                    Some(drive) => self.emit_coop_direct_await(
+                        task_slot,
+                        self.suspension.lir_frame_offsets[drive],
+                        suspends,
+                        frame,
+                    ),
+                    None => self.emit_coop_frame_await(task_slot, suspends, frame),
+                }
                 let task_frame = self.load_lir_local(function, *task);
                 if let Some(result) = result {
                     let value = self
@@ -597,7 +603,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         self.emit_task_boundary(Some(value), &symbol, suspends, *frame);
                         continue;
                     }
+                    self.suspension.direct_await_arm =
+                        self.suspension.direct_await_tasks.contains(local);
                     let result = self.emit_lir_rvalue(function, value, *span);
+                    self.suspension.direct_await_arm = false;
                     if !self.locals.terminated
                         && (function.locals[local.0 as usize].is_gc_owner()
                             || !matches!(
@@ -722,12 +731,18 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 LirInst::Let {
                     local, ty, value, ..
                 } => {
+                    self.suspension.direct_await_arm =
+                        self.suspension.direct_await_tasks.contains(local);
                     let val = self.emit_lir_operand_store(function, value, ty);
+                    self.suspension.direct_await_arm = false;
                     self.store_lir_local(function, *local, val);
                 }
                 LirInst::Assign { local, value, .. } => {
                     let target = function.locals[local.0 as usize].ty.clone();
+                    self.suspension.direct_await_arm =
+                        self.suspension.direct_await_tasks.contains(local);
                     let val = self.emit_lir_operand_store(function, value, &target);
+                    self.suspension.direct_await_arm = false;
                     self.store_lir_local(function, *local, val);
                 }
                 LirInst::Unsupported { reason, .. } => {

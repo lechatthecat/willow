@@ -390,8 +390,8 @@ async fn main() {
         i = i + 1;
     }
     println(total);
-    let a = held(10);
-    let b = held(20);
+    let a = spawn held(10);
+    let b = spawn held(20);
     let x = await a;
     let y = await b;
     println(x + y);
@@ -907,8 +907,8 @@ async fn main() {
     bump(&n, 5);
     await sleep(0);
     println(n);
-    let a = step(1);
-    let b = step(100);
+    let a = spawn step(1);
+    let b = spawn step(100);
     println(await a);
     println(await b);
     let mut kept = new Node(7);

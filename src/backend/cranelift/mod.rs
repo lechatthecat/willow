@@ -1634,6 +1634,11 @@ struct SuspensionState {
     cleanup_selector_offset: Option<i32>,
     lir_defer_offsets: HashMap<crate::ir::lowered::LirDeferId, i32>,
     lir_send_offsets: HashMap<crate::ir::lowered::LirLocalId, i32>,
+    /// Task locals filled by the call of a direct `await f(args)`.
+    direct_await_tasks: std::rc::Rc<std::collections::HashSet<crate::ir::lowered::LirLocalId>>,
+    /// Set while emitting the value of such a local: the call instruction
+    /// that produces it arms its exact callee address first.
+    direct_await_arm: bool,
 }
 
 #[derive(Default)]

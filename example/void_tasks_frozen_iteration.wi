@@ -6,8 +6,8 @@ async fn work() -> () {}
 
 async fn main() {
     let tasks: Array<Task<()>> = [];
-    tasks.push(work());
-    tasks.push(work());
+    tasks.push(spawn work());
+    tasks.push(spawn work());
     for task in tasks {
         await task;
     }

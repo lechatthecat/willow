@@ -237,9 +237,9 @@ async fn main() {
     let b = Mutex::new(0);
     let entered = AtomicBool::new(false);
     let next_entered = AtomicBool::new(false);
-    let stopped = victim(a, b, entered, next_entered);
+    let stopped = spawn victim(a, b, entered, next_entered);
     while !entered.load() { await yield(); }
-    let next = contender(a, b, next_entered);
+    let next = spawn contender(a, b, next_entered);
     stopped.cancel();
     match await stopped.result() {
         Ok(_) => println("unexpected completion"),

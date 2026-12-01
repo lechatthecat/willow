@@ -29,6 +29,9 @@ struct Graph {
     names: HashMap<String, Vec<usize>>,
     scopes: Vec<Vec<String>>,
     uses: Vec<(usize, usize, Span)>,
+    /// Arguments passed to a direct await: the callee holds them until the
+    /// call returns, so a transfer in the same call is a conflict.
+    direct_uses: Vec<(usize, usize, Span)>,
     transfers: Vec<(usize, usize, usize, Span)>,
     escapes: Vec<(usize, usize, Span)>,
     declarations: HashMap<usize, usize>,
@@ -170,6 +173,21 @@ impl Graph {
         if let Some(id) = self.values.get(&value.id()).copied() {
             self.uses.push((id, self.ticks, value.span()));
         }
+    }
+
+    /// A direct-await argument: the callee runs in this task and its body may
+    /// not retain a loan payload, so passing one is a plain use. Any other
+    /// value may be retained and escapes. Returns whether it was a use.
+    fn lend_to_direct_await(&mut self, value: &Expr) -> bool {
+        let Some(id) = self.values.get(&value.id()).copied() else {
+            return true;
+        };
+        if !self.loan_payload[id] {
+            return false;
+        }
+        self.uses.push((id, self.ticks, value.span()));
+        self.direct_uses.push((id, self.ticks, value.span()));
+        true
     }
 
     fn escape(&mut self, value: &Expr) {
@@ -469,6 +487,7 @@ impl TypeChecker {
             }
             moved.entry(root).or_insert(tick);
         }
+        same_call_direct_borrows(state, &moved, &mut diagnostics);
         let intervals = loan_intervals(state, &moved);
         let mut positions = HashMap::<usize, usize>::new();
         for (id, tick, span) in std::mem::take(&mut state.graph.uses) {
@@ -570,7 +589,7 @@ impl TypeChecker {
             }
             self.push(with_boundary_witness(Diagnostic::new(Severity::Error, ErrorCode::E2402, reason)
                 .with_label(Label::primary(span, "exclusive task access cannot be established"))
-                .with_note("this value is not `Sync`; even immediately awaited calls require proof of exclusive access")
+                .with_note("this value is not `Sync`; sharing it with a spawned task requires proof of exclusive access")
                 .with_help(loan_help(reason)), &state.witnesses));
         }
         #[cfg(test)]
@@ -661,6 +680,11 @@ impl TypeChecker {
             if self.local.sending_args.contains(&arg.expr.id()) {
                 continue;
             }
+            if self.local.direct_await_args.contains(&arg.expr.id())
+                && state.graph.lend_to_direct_await(&arg.expr)
+            {
+                continue;
+            }
             if sending {
                 state.graph.escape(&arg.expr);
             } else if transfers {
@@ -687,6 +711,7 @@ impl TypeChecker {
         state: &mut OwnershipState,
         call: &MethodCallExpr,
         result: Option<usize>,
+        direct_method: bool,
     ) {
         state.graph.use_value(&call.object);
         let builtin = self
@@ -754,7 +779,16 @@ impl TypeChecker {
             }
         }
         let local_builtin = matches!(builtin, Some(B::Array | B::Map)) || option_action.is_some();
-        if !send && !receive {
+        // The receiver of a directly awaited, statically known async method
+        // is `self` in a body checked not to retain it: a plain use (already
+        // recorded above), like a loan that ends at once.
+        let direct_receiver = direct_method
+            && state
+                .graph
+                .values
+                .get(&call.object.id())
+                .is_some_and(|id| state.graph.loan_payload[*id]);
+        if !send && !receive && !direct_receiver {
             state.graph.alias(result, &call.object);
             if !local_builtin && !self.isolated_method(call, &mut state.sync) {
                 state.graph.escape(&call.object);
@@ -763,7 +797,9 @@ impl TypeChecker {
         for arg in &call.args {
             if send {
                 state.graph.transfer(&arg.expr);
-            } else {
+            } else if !(self.local.direct_await_args.contains(&arg.expr.id())
+                && state.graph.lend_to_direct_await(&arg.expr))
+            {
                 state.graph.alias(result, &arg.expr);
                 state.graph.escape(&arg.expr);
                 // Collection insertion retains its argument even when
@@ -876,6 +912,7 @@ impl TypeChecker {
             .filter(|arg| self.local.task_loan_args.contains(&arg.expr.id()))
             .map(|arg| &arg.expr)
             .collect();
+        let mut direct_method = false;
         if let Expr::MethodCall(call) = expr {
             let (is_async, is_open) = match self.expr_types.get(&call.object.id()) {
                 Some(Type::Named(class)) => *state
@@ -892,6 +929,7 @@ impl TypeChecker {
             if is_async && state.graph.values.contains_key(&call.object.id()) {
                 loan_values.push(&call.object);
             }
+            direct_method = is_async && !is_open && !self.local.spawned_calls.contains(&call.id);
             if !loan_values.is_empty() && (!is_async || is_open) {
                 state.loan_errors.push((
                     call.span,
@@ -1009,12 +1047,17 @@ impl TypeChecker {
                 }
             }
             Expr::StaticCall(call) => self.transfer_static_call(state, expr, call, result),
-            Expr::MethodCall(call) => self.transfer_method_call(state, call, result),
+            Expr::MethodCall(call) => self.transfer_method_call(state, call, result, direct_method),
             Expr::Call(call) => {
                 let variant = self.enum_variant_resolutions.contains_key(&call.id);
                 let sending = self.local.sending_results.contains(&call.id);
                 for arg in &call.args {
                     if self.local.sending_args.contains(&arg.expr.id()) {
+                        continue;
+                    }
+                    if self.local.direct_await_args.contains(&arg.expr.id())
+                        && state.graph.lend_to_direct_await(&arg.expr)
+                    {
                         continue;
                     }
                     if !variant {
@@ -1042,6 +1085,24 @@ impl TypeChecker {
         }
         if state.select_sends.contains(&expr.id()) {
             state.graph.transfer(expr);
+        }
+    }
+}
+
+/// Reject a direct await that borrows a value and transfers the same value in
+/// one call: the callee would see the payload both lent and moved.
+fn same_call_direct_borrows(
+    state: &mut OwnershipState,
+    moved: &HashMap<usize, usize>,
+    diagnostics: &mut Vec<(Span, &'static str)>,
+) {
+    for (id, tick, span) in std::mem::take(&mut state.graph.direct_uses) {
+        let root = state.graph.root(id);
+        if moved.get(&root) == Some(&tick) {
+            diagnostics.push((
+                span,
+                "cannot transfer a non-Sync value that the same direct await also borrows",
+            ));
         }
     }
 }
@@ -1247,10 +1308,10 @@ mod tests {
         for (name, body, bad) in [
             (
                 "immediate",
-                "let a = [1]; await take(a); println(a[0]);",
+                "let a = [1]; await spawn take(a); println(a[0]);",
                 false,
             ),
-            ("temporary", "await take([1]);", false),
+            ("temporary", "await spawn take([1]);", false),
             (
                 "multiple arguments",
                 "let a = [1]; let b = [2]; await pair(a, b); println(a[0]); println(b[0]);",
@@ -1263,104 +1324,112 @@ mod tests {
             ),
             (
                 "parallel",
-                "let a = [1]; let b = [2]; let t = take(a); let u = take(b); await t; println(a[0]); await u; println(b[0]);",
+                "let a = [1]; let b = [2]; let t = spawn take(a); let u = spawn take(b); await t; println(a[0]); await u; println(b[0]);",
                 false,
             ),
             (
                 "alias restored",
-                "let a = [1]; let b = a; let t = take(a); await t; println(b[0]);",
+                "let a = [1]; let b = a; let t = spawn take(a); await t; println(b[0]);",
                 false,
             ),
             (
                 "task alias",
-                "let a = [1]; let t = take(a); let u = t; await u; println(a[0]);",
+                "let a = [1]; let t = spawn take(a); let u = t; await u; println(a[0]);",
                 false,
             ),
             (
                 "repeat",
-                "let a = [1]; await take(a); await take(a); println(a[0]);",
+                "let a = [1]; await spawn take(a); await spawn take(a); println(a[0]);",
                 false,
             ),
-            ("detached move", "let a = [1]; let t = take(a);", false),
+            (
+                "detached move",
+                "let a = [1]; let t = spawn take(a);",
+                false,
+            ),
             (
                 "early read",
-                "let a = [1]; let t = take(a); println(a[0]); await t;",
+                "let a = [1]; let t = spawn take(a); println(a[0]); await t;",
                 true,
             ),
             (
                 "early write",
-                "let a = [1]; let t = take(a); a[0] = 2; await t;",
+                "let a = [1]; let t = spawn take(a); a[0] = 2; await t;",
                 true,
             ),
             (
                 "early alias",
-                "let a = [1]; let b = a; let t = take(a); println(b[0]); await t;",
+                "let a = [1]; let b = a; let t = spawn take(a); println(b[0]); await t;",
                 true,
             ),
             (
                 "second task",
-                "let a = [1]; let t = take(a); let u = take(a); await t; await u;",
+                "let a = [1]; let t = spawn take(a); let u = spawn take(a); await t; await u;",
                 true,
             ),
             (
                 "wrong await",
-                "let a = [1]; let b = [2]; let t = take(a); let u = take(b); await u; println(a[0]); await t;",
+                "let a = [1]; let b = [2]; let t = spawn take(a); let u = spawn take(b); await u; println(a[0]); await t;",
                 true,
             ),
             (
                 "escaped before",
-                "let a = [1]; opaque(a); await take(a);",
+                "let a = [1]; opaque(a); await spawn take(a);",
                 true,
             ),
             (
                 "opaque during",
-                "let a = [1]; let t = take(a); opaque(a); await t;",
+                "let a = [1]; let t = spawn take(a); opaque(a); await t;",
                 true,
             ),
             (
                 "mutex before",
-                "let a = [1]; let m = Mutex::new(a); await take(a);",
+                "let a = [1]; let m = Mutex::new(a); await spawn take(a);",
                 true,
             ),
             (
                 "mutex during",
-                "let a = [1]; let t = take(a); let m = Mutex::new(a); await t;",
+                "let a = [1]; let t = spawn take(a); let m = Mutex::new(a); await t;",
                 true,
             ),
-            ("field", "let h = new Holder([1]); await take(h.a);", false),
+            (
+                "field",
+                "let h = new Holder([1]); await spawn take(h.a);",
+                false,
+            ),
             (
                 "contained alias",
-                "let a = [1]; let h = new Holder(a); await take(a);",
+                "let a = [1]; let h = new Holder(a); await spawn take(a);",
                 false,
             ),
             (
                 "conditional await",
-                "let a = [1]; let t = take(a); if true { await t; } println(a[0]);",
+                "let a = [1]; let t = spawn take(a); if true { await t; } println(a[0]);",
                 true,
             ),
             (
                 "conditional loan",
-                "let a = [1]; if true { await take(a); }",
+                "let a = [1]; if true { await spawn take(a); }",
                 false,
             ),
             (
                 "loop loan",
-                "let a = [1]; while false { await take(a); }",
+                "let a = [1]; while false { await spawn take(a); }",
                 true,
             ),
             (
                 "deferred alias",
-                "let a = [1]; defer { println(a[0]); } let t = take(a); await t;",
+                "let a = [1]; defer { println(a[0]); } let t = spawn take(a); await t;",
                 true,
             ),
             (
                 "captured alias",
-                "let a = [1]; let f: fn() -> i64 = || a[0]; await take(a);",
+                "let a = [1]; let f: fn() -> i64 = || a[0]; await spawn take(a);",
                 true,
             ),
             (
                 "task reassigned",
-                "let a = [1]; let mut t = take(a); t = take([2]); await t; println(a[0]);",
+                "let a = [1]; let mut t = spawn take(a); t = spawn take([2]); await t; println(a[0]);",
                 true,
             ),
         ] {
@@ -1380,7 +1449,7 @@ mod tests {
     #[test]
     fn task_loans_borrowed_arguments_cannot_escape() {
         for body in [
-            "await take(a);",
+            "let t = spawn take(a); await t;",
             "let m = Mutex::new(a);",
             "let c: Channel<Array<i64>> = Channel::new(); c.send(a);",
             "let c = BlockingCell::new(a);",
@@ -1407,9 +1476,9 @@ mod tests {
         let extra =
             "async fn take(a: Array<i64>, m: Mutex<Array<i64>>) {} async fn one(a: Array<i64>) {}";
         for body in [
-            "let a = [1]; let t = take(a, Mutex::new(a)); await t;",
-            "let a = [1]; let alias = a; await take(alias, Mutex::new(a));",
-            "let a = [1]; let alias = a; await take(a, Mutex::new(alias));",
+            "let a = [1]; let t = spawn take(a, Mutex::new(a)); await t;",
+            "let a = [1]; let alias = a; await spawn take(alias, Mutex::new(a));",
+            "let a = [1]; let alias = a; await spawn take(a, Mutex::new(alias));",
         ] {
             let errors = check(body, extra);
             assert!(
@@ -1418,7 +1487,23 @@ mod tests {
                 "{body}: {errors:?}"
             );
         }
+        // A direct await runs `take` in the current task: no task loan, but
+        // the permanent transfer into the mutex still rejects the alias.
         for body in [
+            "let a = [1]; let alias = a; await take(alias, Mutex::new(a));",
+            "let a = [1]; let alias = a; await take(a, Mutex::new(alias));",
+        ] {
+            let errors = check(body, extra);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e.code, ErrorCode::E2402 | ErrorCode::E2408)),
+                "{body}: {errors:?}"
+            );
+        }
+        for body in [
+            "let a = [1]; let b = [2]; await spawn take(a, Mutex::new(b)); println(a[0]);",
+            "let a = [1]; await spawn one(a); let m = Mutex::new(a);",
             "let a = [1]; let b = [2]; await take(a, Mutex::new(b)); println(a[0]);",
             "let a = [1]; await one(a); let m = Mutex::new(a);",
         ] {
@@ -1428,61 +1513,99 @@ mod tests {
     }
 
     #[test]
+    fn direct_await_arguments_are_uses_not_loans_or_escapes() {
+        // `await one(x)` runs `one` in the current task, and an async body may
+        // not retain a payload parameter, so the argument is free again once
+        // the await returns. Borrowed and escaped values need no loan proof.
+        let extra = "class Bin { pub a: Array<i64>; pub async fn bump(self) { self.a[0] = 2; } } async fn one(a: Array<i64>) {} async fn fwd(a: Array<i64>) { await one(a); await one(a); } fn sone(a: Array<i64>) {} fn plain() -> Array<i64> { return [1]; }";
+        for body in [
+            "let a = [1]; await one(a); println(a[0]); await one(a);",
+            "let a = [1]; await one(a); let m = Mutex::new(a);",
+            "let a = [1]; await one(a); let t = spawn one(a); await t;",
+            "let a = [1]; for i in 0..2 { await one(a); }",
+            "let d = plain(); await one(d);",
+            "let a = [1]; let h: Array<Array<i64>> = []; h.push(a); await one(a);",
+            "let a = [1]; let alias = a; await one(a); println(alias[0]);",
+            "let b = new Bin([1]); await b.bump(); let t = spawn b.bump(); await t;",
+            "await fwd([1]);",
+        ] {
+            let errors = check(body, extra);
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        }
+        // Spawn checks and plain-call escapes are unchanged.
+        for body in [
+            "let a = [1]; sone(a); let t = spawn one(a); await t;",
+            "let d = plain(); let t = spawn one(d); await t;",
+            "let a = [1]; let t = spawn one(a); await one(a); await t;",
+            "let a = [1]; for i in 0..2 { let t = spawn one(a); await t; }",
+        ] {
+            let errors = check(body, extra);
+            assert!(
+                errors.iter().any(|e| e.code == ErrorCode::E2402),
+                "{body}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn task_loans_owned_classes_and_field_aliases() {
         let extra = "class Buffer { pub a: Array<i64>; pub async fn change(self) { self.a[0] = 2; await sleep(0); } } class Outer { pub b: Buffer; } async fn change(b: Buffer) { b.a[0] = 2; await sleep(0); } async fn array(a: Array<i64>) { a[0] = 3; } fn opaque(b: Buffer) {}";
         for (body, bad) in [
             (
-                "let b = new Buffer([1]); await change(b); println(b.a[0]);",
+                "let b = new Buffer([1]); await spawn change(b); println(b.a[0]);",
                 false,
             ),
-            ("await change(new Buffer([1]));", false),
+            ("await spawn change(new Buffer([1]));", false),
             (
-                "let b = new Buffer([1]); let a = b.a; await change(b); println(a[0]);",
-                false,
-            ),
-            (
-                "let b = new Buffer([1]); await array(b.a); println(b.a[0]);",
+                "let b = new Buffer([1]); let a = b.a; await spawn change(b); println(a[0]);",
                 false,
             ),
             (
-                "let b = new Buffer([1]); await b.change(); println(b.a[0]);",
+                "let b = new Buffer([1]); await spawn array(b.a); println(b.a[0]);",
                 false,
             ),
             (
-                "let b = new Buffer([1]); let c = new Buffer([2]); let t = b.change(); let u = change(c); await t; println(b.a[0]); await u; println(c.a[0]);",
+                "let b = new Buffer([1]); await spawn b.change(); println(b.a[0]);",
                 false,
             ),
             (
-                "let o = new Outer(new Buffer([1])); await array(o.b.a); println(o.b.a[0]);",
+                "let b = new Buffer([1]); let c = new Buffer([2]); let t = spawn b.change(); let u = spawn change(c); await t; println(b.a[0]); await u; println(c.a[0]);",
                 false,
             ),
             (
-                "let b = new Buffer([1]); let a = b.a; let t = change(b); println(a[0]); await t;",
+                "let o = new Outer(new Buffer([1])); await spawn array(o.b.a); println(o.b.a[0]);",
+                false,
+            ),
+            (
+                "let b = new Buffer([1]); let a = b.a; let t = spawn change(b); println(a[0]); await t;",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let t = array(b.a); println(b.a[0]); await t;",
+                "let b = new Buffer([1]); let t = spawn array(b.a); println(b.a[0]); await t;",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let t = b.change(); println(b.a[0]); await t;",
+                "let b = new Buffer([1]); let t = spawn b.change(); println(b.a[0]); await t;",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let c = b; let t = change(b); let u = change(c); await t; await u;",
+                "let b = new Buffer([1]); let c = b; let t = spawn change(b); let u = spawn change(c); await t; await u;",
                 true,
             ),
             (
-                "let a = [1]; let b = new Buffer(a); let c = new Buffer(a); let t = change(b); let u = change(c); await t; await u;",
-                true,
-            ),
-            ("let b = new Buffer([1]); opaque(b); await change(b);", true),
-            (
-                "let b = new Buffer([1]); let m = Mutex::new(b); await change(b);",
+                "let a = [1]; let b = new Buffer(a); let c = new Buffer(a); let t = spawn change(b); let u = spawn change(c); await t; await u;",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let t = change(b); let m = Mutex::new(b.a); await t;",
+                "let b = new Buffer([1]); opaque(b); await spawn change(b);",
+                true,
+            ),
+            (
+                "let b = new Buffer([1]); let m = Mutex::new(b); await spawn change(b);",
+                true,
+            ),
+            (
+                "let b = new Buffer([1]); let t = spawn change(b); let m = Mutex::new(b.a); await t;",
                 true,
             ),
         ] {
@@ -1496,9 +1619,9 @@ mod tests {
             }
         }
         for body in [
-            "await change(b);",
-            "await b.change();",
-            "await array(b.a);",
+            "await spawn change(b);",
+            "await spawn b.change();",
+            "await spawn array(b.a);",
             "let m = Mutex::new(b);",
             "let m = Mutex::new(b.a);",
             "opaque(b);",
@@ -1544,7 +1667,7 @@ mod tests {
                     "class_tasks" => {
                         for i in 0..size {
                             body.push_str(&format!(
-                                "let b{i} = new LoanBuffer([1]); let t{i} = b{i}.change();"
+                                "let b{i} = new LoanBuffer([1]); let t{i} = spawn b{i}.change();"
                             ));
                         }
                         for i in 0..size {
@@ -1556,14 +1679,14 @@ mod tests {
                         for i in 1..size {
                             body.push_str(&format!("let a{i} = a{};", i - 1));
                         }
-                        body.push_str("let t = b.change(); await t;");
+                        body.push_str("let t = spawn b.change(); await t;");
                         for i in 0..size {
                             body.push_str(&format!("println(a{i}[0]);"));
                         }
                     }
                     "functions" => {
                         for i in 0..size {
-                            extra.push_str(&format!("async fn work{i}() {{ let a = [1]; await take(a); println(a[0]); }}"));
+                            extra.push_str(&format!("async fn work{i}() {{ let a = [1]; await spawn take(a); println(a[0]); }}"));
                         }
                     }
                     "aliases" => {
@@ -1571,14 +1694,14 @@ mod tests {
                         for i in 1..size {
                             body.push_str(&format!("let b{i} = b{};", i - 1));
                         }
-                        body.push_str("let t = take(a); await t;");
+                        body.push_str("let t = spawn take(a); await t;");
                         for i in 0..size {
                             body.push_str(&format!("println(b{i}[0]);"));
                         }
                     }
                     _ => {
                         for i in 0..size {
-                            body.push_str(&format!("let a{i} = [1]; let t{i} = take(a{i});"));
+                            body.push_str(&format!("let a{i} = [1]; let t{i} = spawn take(a{i});"));
                         }
                         for i in 0..size {
                             body.push_str(&format!("await t{i}; println(a{i}[0]);"));

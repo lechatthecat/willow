@@ -24,9 +24,9 @@ async fn bump(c: AtomicI64, times: i64) -> i64 {
 async fn main() {
     let counter = AtomicI64::new(0);
 
-    let a = bump(counter, 2);
-    let b = bump(counter, 3);
-    let c = bump(counter, 4);
+    let a = spawn bump(counter, 2);
+    let b = spawn bump(counter, 3);
+    let c = spawn bump(counter, 4);
     await a;
     await b;
     await c;

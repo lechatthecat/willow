@@ -296,6 +296,10 @@ pub enum SuspendOp {
         /// `Task<T>` and `TaskResult<T>` are the SAME frame pointer, so the
         /// backend cannot recover the distinction from the value it loads.
         cancel_aware: bool,
+        /// `await f(args)` without `spawn`: a synthetic non-GC word local
+        /// that holds the runtime's nested frame stack while the callee runs
+        /// inside this task. `None` awaits a scheduler task.
+        drive: Option<LirLocalId>,
     },
     ChannelSend {
         channel: LirLocalId,
@@ -411,6 +415,18 @@ impl SuspendOp {
         match self {
             SuspendOp::Sleep { millis } => insert(*millis),
             SuspendOp::Yield | SuspendOp::Preempt => {}
+            SuspendOp::AwaitTask {
+                task,
+                result,
+                drive: Some(drive),
+                ..
+            } => {
+                insert(*task);
+                insert(*drive);
+                if let Some(result) = result {
+                    insert(*result);
+                }
+            }
             SuspendOp::AwaitTask { task, result, .. }
             | SuspendOp::ChannelRecv {
                 channel: task,
@@ -1613,7 +1629,7 @@ struct ActiveLock {
 
 fn expr_suspends_here(expr: &HirExpr) -> bool {
     match &expr.kind {
-        HirExprKind::Await { inner }
+        HirExprKind::Await { inner, .. }
             if builtin_types::unary_arg(&inner.ty, B::Future).is_some()
                 && !matches!(&inner.kind, HirExprKind::Call { callee, binding: HirCallBinding::Function, .. } if matches!(callee.name().as_ref(), "sleep" | "yield")) =>
         {
@@ -2092,6 +2108,30 @@ impl<'r> Builder<'r> {
             None,
             true,
         )
+    }
+
+    /// The nested-frame stack word of a direct `await f(args)`: a call the
+    /// program did not start with `spawn`. Other operands await a task.
+    fn direct_await_drive(&mut self, direct: bool, inner: &HirExpr) -> Option<LirLocalId> {
+        let call = matches!(
+            inner.kind,
+            HirExprKind::Call { .. }
+                | HirExprKind::MethodCall { builtin: None, .. }
+                | HirExprKind::StaticCall { .. }
+        );
+        if !(direct && call) {
+            return None;
+        }
+        let name = self.synthetic_name("await_stack");
+        Some(self.declare_local(
+            name,
+            Type::I64,
+            None,
+            LocalOptions {
+                synthetic: true,
+                parameter: false,
+            },
+        ))
     }
 
     // A terminal '$' is private to CFG storage. Source shadow suffixes end in a

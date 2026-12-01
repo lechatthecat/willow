@@ -154,7 +154,7 @@ fn async_borrow_migration_forced_generated_polls() {
                     "async fn {name}(marker: i64, x: {mode} {ty}) {{ {body} }}"
                 ));
                 let call = if shape == 1 {
-                    source.push_str(&format!("async fn forward_{name}(marker: i64, x: {mode} {ty}) {{ await sleep(10); await {name}(marker, &x); }}"));
+                    source.push_str(&format!("async fn forward_{name}(marker: i64, x: {mode} {ty}) {{ await sleep(10); let t = spawn {name}(marker, &x); await t; }}"));
                     tasks += 1;
                     format!("forward_{name}")
                 } else {
@@ -163,10 +163,10 @@ fn async_borrow_migration_forced_generated_polls() {
                 main.push_str(&format!("if true {{ let mut x = {initial};"));
                 if shape == 3 {
                     main.push_str(&format!(
-                        "let s = TaskScope::new(); s.add({call}(731207731, &x)); await s.finish();"
+                        "let s = TaskScope::new(); s.add(spawn {call}(731207731, &x)); await s.finish();"
                     ));
                 } else {
-                    main.push_str(&format!("await {call}(731207731, &x);"));
+                    main.push_str(&format!("let t = spawn {call}(731207731, &x); await t;"));
                 }
                 main.push_str("println(x); }");
                 if !mutable {
@@ -234,7 +234,7 @@ fn async_borrow_migration_forced_generated_polls() {
                 source.push_str("let s = TaskScope::new();");
                 for i in 0..count {
                     source.push_str(&format!(
-                        "let mut x{i} = {i}; s.add(update(731207731, &x{i}));"
+                        "let mut x{i} = {i}; s.add(spawn update(731207731, &x{i}));"
                     ));
                 }
                 source.push_str("await s.finish();");
@@ -245,7 +245,7 @@ fn async_borrow_migration_forced_generated_polls() {
             } else {
                 source.push_str("let mut x = 0;");
                 for _ in 0..count {
-                    source.push_str("await update(731207731, &x);");
+                    source.push_str("if true { let t = spawn update(731207731, &x); await t; }");
                 }
                 source.push_str("println(x);");
                 format!("{count}\n")
@@ -266,10 +266,10 @@ fn async_borrow_migration_forced_generated_polls() {
         let mut source =
             String::from("async fn f0(marker: i64, x: &mut i64) { await sleep(10); x = x + 1; }");
         for depth in 1..count {
-            source.push_str(&format!("async fn f{depth}(marker: i64, x: &mut i64) {{ await sleep(10); await f{}(marker, &x); x = x + 1; }}", depth - 1));
+            source.push_str(&format!("async fn f{depth}(marker: i64, x: &mut i64) {{ await sleep(10); let t = spawn f{}(marker, &x); await t; x = x + 1; }}", depth - 1));
         }
         source.push_str(&format!(
-            "async fn main() {{ let mut x = 0; await f{}(731207731, &x); println(x); }}",
+            "async fn main() {{ let mut x = 0; let t = spawn f{}(731207731, &x); await t; println(x); }}",
             count - 1
         ));
         let project = TestProject::new("borrow_migration_chain", &[("main.wi", &source)]);
@@ -299,7 +299,7 @@ fn async_mut_sync_preemption_forced_migration() {
     let source =
         "fn heavy(x: &mut i64) { let mut i = 0; while i < 10000 { x = x + 1; i = i + 1; } }
         async fn work(marker: i64, x: &mut i64) { heavy(&x); await sleep(10); heavy(&x); }
-        async fn main() { let mut x = 0; await work(731207731, &x); println(x); }";
+        async fn main() { let mut x = 0; let t = spawn work(731207731, &x); await t; println(x); }";
     let project = TestProject::new("mut_sync_migrate", &[("main.wi", source)]);
     for release in [false, true] {
         let mut args = vec!["--runtime-lib", runtime.to_str().unwrap()];

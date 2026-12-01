@@ -123,7 +123,7 @@ fn static_task_sharing_rejects_access_paths() {
 #[test]
 fn static_task_sharing_rejects_storage_shapes() {
     for source in [
-        "class Counter { pub n: i64; } class G { pub static c: Counter = new Counter(0); } async fn work() { for i in 0..2000000 { G::c.n = G::c.n + 1; } } async fn main() { let a = work(); let b = work(); await a; await b; println(G::c.n); }",
+        "class Counter { pub n: i64; } class G { pub static c: Counter = new Counter(0); } async fn work() { for i in 0..2000000 { G::c.n = G::c.n + 1; } } async fn main() { let a = spawn work(); let b = spawn work(); await a; await b; println(G::c.n); }",
         "import std::collections::Map; class G { pub static data: Map<String, i64> = Map::new(); } async fn main() { G::data.insert(\"x\", 1); }",
         "fn make() -> fn() -> i64 { let n = 1; return || n; } class G { pub static cb: fn() -> i64 = make(); } async fn main() { let cb = G::cb; println(cb()); }",
         "interface Value { fn get() -> i64; } class Box implements Value { pub fn get() -> i64 { return 1; } } class G { pub static value: Value = new Box(); } async fn main() { println(G::value.get()); }",

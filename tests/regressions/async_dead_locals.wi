@@ -59,7 +59,7 @@ async fn overwritten_before_cleanup_failure() {
 }
 
 async fn select_commit_recovery() {
-    let t = immediate();
+    let t = spawn immediate();
     let mut callback: fn(i64) -> i64 = |x| x;
     await sleep(0);
     if true {

@@ -13,8 +13,8 @@ async fn peer(started: AtomicBool, done: AtomicBool) {
 async fn main() {
     let started = AtomicBool::new(false);
     let done = AtomicBool::new(false);
-    let waiting = blocked(started, done);
-    let waking = peer(started, done);
+    let waiting = spawn blocked(started, done);
+    let waking = spawn peer(started, done);
     await waiting;
     await waking;
     println(started.load());

@@ -86,9 +86,9 @@ async fn main() {
     // Concurrent requests each own their panic state: the failing one does not
     // disturb the others, and no task can consume another task's panic.
     println("async requests:");
-    let first = serve_async(new Request(4, 10));
-    let second = serve_async(new Request(5, -1));
-    let third = serve_async(new Request(6, 3));
+    let first = spawn serve_async(new Request(4, 10));
+    let second = spawn serve_async(new Request(5, -1));
+    let third = spawn serve_async(new Request(6, 3));
     println(await first);
     println(await second);
     println(await third);

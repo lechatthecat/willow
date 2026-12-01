@@ -47,7 +47,7 @@ fn bch_01_round_trip_within_capacity() {
 #[test]
 fn bch_02_fifo_order_under_backpressure() {
     let (out, ok) = compile_and_run(
-        "async fn produce(ch: Channel<i64>) { let mut i = 0; while i < 6 { ch.send(i); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(2); let p = produce(ch); let mut n = 0; while n < 6 { println(ch.recv()); n = n + 1; } await p; }",
+        "async fn produce(ch: Channel<i64>) { let mut i = 0; while i < 6 { ch.send(i); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(2); let p = spawn produce(ch); let mut n = 0; while n < 6 { println(ch.recv()); n = n + 1; } await p; }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "0\n1\n2\n3\n4\n5\n");
@@ -56,7 +56,7 @@ fn bch_02_fifo_order_under_backpressure() {
 #[test]
 fn bch_03_fast_producer_slow_consumer_delivers_all() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn produce(ch: Channel<i64>) { let mut i = 1; while i <= 10 { ch.send(i); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(2); test_observe_next_task(); let p = produce(ch); let id = test_observed_task(); let mut total = 0; let mut n = 0; let mut next_park = 1; while n < 10 { if n < 8 { while test_task_parks(id) < next_park || !test_task_parked(id) { await yield(); } next_park = test_task_parks(id) + 1; } total = total + ch.recv(); n = n + 1; } await p; println(total); }",
+        "async fn produce(ch: Channel<i64>) { let mut i = 1; while i <= 10 { ch.send(i); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(2); test_observe_next_task(); let p = spawn produce(ch); let id = test_observed_task(); let mut total = 0; let mut n = 0; let mut next_park = 1; while n < 10 { if n < 8 { while test_task_parks(id) < next_park || !test_task_parked(id) { await yield(); } next_park = test_task_parks(id) + 1; } total = total + ch.recv(); n = n + 1; } await p; println(total); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -66,7 +66,7 @@ fn bch_03_fast_producer_slow_consumer_delivers_all() {
 #[test]
 fn bch_04_capacity_one_is_valid() {
     let (out, ok) = compile_and_run(
-        "async fn produce(ch: Channel<i64>) { ch.send(1); ch.send(2); ch.send(3); }\nasync fn main() { let ch = Channel<i64>::with_capacity(1); let p = produce(ch); println(ch.recv() + ch.recv() + ch.recv()); await p; }",
+        "async fn produce(ch: Channel<i64>) { ch.send(1); ch.send(2); ch.send(3); }\nasync fn main() { let ch = Channel<i64>::with_capacity(1); let p = spawn produce(ch); println(ch.recv() + ch.recv() + ch.recv()); await p; }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "6\n");
@@ -86,7 +86,7 @@ fn bch_06_parked_producer_resumes_after_drain() {
     // The producer fills the 1-slot buffer, parks, and only finishes once the
     // consumer has drained both values.
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn produce(ch: Channel<i64>) -> i64 { ch.send(1); ch.send(2); return 9; }\nasync fn main() { let ch = Channel<i64>::with_capacity(1); test_observe_next_task(); let p = produce(ch); let id = test_observed_task(); while !test_task_parked(id) { await yield(); } println(ch.recv()); println(ch.recv()); println(await p); }",
+        "async fn produce(ch: Channel<i64>) -> i64 { ch.send(1); ch.send(2); return 9; }\nasync fn main() { let ch = Channel<i64>::with_capacity(1); test_observe_next_task(); let p = spawn produce(ch); let id = test_observed_task(); while !test_task_parked(id) { await yield(); } println(ch.recv()); println(ch.recv()); println(await p); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -96,7 +96,7 @@ fn bch_06_parked_producer_resumes_after_drain() {
 #[test]
 fn bch_07_multiple_producers_conserve_total() {
     let (out, ok) = compile_and_run(
-        "async fn produce(ch: Channel<i64>, base: i64) { let mut i = 0; while i < 5 { ch.send(base + i); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(2); let a = produce(ch, 100); let b = produce(ch, 200); let mut total = 0; let mut n = 0; while n < 10 { total = total + ch.recv(); n = n + 1; } await a; await b; println(total); }",
+        "async fn produce(ch: Channel<i64>, base: i64) { let mut i = 0; while i < 5 { ch.send(base + i); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(2); let a = spawn produce(ch, 100); let b = spawn produce(ch, 200); let mut total = 0; let mut n = 0; while n < 10 { total = total + ch.recv(); n = n + 1; } await a; await b; println(total); }",
     );
     assert!(ok, "{out}");
     // (100..104) + (200..204) = 510 + 1010
@@ -119,7 +119,7 @@ async fn produce(ch: Channel<i64>) {
 async fn main() {
     let ch = Channel<i64>::with_capacity(1);
     test_observe_next_task();
-    let p = produce(ch);
+    let p = spawn produce(ch);
     let id = test_observed_task();
     while test_task_parks(id) < 1 || !test_task_parked(id) { await yield(); }
     let second_park = test_task_parks(id) + 1;
@@ -158,7 +158,7 @@ fn bch_10_recv_after_close_drains_buffer() {
 #[test]
 fn bch_11_bool_elements() {
     let (out, ok) = compile_and_run(
-        "async fn produce(ch: Channel<bool>) { ch.send(true); ch.send(false); ch.send(true); }\nasync fn main() { let ch = Channel<bool>::with_capacity(1); let p = produce(ch); println(ch.recv()); println(ch.recv()); println(ch.recv()); await p; }",
+        "async fn produce(ch: Channel<bool>) { ch.send(true); ch.send(false); ch.send(true); }\nasync fn main() { let ch = Channel<bool>::with_capacity(1); let p = spawn produce(ch); println(ch.recv()); println(ch.recv()); println(ch.recv()); await p; }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\nfalse\ntrue\n");
@@ -167,7 +167,7 @@ fn bch_11_bool_elements() {
 #[test]
 fn bch_12_f64_elements() {
     let (out, ok) = compile_and_run(
-        "async fn produce(ch: Channel<f64>) { ch.send(1.5); ch.send(2.25); }\nasync fn main() { let ch = Channel<f64>::with_capacity(1); let p = produce(ch); println(ch.recv() + ch.recv()); await p; }",
+        "async fn produce(ch: Channel<f64>) { ch.send(1.5); ch.send(2.25); }\nasync fn main() { let ch = Channel<f64>::with_capacity(1); let p = spawn produce(ch); println(ch.recv() + ch.recv()); await p; }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "3.75\n");
@@ -176,7 +176,7 @@ fn bch_12_f64_elements() {
 #[test]
 fn bch_13_string_elements() {
     let (out, ok) = compile_and_run(
-        "async fn produce(ch: Channel<String>) { ch.send(\"wil\"); ch.send(\"low\"); }\nasync fn main() { let ch = Channel<String>::with_capacity(1); let p = produce(ch); println(ch.recv() + ch.recv()); await p; }",
+        "async fn produce(ch: Channel<String>) { ch.send(\"wil\"); ch.send(\"low\"); }\nasync fn main() { let ch = Channel<String>::with_capacity(1); let p = spawn produce(ch); println(ch.recv() + ch.recv()); await p; }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "willow\n");
@@ -187,7 +187,7 @@ fn bch_14_gc_stress_with_parked_producer() {
     // The producer parks holding a String in its frame slot; a collection while
     // it is parked must not free the queued or the pending value.
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn produce(ch: Channel<String>) { let mut i = 0; while i < 6 { ch.send(\"x\" + \"y\"); i = i + 1; } }\nasync fn main() { let ch = Channel<String>::with_capacity(1); test_observe_next_task(); let p = produce(ch); let id = test_observed_task(); let mut s = \"\"; let mut n = 0; let mut next_park = 1; while n < 6 { if n < 5 { while test_task_parks(id) < next_park || !test_task_parked(id) { await yield(); } next_park = test_task_parks(id) + 1; gc_collect(); } s = s + ch.recv(); n = n + 1; } await p; println(s); }",
+        "async fn produce(ch: Channel<String>) { let mut i = 0; while i < 6 { ch.send(\"x\" + \"y\"); i = i + 1; } }\nasync fn main() { let ch = Channel<String>::with_capacity(1); test_observe_next_task(); let p = spawn produce(ch); let id = test_observed_task(); let mut s = \"\"; let mut n = 0; let mut next_park = 1; while n < 6 { if n < 5 { while test_task_parks(id) < next_park || !test_task_parked(id) { await yield(); } next_park = test_task_parks(id) + 1; gc_collect(); } s = s + ch.recv(); n = n + 1; } await p; println(s); }",
         &[("WILLOW_WORKERS", "5"), ("WILLOW_GC_STRESS", "1")],
     );
     assert!(ok, "{out}");
@@ -237,7 +237,7 @@ fn bch_19_coop_send_value_evaluated_once_per_send() {
     // A cooperative send parks and re-enters its check block on each wakeup.
     // The value is frame-backed, so `tick` runs 3 times, not once per park.
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn tick(v: i64) -> i64 { println(99); return v; }\nasync fn produce(ch: Channel<i64>) { let mut i = 1; while i <= 3 { ch.send(tick(i)); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(1); test_observe_next_task(); let p = produce(ch); let id = test_observed_task(); let mut total = 0; let mut n = 0; let mut next_park = 1; while n < 3 { if n < 2 { while test_task_parks(id) < next_park || !test_task_parked(id) { await yield(); } next_park = test_task_parks(id) + 1; } total = total + ch.recv(); n = n + 1; } await p; println(total); }",
+        "fn tick(v: i64) -> i64 { println(99); return v; }\nasync fn produce(ch: Channel<i64>) { let mut i = 1; while i <= 3 { ch.send(tick(i)); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(1); test_observe_next_task(); let p = spawn produce(ch); let id = test_observed_task(); let mut total = 0; let mut n = 0; let mut next_park = 1; while n < 3 { if n < 2 { while test_task_parks(id) < next_park || !test_task_parked(id) { await yield(); } next_park = test_task_parks(id) + 1; } total = total + ch.recv(); n = n + 1; } await p; println(total); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -257,7 +257,7 @@ fn bch_20_select_mixes_bounded_send_and_recv() {
 #[test]
 fn bch_21_sync_main_drives_spawned_producer() {
     let (out, ok) = compile_and_run(
-        "async fn produce(ch: Channel<i64>) { let mut i = 1; while i <= 4 { ch.send(i); i = i + 1; } }\nfn main() { let ch = Channel<i64>::with_capacity(2); let p = produce(ch); let mut total = 0; let mut n = 0; while n < 4 { total = total + ch.recv(); n = n + 1; } println(total); }",
+        "async fn produce(ch: Channel<i64>) { let mut i = 1; while i <= 4 { ch.send(i); i = i + 1; } }\nfn main() { let ch = Channel<i64>::with_capacity(2); let _p = spawn produce(ch); let mut total = 0; let mut n = 0; while n < 4 { total = total + ch.recv(); n = n + 1; } println(total); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "10\n");
@@ -268,7 +268,7 @@ fn bch_22_cancel_parked_producer_leaves_channel_usable() {
     // Cancelling a task parked on a full send must purge its send-waiter
     // registration; the channel keeps working for a later producer.
     let (out, ok) = compile_and_run_with_test_sync(
-        "async fn produce(ch: Channel<i64>) { let mut i = 0; while i < 50 { ch.send(i); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(1); test_observe_next_task(); let p = produce(ch); let id = test_observed_task(); while !test_task_parked(id) { await yield(); } p.cancel(); await p.result(); println(p.is_cancelled()); println(ch.recv()); ch.send(42); println(ch.recv()); }",
+        "async fn produce(ch: Channel<i64>) { let mut i = 0; while i < 50 { ch.send(i); i = i + 1; } }\nasync fn main() { let ch = Channel<i64>::with_capacity(1); test_observe_next_task(); let p = spawn produce(ch); let id = test_observed_task(); while !test_task_parked(id) { await yield(); } p.cancel(); await p.result(); println(p.is_cancelled()); println(ch.recv()); ch.send(42); println(ch.recv()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");

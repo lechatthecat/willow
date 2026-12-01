@@ -11,7 +11,7 @@ fn shared_access_example_runs() {
 fn shared_access_cli_reports_causal_boundary() {
     for (body, code) in [
         (
-            "let c = new Cell(0); let t = change(c); c.set(2); await t;",
+            "let c = new Cell(0); let t = spawn change(c); c.set(2); await t;",
             "E2402",
         ),
         (
@@ -19,7 +19,7 @@ fn shared_access_cli_reports_causal_boundary() {
             "E2408",
         ),
         (
-            "let h = new Holder(new Cell(0)); let t = nested(h); h.cell.set(2); await t;",
+            "let h = new Holder(new Cell(0)); let t = spawn nested(h); h.cell.set(2); await t;",
             "E2402",
         ),
     ] {

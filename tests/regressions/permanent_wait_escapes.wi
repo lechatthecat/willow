@@ -10,7 +10,7 @@ async fn parked() {
 
 async fn main() {
     let messages = Channel<i64>::new();
-    let sender = producer(messages);
+    let sender = spawn producer(messages);
     println(messages.recv());
     await sender;
 
@@ -31,7 +31,7 @@ async fn main() {
     }
 
     // The caller can finish even though the child has a private empty channel.
-    let child = parked();
+    let child = spawn parked();
     select {
         let done = await child => {}
         sleep(1) => { println("task timeout"); }

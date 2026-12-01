@@ -925,7 +925,7 @@ async fn run(f: Future<i64>) -> i64 {
 async fn work() -> i64 { return 1; }
 
 async fn run(f: Future<i64>) -> i64 {
-    let t = work();
+    let t = spawn work();
     select {
         let a = await t => { println(a); }
         default => { println(0); }

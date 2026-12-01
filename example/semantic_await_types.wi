@@ -17,7 +17,7 @@ async fn relay() -> Result<Box<Item>, String> {
 }
 
 async fn main() {
-    let task = relay();
+    let task = spawn relay();
     let result = await task;
     match result {
         Ok(item) => { println(item.value.value); },

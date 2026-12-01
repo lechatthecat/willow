@@ -65,7 +65,7 @@ async fn main() {
     // Fire-and-forget tasks nobody awaits.
     i = 0;
     while i < rounds {
-        make(i);
+        spawn make(i);
         if i % 1000 == 0 {
             await yield();
         }
@@ -76,7 +76,7 @@ async fn main() {
     // Cancelled tasks.
     i = 0;
     while i < rounds / 10 {
-        let t = parked();
+        let t = spawn parked();
         t.cancel();
         i = i + 1;
     }
@@ -87,10 +87,10 @@ async fn main() {
     i = 0;
     while i < rounds / 10 {
         let scope = TaskScope::new();
-        let t = scope.add(make(i));
+        let t = scope.add(spawn make(i));
         await scope.finish();
         let ch = Channel<i64>::new();
-        let r = relay(ch, 1);
+        let r = spawn relay(ch, 1);
         via = via + await t + ch.recv();
         await r;
         i = i + 1;

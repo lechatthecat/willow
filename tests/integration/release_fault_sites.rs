@@ -426,8 +426,8 @@ fn boom() -> i64 {
     return ch.recv();
 }
 async fn main() {
-    let a = work(0);
-    let b = work(2);
+    let a = spawn work(0);
+    let b = spawn work(2);
     println(await a + await b);
     println(boom());
 }
@@ -552,7 +552,9 @@ fn rfs_23_debug_info_async_fault_inside_a_sync_helper_is_located() {
         "{out}"
     );
     assert!(out.contains("async step at "), "{out}");
-    assert!(out.contains(", spawned at "), "{out}");
+    // `await step()` runs `step` inside main's task: no spawn site.
+    assert!(out.contains("1: async main at "), "{out}");
+    assert!(!out.contains(", spawned at "), "{out}");
     assert!(!out.contains(CALL_LABEL), "{out}");
 }
 

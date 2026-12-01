@@ -29,7 +29,7 @@ async fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut id = 1;
     while id <= 500 {
-        tasks.push(work(id));
+        tasks.push(spawn work(id));
         id = id + 1;
     }
 
@@ -44,7 +44,7 @@ async fn main() {
     // Awaiting a finished task never registers a waiter at all: the result is
     // read straight from the task's frame, so this stays cheap no matter how
     // often it is repeated.
-    let done = work(9);
+    let done = spawn work(9);
     println(await done);       // 9
     let mut repeats = 0;
     let mut echoed = 0;
@@ -56,7 +56,7 @@ async fn main() {
 
     // Cancelling a task the current task never awaited leaves no relationship
     // behind, so the remaining awaits are unaffected.
-    let dropped = work(4);
+    let dropped = spawn work(4);
     dropped.cancel();
     println(dropped.is_cancelled()); // true
     println(await work(11));         // 11

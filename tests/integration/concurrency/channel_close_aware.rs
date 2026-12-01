@@ -60,7 +60,7 @@ async fn drain(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     println(await drain(ch));
     await p;
 }
@@ -247,7 +247,7 @@ async fn producer(ch: Channel<String>) -> i64 {
 }
 async fn main() {
     let ch = Channel<String>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     while true {
         match ch.recv_opt() {
             Some(s) => { println(s); }
@@ -273,7 +273,7 @@ async fn consumer(ch: Channel<i64>, ready: Channel<i64>) -> bool {
 async fn main() {
     let ch = Channel<i64>::new();
     let ready = Channel<i64>::new();
-    let c = consumer(ch, ready);
+    let c = spawn consumer(ch, ready);
     let id = ready.recv();
     while !test_task_parked(id) { await yield(); }
     ch.close();
@@ -305,9 +305,9 @@ async fn main() {
     let ch = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let consumed = AtomicI64::new(0);
-    let a = consumer(ch, ready, consumed);
-    let b = consumer(ch, ready, consumed);
-    let c = consumer(ch, ready, consumed);
+    let a = spawn consumer(ch, ready, consumed);
+    let b = spawn consumer(ch, ready, consumed);
+    let c = spawn consumer(ch, ready, consumed);
     let first = ready.recv();
     let second = ready.recv();
     let third = ready.recv();
@@ -345,7 +345,7 @@ async fn main() {
     let ch = Channel<i64>::with_capacity(1);
     let ready = Channel<i64>::new();
     ch.send(0);
-    let p = producer(ch, ready);
+    let p = spawn producer(ch, ready);
     let id = ready.recv();
     while !test_task_parked(id) { await yield(); }
     ch.recv();
@@ -386,7 +386,7 @@ async fn main() {
     let ch = Channel<i64>::new();
     let rounds = Channel<i64>::new();
     let id = test_current_task();
-    let f = feed(ch, rounds);
+    let f = spawn feed(ch, rounds);
     let bias = 2;
     rounds.send(id);
     println(or_zero(ch.recv_opt(), bias));
@@ -472,7 +472,7 @@ async fn closer(ch: Channel<i64>, selecting: i64) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let c = closer(ch, test_current_task());
+    let c = spawn closer(ch, test_current_task());
     let mut seen = 0;
     while true {
         let mut done = false;

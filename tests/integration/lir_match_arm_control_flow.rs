@@ -686,8 +686,8 @@ fn arm_flow_24_an_if_inside_a_select_case() {
          }\n\
          async fn main() {\n\
          \x20   let ch = Channel<i64>::new();\n\
-         \x20   let f = feed(ch);\n\
-         \x20   let c = consume(ch);\n\
+         \x20   let f = spawn feed(ch);\n\
+         \x20   let c = spawn consume(ch);\n\
          \x20   println(await c);\n\
          \x20   await f;\n\
          }\n",

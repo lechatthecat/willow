@@ -344,7 +344,7 @@ fn format_expr(e: &HirExpr) -> String {
         HirExprKind::Range { start, end } => {
             format!("({}..{})", format_expr(start), format_expr(end))
         }
-        HirExprKind::Await { inner } => format!("await {}", format_expr(inner)),
+        HirExprKind::Await { inner, .. } => format!("await {}", format_expr(inner)),
         HirExprKind::TryPropagate { inner } => format!("{}?", format_expr(inner)),
         HirExprKind::Lambda {
             params,

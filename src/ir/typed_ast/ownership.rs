@@ -212,8 +212,9 @@ fn shallow_expr(source: &HirExpr) -> HirExpr {
             start: Box::new(empty_expr()),
             end: Box::new(empty_expr()),
         },
-        HirExprKind::Await { inner: _ } => HirExprKind::Await {
+        HirExprKind::Await { inner: _, direct } => HirExprKind::Await {
             inner: Box::new(empty_expr()),
+            direct: *direct,
         },
         HirExprKind::TryPropagate { inner: _ } => HirExprKind::TryPropagate {
             inner: Box::new(empty_expr()),
@@ -560,7 +561,7 @@ pub(crate) fn visit_expr_children_mut<'a>(
             out.expr(start);
             out.expr(end);
         }
-        HirExprKind::Await { inner } => {
+        HirExprKind::Await { inner, .. } => {
             out.expr(inner);
         }
         HirExprKind::TryPropagate { inner } => {
@@ -645,7 +646,7 @@ fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
             out.push(NodeRef::Expr(start));
             out.push(NodeRef::Expr(end));
         }
-        HirExprKind::Await { inner } => {
+        HirExprKind::Await { inner, .. } => {
             out.push(NodeRef::Expr(inner));
         }
         HirExprKind::TryPropagate { inner } => {
@@ -971,6 +972,7 @@ mod tests {
             },
             15 => HirExprKind::Await {
                 inner: Box::new(child),
+                direct: false,
             },
             16 => HirExprKind::TryPropagate {
                 inner: Box::new(child),

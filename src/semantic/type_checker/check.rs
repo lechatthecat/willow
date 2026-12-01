@@ -465,6 +465,7 @@ impl TypeChecker {
         s: &StaticCallExpr,
         context: CallContext<'_>,
     ) -> Type {
+        self.note_spawned_call(s.id, s.spawn);
         if let Some(owner) = self.resolve_static_call_class_quiet(&s.class)
             && let Some((name, info)) = self.native_member(&owner, &s.method, false)
         {
@@ -581,7 +582,9 @@ impl TypeChecker {
                 if let Some((id, _)) = checked_argument {
                     self.prechecked_array_args.remove(&id);
                 }
-                self.check_async_call_captures(&params, &s.args, method.is_async());
+                let direct = self.is_direct_await(s.id, method.is_async());
+                self.check_async_call_captures(&params, &s.args, method.is_async(), direct);
+                self.note_async_call(s.id, method.is_async());
                 self.record_method_use(&s.method, "method", s.span, method.span, &s.args);
                 let result =
                     crate::semantic::generic_inference::substitute(&method.return_type, &bindings);
@@ -802,6 +805,7 @@ impl TypeChecker {
     }
 
     pub(super) fn record_checked_expr(&mut self, expr: &Expr, ty: Type, generation: usize) -> Type {
+        self.check_task_start_site(expr, generation);
         self.record_callable_join(expr, &ty);
         if self.error_generation != 0 {
             self.record_check_failure(
@@ -1322,7 +1326,8 @@ impl TypeChecker {
                     )
                     .with_label(Label::primary(*span, "named here as a value"))
                     .with_help(format!(
-                        "wrap the call in a lambda instead: `|{typed}| {name}({args})`"
+                        "wrap the call in a lambda instead: `|{typed}| {}{name}({args})`",
+                        if is_async { "spawn " } else { "" }
                     )),
                 );
                 // The type the call would have, so uses of the
@@ -1525,6 +1530,7 @@ impl TypeChecker {
         // Looking up the free function first silently compiled
         // `let f = |...| ...; f(...)` as a direct call when a top-level
         // `fn f` also existed.
+        self.note_spawned_call(c.id, c.spawn);
         if let Some(var_info) = self.symbols.lookup_var(&c.callee).cloned() {
             if !c.type_args.is_empty() {
                 self.generic_error(
@@ -1628,7 +1634,9 @@ impl TypeChecker {
                 self.check_foreign_call(c.span, info.is_async);
             }
             self.check_call_args_against_param_infos(&info.param_infos, &c.args, false);
-            self.check_async_call_captures(&info.param_infos, &c.args, info.is_async);
+            let direct = self.is_direct_await(c.id, info.is_async);
+            self.check_async_call_captures(&info.param_infos, &c.args, info.is_async, direct);
+            self.note_async_call(c.id, info.is_async);
             self.record_sending_call(c.id, &info, &c.args);
             if let Some(operation) = self.imported_blocking_std_functions.get(&c.callee).copied() {
                 self.record_direct_lock_effect(c.span, operation, LockEffectKind::Block);
@@ -1715,7 +1723,9 @@ impl TypeChecker {
     fn check_await_expr(&mut self, a: &AwaitExpr) -> Type {
         self.record_direct_lock_effect(a.span, "await", LockEffectKind::Suspend);
         let errors_before = self.error_generation;
+        let outer_operand = self.local.awaited_operand.replace(a.expr.id());
         let awaited_ty = self.check_expr(&a.expr);
+        self.local.awaited_operand = outer_operand;
         if !self.local.current_async_context {
             self.push(
                 Diagnostic::new(
@@ -2037,6 +2047,7 @@ impl TypeChecker {
         expected_receiver: Option<&Type>,
         checked: bool,
     ) -> Type {
+        self.note_spawned_call(m.id, m.spawn);
         // `.` is instance member access; module items use `::`. Using
         // `math.add(..)` on a module is an error that points at `::`.
         if let Expr::Var(name, _, _) = &m.object
@@ -2062,6 +2073,7 @@ impl TypeChecker {
         {
             return self.check_super_method_call(m, *super_span);
         }
+        let outer_receiver = self.local.receiver_operand.replace(m.object.id());
         let obj_ty = match expected_receiver {
             Some(expected) => self.check_argument_expecting(&m.object, expected, checked),
             // A method can resolve an omitted enum parameter (for example
@@ -2069,6 +2081,7 @@ impl TypeChecker {
             // use the ordinary inference boundary.
             None => self.check_branch_value(&m.object),
         };
+        self.local.receiver_operand = outer_receiver;
         if Self::contains_error_type(&obj_ty) {
             for arg in &m.args {
                 self.check_expr(&arg.expr);

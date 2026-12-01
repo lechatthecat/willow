@@ -41,49 +41,49 @@ fn shared_access_rejects_with_boundary_witnesses() {
     for (name, body, code, boundary) in [
         (
             "two writers",
-            "let c = new Cell(0); let a = change(c); let b = change(c); await a; await b;",
+            "let c = new Cell(0); let a = spawn change(c); let b = spawn change(c); await a; await b;",
             ErrorCode::E2402,
             "c",
         ),
         (
             "writer and parent reader",
-            "let c = new Cell(0); let a = change(c); println(c.n); await a;",
+            "let c = new Cell(0); let a = spawn change(c); println(c.n); await a;",
             ErrorCode::E2402,
             "c",
         ),
         (
             "writer and parent writer",
-            "let c = new Cell(0); let a = change(c); c.set(2); await a;",
+            "let c = new Cell(0); let a = spawn change(c); c.set(2); await a;",
             ErrorCode::E2402,
             "c",
         ),
         (
             "capture alias",
-            "let c = new Cell(0); let alias = c; let a = change(c); alias.set(2); await a;",
+            "let c = new Cell(0); let alias = c; let a = spawn change(c); alias.set(2); await a;",
             ErrorCode::E2402,
             "c",
         ),
         (
             "shared field",
-            "let h = new Holder(new Cell(0)); let a = nested(h); h.cell.set(2); await a;",
+            "let h = new Holder(new Cell(0)); let a = spawn nested(h); h.cell.set(2); await a;",
             ErrorCode::E2402,
             "h",
         ),
         (
             "field alias",
-            "let h = new Holder(new Cell(0)); let alias = h.cell; let a = nested(h); alias.set(2); await a;",
+            "let h = new Holder(new Cell(0)); let alias = h.cell; let a = spawn nested(h); alias.set(2); await a;",
             ErrorCode::E2402,
             "h",
         ),
         (
             "array writer",
-            "let xs = [0]; let a = array(xs); xs[0] = 2; await a;",
+            "let xs = [0]; let a = spawn array(xs); xs[0] = 2; await a;",
             ErrorCode::E2402,
             "xs",
         ),
         (
             "channel writer",
-            "let ch: Channel<Cell> = Channel::new(); let a = receive(ch); let c = new Cell(0); ch.send(c); c.set(2); await a;",
+            "let ch: Channel<Cell> = Channel::new(); let a = spawn receive(ch); let c = new Cell(0); ch.send(c); c.set(2); await a;",
             ErrorCode::E2408,
             "c",
         ),
@@ -113,7 +113,7 @@ fn shared_access_rejects_with_boundary_witnesses() {
         ),
         (
             "mutex old alias",
-            "let c = new Cell(0); let m = Mutex::new(c); let a = locked(m); c.set(2); await a;",
+            "let c = new Cell(0); let m = Mutex::new(c); let a = spawn locked(m); c.set(2); await a;",
             ErrorCode::E2408,
             "c",
         ),
@@ -150,19 +150,19 @@ fn shared_access_accepts_safe_patterns() {
     for (name, body) in [
         (
             "mutex writers",
-            "let m = Mutex::new(new Cell(0)); let a = locked(m); let b = locked(m); await a; await b;",
+            "let m = Mutex::new(new Cell(0)); let a = spawn locked(m); let b = spawn locked(m); await a; await b;",
         ),
         (
             "channel transfer",
-            "let ch: Channel<Cell> = Channel::new(); let a = receive(ch); ch.send(new Cell(0)); await a;",
+            "let ch: Channel<Cell> = Channel::new(); let a = spawn receive(ch); ch.send(new Cell(0)); await a;",
         ),
         (
             "immutable sharing",
-            "let c = new Immutable(7); let a = read(c); let b = read(c); println(await a + await b);",
+            "let c = new Immutable(7); let a = spawn read(c); let b = spawn read(c); println(await a + await b);",
         ),
         (
             "independent task locals",
-            "let a = local(); let b = local(); await a; await b;",
+            "let a = spawn local(); let b = spawn local(); await a; await b;",
         ),
         (
             "sequential loan",
@@ -170,11 +170,11 @@ fn shared_access_accepts_safe_patterns() {
         ),
         (
             "alias after join",
-            "let c = new Cell(0); let alias = c; let a = change(c); await a; alias.set(2);",
+            "let c = new Cell(0); let alias = c; let a = spawn change(c); await a; alias.set(2);",
         ),
         (
             "independent objects",
-            "let x = new Cell(0); let y = new Cell(0); let a = change(x); let b = change(y); await a; await b;",
+            "let x = new Cell(0); let y = new Cell(0); let a = spawn change(x); let b = spawn change(y); await a; await b;",
         ),
         (
             "channel receive owns",
@@ -206,7 +206,7 @@ fn shared_access_accepts_safe_patterns() {
 fn shared_access_witness_distinguishes_arguments_of_one_task() {
     for used in ["left", "right"] {
         let (source, errors) = check(&format!(
-            "let left = new Cell(0); let right = new Cell(0); let t = pair(left, right); {used}.set(3); await t;"
+            "let left = new Cell(0); let right = new Cell(0); let t = spawn pair(left, right); {used}.set(3); await t;"
         ));
         let diagnostic = errors.iter().find(|d| d.code == ErrorCode::E2402).unwrap();
         let origin = diagnostic
@@ -243,7 +243,7 @@ fn shared_access_independent_scaling_dimensions() {
                     "alias_chain" => body.push_str(&format!("let c{} = c{i};", i + 1)),
                     "alias_fanout" => body.push_str(&format!("let a{i} = c0;")),
                     _ => body.push_str(&format!(
-                        "let v{i} = new Cell(0); let t{i} = change(v{i}); v{i}.set(2); await t{i};"
+                        "let v{i} = new Cell(0); let t{i} = spawn change(v{i}); v{i}.set(2); await t{i};"
                     )),
                 }
             }

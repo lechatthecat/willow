@@ -349,11 +349,11 @@ async fn base(x: i64) -> i64 {
 }
 
 async fn main() {
-    let t = base(3);
+    let t = spawn base(3);
     println(await t ** 2);
 
-    let u = base(2);
-    let e = base(5);
+    let u = spawn base(2);
+    let e = spawn base(5);
     println(await u ** await e);
 }
 "#,

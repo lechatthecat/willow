@@ -11,7 +11,7 @@ fn seval_01_coop_select_single_eval_across_wakeup() {
     // pick() logs each evaluation. The select parks (empty channel), a later
     // send wakes it — the resume must NOT re-run pick(): exactly one "e".
     let (out, ok) = compile_and_run_with_test_sync(
-        "class Src { pub ch: Channel<i64>; pub fn pick(self) -> Channel<i64> { println(\"e\"); return self.ch; } }\nasync fn worker(s: Src) -> i64 { let mut got = 0; select { let v = s.pick().recv() => { got = v; } } return got; }\nasync fn produce(ch: Channel<i64>, id: i64) { while !test_task_parked(id) { await yield(); } ch.send(5); }\nasync fn main() { let ch = Channel<i64>::new(); let s = new Src(ch); test_observe_next_task(); let w = worker(s); let p = produce(ch, test_observed_task()); println(await w); await p; }",
+        "class Src { pub ch: Channel<i64>; pub fn pick(self) -> Channel<i64> { println(\"e\"); return self.ch; } }\nasync fn worker(s: Src) -> i64 { let mut got = 0; select { let v = s.pick().recv() => { got = v; } } return got; }\nasync fn produce(ch: Channel<i64>, id: i64) { while !test_task_parked(id) { await yield(); } ch.send(5); }\nasync fn main() { let ch = Channel<i64>::new(); let s = new Src(ch); test_observe_next_task(); let w = spawn worker(s); let p = spawn produce(ch, test_observed_task()); println(await w); await p; }",
         &[],
     );
     assert!(ok, "{out}");
@@ -23,7 +23,7 @@ fn seval_02_sync_select_single_eval_across_retries() {
     // Sync select without default retries by driving the scheduler; the
     // channel expression must still be evaluated only once.
     let (out, ok) = compile_and_run_with_test_sync(
-        "class Src { pub ch: Channel<i64>; pub fn pick(self) -> Channel<i64> { println(\"e\"); return self.ch; } }\nasync fn produce(ch: Channel<i64>, id: i64) { while test_channel_waits() <= id { await yield(); } ch.send(9); }\nfn exercise() { let ch = Channel<i64>::new(); let s = new Src(ch); test_observe_next_task(); let p = produce(ch, test_channel_waits()); let mut got = 0; select { let v = s.pick().recv() => { got = v; } } println(got); }\nasync fn main() { exercise(); }",
+        "class Src { pub ch: Channel<i64>; pub fn pick(self) -> Channel<i64> { println(\"e\"); return self.ch; } }\nasync fn produce(ch: Channel<i64>, id: i64) { while test_channel_waits() <= id { await yield(); } ch.send(9); }\nfn exercise() { let ch = Channel<i64>::new(); let s = new Src(ch); test_observe_next_task(); let p = spawn produce(ch, test_channel_waits()); let mut got = 0; select { let v = s.pick().recv() => { got = v; } } println(got); }\nasync fn main() { exercise(); }",
         &[],
     );
     assert!(ok, "{out}");

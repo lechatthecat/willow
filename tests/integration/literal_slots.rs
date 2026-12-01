@@ -10,7 +10,7 @@ async fn worker() -> String { await sleep(1); gc_collect(); return "é水🦀"; 
 async fn main() {
     let mut i = 0;
     while i < 32 {
-        let task = worker();
+        let task = spawn worker();
         let value = await task;
         gc_collect();
         if value != Text::value { println("bad async"); }

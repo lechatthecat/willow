@@ -20,7 +20,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     println(ch.recv());   // 42 — the pre-send write is visible
     println(ch.recv());   // 100 — order preserved
     await p;
@@ -44,7 +44,7 @@ async fn store(m: Mutex<i64>, value: i64) -> i64 {
 }
 async fn main() {
     let m = Mutex::new(0);
-    let writer = store(m, 10);
+    let writer = spawn store(m, 10);
     await writer;
     lock m as cell {
         println(cell);   // the awaited task's write is visible
@@ -67,8 +67,8 @@ async fn inc(c: AtomicI64, n: i64) -> i64 {
 }
 async fn main() {
     let c = AtomicI64::new(0);
-    let a = inc(c, 5);
-    let b = inc(c, 7);
+    let a = spawn inc(c, 5);
+    let b = spawn inc(c, 7);
     await a;
     await b;
     println(c.load());   // 12
@@ -85,7 +85,7 @@ fn test_dgwo6_await_makes_task_result_visible() {
         r#"
 async fn compute() -> i64 { await sleep(1); return 7 * 6; }
 async fn main() {
-    let t = compute();
+    let t = spawn compute();
     println(await t);   // 42 — the task's writes are visible after await
 }
 "#,

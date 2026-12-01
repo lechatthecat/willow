@@ -18,7 +18,7 @@ class Numbers {
 async fn pause() { await sleep(1); }
 
 @effects(no_wait)
-fn make_task() -> Task<void> { return pause(); }
+fn make_task() -> Task<void> { return spawn pause(); }
 
 async fn main() {
     let task = make_task();

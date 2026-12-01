@@ -89,7 +89,7 @@ fn stable_borrow_parameters_shadowing_and_mutation() {
 fn stable_borrow_async_callee_planning_and_artifact() {
     // B2/B3 retain the caller storage proof independently of native emission.
     let p = program(
-        "async fn read(value: &i64) -> i64 { await sleep(0); return value; } async fn main() { let x = 42; let task = read(&x); await sleep(0); println(await task); }",
+        "async fn read(value: &i64) -> i64 { await sleep(0); return value; } async fn main() { let x = 42; let task = spawn read(&x); await sleep(0); println(await task); }",
     );
     let f = p.functions.last().unwrap();
     assert_stable(f, "x");
@@ -222,4 +222,30 @@ fn stable_borrow_cleanup_capture_requires_storage() {
             .unwrap()
             .contains("exclusive stable")
     );
+}
+
+#[test]
+fn direct_await_stack_words_keep_exclusive_frame_slots() {
+    // A direct-await site's nested-stack word is read by its resume and by the
+    // frame's cancel entry at any suspension point, so it must never share a
+    // physical slot with a scalar that is live across another suspension.
+    let source = "async fn quick(n: i64) -> i64 { return n; } \
+        async fn slow(n: i64) -> i64 { await sleep(1); return n; } \
+        async fn main() { \
+            let a = await quick(1); await sleep(0); println(a); \
+            let b = await slow(2); await sleep(0); println(b); \
+            let c = await quick(3); await sleep(0); println(c); \
+            let mut i = 0; while i < 3 { let d = await slow(i); await sleep(0); println(d); i = i + 1; } \
+        }";
+    let f = main_function(source);
+    let stacks: Vec<_> = f
+        .locals
+        .iter()
+        .filter(|local| local.name.contains("await_stack"))
+        .map(|local| local.name.clone())
+        .collect();
+    assert_eq!(stacks.len(), 4, "{stacks:?}");
+    for name in &stacks {
+        assert_stable(&f, name);
+    }
 }

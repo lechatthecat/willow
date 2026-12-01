@@ -59,6 +59,19 @@ fn scheduler_callbacks_and_frame_handles_are_native_pointers() {
     let _: extern "C" fn() -> u64 = scheduler::willow_sched_current_task;
     let _: extern "C" fn() -> u64 = scheduler::willow_sched_active_workers;
     let _: unsafe extern "C" fn(*mut c_void, u64) -> i32 = scheduler::willow_frame_await;
+    let _: extern "C" fn(*const c_void) = scheduler::willow_frame_arm;
+    let _: unsafe extern "C" fn(
+        *const c_void,
+        task::RuntimePollFn,
+        *mut c_void,
+        *const c_void,
+        i32,
+    ) -> i64 = scheduler::willow_frame_start;
+    let _: unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut c_void) -> i32 =
+        scheduler::willow_frame_enter;
+    let _: unsafe extern "C" fn(*mut *mut c_void, *mut c_void) -> i32 =
+        scheduler::willow_frame_resume;
+    let _: unsafe extern "C" fn(*mut *mut c_void) = scheduler::willow_frame_unwind;
     let _: extern "C" fn(i64, u64) -> *mut c_void = async_frame::willow_async_frame_alloc;
 }
 
@@ -396,6 +409,11 @@ fn flags_ids_and_sizes_are_i64_next_to_native_pointers() {
         None,
     );
     assert_schema("willow_frame_await", &[Ptr, I64], Some(I32));
+    assert_schema("willow_frame_arm", &[Ptr], None);
+    assert_schema("willow_frame_start", &[Ptr, Ptr, Ptr, Ptr, I32], Some(I64));
+    assert_schema("willow_frame_enter", &[Ptr, Ptr, Ptr], Some(I32));
+    assert_schema("willow_frame_resume", &[Ptr, Ptr], Some(I32));
+    assert_schema("willow_frame_unwind", &[Ptr], None);
     assert_schema(
         "willow_callstack_push",
         &[Ptr, I64, Ptr, I64, I32, I32],

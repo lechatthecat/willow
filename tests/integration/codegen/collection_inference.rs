@@ -222,7 +222,7 @@ class Item { pub value: i64; }
 async fn worker() -> i64 { return 7; }
 async fn main() {
     let mut tasks: Array<Task<i64>> = [];
-    tasks.push(worker());
+    tasks.push(spawn worker());
     for task in tasks { println(await task); }
     let mut items: Array<Item> = [];
     items.push(new Item(9));

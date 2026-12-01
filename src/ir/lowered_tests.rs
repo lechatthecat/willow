@@ -347,6 +347,7 @@ fn deep_hir_suspension_collection_uses_a_one_megabyte_stack() {
             expr = HirExpr {
                 kind: HirExprKind::Await {
                     inner: Box::new(expr),
+                    direct: false,
                 },
                 ty: Type::I64,
                 span,

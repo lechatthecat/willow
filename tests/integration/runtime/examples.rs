@@ -76,6 +76,10 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         ("example/owned_class_task_loans.wi", "11\n13\n23\n14\n"),
         ("example/owned_task_loans.wi", "11\n13\n23\n1\n"),
+        (
+            "example/same_task_await.wi",
+            "1\n2\n2\n1000\n6\n10\n30\nitem 7\n",
+        ),
         ("example/ownership_transfer.wi", "42\n7\n"),
         ("example/shared_object_safety.wi", "3\n8\n11\n"),
         ("example/lock_coupling.wi", "6\n6\n"),
@@ -971,7 +975,10 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "example/sync_field_reassignment.wi",
             "hits 800\ntotal 1600\nboxed 1600\n",
         ),
-        ("example/spawn_await.wi", "9\n16\n25\n42\n"),
+        (
+            "example/spawn_await.wi",
+            "9\n16\n25\n42\n13\ndetached task finished\n",
+        ),
         (
             "example/user_scheduler_names.wi",
             "user sleep\n42\nuser yield\nuser sleep\n10\n",

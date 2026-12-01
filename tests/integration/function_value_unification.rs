@@ -252,17 +252,17 @@ fn a_task_local_store_keeps_each_slot_shape_off_tasks() {
         (
             "class Stage { pub run: fn(i64) -> i64; } async fn go(s: Stage) -> i64 { let f = s.run; return f(1); }",
             "let s = new Stage(|x: i64| { n = n + x; return n; });",
-            "go(new Stage(inc))",
+            "spawn go(new Stage(inc))",
         ),
         (
             "enum Op { Map(fn(i64) -> i64) } async fn go(op: Op) -> i64 { match op { Op::Map(f) => { return f(1); } } }",
             "let o = Op::Map(|x: i64| { n = n + x; return n; });",
-            "go(Op::Map(inc))",
+            "spawn go(Op::Map(inc))",
         ),
         (
             "class Holder<T> { pub f: fn(T) -> T; } async fn go(h: Holder<i64>) -> i64 { let f = h.f; return f(1); }",
             "let h = new Holder<i64>(|x: i64| { n = n + x; return n; });",
-            "go(new Holder<i64>(inc))",
+            "spawn go(new Holder<i64>(inc))",
         ),
     ] {
         let source = format!(

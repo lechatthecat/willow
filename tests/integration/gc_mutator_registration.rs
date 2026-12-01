@@ -94,8 +94,8 @@ async fn attempt(message: String) -> Result<String, IoError> {
 }
 
 async fn main() {
-    let first = exchange("first");
-    let second = exchange("second");
+    let first = spawn exchange("first");
+    let second = spawn exchange("second");
     println(await first);
     println(await second);
 }
@@ -208,7 +208,7 @@ async fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut id = 1;
     while id <= 12 {
-        tasks.push(worker(id));
+        tasks.push(spawn worker(id));
         id = id + 1;
     }
     let mut total = 0;
@@ -275,7 +275,7 @@ async fn producer(ch: Channel<String>) {
 
 async fn main() {
     let ch = Channel<String>::new();
-    let handle = producer(ch);
+    let handle = spawn producer(ch);
     println(ch.recv());
     println(ch.recv());
     println(ch.recv());
@@ -526,7 +526,7 @@ async fn feed(ch: Channel<i64>, values: FrozenArray<i64>) {
 async fn main() {
     let values: Array<i64> = [1, 2, 3];
     let ch = Channel<i64>::new();
-    let handle = feed(ch, values.freeze());
+    let handle = spawn feed(ch, values.freeze());
     let mut total = 0;
     let mut taken = 0;
     while taken < 3 {

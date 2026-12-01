@@ -26,7 +26,7 @@ async fn worker(id: i64) -> i64 {
     return h + id;
 }
 async fn main() {
-    let a = worker(1);
+    let a = spawn worker(1);
     println(await a);
 }
 "#,
@@ -51,8 +51,8 @@ async fn worker(id: i64) -> i64 {
     return h + id;
 }
 async fn main() {
-    let a = worker(1);
-    let b = worker(2);
+    let a = spawn worker(1);
+    let b = spawn worker(2);
     println(await a + await b);
 }
 "#,

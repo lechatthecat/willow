@@ -6,7 +6,7 @@ fn test_dgwo4_nonsync_gc_arg_rejected_under_check() {
     assert!(!ok, "non-Sync Array arg should be rejected");
     assert!(stderr.contains("error[E2402]"), "{stderr}");
     assert!(stderr.contains("not `Sync`"), "{stderr}");
-    assert!(stderr.contains("immediately awaited"), "{stderr}");
+    assert!(stderr.contains("spawned task"), "{stderr}");
     assert!(stderr.contains("exclusive access"), "{stderr}");
 }
 
@@ -18,7 +18,7 @@ fn test_dgwo4_low_worker_override_still_rejects_nonsync_arg() {
         "single-worker scheduling must preserve Send/Sync checks"
     );
     assert!(stderr.contains("error[E2402]"), "{stderr}");
-    assert!(stderr.contains("immediately awaited"), "{stderr}");
+    assert!(stderr.contains("spawned task"), "{stderr}");
 }
 
 #[test]
@@ -36,13 +36,13 @@ fn test_dgwo4_map_arg_rejected() {
         r#"
 import std::collections::Map;
 async fn use_m(m: Map<String, i64>) -> i64 { await sleep(1); return 0; }
-async fn forward(m: Map<String, i64>) { println(await use_m(m)); }
+async fn forward(m: Map<String, i64>) { println(await spawn use_m(m)); }
 async fn main() {}
 "#,
     );
     assert!(!ok);
     assert!(stderr.contains("error[E2402]"), "{stderr}");
-    assert!(stderr.contains("immediately awaited"), "{stderr}");
+    assert!(stderr.contains("spawned task"), "{stderr}");
     assert!(
         stderr.contains("FrozenMap") && stderr.contains("Mutex<Map"),
         "{stderr}"
@@ -52,7 +52,7 @@ async fn main() {}
 #[test]
 fn test_immediate_await_fresh_array_is_exclusively_owned() {
     let (ok, stderr) = compile_with_data_race_check(
-        "import std::collections::Array; async fn take(xs: Array<i64>) {} async fn main() { await take([1, 2]); }",
+        "import std::collections::Array; async fn take(xs: Array<i64>) {} async fn main() { await spawn take([1, 2]); }",
     );
     assert!(ok, "{stderr}");
 }
@@ -64,7 +64,7 @@ fn test_immediate_await_sheet_reports_field_and_remedies() {
 import std::collections::Map;
 class Sheet { pub cells: Map<i64, i64>; }
 async fn evaluate(sheet: Sheet) -> i64 { return sheet.cells.len(); }
-async fn forward(sheet: Sheet) { println(await evaluate(sheet)); }
+async fn forward(sheet: Sheet) { println(await spawn evaluate(sheet)); }
 async fn main() {}
 "#,
     );
@@ -72,7 +72,7 @@ async fn main() {}
     for text in [
         "error[E2402]",
         "field `cells:",
-        "immediately awaited",
+        "spawned task",
         "FrozenMap",
         "Mutex<Map",
     ] {
@@ -86,7 +86,7 @@ fn test_dgwo4_option_of_array_rejected() {
         r#"
 import std::collections::Array;
 async fn use_o(o: Option<Array<i64>>) -> i64 { await sleep(1); return 0; }
-async fn main() { let o: Option<Array<i64>> = Option::None; println(await use_o(o)); }
+async fn main() { let o: Option<Array<i64>> = Option::None; println(await spawn use_o(o)); }
 "#,
     );
     assert!(!ok, "Option<Array> is not Sync, should be rejected");
@@ -105,7 +105,7 @@ async fn main() {
     let m = Mutex::new(0);
     let ch = Channel<i64>::new();
     let a = AtomicI64::new(0);
-    println(await worker(m, ch, a, 7, "hi"));
+    println(await spawn worker(m, ch, a, 7, "hi"));
 }
 "#,
     );
@@ -120,7 +120,7 @@ fn owned_class_with_array_field_accepted() {
 import std::collections::Array;
 class Bag { pub xs: Array<i64>; }
 async fn use_b(b: Bag) -> i64 { await sleep(1); return 0; }
-async fn main() { let b = new Bag([1, 2]); println(await use_b(b)); }
+async fn main() { let b = new Bag([1, 2]); println(await spawn use_b(b)); }
 "#,
     );
     assert!(
@@ -136,7 +136,7 @@ fn test_dgwo4_sync_class_accepted() {
         r#"
 class Point { pub x: i64; pub y: i64; }
 async fn use_p(p: Point) -> i64 { await sleep(1); return p.x; }
-async fn main() { let p = new Point(1, 2); println(await use_p(p)); }
+async fn main() { let p = new Point(1, 2); println(await spawn use_p(p)); }
 "#,
     );
     assert!(ok, "all-i64-field class is Sync: {stderr}");
@@ -148,7 +148,7 @@ fn test_dgwo4_rwlock_inner_sync_accepted_else_rejected() {
     let (ok, _) = compile_with_data_race_check(
         r#"
 async fn r(x: RwLock<i64>) -> i64 { await sleep(1); lock read x as value { return value; } }
-async fn main() { let x = RwLock::new(1); println(await r(x)); }
+async fn main() { let x = RwLock::new(1); println(await spawn r(x)); }
 "#,
     );
     assert!(ok);
@@ -157,7 +157,7 @@ async fn main() { let x = RwLock::new(1); println(await r(x)); }
         r#"
 import std::collections::Array;
 async fn r(x: RwLock<Array<i64>>) -> i64 { await sleep(1); return 0; }
-async fn main() { let x = RwLock<Array<i64>>::new([1]); println(await r(x)); }
+async fn main() { let x = RwLock<Array<i64>>::new([1]); println(await spawn r(x)); }
 "#,
     );
     assert!(!ok2);
@@ -174,7 +174,7 @@ async fn w(m: Mutex<Array<i64>>, f: AtomicBool) -> i64 { await sleep(1); return 
 async fn main() {
     let m = Mutex<Array<i64>>::new([1, 2]);
     let f = AtomicBool::new(false);
-    println(await w(m, f));
+    println(await spawn w(m, f));
 }
 "#,
     );
@@ -188,7 +188,7 @@ fn test_dgwo4_fieldless_enum_accepted_payload_enum_with_array_rejected() {
         r#"
 enum Color { Red, Green, Blue }
 async fn c(x: Color) -> i64 { await sleep(1); return 0; }
-async fn main() { println(await c(Color::Red)); }
+async fn main() { println(await spawn c(Color::Red)); }
 "#,
     );
     assert!(ok);
@@ -198,7 +198,7 @@ async fn main() { println(await c(Color::Red)); }
 import std::collections::Array;
 enum Holder { Of(Array<i64>) }
 async fn h(x: Holder) -> i64 { await sleep(1); return 0; }
-async fn main() { println(await h(Holder::Of([1]))); }
+async fn main() { println(await spawn h(Holder::Of([1]))); }
 "#,
     );
     assert!(!ok2);
@@ -227,7 +227,7 @@ import std::collections::Array;
 async fn f(a: i64, xs: Array<i64>, m: Mutex<i64>, ys: Array<i64>) -> i64 { await sleep(1); return a; }
 async fn forward(xs: Array<i64>, ys: Array<i64>) {
     let m = Mutex::new(0);
-    println(await f(9, xs, m, ys));
+    println(await spawn f(9, xs, m, ys));
 }
 async fn main() {}
 "#,
@@ -250,7 +250,7 @@ fn test_closure_async_e2402_help() {
     // value into.
     for (source, help) in [
         (
-            "async fn apply(f: fn(i64) -> i64) -> i64 { return f(1); } fn main() { let mut n = 2; let f = |x: i64| { n = n + x; return n; }; let t = apply(f); }",
+            "async fn apply(f: fn(i64) -> i64) -> i64 { return f(1); } fn main() { let mut n = 2; let f = |x: i64| { n = n + x; return n; }; let t = spawn apply(f); }",
             "may capture task-local state",
         ),
         (
@@ -258,7 +258,7 @@ fn test_closure_async_e2402_help() {
             "may capture task-local state",
         ),
         (
-            "class Callback { pub f: fn(i64) -> i64; } fn twice(x: i64) -> i64 { return x * 2; } async fn apply(c: Callback) -> i64 { let f = c.f; return f(1); } fn keep() { let mut n = 0; let c = new Callback(|x: i64| { n = n + x; return n; }); } async fn main() { println(await apply(new Callback(twice))); }",
+            "class Callback { pub f: fn(i64) -> i64; } fn twice(x: i64) -> i64 { return x * 2; } async fn apply(c: Callback) -> i64 { let f = c.f; return f(1); } fn keep() { let mut n = 0; let c = new Callback(|x: i64| { n = n + x; return n; }); } async fn main() { println(await spawn apply(new Callback(twice))); }",
             "every value the program stores",
         ),
     ] {
@@ -277,7 +277,7 @@ fn test_fn_pointer_send_sync_return_and_field_gc_release() {
         class Callback { pub f: fn(i64) -> i64; }
         async fn get() -> fn(i64) -> i64 { await sleep(1); return twice; }
         async fn apply(c: Callback) -> i64 { let f = c.f; await sleep(1); return f(21); }
-        async fn main() { let f = await get(); println(f(7)); println(await apply(new Callback(f))); }";
+        async fn main() { let f = await spawn get(); println(f(7)); println(await spawn apply(new Callback(f))); }";
     for run in [compile_and_run_gc_stress, compile_and_run_release] {
         let (out, ok) = run(source);
         assert!(ok, "{out}");
@@ -318,7 +318,7 @@ async fn main() {
     let a = [20];
     let worker = new Worker();
     await worker.add(a);
-    let t = Worker::twice(a);
+    let t = spawn Worker::twice(a);
     await t;
     println(a[0]);
 }
@@ -367,13 +367,13 @@ async fn mutate(m: Mutex<Array<i64>>) {
     lock m as values { values[0] = 2; }
 }
 async fn take(a: Array<i64>, m: Mutex<Array<i64>>) {
-    let child = mutate(m);
+    let child = spawn mutate(m);
     a[0] = 3;
     await child;
 }
 async fn main() {
     let a = [1];
-    let t = take(a, Mutex::new(a));
+    let t = spawn take(a, Mutex::new(a));
     await t;
 }
 "#;
@@ -383,7 +383,10 @@ async fn main() {
         "{errors}"
     );
     // The same callee is valid when the mutex owns an independent collection.
-    let independent = source.replace("take(a, Mutex::new(a))", "take(a, Mutex::new([9]))");
+    let independent = source.replace(
+        "spawn take(a, Mutex::new(a))",
+        "spawn take(a, Mutex::new([9]))",
+    );
     let (ok, errors) = compile_with_data_race_check(&independent);
     assert!(ok, "{errors}");
 }

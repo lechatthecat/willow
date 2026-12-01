@@ -35,8 +35,8 @@ async fn consumer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
-    let c = consumer(ch);
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch);
     println(await c);
     await p;
 }
@@ -73,8 +73,8 @@ async fn consumer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
-    let c = consumer(ch);
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch);
     println(await c);
     await p;
 }
@@ -98,7 +98,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     let a = await consume_first(ch);
     println(a);
     await p;
@@ -136,8 +136,8 @@ async fn consumer(ch: Channel<String>) -> i64 {
 }
 async fn main() {
     let ch = Channel<String>::new();
-    let p = producer(ch, "x");
-    let c = consumer(ch);
+    let p = spawn producer(ch, "x");
+    let c = spawn consumer(ch);
     await c;
     await p;
 }
@@ -166,8 +166,8 @@ async fn consumer(ch: Channel<String>, prefix: String) -> String {
 }
 async fn main() {
     let ch = Channel<String>::new();
-    let p = producer(ch);
-    let c = consumer(ch, "rx");
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch, "rx");
     gc_collect();
     println(await c);
     await p;
@@ -196,8 +196,8 @@ async fn consumer(ch: Channel<Box>, prefix: String) -> String {
 }
 async fn main() {
     let ch = Channel<Box>::new();
-    let p = producer(ch);
-    let c = consumer(ch, "rx");
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch, "rx");
     println(await c);
     await p;
 }
@@ -339,27 +339,27 @@ async fn part1() {
     println(await while_sum(3));
     println(await delayed_sum(1, 2, 3));
     println(await range_sum(4));
-    let h1 = square(4);
+    let h1 = spawn square(4);
     println(await h1);
-    let h2 = async_square(5);
+    let h2 = spawn async_square(5);
     println(await h2);
-    let ha = async_square(2);
-    let hb = async_square(3);
+    let ha = spawn async_square(2);
+    let hb = spawn async_square(3);
     println(await ha + await hb);
-    let hc = await_after_sleep(21);
+    let hc = spawn await_after_sleep(21);
     await sleep(1);
     println(await hc);
 }
 
 async fn part2() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
-    let c = consumer(ch);
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch);
     println(await c);
     await p;
     let sch = Channel<String>::new();
-    let sp = string_producer(sch, "m");
-    let sc = string_consumer(sch);
+    let sp = spawn string_producer(sch, "m");
+    let sc = spawn string_consumer(sch);
     println(await sc);
     await sp;
     let buffered = Channel<i64>::new();
@@ -387,11 +387,11 @@ async fn part3() {
     println(await async_bool(1));
     println(await async_bool(-1));
     println(await async_text("text"));
-    let j1 = async_bool(2);
+    let j1 = spawn async_bool(2);
     println(await j1);
-    let j2 = async_text("await");
+    let j2 = spawn async_text("await");
     println(await j2);
-    let j3 = half(3.0);
+    let j3 = spawn half(3.0);
     println(await j3);
 }
 
@@ -408,7 +408,7 @@ async fn part4() {
     await sleep(-1);
     println(49);
     println(await mutate_local(40));
-    let j4 = async_square(6);
+    let j4 = spawn async_square(6);
     println(await j4);
     println(await delayed_sum(7, 8, 0));
     println(await mark("last"));
@@ -591,19 +591,19 @@ async fn part2() {
     arr[1] = await make_box(18);
     println(arr[1].v);
     let ch = Channel<Box>::new();
-    let p = box_producer(ch);
-    let c = box_consumer(ch);
+    let p = spawn box_producer(ch);
+    let c = spawn box_consumer(ch);
     println(await c);
     await p;
     let boxes = await return_boxes();
     println(boxes[0].v + boxes[1].v);
-    let j = make_box(21);
+    let j = spawn make_box(21);
     println((await j).v);
-    let jr = read_value(new Box(22));
+    let jr = spawn read_value(new Box(22));
     println(await jr);
     let shared = new Box(20);
-    let r1 = read_value(shared);
-    let r2 = read_method(shared);
+    let r1 = spawn read_value(shared);
+    let r2 = spawn read_method(shared);
     println(await r1 + await r2);
     println(await gc_box_value(new Box(24)));
     println(await gc_holder_text(new Holder("gc", Some(new Box(1)))));
@@ -646,11 +646,11 @@ async fn part4() {
     println(await child_value(h44));
     println(await holder_child_copy_value(h44));
     let user_ch = Channel<User>::new();
-    let up = user_producer(user_ch);
-    let uc = user_consumer(user_ch);
+    let up = spawn user_producer(user_ch);
+    let uc = spawn user_consumer(user_ch);
     println(await uc);
     await up;
-    let jh = make_holder("j", 47);
+    let jh = spawn make_holder("j", 47);
     println(await child_value(await jh));
     println((await nested_box(48)).v);
     println(await named_name(new User("last")));
@@ -744,7 +744,7 @@ async fn main() {
     let c = new Counter(10);
     let first = await c.add_after(5);
     println(first);
-    let task = c.add_after(7);
+    let task = spawn c.add_after(7);
     println(await task);
     println(c.value);
     let doubled = await Counter::twice(4);

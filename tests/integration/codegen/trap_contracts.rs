@@ -20,7 +20,7 @@ fn trap_contract_all_aborts_have_panic_messages() {
             // stops landing, the scenario parks instead of finishing, which is
             // why every row below runs under a hard deadline.
             "await of a cancelled task",
-            "async fn t() -> i64 { await sleep(3600000); return 1; } async fn main() { let h = t(); h.cancel(); println(await h); }",
+            "async fn t() -> i64 { await sleep(3600000); return 1; } async fn main() { let h = spawn t(); h.cancel(); println(await h); }",
         ),
         (
             "int division by zero",

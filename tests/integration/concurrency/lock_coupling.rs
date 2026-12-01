@@ -232,8 +232,8 @@ async fn walk(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicI64, failures: Atomic
 async fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2);
     let entered = AtomicI64::new(0); let failures = AtomicI64::new(0);
-    let forward = walk(a, b, entered, failures);
-    let backward = walk(b, a, entered, failures);
+    let forward = spawn walk(a, b, entered, failures);
+    let backward = spawn walk(b, a, entered, failures);
     await forward; await backward;
     println(failures.load() >= 1);
     lock a as x, b as y { println(x + y); }
@@ -263,7 +263,7 @@ async fn victim(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool) {
 async fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2);
     let entered = AtomicBool::new(false);
-    let stopped = victim(a, b, entered);
+    let stopped = spawn victim(a, b, entered);
     while !entered.load() { await yield(); }
     stopped.cancel();
     match await stopped.result() { Ok(_) => println("bad"), Err(Cancelled) => {} }

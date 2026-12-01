@@ -163,7 +163,7 @@ fn fill() -> i64 {
 async fn main() {
     let mut k: i64 = 0;
     while k < 1000 { Store::values.push(0); k = k + 1; }
-    let task = grow();
+    let task = spawn grow();
     let n = fill();
     await task;
     let mut sum: i64 = 0;
@@ -208,7 +208,7 @@ fn spin(ready: Channel<i64>) -> i64 {
 async fn worker(ready: Channel<i64>) { spin(ready); }
 async fn main() {
     let ready = Channel<i64>::new();
-    let task = worker(ready);
+    let task = spawn worker(ready);
     ready.recv();
     task.cancel();
     await task.result();

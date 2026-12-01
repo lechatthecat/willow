@@ -60,7 +60,7 @@ fn adfr_03_return_position_await_flushes() {
 #[test]
 fn adfr_04_cancel_runs_pending() {
     let (out, ok) = compile_and_run(
-        "fn c() { println(42); }\nasync fn w(ready: AtomicBool) { defer c(); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(h.is_cancelled()); }",
+        "fn c() { println(42); }\nasync fn w(ready: AtomicBool) { defer c(); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(h.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "42\ntrue\n");
@@ -70,7 +70,7 @@ fn adfr_04_cancel_runs_pending() {
 fn adfr_05_cancel_only_registered_sites() {
     // Site 2 sits AFTER the suspension the cancel interrupts: never registered.
     let (out, ok) = compile_and_run(
-        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(10); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); defer c(20); await yield(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(10); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); defer c(20); await yield(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "10\n0\n");
@@ -80,7 +80,7 @@ fn adfr_05_cancel_only_registered_sites() {
 fn adfr_06_cancel_before_registration() {
     // Cancelled while gated before the defer: no site registered, none run.
     let (out, ok) = compile_and_run(
-        "fn c() { println(99); }\nasync fn w(ready: AtomicBool, proceed: AtomicBool) { ready.store(true); while !proceed.load() { await yield(); } defer c(); }\nasync fn main() { let ready = AtomicBool::new(false); let proceed = AtomicBool::new(false); let h = w(ready, proceed); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn c() { println(99); }\nasync fn w(ready: AtomicBool, proceed: AtomicBool) { ready.store(true); while !proceed.load() { await yield(); } defer c(); }\nasync fn main() { let ready = AtomicBool::new(false); let proceed = AtomicBool::new(false); let h = spawn w(ready, proceed); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "0\n");
@@ -89,7 +89,7 @@ fn adfr_06_cancel_before_registration() {
 #[test]
 fn adfr_07_no_double_run_after_completion() {
     let (out, ok) = compile_and_run(
-        "fn c() { println(8); }\nasync fn w() -> i64 { defer c(); await yield(); return 1; }\nasync fn main() { let h = w(); println(await h); h.cancel(); await h.result(); println(0); }",
+        "fn c() { println(8); }\nasync fn w() -> i64 { defer c(); await yield(); return 1; }\nasync fn main() { let h = spawn w(); println(await h); h.cancel(); await h.result(); println(0); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "8\n1\n0\n");
@@ -98,7 +98,7 @@ fn adfr_07_no_double_run_after_completion() {
 #[test]
 fn adfr_08_operand_survives_suspension() {
     let (out, ok) = compile_and_run(
-        "fn c(n: i64) { println(n); }\nasync fn w(x: i64, ready: AtomicBool) { defer c(x * 7); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(6, ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn c(n: i64) { println(n); }\nasync fn w(x: i64, ready: AtomicBool) { defer c(x * 7); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(6, ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "42\n0\n");
@@ -107,7 +107,7 @@ fn adfr_08_operand_survives_suspension() {
 #[test]
 fn adfr_09_method_receiver_stash() {
     let (out, ok) = compile_and_run(
-        "class R { pub v: i64; pub fn show(self) { println(self.v); } }\nasync fn w(ready: AtomicBool) { let r = new R(5); defer r.show(); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "class R { pub v: i64; pub fn show(self) { println(self.v); } }\nasync fn w(ready: AtomicBool) { let r = new R(5); defer r.show(); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "5\n0\n");
@@ -125,7 +125,7 @@ fn adfr_10_async_method_defer() {
 #[test]
 fn adfr_11_string_operand_gc_stress_cancel() {
     let (out, ok) = compile_and_run_gc_stress(
-        "fn c(s: String) { println(s); }\nasync fn w(ready: AtomicBool) { let name = \"a\" + \"b\"; defer c(name + \"!\"); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(\"end\"); }",
+        "fn c(s: String) { println(s); }\nasync fn w(ready: AtomicBool) { let name = \"a\" + \"b\"; defer c(name + \"!\"); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(\"end\"); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "ab!\nend\n");
@@ -143,7 +143,7 @@ fn adfr_12_print_form() {
 #[test]
 fn adfr_13_cancel_two_sites_reverse() {
     let (out, ok) = compile_and_run(
-        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(1); defer c(2); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(1); defer c(2); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "2\n1\n0\n");
@@ -152,7 +152,7 @@ fn adfr_13_cancel_two_sites_reverse() {
 #[test]
 fn adfr_14_await_after_cancel_panics_after_cleanup() {
     let (out, ok) = compile_and_run_check_exit(
-        "fn c() { println(7); }\nasync fn w(ready: AtomicBool) -> i64 { defer c(); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); return 1; }\nasync fn main() { let ready = AtomicBool::new(false); let h = w(ready); while !ready.load() { await yield(); } h.cancel(); println(await h); }",
+        "fn c() { println(7); }\nasync fn w(ready: AtomicBool) -> i64 { defer c(); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); return 1; }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); println(await h); }",
     );
     assert!(!ok);
     assert!(out.contains('7'), "{out}");
@@ -173,7 +173,7 @@ async fn w(ready: Channel<i64>) {
 async fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
-    let h = w(ready);
+    let h = spawn w(ready);
     let id = ready.recv();
     while !test_task_parked(id) { await yield(); }
     h.cancel();
@@ -211,7 +211,7 @@ fn adfr_17_await_inside_defer_rejected() {
 #[test]
 fn adfr_18_async_callee_rejected_in_async_too() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn cleanup() {}\nasync fn w() { defer cleanup(); }\nasync fn main() { await w(); }",
+        "async fn cleanup() {}\nasync fn w() { defer spawn cleanup(); }\nasync fn main() { await w(); }",
         &[],
     );
     assert!(!ok);
@@ -230,7 +230,7 @@ fn adfr_19_args_registration_time_async() {
 #[test]
 fn adfr_20_unawaited_cancelled_defers_run() {
     let (out, ok) = compile_and_run(
-        "fn c(done: AtomicBool) { println(3); done.store(true); }\nasync fn w(ready: AtomicBool, done: AtomicBool) { defer c(done); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let done = AtomicBool::new(false); let h = w(ready, done); while !ready.load() { await yield(); } h.cancel(); while !done.load() { await yield(); } println(4); }",
+        "fn c(done: AtomicBool) { println(3); done.store(true); }\nasync fn w(ready: AtomicBool, done: AtomicBool) { defer c(done); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let done = AtomicBool::new(false); let h = spawn w(ready, done); while !ready.load() { await yield(); } h.cancel(); while !done.load() { await yield(); } println(4); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "3\n4\n");
@@ -276,7 +276,7 @@ fn adfr_24_break_flushes_iteration_before_function_scope() {
 fn adfr_25_cancel_unwinds_active_nested_scopes() {
     // Synchronize on registered defers and terminal cleanup, not wall-clock sleeps.
     let (out, ok) = compile_and_run(
-        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(1); if true { defer c(2); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); } }\nasync fn main() { let ready = AtomicBool::new(false); let task = w(ready); while !ready.load() { await yield(); } task.cancel(); await task.result(); println(task.is_cancelled()); }",
+        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(1); if true { defer c(2); await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); } }\nasync fn main() { let ready = AtomicBool::new(false); let task = spawn w(ready); while !ready.load() { await yield(); } task.cancel(); await task.result(); println(task.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "2\n1\ntrue\n");
@@ -286,7 +286,7 @@ fn adfr_25_cancel_unwinds_active_nested_scopes() {
 fn adfr_26_cancel_does_not_rerun_completed_inner_scope() {
     // Synchronize on registered defers and terminal cleanup, not wall-clock sleeps.
     let (out, ok) = compile_and_run(
-        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(1); if true { defer c(2); } await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let task = w(ready); while !ready.load() { await yield(); } task.cancel(); await task.result(); println(task.is_cancelled()); }",
+        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(1); if true { defer c(2); } await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nasync fn main() { let ready = AtomicBool::new(false); let task = spawn w(ready); while !ready.load() { await yield(); } task.cancel(); await task.result(); println(task.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "2\n1\ntrue\n");
@@ -306,7 +306,7 @@ fn adfr_27_block_capture_survives_gc_and_preemption_stress() {
 fn adfr_28_repeated_site_is_consumed_then_cancellable() {
     // Synchronize on registered defers and terminal cleanup, not wall-clock sleeps.
     let (out, ok) = compile_and_run(
-        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { for i in 0..3 { defer c(i); if i == 1 { await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); } } }\nasync fn main() { let ready = AtomicBool::new(false); let task = w(ready); while !ready.load() { await yield(); } task.cancel(); await task.result(); println(task.is_cancelled()); }",
+        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { for i in 0..3 { defer c(i); if i == 1 { await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); } } }\nasync fn main() { let ready = AtomicBool::new(false); let task = spawn w(ready); while !ready.load() { await yield(); } task.cancel(); await task.result(); println(task.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "0\n1\ntrue\n");

@@ -2439,7 +2439,7 @@ fn verify_unrelated_import_changes_skip_semantics(with_borrows: bool) {
                 "class Box<T> {{ value: T; }} {} {}",
                 basic(),
                 if with_borrows {
-                    "async fn borrow(x: &i64) -> i64 { return x; } async fn consumer() { let x = 1; let t = borrow(&x); await t; }"
+                    "async fn borrow(x: &i64) -> i64 { return x; } async fn consumer() { let x = 1; let t = spawn borrow(&x); await t; }"
                 } else {
                     ""
                 }
@@ -2569,7 +2569,7 @@ fn semantic_verify_async_borrow_actual_dependencies_match_clean() {
     let entry = f.0.join("main.wi");
     let provider = f.0.join("provider.wi");
     let asynchronous = "pub async fn borrow(x: &i64) -> i64 { return x; }";
-    let synchronous = "async fn other() -> i64 { return 1; } pub fn borrow(x: &i64) -> Task<i64> { return other(); }";
+    let synchronous = "async fn other() -> i64 { return 1; } pub fn borrow(x: &i64) -> Task<i64> { return spawn other(); }";
     let source = "import provider; async fn local(x: &i64) -> i64 { return x; } async fn active() { let x = 1; await local(&x); } async fn dependent() { let x = 1; let t = provider::borrow(&x); } fn main() {}";
     fs::write(&entry, source).unwrap();
     fs::write(&provider, asynchronous).unwrap();

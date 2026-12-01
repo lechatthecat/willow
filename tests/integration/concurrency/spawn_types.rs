@@ -12,7 +12,7 @@ async fn say() {
 }
 
 async fn main() {
-    let h = say();
+    let h = spawn say();
     await h;
     println("done");
 }
@@ -32,8 +32,8 @@ async fn is_even(x: i64) -> bool {
 }
 
 async fn main() {
-    let h1 = is_even(4);
-    let h2 = is_even(7);
+    let h1 = spawn is_even(4);
+    let h2 = spawn is_even(7);
     println(await h1);
     println(await h2);
 }
@@ -53,7 +53,7 @@ async fn half(x: f64) -> f64 {
 }
 
 async fn main() {
-    let h = half(10.0);
+    let h = spawn half(10.0);
     let r = await h;
     println(r);
 }
@@ -73,7 +73,7 @@ async fn sum3(a: i64, b: i64, c: i64) -> i64 {
 }
 
 async fn main() {
-    let h = sum3(10, 20, 30);
+    let h = spawn sum3(10, 20, 30);
     println(await h);
 }
 "#,
@@ -92,8 +92,8 @@ async fn square(x: i64) -> i64 {
 }
 
 async fn main() {
-    let a = square(3);
-    let b = square(4);
+    let a = spawn square(3);
+    let b = spawn square(4);
     println(await a + await b);
 }
 "#,
@@ -112,8 +112,8 @@ async fn double(x: i64) -> i64 {
 }
 
 async fn main() {
-    let h1 = double(5);
-    let h2 = double(6);
+    let h1 = spawn double(5);
+    let h2 = spawn double(6);
     println(await h1);
     println(await h2);
 }
@@ -133,7 +133,7 @@ fn test_spawn_in_release_mode_produces_correct_output() {
     let source = r#"
 async fn square(x: i64) -> i64 { return x * x; }
 async fn main() {
-    let h = square(7);
+    let h = spawn square(7);
     println(await h);
 }
 "#;

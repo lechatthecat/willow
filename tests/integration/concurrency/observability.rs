@@ -14,7 +14,7 @@ async fn work(ready: Channel<i64>) -> i64 {
 async fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
-    let task = work(ready);
+    let task = spawn work(ready);
     let id = ready.recv();
     while !test_task_parked(id) { await yield(); }
     // Cooperative sleep rounds its positive duration up by one clock tick.
@@ -42,7 +42,7 @@ fn observability_02_task_trace_reports_cancelled_task_lifecycle() {
         r#"
 async fn work() { let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv(); }
 async fn main() {
-    let task = work();
+    let task = spawn work();
     task.cancel();
     match await task.result() {
         Ok(value) => println("bad"),

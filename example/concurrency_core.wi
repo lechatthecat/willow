@@ -13,7 +13,7 @@ fn add_one(value: i64) -> i64 {
 async fn main() {
     let values = [40];
     let alias = values;
-    let child = increment(values);
+    let child = spawn increment(values);
     await child;
     let first = Mutex::new(alias[0]);
     let second = Mutex::new(0);

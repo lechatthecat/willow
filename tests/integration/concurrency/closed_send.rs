@@ -301,9 +301,9 @@ async fn main() {
     ch.send("kept");
     let started = Channel<i64>::new();
     let done = Channel<i64>::new();
-    let a = sender(ch, started, done);
-    let b = sender(ch, started, done);
-    let c = sender(ch, started, done);
+    let a = spawn sender(ch, started, done);
+    let b = spawn sender(ch, started, done);
+    let c = spawn sender(ch, started, done);
     println(started.recv() + started.recv() + started.recv());
     ch.close();
     println(done.recv() + done.recv() + done.recv());
@@ -416,7 +416,7 @@ async fn main() {
     let ch = Channel<String>::with_capacity(1);
     ch.send("kept");
     let started = Channel<i64>::new();
-    let task = closer(ch, started);
+    let task = spawn closer(ch, started);
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} }
         send(ch, started);

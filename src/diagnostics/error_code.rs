@@ -116,8 +116,11 @@ error_codes! {
     E0811, // looping synchronous helper is not preemptible in task context
     E0812, // `Task.join()` has been removed — use `await task`
     E0813, // `Task.try_join()` has been removed — use `await`
+    E0814, // async call neither started with `spawn` nor directly awaited
+    E0815, // `spawn` applied to something other than an async call
     W0801, // async frame exceeds the large-frame warning threshold
     W0802, // discarded task/future expression statement
+    W0803, // spawned task bound to a local that is never used
     W0906, // owned native handle neither closed nor escaped
     E0906, // statically proven use after native handle consumption
     // Static members / implicit self E083x

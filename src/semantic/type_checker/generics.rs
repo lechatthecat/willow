@@ -2088,6 +2088,7 @@ impl TypeChecker {
                         if let Expr::Call(c) = expr {
                             if let Some((class, method)) = QualifiedName::new(&name).split_last() {
                                 *expr = Expr::StaticCall(Box::new(StaticCallExpr {
+                                    spawn: c.spawn,
                                     id: c.id,
                                     class: class.into(),
                                     method: method.into(),

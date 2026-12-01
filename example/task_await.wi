@@ -31,33 +31,33 @@ async fn tick() {
 // `await` composes like any other expression: inside a larger expression each
 // await is still a cooperative suspension point, not a blocking wait.
 async fn sum_of_two() -> i64 {
-    let a = double(10);
-    let b = double(11);
+    let a = spawn double(10);
+    let b = spawn double(11);
     return await a + await b;
 }
 
 async fn main() {
     // 1. `await task` — the common case.
-    let t = double(21);
+    let t = spawn double(21);
     println(await t);                 // 42
 
     // 2. Awaiting is repeatable: the frame keeps the result.
     println(await t);                 // 42
 
     // 3. A `void` task is awaited for its completion alone.
-    let v = tick();
+    let v = spawn tick();
     await v;
     println("tick done");
 
     // 4. Non-i64 results work the same way.
-    let s = label("hello");
+    let s = spawn label("hello");
     println(await s);                 // hello!
 
     // 5. Nested awaits inside one expression.
     println(await sum_of_two());      // 42
 
     // 6. `await task.result()` on a task that completes normally.
-    let ok = double(50);
+    let ok = spawn double(50);
     match await ok.result() {
         Ok(x) => println(x),          // 100
         Err(e) => println(-1),
@@ -65,7 +65,7 @@ async fn main() {
 
     // 7. `await task.result()` on a cancelled task: a value, not a panic, so
     //    the caller decides what cancellation means.
-    let stopped = double(7);
+    let stopped = spawn double(7);
     stopped.cancel();
     let fallback = match await stopped.result() {
         Ok(x) => x,
@@ -74,14 +74,14 @@ async fn main() {
     println(fallback);                // -5
 
     // 8. In a `select`, a task case is written with `await` too.
-    let raced = double(4);
+    let raced = spawn double(4);
     select {
         let x = await raced => { println(x); }        // 8
         sleep(5000) => { println("too slow"); }
     }
 
     // 9. ...and the cancellation-aware form binds a Result.
-    let cancelled = double(9);
+    let cancelled = spawn double(9);
     cancelled.cancel();
     select {
         let r = await cancelled.result() => {
@@ -96,7 +96,7 @@ async fn main() {
     // 10. `result()` is a value like any other: hold it in a local and it still
     //     awaits — and still selects — cancellation-awarely. What decides that
     //     is the TYPE `TaskResult<i64>`, not where `.result()` was written.
-    let held = double(6);
+    let held = spawn double(6);
     let view = held.result();
     select {
         let r = await view => {
@@ -110,13 +110,13 @@ async fn main() {
 
     // 11. `JoinHandle<T>` is another spelling of the very same handle, so it
     //     awaits exactly like `Task<T>`.
-    let handle: JoinHandle<i64> = double(15);
+    let handle: JoinHandle<i64> = spawn double(15);
     println(await handle);                // 30
 
     // 12. A task expression is evaluated ONCE, even across a suspension. The
     //     subscript below runs a single time; the resume reloads the task that
     //     was actually awaited rather than re-picking one.
-    let tasks: Array<Task<i64>> = [double(100), double(1)];
+    let tasks: Array<Task<i64>> = [spawn double(100), spawn double(1)];
     println(await tasks[chosen()]);       // 200
 }
 

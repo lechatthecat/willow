@@ -18,7 +18,7 @@ async fn main() {
     let ch = Channel<String>::with_capacity(1);
     let tasks: Array<Task<i64>> = [];
     let mut i = 0;
-    while i < 65 { tasks.push(receiver(ch)); i = i + 1; }
+    while i < 65 { tasks.push(spawn receiver(ch)); i = i + 1; }
     await sleep(10);
     ch.send("retained");
     ch.close();
@@ -110,7 +110,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -215,8 +215,8 @@ async fn collector() -> i64 {
     return 0;
 }
 async fn main() {
-    let a = sleeper();
-    let b = collector();
+    let a = spawn sleeper();
+    let b = spawn collector();
     await a;
     await b;
 }
@@ -262,8 +262,8 @@ async fn consumer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
-    let c = consumer(ch);
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch);
     println(await c); await p;
 }
 "#,
@@ -293,8 +293,8 @@ async fn consumer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
-    let c = consumer(ch);
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch);
     println(await c); await p;
 }
 "#,
@@ -327,9 +327,9 @@ async fn consumer(a: Channel<i64>, b: Channel<i64>) -> i64 {
 async fn main() {
     let a = Channel<i64>::new();
     let b = Channel<i64>::new();
-    let x = p1(a);
-    let y = p2(b);
-    let c = consumer(a, b);
+    let x = spawn p1(a);
+    let y = spawn p2(b);
+    let c = spawn consumer(a, b);
     println(await c); await x; await y;
 }
 "#,
@@ -353,7 +353,7 @@ async fn worker(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let w = worker(ch);
+    let w = spawn worker(ch);
     println(await w);
 }
 "#,
@@ -378,7 +378,7 @@ async fn worker(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let w = worker(ch);
+    let w = spawn worker(ch);
     println(await w);
 }
 "#,
@@ -399,8 +399,8 @@ async fn sender(ch: Channel<i64>) -> i64 {
 async fn consumer(ch: Channel<i64>) -> i64 { let v = ch.recv(); return v; }
 async fn main() {
     let ch = Channel<i64>::new();
-    let s = sender(ch);
-    let c = consumer(ch);
+    let s = spawn sender(ch);
+    let c = spawn consumer(ch);
     println(await c); await s;
 }
 "#,
@@ -429,8 +429,8 @@ async fn consumer(ch: Channel<String>) -> i64 {
 }
 async fn main() {
     let ch = Channel<String>::new();
-    let p = producer(ch);
-    let c = consumer(ch);
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch);
     await c; await p;
 }
 "#,
@@ -453,8 +453,8 @@ async fn consumer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
-    let c = consumer(ch);
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch);
     println(await c); await p;
 }
 "#,
@@ -487,8 +487,8 @@ async fn consumer(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
-    let c = consumer(ch);
+    let p = spawn producer(ch);
+    let c = spawn consumer(ch);
     println(await c); await p;
 }
 "#,
@@ -532,7 +532,7 @@ async fn main() {
     let mut saw_second = false;
     let mut i = 0;
     while i < 20 {
-        let w = round(a, b);
+        let w = spawn round(a, b);
         let picked = await w;
         if picked == 10 { saw_first = true; }
         if picked == 2 { saw_second = true; }

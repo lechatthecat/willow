@@ -24,8 +24,8 @@ async fn main() {
     let counter = AtomicI64::new(0);
     let results = Channel<i64>::new();
 
-    let a = worker(counter, results, 1);
-    let b = worker(counter, results, 2);
+    let a = spawn worker(counter, results, 1);
+    let b = spawn worker(counter, results, 2);
     await a;
     await b;
 

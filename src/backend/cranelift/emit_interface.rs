@@ -1525,6 +1525,16 @@ fn main() {}
     }
 
     fn nil_check_relocations_in_symbol(bytes: &[u8], symbol_name: &str) -> usize {
+        runtime_relocations_in_symbol(bytes, symbol_name, rt::willow_nil_deref)
+    }
+
+    /// Count relocations inside `symbol_name` that target the runtime symbol
+    /// `target`: one per emitted call site of that helper.
+    pub(in crate::backend::cranelift) fn runtime_relocations_in_symbol(
+        bytes: &[u8],
+        symbol_name: &str,
+        target: &str,
+    ) -> usize {
         let file = object::File::parse(bytes).expect("fixture object should parse");
         let matches_name = |name: &str, expected: &str| {
             name == expected
@@ -1581,7 +1591,7 @@ fn main() {}
                 file.symbol_by_index(index)
                     .ok()
                     .and_then(|symbol| symbol.name().ok())
-                    .is_some_and(|name| matches_name(name, rt::willow_nil_deref))
+                    .is_some_and(|name| matches_name(name, target))
             })
             .count()
     }

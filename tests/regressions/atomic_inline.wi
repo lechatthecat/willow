@@ -22,10 +22,10 @@ async fn observe(data: AtomicI64, ready: AtomicBool) -> i64 {
 async fn main() {
     let fetch = AtomicI64::new(0);
     let cas = AtomicI64::new(0);
-    let a = increment(fetch, cas);
-    let b = increment(fetch, cas);
-    let c = increment(fetch, cas);
-    let d = increment(fetch, cas);
+    let a = spawn increment(fetch, cas);
+    let b = spawn increment(fetch, cas);
+    let c = spawn increment(fetch, cas);
+    let d = spawn increment(fetch, cas);
     await a;
     await b;
     await c;
@@ -34,8 +34,8 @@ async fn main() {
     println(cas.load());
     let data = AtomicI64::new(0);
     let ready = AtomicBool::new(false);
-    let reader = observe(data, ready);
-    let writer = publish(data, ready);
+    let reader = spawn observe(data, ready);
+    let writer = spawn publish(data, ready);
     println(await reader);
     await writer;
 }

@@ -271,7 +271,7 @@ fn pair_44_deterministic_allocation_scaling() {
 
 perspective!(
     pair_45_bounded_channel_send_survives_retry,
-    "async fn send(channel: Channel<Option<i64>>) { let value: Option<i64> = Some(2); channel.send(value); } async fn main() { let channel = Channel<Option<i64>>::with_capacity(1); let first: Option<i64> = Some(1); channel.send(first); let task = send(channel); await sleep(1); gc_collect(); println(channel.recv().unwrap()); await task; println(channel.recv().unwrap()); }",
+    "async fn send(channel: Channel<Option<i64>>) { let value: Option<i64> = Some(2); channel.send(value); } async fn main() { let channel = Channel<Option<i64>>::with_capacity(1); let first: Option<i64> = Some(1); channel.send(first); let task = spawn send(channel); await sleep(1); gc_collect(); println(channel.recv().unwrap()); await task; println(channel.recv().unwrap()); }",
     "1\n2\n"
 );
 perspective!(

@@ -19,7 +19,7 @@ async fn compute(n: i64) -> i64 {
 }
 
 async fn main() {
-    let done = compute(21);
+    let done = spawn compute(21);
 
     // Not cancelled. Waiting is always expressed with `await`.
     println(done.is_cancelled());   // false
@@ -31,7 +31,7 @@ async fn main() {
 
     // `cancel()` only REQUESTS cancellation; awaiting waits until the scheduler
     // has completed cancellation and all cancellation cleanup has run.
-    let stopped = compute(7);
+    let stopped = spawn compute(7);
     stopped.cancel();
     println(stopped.is_cancelled()); // true
 
@@ -54,7 +54,7 @@ async fn main() {
     let mut spawned = 0;
     let mut total = 0;
     while spawned < 8 {
-        let t = compute(spawned);
+        let t = spawn compute(spawned);
         total = total + await t;
         if t.is_cancelled() {
             total = total + 1000;

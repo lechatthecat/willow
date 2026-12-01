@@ -47,6 +47,11 @@ pub(super) struct BodyState {
     pub(super) async_local_types: Vec<Type>,
     /// Capture arguments awaiting the body-local exclusive-loan proof.
     pub(super) task_loan_args: HashSet<ExprId>,
+    /// Arguments a direct await passes to a parameter the callee may not let
+    /// escape (the task-loan payload types). The callee runs inside this
+    /// task and its body is checked not to retain them, so after the await
+    /// they are ordinary uses rather than escapes.
+    pub(super) direct_await_args: HashSet<ExprId>,
     /// Calls to `@sending` functions: their results are fresh owned values.
     pub(super) sending_results: HashSet<ExprId>,
     /// Arguments bound to `@sending` parameters: each call transfers them.
@@ -95,6 +100,26 @@ pub(super) struct BodyState {
     /// private function, so `lock` and `await` written there are E2603/E0801
     /// however the enclosing function was declared.
     pub(super) current_async_context: bool,
+    /// The operand of the `await` being checked. An async call written
+    /// directly there (`await f(x)`) needs no `spawn`.
+    pub(super) awaited_operand: Option<ExprId>,
+    /// The receiver of the method call being checked. A `spawn` fix for an
+    /// async call there needs parentheses, so none is offered.
+    pub(super) receiver_operand: Option<ExprId>,
+    /// The operand of a `select` task case. The cases race, so the operand
+    /// must be a task started with `spawn`; a direct call there is E0814 with
+    /// a select-specific explanation.
+    pub(super) select_join_operand: Option<ExprId>,
+    /// Calls whose callee resolved to an async function and whose own type
+    /// is not recorded yet. Recording the call consumes its entry to check
+    /// the task-start site; a set because argument calls resolve in between.
+    pub(super) async_calls: HashSet<ExprId>,
+    /// Spawned calls that already have an error (not async, or unresolved);
+    /// W0803 stays quiet for them. Empty, and unallocated, in valid code.
+    pub(super) rejected_spawns: HashSet<ExprId>,
+    /// Calls written with `spawn`: only their arguments cross a task
+    /// boundary. Unallocated in a body without `spawn`.
+    pub(super) spawned_calls: HashSet<ExprId>,
     /// Set while checking a `static fn` body — `self` is unavailable there
     /// (static member support §9.2 → E0831).
     pub(super) in_static_method: bool,
@@ -127,6 +152,7 @@ impl Default for BodyState {
             lexical_block_depth: 0,
             async_local_types: Vec::new(),
             task_loan_args: HashSet::new(),
+            direct_await_args: HashSet::new(),
             native_captures: HashMap::new(),
             sending_results: HashSet::new(),
             sending_args: HashSet::new(),
@@ -144,6 +170,12 @@ impl Default for BodyState {
             current_class: None,
             self_interface: None,
             current_async_context: false,
+            awaited_operand: None,
+            receiver_operand: None,
+            select_join_operand: None,
+            async_calls: HashSet::new(),
+            rejected_spawns: HashSet::new(),
+            spawned_calls: HashSet::new(),
             in_static_method: false,
             in_static_initializer: false,
             in_constructor: false,
@@ -1040,7 +1072,7 @@ mod tests {
     #[test]
     fn typed_body_preserves_reference_modes_and_retention() {
         let (checker, queries, program) = compare(
-            "async fn read(x: &i64) {} fn mutate(x: &mut i64) {} async fn other() -> i64 { return 0; } fn make(x: &i64) -> Task<i64> { return other(); } async fn main() { let mut x = 1; let t = read(&x); mutate(&x); await t; let independent = make(&x); }",
+            "async fn read(x: &i64) {} fn mutate(x: &mut i64) {} async fn other() -> i64 { return 0; } fn make(x: &i64) -> Task<i64> { return spawn other(); } async fn main() { let mut x = 1; let t = spawn read(&x); mutate(&x); await t; let independent = make(&x); }",
         );
         assert!(checker.errors.is_empty(), "{:?}", checker.errors);
         assert_eq!(checker.reference_arg_modes.len(), 3);

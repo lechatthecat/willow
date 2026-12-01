@@ -20,7 +20,7 @@ async fn main() {
     println(f64::to_string(10.0));
 
     let ch = Channel<i64>::new();
-    let h = producer(ch);
+    let h = spawn producer(ch);
     println(ch.recv());
     await h;
 

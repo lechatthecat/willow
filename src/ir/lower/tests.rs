@@ -1104,7 +1104,8 @@ fn p57_range_for_binds_i64() {
 // 58. calling an async fn yields Task<T> at the call site
 #[test]
 fn p58_async_call_yields_task() {
-    let (hir, diags) = lower_src("async fn g() -> i64 { return 1; } fn f() { let t = g(); }");
+    let (hir, diags) =
+        lower_src("async fn g() -> i64 { return 1; } fn f() { let _t = spawn g(); }");
     assert!(diags.is_empty(), "{diags:?}");
     let f = hir
         .functions
@@ -1317,7 +1318,7 @@ fn p75_map_task_lock_builtin_methods() {
     }
     assert_eq!(
         return_ty(
-            "async fn g() -> i64 { return 1; } async fn f() -> i64 { let t = g(); return await t; }"
+            "async fn g() -> i64 { return 1; } async fn f() -> i64 { let t = spawn g(); return await t; }"
         ),
         Type::I64
     );

@@ -33,6 +33,8 @@ pub enum TokenKind {
     As,
     Async,
     Await,
+    /// `spawn f(args)` starts an async call as a task.
+    Spawn,
     Select,
     Match,
     Enum,
@@ -149,6 +151,7 @@ impl TokenKind {
             Self::As => Some("as"),
             Self::Async => Some("async"),
             Self::Await => Some("await"),
+            Self::Spawn => Some("spawn"),
             Self::Select => Some("select"),
             Self::Match => Some("match"),
             Self::Enum => Some("enum"),

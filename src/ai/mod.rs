@@ -813,6 +813,9 @@ impl CaptureExpressionContext<'_> {
                 result.semantic.builtin_calls.push((id, e.span(), *target));
             }
             if !builtin && let Some(operation) = operation {
+                if let Some(keyword) = e.spawn_keyword() {
+                    result.semantic.spawn_sites.insert(e.span(), keyword);
+                }
                 result
                     .semantic
                     .call_sites
@@ -2076,6 +2079,7 @@ fn attach_interface_calls(
                         start: span.start,
                         end: span.end,
                     },
+                    task_site: None,
                 });
         }
     }

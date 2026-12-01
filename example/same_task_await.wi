@@ -1,0 +1,57 @@
+// `await f()` runs an async function inside the current task.
+// `spawn f()` starts a separate task; `await join(...)` waits for several.
+import std::collections::Array;
+
+class Counter {
+    pub n: i64;
+}
+
+// Suspends once, then updates the counter it was given.
+async fn bump(c: Counter) -> i64 {
+    await yield();
+    c.n = c.n + 1;
+    return c.n;
+}
+
+// Recursion through direct awaits stays in one task.
+async fn depth(n: i64) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    return 1 + await depth(n - 1);
+}
+
+async fn total(xs: Array<i64>) -> i64 {
+    await yield();
+    let mut sum = 0;
+    for x in xs {
+        sum += x;
+    }
+    return sum;
+}
+
+async fn label(n: i64) -> String {
+    await yield();
+    return "item " + n.to_string();
+}
+
+async fn main() {
+    // A direct await shares the counter with the callee: no task boundary.
+    let c = new Counter(0);
+    println(await bump(c));
+    println(await bump(c));
+    println(c.n);
+
+    println(await depth(1000));
+
+    // The array is free again once the direct await returns.
+    let xs = [1, 2, 3];
+    println(await total(xs));
+    xs.push(4);
+    println(await total(xs));
+
+    // Spawned tasks run concurrently; join waits for both results.
+    let (sum, name) = await join(spawn total([10, 20]), spawn label(7));
+    println(sum);
+    println(name);
+}

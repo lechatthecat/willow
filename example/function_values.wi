@@ -67,8 +67,8 @@ async fn main() {
     }
 
     // Tasks accept named functions and lambdas that capture immutable values.
-    let a = run_in_task(inc, 1);
-    let b = run_in_task(|x: i64| x * base, 2);
+    let a = spawn run_in_task(inc, 1);
+    let b = spawn run_in_task(|x: i64| x * base, 2);
     println(await a);                       // 2
     println(await b);                       // 200
 

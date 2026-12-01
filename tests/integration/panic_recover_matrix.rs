@@ -161,7 +161,7 @@ async fn waiting(channel: Channel<i64>) {
 }
 async fn main() {
     let channel = Channel<i64>::new();
-    let task = waiting(channel);
+    let task = spawn waiting(channel);
     await sleep(5);
     task.cancel();
     await sleep(20);
@@ -252,7 +252,7 @@ fn prm_regression_010_cancelled_await_panic_has_source_location() {
         r#"
 async fn waiting() -> i64 { await sleep(10000); return 1; }
 async fn main() {
-    let task = waiting();
+    let task = spawn waiting();
     task.cancel();
     await sleep(1);
     if true {
@@ -594,7 +594,9 @@ async fn main() {
 "#
     .to_string();
     for offset in 0..10 {
-        source.push_str(&format!("let task_{offset} = recover_worker({offset});\n"));
+        source.push_str(&format!(
+            "let task_{offset} = spawn recover_worker({offset});\n"
+        ));
     }
     let mut expected = String::new();
     for offset in 0..10 {
@@ -624,7 +626,7 @@ async fn main() {
         let id = 141 + offset;
         source.push_str(&format!(
             r#"
-let task_{offset} = long_wait();
+let task_{offset} = spawn long_wait();
 task_{offset}.cancel();
 await sleep(1);
 if true {{
@@ -658,7 +660,7 @@ async fn main() {
         let id = 151 + offset;
         source.push_str(&format!(
             r#"
-let task_{offset} = long_result();
+let task_{offset} = spawn long_result();
 task_{offset}.cancel();
 match await task_{offset}.result() {{
     Ok(value) => println(value),
@@ -684,43 +686,43 @@ async fn cancel_none(tag: i64) {
 }
 
 async fn main() {
-    let task_0 = cancel_none(161);
+    let task_0 = spawn cancel_none(161);
     await sleep(1);
     task_0.cancel();
     match await task_0.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_1 = cancel_none(162);
+    let task_1 = spawn cancel_none(162);
     await sleep(1);
     task_1.cancel();
     match await task_1.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_2 = cancel_none(163);
+    let task_2 = spawn cancel_none(163);
     await sleep(1);
     task_2.cancel();
     match await task_2.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_3 = cancel_none(164);
+    let task_3 = spawn cancel_none(164);
     await sleep(1);
     task_3.cancel();
     match await task_3.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_4 = cancel_none(165);
+    let task_4 = spawn cancel_none(165);
     await sleep(1);
     task_4.cancel();
     match await task_4.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_5 = cancel_none(166);
+    let task_5 = spawn cancel_none(166);
     await sleep(1);
     task_5.cancel();
     match await task_5.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_6 = cancel_none(167);
+    let task_6 = spawn cancel_none(167);
     await sleep(1);
     task_6.cancel();
     match await task_6.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_7 = cancel_none(168);
+    let task_7 = spawn cancel_none(168);
     await sleep(1);
     task_7.cancel();
     match await task_7.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_8 = cancel_none(169);
+    let task_8 = spawn cancel_none(169);
     await sleep(1);
     task_8.cancel();
     match await task_8.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_9 = cancel_none(170);
+    let task_9 = spawn cancel_none(170);
     await sleep(1);
     task_9.cancel();
     match await task_9.result() { Ok(_) => {}, Err(Cancelled) => {} }
@@ -747,7 +749,7 @@ async fn cancel_panic(tag: i64, ready: Channel<i64>) {
 
 async fn run_case(tag: i64) {
     let ready = Channel<i64>::new();
-    let task = cancel_panic(tag, ready);
+    let task = spawn cancel_panic(tag, ready);
     ready.recv();
     task.cancel();
     match await task.result() { Ok(_) => {}, Err(Cancelled) => {} }
@@ -809,7 +811,7 @@ async fn main() {
     .to_string();
     for offset in 0..10 {
         let id = 181 + offset;
-        source.push_str(&format!("let task_{offset} = preempt_case({id});\n"));
+        source.push_str(&format!("let task_{offset} = spawn preempt_case({id});\n"));
     }
     let mut expected = String::new();
     for offset in 0..10 {
@@ -847,7 +849,7 @@ async fn main() {
     .to_string();
     for offset in 0..10 {
         let id = 191 + offset;
-        source.push_str(&format!("let task_{offset} = budget_case({id});\n"));
+        source.push_str(&format!("let task_{offset} = spawn budget_case({id});\n"));
     }
     let mut expected = String::new();
     for offset in 0..10 {
@@ -883,7 +885,7 @@ async fn main() {
         source.push_str(&format!(
             r#"
 let channel_{offset} = Channel<i64>::with_capacity(1);
-let task_{offset} = producer(channel_{offset}, {id});
+let task_{offset} = spawn producer(channel_{offset}, {id});
 println(channel_{offset}.recv());
 await task_{offset};
 "#,

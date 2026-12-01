@@ -301,10 +301,10 @@ async fn work() -> i64 {
 }
 
 async fn f() {
-    let running = work();
+    let running = spawn work();
     let stopped = running.is_cancelled();
     let outcome = await running.result();
-    let other = work();
+    let other = spawn work();
     other.cancel();
 }
 "#;
@@ -319,7 +319,7 @@ async fn f() {
     let token = CancellationToken::new();
     let idle = token.is_cancelled();
     let nested = token.child();
-    let attached = nested.attach(work());
+    let attached = nested.attach(spawn work());
     token.cancel();
 }
 "#;
@@ -334,7 +334,7 @@ async fn f() {
     let scope = TaskScope::new();
     let idle = scope.is_cancelled();
     let nested = scope.child();
-    let owned = scope.add(work());
+    let owned = scope.add(spawn work());
     let done = await scope.finish();
     scope.cancel();
 }

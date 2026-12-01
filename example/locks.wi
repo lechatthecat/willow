@@ -39,8 +39,8 @@ async fn add_n(m: Mutex<i64>, n: i64) -> i64 {
 
 async fn main() {
     let counter = Mutex::new(0);
-    let a = add_n(counter, 2);
-    let b = add_n(counter, 3);
+    let a = spawn add_n(counter, 2);
+    let b = spawn add_n(counter, 3);
     await a;
     await b;
     lock counter as value {

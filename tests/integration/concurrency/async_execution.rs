@@ -315,9 +315,9 @@ async fn quick(done: AtomicBool) {
 async fn main() {
     let started = AtomicI64::new(0);
     let done = AtomicBool::new(false);
-    let a = cpu_bound(started, done); let b = cpu_bound(started, done);
-    let c = cpu_bound(started, done); let d = cpu_bound(started, done);
-    let e = cpu_bound(started, done); let f = cpu_bound(started, done);
+    let a = spawn cpu_bound(started, done); let b = spawn cpu_bound(started, done);
+    let c = spawn cpu_bound(started, done); let d = spawn cpu_bound(started, done);
+    let e = spawn cpu_bound(started, done); let f = spawn cpu_bound(started, done);
     while started.load() < 6 { await yield(); }
     await quick(done);
     await a; await b; await c; await d; await e; await f;
@@ -353,7 +353,7 @@ async fn delayed(done: AtomicBool) -> i64 {
 async fn main() {
     let done = AtomicBool::new(false);
     let started = AtomicBool::new(false);
-    let background = spin(done, started);
+    let background = spawn spin(done, started);
     while !started.load() { await yield(); }
     await delayed(done);
     await background;
@@ -426,8 +426,8 @@ async fn second() -> i64 {
     return 0;
 }
 async fn main() {
-    let a = first();
-    let b = second();
+    let a = spawn first();
+    let b = spawn second();
     await a;
     await b;
 }
@@ -467,8 +467,8 @@ async fn consumer(ch: Channel<String>, ready: Channel<i64>) -> String {
 async fn main() {
     let ch = Channel<String>::new();
     let ready = Channel<i64>::new();
-    let p = producer(ch, ready);
-    let c = consumer(ch, ready);
+    let p = spawn producer(ch, ready);
+    let c = spawn consumer(ch, ready);
     println(await c);
     await p;
 }

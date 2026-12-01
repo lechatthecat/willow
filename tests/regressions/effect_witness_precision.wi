@@ -11,7 +11,7 @@ async fn timer_zero() { await sleep(0); }
 async fn timer_positive() { await sleep(120); }
 async fn timer_negative() { await sleep(-1); }
 async fn scheduler_yield() { await yield(); }
-fn timer_relay() { timer_positive(); }
+fn timer_relay() { spawn timer_positive(); }
 async fn stored_timer() { let timer = sleep(0); await timer; }
 fn apply(f: fn(i64) -> i64) -> i64 { return f(1); }
 fn relay(f: fn(i64) -> i64) -> i64 { return apply(f); }

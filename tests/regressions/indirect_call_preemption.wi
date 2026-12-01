@@ -27,7 +27,7 @@ async fn closure_worker(done: AtomicBool, started: AtomicBool, message: String) 
 async fn main() {
     let done = AtomicBool::new(false);
     let started = AtomicBool::new(false);
-    let first = fn_worker(done, started);
+    let first = spawn fn_worker(done, started);
     while !started.load() { await yield(); }
     await sleep(1);
     done.store(true);
@@ -36,7 +36,7 @@ async fn main() {
 
     let done2 = AtomicBool::new(false);
     let started2 = AtomicBool::new(false);
-    let second = closure_worker(done2, started2, "closure " + "resumed");
+    let second = spawn closure_worker(done2, started2, "closure " + "resumed");
     while !started2.load() { await yield(); }
     await sleep(1);
     done2.store(true);

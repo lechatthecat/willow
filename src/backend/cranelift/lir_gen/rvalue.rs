@@ -1479,6 +1479,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             let fref = self.module.declare_func_in_func(fid, self.builder.func);
             let pushed = self.emit_callstack_push(&user_callee, span);
             let panic_depth = self.emit_pre_user_call_panic_depth(&mangled);
+            self.emit_direct_await_arm_func(fref);
             let call = self.builder.ins().call(fref, &arg_vals);
             let result = self
                 .builder
@@ -1522,6 +1523,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         call_args.extend(arg_vals);
         let pushed = self.emit_callstack_push(method, span);
         let panic_depth = self.emit_pre_user_call_panic_depth(&mangled);
+        self.emit_direct_await_arm_func(fref);
         let call = self.builder.ins().call(fref, &call_args);
         let result = self
             .builder

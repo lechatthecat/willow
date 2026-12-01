@@ -10,7 +10,7 @@ async fn waits(ch: Channel<i64>) -> i64 {
 }
 async fn parent() -> i64 {
     let ch = Channel<i64>::new();
-    let task = child(ch, 4);
+    let task = spawn child(ch, 4);
     await task;
     return await waits(ch);
 }

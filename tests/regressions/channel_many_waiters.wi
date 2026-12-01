@@ -49,11 +49,11 @@ async fn main() {
     // waiters before the first value is ever sent.
     let mut spawned = 0;
     while spawned < consumers {
-        consume(work, done);
+        spawn consume(work, done);
         spawned = spawned + 1;
     }
 
-    let producer = produce(work, values, consumers);
+    let producer = spawn produce(work, values, consumers);
 
     // Each consumer reports its partial sum exactly once.
     let mut total = 0;

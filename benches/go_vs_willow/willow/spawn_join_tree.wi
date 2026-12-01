@@ -8,7 +8,7 @@ async fn node(depth: i64, fanout: i64) -> i64 {
     let children: Array<Task<i64>> = [];
     let mut i = 0;
     while i < fanout {
-        children.push(scope.add(node(depth - 1, fanout)));
+        children.push(scope.add(spawn node(depth - 1, fanout)));
         i = i + 1;
     }
     let mut sum = 0;

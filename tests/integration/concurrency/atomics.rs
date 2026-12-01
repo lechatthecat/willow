@@ -100,8 +100,8 @@ async fn bump(c: AtomicI64, n: i64) -> i64 {
 }
 async fn main() {
     let c = AtomicI64::new(0);
-    let a = bump(c, 2);
-    let b = bump(c, 5);
+    let a = spawn bump(c, 2);
+    let b = spawn bump(c, 5);
     await a;
     await b;
     println(c.load());   // 7

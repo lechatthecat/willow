@@ -119,33 +119,37 @@ fn task_where_its_result_fits_suggests_await_in_async_code() {
     for (name, body, help) in [
         (
             "let",
-            "let x: i64 = f(); println(x);",
-            "`f()` is an async call that gives `Task<i64>`; write `await f()` to wait for its `i64` result",
+            "let x: i64 = spawn f(); println(x);",
+            "`spawn f()` is an async call that gives `Task<i64>`; write `await f()` to wait for its `i64` result",
         ),
         (
             "assignment",
-            "let mut y = 0; y = f(); println(y);",
+            "let mut y = 0; y = spawn f(); println(y);",
             "write `await f()`",
         ),
-        ("call argument", "println(take(f()));", "write `await f()`"),
+        (
+            "call argument",
+            "println(take(spawn f()));",
+            "write `await f()`",
+        ),
         (
             "static async method",
-            "let s = new Store(0); s.n = Store::load(); println(s.n);",
-            "`Store::load()` is an async call that gives `Task<i64>`; write `await Store::load()`",
+            "let s = new Store(0); s.n = spawn Store::load(); println(s.n);",
+            "`spawn Store::load()` is an async call that gives `Task<i64>`; write `await Store::load()`",
         ),
         (
             "task variable",
-            "let t = f(); let a: i64 = t; println(a);",
+            "let t = spawn f(); let a: i64 = t; println(a);",
             "`t` is a `Task<i64>`; write `await t` to wait for its `i64` result",
         ),
         (
             "option result",
-            "let o: Option<i64> = opt(); println(o.unwrap_or(0));",
+            "let o: Option<i64> = spawn opt(); println(o.unwrap_or(0));",
             "write `await opt()` to wait for its `Option<i64>` result",
         ),
         (
             "argument too complex to quote",
-            "let n: i64 = later([1, 2]); println(n);",
+            "let n: i64 = spawn later([1, 2]); println(n);",
             "this is an async call that gives `Task<i64>`; `await` it to wait for its `i64` result",
         ),
     ] {
@@ -157,7 +161,7 @@ fn task_where_its_result_fits_suggests_await_in_async_code() {
 #[test]
 fn task_return_suggests_await() {
     let errors =
-        check("async fn g() -> i64 { return f(); } async fn main() { println(await g()); }");
+        check("async fn g() -> i64 { return spawn f(); } async fn main() { println(await g()); }");
     assert!(
         await_help(&errors).contains("write `await f()`"),
         "{errors:?}"
@@ -167,14 +171,15 @@ fn task_return_suggests_await() {
 #[test]
 fn task_in_sync_code_explains_the_call_is_async() {
     for items in [
-        "fn g() -> i64 { let x: i64 = f(); return x; } fn main() { println(g()); }",
-        "fn g() -> i64 { return f(); } fn main() { println(g()); }",
-        "fn main() { println(take(f())); }",
+        "fn g() -> i64 { let x: i64 = spawn f(); return x; } fn main() { println(g()); }",
+        "fn g() -> i64 { return spawn f(); } fn main() { println(g()); }",
+        "fn main() { println(take(spawn f())); }",
     ] {
         let help = await_help(&check(items));
         assert!(
-            help.contains("`f()` is an async call that gives `Task<i64>`, not its `i64` result")
-                && help.contains("mark this function `async` and write `await f()`"),
+            help.contains(
+                "`spawn f()` is an async call that gives `Task<i64>`, not its `i64` result"
+            ) && help.contains("mark this function `async` and write `await f()`"),
             "{items}: {help}"
         );
     }
@@ -183,10 +188,10 @@ fn task_in_sync_code_explains_the_call_is_async() {
 #[test]
 fn task_whose_result_does_not_fit_gets_no_await_hint() {
     for body in [
-        "let s: String = f();",
-        "let xs: Array<String> = nums();",
-        "let b: bool = opt();",
-        "println(pick(f()));",
+        "let s: String = spawn f();",
+        "let xs: Array<String> = spawn nums();",
+        "let b: bool = spawn opt();",
+        "println(pick(spawn f()));",
     ] {
         let errors = in_async(body);
         assert_eq!(errors.len(), 1, "{body}: {errors:?}");
@@ -285,17 +290,17 @@ fn rendered(expr_source: &str) -> Option<String> {
 #[test]
 fn quoted_expressions_stay_short_and_source_like() {
     for (expr, expected) in [
-        ("f()", Some("f()")),
-        ("Store::load()", Some("Store::load()")),
+        ("spawn f()", Some("spawn f()")),
+        ("spawn Store::load()", Some("spawn Store::load()")),
         ("a.b[0].c(1, true, \"s\")", Some("a.b[0].c(1, true, \"s\")")),
         ("\"a{b}\"", None),
         ("\"say \\\"hi\\\"\"", None),
         ("1 + 2", None),
-        ("f(|x| x)", None),
+        ("spawn f(|x| x)", None),
     ] {
         assert_eq!(rendered(expr).as_deref(), expected, "{expr}");
     }
-    let long = format!("f({})", "x, ".repeat(30) + "x");
+    let long = format!("spawn f({})", "x, ".repeat(30) + "x");
     assert_eq!(rendered(&long), None);
     // A receiver chain deeper than the length bound gives up before
     // descending further.

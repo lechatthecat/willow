@@ -1650,7 +1650,7 @@ mod tests {
     #[test]
     fn body_analysis_queries_reuse_results_and_preserve_diagnostics() {
         let (program, queries, checker) = prepare(
-            "async fn read(x: &i64) -> i64 { return x; } async fn main() { let x = 1; let t = read(&x); }",
+            "async fn read(x: &i64) -> i64 { return x; } async fn main() { let x = 1; let _t = spawn read(&x); }",
             false,
         );
         let expected = crate::semantic::async_borrows::check(
@@ -1739,7 +1739,7 @@ mod tests {
     fn borrow_report_query_order_does_not_change_emission_order() {
         use crate::semantic::async_borrows::{self, BorrowRoot};
         let (program, queries, checker) = prepare(
-            "async fn read(x: &i64) -> i64 { return x; } async fn first() { let x = 1; let t = read(&x); } async fn second() { let x = 2; let t = read(&x); }",
+            "async fn read(x: &i64) -> i64 { return x; } async fn first() { let x = 1; let _t = spawn read(&x); } async fn second() { let x = 2; let _t = spawn read(&x); }",
             false,
         );
         let mut reports = Vec::new();

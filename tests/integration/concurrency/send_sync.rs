@@ -1,7 +1,7 @@
 use super::*;
 
-// Concurrency unification (async task unification Stage 1): an async fn call returns an
-// eager Task that can be awaited directly — no `spawn` needed.
+// Concurrency unification (async task unification Stage 1): `spawn f(args)` returns an
+// eager Task, and `await f(args)` waits for the call directly.
 // ── Send / Sync marker interfaces ────────────────────────────
 //
 // 20 test perspectives for the compiler-known Send/Sync markers:

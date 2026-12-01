@@ -245,6 +245,10 @@ pub extern "C" fn willow_sched_cancel(id: u64) {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub unsafe extern "C" fn willow_sched_set_spawn_site(id: u64, file: *const u8, line: i64) {
+    // A frame started nested by a direct await has no task record.
+    if id == 0 {
+        return;
+    }
     // SAFETY: The string ABI permits null or a live UTF-8 payload throughout this borrow.
     let file = unsafe { crate::string::willow_string_as_str(file) }.to_string();
     let id = id as RuntimeTaskId;
@@ -625,16 +629,34 @@ pub fn async_chain_text() -> String {
                 Some((file, line)) => format!(" [task {id}, spawned at {file}:{line}]"),
                 None => format!(" [task {id}]"),
             };
+            let mut block = vec![format!("async {name}{location}")];
+            // Callers that awaited the running function directly share its
+            // task; they are listed innermost first before the task's awaiter.
+            if Some(id) == current {
+                if let Some(callers) = super::nested_await::nested_callers(usize::MAX) {
+                    block.extend(callers.lines());
+                }
+            } else if let Some(callers) = task.nested_callers() {
+                block.extend(callers.lines());
+            }
+            // The spawn site belongs to the task's outermost function.
+            let last = block.len() - 1;
+            for (index, text) in block.iter_mut().enumerate() {
+                if index == last {
+                    text.push_str(&site);
+                } else {
+                    text.push_str(&format!(" [task {id}]"));
+                }
+            }
             // Only inspect the first live waiter; do not copy the task's
             // other relationships while rendering its diagnostic line.
-            (
-                format!("  {}: async {}{}{}", lines.len(), name, location, site),
-                task.first_live_waiter(),
-            )
+            (block, task.first_live_waiter())
         }) else {
             break;
         };
-        lines.push(line);
+        for text in line {
+            lines.push(format!("  {}: {}", lines.len(), text));
+        }
         match awaiter {
             Some(awaiter) => id = awaiter,
             None => break,

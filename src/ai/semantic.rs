@@ -55,6 +55,9 @@ pub struct EffectCall {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<String>,
     pub location: Location,
+    /// From the `spawn` keyword through the call span, when the call starts a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_site: Option<Location>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +111,8 @@ pub(super) struct Captured {
     pub async_functions: std::collections::HashSet<FunctionId>,
     bodies: Vec<Body>,
     pub call_sites: Vec<(FunctionId, Span, Option<FunctionId>, String)>,
+    /// Call span -> `spawn` keyword span, for spawned calls only.
+    pub spawn_sites: HashMap<Span, Span>,
     pub field_call_names: HashMap<Span, String>,
     // Builtin calls stay out of `call_sites`, but their compiler boundary
     // witnesses still need the owning call span.
@@ -382,7 +387,17 @@ pub(super) fn finish(
     let mut units: Vec<_> = captures.keys().copied().collect();
     units.sort();
     for unit in units {
+        let spawn_sites = &captures[&unit].semantic.spawn_sites;
         for (caller, span, target, operation) in &captures[&unit].semantic.call_sites {
+            let task_site = spawn_sites
+                .get(span)
+                .map(|keyword| {
+                    location(Span {
+                        start: keyword.start,
+                        ..*span
+                    })
+                })
+                .transpose()?;
             // Prefer the checked implementation (which may belong to a base
             // class). A receiver-qualified name need not have its own body.
             if let Some((target, fallback)) = call_sites.indirect.get(&(unit, *caller, *span))
@@ -397,6 +412,7 @@ pub(super) fn finish(
                         indirect: Some(operation.clone()),
                         fallback: fallback.clone(),
                         location: location(*span)?,
+                        task_site,
                     });
                 continue;
             }
@@ -420,6 +436,7 @@ pub(super) fn finish(
                         fallback: Vec::new(),
                         target: target.id.clone(),
                         location: location(*span)?,
+                        task_site: task_site.clone(),
                     });
             }
             // Calls whose effects are already known without a body (variant
@@ -437,6 +454,7 @@ pub(super) fn finish(
                         fallback: Vec::new(),
                         target: dispatch.clone(),
                         location: site,
+                        task_site,
                     });
             }
             if resolved_dispatch
@@ -2038,7 +2056,7 @@ impl<'a> EffectWalk<'a> {
                         kind: TaskKind::Spawn,
                         function: cause.id.clone(),
                         target: Some(target.id.clone()),
-                        location: Some(site.location.clone()),
+                        location: Some(site.task_site.as_ref().unwrap_or(&site.location).clone()),
                         reason: None,
                     })
                     .or_else(|| self.dispatch_sites.get(&j).cloned())

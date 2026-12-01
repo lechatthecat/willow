@@ -34,7 +34,7 @@ async fn main() {
     println("START");
     let mut i = 0;
     while i < count {
-        yielding_worker(rounds, done);
+        spawn yielding_worker(rounds, done);
         i = i + 1;
     }
     i = 0;

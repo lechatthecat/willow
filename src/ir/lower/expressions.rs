@@ -1516,6 +1516,13 @@ fn lower_await_expr(
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
+    // A call the program did not start with `spawn` runs inside this task.
+    let direct = match &a.expr {
+        Expr::Call(call) => call.spawn.is_none(),
+        Expr::MethodCall(call) => call.spawn.is_none(),
+        Expr::StaticCall(call) => call.spawn.is_none(),
+        _ => false,
+    };
     let inner = lower_expr(&a.expr, ctx)?;
     let resolved = builtin_types::resolve(&inner.ty)
         .filter(|resolved| resolved.args.len() == 1)
@@ -1535,6 +1542,7 @@ fn lower_await_expr(
     Ok(HirExpr {
         kind: HirExprKind::Await {
             inner: Box::new(inner),
+            direct,
         },
         ty,
         span: a.span,

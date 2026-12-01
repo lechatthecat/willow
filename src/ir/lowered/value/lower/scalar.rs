@@ -1075,7 +1075,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 },
                 *builtin,
             ),
-            HirExprKind::Await { inner } => self.enter_await(node, inner),
+            HirExprKind::Await { inner, .. } => self.enter_await(node, inner),
             HirExprKind::ReferenceArg { place } => self.enter_reference_arg(node, place),
             HirExprKind::Array { elements } => self.enter_array(node, elements),
             HirExprKind::ObjectLiteral { class, fields } => {

@@ -125,7 +125,7 @@ pub struct RuntimeStackTrace {
 /// them after a poll returns. A task copies them into its record when it
 /// registers as an awaiter, where another task's panic chain reads them.
 #[derive(Debug, Clone, Copy)]
-struct AsyncTaskTrace {
+pub(crate) struct AsyncTaskTrace {
     task: crate::task::RuntimeTaskId,
     name: Option<&'static [u8]>,
     site: Option<TraceSite>,
@@ -169,6 +169,37 @@ pub(crate) unsafe fn tag_async_task(task: crate::task::RuntimeTaskId, name: *con
 /// whose callee published no site of its own.
 pub(crate) fn async_trace_calls(task: crate::task::RuntimeTaskId) -> bool {
     matches!(ASYNC_TRACE.with(Cell::get), Some(trace) if trace.task == task && trace.calling)
+}
+
+/// The trace this thread last published, saved by a same-task direct await
+/// while its callee runs.
+pub(crate) fn async_trace_snapshot() -> Option<AsyncTaskTrace> {
+    ASYNC_TRACE.with(Cell::get)
+}
+
+/// Republish a trace saved by [`async_trace_snapshot`]: the awaiting function
+/// continues after its same-task callee returned.
+pub(crate) fn restore_async_trace(trace: Option<AsyncTaskTrace>) {
+    ASYNC_TRACE.with(|slot| slot.set(trace));
+}
+
+impl AsyncTaskTrace {
+    /// Function name and location text of a saved same-task frame.
+    pub(crate) fn describe(&self) -> (std::borrow::Cow<'static, str>, String) {
+        let name = self.name.map_or(
+            std::borrow::Cow::Borrowed("<async fn>"),
+            String::from_utf8_lossy,
+        );
+        let location = match self.site {
+            Some(site) if self.calling => format!(
+                "{} (in a call made here)",
+                ExecutionSite::Published(site).location_text()
+            ),
+            Some(site) => ExecutionSite::Published(site).location_text(),
+            None => String::new(),
+        };
+        (name, location)
+    }
 }
 
 /// The name and site `task` last published on this thread.

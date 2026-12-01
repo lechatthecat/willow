@@ -20,7 +20,7 @@ async fn batch(start: i64, end: i64) -> i64 {
     let mut i = start;
     while i < end {
         n = n + await make(i) + (await label(i)).len();
-        scope.add(make(i));
+        scope.add(spawn make(i));
         i = i + 1;
     }
     await scope.finish();
@@ -75,7 +75,7 @@ fn frame_reclaim_int_02_released_frames_survive_minor_gc_stress() {
     // mid-drive: awaited results stay readable and nothing dangles.
     for workers in ["1", "4", "8"] {
         let (out, ok) = compile_and_run_with_env(
-            "async fn make(i: i64) -> i64 { return i; }\nasync fn label(i: i64) -> String { return format(\"v{}\", i); }\nasync fn main() { let mut n = 0; let mut i = 0; while i < 2000 { let a = make(i); let b = label(i); make(i); await yield(); n = n + await a + (await b).len(); i = i + 1; } println(n); }",
+            "async fn make(i: i64) -> i64 { return i; }\nasync fn label(i: i64) -> String { return format(\"v{}\", i); }\nasync fn main() { let mut n = 0; let mut i = 0; while i < 2000 { let a = spawn make(i); let b = spawn label(i); spawn make(i); await yield(); n = n + await a + (await b).len(); i = i + 1; } println(n); }",
             &[("WILLOW_WORKERS", workers), ("WILLOW_GC_STRESS", "minor")],
         );
         assert!(ok, "{out}");
@@ -93,7 +93,7 @@ async fn pending(ready: AtomicBool) -> i64 {
 }
 async fn batch(i: i64) -> i64 {
     let scope = TaskScope::new();
-    let task = value(i);
+    let task = spawn value(i);
     scope.add(task);
     await scope.finish();
     gc_collect();
@@ -105,7 +105,7 @@ async fn batch(i: i64) -> i64 {
         j = j + 1;
     }
     let ready = AtomicBool::new(false);
-    let stopped = pending(ready);
+    let stopped = spawn pending(ready);
     while !ready.load() { await yield(); }
     stopped.cancel();
     j = 0;

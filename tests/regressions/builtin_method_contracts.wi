@@ -45,12 +45,12 @@ async fn main() {
     channel.close();
     println(channel.recv_opt().is_none());
     let token = CancellationToken::new();
-    let task = token.attach(value());
+    let task = token.attach(spawn value());
     println((await task.result()).unwrap());
     token.cancel();
     println(token.is_cancelled());
     let scope = TaskScope::new();
-    let scoped = scope.add(value());
+    let scoped = scope.add(spawn value());
     println(await scoped);
     let finished = await scope.finish();
     println(finished.is_ok());

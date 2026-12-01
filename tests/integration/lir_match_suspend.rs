@@ -709,8 +709,8 @@ async fn consume(channel: Channel<i64>, n: i64) -> i64 {
 }
 async fn main() {
     let channel = Channel<i64>::new();
-    let producer = produce(channel, 1);
-    let consumer = consume(channel, 1);
+    let producer = spawn produce(channel, 1);
+    let consumer = spawn consume(channel, 1);
     await producer;
     println(await consumer);
 }

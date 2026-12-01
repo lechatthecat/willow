@@ -6,7 +6,7 @@ async fn done() {}
 class SyncReader implements Reading {
     pub fn read(self, ch: Channel<i64>) -> Task<()> {
         ch.send(10);
-        return done();
+        return spawn done();
     }
 }
 class AsyncReader implements Reading {
@@ -15,7 +15,7 @@ class AsyncReader implements Reading {
 open class Base {
     pub open fn read(self, ch: Channel<i64>) -> Task<()> {
         ch.send(30);
-        return done();
+        return spawn done();
     }
 }
 class AsyncOverride extends Base {
@@ -45,4 +45,4 @@ fn invoke_worker(f: fn(Channel<i64>) -> i64, ch: Channel<i64>) -> i64 {
     return f(ch);
 }
 async fn worker(ch: Channel<i64>) { ch.send(50); }
-fn worker_wrapper(ch: Channel<i64>) -> i64 { worker(ch); return 1; }
+fn worker_wrapper(ch: Channel<i64>) -> i64 { spawn worker(ch); return 1; }

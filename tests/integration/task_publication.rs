@@ -134,7 +134,7 @@ fn shared_store_program(setup: &str, body: &str, sites: usize) -> String {
              results.send(new Item(1, Option::None)); return 0; }} \
          async fn main() {{ \
              let results = Channel<Item>::new(); \
-             let done = source(results); \
+             let done = spawn source(results); \
              let shared = results.recv(); \
              await done; \
              let kept = new Item(5, Option::None); \
@@ -251,7 +251,7 @@ fn deep_task_result_is_handed_over_then_publishes_without_stack_exhaustion() {
         async fn main() { \
             let head = await build(200000); \
             let ch = Channel<Item>::new(); \
-            let counter = count(ch); \
+            let counter = spawn count(ch); \
             ch.send(head); \
             println(await counter); \
         }";
@@ -294,7 +294,7 @@ fn blocking_send_of_shared_values_survives_moving_minors() {
         fn main() { \
             let ch = Channel<Item>::with_capacity(1); \
             let done = Channel<i64>::new(); \
-            let consumer = consume(ch, done, 2000); \
+            let _consumer = spawn consume(ch, done, 2000); \
             let mut i = 0; \
             while i < 2000 { ch.send(new Item(i, Option::Some(new Item(i, Option::None)))); i = i + 1; } \
             println(done.recv()); \

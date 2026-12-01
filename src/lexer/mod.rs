@@ -762,6 +762,7 @@ impl<'a> Lexer<'a> {
             "as" => TokenKind::As,
             "async" => TokenKind::Async,
             "await" => TokenKind::Await,
+            "spawn" => TokenKind::Spawn,
             "select" => TokenKind::Select,
             "match" => TokenKind::Match,
             "enum" => TokenKind::Enum,

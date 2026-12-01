@@ -18,7 +18,7 @@ async fn main() {
     let ready = AtomicBool::new(false);
     let mutex = Mutex::new(0);
     let scope = TaskScope::new();
-    scope.add(worker(ready, mutex));
+    scope.add(spawn worker(ready, mutex));
     while !ready.load() { await yield(); }
     scope.cancel();
     await scope.finish();

@@ -1331,6 +1331,7 @@ fn classify_after_question(kind: &TokenKind) -> AfterQuestion {
             | TokenKind::SelfKw
             | TokenKind::Match
             | TokenKind::Await
+            | TokenKind::Spawn
             | TokenKind::Select
             | TokenKind::I8 | TokenKind::I16 | TokenKind::I32 | TokenKind::U16 | TokenKind::U32 | TokenKind::U64 | TokenKind::Char
             | TokenKind::U8 | TokenKind::I64
@@ -1450,6 +1451,7 @@ fn all_token_kinds() -> Vec<TokenKind> {
         TokenKind::As,
         TokenKind::Async,
         TokenKind::Await,
+        TokenKind::Spawn,
         TokenKind::Select,
         TokenKind::Match,
         TokenKind::Enum,
@@ -1766,7 +1768,7 @@ fn fuzz_sources() -> Vec<&'static str> {
              class Dog implements Animal { pub fn speak(self) -> i64 { return 7; } } \
              fn main() { let d = new Dog(); println(d.speak()); }",
         "async fn compute(n: i64) -> i64 { await sleep(1); return n * n; } \
-             async fn main() { let t = compute(6); println(await t); }",
+             async fn main() { let t = spawn compute(6); println(await t); }",
         "fn apply(f: fn(i64) -> i64, v: i64) -> i64 { return f(v); } \
              fn main() { let mut t = 0; for i in 0..4 { t = t + i; } \
              println(apply(|x: i64| x * 2, t)); println(t > 2 ? \"big\" : \"small\"); }",

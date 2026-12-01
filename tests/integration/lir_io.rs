@@ -628,8 +628,8 @@ async fn attempt(message: String) -> Result<String, IoError> {
 }
 
 async fn main() {
-    let first = exchange("first");
-    let second = exchange("second");
+    let first = spawn exchange("first");
+    let second = spawn exchange("second");
     println(await first);
     println(await second);
 }

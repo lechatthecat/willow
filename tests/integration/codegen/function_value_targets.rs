@@ -186,7 +186,7 @@ fn fn_value_target_12_local_async_function_rejected() {
         out.contains("`work` is an async function and cannot be used as a function value"),
         "{out}"
     );
-    assert!(out.contains("`|a0: i64| work(a0)`"), "{out}");
+    assert!(out.contains("`|a0: i64| spawn work(a0)`"), "{out}");
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn fn_value_target_18_rejection_has_no_follow_on_errors() {
 #[test]
 fn fn_value_target_19_async_call_through_lambda_runs() {
     let (out, ok) = compile_and_run(
-        "async fn work(x: i64) -> i64 { await sleep(1); return x + 1; }\nasync fn main() { let f = |a0: i64| work(a0); println(await f(41)); }\n",
+        "async fn work(x: i64) -> i64 { await sleep(1); return x + 1; }\nasync fn main() { let f = |a0: i64| spawn work(a0); println(await f(41)); }\n",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "42\n");

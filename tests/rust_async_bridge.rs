@@ -160,16 +160,22 @@ fn async_bridge_diagnostics_and_query() {
     let f = Fixture::new();
     let decl = "import native::touch;";
     for (body, code) in [
-        ("fn main() { touch(); }", "E0801"),
-        ("fn helper() { touch(); } fn main() { helper(); }", "E0801"),
-        ("async fn main() { let f = || { touch(); }; }", "E0801"),
+        ("fn main() { spawn touch(); }", "E0801"),
         (
-            "@effects(no_suspend) async fn helper() { let t = touch(); } async fn main() { await helper(); }",
+            "fn helper() { spawn touch(); } fn main() { helper(); }",
+            "E0801",
+        ),
+        (
+            "async fn main() { let f = || { spawn touch(); }; }",
+            "E0801",
+        ),
+        (
+            "@effects(no_suspend) async fn helper() { let t = spawn touch(); } async fn main() { await helper(); }",
             "E2612",
         ),
         ("async fn main() { let f = touch; }", "E1012"),
         (
-            "async fn main() { let m = Mutex::new(0); lock m as v { let t = touch(); } }",
+            "async fn main() { let m = Mutex::new(0); lock m as v { let t = spawn touch(); } }",
             "E2604",
         ),
         (
@@ -191,7 +197,7 @@ fn async_bridge_diagnostics_and_query() {
         );
     }
     f.sources(
-        "import native; fn main() { native::touch(); }",
+        "import native; fn main() { spawn native::touch(); }",
         "pub async fn touch() {}",
     );
     let output = f.command(&["check", "."]);
@@ -219,7 +225,7 @@ fn async_bridge_worker_progress_and_cancel_drop() {
 import native::{pending, started, drops, drop_started, release_drop};
 async fn heartbeat() -> i64 { await yield(); return 42; }
 async fn main() {
-    let task = pending();
+    let task = spawn pending();
     while !(await started()) { await yield(); }
     println(await heartbeat());
     task.cancel();
@@ -317,7 +323,7 @@ fn async_bridge_cancel_destructor_panic_is_a_willow_error() {
         r#"
 import native::{pending, started};
 async fn main() {
-    let task = pending();
+    let task = spawn pending();
     while !(await started()) { await yield(); }
     task.cancel();
     await task.result();
@@ -394,7 +400,7 @@ import std::collections::Array;
 import native::{wait, release};
 async fn main() {
     let tasks: Array<Task<i64>> = [];
-    for n in 0..256 { tasks.push(wait(n)); }
+    for n in 0..256 { tasks.push(spawn wait(n)); }
     await release();
     let mut total = 0;
     for n in 0..256 { total = total + await tasks[n]; }
@@ -444,8 +450,8 @@ fn async_bridge_borrowed_native_inputs_keep_owned_storage() {
     let f = Fixture::new();
     f.sources(
         r#"import native::{text, bytes}; async fn main() {
-            let text_task = text("owned 日本語");
-            let byte_task = bytes([0,128,255]);
+            let text_task = spawn text("owned 日本語");
+            let byte_task = spawn bytes([0,128,255]);
             await yield();
             println(await text_task);
             println((await byte_task)[2] == 255);

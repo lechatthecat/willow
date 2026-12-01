@@ -551,7 +551,7 @@ async fn main() {
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Derived();
     lock m as value {
-        base.run(ch);
+        spawn base.run(ch);
     }
 }
 "#,

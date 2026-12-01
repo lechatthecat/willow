@@ -24,7 +24,9 @@ async fn worker(marker: i64, total: &mut i64) {
 
 async fn main() {
     let mut total = 0;
-    // Marker also enables the opt-in test runtime's deterministic migration.
-    await worker(731207731, &total);
+    // The fixture is a spawned task: the marker enables the opt-in test
+    // runtime's deterministic migration of task-owned frames.
+    let task = spawn worker(731207731, &total);
+    await task;
     println(total);
 }

@@ -122,7 +122,7 @@ async fn value(number: i64, delay: i64) -> i64 {
 // also suspension points, so the backend hoists them out of larger expressions.
 async fn channels() {
     let ch = Channel<i64>::new();
-    let producer = produce(ch);
+    let producer = spawn produce(ch);
     println(ch.recv());          // 7
     println(ch.recv());          // 8
     println(await producer);     // 2
@@ -131,14 +131,14 @@ async fn channels() {
 
 // Task<T> / JoinHandle<T>: cancel, is_cancelled, result.
 async fn tasks() {
-    let finished = value(10, 1);
+    let finished = spawn value(10, 1);
     println(finished.is_cancelled());   // false
     match await finished.result() {
         Ok(number) => println(number),  // 10
         Err(Cancelled) => println("unexpected cancellation"),
     }
 
-    let abandoned = slow();
+    let abandoned = spawn slow();
     abandoned.cancel();
     println(abandoned.is_cancelled());  // true
 }
@@ -150,7 +150,7 @@ async fn tokens() {
     println(token.is_cancelled());      // false
 
     let nested = token.child();
-    let stopped = nested.attach(slow());
+    let stopped = nested.attach(spawn slow());
     token.cancel();
     println(nested.is_cancelled());     // true, inherited from the parent
 
@@ -173,8 +173,8 @@ async fn scopes() {
     println(scope.is_cancelled());      // false
 
     let nested = scope.child();
-    let first = scope.add(value(10, 1));
-    let second = nested.add(value(20, 1));
+    let first = scope.add(spawn value(10, 1));
+    let second = nested.add(spawn value(20, 1));
     match await scope.finish() {
         Ok(done) => println("scope complete"),
         Err(Cancelled) => println("scope cancelled"),
@@ -182,7 +182,7 @@ async fn scopes() {
     println(await first + await second); // 30
 
     let aborted = TaskScope::new();
-    let pending = aborted.add(slow());
+    let pending = aborted.add(spawn slow());
     aborted.cancel();
     println(aborted.is_cancelled());    // true
     match await pending.result() {

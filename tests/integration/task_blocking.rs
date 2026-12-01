@@ -142,7 +142,7 @@ fn assert_full_stdout_progress(writers: usize) {
     let release = temp_path(format!("willow_stdout_release_{id}"));
     let release_literal = format!("{release:?}");
     let starts: String = (0..writers)
-        .map(|i| format!("let w{i} = writer();"))
+        .map(|i| format!("let w{i} = spawn writer();"))
         .collect();
     let joins: String = (0..writers).map(|i| format!("await w{i};")).collect();
     let source = format!(
@@ -157,7 +157,7 @@ async fn progress() {{
     gc_collect();
     match fs::write_string({}, "progress") {{ Ok(_) => {{}}, Err(_) => {{}} }}
 }}
-async fn main() {{ {starts} let p = progress(); await p; {joins} }}
+async fn main() {{ {starts} let p = spawn progress(); await p; {joins} }}
 "#,
         "x".repeat(4096),
         marker_literal
@@ -234,7 +234,7 @@ async fn main() {{ {starts} let p = progress(); await p; {joins} }}
 #[test]
 fn concurrent_stdout_writers_complete_without_losing_lines() {
     let starts: String = (0..64)
-        .map(|i| format!("let w{i} = writer({i});"))
+        .map(|i| format!("let w{i} = spawn writer({i});"))
         .collect();
     let joins: String = (0..64).map(|i| format!("await w{i};")).collect();
     let source = format!(
@@ -271,7 +271,7 @@ async fn main() {
     let mut i = 1;
     while i <= 256 {
         let printed = AtomicBool::new(false);
-        let task = value(i, printed, test_current_task());
+        let task = spawn value(i, printed, test_current_task());
         println(i);
         printed.store(true);
         println(await task);
@@ -295,7 +295,7 @@ fn task_await_rechecks_share_one_call_site_per_suspension() {
     for awaits in [1, 8, 64] {
         let source = format!(
             "async fn value() -> i64 {{ return 42; }} \
-             async fn main() {{ let task = value(); {} }}",
+             async fn main() {{ let task = spawn value(); {} }}",
             "println(await task);".repeat(awaits)
         );
         let targets = compile_and_collect_relocation_targets_all(&source, &[]);

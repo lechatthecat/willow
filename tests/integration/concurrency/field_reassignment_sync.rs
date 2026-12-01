@@ -52,7 +52,7 @@ async fn bump(c: Counter, times: i64) -> i64 {
 async fn main() {
     let c = new Counter(0);
     let ts: Array<Task<i64>> = [];
-    for i in 0..8 { ts.push(bump(c, 1000)); }
+    for i in 0..8 { ts.push(spawn bump(c, 1000)); }
     for t in ts { await t; }
     println(c.n);
 }
@@ -108,7 +108,7 @@ class Config {
     pub init(self, n: i64) { self.n = n; self.name = "cfg"; }
 }
 async fn read(c: Config) -> i64 { await sleep(1); return c.n; }
-async fn main() { let c = new Config(3); println(await read(c)); }
+async fn main() { let c = new Config(3); println(await spawn read(c)); }
 "#,
     );
 }
@@ -119,7 +119,7 @@ fn test_field_write_sync_method_compound_write_rejected() {
         r#"
 class C { pub n: i64; pub fn bump(self) { self.n += 1; } }
 async fn read(c: C) -> i64 { await sleep(1); return c.n; }
-async fn forward(c: C) { println(await read(c)); }
+async fn forward(c: C) { println(await spawn read(c)); }
 async fn main() { await forward(new C(3)); }
 "#,
         &["error[E2402]", REASSIGNED],
@@ -133,7 +133,7 @@ fn test_field_write_sync_write_through_immutable_binding_rejected() {
 class C { pub n: i64; }
 fn reset(c: C) { c.n = 0; }
 async fn read(c: C) -> i64 { await sleep(1); return c.n; }
-async fn main() { let c = new C(3); reset(c); println(await read(c)); }
+async fn main() { let c = new C(3); reset(c); println(await spawn read(c)); }
 "#,
         &["error[E2402]", "field `n: i64` is reassigned"],
     );
@@ -146,7 +146,7 @@ fn test_field_write_sync_subclass_write_to_inherited_field_rejected() {
 open class Base { pub n: i64; }
 class Sub extends Base { pub fn bump(self) { self.n = self.n + 1; } }
 async fn read(b: Base) -> i64 { await sleep(1); return b.n; }
-async fn forward(b: Base) { println(await read(b)); }
+async fn forward(b: Base) { println(await spawn read(b)); }
 async fn main() { await forward(new Base(3)); }
 "#,
         &["cannot pass `Base`", REASSIGNED],
@@ -160,7 +160,7 @@ fn test_field_write_sync_reference_argument_counts_as_write() {
 class C { pub n: i64; }
 fn inc(x: &mut i64) { x = x + 1; }
 async fn read(c: C) -> i64 { await sleep(1); return c.n; }
-async fn forward(c: C) { inc(&c.n); println(await read(c)); }
+async fn forward(c: C) { inc(&c.n); println(await spawn read(c)); }
 async fn main() { await forward(new C(1)); }
 "#,
         &["error[E2402]", REASSIGNED],
@@ -176,7 +176,7 @@ fn poke(o: Outer) { o.inner.v = 2; }
 "#;
     assert_not_sync(
         &format!(
-            "{decls}async fn read(o: Outer) -> i64 {{ await sleep(1); return o.inner.v; }}\nasync fn main() {{ let o = new Outer(new Inner(1)); poke(o); println(await read(o)); }}"
+            "{decls}async fn read(o: Outer) -> i64 {{ await sleep(1); return o.inner.v; }}\nasync fn main() {{ let o = new Outer(new Inner(1)); poke(o); println(await spawn read(o)); }}"
         ),
         &[
             "cannot pass `Outer`",
@@ -185,7 +185,7 @@ fn poke(o: Outer) { o.inner.v = 2; }
     );
     assert_not_sync(
         &format!(
-            "{decls}async fn read(i: Inner) -> i64 {{ await sleep(1); return i.v; }}\nasync fn forward(i: Inner) {{ println(await read(i)); }} async fn main() {{ await forward(new Inner(1)); }}"
+            "{decls}async fn read(i: Inner) -> i64 {{ await sleep(1); return i.v; }}\nasync fn forward(i: Inner) {{ println(await spawn read(i)); }} async fn main() {{ await forward(new Inner(1)); }}"
         ),
         &["cannot pass `Inner`", REASSIGNED],
     );
@@ -205,7 +205,7 @@ class C {
     }
 }
 async fn read(c: C) -> i64 { await sleep(1); return c.n; }
-async fn main() { println(await read(new C())); }
+async fn main() { println(await spawn read(new C())); }
 "#,
         &["field `n: i64` is reassigned"],
     );
@@ -217,7 +217,7 @@ fn test_field_write_sync_init_write_after_self_escapes_rejected() {
         r#"
 class C {
     pub n: i64;
-    pub init(self) { self.n = 0; let t = reader(self); self.n = 5; }
+    pub init(self) { self.n = 0; let t = spawn reader(self); self.n = 5; }
 }
 async fn reader(c: C) -> i64 { await sleep(1); return c.n; }
 async fn main() { println(new C().n); }
@@ -228,7 +228,7 @@ async fn main() { println(new C().n); }
         r#"
 class C {
     pub n: i64;
-    pub init(self) { self.n = 0; self.n = self.n + 5; let t = reader(self); }
+    pub init(self) { self.n = 0; self.n = self.n + 5; let _t = spawn reader(self); }
 }
 async fn reader(c: C) -> i64 { await sleep(1); return c.n; }
 async fn main() { println(new C().n); }
@@ -241,7 +241,7 @@ fn test_field_write_sync_write_after_escaping_super_init_rejected() {
     let base = r#"
 open class P {
     pub x: i64;
-    pub init(self) { self.x = 0; let t = reader(self); }
+    pub init(self) { self.x = 0; let _t = spawn reader(self); }
 }
 async fn reader(p: P) -> i64 { await sleep(1); return p.x; }
 "#;
@@ -256,7 +256,7 @@ async fn reader(p: P) -> i64 { await sleep(1); return p.x; }
 open class P { pub x: i64; pub init(self) { self.x = 0; } }
 class C extends P { pub y: i64; pub init(self) { super.init(); self.y = 1; } }
 async fn read(c: C) -> i64 { await sleep(1); return c.x + c.y; }
-async fn main() { println(await read(new C())); }
+async fn main() { println(await spawn read(new C())); }
 "#,
     );
 }
@@ -270,7 +270,7 @@ class C {
     pub init(self) { let k = |x: i64| { return x + 1; }; self.n = k(1); }
 }
 async fn read(c: C) -> i64 { await sleep(1); return c.n; }
-async fn main() { println(await read(new C())); }
+async fn main() { println(await spawn read(new C())); }
 "#,
     );
 }
@@ -297,7 +297,7 @@ async fn work(s: Shared) -> i64 {
 async fn main() {
     let s = new Shared(AtomicI64::new(0), AtomicBool::new(false), Mutex::new(0), RwLock::new(9), [1, 2].freeze());
     let ts: Array<Task<i64>> = [];
-    for i in 0..8 { ts.push(work(s)); }
+    for i in 0..8 { ts.push(spawn work(s)); }
     for t in ts { await t; }
     s.done.store(true);
     println(s.hits.load());
@@ -315,7 +315,7 @@ fn test_field_write_sync_reassigned_mutex_field_rejected() {
         r#"
 class Shared { pub m: Mutex<i64>; pub fn reset(self) { self.m = Mutex::new(0); } }
 async fn work(s: Shared) -> i64 { await sleep(1); return 0; }
-async fn forward(s: Shared) { await work(s); }
+async fn forward(s: Shared) { await spawn work(s); }
 async fn main() { await forward(new Shared(Mutex::new(0))); }
 "#,
         &["field `m: Mutex<i64>` is reassigned"],
@@ -370,7 +370,7 @@ fn test_field_write_sync_generic_class_setter_rejected() {
         r#"
 class Box<T> { pub v: T; pub fn set(self, v: T) { self.v = v; } }
 async fn read(b: Box<i64>) -> i64 { await sleep(1); return b.v; }
-async fn forward(b: Box<i64>) { println(await read(b)); }
+async fn forward(b: Box<i64>) { println(await spawn read(b)); }
 async fn main() { await forward(new Box<i64>(1)); }
 "#,
         &["error[E2402]", "field `v: i64` is reassigned"],
@@ -383,7 +383,7 @@ fn test_field_write_sync_static_field_writes_do_not_affect_instances() {
         r#"
 class C { pub static mut total: i64 = 0; pub n: i64; }
 async fn read(c: C) -> i64 { await sleep(1); return c.n; }
-async fn main() { C::total = 5; println(await read(new C(1))); }
+async fn main() { C::total = 5; println(await spawn read(new C(1))); }
 "#,
     );
     assert!(ok, "{stderr}");
@@ -397,7 +397,7 @@ fn test_field_write_sync_self_write_in_other_class_is_resolved() {
 class A { pub n: i64; }
 class B { pub n: i64; pub fn bump(self) { self.n += 1; } }
 async fn read(a: A) -> i64 { await sleep(1); return a.n; }
-async fn main() { println(await read(new A(1))); }
+async fn main() { println(await spawn read(new A(1))); }
 "#,
     );
 }
@@ -411,7 +411,7 @@ class A { pub n: i64; }
 class B { pub n: i64; }
 async fn read(a: A) -> i64 { await sleep(1); return a.n; }
 fn make() -> B { return new B(1); }
-async fn forward(a: A) { let b = make(); b.n = 2; println(await read(a)); }
+async fn forward(a: A) { let b = make(); b.n = 2; println(await spawn read(a)); }
 async fn main() { await forward(new A(1)); }
 "#,
         &["cannot pass `A`", REASSIGNED],
@@ -440,7 +440,7 @@ fn test_field_write_sync_write_in_other_module_rejects_imported_class() {
 import counter::Counter;
 import writer;
 async fn read(c: Counter) -> i64 { await sleep(1); return c.n; }
-async fn main() { let c = new Counter(1); writer::bump(c); println(await read(c)); }
+async fn main() { let c = new Counter(1); writer::bump(c); println(await spawn read(c)); }
 "#;
     let stderr = compile_temp_project_error_stderr(
         &[
@@ -459,7 +459,7 @@ fn test_field_write_sync_write_in_entry_rejects_imported_class() {
     let main = r#"
 import counter::Counter;
 async fn read(c: Counter) -> i64 { await sleep(1); return c.n; }
-async fn forward(c: Counter) { c.n = 5; println(await read(c)); }
+async fn forward(c: Counter) { c.n = 5; println(await spawn read(c)); }
 async fn main() { await forward(new Counter(1)); }
 "#;
     let stderr = compile_temp_project_error_stderr(
@@ -478,7 +478,7 @@ fn test_field_write_sync_aliased_escaping_base_init_rejected() {
     let base = r#"
 pub open class Base {
     pub x: i64;
-    pub init(self) { self.x = 0; let t = reader(self); }
+    pub init(self) { self.x = 0; let _t = spawn reader(self); }
 }
 pub async fn reader(p: Base) -> i64 { await sleep(1); return p.x; }
 "#;
@@ -503,7 +503,7 @@ import counter::Counter;
 import writer;
 fn id<T>(x: T) -> T { return x; }
 async fn read(c: Counter) -> i64 { await sleep(1); return c.n; }
-async fn main() { let c = id(new Counter(1)); writer::bump(c); println(await read(c)); }
+async fn main() { let c = id(new Counter(1)); writer::bump(c); println(await spawn read(c)); }
 "#;
     let stderr = compile_temp_project_error_stderr(
         &[
@@ -522,7 +522,7 @@ fn test_field_write_sync_unwritten_imported_class_stays_sync_and_runs() {
     let main = r#"
 import counter::Counter;
 async fn read(c: Counter) -> i64 { await sleep(1); return c.n; }
-async fn main() { println(await read(new Counter(7))); }
+async fn main() { println(await spawn read(new Counter(7))); }
 "#;
     let (out, ok) = compile_temp_project_and_run(
         &[("counter.wi", COUNTER_MODULE), ("main.wi", main)],
@@ -546,7 +546,7 @@ async fn bump(c: Mutex<Counter>, times: i64) -> i64 {
 async fn main() {
     let c = Mutex::new(new Counter(0));
     let ts: Array<Task<i64>> = [];
-    for i in 0..8 { ts.push(bump(c, 1000)); }
+    for i in 0..8 { ts.push(spawn bump(c, 1000)); }
     for t in ts { await t; }
     lock c as counter { println(counter.n); }
 }
@@ -604,7 +604,7 @@ fn test_sync_receiver_sync_receiver_matrix() {
     for (name, mutation) in cases {
         for (reader, accepted) in [("A", true), ("B", false)] {
             let source = format!(
-                "class A {{ pub cell: i64; }} class B {{ pub cell: i64; }} {mutation} async fn read(x: {reader}) -> i64 {{ return x.cell; }} async fn forward(x: {reader}) -> i64 {{ return await read(x); }} async fn main() {{ println(await forward(new {reader}(7))); }}"
+                "class A {{ pub cell: i64; }} class B {{ pub cell: i64; }} {mutation} async fn read(x: {reader}) -> i64 {{ return x.cell; }} async fn forward(x: {reader}) -> i64 {{ return await spawn read(x); }} async fn main() {{ println(await forward(new {reader}(7))); }}"
             );
             let project = TestProject::new(
                 "sync_receiver_matrix",
@@ -640,7 +640,7 @@ fn test_sync_receiver_sync_module_declarations() {
         for (reader, accepted) in [("readonly", true), ("mutable", false)] {
             let writer = format!("{import} pub fn mutate(x: {ty}) {{ x.cell = 9; }}");
             let main = format!(
-                "import readonly; import mutable; import writer; async fn read(x: {reader}::Record) -> i64 {{ return x.cell; }} async fn forward(x: {reader}::Record) -> i64 {{ return await read(x); }} async fn main() {{ println(await forward(new {reader}::Record(7))); }}"
+                "import readonly; import mutable; import writer; async fn read(x: {reader}::Record) -> i64 {{ return x.cell; }} async fn forward(x: {reader}::Record) -> i64 {{ return await spawn read(x); }} async fn main() {{ println(await forward(new {reader}::Record(7))); }}"
             );
             let project = TestProject::new(
                 "sync_module_identity",
@@ -750,7 +750,7 @@ fn test_sync_receiver_sync_genuine_shared_stats_rejected() {
             ),
             (
                 "src/main.wi",
-                "import stats::{Stats, work}; async fn main() { let s = new Stats(0); let a = work(s); let b = work(s); await a; await b; }",
+                "import stats::{Stats, work}; async fn main() { let s = new Stats(0); let a = spawn work(s); let b = spawn work(s); await a; await b; }",
             ),
         ],
     );
@@ -766,7 +766,7 @@ fn test_sync_receiver_sync_genuine_shared_stats_rejected() {
 fn test_sync_receiver_sync_inherited_import_alias() {
     for (reader, accepted) in [("Unrelated", true), ("Base", false)] {
         let main = format!(
-            "import base::{{Base, Unrelated}}; import sub; async fn read(x: {reader}) -> i64 {{ return x.cell; }} async fn forward(x: {reader}) -> i64 {{ return await read(x); }} async fn main() {{ println(await forward(new {reader}(7))); }}"
+            "import base::{{Base, Unrelated}}; import sub; async fn read(x: {reader}) -> i64 {{ return x.cell; }} async fn forward(x: {reader}) -> i64 {{ return await spawn read(x); }} async fn main() {{ println(await forward(new {reader}(7))); }}"
         );
         let project = TestProject::new(
             "sync_inherited_alias",
@@ -799,7 +799,7 @@ fn test_sync_receiver_sync_inherited_import_alias() {
 fn test_sync_receiver_sync_same_module_path_in_distinct_packages() {
     for (reader, accepted) in [("b", true), ("a", false)] {
         let main = format!(
-            "import a::types::Record as Written; import {reader}::types::Record as Read; fn mutate(x: Written) {{ x.cell = 1; }} async fn read(x: Read) -> i64 {{ return x.cell; }} async fn forward(x: Read) -> i64 {{ return await read(x); }} async fn main() {{ println(await forward(new Read(7))); }}"
+            "import a::types::Record as Written; import {reader}::types::Record as Read; fn mutate(x: Written) {{ x.cell = 1; }} async fn read(x: Read) -> i64 {{ return x.cell; }} async fn forward(x: Read) -> i64 {{ return await spawn read(x); }} async fn main() {{ println(await forward(new Read(7))); }}"
         );
         let project = TestProject::new(
             "sync_package_identity",

@@ -2,8 +2,8 @@ import native::is_identifier;
 
 async fn validate(text:String)->bool { return is_identifier(text); }
 async fn main() {
-    let first = validate("hello_42");
-    let second = validate("42hello");
+    let first = spawn validate("hello_42");
+    let second = spawn validate("42hello");
     println(await first);
     println(await second);
 }

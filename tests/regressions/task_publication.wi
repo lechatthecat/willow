@@ -82,7 +82,7 @@ async fn main() {
 
     // Channel: the consumer reads lists the producer published.
     let results = Channel<Item>::new();
-    let sent = producer(results, 20);
+    let sent = spawn producer(results, 20);
     let mut received = 0;
     let mut last = new Item(0, Option::None);
     let mut i = 0;

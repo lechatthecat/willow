@@ -162,6 +162,8 @@ impl Parser {
                 stmts.push(statement);
                 stmts.push(Stmt::Defer(DeferStmt {
                     body: DeferBody::Expr(Expr::MethodCall(Box::new(MethodCallExpr {
+                        spawn: None,
+                        chain_start: None,
                         id: ExprId::fresh(),
                         object,
                         method: "$use_close".into(),

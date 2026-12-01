@@ -279,8 +279,8 @@ fn semantic_diff_git_rejects_source_symlink() {
 
 #[test]
 fn semantic_diff_async_creation_does_not_suspend_caller() {
-    let a = "async fn pause() {} fn make() -> Task<void> { return pause(); } fn main() {}";
-    let b = "async fn pause() { await sleep(1); } fn make() -> Task<void> { return pause(); } fn main() {}";
+    let a = "async fn pause() {} fn make() -> Task<void> { return spawn pause(); } fn main() {}";
+    let b = "async fn pause() { await sleep(1); } fn make() -> Task<void> { return spawn pause(); } fn main() {}";
     let r = report(a, b);
     if let Some(make) = r
         .changes
@@ -1031,8 +1031,8 @@ fn semantic_diff_incremental_cold_oracle_edit_shapes() {
         "@effects(no_wait) fn leaf(c: BlockingCell<i64>) { c.get(); } fn caller(c: BlockingCell<i64>) { leaf(c); } fn main() {}",
         "@effects(no_block) fn leaf(c: BlockingCell<i64>) { c.get(); } fn caller(c: BlockingCell<i64>) { leaf(c); } fn main() {}",
         "@effects(no_suspend) fn leaf(c: BlockingCell<i64>) { c.get(); } fn caller(c: BlockingCell<i64>) { leaf(c); } fn main() {}",
-        "async fn leaf(c: BlockingCell<i64>) { c.get(); } fn caller(c: BlockingCell<i64>) { leaf(c); } fn main() {}",
-        "async fn leaf(c: BlockingCell<i64>) {} fn caller(c: BlockingCell<i64>) { leaf(c); } fn main() {}",
+        "async fn leaf(c: BlockingCell<i64>) { c.get(); } fn caller(c: BlockingCell<i64>) { spawn leaf(c); } fn main() {}",
+        "async fn leaf(c: BlockingCell<i64>) {} fn caller(c: BlockingCell<i64>) { spawn leaf(c); } fn main() {}",
     ]);
     for (before, after) in [
         (

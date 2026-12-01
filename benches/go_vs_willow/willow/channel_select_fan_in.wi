@@ -22,10 +22,10 @@ async fn main() {
     let c1 = Channel<i64>::with_capacity(1);
     let c2 = Channel<i64>::with_capacity(1);
     let c3 = Channel<i64>::with_capacity(1);
-    let p0 = producer(c0);
-    let p1 = producer(c1);
-    let p2 = producer(c2);
-    let p3 = producer(c3);
+    let p0 = spawn producer(c0);
+    let p1 = spawn producer(c1);
+    let p2 = spawn producer(c2);
+    let p3 = spawn producer(c3);
 
     println("START");
     let mut received = 0;

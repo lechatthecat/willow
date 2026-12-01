@@ -514,7 +514,7 @@ fn scalar<'e>(
             enum_variant_supported(class, method, &node.ty, args, callables)
                 || static_call(class, method, args, &node.ty, callables, plan)
         }
-        HirExprKind::Await { inner } => crate::semantic::builtin_types::unary_arg(&inner.ty, crate::semantic::builtin_types::BuiltinTypeId::Future) == Some(&node.ty)
+        HirExprKind::Await { inner, .. } => crate::semantic::builtin_types::unary_arg(&inner.ty, crate::semantic::builtin_types::BuiltinTypeId::Future) == Some(&node.ty)
             || (!is_async && node.ty == Type::Void && matches!(&inner.kind, HirExprKind::Call { callee, args, binding: HirCallBinding::Function } if (callee.is_free_named("sleep") || callee.is_free_named("yield")) && builtin_call(callee, args, &inner.ty, || false))),
         HirExprKind::Array { .. } => matches!(node.ty, Type::Array(_)),
         HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. } | HirExprKind::Range { .. } => true,
@@ -1062,7 +1062,7 @@ mod tests {
             async fn local_async(x: i64) -> i64 {return x;}
             fn imported_sync(x: i64) -> i64 {return x;}
             async fn imported_async(x: i64) -> i64 {return x;}
-            fn probe() { local_sync(1); local_async(2); imported_sync(3); imported_async(4); }
+            fn probe() { local_sync(1); spawn local_async(2); imported_sync(3); spawn imported_async(4); }
         ",
         );
         // Give the shadowed declarations different types and async flags.

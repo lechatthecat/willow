@@ -1161,6 +1161,16 @@ impl Expr {
         }
     }
 
+    /// The `spawn` keyword in front of this call, when it has one.
+    pub fn spawn_keyword(&self) -> Option<Span> {
+        match self {
+            Expr::Call(c) => c.spawn,
+            Expr::MethodCall(m) => m.spawn,
+            Expr::StaticCall(s) => s.spawn,
+            _ => None,
+        }
+    }
+
     pub fn span(&self) -> Span {
         match self {
             Expr::Char(_, s, _)
@@ -1217,6 +1227,10 @@ pub struct CallExpr {
     pub callee: String,
     pub args: Vec<CallArg>,
     pub span: Span,
+    /// Span of a leading `spawn` keyword: the call starts its async callee
+    /// as a task (`spawn f(args)`). `None` for an ordinary call.
+    #[serde(default)]
+    pub spawn: Option<Span>,
 }
 
 /// Immutable member token. Its spelling and lexical classification travel together
@@ -1299,6 +1313,15 @@ pub struct MethodCallExpr {
     pub method: MethodSpelling,
     pub args: Vec<CallArg>,
     pub span: Span,
+    /// Span of a leading `spawn` keyword: the call starts its async callee
+    /// as a task (`spawn f(args)`). `None` for an ordinary call.
+    #[serde(default)]
+    pub spawn: Option<Span>,
+    /// First token of the postfix chain that ends in this call, including an
+    /// opening parenthesis around the receiver: where a `spawn` prefix goes.
+    /// `None` for compiler-built calls.
+    #[serde(default)]
+    pub chain_start: Option<Span>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1311,6 +1334,10 @@ pub struct StaticCallExpr {
     pub span: Span,
     /// Exact member token, even when qualifier or arguments use the same name.
     pub method_span: Span,
+    /// Span of a leading `spawn` keyword: the call starts its async callee
+    /// as a task (`spawn f(args)`). `None` for an ordinary call.
+    #[serde(default)]
+    pub spawn: Option<Span>,
 }
 
 impl StaticCallExpr {

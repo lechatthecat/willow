@@ -18,7 +18,7 @@ async fn produce(ch: Channel<i64>, count: i64) {
 async fn main() {
     let ch = Channel<i64>::with_capacity(2);
 
-    let producer = produce(ch, 5);
+    let producer = spawn produce(ch, 5);
 
     // Give the producer a head start. It can only ever get 2 values ahead of
     // us, so it is parked on a full buffer by the time we start draining.

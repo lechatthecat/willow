@@ -387,9 +387,9 @@ async fn once(m: Mutex<i64>) {
 }
 async fn main() {
     let m = Mutex::new(0);
-    let a = once(m);
-    let b = once(m);
-    let c = once(m);
+    let a = spawn once(m);
+    let b = spawn once(m);
+    let c = spawn once(m);
     await a;
     await b;
     await c;
@@ -417,10 +417,10 @@ async fn bump(m: Mutex<i64>, times: i64) {
 async fn main() {
     let a = Mutex::new(0);
     let b = Mutex::new(100);
-    let t0 = bump(a, 200);
-    let t1 = bump(b, 200);
-    let t2 = bump(a, 200);
-    let t3 = bump(b, 200);
+    let t0 = spawn bump(a, 200);
+    let t1 = spawn bump(b, 200);
+    let t2 = spawn bump(a, 200);
+    let t3 = spawn bump(b, 200);
     await t0;
     await t1;
     await t2;
@@ -511,8 +511,8 @@ async fn work(m: Mutex<i64>) {
 }
 async fn main() {
     let m = Mutex::new(0);
-    let a = work(m);
-    let b = work(m);
+    let a = spawn work(m);
+    let b = spawn work(m);
     await a;
     await b;
     lock m as value { println(value); }
@@ -540,8 +540,8 @@ async fn bump(m: Mutex<i64>, times: i64) {
 }
 async fn main() {
     let m = Mutex::new(0);
-    let doomed = bump(m, 500);
-    let keep = bump(m, 100);
+    let doomed = spawn bump(m, 500);
+    let keep = spawn bump(m, 100);
     doomed.cancel();
     await keep;
     lock m as value {
@@ -576,8 +576,8 @@ class Account {
 }
 async fn main() {
     let account = new Account(Mutex::new(100));
-    let a = account.deposit(10);
-    let b = account.deposit(20);
+    let a = spawn account.deposit(10);
+    let b = spawn account.deposit(20);
     await a;
     await b;
     println(await account.read_balance());

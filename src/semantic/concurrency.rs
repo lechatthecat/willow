@@ -928,8 +928,8 @@ fn main() {
 async fn work() -> i64 { return 1; }
 
 async fn run() {
-    let plain = work();
-    let cancel_aware = work();
+    let plain = spawn work();
+    let cancel_aware = spawn work();
     select {
         let a = await plain => { println(a); }
         let b = await cancel_aware.result() => { println(1); }
@@ -1952,7 +1952,7 @@ async fn work(n: i64) -> i64 {
 }
 
 fn spawn_work(n: i64) -> Task<i64> {
-    return work(n);
+    return spawn work(n);
 }
 
 async fn run() -> i64 {

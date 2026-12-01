@@ -93,7 +93,7 @@ fn main() {
     // scheduler may be driven, exactly as before the panic.
     println("after recovery:");
     let channel = Channel<i64>::new();
-    let producer = produce(channel);
+    spawn produce(channel);
     select {
         let value = channel.recv() => { println("  received " + value.to_string()); }
     }

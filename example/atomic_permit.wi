@@ -38,8 +38,8 @@ async fn main() {
         println(held.load());
     }
     let counter = AtomicI64::new(0);
-    let first = increment(counter);
-    let second = increment(counter);
+    let first = spawn increment(counter);
+    let second = spawn increment(counter);
     await first;
     await second;
     println(counter.load());

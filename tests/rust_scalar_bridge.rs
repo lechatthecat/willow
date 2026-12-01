@@ -2056,10 +2056,10 @@ fn nonblocking_many_tasks_gc_and_native_stack() {
         async fn worker(value:i64)->i64 { return work(value); }
         async fn heartbeat()->i64 { await yield(); return 99; }
         async fn main() {
-            let beat = heartbeat();
+            let beat = spawn heartbeat();
             let tasks: Array<Task<i64>> = [];
             let mut i = 0;
-            while i < 128 { tasks.push(worker(i)); i = i + 1; }
+            while i < 128 { tasks.push(spawn worker(i)); i = i + 1; }
             let mut total = 0;
             let mut j = 0;
             while j < tasks.len() { total = total + await tasks[j]; j = j + 1; }
@@ -2131,7 +2131,7 @@ fn nonblocking_foreign_body_allows_other_worker_and_gc_progress() {
         import native::started; import native::notify; import native::hold;
         async fn held()->i64 { return hold(); }
         async fn other() { while !started() { await yield(); } notify(); }
-        async fn main() { let h = held(); let o = other(); await o; println(await h); }
+        async fn main() { let h = spawn held(); let o = spawn other(); await o; println(await h); }
     "#,
         &rust,
     );
@@ -2547,7 +2547,7 @@ async fn hold() {
     await sleep(100000);
 }
 async fn main() {
-    let task = hold();
+    let task = spawn hold();
     while !created() { await yield(); }
     task.cancel();
     await task.result();

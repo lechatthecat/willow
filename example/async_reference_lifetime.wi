@@ -12,7 +12,7 @@ async fn read(value: &i64) -> i64 {
 }
 async fn main() {
     let value = 42;
-    let task = read(&value);
+    let task = spawn read(&value);
     let result = await task;
     println(result);
 }

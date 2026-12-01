@@ -212,6 +212,6 @@ fn sync_cases() {
 async fn main() {
     sync_cases();
     // 21. A store loop on a task.
-    let task = task_fill(3);
+    let task = spawn task_fill(3);
     println(await task);
 }

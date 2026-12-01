@@ -63,7 +63,7 @@ impl<'r> Builder<'r> {
             // from LIR. `await sleep(..)` / `await yield()` are not this case:
             // their type is `Future<void>` too, but they are recognised by
             // their CALL shape below and become real suspensions.
-            HirExprKind::Await { inner }
+            HirExprKind::Await { inner, .. }
                 if awaitable_task_type(&inner.ty).is_none()
                     && builtin_types::unary_arg(&inner.ty, B::Future).is_some()
                     && !matches!(&inner.kind, HirExprKind::Call { callee, binding: HirCallBinding::Function, args }
@@ -72,7 +72,7 @@ impl<'r> Builder<'r> {
             {
                 return None;
             }
-            HirExprKind::Await { inner } => {
+            HirExprKind::Await { inner, direct } => {
                 // Only the runtime builtins return `Future<void>`; a user async
                 // fn named `sleep`/`yield` returns a `Task` and is awaited as one.
                 let builtin = builtin_types::unary_arg(&inner.ty, B::Future).is_some();
@@ -97,11 +97,13 @@ impl<'r> Builder<'r> {
                             let task = self.push_synth_let(&name, false, awaited);
                             let (result_ty, cancel_aware) = awaitable_task_type(&inner.ty)
                                 .unwrap_or_else(|| (value.ty.clone(), false));
+                            let drive = self.direct_await_drive(*direct, inner);
                             SuspendOp::AwaitTask {
                                 task,
                                 result: destination,
                                 result_ty,
                                 cancel_aware,
+                                drive,
                             }
                         }
                     }
@@ -111,11 +113,13 @@ impl<'r> Builder<'r> {
                     let task = self.push_synth_let(&name, false, awaited);
                     let (result_ty, cancel_aware) =
                         awaitable_task_type(&inner.ty).unwrap_or_else(|| (value.ty.clone(), false));
+                    let drive = self.direct_await_drive(*direct, inner);
                     SuspendOp::AwaitTask {
                         task,
                         result: destination,
                         result_ty,
                         cancel_aware,
+                        drive,
                     }
                 }
             }

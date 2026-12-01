@@ -436,7 +436,7 @@ fn async_retention_cancelled_select_commit() {
     let source = r#"
 async fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }
 async fn main() {
-    let t = slow();
+    let t = spawn slow();
     t.cancel();
     // `is_cancelled` reports only the request; `select` sees `t` ready once a
     // worker has finalized it. Awaiting it first blocks until then.

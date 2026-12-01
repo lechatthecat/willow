@@ -239,6 +239,35 @@ their source spelling, so parsing and writing `2` yields `2`. See the
 [language example](example/concise_surface.wi) and
 [float display example](example/f64_integral_display.wi).
 
+### Tasks
+
+`await f(args)` runs an async function inside the current task and waits
+for its result. It does not start a new task, and arguments are only borrowed
+for the call, so a non-`Sync` object can be passed and used again afterwards.
+`spawn f(args)` starts a separate task and gives a `Task<T>`; only `spawn`
+checks `Sync` and task loans. `await join(a, b, ...)` waits for several tasks
+and returns their results as a tuple. Any other async call, such as
+`let t = f(args);`, is error E0814; its fix inserts `spawn `. `spawn` before
+a call of a non-async function is error E0815.
+
+```willow
+async fn square(x: i64) -> i64 { x * x }
+
+async fn main() {
+    let a = spawn square(3); // runs alongside main
+    let b = await square(4); // waits here
+    spawn square(5);         // detached on purpose
+    println(await a + b);    // 25
+    let (c, d) = await join(spawn square(6), spawn square(7));
+    println(c + d);          // 85
+}
+```
+
+The statement `spawn f(args);` detaches the task without a warning. A spawned
+task bound to a local that is never read is warning W0803. See the
+[spawn and await example](example/spawn_await.wi) and the
+[same-task await example](example/same_task_await.wi).
+
 ## Integer overflow checks
 
 Integer arithmetic is checked in debug and release builds. Turn the checks off
@@ -351,8 +380,8 @@ non-`Sync` statics, even through helpers. See [loans](example/owned_task_loans.w
 [capture tests](tests/integration/concurrency/capture_checking.rs) and
 [static sharing](src/semantic/type_checker/static_sharing.rs).
 
-**Shared mutable objects.** Calling an `async fn` starts a task; there is no
-`spawn` keyword. A mutable object can't be shared with another task through
+**Shared mutable objects.** `spawn f(args)` starts a task, and `await f(args)`
+runs the call in the current task and waits for it. A mutable object can't be shared with another task through
 arguments, closures, channels or fields while unprotected access to it remains.
 The diagnostic names the boundary or alias involved.
 

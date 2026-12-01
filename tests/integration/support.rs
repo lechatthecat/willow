@@ -1915,6 +1915,21 @@ pub(super) fn compile_and_run_with_test_sync(
     ))
 }
 
+/// [`compile_and_run_with_test_sync`] with extra `src/` modules the main
+/// file imports. The test hooks are imported into `main.wi` only.
+pub(super) fn compile_and_run_with_test_sync_modules(
+    source: &str,
+    modules: &[(&str, &str)],
+) -> (String, bool) {
+    protocol_output(compile_and_run_protocol_fixture_with_modules(
+        source,
+        modules,
+        &[],
+        false,
+        false,
+    ))
+}
+
 pub(super) fn compile_and_run_with_virtual_time(
     source: &str,
     environment: &[(&str, &str)],
@@ -2030,6 +2045,17 @@ fn compile_and_run_protocol_fixture(
     virtual_time: bool,
     release: bool,
 ) -> (String, String, bool) {
+    compile_and_run_protocol_fixture_with_modules(source, &[], environment, virtual_time, release)
+}
+
+/// [`compile_and_run_protocol_fixture`] with extra `src/` module files.
+fn compile_and_run_protocol_fixture_with_modules(
+    source: &str,
+    modules: &[(&str, &str)],
+    environment: &[(&str, &str)],
+    virtual_time: bool,
+    release: bool,
+) -> (String, String, bool) {
     let root = std::path::PathBuf::from(temp_path(format!(
         "willow_protocol_test_{}",
         unique_test_id()
@@ -2109,6 +2135,9 @@ pub fn test_set_time(millis: i64) {
     )
     .unwrap();
     fs::write(root.join("src/main.wi"), format!("{imports}{source}")).unwrap();
+    for (name, module) in modules {
+        fs::write(root.join("src").join(name), module).unwrap();
+    }
     let review = Command::new(env!("CARGO_BIN_EXE_willow"))
         .current_dir(&root)
         .args(["query", "rust-bridge", "--offline", "--format", "json"])

@@ -460,15 +460,15 @@ clone_shell_struct!(UnaryExpr {
     syntax: [expr]
 });
 clone_shell_struct!(CallExpr {
-    metadata: [id, callee, type_args, span],
+    metadata: [id, callee, type_args, span, spawn],
     syntax: [args]
 });
 clone_shell_struct!(MethodCallExpr {
-    metadata: [id, method, span],
+    metadata: [id, method, span, spawn, chain_start],
     syntax: [object, args]
 });
 clone_shell_struct!(StaticCallExpr {
-    metadata: [id, class, type_args, method, span, method_span],
+    metadata: [id, class, type_args, method, span, method_span, spawn],
     syntax: [args]
 });
 clone_shell_struct!(NewExpr {

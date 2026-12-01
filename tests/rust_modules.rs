@@ -1817,7 +1817,7 @@ impl Handle {{
         }
     }
     // Await unwraps direct syntax only; a stored future is not traced to its origin.
-    f.write("src/main.wi", "import native; async fn main() { let pending=native::Handle::later(1); let h=await pending; println(h.read()); }");
+    f.write("src/main.wi", "import native; async fn main() { let pending=spawn native::Handle::later(1); let h=await pending; println(h.read()); }");
     let out = f.success(&["check", ".", "--offline"]);
     assert!(!String::from_utf8_lossy(&out.stderr).contains("W0906"));
 }

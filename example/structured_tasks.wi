@@ -14,7 +14,7 @@ async fn value(number: i64, delay: i64) -> i64 {
 
 async fn main() {
     let token = CancellationToken::new();
-    let stopped = token.attach(slow());
+    let stopped = token.attach(spawn slow());
     token.cancel();
     match await stopped.result() {
         Ok(number) => println("unexpected completion"),
@@ -23,8 +23,8 @@ async fn main() {
 
     let scope = TaskScope::new();
     let nested = scope.child();
-    let first = scope.add(value(10, 5));
-    let second = nested.add(value(20, 1));
+    let first = scope.add(spawn value(10, 5));
+    let second = nested.add(spawn value(20, 1));
     match await scope.finish() {
         Ok(done) => println("scope complete"),
         Err(Cancelled) => println("scope cancelled"),

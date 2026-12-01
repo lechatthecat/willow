@@ -156,172 +156,175 @@ fn one() -> i64 { return 1; }
     #[test]
     fn capture_provenance_match_guards_bindings_and_calls() {
         for (body, expected) in [
-            ("observe(&f); let _ = run(f);", "a"),
-            ("while true { replace(&f); break; } let _ = run(f);", ""),
+            ("observe(&f); let _ = spawn run(f);", "a"),
             (
-                "let writer = || { f = || b.len(); }; let opaque = || { one(); }; invoke(writer); f = || a.len(); opaque(); let _ = run(f);",
+                "while true { replace(&f); break; } let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; invoke(writer); opaque(); let _ = run(f);",
+                "let writer = || { f = || b.len(); }; let opaque = || { one(); }; invoke(writer); f = || a.len(); opaque(); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; let opaque = || { one(); f = || a.len(); }; invoke(writer); opaque(); let _ = run(f);",
-                "a",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; opaque(); let _ = run(f);",
-                "a",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; let wrapper = || { opaque(); opaque(); }; invoke(writer); wrapper(); let _ = run(f);",
-                "",
-            ),
-            ("replace(&f); let _ = run(f);", ""),
-            (
-                "let writer = || { f = || b.len(); }; let callbacks = [writer]; invoke_all(callbacks); let _ = run(f);",
+                "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; invoke(writer); opaque(); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; let callbacks = new Callbacks(|| {}); callbacks.callback = writer; invoke_holder(callbacks); let _ = run(f);",
+                "let writer = || { f = || b.len(); }; let opaque = || { one(); f = || a.len(); }; invoke(writer); opaque(); let _ = spawn run(f);",
+                "a",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; opaque(); let _ = spawn run(f);",
+                "a",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; let wrapper = || { opaque(); opaque(); }; invoke(writer); wrapper(); let _ = spawn run(f);",
+                "",
+            ),
+            ("replace(&f); let _ = spawn run(f);", ""),
+            (
+                "let writer = || { f = || b.len(); }; let callbacks = [writer]; invoke_all(callbacks); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = one; }; match true { true if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; let save = || { let old = f; invoke(writer); return old; }; let g = save(); let _ = run(g);",
-                "a",
-            ),
-            (
-                "let writer = |g: fn() -> i64| { f = g; }; if true { defer writer(f); f = || b.len(); } let _ = run(f);",
-                "a",
-            ),
-            (
-                "let mut writer = || { f = || b.len(); }; if true { defer writer(); writer = || { f = one; }; } let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; let factory = || { return writer; }; let g = factory(); g(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "match true { true if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = run(f);",
-                "b",
-            ),
-            ("match f { g => { let _ = run(g); } };", "a"),
-            (
-                "match true { _ if let g = f => { let _ = run(g); }, _ => {} };",
-                "a",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; writer(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; let alias = writer; alias(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; match writer { g => { g(); } }; let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = one; }; writer(); let _ = run(f);",
+                "let writer = || { f = || b.len(); }; let callbacks = new Callbacks(|| {}); callbacks.callback = writer; invoke_holder(callbacks); let _ = spawn run(f);",
                 "",
             ),
             (
-                "match f { g if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, h => { let _ = run(h); } };",
+                "let writer = || { f = one; }; match true { true if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; let save = || { let old = f; invoke(writer); return old; }; let g = save(); let _ = spawn run(g);",
                 "a",
             ),
             (
-                "match f { g if let h = g => { let _ = run(h); }, _ => {} };",
+                "let writer = |g: fn() -> i64| { f = g; }; if true { defer writer(f); f = || b.len(); } let _ = spawn run(f);",
                 "a",
             ),
             (
-                "match true { _ if let g = f && let h = g => { let _ = run(h); }, _ => {} };",
+                "let mut writer = || { f = || b.len(); }; if true { defer writer(); writer = || { f = one; }; } let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; let factory = || { return writer; }; let g = factory(); g(); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "match true { true if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = spawn run(f);",
+                "b",
+            ),
+            ("match f { g => { let _ = spawn run(g); } };", "a"),
+            (
+                "match true { _ if let g = f => { let _ = spawn run(g); }, _ => {} };",
                 "a",
             ),
             (
-                "match true { _ if let g = f && reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = run(f);",
+                "let writer = || { f = || b.len(); }; writer(); let _ = spawn run(f);",
                 "b",
             ),
             (
-                "match true { _ if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ if false => { f = || a.len(); }, _ => {} }; let _ = run(f);",
+                "let writer = || { f = || b.len(); }; let alias = writer; alias(); let _ = spawn run(f);",
                 "b",
             ),
             (
-                "match false { true if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = run(f);",
-                "a",
-            ),
-            (
-                "match true { _ if false && reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = run(f);",
-                "a",
-            ),
-            (
-                "let saved = f; let writer = || { f = || b.len(); }; writer(); let _ = run(saved);",
-                "a",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; let wrapper = || { writer(); }; wrapper(); let _ = run(f);",
+                "let writer = || { f = || b.len(); }; match writer { g => { g(); } }; let _ = spawn run(f);",
                 "b",
             ),
             (
-                "let writer = || { f = || b.len(); }; writer(); let _ = f(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; defer writer(); let _ = run(f);",
-                "a",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; if true { defer writer(); } let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { defer { f = || b.len(); } }; writer(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { if true { f = || b.len(); return; } f = || a.len(); }; writer(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { while true { f = || b.len(); break; } }; writer(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { for i in 0..1 { f = || b.len(); break; } }; f = one; writer(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; f = one; while true { writer(); break; } let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; f = one; for i in 0..1 { writer(); break; } let _ = run(f);",
-                "b",
-            ),
-            (
-                "let mut g = f; let writer = || { f = g; }; g = || b.len(); writer(); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = |g: fn() -> i64| { f = g; }; writer(|| b.len()); let _ = run(f);",
-                "b",
-            ),
-            (
-                "let writer = || { f = || b.len(); }; let wrapper = || { invoke(writer); }; wrapper(); let _ = run(f);",
+                "let writer = || { f = one; }; writer(); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; if true { defer invoke(writer); } let _ = run(f);",
+                "match f { g if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, h => { let _ = spawn run(h); } };",
+                "a",
+            ),
+            (
+                "match f { g if let h = g => { let _ = spawn run(h); }, _ => {} };",
+                "a",
+            ),
+            (
+                "match true { _ if let g = f && let h = g => { let _ = spawn run(h); }, _ => {} };",
+                "a",
+            ),
+            (
+                "match true { _ if let g = f && reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "match true { _ if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ if false => { f = || a.len(); }, _ => {} }; let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "match false { true if reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = spawn run(f);",
+                "a",
+            ),
+            (
+                "match true { _ if false && reject(match true { true => { f = || b.len(); }, false => {} }) => {}, _ => {} }; let _ = spawn run(f);",
+                "a",
+            ),
+            (
+                "let saved = f; let writer = || { f = || b.len(); }; writer(); let _ = spawn run(saved);",
+                "a",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; let wrapper = || { writer(); }; wrapper(); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; writer(); let _ = f(); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; defer writer(); let _ = spawn run(f);",
+                "a",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; if true { defer writer(); } let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { defer { f = || b.len(); } }; writer(); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { if true { f = || b.len(); return; } f = || a.len(); }; writer(); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { while true { f = || b.len(); break; } }; writer(); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { for i in 0..1 { f = || b.len(); break; } }; f = one; writer(); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; f = one; while true { writer(); break; } let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; f = one; for i in 0..1 { writer(); break; } let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let mut g = f; let writer = || { f = g; }; g = || b.len(); writer(); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = |g: fn() -> i64| { f = g; }; writer(|| b.len()); let _ = spawn run(f);",
+                "b",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; let wrapper = || { invoke(writer); }; wrapper(); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; invoke(writer); let _ = run(f);",
+                "let writer = || { f = || b.len(); }; if true { defer invoke(writer); } let _ = spawn run(f);",
+                "",
+            ),
+            (
+                "let writer = || { f = || b.len(); }; invoke(writer); let _ = spawn run(f);",
                 "",
             ),
         ] {
@@ -391,7 +394,7 @@ fn one() -> i64 { return 1; }
                 for _ in 0..size {
                     body.push_str(&format!("w{size}(); "));
                 }
-                body.push_str("let _ = run(f);");
+                body.push_str("let _ = spawn run(f);");
                 FLOW_NODES.with(|n| n.set(0));
                 FLOW_STEPS.with(|n| n.set(0));
                 FLOW_SUMMARY_WORK.with(|n| n.set(0));
@@ -422,160 +425,160 @@ fn one() -> i64 { return 1; }
     fn capture_provenance_obeys_deferred_and_abrupt_execution() {
         for (body, expected) in [
             (
-                "match false { true => { f = || b.len(); }, false => { f = || c.len(); } }; let _ = run(f);",
+                "match false { true => { f = || b.len(); }, false => { f = || c.len(); } }; let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "match choice { true if false => { f = || b.len(); }, _ => { f = || c.len(); } }; let _ = run(f);",
+                "match choice { true if false => { f = || b.len(); }, _ => { f = || c.len(); } }; let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "let _ = choice && match true { true => { f = || b.len(); return; }, false => false }; let _ = run(f);",
+                "let _ = choice && match true { true => { f = || b.len(); return; }, false => false }; let _ = spawn run(f);",
                 vec!["a"],
             ),
             (
-                "let _ = choice || match true { true => { f = || b.len(); return; }, false => false }; let _ = run(f);",
+                "let _ = choice || match true { true => { f = || b.len(); return; }, false => false }; let _ = spawn run(f);",
                 vec!["a"],
             ),
-            ("defer { f = || b.len(); } let _ = run(f);", vec!["a"]),
+            ("defer { f = || b.len(); } let _ = spawn run(f);", vec!["a"]),
             (
-                "if true { defer { f = || b.len(); } } let _ = run(f);",
+                "if true { defer { f = || b.len(); } } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "if true { defer { f = || b.len(); } let _ = run(f); } let _ = run(f);",
+                "if true { defer { f = || b.len(); } let _ = spawn run(f); } let _ = spawn run(f);",
                 vec!["a", "b"],
             ),
             (
-                "if true { defer { f = || b.len(); } f = || c.len(); let _ = run(f); } let _ = run(f);",
+                "if true { defer { f = || b.len(); } f = || c.len(); let _ = spawn run(f); } let _ = spawn run(f);",
                 vec!["c", "b"],
             ),
             (
-                "if true { defer { f = || b.len(); } defer { f = || c.len(); } } let _ = run(f);",
+                "if true { defer { f = || b.len(); } defer { f = || c.len(); } } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "if true { defer { if true { defer { f = || b.len(); } f = || c.len(); } } } let _ = run(f);",
+                "if true { defer { if true { defer { f = || b.len(); } f = || c.len(); } } } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "let mut g = f; if true { defer { f = g; } g = || b.len(); } let _ = run(f);",
+                "let mut g = f; if true { defer { f = g; } g = || b.len(); } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "if true { defer match choice { true => { f = || b.len(); }, false => { f = || b.len(); } } } let _ = run(f);",
+                "if true { defer match choice { true => { f = || b.len(); }, false => { f = || b.len(); } } } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "defer match choice { true => { f = || b.len(); }, false => { f = || c.len(); } } let _ = run(f);",
+                "defer match choice { true => { f = || b.len(); }, false => { f = || c.len(); } } let _ = spawn run(f);",
                 vec!["a"],
             ),
             (
-                "if choice { defer { f = || b.len(); } return; } let _ = run(f);",
+                "if choice { defer { f = || b.len(); } return; } let _ = spawn run(f);",
                 vec!["a"],
             ),
             (
-                "while choice { f = || b.len(); return; } let _ = run(f);",
+                "while choice { f = || b.len(); return; } let _ = spawn run(f);",
                 vec!["a"],
             ),
             (
-                "for i in 0..2 { f = || b.len(); return; } let _ = run(f);",
+                "for i in 0..2 { f = || b.len(); return; } let _ = spawn run(f);",
                 vec!["a"],
             ),
             (
-                "f = one; while true { if true { f = || b.len(); break; } else { f = one; } } let _ = run(f);",
+                "f = one; while true { if true { f = || b.len(); break; } else { f = one; } } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "f = one; for i in 0..2 { if true { f = || b.len(); break; } else { f = one; } } let _ = run(f);",
+                "f = one; for i in 0..2 { if true { f = || b.len(); break; } else { f = one; } } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "while true { f = || b.len(); break; f = || c.len(); } let _ = run(f);",
+                "while true { f = || b.len(); break; f = || c.len(); } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "f = one; while choice { f = || b.len(); continue; f = || c.len(); } let _ = run(f);",
+                "f = one; while choice { f = || b.len(); continue; f = || c.len(); } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "f = one; for i in 0..2 { f = || b.len(); continue; f = || c.len(); } let _ = run(f);",
+                "f = one; for i in 0..2 { f = || b.len(); continue; f = || c.len(); } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "f = one; while choice { if choice { f = || b.len(); return; } else { f = || c.len(); continue; } } let _ = run(f);",
+                "f = one; while choice { if choice { f = || b.len(); return; } else { f = || c.len(); continue; } } let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "f = one; for i in 0..2 { if choice { f = || b.len(); return; } else { f = || c.len(); continue; } } let _ = run(f);",
+                "f = one; for i in 0..2 { if choice { f = || b.len(); return; } else { f = || c.len(); continue; } } let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "f = one; while true { if choice { f = || b.len(); continue; } break; } let _ = run(f);",
+                "f = one; while true { if choice { f = || b.len(); continue; } break; } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "f = one; while choice { let _ = run(f); f = || b.len(); continue; }",
+                "f = one; while choice { let _ = spawn run(f); f = || b.len(); continue; }",
                 vec!["b"],
             ),
             (
-                "f = one; for i in 0..2 { let _ = run(f); f = || b.len(); continue; }",
+                "f = one; for i in 0..2 { let _ = spawn run(f); f = || b.len(); continue; }",
                 vec!["b"],
             ),
             (
-                "while true { defer { f = || b.len(); } break; } let _ = run(f);",
+                "while true { defer { f = || b.len(); } break; } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "f = one; while choice { defer { f = || b.len(); } continue; } let _ = run(f);",
+                "f = one; while choice { defer { f = || b.len(); } continue; } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "f = one; for i in 0..2 { defer { f = || b.len(); } continue; } let _ = run(f);",
+                "f = one; for i in 0..2 { defer { f = || b.len(); } continue; } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "while choice { defer { f = || b.len(); } return; } let _ = run(f);",
+                "while choice { defer { f = || b.len(); } return; } let _ = spawn run(f);",
                 vec!["a"],
             ),
             (
-                "while true { defer { f = || b.len(); } if choice { break; } defer { f = || c.len(); } break; } let _ = run(f);",
+                "while true { defer { f = || b.len(); } if choice { break; } defer { f = || c.len(); } break; } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "while true { if choice { f = || b.len(); break; } defer { f = || c.len(); } break; } let _ = run(f);",
+                "while true { if choice { f = || b.len(); break; } defer { f = || c.len(); } break; } let _ = spawn run(f);",
                 vec!["bc"],
             ),
             (
-                "while true { while true { f = || b.len(); break; } f = || c.len(); break; } let _ = run(f);",
+                "while true { while true { f = || b.len(); break; } f = || c.len(); break; } let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "while true { while choice { f = || b.len(); continue; } f = || c.len(); break; } let _ = run(f);",
+                "while true { while choice { f = || b.len(); continue; } f = || c.len(); break; } let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "f = one; while choice { while choice { f = || b.len(); return; } f = || c.len(); break; } let _ = run(f);",
+                "f = one; while choice { while choice { f = || b.len(); return; } f = || c.len(); break; } let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "while true { match choice { true => { f = || b.len(); break; }, false => { f = || c.len(); return; } }; } let _ = run(f);",
+                "while true { match choice { true => { f = || b.len(); break; }, false => { f = || c.len(); return; } }; } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "f = one; while choice { select { channel.recv() => { f = || b.len(); break; } default => { f = || c.len(); return; } } } let _ = run(f);",
+                "f = one; while choice { select { channel.recv() => { f = || b.len(); break; } default => { f = || c.len(); return; } } } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "if true { let saved = f; defer { f = || b.len(); } let _ = run(saved); } let _ = run(f);",
+                "if true { let saved = f; defer { f = || b.len(); } let _ = spawn run(saved); } let _ = spawn run(f);",
                 vec!["a", "b"],
             ),
             (
-                "let g = || { let a = [1]; let b = [2]; let mut f = || a.len(); defer { f = || b.len(); } let _ = run(f); }; g();",
+                "let g = || { let a = [1]; let b = [2]; let mut f = || a.len(); defer { f = || b.len(); } let _ = spawn run(f); }; g();",
                 vec!["a"],
             ),
             (
-                "let g = || { let a = [1]; let b = [2]; let mut f = || a.len(); f = one; while true { f = || b.len(); break; } let _ = run(f); }; g();",
+                "let g = || { let a = [1]; let b = [2]; let mut f = || a.len(); f = one; while true { f = || b.len(); break; } let _ = spawn run(f); }; g();",
                 vec!["b"],
             ),
         ] {
@@ -617,23 +620,23 @@ fn one() -> i64 { return 1; }
     #[test]
     fn shareable_captures_cross_async_and_channel_boundaries() {
         for body in [
-            "let n = 4; let _ = run(|| n);",
-            "let n = 4; let f = || n; let _ = run(f);",
-            "let s = \"hello\"; let _ = run(|| s.len());",
-            "let a = [1, 2].freeze(); let _ = run(|| a.len());",
-            "let a = AtomicI64::new(4); let _ = run(|| a.load());",
-            "let v = new Value(4); let _ = run(|| v.n);",
-            "let f = one; let _ = run(|| f());",
-            "let n = 4; let f = || n; let g = || f(); let _ = run(g);",
-            "let n = 4; let f: fn() -> i64 = || n; let _ = run(f);",
-            "let n = 4; let h = new Holder(|| n); let _ = run(h.f);",
-            "let n = 4; let h = new SharedHolder(|| n); let _ = run(h.f);",
+            "let n = 4; let _ = spawn run(|| n);",
+            "let n = 4; let f = || n; let _ = spawn run(f);",
+            "let s = \"hello\"; let _ = spawn run(|| s.len());",
+            "let a = [1, 2].freeze(); let _ = spawn run(|| a.len());",
+            "let a = AtomicI64::new(4); let _ = spawn run(|| a.load());",
+            "let v = new Value(4); let _ = spawn run(|| v.n);",
+            "let f = one; let _ = spawn run(|| f());",
+            "let n = 4; let f = || n; let g = || f(); let _ = spawn run(g);",
+            "let n = 4; let f: fn() -> i64 = || n; let _ = spawn run(f);",
+            "let n = 4; let h = new Holder(|| n); let _ = spawn run(h.f);",
+            "let n = 4; let h = new SharedHolder(|| n); let _ = spawn run(h.f);",
             "let n = 4; let c = Channel<fn() -> i64>::new(); c.send(|| n);",
             "let n = 4; let c = Channel<fn() -> i64>::new(); let f = || n; c.send(f);",
             "let a = [1].freeze(); let c = Channel<fn() -> i64>::new(); c.send(|| a.len());",
             "let n = 4; let c = Channel<fn() -> i64>::new(); select { c.send(|| n) => {} }",
-            "let n = 4; let c = Channel<fn() -> i64>::new(); c.send(|| n); let f = c.recv(); let _ = run(f);",
-            "let n = 4; let f = if true { || n } else { one }; let _ = run(f);",
+            "let n = 4; let c = Channel<fn() -> i64>::new(); c.send(|| n); let f = c.recv(); let _ = spawn run(f);",
+            "let n = 4; let f = if true { || n } else { one }; let _ = spawn run(f);",
         ] {
             let errors = check(body);
             assert!(errors.is_empty(), "{body}: {errors:?}");
@@ -644,36 +647,36 @@ fn one() -> i64 { return 1; }
     fn rejected_captures_name_the_origin_through_aliases() {
         for (body, name) in [
             (
-                "let mut n = 0; let _ = run(|| { n = n + 1; return n; });",
+                "let mut n = 0; let _ = spawn run(|| { n = n + 1; return n; });",
                 "n",
             ),
             (
-                "let mut n = 0; let f = || { n = n + 1; return n; }; let _ = run(f);",
+                "let mut n = 0; let f = || { n = n + 1; return n; }; let _ = spawn run(f);",
                 "n",
             ),
             (
-                "let mut n = 0; let f = || n; let write = || { n = n + 1; }; let _ = run(f); write();",
+                "let mut n = 0; let f = || n; let write = || { n = n + 1; }; let _ = spawn run(f); write();",
                 "n",
             ),
             (
-                "let mut n = 0; let write = || { n = n + 1; }; let f = || n; let _ = run(f); write();",
+                "let mut n = 0; let write = || { n = n + 1; }; let f = || n; let _ = spawn run(f); write();",
                 "n",
             ),
-            ("let a = [1]; let _ = run(|| a.len());", "a"),
+            ("let a = [1]; let _ = spawn run(|| a.len());", "a"),
             (
-                "let a = [1]; let f = || a.len(); let g = f; let _ = run(g);",
+                "let a = [1]; let f = || a.len(); let g = f; let _ = spawn run(g);",
                 "a",
             ),
             (
-                "let a = [1]; let f = || a.len(); let g = || f(); let _ = run(g);",
+                "let a = [1]; let f = || a.len(); let g = || f(); let _ = spawn run(g);",
                 "a",
             ),
             (
-                "let a = [1]; let f = if true { || a.len() } else { one }; let _ = run(f);",
+                "let a = [1]; let f = if true { || a.len() } else { one }; let _ = spawn run(f);",
                 "a",
             ),
             (
-                "let a = [1]; let f = match true { true => || a.len(), false => one }; let _ = run(f);",
+                "let a = [1]; let f = match true { true => || a.len(), false => one }; let _ = spawn run(f);",
                 "a",
             ),
             (
@@ -728,10 +731,10 @@ fn one() -> i64 { return 1; }
     #[test]
     fn function_slots_do_not_erase_task_local_state() {
         for body in [
-            "let a = [1]; let f = identity(|| a.len()); let _ = run(f);",
-            "let a = [1]; let f = make(a); let _ = run(f);",
-            "let a = [1]; let h = new Holder(|| a.len()); let _ = run(h.f);",
-            "let a = [1]; let h = new Holder(one); h.f = || a.len(); let _ = run(h.f);",
+            "let a = [1]; let f = identity(|| a.len()); let _ = spawn run(f);",
+            "let a = [1]; let f = make(a); let _ = spawn run(f);",
+            "let a = [1]; let h = new Holder(|| a.len()); let _ = spawn run(h.f);",
+            "let a = [1]; let h = new Holder(one); h.f = || a.len(); let _ = spawn run(h.f);",
             "let a = [1]; let c = Channel<fn() -> i64>::new(); c.send(identity(|| a.len()));",
             "let a = [1]; let c = Channel<fn() -> i64>::new(); c.send(make(a));",
             "let a = [1]; let h = new Holder(|| a.len()); let c = Channel<fn() -> i64>::new(); c.send(h.f);",
@@ -749,7 +752,7 @@ fn one() -> i64 { return 1; }
     #[test]
     fn reassignment_replaces_capture_provenance_before_transfer() {
         for transfer in [
-            "let _ = run(f);",
+            "let _ = spawn run(f);",
             "channel.send(f);",
             "select { channel.send(f) => {} }",
         ] {
@@ -784,79 +787,91 @@ fn one() -> i64 { return 1; }
         // In particular, no overwritten initializer can survive a definite
         // assignment or an exhaustive set of overwriting alternatives.
         for (body, expected) in [
-            ("f = || b.len(); f = || c.len(); let _ = run(f);", vec!["c"]),
             (
-                "let saved = f; f = || b.len(); let _ = run(saved); let _ = run(f);",
+                "f = || b.len(); f = || c.len(); let _ = spawn run(f);",
+                vec!["c"],
+            ),
+            (
+                "let saved = f; f = || b.len(); let _ = spawn run(saved); let _ = spawn run(f);",
                 vec!["a", "b"],
             ),
-            ("f = || b.len(); f = f; let _ = run(f);", vec!["b"]),
+            ("f = || b.len(); f = f; let _ = spawn run(f);", vec!["b"]),
             (
-                "f = || b.len(); let g = f; f = g; let _ = run(f);",
+                "f = || b.len(); let g = f; f = g; let _ = spawn run(f);",
                 vec!["b"],
             ),
-            ("f = || b.len(); let g = || f(); let _ = run(g);", vec!["f"]),
             (
-                "if choice { f = || b.len(); } else { f = || c.len(); } let _ = run(f);",
+                "f = || b.len(); let g = || f(); let _ = spawn run(g);",
+                vec!["f"],
+            ),
+            (
+                "if choice { f = || b.len(); } else { f = || c.len(); } let _ = spawn run(f);",
                 vec!["bc"],
             ),
             (
-                "if choice { f = || b.len(); } else { let _ = run(f); }",
+                "if choice { f = || b.len(); } else { let _ = spawn run(f); }",
                 vec!["a"],
             ),
             (
-                "if choice { f = || b.len(); } else { f = one; } let _ = run(f);",
+                "if choice { f = || b.len(); } else { f = one; } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "if choice { f = one; } else { f = || b.len(); } let _ = run(f);",
+                "if choice { f = one; } else { f = || b.len(); } let _ = spawn run(f);",
                 vec!["b"],
             ),
-            ("if choice { f = || b.len(); } let _ = run(f);", vec!["ab"]),
-            ("if choice { f = one; } let _ = run(f);", vec!["a"]),
             (
-                "if choice { f = || b.len(); return; } else { f = || c.len(); } let _ = run(f);",
+                "if choice { f = || b.len(); } let _ = spawn run(f);",
+                vec!["ab"],
+            ),
+            ("if choice { f = one; } let _ = spawn run(f);", vec!["a"]),
+            (
+                "if choice { f = || b.len(); return; } else { f = || c.len(); } let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "if choice { f = || b.len(); } else { f = || c.len(); return; } let _ = run(f);",
+                "if choice { f = || b.len(); } else { f = || c.len(); return; } let _ = spawn run(f);",
                 vec!["b"],
             ),
             (
-                "if choice { if choice { f = || b.len(); } else { f = || c.len(); } } else { f = || b.len(); } let _ = run(f);",
+                "if choice { if choice { f = || b.len(); } else { f = || c.len(); } } else { f = || b.len(); } let _ = spawn run(f);",
                 vec!["bc"],
             ),
             (
-                "if choice { f = || b.len(); } else { f = || c.len(); } f = || a.len(); let _ = run(f);",
+                "if choice { f = || b.len(); } else { f = || c.len(); } f = || a.len(); let _ = spawn run(f);",
                 vec!["a"],
             ),
             (
-                "match choice { true => { f = || b.len(); }, false => { f = || c.len(); } }; let _ = run(f);",
+                "match choice { true => { f = || b.len(); }, false => { f = || c.len(); } }; let _ = spawn run(f);",
                 vec!["bc"],
             ),
             (
-                "match choice { true => { f = || b.len(); }, false => { let _ = run(f); } };",
+                "match choice { true => { f = || b.len(); }, false => { let _ = spawn run(f); } };",
                 vec!["a"],
             ),
             (
-                "match choice { true => { f = || b.len(); return; }, false => { f = || c.len(); } }; let _ = run(f);",
+                "match choice { true => { f = || b.len(); return; }, false => { f = || c.len(); } }; let _ = spawn run(f);",
                 vec!["c"],
             ),
             (
-                "select { channel.recv() => { f = || b.len(); } default => { f = || c.len(); } } let _ = run(f);",
+                "select { channel.recv() => { f = || b.len(); } default => { f = || c.len(); } } let _ = spawn run(f);",
                 vec!["bc"],
             ),
             (
-                "select { channel.recv() => { f = || b.len(); } default => { let _ = run(f); } }",
+                "select { channel.recv() => { f = || b.len(); } default => { let _ = spawn run(f); } }",
                 vec!["a"],
             ),
-            ("while choice { f = one; } let _ = run(f);", vec!["a"]),
-            ("for i in 0..2 { f = one; } let _ = run(f);", vec!["a"]),
+            ("while choice { f = one; } let _ = spawn run(f);", vec!["a"]),
             (
-                "let writer = || { f = || b.len(); }; let _ = run(f);",
+                "for i in 0..2 { f = one; } let _ = spawn run(f);",
                 vec!["a"],
             ),
             (
-                "if choice { let f = || b.len(); let _ = run(f); } let _ = run(f);",
+                "let writer = || { f = || b.len(); }; let _ = spawn run(f);",
+                vec!["a"],
+            ),
+            (
+                "if choice { let f = || b.len(); let _ = spawn run(f); } let _ = spawn run(f);",
                 vec!["b", "a"],
             ),
         ] {
@@ -907,7 +922,7 @@ fn one() -> i64 { return 1; }
             "new Holder(|| b.len()).f",
         ] {
             let body = format!(
-                "let a = [1]; let b = [2]; let mut f = || a.len(); f = {value}; let _ = run(f);"
+                "let a = [1]; let b = [2]; let mut f = || a.len(); f = {value}; let _ = spawn run(f);"
             );
             let errors = check(&body);
             let error = errors
@@ -941,7 +956,7 @@ fn one() -> i64 { return 1; }
                 for index in 0..arms {
                     body.push_str(&format!("{index} => {{ f = op{index}; }},"));
                 }
-                body.push_str("_ => { f = op0; } }; let _ = run(f);");
+                body.push_str("_ => { f = op0; } }; let _ = spawn run(f);");
                 FLOW_DIFFS.with(|n| n.set(0));
                 let errors = check(&body);
                 let diffs = FLOW_DIFFS.with(|n| n.get());
@@ -975,7 +990,7 @@ fn one() -> i64 { return 1; }
                     "{index} => {{ op{index} = || b.len(); let local{index} = || b.len(); }},"
                 ));
             }
-            body.push_str("_ => {} }; let _ = run(op0);");
+            body.push_str("_ => {} }; let _ = spawn run(op0);");
             FLOW_DIFFS.with(|n| n.set(0));
             let errors = check(&body);
             let diffs = FLOW_DIFFS.with(|n| n.get());
@@ -1024,7 +1039,7 @@ fn one() -> i64 { return 1; }
                     nested = format!("while choice {{ defer {{ {nested} }} }}");
                 }
                 let body = format!(
-                    "let a = [1]; let b = [2]; let mut f = || a.len(); let g = || b.len(); let choice = true; while choice {{ defer {{ {nested} }} if choice {{ return; }} if choice {{ break; }} if choice {{ continue; }} }} let _ = run(f);"
+                    "let a = [1]; let b = [2]; let mut f = || a.len(); let g = || b.len(); let choice = true; while choice {{ defer {{ {nested} }} if choice {{ return; }} if choice {{ break; }} if choice {{ continue; }} }} let _ = spawn run(f);"
                 );
                 FLOW_STEPS.with(|n| n.set(0));
                 FLOW_NODES.with(|n| n.set(0));
@@ -1062,7 +1077,7 @@ fn one() -> i64 { return 1; }
             for _ in 0..exits {
                 body.push_str("if choice { return; }");
             }
-            body.push_str("} let _ = run(f);");
+            body.push_str("} let _ = spawn run(f);");
             FLOW_STEPS.with(|n| n.set(0));
             FLOW_NODES.with(|n| n.set(0));
             let errors = check(&body);
@@ -1097,7 +1112,7 @@ fn one() -> i64 { return 1; }
                         )
                     });
                 }
-                source.push_str(&format!("let _ = run(op{count});"));
+                source.push_str(&format!("let _ = spawn run(op{count});"));
                 CAUSE_COPIES.with(|n| n.set(0));
                 let errors = check(&source);
                 let copies = CAUSE_COPIES.with(|n| n.get());

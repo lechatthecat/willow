@@ -844,7 +844,9 @@ impl TypeChecker {
                         && self
                             .symbols
                             .dispatch_may_start_task(&class_name, method_name));
-                self.check_async_call_captures(&mi.param_infos, args, retains);
+                let direct = self.is_direct_await(call.id, mi.is_async);
+                self.check_async_call_captures(&mi.param_infos, args, retains, direct);
+                self.note_async_call(call.id, mi.is_async);
                 method_call_return_type(&mi)
             }
         }
@@ -965,7 +967,8 @@ impl TypeChecker {
             && self
                 .symbols
                 .dispatch_may_start_task(&iface.name, method_name);
-        self.check_async_call_captures(&m.param_infos, args, retains);
+        // A synchronous interface method returning a task: never a direct await.
+        self.check_async_call_captures(&m.param_infos, args, retains, false);
         m.return_type.clone()
     }
 
@@ -1668,7 +1671,9 @@ impl TypeChecker {
             );
         }
         self.check_call_args_against_param_infos(&fi.param_infos, args, call.context.checked);
-        self.check_async_call_captures(&fi.param_infos, args, fi.is_async);
+        let direct = self.is_direct_await(call.id, fi.is_async);
+        self.check_async_call_captures(&fi.param_infos, args, fi.is_async, direct);
+        self.note_async_call(call.id, fi.is_async);
         self.record_sending_call(call.id, &fi, args);
         // A module-qualified call to an async fn yields `Task<T>`,
         // just like a local async call — without this the call site
@@ -1753,7 +1758,9 @@ impl TypeChecker {
             );
         }
         self.check_call_args_against_param_infos(&mi.param_infos, args, call.context.checked);
-        self.check_async_call_captures(&mi.param_infos, args, mi.is_async);
+        let direct = self.is_direct_await(call.id, mi.is_async);
+        self.check_async_call_captures(&mi.param_infos, args, mi.is_async, direct);
+        self.note_async_call(call.id, mi.is_async);
         method_call_return_type(&mi)
     }
 
@@ -2122,7 +2129,7 @@ impl TypeChecker {
                 self.push(Diagnostic::new(Severity::Error, ErrorCode::E1012,
                     format!("`{class_name}::{field}` is an async function and cannot be used as a function value"))
                     .with_label(Label::primary(span, "named here as a value"))
-                    .with_help("wrap the call in a lambda instead"));
+                    .with_help(format!("wrap the call in a lambda that starts it: `|...| spawn {class_name}::{field}(...)`")));
                 Type::Generic("Task".into(), vec![info.return_type])
             } else {
                 info.return_type
@@ -2369,7 +2376,7 @@ mod package_registration_scaling;
 /// How to call a callable field `receiver.name(args)`: bind the field to a
 /// local first. Uses the written receiver and arguments when they are short.
 fn callable_field_help(receiver: &Expr, name: &str, args: &[CallArg]) -> String {
-    let Some(object) = super::expr_text::simple_expr_text(receiver) else {
+    let Some(object) = super::expr_text::simple_receiver_text(receiver) else {
         return format!(
             "`{name}` is a callable field; bind it to a local variable first: `let callback = receiver.{name}; callback(...)` (replace `receiver` with the object expression)"
         );
@@ -2420,7 +2427,7 @@ fn primitive_function_help(
         _ => return None,
     };
     let call_args = || {
-        let object = super::expr_text::simple_expr_text(receiver)?;
+        let object = super::expr_text::simple_receiver_text(receiver)?;
         let rest = super::expr_text::simple_args_text(args)?;
         Some(if rest.is_empty() {
             object

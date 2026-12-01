@@ -775,7 +775,10 @@ impl TypeChecker {
             // The deferred `await` itself is the reported mistake; checking it
             // would add an unrelated "await outside async" error.
             DeferBody::Expr(Expr::Await(awaited)) => {
+                // Still an awaited operand: no "neither spawned nor awaited".
+                let outer = self.local.awaited_operand.replace(awaited.expr.id());
                 self.check_expr(&awaited.expr);
+                self.local.awaited_operand = outer;
             }
             DeferBody::Expr(expr) => {
                 self.check_expr(expr);
@@ -1068,9 +1071,12 @@ impl TypeChecker {
         // `finish()` joins it; its returned handle is optional.
         let scope_owned = matches!(&s.expr, Expr::MethodCall(call)
             if self.builtin_calls.get(&call.id) == Some(&Intrinsic::ScopeAdd));
+        // `spawn f();` is the explicit way to detach a task.
+        let detached = s.expr.spawn_keyword().is_some();
         if !self.template_precheck
             && self.error_generation == errors_before
             && !scope_owned
+            && !detached
             && (is_task_handle_type(&ty) || builtin_types::is(&ty, B::TaskResult))
         {
             self.push(

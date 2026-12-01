@@ -367,8 +367,8 @@ async fn bump(c: AtomicI64, times: i64) -> i64 {
 }
 async fn main() {
     let c = AtomicI64::new(0);
-    let a = bump(c, 20);
-    let b = bump(c, 30);
+    let a = spawn bump(c, 20);
+    let b = spawn bump(c, 30);
     await a;
     await b;
     println(c.load());
@@ -394,7 +394,7 @@ async fn worker(done: AtomicBool) -> i64 {
 async fn main() {
     let done = AtomicBool::new(false);
     println(done.load());
-    let t = worker(done);
+    let t = spawn worker(done);
     await t;
     println(done.load());
 }
@@ -445,9 +445,9 @@ async fn tick(c: AtomicI64) -> i64 {
 }
 async fn main() {
     let c = AtomicI64::new(0);
-    let a = tick(c);
-    let b = tick(c);
-    let d = tick(c);
+    let a = spawn tick(c);
+    let b = spawn tick(c);
+    let d = spawn tick(c);
     await a;
     await b;
     await d;

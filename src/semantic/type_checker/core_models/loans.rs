@@ -232,7 +232,9 @@ fn call(variable: usize, nested_c: bool, sending: bool) -> String {
         (true, false) => "consume",
         (true, true) => "consumen",
     };
-    format!("{name}({})", NAMES[variable])
+    // The async editors start a task; the `@sending` consumers are plain calls.
+    let start = if sending { "" } else { "spawn " };
+    format!("{start}{name}({})", NAMES[variable])
 }
 
 fn rejected(source: &str) -> bool {
@@ -517,7 +519,7 @@ fn core_model_exclusive_loan_trace_differential() {
                 let mut conflict = false;
                 for point in 0..=4 {
                     if point == start {
-                        source.push_str("let t = edit(a);");
+                        source.push_str("let t = spawn edit(a);");
                         child_owns = true;
                     }
                     if point == join {

@@ -147,7 +147,7 @@ fn rsm_05_select_recv_arm_flushes_lexical_defer() {
 async fn feed(channel: Channel<i64>, selecting: i64) { while !test_task_parked(selecting) { await yield(); } channel.send(7); }
 async fn main() {
     let channel = Channel<i64>::new();
-    let feeder = feed(channel, test_current_task());
+    let feeder = spawn feed(channel, test_current_task());
     select {
         let value = channel.recv() => {
             defer println("recv-defer");
@@ -211,7 +211,7 @@ fn rsm_08_select_task_arm_flushes_lexical_defer() {
         r#"
 async fn value(selecting: i64) -> i64 { while !test_task_parked(selecting) { await yield(); } return 9; }
 async fn main() {
-    let task = value(test_current_task());
+    let task = spawn value(test_current_task());
     select {
         let result = await task => {
             defer println("task-defer");
@@ -279,7 +279,7 @@ async fn feed(channel: Channel<String>, selecting: i64) {
 }
 async fn main() {
     let channel = Channel<String>::new();
-    let feeder = feed(channel, test_current_task());
+    let feeder = spawn feed(channel, test_current_task());
     select {
         let value = channel.recv() => {
             defer println(value);
@@ -314,7 +314,7 @@ async fn selected(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = selected(ready);
+    let task = spawn selected(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -346,7 +346,7 @@ async fn selected(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = selected(ready);
+    let task = spawn selected(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -437,7 +437,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -489,7 +489,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -726,7 +726,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -767,14 +767,14 @@ async fn worker(tag: i64) -> i64 {
     return tag;
 }
 async fn main() {
-    let a = worker(1);
-    let b = worker(2);
-    let c = worker(3);
-    let d = worker(4);
-    let e = worker(5);
-    let f = worker(6);
-    let g = worker(7);
-    let h = worker(8);
+    let a = spawn worker(1);
+    let b = spawn worker(2);
+    let c = spawn worker(3);
+    let d = spawn worker(4);
+    let e = spawn worker(5);
+    let f = spawn worker(6);
+    let g = spawn worker(7);
+    let h = spawn worker(8);
     println(await a + await b + await c + await d + await e + await f + await g + await h);
 }
 "#;
@@ -851,8 +851,8 @@ async fn choose(channel: Channel<String>, ready: Channel<i64>) {
 async fn main() {
     let channel = Channel<String>::new();
     let ready = Channel<i64>::new();
-    let producer = feed(channel, ready);
-    let consumer = choose(channel, ready);
+    let producer = spawn feed(channel, ready);
+    let consumer = spawn choose(channel, ready);
     await consumer;
     await producer;
 }
@@ -1176,7 +1176,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1207,7 +1207,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1270,7 +1270,7 @@ fn rsm_60_select_task_string_binding_survives_gc_stress() {
         r#"
 async fn value(selecting: i64) -> String { while !test_task_parked(selecting) { await yield(); } return "task" + "-value"; }
 async fn main() {
-    let task = value(test_current_task());
+    let task = spawn value(test_current_task());
     select {
         let result = await task => {
             defer println(result);
@@ -1406,7 +1406,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1437,7 +1437,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1471,7 +1471,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1714,7 +1714,7 @@ async fn producer(channel: Channel<i64>, ready: Channel<i64>) {
 async fn main() {
     let channel = Channel<i64>::with_capacity(1);
     let ready = Channel<i64>::new();
-    let task = producer(channel, ready);
+    let task = spawn producer(channel, ready);
     let sending = ready.recv();
     while !test_task_parked(sending) { await yield(); }
     println(channel.recv());
@@ -1796,7 +1796,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1826,7 +1826,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1872,14 +1872,14 @@ async fn worker(tag: i64) -> i64 {
     return tag;
 }
 async fn main() {
-    let a = worker(1);
-    let b = worker(2);
-    let c = worker(3);
-    let d = worker(4);
-    let e = worker(5);
-    let f = worker(6);
-    let g = worker(7);
-    let h = worker(8);
+    let a = spawn worker(1);
+    let b = spawn worker(2);
+    let c = spawn worker(3);
+    let d = spawn worker(4);
+    let e = spawn worker(5);
+    let f = spawn worker(6);
+    let g = spawn worker(7);
+    let h = spawn worker(8);
     println(await a + await b + await c + await d + await e + await f + await g + await h);
 }
 "#;
@@ -1914,7 +1914,7 @@ async fn waiting(ready: Channel<i64>) {
 async fn main() {
     test_set_time(0);
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1943,7 +1943,7 @@ async fn waiting(ready: Channel<i64>, blocked: Channel<i64>) {
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
     let blocked = Channel<i64>::new();
-    let task = waiting(ready, blocked);
+    let task = spawn waiting(ready, blocked);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -1972,7 +1972,7 @@ async fn main() {
     let ready = Channel<i64>::with_capacity(2);
     let target = Channel<i64>::with_capacity(1);
     target.send(7);
-    let task = waiting(ready, target);
+    let task = spawn waiting(ready, target);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2005,7 +2005,7 @@ async fn waiting(ready: Channel<i64>, blocked: Channel<i64>) {
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
     let blocked = Channel<i64>::new();
-    let task = waiting(ready, blocked);
+    let task = spawn waiting(ready, blocked);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2039,7 +2039,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2070,7 +2070,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2103,7 +2103,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2130,7 +2130,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2162,7 +2162,7 @@ async fn waiting(ready: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     let result = task.result();
     println(ready.recv());
     let pending = ready.recv();
@@ -2190,7 +2190,7 @@ async fn waiting(ready: Channel<i64>, tag: i64) {
 }
 async fn cancel_one(tag: i64) {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready, tag);
+    let task = spawn waiting(ready, tag);
     let observed = ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2225,7 +2225,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2261,7 +2261,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2297,7 +2297,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2330,7 +2330,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }
@@ -2356,7 +2356,7 @@ async fn work() -> String {
     return "result" + "-value";
 }
 async fn main() {
-    match await work().result() {
+    match await (spawn work()).result() {
         Ok(value) => println(value),
         Err(_) => println("cancelled")
     }
@@ -2378,7 +2378,7 @@ async fn work(done: Channel<i64>) -> String {
 }
 async fn main() {
     let done = Channel<i64>::with_capacity(1);
-    let task = work(done);
+    let task = spawn work(done);
     let result = task.result();
     println(done.recv());
     await task;
@@ -2404,7 +2404,7 @@ async fn work() -> String {
     return "repeat" + "-value";
 }
 async fn main() {
-    let task = work();
+    let task = spawn work();
     match await task.result() {
         Ok(value) => println(value),
         Err(_) => println("cancelled")
@@ -2433,7 +2433,7 @@ async fn waiting(ready: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     let result = task.result();
     println(ready.recv());
     let pending = ready.recv();
@@ -2489,7 +2489,7 @@ async fn waiting(ready: Channel<i64>) {
 }
 async fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = waiting(ready);
+    let task = spawn waiting(ready);
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { await yield(); }

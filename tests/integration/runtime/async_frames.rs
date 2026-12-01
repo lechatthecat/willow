@@ -335,7 +335,7 @@ fn async_frame_18_task_local_traced_across_await() {
         r#"
 async fn other() -> i64 { return 7; }
 async fn f() -> i64 {
-    let fut = other();
+    let fut = spawn other();
     await sleep(1);
     return await fut;
 }
@@ -355,7 +355,7 @@ fn async_frame_19_join_handle_local_not_traced_across_await() {
         r#"
 async fn work() { println("worked"); }
 async fn f() {
-    let h = work();
+    let h = spawn work();
     await sleep(1);
     await h;
 }
@@ -376,7 +376,7 @@ fn async_frame_20_channel_local_not_traced_across_await() {
 async fn producer(ch: Channel<i64>) { ch.send(11); ch.close(); }
 async fn f() -> i64 {
     let ch = Channel<i64>::new();
-    let h = producer(ch);
+    let h = spawn producer(ch);
     await sleep(1);
     let v = ch.recv();
     await h;

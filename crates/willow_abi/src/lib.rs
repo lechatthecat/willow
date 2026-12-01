@@ -300,6 +300,11 @@ pub enum RuntimePollResult {
     Preempted = 3,
     Panicked = 4,
     BlockedSyscall = 5,
+    /// Same-task direct await: a nested frame entered its callee, which is
+    /// now the top of the task's nested frame stack. Only exchanged between
+    /// generated polls and the runtime's nested-frame driver; the scheduler
+    /// never observes it.
+    Call = 6,
 }
 
 impl RuntimePollResult {
@@ -327,6 +332,9 @@ pub mod frame_status {
     /// Runtime-only: the task finished before its handle escaped and handed
     /// its result over to the handle's holder unpublished.
     pub const RESULT_HANDED_OVER: i64 = 1 << 10;
+    /// Runtime-only: the frame was started by a direct `await` and runs
+    /// inside the awaiting task instead of as a scheduler task.
+    pub const NESTED: i64 = 1 << 11;
 }
 
 /// Status returned by scheduler-aware lock acquisition and polling.
@@ -943,6 +951,7 @@ mod tests {
         assert_eq!(GcStoreDestination::BlockingRwCell as i64, 13);
         assert_eq!(RuntimePollResult::Pending as i32, 0);
         assert_eq!(RuntimePollResult::BlockedSyscall as i32, 5);
+        assert_eq!(RuntimePollResult::Call as i32, 6);
         assert_eq!(FrameTerminalStatus::Cancelled as i64, 2);
         assert_eq!(frame_status::CANCEL_REQUESTED, 1 << 8);
         assert_eq!(LockAcquireStatus::Cancelled as i32, -3);

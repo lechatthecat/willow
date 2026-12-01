@@ -42,10 +42,10 @@ async fn main() {
     println(await observe(settings));
 
     let counter = RwLock::new(0);
-    let a = add_many(counter, 250);
-    let b = add_many(counter, 250);
-    let c = add_many(counter, 250);
-    let d = add_many(counter, 250);
+    let a = spawn add_many(counter, 250);
+    let b = spawn add_many(counter, 250);
+    let c = spawn add_many(counter, 250);
+    let d = spawn add_many(counter, 250);
     await a;
     await b;
     await c;

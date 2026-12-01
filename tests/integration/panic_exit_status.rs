@@ -81,7 +81,7 @@ fn unhandled_panics_exit_with_the_panic_status() {
         ),
         (
             "spawned task awaited later",
-            "async fn work(n: i64) -> i64 { if n == 2 { panic(\"late\"); } return n; }\nasync fn main() { let t = work(2); println(\"spawned\"); println(await t); }",
+            "async fn work(n: i64) -> i64 { if n == 2 { panic(\"late\"); } return n; }\nasync fn main() { let t = spawn work(2); println(\"spawned\"); println(await t); }",
             "spawned\n",
             "runtime panic: late",
         ),

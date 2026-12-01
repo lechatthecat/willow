@@ -450,8 +450,8 @@ async fn main() {
     let l = RwLock::new(4);
     let first = AtomicBool::new(false);
     let second = AtomicBool::new(false);
-    let a = reader(l, first, second);
-    let b = reader(l, second, first);
+    let a = spawn reader(l, first, second);
+    let b = spawn reader(l, second, first);
     println(await a + await b);
 }
 "#;
@@ -482,10 +482,10 @@ async fn bump_many(m: Mutex<i64>, times: i64) {
 }
 async fn main() {
     let m = Mutex::new(0);
-    let t0 = bump_many(m, 200);
-    let t1 = bump_many(m, 200);
-    let t2 = bump_many(m, 200);
-    let t3 = bump_many(m, 200);
+    let t0 = spawn bump_many(m, 200);
+    let t1 = spawn bump_many(m, 200);
+    let t2 = spawn bump_many(m, 200);
+    let t3 = spawn bump_many(m, 200);
     await t0;
     await t1;
     await t2;
@@ -604,11 +604,11 @@ async fn main() {
     let m = Mutex::new(0);
     let entered = AtomicBool::new(false);
     let release = AtomicBool::new(false);
-    let held = holder(m, entered, release);
+    let held = spawn holder(m, entered, release);
     while !entered.load() {
         await yield();
     }
-    let parked = waiter(m);
+    let parked = spawn waiter(m);
     parked.cancel();
     release.store(true);
     await held;
@@ -669,11 +669,11 @@ async fn contender(m: Mutex<i64>) {
 async fn main() {
     let m = Mutex::new(0);
     let victim_entered = AtomicBool::new(false);
-    let stopped = victim(m, victim_entered);
+    let stopped = spawn victim(m, victim_entered);
     while !victim_entered.load() {
         await yield();
     }
-    let next = contender(m);
+    let next = spawn contender(m);
     stopped.cancel();
     match await stopped.result() {
         Ok(_) => println("unexpected completion"),

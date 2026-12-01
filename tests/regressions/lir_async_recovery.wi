@@ -161,7 +161,7 @@ async fn feed(ch: Channel<i64>) -> i64 {
 async fn piped(fail: bool) -> i64 {
     let mut seen = -1;
     let ch = Channel<i64>::new();
-    let producer = feed(ch);
+    let producer = spawn feed(ch);
     if true {
         defer match recover() {
             Some(info) => println("piped: " + info.message),
@@ -206,7 +206,7 @@ async fn main() {
     println(await piped(false));
     println(await piped(true));
 
-    let quiet = neighbour(3);
+    let quiet = spawn neighbour(3);
     println(await scalar(true));
     println(await quiet);
 

@@ -118,8 +118,8 @@ async fn main() {
     // would print whatever the scheduler happened to do, not a fact about the
     // program: nothing orders this statement against their `store`.
     println(done.load());             // false — nothing has stored yet
-    let a = tick(shared, 20, done);
-    let b = tick(shared, 30, done);
+    let a = spawn tick(shared, 20, done);
+    let b = spawn tick(shared, 30, done);
     await a;
     await b;
     println(shared.load());           // 50

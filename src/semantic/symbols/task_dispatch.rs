@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn task_dispatch_open_world_and_visibility_invalidation() {
         let mut symbols = symbols(
-            "interface Reading { fn read(self) -> Task<String>; } open class Base { pub open fn read(self) -> Task<String> { return value(); } } class Closed { pub fn read(self) -> Task<String> { return value(); } } async fn value() -> String { return \"v\"; }",
+            "interface Reading { fn read(self) -> Task<String>; } open class Base { pub open fn read(self) -> Task<String> { return spawn value(); } } class Closed { pub fn read(self) -> Task<String> { return spawn value(); } } async fn value() -> String { return \"v\"; }",
         );
         assert!(!symbols.dispatch_may_start_task("Reading", "read"));
         assert!(!symbols.dispatch_may_start_task("Base", "read"));
@@ -208,7 +208,7 @@ mod tests {
     fn task_dispatch_cache_scaling_and_snapshot_invalidation() {
         for n in [1, 8, 64, 128] {
             for fanout in [false, true] {
-                let mut source = "open class C0 { pub open fn read(self) -> Task<String> { return value(); } } async fn value() -> String { return \"v\"; }".to_string();
+                let mut source = "open class C0 { pub open fn read(self) -> Task<String> { return spawn value(); } } async fn value() -> String { return \"v\"; }".to_string();
                 for i in 1..n {
                     source.push_str(&format!(
                         "open class C{i} extends C{} {{}}",

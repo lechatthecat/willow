@@ -44,7 +44,7 @@ fn side() -> i64 {
 }
 
 fn main() {
-    let t = work();
+    let t = spawn work();
     select {
         t.join(side()) => { println(0); }
         default => { println(1); }
@@ -64,7 +64,7 @@ async fn work() -> i64 {
 }
 
 fn main() {
-    let t = work();
+    let t = spawn work();
     select {
         let v = t.join(7) => { println(v); }
         default => { println(1); }
@@ -122,7 +122,7 @@ async fn main() {
         let v = ch.recv() => { println(v); }
         default => { println(0); }
     }
-    let t = work();
+    let t = spawn work();
     select {
         let v = await t => { println(v); }
         sleep(60000) => { println(0); }
@@ -146,7 +146,7 @@ async fn slow() -> i64 {
 }
 
 async fn main() {
-    let t = slow();
+    let t = spawn slow();
     select {
         let v = await t => { println(v); }
         sleep(30) => { println("timeout"); }
@@ -170,7 +170,7 @@ async fn quick(owner: i64) -> i64 {
 }
 
 async fn main() {
-    let t = quick(test_current_task());
+    let t = spawn quick(test_current_task());
     select {
         let v = await t => { println(v); }
         sleep(60000) => { println("timeout"); }
@@ -195,8 +195,8 @@ async fn advance(owner: i64) {
 }
 async fn main() {
     test_set_time(0);
-    let t = slow();
-    let driver = advance(test_current_task());
+    let t = spawn slow();
+    let driver = spawn advance(test_current_task());
     select {
         let v = await t => { println(v); }
         sleep(3000) => { println("late"); }
@@ -263,7 +263,7 @@ async fn chatty(stop: AtomicBool, ticks: AtomicI64) -> i64 {
 async fn main() {
     let stop = AtomicBool::new(false);
     let ticks = AtomicI64::new(0);
-    let t = chatty(stop, ticks);
+    let t = spawn chatty(stop, ticks);
     while ticks.load() < 1 { await yield(); }
     select {
         let v = await t => { println(v); }
@@ -295,7 +295,7 @@ async fn main() {
     let calls = AtomicI64::new(0);
     let ch = Channel<String>::with_capacity(1);
     ch.send("first");
-    let d = drainer(ch, test_current_task());
+    let d = spawn drainer(ch, test_current_task());
     select {
         ch.send(value(calls)) => { println("sent"); }
     }
@@ -342,7 +342,7 @@ async fn work() -> String {
 }
 
 async fn main() {
-    let t = work();
+    let t = spawn work();
     select {
         let v = await t => {
             gc_collect();
@@ -371,7 +371,7 @@ async fn slow(owner: i64) -> String {
 
 async fn main() {
     select {
-        let v = await slow(test_current_task()) => { println(v); }
+        let v = await spawn slow(test_current_task()) => { println(v); }
         sleep(60000) => { println("timeout"); }
     }
 }
@@ -395,7 +395,7 @@ async fn work() -> String {
 }
 
 async fn main() {
-    let t = work();
+    let t = spawn work();
     select {
         let v = await t => {
             let mut i = 0;
@@ -427,7 +427,7 @@ async fn producer(ch: Channel<String>) -> String {
 
 async fn main() {
     let ch = Channel<String>::with_capacity(2);
-    let p = producer(ch);
+    let p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
         sleep(60000) => { println("timeout"); }
@@ -452,7 +452,7 @@ async fn target(ch: Channel<i64>, gate: Channel<i64>) -> i64 {
     return 7;
 }
 async fn watcher(ch: Channel<i64>, gate: Channel<i64>) -> i64 {
-    let t = target(ch, gate);
+    let t = spawn target(ch, gate);
     select {
         let v = await t => { return v; }
         sleep(60000) => { panic("select waiter timed out"); }
@@ -463,7 +463,7 @@ async fn main() {
     let ch = Channel<i64>::new();
     let gate = Channel<i64>::new();
     test_observe_next_task();
-    let w = watcher(ch, gate);
+    let w = spawn watcher(ch, gate);
     let id = test_observed_task();
     if id <= 0 { panic("watcher did not spawn"); }
     while !test_task_parked(id) { await yield(); }
@@ -697,7 +697,7 @@ async fn feed(ch: Channel<String>) -> i64 {
 
 fn make() -> Channel<String> {
     let ch = Channel<String>::with_capacity(2);
-    feed(ch);
+    spawn feed(ch);
     return ch;
 }
 
@@ -889,7 +889,7 @@ async fn drain(ch: Channel<String>, done: Channel<i64>) -> i64 {
 fn main() {
     let ch = Channel<String>::with_capacity(1);
     let done = Channel<i64>::with_capacity(1);
-    drain(ch, done);
+    spawn drain(ch, done);
     let mut i = 0;
     while i < 3 {
         ch.send("item" + "-x");
@@ -935,7 +935,7 @@ async fn feed(ch: Channel<String>) -> i64 {
 
 fn make() -> Channel<String> {
     let ch = Channel<String>::with_capacity(1);
-    feed(ch);
+    spawn feed(ch);
     return ch;
 }
 
@@ -975,7 +975,7 @@ async fn drain(ch: Channel<i64>, done: Channel<i64>) -> i64 {
 fn main() {
     let ch = Channel<i64>::with_capacity(1);
     let done = Channel<i64>::with_capacity(1);
-    drain(ch, done);
+    spawn drain(ch, done);
     let mut i = 1;
     while i < 5 {
         ch.send(i);
@@ -1025,7 +1025,7 @@ async fn drain(ch: Channel<Item>, done: Channel<i64>) -> i64 {
 fn main() {
     let ch = Channel<Item>::with_capacity(1);
     let done = Channel<i64>::with_capacity(1);
-    drain(ch, done);
+    spawn drain(ch, done);
     let mut i = 0;
     while i < 2 {
         ch.send(Item::new("boxed" + "-item"));

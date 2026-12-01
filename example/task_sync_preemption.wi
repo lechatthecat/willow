@@ -17,7 +17,7 @@ async fn worker(done: AtomicBool, started: AtomicBool) -> i64 {
 async fn main() {
     let done = AtomicBool::new(false);
     let started = AtomicBool::new(false);
-    let task = worker(done, started);
+    let task = spawn worker(done, started);
     while !started.load() { await yield(); }
     await sleep(1);
     done.store(true);

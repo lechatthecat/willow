@@ -184,7 +184,7 @@ fn streq_20_long_last_byte_differs() {
 #[test]
 fn brk_21_async_while_continue_before_await() {
     let (out, ok) = compile_and_run(
-        "async fn side() -> i64 { await sleep(5); return 7; }\nasync fn main() { let t = side(); let mut i = 0; let mut s = 0; while i < 500 { i = i + 1; if i % 2 == 0 { s = s + 1; continue; } await sleep(0); } println(s); println(await t); }",
+        "async fn side() -> i64 { await sleep(5); return 7; }\nasync fn main() { let t = spawn side(); let mut i = 0; let mut s = 0; while i < 500 { i = i + 1; if i % 2 == 0 { s = s + 1; continue; } await sleep(0); } println(s); println(await t); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "250\n7\n");

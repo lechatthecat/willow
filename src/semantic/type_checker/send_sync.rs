@@ -36,7 +36,7 @@ use super::*;
 
 const REASSIGNED_FIELD_HELP: &str = "assign the field only in `init`, use an atomic (`AtomicI64`/`AtomicBool`) field, or share the object through `Mutex<T>`";
 
-const ASYNC_CAPTURE_SHARING_NOTE: &str = "async calls share reference arguments with another task, even when immediately awaited; suspending the caller does not prove exclusive access to the referenced value";
+const ASYNC_CAPTURE_SHARING_NOTE: &str = "a spawned task shares reference arguments with the task that started it; both may run at the same time on different workers";
 
 /// Value (non-GC, by-copy) types: scalars and the unit-like types. Everything
 /// else (String, Array, Map, classes, enums, Channel, Mutex, Task, …) is a
@@ -1002,14 +1002,14 @@ mod tests {
     #[test]
     fn resolved_async_call_forms_enforce_the_same_capture_rules() {
         for (declaration, call) in [
-            ("async fn take(value: Payload) {}", "take(value)"),
+            ("async fn take(value: Payload) {}", "spawn take(value)"),
             (
                 "class Receiver { pub async fn take(self, value: Payload) {} }",
-                "new Receiver().take(value)",
+                "spawn new Receiver().take(value)",
             ),
             (
                 "class Receiver { pub static async fn take(value: Payload) {} }",
-                "Receiver::take(value)",
+                "spawn Receiver::take(value)",
             ),
         ] {
             for (field_type, rejected) in [
@@ -1047,7 +1047,7 @@ mod tests {
     #[test]
     fn immediate_await_explanation_scales_per_failing_argument() {
         for calls in [16, 64, 256] {
-            let body = "await take(value);".repeat(calls);
+            let body = "await spawn take(value);".repeat(calls);
             let source = format!(
                 "import std::collections::Array; async fn take(value: Array<i64>) {{}} async fn invoke(value: Array<i64>) {{ {body} }} fn main() {{}}"
             );
@@ -1073,7 +1073,11 @@ mod tests {
 
     #[test]
     fn immediately_awaited_captures_explain_sharing_and_preserve_remedies() {
-        // 3 call forms x 8 types x 3 wait styles = 72 explicit perspectives.
+        // 3 call forms x 8 types x 4 wait styles = 96 explicit perspectives.
+        // "bare" is a direct `await f(value)` without `spawn`. The callee runs
+        // in the current task, so it reports exactly what the same call of a
+        // synchronous callee reports: no capture check, only the ordinary
+        // ownership rules of the caller's own parameter.
         for form in 0..3 {
             for (ty, code, help) in [
                 ("Array<i64>", Some(ErrorCode::E2402), "FrozenArray"),
@@ -1085,36 +1089,75 @@ mod tests {
                 ("Mutex<Sheet>", None, ""),
                 ("i64", None, ""),
             ] {
-                for wait in ["direct", "parenthesized", "later"] {
+                for wait in ["direct", "parenthesized", "later", "bare"] {
                     let (declaration, call) = match form {
-                        0 => (format!("async fn take(value: {ty}) {{}}"), "take(value)"),
+                        0 => (
+                            format!("async fn take(value: {ty}) {{}}"),
+                            "spawn take(value)",
+                        ),
                         1 => (
                             format!(
                                 "class Receiver {{ pub async fn take(self, value: {ty}) {{}} }}"
                             ),
-                            "new Receiver().take(value)",
+                            "spawn new Receiver().take(value)",
                         ),
                         _ => (
                             format!(
                                 "class Receiver {{ pub static async fn take(value: {ty}) {{}} }}"
                             ),
-                            "Receiver::take(value)",
+                            "spawn Receiver::take(value)",
                         ),
                     };
                     let body = match wait {
                         "direct" => format!("await {call};"),
                         "parenthesized" => format!("await ({call});"),
+                        "bare" => format!("await {};", call.trim_start_matches("spawn ")),
                         _ => format!("let task = {call}; await task;"),
                     };
                     let source = format!(
                         "import std::collections::Array; import std::collections::Map; interface Send {{}} class Sheet {{ pub cells: Map<i64, i64>; }} interface Moving extends Send {{}} {declaration} async fn invoke(value: {ty}) {{ {body} }} fn main() {{}}"
                     );
-                    let (program, errors) =
-                        Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
-                    assert!(errors.is_empty(), "{errors:?}");
-                    let mut c = TypeChecker::new();
-                    c.set_enforce_send_sync(true);
-                    c.check_program(&program);
+                    let check = |source: &str| {
+                        let (program, errors) =
+                            Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+                        assert!(errors.is_empty(), "{errors:?}");
+                        let mut c = TypeChecker::new();
+                        c.set_enforce_send_sync(true);
+                        c.check_program(&program);
+                        c
+                    };
+                    let c = check(&source);
+                    if wait == "bare" {
+                        let synchronous = source
+                            .replace("async fn take", "fn take")
+                            .replace(&body, &format!("{};", call.trim_start_matches("spawn ")));
+                        let codes = |c: &TypeChecker| {
+                            c.errors
+                                .iter()
+                                .filter(|d| d.severity == crate::diagnostics::Severity::Error)
+                                .map(|d| (d.code, d.primary_span()))
+                                .collect::<Vec<_>>()
+                        };
+                        let expected = check(&synchronous);
+                        // Never stricter than the plain call: a payload the
+                        // async callee may not retain is not even an escape,
+                        // anything else is checked like the plain call.
+                        let direct: Vec<_> = codes(&c).iter().map(|(code, _)| *code).collect();
+                        let plain: Vec<_> =
+                            codes(&expected).iter().map(|(code, _)| *code).collect();
+                        assert!(
+                            direct.is_empty() || direct == plain,
+                            "{source}: {direct:?} vs plain {plain:?}"
+                        );
+                        assert!(
+                            c.errors
+                                .iter()
+                                .all(|d| !d.notes.iter().any(|n| n.contains("spawned task"))),
+                            "{source}: {:?}",
+                            c.errors
+                        );
+                        continue;
+                    }
                     assert_eq!(
                         c.errors
                             .iter()
@@ -1130,8 +1173,10 @@ mod tests {
                         let span = d.primary_span().unwrap();
                         assert_eq!(&source[span.start..span.end], "value");
                         assert!(
-                            d.notes.iter().any(|n| n.contains("immediately awaited")
-                                && n.contains("exclusive access")),
+                            d.notes
+                                .iter()
+                                .any(|n| n.contains("spawned task")
+                                    || n.contains("exclusive access")),
                             "{d:?}"
                         );
                         assert!(d.helps.iter().any(|h| h.contains(help)), "{d:?}");
@@ -1161,14 +1206,17 @@ mod tests {
             ] {
                 let signature = format!("ok: i64, bad: {ty}");
                 let (declaration, call) = match form {
-                    0 => (format!("async fn take({signature}) {{}}"), "take(0, value)"),
+                    0 => (
+                        format!("async fn take({signature}) {{}}"),
+                        "spawn take(0, value)",
+                    ),
                     1 => (
                         format!("class Receiver {{ pub async fn take(self, {signature}) {{}} }}"),
-                        "new Receiver().take(0, value)",
+                        "spawn new Receiver().take(0, value)",
                     ),
                     _ => (
                         format!("class Receiver {{ pub static async fn take({signature}) {{}} }}"),
-                        "Receiver::take(0, value)",
+                        "spawn Receiver::take(0, value)",
                     ),
                 };
                 let source = format!(

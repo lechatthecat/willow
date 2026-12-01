@@ -26,7 +26,7 @@ async fn main() {
 
     // A producer task feeds the channel; the recv case (no default) drives
     // the scheduler until the value arrives.
-    let p = producer(ch);
+    let p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }

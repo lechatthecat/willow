@@ -31,7 +31,7 @@ async fn main() {
     let ready = Channel<i64>::new();
     let mut spawned = 0;
     while spawned < 200 {
-        consume(work, done, ready);
+        spawn consume(work, done, ready);
         spawned = spawned + 1;
     }
 
@@ -91,10 +91,10 @@ async fn main() {
 
     // Observe every registration before cancellation, even on a loaded host.
     let ready = Channel<i64>::new();
-    let mut parked = [park_forever(work, ready)];
+    let mut parked = [spawn park_forever(work, ready)];
     let mut spawned = 1;
     while spawned < 100 {
-        parked.push(park_forever(work, ready));
+        parked.push(spawn park_forever(work, ready));
         spawned = spawned + 1;
     }
     let mut registered = 0;
@@ -111,7 +111,7 @@ async fn main() {
     }
 
     // One live consumer must still be woken by the send.
-    let live = take_one(work, done, ready);
+    let live = spawn take_one(work, done, ready);
     let live_id = ready.recv();
     while !test_task_parked(live_id) { await yield(); }
     work.send(7);
@@ -144,7 +144,7 @@ async fn main() {
 
     let mut spawned = 0;
     while spawned < 150 {
-        produce(work, ready, 1);
+        spawn produce(work, ready, 1);
         spawned = spawned + 1;
     }
 
@@ -196,7 +196,7 @@ async fn main() {
 
     let rounds = Channel<i64>::new();
     let selecting = test_current_task();
-    let feeder = feed(live, rounds, 200);
+    let feeder = spawn feed(live, rounds, 200);
 
     // Every loser iteration re-registers on `idle` and unregisters again.
     let mut taken = 0;

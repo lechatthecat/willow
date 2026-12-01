@@ -34,7 +34,7 @@ async fn counter(ch: Channel<i64>, n: i64) -> i64 {
 // Blocks until the producer's value arrives.
 fn wait_for_one() {
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    spawn producer(ch);
     select {
         let v = ch.recv() => { println("got " + v.to_string()); }
     }
@@ -43,7 +43,7 @@ fn wait_for_one() {
 // A blocking select inside a loop: every iteration waits for its own value.
 fn drain(n: i64) {
     let ch = Channel<i64>::new();
-    let c = counter(ch, n);
+    spawn counter(ch, n);
     let mut seen = 0;
     while seen < n {
         select {

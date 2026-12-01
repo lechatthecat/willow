@@ -105,8 +105,8 @@ async fn main() {
     while i < connections {
         let requests = Channel<Request>::with_capacity(1);
         let responses = Channel<Response>::with_capacity(1);
-        handlers.push(handler(requests, responses, rounds, served));
-        clients.push(client(i, requests, responses, rounds));
+        handlers.push(spawn handler(requests, responses, rounds, served));
+        clients.push(spawn client(i, requests, responses, rounds));
         i = i + 1;
     }
     let results: Array<ClientResult> = [];

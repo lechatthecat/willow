@@ -64,7 +64,7 @@ async fn complete() -> i64 { return 7; }
 async fn main() {
     let a = Channel<i64>::new();
     let b = Channel<i64>::new();
-    let done = complete();
+    let done = spawn complete();
     await done;
     let mut total = 0;
     let mut i = 0;
@@ -78,8 +78,8 @@ async fn main() {
             let value = await done => { selected = 3; }
             sleep(5000) => { println("timeout"); }
         }
-        if selected != 1 { let task = receive(a); total = total + await task; }
-        if selected != 2 { let task = receive(b); total = total + await task; }
+        if selected != 1 { let task = spawn receive(a); total = total + await task; }
+        if selected != 2 { let task = spawn receive(b); total = total + await task; }
         i = i + 1;
     }
     println(total);
@@ -110,11 +110,11 @@ async fn produce(ch: Channel<String>) {
 }
 async fn main() {
     let ch = Channel<String>::with_capacity(1);
-    let a = receive(ch);
-    let b = receive(ch);
-    let c = receive(ch);
+    let a = spawn receive(ch);
+    let b = spawn receive(ch);
+    let c = spawn receive(ch);
     await sleep(2);
-    let producer = produce(ch);
+    let producer = spawn produce(ch);
     let total = await a + await b + await c;
     await producer;
     println(total);
@@ -161,7 +161,7 @@ async fn answer(x: i64) -> i64 {
     return x * 2;
 }
 async fn main() {
-    let task = answer(21);
+    let task = spawn answer(21);
     let mut i = 0;
     while i < 10000 { i = i + 1; }
     // Awaiting makes the leaf's output deterministic: main's exit does not
@@ -189,7 +189,7 @@ async fn sum(limit: i64) -> i64 {
     return total;
 }
 async fn main() {
-    let task = sum(10);
+    let task = spawn sum(10);
     let mut i = 0;
     while i < 10000 { i = i + 1; }
     await task;
@@ -212,7 +212,7 @@ async fn keep() -> String {
     return value;
 }
 async fn main() {
-    let task = keep();
+    let task = spawn keep();
     let mut i = 0;
     while i < 10000 { i = i + 1; }
     await task;
@@ -315,7 +315,7 @@ async fn worker(message: String) -> i64 {
     return 42;
 }
 async fn main() {
-    let task = worker("leaf");
+    let task = spawn worker("leaf");
     // Waiting for the task, rather than sleeping for a fixed duration,
     // guarantees that its output is observed even on busy CI hosts.
     await task;
@@ -726,8 +726,8 @@ async fn spin(label: String, rounds: i64) -> i64 {
     return total;
 }
 async fn main() {
-    let a = spin("a", 200);
-    let b = spin("b", 200);
+    let a = spawn spin("a", 200);
+    let b = spawn spin("b", 200);
     let first = await a;
     let second = await b;
     println(first + second);
@@ -1194,7 +1194,7 @@ async fn tag(value: String) -> String {
 }
 async fn main() {
     let ch = Channel<String>::new();
-    let producer = produce(ch);
+    let producer = spawn produce(ch);
     select {
         let value = pick(ch).recv() => { println(await tag(value)); }
         sleep(5000) => { println("late"); }
@@ -1269,7 +1269,7 @@ async fn worker(entered: Channel<i64>, hold: Channel<i64>) -> i64 {
 async fn main() {
     let entered = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let task = worker(entered, hold);
+    let task = spawn worker(entered, hold);
     entered.recv();
     task.cancel();
     match await task.result() {
@@ -1363,7 +1363,7 @@ async fn worker(ch: Channel<i64>) -> i64 {
 }
 async fn main() {
     let ch = Channel<i64>::new();
-    let task = worker(ch);
+    let task = spawn worker(ch);
     println(task.is_cancelled());
     task.cancel();
     println(task.is_cancelled());
@@ -1384,13 +1384,13 @@ fn async_lir_63_task_result_reports_cancellation_as_a_value() {
 async fn worker(n: i64) -> i64 { return n * 2; }
 async fn blocked(ch: Channel<i64>) -> i64 { return ch.recv(); }
 async fn main() {
-    let done = worker(21);
+    let done = spawn worker(21);
     match await done.result() {
         Ok(value) => println(value),
         Err(cancelled) => println("cancelled"),
     }
     let ch = Channel<i64>::new();
-    let stopped = blocked(ch);
+    let stopped = spawn blocked(ch);
     stopped.cancel();
     match await stopped.result() {
         Ok(value) => println(value),
@@ -1408,7 +1408,7 @@ fn async_lir_64_task_result_survives_a_suspension_and_gc_stress() {
     let source = r#"
 async fn worker(label: String) -> String { await sleep(1); return label + "!"; }
 async fn main() {
-    let task = worker("kept");
+    let task = spawn worker("kept");
     await sleep(2);
     gc_collect();
     match await task.result() {
@@ -1442,7 +1442,7 @@ fn async_lir_65_select_join_over_task_result_binds_the_wrapped_type() {
     let source = r#"
 async fn worker(n: i64, ms: i64) -> i64 { await sleep(ms); return n * 2; }
 async fn main() {
-    let good = worker(21, 1);
+    let good = spawn worker(21, 1);
     select {
         let r = await good.result() => {
             match r {
@@ -1454,7 +1454,7 @@ async fn main() {
     }
     // Sleeps past the select timeout, so a preempted main cannot lose the
     // race to the task finishing before `cancel` runs.
-    let stopped = worker(3, 60000);
+    let stopped = spawn worker(3, 60000);
     stopped.cancel();
     select {
         let r = await stopped.result() => {
@@ -1488,7 +1488,7 @@ fn async_lir_66_task_result_payload_is_not_traced_as_a_pointer() {
     let source = r#"
 async fn worker(n: i64) -> i64 { await sleep(1); return n * 2; }
 async fn main() {
-    let task = worker(21);
+    let task = spawn worker(21);
     match await task.result() {
         Ok(value) => { gc_collect(); println(value); }
         Err(cancelled) => println("cancelled"),
@@ -1524,7 +1524,7 @@ async fn late(ch: Channel<i64>) -> i64 {
 
 async fn main() {
     let slow = Channel<i64>::new();
-    let waiter = late(slow);
+    let waiter = spawn late(slow);
     select {
         let v = slow.recv() => { println("woke " + v.to_string()); }
     }
@@ -1978,7 +1978,7 @@ async fn feed(ch: Channel<i64>) -> i64 {
 async fn run(fail: bool) -> i64 {
     let mut seen = -1;
     let ch = Channel<i64>::new();
-    let producer = feed(ch);
+    let producer = spawn feed(ch);
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
@@ -2013,7 +2013,7 @@ async fn feed(ch: Channel<i64>) -> i64 {
 async fn run(fail: bool) -> i64 {
     let mut seen = -1;
     let ch = Channel<i64>::new();
-    let producer = feed(ch);
+    let producer = spawn feed(ch);
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
@@ -2092,7 +2092,7 @@ async fn noisy() -> i64 {
     return v;
 }
 async fn main() {
-    let other = quiet(3);
+    let other = spawn quiet(3);
     println(await noisy());
     println(await other);
 }
@@ -2125,7 +2125,7 @@ async fn slow(entered: Channel<i64>) -> i64 {
 }
 async fn main() {
     let entered = Channel<i64>::new();
-    let t = slow(entered);
+    let t = spawn slow(entered);
     entered.recv();
     t.cancel();
     match await t.result() {
@@ -2163,7 +2163,7 @@ async fn run(recovered: Channel<i64>, hold: Channel<i64>) -> i64 {
 async fn main() {
     let recovered = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let t = run(recovered, hold);
+    let t = spawn run(recovered, hold);
     recovered.recv();
     t.cancel();
     match await t.result() {

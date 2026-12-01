@@ -21,7 +21,7 @@ async fn sum(xs: Array<i64>) -> i64 {
 async fn main() {
     for round in 1..4 {
         let row = batch(round + 1);
-        let task = sum(row);
+        let task = spawn sum(row);
         println(await task);
         println(row.len());
     }

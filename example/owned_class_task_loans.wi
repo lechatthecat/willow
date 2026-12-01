@@ -24,8 +24,8 @@ async fn main() {
     await add(first, 1);
     println(alias[0]);
     let second = new Buffer([20]);
-    let left = first.add(2);
-    let right = add(second, 3);
+    let left = spawn first.add(2);
+    let right = spawn add(second, 3);
     await left;
     println(first.values[0]);
     await right;

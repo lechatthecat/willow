@@ -76,7 +76,7 @@ fn blocking_pool_one_worker_progress_pins_gc_and_reviewed_affinity() {
         import native::hold; import native::started; import native::release; import native::direct;
         async fn held()->String { return hold("survives collection"); }
         async fn other() { while !started() { await yield(); } println(direct()); release(); }
-        async fn main() { let h=held(); let o=other(); await o; println(await h); }
+        async fn main() { let h=spawn held(); let o=spawn other(); await o; println(await h); }
     "#,
         &rust,
     );
@@ -296,7 +296,7 @@ fn blocking_pool_cancel_runs_unreviewed_close_and_destructor_gc_region() {
     f.reviewed_sources(r#"
         import native::Resource; import native::resource; import native::created; import native::mark; import native::drops; import native::Resource_close;
         async fn hold() { let r=resource(); defer Resource_close(r); mark(); while true {await yield();} }
-        async fn main() { let h=hold(); while !created() {await yield();} h.cancel(); await h.result(); println(drops()); }
+        async fn main() { let h=spawn hold(); while !created() {await yield();} h.cancel(); await h.result(); println(drops()); }
     "#,&rust);
     let output = f.command_env(&["run", "--offline"], &[("WILLOW_WORKERS", "1")]);
     assert!(

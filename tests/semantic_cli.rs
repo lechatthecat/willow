@@ -1787,7 +1787,7 @@ fn async_capture_diagnostic_explains_nested_field_without_package_hash() {
     fs::write(f.0.join("src/order.wi"), "module order;\nimport std::collections::Array;\npub class Inner { pub inboxes: Array<Channel<i64>>; }\npub class Bank { pub inner: Inner; }\npub async fn consume(bank: Bank) {}\n").unwrap();
     fs::write(
         f.0.join("src/main.wi"),
-        "import order;\nfn call(bank: order::Bank) { order::consume(bank); }\nfn main() {}\n",
+        "import order;\nfn call(bank: order::Bank) { spawn order::consume(bank); }\nfn main() {}\n",
     )
     .unwrap();
     let out = f.run(&["check"]);
@@ -1917,7 +1917,7 @@ fn locks_have_suspend_compiler_evidence_after_await_and_in_callers() {
         ("lock read", "RwLock"),
         ("lock write", "RwLock"),
     ] {
-        fs::write(f.0.join("src/main.wi"), format!("async fn fees(m: {ty}<i64>) -> i64 {{\n    let mut out = 0;\n    {mode} m as value {{ out = value; }}\n    return out;\n}}\nasync fn transfer(m: {ty}<i64>) {{\n    await sleep(0);\n    {mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ fees(m); }}\nfn main() {{}}\n")).unwrap();
+        fs::write(f.0.join("src/main.wi"), format!("async fn fees(m: {ty}<i64>) -> i64 {{\n    let mut out = 0;\n    {mode} m as value {{ out = value; }}\n    return out;\n}}\nasync fn transfer(m: {ty}<i64>) {{\n    await sleep(0);\n    {mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ spawn fees(m); }}\nfn main() {{}}\n")).unwrap();
         for (name, line) in [("fees", 3), ("transfer", 8), ("relay", 3)] {
             let value = f.json(&["effects", &format!("main::{name}"), "--explain"], 0);
             let evidence = value["result"]["effect_evidence"].as_array().unwrap();
@@ -1936,7 +1936,7 @@ fn lock_evidence_names_locked_value_type_and_mode_end_to_end() {
     let f = Fixture::new();
     fs::write(f.0.join("src/store.wi"), "module store;\npub enum Level { Low, High(i64) }\npub class Holder {\n    pub cache: Mutex<i64>;\n    pub init(self, cache: Mutex<i64>) { self.cache = cache; }\n}\n").unwrap();
     let long = "a_lock_operand_name_that_is_deliberately_much_longer_than_the_eighty_character_cap";
-    fs::write(f.0.join("src/main.wi"), format!("import store;\nimport store::Level;\nasync fn plain(m: Mutex<i64>) {{\n    lock m as v {{ }}\n}}\nasync fn reader(read: RwLock<Level>) {{\n    lock read read as v {{ }}\n}}\nasync fn writer(cache: RwLock<Level>) {{\n    lock write cache as mut v {{ v = Level::High(2); }}\n}}\nasync fn field(h: store::Holder) {{\n    lock h\n        .cache as v {{ }}\n}}\nasync fn wide({long}: Mutex<i64>) {{\n    lock {long} as v {{ }}\n}}\nfn relay(m: Mutex<i64>) {{ plain(m); }}\nfn same<T>(x: T) -> T {{ return x; }}\nfn main() {{ println(same(1)); }}\n")).unwrap();
+    fs::write(f.0.join("src/main.wi"), format!("import store;\nimport store::Level;\nasync fn plain(m: Mutex<i64>) {{\n    lock m as v {{ }}\n}}\nasync fn reader(read: RwLock<Level>) {{\n    lock read read as v {{ }}\n}}\nasync fn writer(cache: RwLock<Level>) {{\n    lock write cache as mut v {{ v = Level::High(2); }}\n}}\nasync fn field(h: store::Holder) {{\n    lock h\n        .cache as v {{ }}\n}}\nasync fn wide({long}: Mutex<i64>) {{\n    lock {long} as v {{ }}\n}}\nfn relay(m: Mutex<i64>) {{ spawn plain(m); }}\nfn same<T>(x: T) -> T {{ return x; }}\nfn main() {{ println(same(1)); }}\n")).unwrap();
     // `same<T>` keeps generic presentation active; displays must not depend on it.
     let truncated = format!("{}…", &long[..80]);
     for (name, expression, mode, ty, line, column) in [
@@ -2047,7 +2047,7 @@ fn semantic_outputs_present_awaited_nominal_types_in_every_format() {
         f.0.join("src/main.wi"),
         "import model;\n\
          async fn relay() -> Result<model::Item, String> { return await model::make(); }\n\
-         async fn main() { let task = relay(); let item = await task; }\n",
+         async fn main() { let task = spawn relay(); let item = await task; }\n",
     )
     .unwrap();
     for project in [false, true] {
@@ -2116,9 +2116,9 @@ fn semantic_outputs_keep_dependency_await_types_distinct() {
         "import model; import external::model as other;\n\
          fn same<T>(x: T) -> T { return x; }\n\
          async fn main() {\n\
-             let local = model::make(); let remote = other::make();\n\
+             let local = spawn model::make(); let remote = spawn other::make();\n\
              let a = await local; let b = await remote;\n\
-             let c = await other::make().result();\n\
+             let c = await (spawn other::make()).result();\n\
              println(same(1));\n\
          }\n",
     )
@@ -2209,19 +2209,19 @@ fn semantic_await_witness_types_match_type_queries() {
                     .unwrap()
                     .strip_suffix('>')
                     .unwrap(),
-                "model::make()",
+                "spawn model::make()",
             )
         } else {
             (
                 "",
                 "class Item {} async fn make() -> Item { return new Item(); }",
                 "Item",
-                "make()",
+                "spawn make()",
             )
         };
         fs::write(
             f.0.join("src/main.wi"),
-            format!("{prefix}\n{declaration}\nasync fn relay() -> {item} {{ let task = {value}; return await task; }}\nasync fn main() {{ let task = relay(); let item = await task; }}\n"),
+            format!("{prefix}\n{declaration}\nasync fn relay() -> {item} {{ let task = {value}; return await task; }}\nasync fn main() {{ let task = spawn relay(); let item = await task; }}\n"),
         ).unwrap();
         for owner in ["main", "relay"] {
             let binding = format!("main::{owner}::task");
@@ -2292,7 +2292,7 @@ fn await_block_bounds_explain_lowering_without_blaming_locks() {
             ("let timer = sleep(0);", "await timer;"),
         ] {
             let f = Fixture::new();
-            fs::write(f.0.join("src/main.wi"), format!("async fn fees(m: {ty}<i64>) {{ {mode} m as value {{ }} }}\nasync fn transfer(m: {ty}<i64>) {{\n{setup}\n{wait}\n{mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ transfer(m); }}\nfn main() {{}}\n")).unwrap();
+            fs::write(f.0.join("src/main.wi"), format!("async fn fees(m: {ty}<i64>) {{ {mode} m as value {{ }} }}\nasync fn transfer(m: {ty}<i64>) {{\n{setup}\n{wait}\n{mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ spawn transfer(m); }}\nfn main() {{}}\n")).unwrap();
             for name in ["transfer", "relay"] {
                 let selector = format!("main::{name}");
                 let result = f.json(&["effects", &selector, "--explain"], 0);
@@ -2356,33 +2356,33 @@ fn async_task_await_parks_instead_of_blocking() {
     fs::write(
         f.0.join("src/main.wi"),
         "import std::collections::Array;\n\
-         class Svc { pub async fn run(self) -> i64 { return 3; } pub async fn twice(self) -> i64 { let t = n(); return 2 * await t; } }\n\
+         class Svc { pub async fn run(self) -> i64 { return 3; } pub async fn twice(self) -> i64 { let t = spawn n(); return 2 * await t; } }\n\
          async fn n() -> i64 { return 1; }\n\
          async fn u() { }\n\
          async fn s() -> String { return \"x\"; }\n\
          async fn b() -> bool { return true; }\n\
-         async fn a1() -> i64 { let t = n(); return await t; }\n\
-         async fn a2() { let t = u(); await t; }\n\
-         async fn a3() { let t: Task<()> = u(); await t; }\n\
+         async fn a1() -> i64 { let t = spawn n(); return await t; }\n\
+         async fn a2() { let t = spawn u(); await t; }\n\
+         async fn a3() { let t: Task<()> = spawn u(); await t; }\n\
          async fn a4() -> i64 { return await n(); }\n\
-         async fn a5() { let t = n(); let r = await t.result(); }\n\
-         async fn a6() -> i64 { let h: JoinHandle<i64> = n(); return await h; }\n\
+         async fn a5() { let t = spawn n(); let r = await t.result(); }\n\
+         async fn a6() -> i64 { let h: JoinHandle<i64> = spawn n(); return await h; }\n\
          async fn a7(t: Task<i64>) -> i64 { return await t; }\n\
-         async fn a8() -> i64 { let t = n(); return 1 + await t; }\n\
+         async fn a8() -> i64 { let t = spawn n(); return 1 + await t; }\n\
          async fn a9() -> i64 { let mut x = 0; for i in 0..3 { x = x + await n(); } return x; }\n\
          async fn a10() -> String { return await s(); }\n\
          async fn a11(c: Svc) -> i64 { return await c.run(); }\n\
-         async fn a12() -> i64 { let t = n(); if (await t > 0) { return 1; } return 0; }\n\
+         async fn a12() -> i64 { let t = spawn n(); if (await t > 0) { return 1; } return 0; }\n\
          async fn a13() -> i64 { let x = await n(); let y = await n(); return x + y; }\n\
          async fn a14() { await a1(); }\n\
          async fn a15() -> i64 { let mut x = 0; while (x < 3) { x = x + await n(); } return x; }\n\
-         async fn a16() -> i64 { let t = n(); match 1 { 1 => { return await t; }, _ => { return 0; } } }\n\
+         async fn a16() -> i64 { let t = spawn n(); match 1 { 1 => { return await t; }, _ => { return 0; } } }\n\
          async fn a17() -> bool { return await b(); }\n\
-         async fn a18() -> i64 { let ts: Array<Task<i64>> = [n(), n()]; return await ts[0]; }\n\
-         async fn a19() -> bool { let t = b(); return true && await t; }\n\
-         async fn a20() -> i64 { let t = n(); let r = await t.result(); return match r { Ok(v) => v, Err(_) => 0 }; }\n\
-         fn relay() { a1(); }\n\
-         async fn printed() -> i64 { let t = n(); println(\"x\"); return await t; }\n\
+         async fn a18() -> i64 { let ts: Array<Task<i64>> = [spawn n(), spawn n()]; return await ts[0]; }\n\
+         async fn a19() -> bool { let t = spawn b(); return true && await t; }\n\
+         async fn a20() -> i64 { let t = spawn n(); let r = await t.result(); return match r { Ok(v) => v, Err(_) => 0 }; }\n\
+         fn relay() { spawn a1(); }\n\
+         async fn printed() -> i64 { let t = spawn n(); println(\"x\"); return await t; }\n\
          async fn future(f: Future<i64>) -> i64 { return await f; }\n\
          async fn timer() { let t = sleep(0); await t; }\n\
          fn main() {}\n",
@@ -3675,7 +3675,7 @@ fn select_bindings_support_direct_queries_and_rename() {
     for (operation, ty, setup) in [
         ("ch.recv()", "i64", ""),
         ("ch.recv_opt()", "Option<i64>", ""),
-        ("await task", "i64", "let task = answer();"),
+        ("await task", "i64", "let task = spawn answer();"),
     ] {
         for rename_selector in 0..3 {
             let f = Fixture::new();
@@ -6874,8 +6874,8 @@ fn task_effect_evidence_keeps_local_sites_and_labels_task_boundaries() {
 #[test]
 fn task_effect_evidence_imports_generics_methods_and_sync_relays() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/order.wi"), "module order;\npub async fn send(ch: Channel<i64>) { ch.send(1); ch.send(2); }\npub fn worker<T>(ch: Channel<i64>, tag: T) -> Task<()> { return send(ch); }\npub class Worker { pub async fn run(self, ch: Channel<i64>) { ch.send(3); } }\n").unwrap();
-    fs::write(f.0.join("src/main.wi"), "import order;\nfn sync_send(ch: Channel<i64>) { ch.send(4); }\nasync fn nested(ch: Channel<i64>) { sync_send(ch); }\nfn relay(ch: Channel<i64>) { nested(ch); }\nasync fn generic(ch: Channel<i64>) { let a = order::worker(ch, 1); let b = order::worker(ch, true); await a; await b; }\nasync fn method(w: order::Worker, ch: Channel<i64>) { await w.run(ch); }\nfn direct(ch: Channel<i64>) { sync_send(ch); }\nfn hop(ch: Channel<i64>) { direct(ch); }\nfn mixed(ch: Channel<i64>) { nested(ch); hop(ch); }\nfn main() {}\n").unwrap();
+    fs::write(f.0.join("src/order.wi"), "module order;\npub async fn send(ch: Channel<i64>) { ch.send(1); ch.send(2); }\npub fn worker<T>(ch: Channel<i64>, tag: T) -> Task<()> { return spawn send(ch); }\npub class Worker { pub async fn run(self, ch: Channel<i64>) { ch.send(3); } }\n").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import order;\nfn sync_send(ch: Channel<i64>) { ch.send(4); }\nasync fn nested(ch: Channel<i64>) { sync_send(ch); }\nfn relay(ch: Channel<i64>) { spawn nested(ch); }\nasync fn generic(ch: Channel<i64>) { let a = order::worker(ch, 1); let b = order::worker(ch, true); await a; await b; }\nasync fn method(w: order::Worker, ch: Channel<i64>) { await w.run(ch); }\nfn direct(ch: Channel<i64>) { sync_send(ch); }\nfn hop(ch: Channel<i64>) { direct(ch); }\nfn mixed(ch: Channel<i64>) { spawn nested(ch); hop(ch); }\nfn main() {}\n").unwrap();
     for (name, expected, task) in [
         ("generic", 2, true),
         ("method", 1, true),
@@ -6935,10 +6935,10 @@ fn task_effect_dispatch_candidates_use_body_asyncness_and_call_location() {
             let contract = if interface {
                 "interface Reading { fn read(self, ch: Channel<i64>) -> Task<()>; }"
             } else {
-                "open class Reading { pub open fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return done(); } }"
+                "open class Reading { pub open fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }"
             };
             let sync = if interface {
-                "class SyncReader implements Reading { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return done(); } }"
+                "class SyncReader implements Reading { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }"
             } else {
                 ""
             };
@@ -7020,19 +7020,19 @@ fn task_effect_dispatch_imported_and_keyed_contracts_keep_call_site() {
             "interface" => (
                 "pub interface Reading { fn read(self, ch: Channel<i64>) -> Task<()>; }",
                 "Reading",
-                "class SyncReader implements order::Reading { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return done(); } }",
+                "class SyncReader implements order::Reading { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }",
                 "class AsyncReader implements order::Reading { pub async fn read(self, ch: Channel<i64>) { ch.send(20); } }",
                 "",
             ),
             "generic" => (
                 "pub interface Reading<T> { fn read(self, ch: Channel<i64>) -> Task<()>; }",
                 "Reading<i64>",
-                "class SyncReader implements order::Reading<i64> { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return done(); } }",
+                "class SyncReader implements order::Reading<i64> { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }",
                 "class AsyncReader implements order::Reading<i64> { pub async fn read(self, ch: Channel<i64>) { ch.send(20); } }",
                 "",
             ),
             _ => (
-                "pub open class Reading { pub open fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return done(); } }",
+                "pub open class Reading { pub open fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }",
                 "Reading",
                 "",
                 "class AsyncReader extends order::Reading { pub override async fn read(self, ch: Channel<i64>) { ch.send(20); } }",
@@ -7708,7 +7708,7 @@ fn discarded_task_check_warns_for_direct_and_imported_calls() {
     let f = Fixture::new();
     fs::write(
         f.0.join("src/order.wi"),
-        "module order; async fn base() -> i64 { return 1; } pub fn work<T>(value: T) -> Task<i64> { return base(); }",
+        "module order; async fn base() -> i64 { return 1; } pub fn work<T>(value: T) -> Task<i64> { return spawn base(); }",
     )
     .unwrap();
     fs::write(
@@ -8088,7 +8088,7 @@ fn closed_dispatch_fixture(
             ),
         ),
         "open" => (
-            "pub open class Worker { pub open fn work(self) -> Task<void> { return done(); } }",
+            "pub open class Worker { pub open fn work(self) -> Task<void> { return spawn done(); } }",
             "Worker",
             format!(
                 "class Pure extends {prefix}Worker {{}}\nclass Other extends {prefix}Worker {{ pub override async fn work(self) {{ {body} }} }}"
@@ -8102,7 +8102,7 @@ fn closed_dispatch_fixture(
             ),
         ),
         "default" => (
-            "pub interface Worker { fn work(self) -> Task<void> { return done(); } }",
+            "pub interface Worker { fn work(self) -> Task<void> { return spawn done(); } }",
             "Worker",
             format!(
                 "class Pure implements {prefix}Worker {{}}\nclass Other implements {prefix}Worker {{ pub async fn work(self) {{ {body} }} }}"

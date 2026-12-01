@@ -4190,6 +4190,84 @@ fn f() {{
     ));
 }
 
+/// 19. `-> Task<T>` declares an async interface method: an `async fn`
+///     implementation with a function-value parameter satisfies it, and a
+///     named function passes through the interface.
+#[test]
+fn ifacemode_19_async_impl_with_function_parameter_satisfies_task_method() {
+    assert_typecheck_ok(
+        r#"
+interface Worker { fn work(self, f: fn(i64) -> i64) -> Task<i64>; }
+class Remote implements Worker {
+    pub n: i64;
+    pub async fn work(self, f: fn(i64) -> i64) -> i64 { await yield(); return f(self.n); }
+}
+fn double(x: i64) -> i64 { return x * 2; }
+async fn main() {
+    let w: Worker = new Remote(4);
+    println(await w.work(double));
+}
+"#,
+    );
+}
+
+/// 20. A synchronous implementation that returns a task assumes less about
+///     its function value than the interface promises, which is sound.
+#[test]
+fn ifacemode_20_sync_task_impl_with_function_parameter_accepted() {
+    assert_typecheck_ok(
+        r#"
+interface Worker { fn work(self, f: fn(i64) -> i64) -> Task<i64>; }
+async fn later(n: i64) -> i64 { await yield(); return n; }
+class Local implements Worker {
+    pub fn work(self, f: fn(i64) -> i64) -> Task<i64> { return spawn later(f(1)); }
+}
+"#,
+    );
+}
+
+/// 21. The async contract reaches callers: a lambda over a mutable binding
+///     is task-local and cannot be passed to a `Task` interface method.
+#[test]
+fn ifacemode_21_task_local_lambda_rejected_for_task_method() {
+    assert_typecheck_error_contains(
+        r#"
+interface Worker { fn work(self, f: fn(i64) -> i64) -> Task<i64>; }
+class Remote implements Worker {
+    pub async fn work(self, f: fn(i64) -> i64) -> i64 { await yield(); return f(1); }
+}
+async fn main() {
+    let w: Worker = new Remote();
+    let mut k = 1;
+    k += 1;
+    println(await w.work(|x: i64| x + k));
+}
+"#,
+        ErrorCode::E2402,
+        "lambda capturing task-local state cannot be shared across tasks",
+    );
+}
+
+/// 22. A synchronous interface method keeps the task-local kind: it accepts
+///     a lambda over a mutable binding.
+#[test]
+fn ifacemode_22_sync_method_accepts_task_local_lambda() {
+    assert_typecheck_ok(
+        r#"
+interface Runner { fn run(self, f: fn(i64) -> i64) -> i64; }
+class Here implements Runner {
+    pub fn run(self, f: fn(i64) -> i64) -> i64 { return f(1); }
+}
+fn main() {
+    let r: Runner = new Here();
+    let mut k = 1;
+    k += 1;
+    println(r.run(|x: i64| x + k));
+}
+"#,
+    );
+}
+
 // ── Task completion surface: `await` / `await t.result()`
 //
 // Waiting on a task is spelled `await` and nothing else. `join()` is gone,
@@ -4256,7 +4334,7 @@ fn taskwait_03_await_result_yields_result_of_cancelled() {
     // The unit harness has no prelude, so the type is pinned through the
     // mismatch text rather than through an `Ok`/`Err` match.
     assert_task_error(
-        "async fn f() { let r: i64 = await work().result(); }",
+        "async fn f() { let r: i64 = await (spawn work()).result(); }",
         ErrorCode::E0201,
         "found `Result<i64, Cancelled>`",
     );
@@ -4267,7 +4345,7 @@ fn taskwait_04_await_result_also_requires_an_async_function() {
     // `result()` changes the mapping of a cancelled task, not the fact
     // that awaiting it is a wait.
     assert_task_error(
-        "fn f() { let r = await work().result(); }",
+        "fn f() { let r = await (spawn work()).result(); }",
         ErrorCode::E0801,
         "`await` can only be used inside an async function",
     );
@@ -4276,9 +4354,9 @@ fn taskwait_04_await_result_also_requires_an_async_function() {
 #[test]
 fn taskwait_05_bare_result_is_a_task_view_not_the_value() {
     // Without `await` it is `TaskResult<i64>`: a view of the same task.
-    assert_task_ok("fn f() { let r = work().result(); }");
+    assert_task_ok("fn f() { let r = (spawn work()).result(); }");
     assert_task_error(
-        "fn f() { let r: i64 = work().result(); }",
+        "fn f() { let r: i64 = (spawn work()).result(); }",
         ErrorCode::E0201,
         "expected `i64`",
     );
@@ -4305,7 +4383,7 @@ fn taskwait_07_result_is_not_a_method_on_plain_values() {
 #[test]
 fn taskwait_08_try_join_on_task_is_removed() {
     assert_task_error(
-        "fn f() { let o = work().try_join(); }",
+        "fn f() { let o = (spawn work()).try_join(); }",
         ErrorCode::E0813,
         "has been removed",
     );
@@ -4322,7 +4400,9 @@ fn taskwait_09_try_join_on_join_handle_is_removed() {
 
 #[test]
 fn taskwait_10_try_join_migration_points_at_plain_await() {
-    let errors = check_source(&format!("{TASK_FIXTURE}fn f() {{ work().try_join(); }}"));
+    let errors = check_source(&format!(
+        "{TASK_FIXTURE}fn f() {{ (spawn work()).try_join(); }}"
+    ));
     let error = errors
         .iter()
         .find(|e| e.code == ErrorCode::E0813)
@@ -4335,7 +4415,9 @@ fn taskwait_10_try_join_migration_points_at_plain_await() {
 
 #[test]
 fn taskwait_11_try_join_migration_points_at_cancellation_aware_await() {
-    let errors = check_source(&format!("{TASK_FIXTURE}fn f() {{ work().try_join(); }}"));
+    let errors = check_source(&format!(
+        "{TASK_FIXTURE}fn f() {{ (spawn work()).try_join(); }}"
+    ));
     let error = errors
         .iter()
         .find(|e| e.code == ErrorCode::E0813)
@@ -4374,14 +4456,14 @@ fn taskwait_13_awaiting_try_join_still_reports_the_removal() {
 fn taskwait_14_a_task_handle_is_a_first_class_parameter() {
     // Handles cross function boundaries, so waiting can be delegated.
     assert_task_ok(
-        "async fn wait(h: Task<i64>) -> i64 { return await h; }\nasync fn f() { let n = await wait(work()); }",
+        "async fn wait(h: Task<i64>) -> i64 { return await h; }\nasync fn f() { let n = await wait(spawn work()); }",
     );
 }
 
 #[test]
 fn taskwait_15_join_on_a_task_is_the_migration_error() {
     assert_task_error(
-        "fn f() { let v = work().join(); }",
+        "fn f() { let v = (spawn work()).join(); }",
         ErrorCode::E0812,
         "has been removed",
     );
@@ -4400,7 +4482,9 @@ fn taskwait_16_join_on_a_spawn_handle_is_the_migration_error() {
 
 #[test]
 fn taskwait_17_join_migration_points_at_await() {
-    let errors = check_source(&format!("{TASK_FIXTURE}fn f() {{ work().join(); }}"));
+    let errors = check_source(&format!(
+        "{TASK_FIXTURE}fn f() {{ (spawn work()).join(); }}"
+    ));
     let join_error = errors
         .iter()
         .find(|e| e.code == ErrorCode::E0812)
@@ -4490,14 +4574,14 @@ fn fsawait_04_sync_filesystem_call_remains_compatible_without_await() {
 #[test]
 fn structuredtype_01_token_attach_preserves_task_output_type() {
     assert_typecheck_ok(
-        "async fn work() -> i64 { return 1; }\nasync fn f() { let token = CancellationToken::new(); let task: Task<i64> = token.attach(work()); let value: i64 = await task; }",
+        "async fn work() -> i64 { return 1; }\nasync fn f() { let token = CancellationToken::new(); let task: Task<i64> = token.attach(spawn work()); let value: i64 = await task; }",
     );
 }
 
 #[test]
 fn structuredtype_02_scope_add_preserves_task_output_type() {
     assert_typecheck_ok(
-        "async fn work() -> String { return \"ok\"; }\nasync fn f() { let scope = TaskScope::new(); let task: Task<String> = scope.add(work()); let value: String = await task; }",
+        "async fn work() -> String { return \"ok\"; }\nasync fn f() { let scope = TaskScope::new(); let task: Task<String> = scope.add(spawn work()); let value: String = await task; }",
     );
 }
 
@@ -4527,7 +4611,7 @@ fn structuredtype_05_token_rejects_non_task_attachment() {
 #[test]
 fn structuredtype_06_scope_rejects_reference_task_argument() {
     assert_typecheck_error_contains(
-        "async fn work() {}\nfn f() { let scope = TaskScope::new(); let task = work(); scope.add(&task); }",
+        "async fn work() {}\nfn f() { let scope = TaskScope::new(); let task = spawn work(); scope.add(&task); }",
         ErrorCode::E1703,
         "unexpected reference argument",
     );
@@ -4538,21 +4622,21 @@ fn taskwait_20_a_task_can_be_awaited_through_both_views() {
     // `result()` does not consume the handle: the same task can also be
     // awaited directly, because both are views of one frame.
     assert_task_ok(
-        "async fn f() { let h = work(); let r = await h.result(); let s = await h.result(); }",
+        "async fn f() { let h = spawn work(); let r = await h.result(); let s = await h.result(); }",
     );
 }
 
 #[test]
 fn taskwait_21_a_void_task_is_awaited_as_a_statement() {
     assert_typecheck_ok(
-        "async fn tick() { await sleep(1); }\nasync fn f() { let h = tick(); await h; }",
+        "async fn tick() { await sleep(1); }\nasync fn f() { let h = spawn tick(); await h; }",
     );
 }
 
 #[test]
 fn taskwait_22_select_binds_a_plain_await() {
     assert_task_ok(
-        "async fn f() { let h = work(); select { let v = await h => { let n: i64 = v; } } }",
+        "async fn f() { let h = spawn work(); select { let v = await h => { let n: i64 = v; } } }",
     );
 }
 
@@ -4561,7 +4645,7 @@ fn taskwait_23_select_binds_await_result_as_a_result() {
     // The select binding carries the cancellation-aware type, matching
     // `await t.result()` outside a select.
     assert_task_error(
-        "async fn f() { let h = work(); select { let r = await h.result() => { let n: i64 = r; } } }",
+        "async fn f() { let h = spawn work(); select { let r = await h.result() => { let n: i64 = r; } } }",
         ErrorCode::E0201,
         "found `Result<i64, Cancelled>`",
     );
@@ -4581,7 +4665,7 @@ fn taskwait_25_select_task_case_requires_an_async_function() {
     // A task case is an `await`, so a sync `select` may still wait on a
     // channel or a `sleep` but never on a task.
     assert_task_error(
-        "fn f() { let h = work(); select { let v = await h => { } sleep(1) => { } } }",
+        "fn f() { let h = spawn work(); select { let v = await h => { } sleep(1) => { } } }",
         ErrorCode::E0801,
         "`await` can only be used inside an async function",
     );
@@ -4596,14 +4680,14 @@ fn taskwait_26_select_accepts_a_task_result_held_in_a_variable() {
     // the case was spelled: hoisting `t.result()` into a local must not
     // change whether the case type-checks.
     assert_task_ok(
-        "async fn f() { let h = work(); let view = h.result(); select { let r = await view => { } sleep(1) => { } } }",
+        "async fn f() { let h = spawn work(); let view = h.result(); select { let r = await view => { } sleep(1) => { } } }",
     );
 }
 
 #[test]
 fn taskwait_27_select_binds_a_task_result_variable_as_a_result() {
     assert_task_error(
-        "async fn f() { let h = work(); let view = h.result(); select { let r = await view => { let n: i64 = r; } } }",
+        "async fn f() { let h = spawn work(); let view = h.result(); select { let r = await view => { let n: i64 = r; } } }",
         ErrorCode::E0201,
         "found `Result<i64, Cancelled>`",
     );
@@ -4614,7 +4698,7 @@ fn taskwait_28_select_binds_a_plain_task_variable_as_the_output() {
     // The mirror of 27: without a `result()` view the binding is bare `T`,
     // so the type-driven decision has not made every case cancel-aware.
     assert_task_error(
-        "async fn f() { let h = work(); select { let v = await h => { let s: String = v; } } }",
+        "async fn f() { let h = spawn work(); select { let v = await h => { let s: String = v; } } }",
         ErrorCode::E0201,
         "found `i64`",
     );
@@ -4635,7 +4719,7 @@ fn taskwait_29_await_accepts_a_join_handle() {
 fn taskwait_30_join_handle_is_the_same_type_as_task() {
     // `JoinHandle<T>` is a legacy spelling, not a second type; if it were
     // distinct no expression in the language could produce one.
-    assert_task_ok("async fn f() { let h: JoinHandle<i64> = work(); let v = await h; }");
+    assert_task_ok("async fn f() { let h: JoinHandle<i64> = spawn work(); let v = await h; }");
 }
 
 #[test]
@@ -4659,7 +4743,7 @@ fn taskwait_33_select_classifies_user_result_method_by_return_type() {
     assert_task_ok(
         r#"
 class Wrapper {
-    pub fn result(self) -> Task<i64> { return work(); }
+    pub fn result(self) -> Task<i64> { return spawn work(); }
 }
 async fn f() {
     let wrapper = new Wrapper();
@@ -5478,15 +5562,15 @@ fn lock_check_37_send_on_a_non_channel_is_not_a_suspension() {
     );
 }
 
-// Perspective 38: a bare async call inside the body is NOT a suspension.
-// Willow has no `spawn` — the call itself starts a task and returns a
-// `Task<T>` without parking the caller, so only the `await` would suspend.
+// Perspective 38: a spawned async call inside the body is NOT a suspension.
+// `spawn` starts a task and returns a `Task<T>` without parking the caller,
+// so only the `await` would suspend.
 #[test]
-fn lock_check_38_bare_async_call_in_body_is_not_a_suspension() {
+fn lock_check_38_spawned_async_call_in_body_is_not_a_suspension() {
     assert_lock_accepted(
         "async fn work() -> i64 { await sleep(1); return 1; } \
              async fn main() { let m = Mutex::new(0); \
-             lock m as value { let t = work(); } }",
+             lock m as value { let _t = spawn work(); } }",
     );
 }
 

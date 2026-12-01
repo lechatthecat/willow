@@ -9,7 +9,7 @@ use crate::ir::typed_ast::{HirCallBinding, HirGuard};
 /// A lambda body is a separate function, so its contents do not count.
 fn lir_suspends_here(expr: &HirExpr) -> bool {
     match &expr.kind {
-        HirExprKind::Await { inner }
+        HirExprKind::Await { inner, .. }
             if builtin_types::unary_arg(&inner.ty, B::Future).is_some()
                 && !matches!(&inner.kind, HirExprKind::Call { callee, binding: HirCallBinding::Function, .. } if matches!(callee.unqualified_name().as_deref().unwrap_or(""), "sleep" | "yield")) =>
         {
@@ -133,7 +133,7 @@ fn lir_await_site<'e>(
     if let Some(builtin) = lir_builtin_await(expr) {
         return Some(builtin);
     }
-    let HirExprKind::Await { inner } = &expr.kind else {
+    let HirExprKind::Await { inner, .. } = &expr.kind else {
         return None;
     };
     let HirExprKind::Call {
@@ -154,7 +154,7 @@ fn lir_await_site<'e>(
 /// this structural predicate beside LIR eligibility/emission gives both sides
 /// exactly the same accepted shape.
 fn lir_builtin_await(expr: &HirExpr) -> Option<LirAwaitSite<'_>> {
-    let HirExprKind::Await { inner } = &expr.kind else {
+    let HirExprKind::Await { inner, .. } = &expr.kind else {
         return None;
     };
     let HirExprKind::Call {
@@ -1977,7 +1977,7 @@ fn supported_expr_node<'n>(
                 })
                 && child_supported(inner)
         }
-        HirExprKind::Await { inner }
+        HirExprKind::Await { inner, .. }
             if builtin_types::unary_arg(&inner.ty, B::Future).is_some()
                 && !lir_suspends_here(e) =>
         {

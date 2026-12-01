@@ -376,6 +376,8 @@ fn method_call(spelling: &str) -> MethodCallExpr {
         method: spelling.to_owned().into(),
         args: Vec::new(),
         span,
+        spawn: None,
+        chain_start: None,
     }
 }
 

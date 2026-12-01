@@ -205,7 +205,7 @@ fn dfr_21_reference_arg_rejected() {
 #[test]
 fn dfr_22_async_callee_rejected() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn cleanup() { println(9); }\nfn main() { defer cleanup(); println(1); }",
+        "async fn cleanup() { println(9); }\nfn main() { defer spawn cleanup(); println(1); }",
         &[],
     );
     assert!(!ok);
@@ -979,7 +979,7 @@ fn defer_result_18_await_is_e0905() {
 #[test]
 fn defer_result_19_nested_async_cleanup_call_is_e0905() {
     assert_dfr_compile_error(
-        "async fn cleanup() {}\nfn main() { defer { cleanup(); } }",
+        "async fn cleanup() {}\nfn main() { defer { spawn cleanup(); } }",
         "E0905",
     );
 }
@@ -988,7 +988,7 @@ fn defer_result_19_nested_async_cleanup_call_is_e0905() {
 fn defer_result_20_async_normal_exit_and_cancel_run_once() {
     assert_dfr_runs(
         &format!(
-            "{DEFER_RESULT_HELPER}\nasync fn normal() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"normal cleanup\"), }} }} }}\nasync fn waiting() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"cancel cleanup\"), }} }} await sleep(5000); }}\nasync fn main() {{ await normal(); let task = waiting(); await sleep(20); task.cancel(); await sleep(50); println(task.is_cancelled()); }}"
+            "{DEFER_RESULT_HELPER}\nasync fn normal() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"normal cleanup\"), }} }} }}\nasync fn waiting() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"cancel cleanup\"), }} }} await sleep(5000); }}\nasync fn main() {{ await normal(); let task = spawn waiting(); await sleep(20); task.cancel(); await sleep(50); println(task.is_cancelled()); }}"
         ),
         "normal cleanup\ncancel cleanup\ntrue\n",
     );
@@ -997,7 +997,7 @@ fn defer_result_20_async_normal_exit_and_cancel_run_once() {
 #[test]
 fn defer_result_21_async_cancel_body_reads_lexical_value() {
     assert_dfr_runs(
-        "async fn waiting() { let label = \"cleanup\" + \" value\"; defer { println(label); } await sleep(5000); }\nasync fn main() { let task = waiting(); await sleep(20); task.cancel(); await sleep(50); println(task.is_cancelled()); }",
+        "async fn waiting() { let label = \"cleanup\" + \" value\"; defer { println(label); } await sleep(5000); }\nasync fn main() { let task = spawn waiting(); await sleep(20); task.cancel(); await sleep(50); println(task.is_cancelled()); }",
         "cleanup value\ntrue\n",
     );
 }

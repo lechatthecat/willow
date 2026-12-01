@@ -71,14 +71,26 @@ impl TypeChecker {
         params: &[ParamInfo],
         args: &[CallArg],
         is_async: bool,
+        direct_await: bool,
     ) {
         if !is_async {
             return;
         }
-        // Every resolved async call retains its value arguments too, including
-        // module-qualified functions and instance/static methods.
-        self.check_async_capture(params, args);
+        // A spawned call hands its value arguments to a task that may run on
+        // another worker. A direct await runs the callee inside the current
+        // task, so no value crosses a task boundary there.
+        if !direct_await {
+            self.check_async_capture(params, args);
+        }
         for (param, arg) in params.iter().zip(args) {
+            // Same payload rule as a spawn loan that is awaited at once.
+            if direct_await
+                && !param.sending
+                && matches!(param.mode, ParamMode::Value)
+                && self.task_loan_candidate(&param.ty)
+            {
+                self.local.direct_await_args.insert(arg.expr.id());
+            }
             if matches!(param.mode, ParamMode::Reference { .. })
                 && matches!(arg.mode, CallArgMode::Reference { .. })
             {
@@ -1702,7 +1714,7 @@ mod printable_tests {
 
     #[test]
     fn pr17_task_rejected() {
-        print_err("async fn g() -> i64 { return 1; } fn main() { let t = g(); println(t); }");
+        print_err("async fn g() -> i64 { return 1; } fn main() { let t = spawn g(); println(t); }");
     }
 
     #[test]
@@ -1856,6 +1868,254 @@ mod reference_alias_index_tests {
                     .collect();
                 assert_eq!(actual, expected, "shape={shape} modes={modes:?}");
             }
+        }
+    }
+}
+
+impl TypeChecker {
+    /// Remember a call written with `spawn` before its arguments are checked.
+    pub(super) fn note_spawned_call(&mut self, call: ExprId, spawn: Option<Span>) {
+        if spawn.is_some() {
+            self.local.spawned_calls.insert(call);
+        }
+    }
+
+    /// Whether an async `call` runs inside the current task: everything but
+    /// `spawn f(args)`. A direct await (`await f(args)`) runs the callee in
+    /// place; any other unspawned async call is already E0814, whose fixes
+    /// are `await` (no task boundary) or `spawn` (checked when written).
+    pub(super) fn is_direct_await(&self, call: ExprId, callee_is_async: bool) -> bool {
+        callee_is_async && !self.local.spawned_calls.contains(&call)
+    }
+
+    /// Remember that `call` resolved to an async callee, for the task-start
+    /// check when the call's type is recorded.
+    pub(super) fn note_async_call(&mut self, call: ExprId, is_async: bool) {
+        if is_async {
+            self.local.async_calls.insert(call);
+        }
+    }
+
+    /// An async call starts a task only where it says so: `spawn f(args)`
+    /// starts one, `await f(args)` waits for it directly (E0814). `spawn`
+    /// in front of a call of a synchronous callee is rejected (E0815).
+    /// Constant work per call node: one set removal and two id compares.
+    pub(super) fn check_task_start_site(&mut self, expr: &Expr, generation: usize) {
+        let (id, spawn, start, callee) = match expr {
+            Expr::Call(c) => (c.id, c.spawn, Some(c.span), c.callee.as_str()),
+            Expr::MethodCall(m) => (m.id, m.spawn, m.chain_start, m.method.as_str()),
+            Expr::StaticCall(s) => (s.id, s.spawn, Some(s.span), s.method.as_str()),
+            _ => return,
+        };
+        let is_async = self.local.async_calls.remove(&id);
+        match spawn {
+            Some(keyword) if !is_async => {
+                self.local.rejected_spawns.insert(id);
+                if self.error_generation != generation {
+                    // The call itself failed to resolve; its own error says why.
+                    return;
+                }
+                let mut diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0815,
+                    format!(
+                        "`spawn` needs a call of an async function, but `{callee}` is not async"
+                    ),
+                )
+                .with_label(Label::primary(keyword, "`spawn` needs an async call"))
+                .with_label(Label::secondary(
+                    expr.span(),
+                    "this call runs synchronously",
+                ))
+                .with_help("call it without `spawn`, or make the callee an `async fn`");
+                if let Some(start) = start {
+                    diagnostic = diagnostic.with_fix(FixSuggestion::new(
+                        Span {
+                            end: start.start,
+                            ..keyword
+                        },
+                        "",
+                        "remove `spawn`",
+                    ));
+                }
+                self.push(diagnostic);
+            }
+            None if is_async && self.local.select_join_operand == Some(id) => {
+                let mut diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0814,
+                    format!("a `select` case needs a task, but `{callee}` is called directly"),
+                )
+                .with_label(Label::primary(
+                    expr.span(),
+                    "direct call in a `select` task case",
+                ))
+                .with_note(
+                    "the cases of a `select` race each other, so a task case waits for a task \
+                     that runs on its own; a direct call cannot race",
+                )
+                .with_help("start the call as a task: `await spawn f(args) => ...`");
+                if let Some(start) = start {
+                    diagnostic = diagnostic.with_fix(FixSuggestion::insertion(
+                        Span {
+                            end: start.start,
+                            ..start
+                        },
+                        "spawn ",
+                        "start the call as a task with `spawn`",
+                    ));
+                }
+                self.push(diagnostic);
+            }
+            None if is_async
+                && self.local.awaited_operand != Some(id)
+                && crate::parser::joins::is_join(callee) =>
+            {
+                // `join` waits for tasks that already run; it is awaited, never
+                // spawned (its task arguments are not `Sync`).
+                let mut diagnostic =
+                    Diagnostic::new(Severity::Error, ErrorCode::E0814, "`join` must be awaited")
+                        .with_label(Label::primary(expr.span(), "`join` is not awaited"))
+                        .with_help("write `await join(spawn f(), spawn g())`");
+                if let Some(start) = start {
+                    diagnostic = diagnostic.with_fix(FixSuggestion::insertion(
+                        Span {
+                            end: start.start,
+                            ..start
+                        },
+                        "await ",
+                        "wait for the tasks with `await`",
+                    ));
+                }
+                self.push(diagnostic);
+            }
+            None if is_async && self.local.awaited_operand != Some(id) => {
+                let mut diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0814,
+                    format!(
+                        "call of async function `{callee}` must be started with `spawn` or awaited"
+                    ),
+                )
+                .with_label(Label::primary(
+                    expr.span(),
+                    "async call neither spawned nor awaited",
+                ))
+                .with_help(
+                    "write `spawn f(args)` to start a task, or `await f(args)` to wait for it",
+                );
+                if self.local.receiver_operand == Some(id) {
+                    diagnostic = diagnostic.with_note(
+                        "to call a method on the task, parenthesize it: `(spawn f(args)).method()`",
+                    );
+                } else if let Some(start) = start {
+                    diagnostic = diagnostic.with_fix(FixSuggestion::insertion(
+                        Span {
+                            end: start.start,
+                            ..start
+                        },
+                        "spawn ",
+                        "start the call as a task with `spawn`",
+                    ));
+                }
+                self.push(diagnostic);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl TypeChecker {
+    /// W0803: a task started with `spawn` and bound to a local that nothing
+    /// reads. One walk of the body; each binding and each variable read is
+    /// one hash-map operation, so the pass is linear in the body size.
+    pub(super) fn warn_unused_spawned_tasks(&mut self, body: &Block) {
+        use crate::parser::iter::{AstEvent, AstWalk};
+        if self.template_precheck {
+            return;
+        }
+        struct Binding<'a> {
+            name: &'a str,
+            spawned: Option<&'a LetStmt>,
+            used: bool,
+        }
+        let mut bindings: Vec<Binding<'_>> = Vec::new();
+        let mut visible: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut scopes: Vec<usize> = Vec::new();
+        let mut lets: Vec<&LetStmt> = Vec::new();
+        let mut armed: Option<&LetStmt> = None;
+        let mut unused: Vec<&LetStmt> = Vec::new();
+        for event in AstWalk::new(AstEvent::Block(body)) {
+            match event {
+                AstEvent::EnterScope => scopes.push(bindings.len()),
+                AstEvent::ExitScope => {
+                    let start = scopes.pop().unwrap_or(0);
+                    for binding in bindings.drain(start..).rev() {
+                        if let Some(shadows) = visible.get_mut(binding.name) {
+                            shadows.pop();
+                        }
+                        if let Some(stmt) = binding.spawned
+                            && !binding.used
+                        {
+                            unused.push(stmt);
+                        }
+                    }
+                }
+                AstEvent::Stmt(Stmt::Let(stmt)) => lets.push(stmt),
+                AstEvent::ExitStmt(Stmt::Let(_)) => {
+                    lets.pop();
+                }
+                AstEvent::ExitExpr(expr) => {
+                    // The initializer just finished: the next binding is the
+                    // `let` name, not a lambda parameter inside the value.
+                    if let Some(stmt) = lets.last()
+                        && std::ptr::eq(expr, &stmt.init)
+                    {
+                        armed = Some(stmt);
+                    }
+                }
+                AstEvent::Bind(name) => {
+                    let spawned = armed.take().filter(|stmt| {
+                        stmt.init.spawn_keyword().is_some()
+                            && !name.starts_with('_')
+                            && !self.local.rejected_spawns.contains(&stmt.init.id())
+                    });
+                    visible.entry(name).or_default().push(bindings.len());
+                    bindings.push(Binding {
+                        name,
+                        spawned,
+                        used: false,
+                    });
+                }
+                AstEvent::Expr(Expr::Var(name, _, _)) => {
+                    if let Some(&index) = visible.get(name.as_str()).and_then(|v| v.last()) {
+                        bindings[index].used = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A binding the walk never closed lives in the body's own scope.
+        unused.extend(
+            bindings
+                .iter()
+                .filter(|b| !b.used)
+                .filter_map(|b| b.spawned),
+        );
+        unused.sort_by_key(|stmt| stmt.span.start);
+        for stmt in unused {
+            self.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    ErrorCode::W0803,
+                    format!("spawned task `{}` is never used", stmt.name),
+                )
+                .with_label(Label::primary(stmt.span, "task bound here and never read"))
+                .with_help(format!(
+                    "await it with `await {}`, or write `spawn f(args);` without `let` to detach it on purpose",
+                    stmt.name
+                )),
+            );
         }
     }
 }

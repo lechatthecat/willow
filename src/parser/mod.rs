@@ -6,6 +6,7 @@ mod flat_syntax;
 mod generic_closer_tests;
 pub(crate) mod import_usage;
 pub mod iter;
+pub(crate) mod joins;
 mod modifiers;
 pub(crate) mod ownership;
 mod pattern;
@@ -20,6 +21,10 @@ use ast::*;
 pub struct Parser {
     default_import_usage: import_usage::DefaultImportUsage,
     tuple_arities: std::collections::HashSet<usize>,
+    /// Arities of `join(t0, t1, ...)` task joins; see [`joins`].
+    join_arities: std::collections::HashSet<usize>,
+    /// Whether a free `join(...)` call is the built-in task join in this file.
+    join_builtin: bool,
     /// Payload nesting of the pattern being parsed; bounded by
     /// `pattern::MAX_PATTERN_DEPTH` so every pattern walk has a bounded depth.
     pattern_depth: usize,
@@ -110,6 +115,8 @@ impl Parser {
         Self {
             default_import_usage: Default::default(),
             tuple_arities: Default::default(),
+            join_arities: Default::default(),
+            join_builtin: joins::is_builtin(&tokens),
             pattern_depth: 0,
             tail_expressions: None,
             in_let_chain: false,
@@ -230,6 +237,9 @@ impl Parser {
         let mut arities: Vec<_> = self.tuple_arities.iter().copied().collect();
         arities.sort_unstable();
         items.extend(arities.into_iter().map(tuples::declaration));
+        let mut arities: Vec<_> = self.join_arities.iter().copied().collect();
+        arities.sort_unstable();
+        items.extend(arities.into_iter().map(joins::declaration));
         let mut program = Program {
             instantiation_types: Vec::new(),
             type_uses: std::mem::take(&mut self.type_uses),
@@ -353,6 +363,7 @@ impl Parser {
                         | TokenKind::SelfKw
                         | TokenKind::Match
                         | TokenKind::Await
+                        | TokenKind::Spawn
                         | TokenKind::Select
                         | TokenKind::I8
                         | TokenKind::I16

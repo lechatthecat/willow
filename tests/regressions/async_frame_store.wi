@@ -100,7 +100,7 @@ async fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut w = 0;
     while w < 4 {
-        tasks.push(build(w * 100000, 3000));
+        tasks.push(spawn build(w * 100000, 3000));
         w = w + 1;
     }
     let mut k = 0;

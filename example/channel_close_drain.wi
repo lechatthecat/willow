@@ -23,7 +23,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
 async fn main() {
     // Drain until the producer closes the channel — no sentinel value needed.
     let ch = Channel<i64>::new();
-    let p = producer(ch);
+    let p = spawn producer(ch);
     let mut total = 0;
     while true {
         match ch.recv_opt() {
