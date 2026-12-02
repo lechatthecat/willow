@@ -838,7 +838,9 @@ async fn main() {
     assert!(!out.contains("unreachable"), "{out}");
     assert!(out.contains("runtime panic: async-deep"), "{out}");
     assert!(out.contains("async stack (current task first)"), "{out}");
-    assert!(out.contains("async work"), "{out}");
+    // A direct await runs `work` on main's own task, so it is a call frame
+    // of task 1 rather than a task of its own.
+    assert!(out.contains("1: work at"), "{out}");
     assert!(out.contains("async main"), "{out}");
 }
 

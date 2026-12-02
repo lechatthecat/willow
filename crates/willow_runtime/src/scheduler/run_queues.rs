@@ -32,6 +32,9 @@ pub(super) struct LocalRunQueue {
     /// Wakes, yields and preemptions stay on the FIFO deque above.
     pub(super) spawned_owner: Mutex<Option<Worker<RuntimeTaskId>>>,
     pub(super) spawned_stealer: Stealer<RuntimeTaskId>,
+    /// Tasks only this worker may poll (a suspended native stack or a
+    /// preemption lease). Never stolen: a thief would only reroute them back.
+    pub(super) pinned: Injector<RuntimeTaskId>,
     pub(super) len: AtomicUsize,
     pub(super) prefer_global: AtomicBool,
 }
@@ -49,6 +52,7 @@ impl LocalRunQueue {
             stealer,
             spawned_owner: Mutex::new(Some(spawned)),
             spawned_stealer,
+            pinned: Injector::new(),
             len: AtomicUsize::new(0),
             prefer_global: AtomicBool::new(false),
         }
@@ -78,6 +82,14 @@ impl LocalRunQueue {
         if !published_to_owner {
             self.inbox.push(id);
         }
+        backlog
+    }
+
+    /// Publish a task that only this queue's worker may poll.
+    pub(super) fn publish_pinned(&self, id: RuntimeTaskId) -> usize {
+        // Count before publication, as in `publish`.
+        let backlog = self.len.fetch_add(1, Ordering::AcqRel) + 1;
+        self.pinned.push(id);
         backlog
     }
 
@@ -142,14 +154,20 @@ impl LocalRunQueue {
             let owner = slot
                 .as_ref()
                 .filter(|context| context.queue == self as *const _ as usize)?;
-            let fifo = || {
-                owner.worker.pop().or_else(|| {
-                    steal_retry_batch(&self.inbox, &owner.worker, &self.retry_observation)
-                })
-            };
-            let oldest_spawned = || steal_retry(&self.spawned_stealer, &self.retry_observation);
             let turn = owner.pops.get().wrapping_add(1);
             owner.pops.set(turn);
+            let pinned = || steal_retry(&self.pinned, &self.retry_observation);
+            let inbox = || steal_retry_batch(&self.inbox, &owner.worker, &self.retry_observation);
+            // Pinned tasks share the FIFO lane's turns; alternating which of
+            // the two goes first keeps either from starving the other.
+            let fifo = || {
+                if turn & 2 == 0 {
+                    owner.worker.pop().or_else(pinned).or_else(inbox)
+                } else {
+                    pinned().or_else(|| owner.worker.pop()).or_else(inbox)
+                }
+            };
+            let oldest_spawned = || steal_retry(&self.spawned_stealer, &self.retry_observation);
             // Newest-first alone could starve older spawns and the FIFO deque
             // behind an endless spawn chain, so each gets a bounded turn.
             if turn % OLDEST_SPAWN_TURN == 0 {
@@ -160,7 +178,11 @@ impl LocalRunQueue {
                 owner.spawned.pop().or_else(fifo)
             }
         });
-        let id = from_owner.or_else(|| self.steal_without_count());
+        // Only this queue's worker pops it, so its pinned tasks are fair game
+        // even while another drive holds the owner deque.
+        let id = from_owner
+            .or_else(|| steal_retry(&self.pinned, &self.retry_observation))
+            .or_else(|| self.steal_without_count());
         if id.is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
         }
@@ -428,12 +450,28 @@ impl RunQueues {
         }
     }
 
+    /// Requeue a still-runnable task that only `worker` may poll. Thieves
+    /// cannot take it, so no peer is woken for it.
+    pub(super) fn push_pinned(&self, worker: usize, id: RuntimeTaskId) {
+        let Some(queue) = self.locals.get(worker) else {
+            return self.push_rerouted(worker, id);
+        };
+        queue.publish_pinned(id);
+        if worker != current_worker() || SCHED_RUN_DEPTH.with(|depth| depth.get() == 0) {
+            self.observation.owner_notification();
+            self.parking.notify_worker(worker);
+        }
+        self.worker_metrics[worker]
+            .local_pushes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Return a pinned task to its owner and wake only that owner: an idle
     /// thief would just steal it and reroute it again.
     pub(super) fn push_rerouted(&self, owner: usize, id: RuntimeTaskId) {
         match self.locals.get(owner) {
             Some(queue) => {
-                queue.publish(id);
+                queue.publish_pinned(id);
                 self.observation.owner_notification();
                 self.parking.notify_worker(owner);
                 self.worker_metrics[owner]
@@ -637,14 +675,16 @@ impl RunQueues {
                 return false;
             };
             removed_from_owner
-                || Self::remove_from(
-                    &self.retry_observation,
-                    &queue.inbox,
-                    &queue.inbox,
-                    queue.inbox.len(),
-                    &queue.len,
-                    id,
-                )
+                || [&queue.inbox, &queue.pinned].into_iter().any(|source| {
+                    Self::remove_from(
+                        &self.retry_observation,
+                        source,
+                        source,
+                        source.len(),
+                        &queue.len,
+                        id,
+                    )
+                })
         })
     }
 
@@ -774,13 +814,15 @@ impl RunQueues {
                     }
                 }
             });
-            inspect(
-                &self.retry_observation,
-                &queue.inbox,
-                &queue.inbox,
-                queue.inbox.len(),
-                &mut ids,
-            );
+            for source in [&queue.inbox, &queue.pinned] {
+                inspect(
+                    &self.retry_observation,
+                    source,
+                    source,
+                    source.len(),
+                    &mut ids,
+                );
+            }
         }
         ids
     }
@@ -791,7 +833,11 @@ impl RunQueues {
             self.global_len.fetch_sub(1, Ordering::AcqRel);
         }
         for queue in &self.locals {
-            while queue.steal_without_count().is_some() {
+            while queue
+                .steal_without_count()
+                .or_else(|| steal_retry(&queue.pinned, &self.retry_observation))
+                .is_some()
+            {
                 queue.len.fetch_sub(1, Ordering::AcqRel);
             }
         }

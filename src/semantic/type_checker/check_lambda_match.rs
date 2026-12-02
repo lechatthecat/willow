@@ -286,9 +286,8 @@ impl TypeChecker {
     /// * `current_async_context`: a lambda has no `async` form in the grammar,
     ///   and the backend lifts its body into a plain private function. Leaving
     ///   the enclosing `async fn`'s context switched on told every check in
-    ///   here that the body had a task frame to suspend into, so `lock` passed
-    ///   E2603 and `await` passed E0801 and both reached codegen, where one
-    ///   ICEd on an unbound binding and the other on an unsplit await.
+    ///   here that the body had a task frame to suspend into, so `await`
+    ///   passed E0801 and reached codegen, which ICEd on an unsplit await.
     ///
     ///
     /// Restoring rather than clearing matters: the lambda is an expression of

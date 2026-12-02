@@ -4,7 +4,7 @@ use super::*;
 // The channel expr used to be re-evaluated at probe, unregister, recv, AND
 // on every wakeup re-probe — a side-effecting expression could register one
 // channel and receive from another. Now: coop selects stash the pointer in a
-// frame slot at entry; sync selects in a stack slot before the retry loop.
+// frame slot at entry; task-stack selects in a stack slot before the retry loop.
 
 #[test]
 fn seval_01_coop_select_single_eval_across_wakeup() {
@@ -31,7 +31,10 @@ fn seval_02_sync_select_single_eval_across_retries() {
 }
 
 #[test]
-fn sync_select_retry_uses_one_probe_graph_and_constant_idle_dispatch() {
+fn select_retry_uses_one_probe_graph_and_one_park_site() {
+    // Every function runs on a task: a select without `default` parks the
+    // task once per idle round, so the case count never multiplies the wait
+    // dispatch and the retry re-enters the same probe graph.
     for cases in [1, 8, 64] {
         let declarations = (0..cases)
             .map(|i| format!("let c{i} = Channel<i64>::new();"))
@@ -41,16 +44,14 @@ fn sync_select_retry_uses_one_probe_graph_and_constant_idle_dispatch() {
             .collect::<String>();
         let source = format!("fn main() {{ {declarations} select {{ {arms} }} }}");
         let calls = compile_and_collect_relocation_targets_all(&source, &[]);
-        for name in [
-            "willow_select_drive_is_quiescent",
-            "willow_select_idle_wait",
-        ] {
-            assert_eq!(
-                calls.iter().filter(|call| call.as_str() == name).count(),
-                1,
-                "{cases} cases must share {name}"
-            );
-        }
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "willow_select_park")
+                .count(),
+            1,
+            "{cases} cases must share one park site"
+        );
         let probes = calls
             .iter()
             .filter(|call| call.as_str() == "willow_channel_recv_ready")
@@ -60,18 +61,14 @@ fn sync_select_retry_uses_one_probe_graph_and_constant_idle_dispatch() {
             "retry must reuse the existing case probe graph"
         );
     }
-    for source in [
+    let calls = compile_and_collect_relocation_targets_all(
         "fn main() { let c = Channel<i64>::new(); select { let v = c.recv() => {} default => {} } }",
-        "async fn main() { let c = Channel<i64>::new(); select { let v = c.recv() => {} } }",
-    ] {
-        let calls = compile_and_collect_relocation_targets_all(source, &[]);
-        assert!(
-            !calls
-                .iter()
-                .any(|call| call == "willow_select_drive_is_quiescent"),
-            "default and cooperative selects must not acquire the synchronous slow path"
-        );
-    }
+        &[],
+    );
+    assert!(
+        !calls.iter().any(|call| call == "willow_select_park"),
+        "a select with a default case never waits"
+    );
 }
 
 #[test]

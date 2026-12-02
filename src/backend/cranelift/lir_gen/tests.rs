@@ -6,65 +6,6 @@ use crate::lexer::Lexer;
 use crate::parser::Parser;
 use willow_abi::runtime_symbols::names as rt;
 
-#[test]
-fn cleanup_stack_classifier_handles_deep_defer_trees_on_a_small_stack() {
-    std::thread::Builder::new()
-        .stack_size(1024 * 1024)
-        .spawn(|| {
-            use crate::ir::lowered::{LirDeferBody, LirDeferId};
-
-            fn region(instructions: Vec<LirInst>) -> LirFunction {
-                LirFunction {
-                    name: "cleanup".to_string().into(),
-                    is_async: false,
-                    params: Vec::new(),
-                    return_type: Type::Void,
-                    blocks: vec![LirBlock {
-                        id: BlockId(0),
-                        instrs: instructions,
-                        terminator: Terminator::CleanupReturn,
-                        recovery: Vec::new(),
-                    }],
-                    locals: Vec::new(),
-                    async_frame: Default::default(),
-                    captures: Vec::new(),
-                }
-            }
-
-            // Build the ownership tree directly: source lowering would
-            // obscure this classifier's stack usage with unrelated work.
-            const DEPTH: usize = 10_000;
-            let mut tree = region(Vec::new());
-            for _ in 0..DEPTH {
-                tree = region(vec![LirInst::Defer {
-                    id: LirDeferId(0),
-                    body: LirDeferBody {
-                        function: Box::new(tree),
-                        captures: Vec::new(),
-                        recovery_capable: false,
-                    },
-                    span: Span::dummy(),
-                }]);
-            }
-            assert!(!cleanup_needs_task_stack(&tree));
-
-            // A cycle only at the deepest leaf must still be discovered.
-            let mut leaf = &mut tree;
-            for _ in 0..DEPTH {
-                let LirInst::Defer { body, .. } = &mut leaf.blocks[0].instrs[0] else {
-                    unreachable!()
-                };
-                leaf = &mut body.function;
-            }
-            leaf.blocks[0].terminator = Terminator::Jump(BlockId(0));
-            assert!(cleanup_needs_task_stack(&tree));
-            // LirFunction's iterative Drop also runs on this small stack.
-        })
-        .expect("spawn classifier test thread")
-        .join()
-        .expect("classifier test thread");
-}
-
 /// The registration tables [`LirTypeCtx`] borrows, derived from a parsed
 /// single-file program the same way `compile_program` derives them: class
 /// layouts and bases from `class`/`extends`, interface and enum names from
@@ -794,6 +735,7 @@ fn flat_rvalues_reject_unknown_layouts_and_invalid_coercions() {
                 receiver_ty: point.clone(),
                 method: "get".into(),
                 is_async: false,
+                direct: false,
                 args: vec![],
                 arg_types: vec![],
                 result: Type::String,
@@ -6060,7 +6002,6 @@ fn r11h_unbalanced_defer_scopes_across_a_join_are_rejected() {
         is_async: false,
         locals: Vec::new(),
         captures: Vec::new(),
-        async_frame: Default::default(),
         blocks: vec![
             block(
                 0,
@@ -8521,18 +8462,6 @@ fn nonnegative_induction_rejects_async_capture_and_unrolled_definitions() {
             .all(|v| !v)
     );
     f.is_async = false;
-    let i = f.locals.iter().find(|l| l.name == "i").unwrap().id;
-    f.async_frame.locals.insert(
-        i,
-        crate::ir::lowered::async_liveness::FrameSlot { index: 0 },
-    );
-    assert!(
-        super::super::nonnegative::analyze(&f)
-            .locals
-            .iter()
-            .all(|v| !v)
-    );
-    f.async_frame.locals.clear();
     f.captures.push(crate::ir::lowered::LirCapture {
         name: "i".into(),
         source: "i".into(),
@@ -8553,42 +8482,6 @@ fn nonnegative_induction_rejects_async_capture_and_unrolled_definitions() {
     assert!(
         !super::super::nonnegative::analyze(&f).contains(&crate::ir::lowered::LirOperand::Local(i))
     );
-}
-
-#[test]
-fn builtin_identity_preserves_task_stack_call_boundaries() {
-    use crate::ir::lowered::LirRvalue;
-    for (name, boundary) in [
-        ("Option", false),
-        ("Result", false),
-        ("Map", false),
-        ("Channel", false),
-        ("Mutex", true),
-        ("RwLock", true),
-        ("Range", true),
-        ("User", true),
-        ("user::Map", true),
-    ] {
-        for callback in [false, true] {
-            let call = LirRvalue::StaticCall {
-                class: name.into(),
-                method: "new".into(),
-                is_async: false,
-                args: vec![],
-                arg_types: if callback {
-                    vec![Type::Fn(vec![], Box::new(Type::Void))]
-                } else {
-                    vec![]
-                },
-                result: Type::Void,
-            };
-            assert_eq!(
-                task_stack_boundary(&call),
-                boundary || callback,
-                "{name}, callback={callback}"
-            );
-        }
-    }
 }
 
 #[test]

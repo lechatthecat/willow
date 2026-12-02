@@ -68,7 +68,7 @@ pub(super) fn preserves_stack_helper(function: &LirFunction) -> bool {
                     }
                     ir_variants!(
                         LirRvalue;
-                        BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                        BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                         CaptureArrayOwner, ObjectAlloc, FieldLoad, FieldStore, StaticField,
                         StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall,
                         Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
@@ -122,12 +122,17 @@ pub(super) fn may_push_gc_roots(function: &LirFunction) -> bool {
                         LirRvalue::DirectCall { params, result, .. } => {
                             params.iter().all(immediate) && immediate(result)
                         }
+                        // A direct await may join a returned task, which
+                        // roots that task here.
                         LirRvalue::StaticCall {
-                            arg_types, result, ..
-                        } => arg_types.iter().all(immediate) && immediate(result),
+                            arg_types,
+                            result,
+                            direct,
+                            ..
+                        } => !direct && arg_types.iter().all(immediate) && immediate(result),
                         ir_variants!(
                             LirRvalue;
-                            BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                            BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                             ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
                             FieldLoad, FieldStore, StaticField, StaticStore, EnumAlloc,
                             EnumPayloadStore, ConstructorCall, Range, EnumMethod, BuiltinCall,
@@ -223,7 +228,7 @@ pub(super) fn is_safepoint_free_leaf(
                         }
                         ir_variants!(
                             LirRvalue;
-                            BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                            BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                             ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
                             FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc,
                             EnumPayloadStore, ConstructorCall, Range, EnumMethod, BuiltinCall,

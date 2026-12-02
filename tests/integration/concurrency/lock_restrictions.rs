@@ -2,18 +2,15 @@ use super::*;
 
 // ── V1 restrictions, as the compiler driver reports them ─────────────────────
 
-/// Perspective 28: E2603 — a park needs an async frame to resume into, so a
-/// `lock` in a sync function is refused rather than silently blocking a worker.
+/// Perspective 28: a `lock` in a plain function compiles and runs: every
+/// function runs on a task stack, and a contended acquisition parks it.
 #[test]
-fn lock_lower_28_sync_function_rejected() {
-    assert_compile_error_contains(
-        "fn helper(m: Mutex<i64>) { lock m as value { println(value); } }\nfn main() { }\n",
-        &[
-            "error[E2603]",
-            "only allowed in an async function",
-            "async fn",
-        ],
+fn lock_lower_28_sync_function_accepted() {
+    let (out, ok) = compile_and_run(
+        "fn helper(m: Mutex<i64>) { lock m as value { println(value); } }\nasync fn t(m: Mutex<i64>) { helper(m); }\nasync fn main() { let m = Mutex::new(7); helper(m); let h = spawn t(m); await h; }\n",
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "7\n7\n");
 }
 
 /// Perspective 29: E2604 — suspending inside the body would hold the lock

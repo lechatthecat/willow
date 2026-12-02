@@ -379,6 +379,18 @@ impl UnitCodegenContext<'_> {
                     willow_abi::dispatch_layout::class_slot_offset(slot as u32, pointer_bytes),
                     func_ref,
                 );
+                // An `async` method's synchronous body, entered by a direct
+                // `await` on the caller's stack; null for any other method.
+                if let Some(body) = self.task_body_of(func_id) {
+                    let body_ref = self.output.module.declare_func_in_data(body, &mut data);
+                    data.write_function_addr(
+                        willow_abi::dispatch_layout::class_direct_slot_offset(
+                            slot as u32,
+                            pointer_bytes,
+                        ),
+                        body_ref,
+                    );
+                }
             }
         }
         self.output.module.define_data(data_id, &data)?;

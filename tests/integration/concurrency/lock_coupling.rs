@@ -197,10 +197,13 @@ async fn main() {{
         );
         assert_compile_error_contains(&source, &[code]);
     }
-    assert_compile_error_contains(
-        "fn main() { let a = Mutex::new(1); lock walk a as n { break; } }",
-        &["E2603"],
+    // Every function runs on a task stack, so a walk in a plain function is
+    // accepted and parks like any other wait.
+    let (out, ok) = compile_and_run(
+        "fn main() { let a = Mutex::new(1); lock walk a as n { break; } println(\"walked\"); }",
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "walked\n");
     assert_compile_error_contains(
         r#"
 async fn main() {

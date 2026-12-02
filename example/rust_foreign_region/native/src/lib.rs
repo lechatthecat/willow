@@ -1,58 +1,50 @@
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Condvar, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-unsafe extern "C" {
-    fn willow_gc_register_mutator();
-    fn willow_sched_run() -> i64;
-    fn willow_blocking_active_jobs() -> i64;
-    fn willow_blocking_queued_jobs() -> i64;
-    fn willow_blocking_completed_jobs() -> i64;
-}
+/// How many Willow progress Tasks have finished their collections.
+static PROGRESS: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
-static CALLER: OnceLock<ThreadId> = OnceLock::new();
-
-pub fn remember_thread() {
-    CALLER.set(thread::current().id()).unwrap();
-    // This verification fixture registers synchronous main before the calls
-    // under test, so the other thread's collection must account for its roots.
-    unsafe { willow_gc_register_mutator() };
+pub fn progressed() {
+    let (count, changed) = &PROGRESS;
+    *count.lock().unwrap() += 1;
+    changed.notify_all();
 }
 
 pub fn unknown(text: &str) -> String {
-    wait_for_tasks(text)
+    wait_for_progress(text, 1)
 }
 
 pub fn blocking(text: &str) -> String {
-    wait_for_tasks(text)
+    wait_for_progress(text, 2)
 }
 
-fn native_callback(stack: &mut [u8; 65536], expected: *const u8) {
-    assert_eq!(thread::current().id(), *CALLER.get().unwrap());
+fn native_callback(stack: &mut [u8; 65536], expected: *const u8, caller: ThreadId) {
+    assert_eq!(thread::current().id(), caller);
     assert_eq!(stack.as_ptr(), expected);
     assert_eq!(stack[1234], 42);
 }
 
-fn wait_for_tasks(text: &str) -> String {
+fn wait_for_progress(text: &str, target: u64) -> String {
+    let caller = thread::current().id();
     let mut stack = [42u8; 65536];
     let address = stack.as_ptr();
-    native_callback(&mut stack, address);
+    native_callback(&mut stack, address, caller);
     let borrowed = text.as_ptr();
-    let (done, completed) = mpsc::channel();
-    // Explicitly drive already queued Willow Tasks on an independent thread.
-    // The caller remains blocked in its generated adapter's GC safe region.
-    let driver = thread::spawn(move || {
-        unsafe { willow_sched_run() };
-        done.send(()).unwrap();
-    });
-    completed
-        .recv_timeout(Duration::from_secs(30))
-        .expect("foreign call stalled Tasks or GC");
-    driver.join().unwrap();
-    native_callback(&mut stack, address);
+    // Block this native call until a Willow Task has collected garbage and
+    // reported back. The Task can only run if this call does not hold the
+    // scheduler worker or stall the collector.
+    let (count, changed) = &PROGRESS;
+    let mut seen = count.lock().unwrap();
+    while *seen < target {
+        let (next, wait) = changed
+            .wait_timeout(seen, Duration::from_secs(30))
+            .unwrap();
+        seen = next;
+        assert!(!wait.timed_out(), "foreign call stalled Tasks or GC");
+    }
+    drop(seen);
+    native_callback(&mut stack, address, caller);
     assert_eq!(text.as_ptr(), borrowed);
-    assert_eq!(unsafe { willow_blocking_active_jobs() }, 0);
-    assert_eq!(unsafe { willow_blocking_queued_jobs() }, 0);
-    assert_eq!(unsafe { willow_blocking_completed_jobs() }, 0);
     text.to_owned()
 }

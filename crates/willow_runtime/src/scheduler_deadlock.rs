@@ -66,6 +66,9 @@ fn append_waits(
                 let _ = write!(message, " spawned at {file}:{line}");
             }
             let _ = write!(message, " blocked on {}", operation(task));
+            if let Some(site) = task.execution_site() {
+                message.push_str(&site.location_text());
+            }
             for target in task.awaiting_ids() {
                 if links == MAX_LINKS {
                     truncated = true;

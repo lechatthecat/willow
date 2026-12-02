@@ -97,7 +97,7 @@ pub(crate) fn devirtualize_function_values(
                         LirRvalue::Use(LirOperand::Local(source)) => Def::Copy(*source),
                         ir_variants!(
                             LirRvalue;
-                            BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait,
+                            BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait,
                             Coerce, ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
                             FieldLoad, FieldStore, StaticField, StaticStore, StaticCall,
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,

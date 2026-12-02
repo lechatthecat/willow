@@ -228,8 +228,8 @@ fn same_task_14_15_unrecovered_and_spawned_panics_stay_fatal() {
     );
     assert!(!ok, "{out}");
     assert!(out.contains("lost"), "{out}");
-    assert!(out.contains("0: async inner at "), "{out}");
-    assert!(out.contains("1: async outer at "), "{out}");
+    assert!(out.contains("0: inner at "), "{out}");
+    assert!(out.contains("1: outer at "), "{out}");
     assert!(!out.contains("after"), "{out}");
     let (out, ok) = compile_and_run_check_exit(
         "async fn inner() -> i64 { await yield(); panic(\"task\"); }\nasync fn main() { defer match recover() { Some(i) => println(\"caught\"), None => println(\"none\"), } let t = spawn inner(); println(await t); }",
@@ -653,10 +653,11 @@ async fn main() {
 
 #[test]
 fn same_task_37_interface_imported_and_generic_callees_keep_the_task_id() {
-    // Every call form a direct await can reach must start its async callee
-    // inside the awaiting task: the relaxed task-boundary checks of a direct
-    // await are only sound when no task is created behind it. A task returned
-    // by a synchronous wrapper comes from an explicit `spawn` and stays separate.
+    // A direct await of a declared-async callee runs it on the awaiting task
+    // in every call form: free, module-qualified, imported generic, instance,
+    // static and virtual class methods. An interface method is a declared
+    // Task producer, so awaiting it joins the task its target returns, and a
+    // task returned by a synchronous wrapper comes from an explicit `spawn`.
     let module = r#"module model;
 import native::test_current_task;
 pub interface Worker extends Sync { fn work(self, f: fn(i64) -> i64) -> Task<i64>; }
@@ -720,7 +721,10 @@ async fn main() {
         &[("model.wi", module)],
     );
     assert!(ok, "{out}");
-    assert_eq!(out, "10\ntrue\ntrue\n");
+    // Seven declared-async callees share the task; the three interface
+    // awaits (`local.work`, `remote.work`, and the one inside `through`)
+    // each observe a task of their own.
+    assert_eq!(out, "7\nfalse\ntrue\n");
 }
 
 #[test]
@@ -770,5 +774,60 @@ async fn main() {
         let (out, ok) = compile_and_run_with_test_sync(source, &env);
         assert!(ok, "{budget:?}: {out}");
         assert_eq!(out, "43\npark\ntop\ncancelled\n", "{budget:?}");
+    }
+}
+
+#[test]
+fn same_task_39_virtual_direct_await_follows_the_declared_slot() {
+    // A virtual call through a declared-async slot enters an async override's
+    // body on the awaiting task and joins the task a synchronous
+    // Task-returning override hands back. A declared Task-returning slot is a
+    // task producer: awaiting it joins even when the override is async.
+    // Scalar, reference and void results cover every return shape.
+    let source = r#"
+import std::collections::Array;
+async fn leaf() -> i64 { await yield(); return test_current_task(); }
+async fn leaf_s() -> String { await yield(); return "spawned"; }
+open class Base {
+    pub open async fn kind(self) -> i64 { await yield(); return test_current_task(); }
+    pub open async fn name(self) -> String { await yield(); return "base"; }
+    pub open async fn touch(self) { await yield(); println("base touch"); }
+}
+class Spawning extends Base {
+    pub override fn kind(self) -> Task<i64> { return spawn leaf(); }
+    pub override fn name(self) -> Task<String> { return spawn leaf_s(); }
+}
+class Direct extends Base {
+    pub override async fn kind(self) -> i64 { await yield(); return test_current_task(); }
+    pub override async fn touch(self) { await yield(); println("direct touch"); }
+}
+open class Producer { pub open fn kind(self) -> Task<i64> { return spawn leaf(); } }
+class AsyncProducer extends Producer {
+    pub override async fn kind(self) -> i64 { await yield(); return test_current_task(); }
+}
+async fn main() {
+    let me = test_current_task();
+    let items: Array<Base> = [new Base(), new Spawning(), new Direct()];
+    for b in items {
+        println(await b.kind() == me);
+        println(await b.name());
+        await b.touch();
+    }
+    let p: Producer = new AsyncProducer();
+    println(await p.kind() == me);
+    println(await new AsyncProducer().kind() == me);
+    println(await super_kind(new Direct()) == me);
+}
+async fn super_kind(d: Direct) -> i64 { return await d.kind(); }
+"#;
+    let expected = "true\nbase\nbase touch\nfalse\nspawned\nbase touch\ntrue\nbase\ndirect touch\nfalse\ntrue\ntrue\n";
+    for budget in [None, Some("1")] {
+        let env: Vec<_> = budget
+            .map(|b| ("WILLOW_TASK_BUDGET", b))
+            .into_iter()
+            .collect();
+        let (out, ok) = compile_and_run_with_test_sync(source, &env);
+        assert!(ok, "{budget:?}: {out}");
+        assert_eq!(out, expected, "{budget:?}");
     }
 }

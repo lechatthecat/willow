@@ -839,8 +839,10 @@ fn main() {
 }
 
 #[test]
-fn panic_recover_39_sync_channel_would_block_is_recoverable() {
-    let (out, ok) = compile_and_run(
+fn panic_recover_39_main_blocked_on_a_full_channel_is_a_fatal_deadlock() {
+    // Main is a task: a send no task can ever drain is a runtime deadlock,
+    // which stops the program instead of raising a recoverable panic.
+    let (out, ok) = compile_and_run_check_exit(
         r#"
 fn main() {
     let channel = Channel<i64>::with_capacity(1);
@@ -853,8 +855,16 @@ fn main() {
 }
 "#,
     );
-    assert!(ok, "{out}");
-    assert_eq!(out, "send on full bounded channel would block\n1\n");
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("runtime deadlock: task 1 (main) blocked on channel/select"),
+        "{out}"
+    );
+    assert!(
+        out.contains("SendWait"),
+        "the witness names the send: {out}"
+    );
+    assert!(!out.contains("would block"), "{out}");
 }
 
 #[test]

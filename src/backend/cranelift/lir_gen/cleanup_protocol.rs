@@ -335,6 +335,7 @@ mod tests {
                     receiver_ty: Type::I64,
                     method: "run".into(),
                     is_async: false,
+                    direct: false,
                     args: vec![reference()],
                     arg_types: vec![Type::I64],
                     result: Type::Void,

@@ -301,28 +301,11 @@ fn task_await_rechecks_share_one_call_site_per_suspension() {
         let targets = compile_and_collect_relocation_targets_all(&source, &[]);
         let calls = targets
             .iter()
-            .filter(|name| *name == "willow_frame_await")
+            .filter(|name| *name == "willow_task_join")
             .count();
         assert_eq!(calls, awaits);
-        println!("awaits={awaits} terminal_check_call_sites={calls}");
+        println!("awaits={awaits} join_call_sites={calls}");
     }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn task_sleep_rechecks_deadline_after_injected_early_wakes() {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/sleep_wake_repro.py");
-    let output = Command::new("python3")
-        .arg(script)
-        .args(["--compiler", env!("CARGO_BIN_EXE_willow")])
-        .output()
-        .expect("run deterministic sleep wake regression");
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]
@@ -331,13 +314,12 @@ fn task_sleep_deadline_checks_have_linear_code_size() {
         let source = format!("async fn main() {{ {} }}", "await sleep(1);".repeat(sleeps));
         let targets = compile_and_collect_relocation_targets_all(&source, &[]);
         let count = |symbol| targets.iter().filter(|name| *name == symbol).count();
-        assert_eq!(count("willow_sched_sleep"), sleeps);
-        assert_eq!(count("willow_monotonic_millis"), 2 * sleeps);
-        println!(
-            "sleeps={sleeps} timer_sites={} clock_sites={}",
-            sleeps,
-            2 * sleeps
-        );
+        // The runtime owns the deadline and its re-checks after early wakes:
+        // one deadline and one wait call per `sleep`, no generated clock reads.
+        assert_eq!(count("willow_timer_value_sleep"), sleeps);
+        assert_eq!(count("willow_timer_value_await"), sleeps);
+        assert_eq!(count("willow_monotonic_millis"), 0);
+        println!("sleeps={sleeps} sleep_sites={sleeps}");
     }
 }
 

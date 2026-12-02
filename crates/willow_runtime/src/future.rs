@@ -303,9 +303,14 @@ impl WillowFutureVoid {
 
     pub fn sleep_after_millis(ms: i64) -> Self {
         let millis = ms.max(0) as u64;
-        WillowFutureVoid::Sleep {
-            deadline: crate::timer::scheduler_now() + Duration::from_millis(millis),
-        }
+        let now = crate::timer::scheduler_now();
+        // A duration past the platform's `Instant` range saturates to a
+        // deadline that is never reached in practice instead of panicking.
+        let deadline = now
+            .checked_add(Duration::from_millis(millis))
+            .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 60 * 60)))
+            .unwrap_or(now);
+        WillowFutureVoid::Sleep { deadline }
     }
 
     pub fn is_ready(&self) -> bool {

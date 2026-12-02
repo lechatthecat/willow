@@ -344,15 +344,11 @@ fn backend_symbol_errors_are_delivered_to_the_request() {
 #[test]
 fn imported_backend_warning_has_a_resolved_path_and_does_not_fail_build() {
     let f = Fixture::new("import helper; fn main() {}");
-    let mut source = String::from("pub async fn oversized() {\n");
-    for i in 0..1020 {
-        source.push_str(&format!("let value_{i}: i64 = {i};\n"));
-    }
-    source.push_str("}\n");
+    let params: Vec<String> = (0..1020).map(|i| format!("p_{i}: i64")).collect();
+    let source = format!("pub async fn oversized({}) {{ }}\n", params.join(", "));
     fs::write(f.0.join("helper.wi"), &source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .current_dir(&f.0)
-        .env("WILLOW_ASYNC_FRAME_ALL", "1")
         .args(["build", "main.wi", "-o", "app", "--format=ndjson"])
         .output()
         .unwrap();

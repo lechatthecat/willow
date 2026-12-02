@@ -97,8 +97,8 @@ fn main() {
 }
 
 /// Perspective 22. When nothing can ever make a case ready, a select with no
-/// `default` would block forever. That is a diagnosable program error, so the
-/// runtime raises it instead of silently skipping the select.
+/// `default` would block forever. Main is a task, so the scheduler reports a
+/// runtime deadlock with the waiting task instead of silently skipping it.
 #[test]
 fn sched_wake_22_select_without_default_reports_a_real_deadlock() {
     let (out, ok) = compile_and_run_check_exit(
@@ -115,7 +115,7 @@ fn main() {
     );
     assert!(!ok, "a blocking-forever select must not exit successfully");
     assert!(
-        out.contains("select would block forever"),
+        out.contains("runtime deadlock: task 1 (main) blocked on channel/select"),
         "missing deadlock diagnostic: {out}"
     );
     assert!(out.contains("before"), "the program ran up to the select");
@@ -125,11 +125,11 @@ fn main() {
     );
 }
 
-/// Perspective 23. The deadlock is a language panic like any other runtime
-/// fault, so a deferred `recover()` can observe it with its message.
+/// Perspective 23. A runtime deadlock is fatal, not a language panic: no
+/// task can ever run again, so a deferred `recover()` never observes it.
 #[test]
-fn sched_wake_23_select_deadlock_is_recoverable() {
-    let (out, ok) = compile_and_run(
+fn sched_wake_23_select_deadlock_is_fatal_not_recoverable() {
+    let (out, ok) = compile_and_run_check_exit(
         r#"
 fn blocked() {
     let ch = Channel<i64>::new();
@@ -149,12 +149,16 @@ fn main() {
 }
 "#,
     );
-    assert!(ok, "{out}");
+    assert!(!ok, "{out}");
     assert!(
-        out.contains("recovered:select would block forever"),
-        "recover must see the select diagnostic: {out}"
+        out.contains("runtime deadlock: task 1 (main) blocked on channel/select"),
+        "{out}"
     );
-    assert!(out.ends_with("after\n"), "execution resumes after recovery");
+    assert!(
+        !out.contains("recovered:"),
+        "recover must not see a deadlock: {out}"
+    );
+    assert!(!out.contains("after"), "execution must not resume: {out}");
 }
 
 /// Perspective 24. The deadlock diagnostic carries the select's own source
@@ -324,7 +328,7 @@ fn sched_wake_31_sync_recv_without_a_producer_still_reports_blocking() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
 // A helper hides the fresh channel from the compile-time permanent-wait
-// check so this still exercises the runtime would-block panic.
+// check so this still exercises the runtime deadlock report.
 fn empty_channel() -> Channel<i64> {
     return Channel<i64>::new();
 }
@@ -337,7 +341,7 @@ fn main() {
     );
     assert!(!ok, "{out}");
     assert!(
-        out.contains("recv on empty open channel would block"),
+        out.contains("runtime deadlock: task 1 (main) blocked on channel/select"),
         "missing recv diagnostic: {out}"
     );
 }
@@ -358,7 +362,7 @@ fn main() {
     );
     assert!(!ok, "{out}");
     assert!(
-        out.contains("send on full bounded channel would block"),
+        out.contains("runtime deadlock: task 1 (main) blocked on channel/select"),
         "missing send diagnostic: {out}"
     );
 }

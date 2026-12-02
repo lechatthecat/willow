@@ -952,6 +952,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 class,
                 method: method.to_owned(),
                 is_async: false,
+                direct: false,
                 args: operands,
                 arg_types,
                 result: expr.ty.clone(),
@@ -1148,6 +1149,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 method: call.method.to_string(),
                 // Filled once all method calls have been lowered.
                 is_async: false,
+                direct: false,
                 args: operands,
                 arg_types,
                 result: expr.ty.clone(),

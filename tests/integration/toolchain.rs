@@ -1486,11 +1486,6 @@ fn task_migration_allocation_context_has_linear_generated_size() {
             .count();
         assert_eq!(lookups, 0, "allocation must use the pinned context");
         assert!(!targets.iter().any(|name| name == "willow_stack_helper_set"));
-        assert!(
-            targets
-                .iter()
-                .any(|name| name == "willow_task_stack_enter_generated")
-        );
         assert!(!targets.iter().any(|name| name == "__willow_gc_tlab_state"));
         let slow_sites = targets
             .iter()

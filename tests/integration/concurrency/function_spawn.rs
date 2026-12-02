@@ -104,11 +104,11 @@ fn main() {
 }
 
 #[test]
-fn test_channel_recv_empty_open_panics_instead_of_defaulting() {
+fn test_channel_recv_empty_open_reports_deadlock_instead_of_defaulting() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
 // A helper hides the fresh channel from the compile-time permanent-wait
-// check so this still exercises the runtime would-block panic.
+// check so the permanent wait is reported by the runtime deadlock detector.
 fn empty_channel() -> Channel<i64> {
     return Channel<i64>::new();
 }
@@ -121,7 +121,8 @@ fn main() {
     );
     assert!(!ok, "empty open recv must fail instead of returning 0");
     assert!(
-        out.contains("runtime panic: recv on empty open channel would block"),
+        out.contains("runtime deadlock: task 1 (main) blocked on channel/select")
+            && out.contains("RecvWait -> channel"),
         "{out}"
     );
 }

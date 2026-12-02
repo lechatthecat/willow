@@ -428,9 +428,9 @@ impl Analysis<'_> {
                 AstEvent::Expr(Expr::Lambda(_)) => walk.skip_children(),
                 AstEvent::Expr(expr) if !held.is_empty() => {
                     if let Some(callee) = self.call_node(expr, &locals) {
-                        // A call alone is never rejected. `lock` is async-only (E2603) and
-                        // a critical section cannot await (E2604), so a same-stack callee
-                        // cannot acquire a lock in a program that passes those checks.
+                        // A call alone is never rejected here: the edge to the callee
+                        // orders every lock it takes after the held ones, and E2604
+                        // rejects a call that may wait while a lock is held.
                         let (nodes, ..) = held.last().cloned().unwrap();
                         for node in nodes {
                             self.graph.edge(node, callee, expr.span());

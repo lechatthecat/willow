@@ -608,29 +608,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         value_ty: &Type,
         destination: GcStoreDestination,
     ) {
-        if self.is_inline_pair(value_ty)
-            && destination == GcStoreDestination::AsyncFrameSlot
-            && self.suspension.coop_result_offset == Some(offset)
-        {
-            // The runtime task-id word remains at data slot 1. Pair results
-            // reserve data slot 2 for their payload, leaving this shared ABI intact.
-            let (first, payload) = self.builder.ins().isplit(value);
-            self.emit_gc_heap_store_classified(
-                owner,
-                offset,
-                first,
-                self.is_interface_pair(value_ty),
-                destination,
-            );
-            let payload_offset = super::async_frame_slot_offset(
-                2,
-                reference_type(self.module.target_config()).bytes(),
-            );
-            self.builder
-                .ins()
-                .store(MemFlagsData::new(), payload, owner, payload_offset);
-            return;
-        }
         let is_reference = is_gc_managed(value_ty, self.enum_infos);
         let value_has_header = self.is_header_pointer(value_ty)
             || option_repr::option_inner(value_ty).is_some_and(|inner| {

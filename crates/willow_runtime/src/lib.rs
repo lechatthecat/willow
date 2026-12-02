@@ -72,8 +72,6 @@ pub mod async_mutex;
 pub mod async_rwlock;
 pub mod atomic;
 pub mod blocking;
-#[cfg(feature = "borrow-migration-probe")]
-mod borrow_migration_probe;
 pub mod cancellation;
 pub mod channel;
 mod diagnostic_settings;
@@ -207,15 +205,59 @@ pub unsafe extern "C" fn runtime_start(argc: i32, argv: *mut *mut c_char) {
     // SAFETY: The compiler emits this entry with the bridge's startup calling convention and no
     // frame argument.
     unsafe { generated_context::invoke(__willow_static_init as *const (), std::ptr::null_mut()) };
-    // SAFETY: The compiler emits this entry with the bridge's startup calling convention and no
-    // frame argument.
-    unsafe { generated_context::invoke(willow_user_main as *const (), std::ptr::null_mut()) };
+    run_user_main();
     drop(runtime_tlab);
     gc::report_publication_stats_if_requested();
     gc::shutdown_mark_workers();
     gc_telemetry::flush_observations();
     rust_bridge_abi::report_normal_exit();
     panic_context::replace_current_context(previous_panic_context);
+}
+
+/// Run user `main` as the program's first logical task, then drive the
+/// scheduler until that task ends. `main` runs on its own native task stack
+/// like every spawned task, so each of its waits parks it instead of driving
+/// the scheduler from inside the wait. Targets without native task stacks call
+/// it directly and keep each wait's synchronous fallback.
+fn run_user_main() {
+    if !cfg!(any(
+        all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "macos",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "windows",
+            target_env = "msvc",
+            target_arch = "x86_64"
+        )
+    )) {
+        // SAFETY: The compiler emits this entry with the bridge's startup calling convention
+        // and no frame argument.
+        unsafe { generated_context::invoke(willow_user_main as *const (), std::ptr::null_mut()) };
+        return;
+    }
+    // Main carries no task frame: nothing joins it, so it needs no result or
+    // status word and allocates no managed object.
+    // SAFETY: `main_task_poll` never reads its frame argument, and the scheduler accepts a
+    // null frame for tasks without one.
+    let id = unsafe { scheduler::willow_sched_spawn(main_task_poll, std::ptr::null_mut()) };
+    scheduler::willow_sched_run_main(id);
+}
+
+/// Poll of the main task: one call runs all of `main` on the task's stack.
+/// A panic in `main` has already been reported and ended the process before
+/// this returns; a cancellation unwind returns here like any task body.
+extern "C" fn main_task_poll(_frame: *mut std::ffi::c_void) -> i32 {
+    scheduler::name_current_task(std::borrow::Cow::Borrowed("main"));
+    // SAFETY: The compiler emits this entry with the bridge's startup calling convention and no
+    // frame argument.
+    unsafe { generated_context::invoke(willow_user_main as *const (), std::ptr::null_mut()) };
+    task::RUNTIME_POLL_READY
 }
 
 /// # Safety

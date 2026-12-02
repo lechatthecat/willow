@@ -673,9 +673,15 @@ async fn main() {
         report.contains("async stack (current task first):"),
         "{report}"
     );
-    assert!(report.contains("0: async scaled"), "{report}");
-    assert_eq!(frames(&report), ["scaled at jobs.wi:10:9"], "{report}");
-    assert!(report.contains("1: async main at "), "{report}");
+    // A direct `await` runs the callee on the caller's task: it appears as a
+    // call frame, and the single task row is main's.
+    assert_eq!(
+        frames(&report),
+        ["scaled at jobs.wi:10:9", "main at main.wi:6:19"],
+        "{report}"
+    );
+    assert!(report.contains("0: async main at "), "{report}");
+    assert!(!report.contains("async scaled"), "{report}");
 }
 
 #[test]
@@ -817,18 +823,23 @@ fn panic_frames_async_method_locations_debug_and_release() {
             normalized.contains("runtime panic: async method at worker.wi:5:9"),
             "{report}"
         );
+        // Direct awaits run on main's task: the task row carries the panic
+        // site and, in debug builds, the call stack names each awaited call.
         assert!(
-            normalized.contains("0: async worker::Worker::fail at worker.wi:5:9"),
+            normalized.contains("0: async main at worker.wi:5:9 [task 1]"),
             "{report}"
         );
-        assert!(
-            normalized.contains("1: async middle at main.wi:3:"),
-            "{report}"
-        );
-        assert!(
-            normalized.contains("2: async main at main.wi:7:"),
-            "{report}"
-        );
+        if !release {
+            assert_eq!(
+                frames(&report),
+                [
+                    "worker::Worker::fail at worker.wi:5:9",
+                    "middle at main.wi:3:20",
+                    "main at main.wi:7:19"
+                ],
+                "{report}"
+            );
+        }
         assert!(!report.contains("<async task>"), "{report}");
     }
 }
@@ -940,7 +951,16 @@ fn assert_cancel_cleanup_frames(worker: &str, call: &str, name: &str, message: &
             .find(|text| text.starts_with("runtime panic:"))
             .unwrap_or_else(|| panic!("missing panic, release={release}: {report}"));
         assert!(panic.contains(message), "{report}");
-        let site = panic.rsplit_once(" at ").expect("located panic").1;
+        // Release builds record no location for runtime faults, as in any
+        // synchronous body; the task row still names the cleaning task.
+        let Some((_, site)) = panic.rsplit_once(" at ") else {
+            assert!(release, "unlocated debug panic: {report}");
+            assert!(
+                report.contains(&format!("0: async {name} [task 2]")),
+                "wrong async cleanup frame, release={release}: {report}"
+            );
+            continue;
+        };
         assert!(
             file_name(site).starts_with(&format!("worker.wi:{line}:")),
             "wrong cleanup location, release={release}: {report}"
@@ -1058,7 +1078,10 @@ fn source_runtime_names_generic_async() {
             };
             assert!(ok, "{report}");
             assert!(report.contains("runtime panic: async named"), "{report}");
-            assert!(report.contains(expected), "{report}");
+            // A direct await is a call frame; release builds record none.
+            if !release {
+                assert!(report.contains(&format!("0: {expected} at ")), "{report}");
+            }
             assert!(
                 !report.contains("$mono$")
                     && !report.contains("$local")

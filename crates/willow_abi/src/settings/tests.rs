@@ -286,11 +286,6 @@ fn probes() -> Vec<Probe> {
             ["true", "true", "false", "true", "true"],
         ),
         probe(
-            "WILLOW_ASYNC_FRAME_ALL",
-            || observe(async_frame_all),
-            ["false", "true", "true", "true", "true"],
-        ),
-        probe(
             "WILLOW_QUERY_CACHE",
             || observe(query_cache),
             ["false", "false", "false", "false", "true"],

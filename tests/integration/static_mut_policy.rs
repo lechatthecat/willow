@@ -2,12 +2,14 @@
 use super::support::*;
 
 const SLOT: &str = "class S { pub static mut n: i64 = 0; }";
-const TASK: &str = "async fn main() { S::n = S::n + 1; println(S::n); }";
+// Starting a second task is what shares `static mut` storage between tasks.
+const TASK: &str = "async fn bump() { S::n = S::n + 1; } async fn main() { let t = spawn bump(); await t; println(S::n); }";
 const GUARD: &str = "willow_sched_require_single_worker_statics";
 
 #[test]
 fn static_mut_policy_worker_matrix() {
-    // 1–5: single worker accepted; 2, 3, 8, and 32 workers rejected before user code.
+    // 1–5: single worker accepted; 2, 3, 8, and 32 workers rejected before the
+    // second task starts.
     let project = TestProject::new(
         "static_mut_workers",
         &[("main.wi", &format!("{SLOT} {TASK}"))],
@@ -42,6 +44,16 @@ fn static_mut_policy_sync_program_and_atomic_alternative() {
     );
     assert!(ok);
     assert_eq!(out, "7\n");
+    // 6b: the entry task alone, even across a channel round trip, starts no
+    // other task and so keeps running with a multi-worker configuration.
+    let (out, ok) = compile_and_run_with_env(
+        &format!(
+            "{SLOT} fn main() {{ let ch = Channel<i64>::with_capacity(1); ch.send(5); S::n = ch.recv(); println(S::n); }}"
+        ),
+        &[("WILLOW_WORKERS", "8")],
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "5\n");
     // 7–8: immutable atomic static is safe at both worker counts.
     for workers in ["1", "8"] {
         let (out, ok) = compile_and_run_with_env(
@@ -66,7 +78,9 @@ fn static_mut_policy_storage_shapes() {
         "open class S { pub static mut n: i64 = 0; } class Child extends S {}",
         "class S { pub static mut n: i64 = 0; pub static mut m: i64 = 1; }",
     ] {
-        let source = format!("{declaration} async fn main() {{ println(99); }}");
+        let source = format!(
+            "{declaration} async fn idle() {{}} async fn main() {{ let t = spawn idle(); await t; println(99); }}"
+        );
         let project = TestProject::new("static_mut_shape", &[("main.wi", &source)]);
         let build = project.compile("main.wi");
         assert!(
@@ -91,7 +105,10 @@ fn static_mut_policy_cross_module() {
                 "dep.wi",
                 "module dep; pub class S { pub static mut n: i64 = 0; }",
             ),
-            ("main.wi", "import dep; async fn main() { println(99); }"),
+            (
+                "main.wi",
+                "import dep; async fn idle() {} async fn main() { let t = spawn idle(); await t; println(99); }",
+            ),
         ],
     );
     let build = project.compile("main.wi");

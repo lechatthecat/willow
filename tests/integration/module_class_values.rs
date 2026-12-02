@@ -615,15 +615,17 @@ async fn main() {
 "#,
     );
     assert_project_output(&files, "8\n");
-    // Both bodies are async, and the walker logs those with the `async`
-    // prefix, so neither is asserted through [`assert_walker_compiled`].
+    // The walker logs `later` with the `async` prefix; `main` is the first
+    // task's ordinary synchronous entry.
     let (ok, stderr) = compile_temp_project_with_env_stderr(&files, "main.wi", &LIR_LOG);
     assert!(ok, "compile failed under the walker:\n{stderr}");
-    for function in ["later", "main"] {
-        let line = format!("compiling async `{function}` from lowered IR");
+    for line in [
+        "compiling async `later` from lowered IR",
+        "compiling `main` from lowered IR",
+    ] {
         assert!(
-            stderr.contains(&line),
-            "async `{function}` did not come from the walker:\n{stderr}"
+            stderr.contains(line),
+            "`{line}` missing from the walker log:\n{stderr}"
         );
     }
 }

@@ -662,7 +662,7 @@ fn main() {
 }
 "#,
         false,
-        "send on full bounded channel would block",
+        "runtime deadlock: task 1 (main) blocked on channel/select",
     );
 }
 
@@ -1614,7 +1614,7 @@ fn rsm_77_release_empty_open_channel_recv_fails() {
     assert_unhandled_fault(
         r#"
 // A helper hides the fresh channel from the compile-time permanent-wait
-// check so this still exercises the runtime would-block panic.
+// check so the permanent wait is reported by the runtime deadlock detector.
 fn empty_channel() -> Channel<i64> {
     return Channel<i64>::new();
 }
@@ -1625,7 +1625,7 @@ fn main() {
 }
 "#,
         true,
-        "recv on empty open channel would block",
+        "runtime deadlock: task 1 (main) blocked on channel/select",
     );
 }
 
@@ -1649,7 +1649,7 @@ fn main() {
 }
 "#,
         true,
-        "send on full bounded channel would block",
+        "runtime deadlock: task 1 (main) blocked on channel/select",
     );
 }
 
@@ -1698,7 +1698,7 @@ fn main() {
 }
 "#,
         false,
-        "send on full bounded channel would block",
+        "runtime deadlock: task 1 (main) blocked on channel/select",
     );
 }
 
@@ -1742,7 +1742,8 @@ fn main() {
         "the send on a full channel unexpectedly succeeded: {out}"
     );
     assert!(
-        out.contains("send on full bounded channel would block"),
+        out.contains("runtime deadlock: task 1 (main) blocked on channel/select")
+            && out.contains("SendWait"),
         "{out}"
     );
 }

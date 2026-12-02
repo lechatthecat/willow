@@ -151,10 +151,19 @@ pub extern "C" fn willow_timer_value_yield() -> u64 {
 
 /// Await a copied deadline through the same scheduler-aware wait as native
 /// futures. Bounded chunks avoid Instant overflow even for i64::MAX durations.
-/// Native-stack cancellation ends the wait; generated call checks handle exit.
+/// The `yield()` value (deadline 0) requeues a task behind other runnable
+/// work. Native-stack cancellation ends the wait; the ABI row carries the
+/// panic effect, so the generated unwind check after the call takes the
+/// cancellation edge.
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_timer_value_await(deadline: u64) -> u8 {
+    if deadline == 0 {
+        if crate::scheduler::can_park() {
+            crate::scheduler::willow_task_yield();
+        }
+        return 0;
+    }
     loop {
         let now = timer_elapsed().as_millis().min(u64::MAX as u128) as u64;
         let remaining = deadline.saturating_sub(now);

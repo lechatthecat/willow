@@ -637,6 +637,26 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .load(ptr_ty, MemFlagsData::new(), descriptor, offset)
     }
 
+    /// Load the direct entry of virtual slot `slot`: the synchronous body of
+    /// the receiver class's `async` target, or null.
+    pub(super) fn emit_class_direct_slot_load(
+        &mut self,
+        self_ptr: cranelift_codegen::ir::Value,
+        slot: usize,
+    ) -> cranelift_codegen::ir::Value {
+        let ptr_ty = reference_type(self.module.target_config());
+        let descriptor = self
+            .builder
+            .ins()
+            .load(ptr_ty, MemFlagsData::new(), self_ptr, 0i32);
+        let offset =
+            willow_abi::dispatch_layout::class_direct_slot_offset(slot as u32, ptr_ty.bytes())
+                as i32;
+        self.builder
+            .ins()
+            .load(ptr_ty, MemFlagsData::new(), descriptor, offset)
+    }
+
     /// The nearest class in `class_name`'s own ancestry — itself first — that
     /// defines `method_name`, so a subclass that INHERITS a method resolves to
     /// the implementation it actually inherits.

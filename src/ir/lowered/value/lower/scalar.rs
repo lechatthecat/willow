@@ -264,9 +264,91 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
     }
 
     fn finish_await(&mut self, node: &HirExpr, inner: &HirExpr) -> LirOperand {
+        use crate::semantic::type_checker::types::awaitable_task_type;
+        let task = self.values[&std::ptr::from_ref(inner)].clone();
+        let Some((result_ty, cancel_aware)) = awaitable_task_type(&inner.ty) else {
+            return LirOperand::Local(self.emit(
+                LirRvalue::AwaitFuture {
+                    future: task,
+                    result: node.ty.clone(),
+                },
+                node.ty.clone(),
+                node.span,
+            ));
+        };
+        // `await f(...)` runs the callee on the awaiting task's own stack: the
+        // task start just emitted for the call becomes a plain direct call.
+        if matches!(node.kind, HirExprKind::Await { direct: true, .. })
+            && !cancel_aware
+            && let LirOperand::Local(id) = task
+            && let Some(SourceInst::Compute {
+                local,
+                value: value @ LirRvalue::StartTask { .. },
+                ..
+            }) = self.emitted.last_mut()
+            && *local == id
+        {
+            let LirRvalue::StartTask {
+                callee,
+                args,
+                params,
+                output,
+            } = std::mem::replace(value, LirRvalue::Recover)
+            else {
+                unreachable!()
+            };
+            *value = LirRvalue::DirectCall {
+                callee,
+                args,
+                params,
+                result: output,
+            };
+            self.locals[id.0 as usize].ty = node.ty.clone();
+            return LirOperand::Local(id);
+        }
+        // A method or static call awaited without `spawn` is resolved at the
+        // call: a declared-async target runs on this task's stack, any other
+        // Task-returning target is joined right after it returns.
+        if matches!(node.kind, HirExprKind::Await { direct: true, .. })
+            && !cancel_aware
+            && let LirOperand::Local(id) = task
+            && let Some(SourceInst::Compute {
+                local,
+                value: value @ (LirRvalue::MethodCall { .. } | LirRvalue::StaticCall { .. }),
+                ..
+            }) = self.emitted.last_mut()
+            && *local == id
+        {
+            if let LirRvalue::StaticCall { class, method, .. } = value
+                && !user_static_callee(self.callables.resolution, *class, method)
+            {
+                return self.join_awaited(node, task, result_ty, cancel_aware);
+            }
+            let (LirRvalue::MethodCall { direct, result, .. }
+            | LirRvalue::StaticCall { direct, result, .. }) = value
+            else {
+                unreachable!()
+            };
+            *direct = true;
+            *result = node.ty.clone();
+            self.locals[id.0 as usize].ty = node.ty.clone();
+            return LirOperand::Local(id);
+        }
+        self.join_awaited(node, task, result_ty, cancel_aware)
+    }
+
+    fn join_awaited(
+        &mut self,
+        node: &HirExpr,
+        task: LirOperand,
+        result_ty: Type,
+        cancel_aware: bool,
+    ) -> LirOperand {
         LirOperand::Local(self.emit(
-            LirRvalue::AwaitFuture {
-                future: self.values[&std::ptr::from_ref(inner)].clone(),
+            LirRvalue::JoinTask {
+                task,
+                result_ty,
+                cancel_aware,
                 result: node.ty.clone(),
             },
             node.ty.clone(),
@@ -287,6 +369,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                     class,
                     method: method.to_owned(),
                     is_async: false,
+                    direct: false,
                     args: args
                         .iter()
                         .map(|arg| self.values[&std::ptr::from_ref(arg)].clone())
@@ -460,6 +543,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 method: call.method.to_string(),
                 // Filled in the common final call walk below.
                 is_async: false,
+                direct: false,
                 args: operands,
                 arg_types,
                 result: node.ty.clone(),
@@ -1475,3 +1559,15 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a static call resolves to user code, whose task-returning
+/// callees can be entered directly or joined by the backend. Builtin
+/// namespace and builtin-class calls keep an explicit join.
+fn user_static_callee(resolution: &LoweringDeclarations<'_>, class: TypeId, method: &str) -> bool {
+    !resolution.namespaces.contains_key(&class)
+        && (resolution
+            .modules
+            .get(&class)
+            .is_some_and(|module| module.contains_key(method))
+            || resolution.declared_method(class, method).is_some())
+}

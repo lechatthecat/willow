@@ -367,7 +367,7 @@ pub(crate) fn eliminate_dead_values(
                 // Keep operations that can allocate, mutate state, call user code, or fault.
                 ir_variants!(
                     LirRvalue;
-                    BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
+                    BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
                     CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
                     StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
                     EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
@@ -715,7 +715,7 @@ pub(crate) fn unroll_scalar_loops(function: &mut super::lowered::SourceFunction)
             }
             ir_variants!(
                 LirRvalue;
-                BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
+                BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
                 CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore,
                 StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
@@ -904,7 +904,7 @@ pub(crate) fn inline_scalar_leaves(
                             if !matches!(op, BinOp::Div | BinOp::Rem | BinOp::Pow) => {}
                         ir_variants!(
                             LirRvalue;
-                            BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                            BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                             ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
                             FieldLoad, FieldStore, StaticField, StaticStore, StaticCall,
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
@@ -1004,7 +1004,7 @@ pub(crate) fn inline_scalar_leaves(
                             },
                             ir_variants!(
                                 LirRvalue;
-                                BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait,
+                                BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait,
                                 Coerce, ArrayAlloc, CaptureArrayOwner, ArrayStore, Index,
                                 ObjectAlloc, FieldLoad, FieldStore, StaticField, StaticStore,
                                 StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
@@ -1230,7 +1230,7 @@ pub(crate) fn scalar_replace_objects(
                         && !matches!(op, BinOp::Div | BinOp::Rem | BinOp::Pow) => {}
                 ir_variants!(
                     V;
-                    BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                    BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                     ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad,
                     FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                     ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,

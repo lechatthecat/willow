@@ -33,15 +33,20 @@ impl DiagnosticState {
     }
 
     fn publish(&self, helper: TaskHelper) {
-        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::atomic::{Ordering::Relaxed, compiler_fence};
         // A synchronous fault interrupting publication can see an empty name,
         // but never a new length paired with an old pointer. All bytes are
-        // process-lifetime static data, and only the owning thread writes.
-        self.len.store(0, SeqCst);
+        // process-lifetime static data. Only the owning thread writes, and only
+        // that thread's fault handler reads: program order is the only order
+        // needed, so compiler fences replace hardware fences on this hot path.
+        self.len.store(0, Relaxed);
+        compiler_fence(std::sync::atomic::Ordering::SeqCst);
         let name = helper.unwrap_or_default();
-        self.name.store(name.as_ptr().cast_mut(), SeqCst);
-        self.len.store(name.len(), SeqCst);
-        self.task.store(helper.is_some(), SeqCst);
+        self.name.store(name.as_ptr().cast_mut(), Relaxed);
+        compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.len.store(name.len(), Relaxed);
+        self.task.store(helper.is_some(), Relaxed);
+        compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 
     fn get(&self) -> TaskHelper {
@@ -74,10 +79,12 @@ pub(crate) fn replace_generated_context(
         slot.borrow()
             .as_ref()
             .map_or(std::ptr::null(), |protection| {
-                protection
-                    .diagnostic()
-                    .context
-                    .swap(context.cast_mut(), std::sync::atomic::Ordering::SeqCst)
+                // Same-thread publication, as in `DiagnosticState::publish`.
+                let slot = &protection.diagnostic().context;
+                let previous = slot.load(std::sync::atomic::Ordering::Relaxed);
+                slot.store(context.cast_mut(), std::sync::atomic::Ordering::Relaxed);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                previous
             })
     })
 }

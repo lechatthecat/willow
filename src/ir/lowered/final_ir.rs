@@ -1,8 +1,8 @@
 //! Executable low-level IR. Every runtime input is an immediate or local operand.
 //! Source expression trees are confined to the private construction graph.
 use super::{
-    BlockId, LirAsyncFrameLayout, LirCapture, LirDeferId, LirLocal, LirLocalId, LirLockSlots,
-    LirOperand, LirRvalue, LirSelectOp, SuspendOp,
+    BlockId, LirCapture, LirDeferId, LirLocal, LirLocalId, LirLockSlots, LirOperand, LirRvalue,
+    LirSelectOp, SuspendOp,
 };
 use crate::diagnostics::Span;
 use crate::parser::ast::ExprId;
@@ -34,7 +34,6 @@ pub struct LirFunction {
     pub return_type: Type,
     pub blocks: Vec<LirBlock>,
     pub locals: Vec<LirLocal>,
-    pub async_frame: LirAsyncFrameLayout,
     pub captures: Vec<LirCapture>,
 }
 impl LirFunction {
@@ -123,7 +122,6 @@ impl Clone for LirFunction {
                         return_type: source.return_type.clone(),
                         blocks,
                         locals: source.locals.clone(),
-                        async_frame: source.async_frame.clone(),
                         captures: source.captures.clone(),
                     };
                     pending.push(Work::Finish(id, function, children));
@@ -332,7 +330,6 @@ fn empty_function() -> LirFunction {
         return_type: Type::Void,
         blocks: Vec::new(),
         locals: Vec::new(),
-        async_frame: Default::default(),
         captures: Vec::new(),
     }
 }
@@ -671,7 +668,6 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                     return_type: source.return_type,
                     blocks,
                     locals: source.locals,
-                    async_frame: source.async_frame,
                     captures: source.captures,
                 };
                 pending.push(FinishWork::Finish(id, function, children));

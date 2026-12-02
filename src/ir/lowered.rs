@@ -52,8 +52,6 @@ mod nested_cfg;
 pub mod value;
 pub use value::{LirOperand, LirPlace, LirRvalue};
 
-use async_liveness::LirAsyncFrameLayout;
-
 /// Borrowed instance-call operands shared by receiver preparation and call emission.
 #[derive(Clone, Copy)]
 struct MethodOperands<'a> {
@@ -94,9 +92,6 @@ pub(crate) struct SourceFunction {
     /// Stable identities for parameters, source locals, and LIR-synthesized
     /// temporaries. Source spans are diagnostic metadata only.
     pub locals: Vec<LirLocal>,
-    /// Frame ownership belongs to LIR: this is computed from the final CFG,
-    /// after synthetic locals and explicit suspension edges exist.
-    pub async_frame: LirAsyncFrameLayout,
     /// The captured environment this body is entered with, in slot order. Empty for every
     /// function that is not a lifted
     /// capturing lambda. Each entry is also a `parameter` local, because the
@@ -737,11 +732,6 @@ pub(crate) enum SourceTerminator {
     CleanupReturn,
 }
 
-#[cfg(test)]
-thread_local! {
-    static FINAL_ASYNC_ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// Lower every function (free functions and class methods, flattened as
 /// `Class::method`) of a typed-HIR program to basic blocks, with debug-build
 /// overflow checks (the conservative choice for callers without a mode).
@@ -797,13 +787,7 @@ pub(crate) fn lower_source_program_with(
         .chain(lambdas.iter_mut().map(|lambda| &mut lambda.function))
     {
         let liveness = lifetime::clear_dead_temporaries(function);
-        function.async_frame = if function.is_async {
-            #[cfg(test)]
-            FINAL_ASYNC_ANALYSES.with(|count| count.set(count.get() + 1));
-            async_liveness::analyze_with(&function.blocks, &function.locals, &liveness)
-        } else {
-            LirAsyncFrameLayout::default()
-        };
+        let _ = liveness;
         function.visit_expr_roots_mut(|expr| {
             expr.visit_mut_preorder(true, |node| {
                 if let HirExprKind::Lambda { body, .. } = &mut node.kind {
@@ -901,7 +885,6 @@ fn collect_lambda<'r>(
             return_type: (**ret).clone(),
             blocks,
             locals,
-            async_frame: LirAsyncFrameLayout::default(),
             captures: captures
                 .iter()
                 .map(|c| LirCapture {
@@ -1501,7 +1484,10 @@ fn lower_function<'r>(
     class: Option<&TypeId>,
     resolution: &'r LoweringDeclarations<'r>,
 ) -> SourceFunction {
-    let mut b = Builder::new(&f.params, f.is_async, resolution);
+    // Every body, `async` or not, is lowered as ordinary synchronous code: an
+    // async function's body runs on its task's own native stack, where each
+    // wait parks the whole stack.
+    let mut b = Builder::new(&f.params, false, resolution);
     b.return_type = f.return_type.clone();
     for clause in &f.requires {
         b.lower_stmt(&contract_check(clause.clone(), false));
@@ -1523,9 +1509,6 @@ fn lower_function<'r>(
         is_async: f.is_async,
         params: f.params.clone(),
         return_type: f.return_type.clone(),
-        // Planned once over the final graph after optimization and root
-        // clearing; every earlier layout would be discarded unread.
-        async_frame: LirAsyncFrameLayout::default(),
         blocks,
         locals,
         captures: Vec::new(),
@@ -2009,7 +1992,6 @@ impl<'r> Builder<'r> {
                 return_type: Type::Void,
                 blocks,
                 locals,
-                async_frame: LirAsyncFrameLayout::default(),
                 captures: Vec::new(),
             }),
             captures,
@@ -2694,14 +2676,6 @@ pub fn format_program(program: &LirProgram) -> String {
                 .join(", "),
             super::dump::type_text(&function.return_type)
         ));
-        for local in &function.locals {
-            if let Some(slot) = function.async_frame.slot(local.id) {
-                output.push_str(&format!(
-                    "  frame slot {}: local {} `{}`;\n",
-                    slot.index, local.id.0, local.name
-                ));
-            }
-        }
         for block in &function.blocks {
             output.push_str(&format!("bb{}:\n", block.id.0));
             for instruction in &block.instrs {

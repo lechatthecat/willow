@@ -46,7 +46,6 @@ impl TypeChecker {
     ///
     /// V1 rules, in the order they are reported:
     ///   * the target must be the lock type the mode requires (E2602),
-    ///   * the statement is legal only inside an `async fn` (E2603),
     ///   * no user-visible suspension inside the critical section (E2604),
     ///   * nested acquisitions must be provably distinct and ordered (E2605).
     ///
@@ -82,26 +81,6 @@ impl TypeChecker {
         } else {
             self.lock_target_type(s.mode, &s.target, &target_ty)
         };
-
-        // The lock statement parks the task on contention, so it needs an async
-        // frame to resume into. The blocking primitive is a separate type
-        // (`BlockingCell<T>`); `Mutex<T>` never changes meaning by context.
-        if !self.local.current_async_context {
-            self.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E2603,
-                    "scheduler-aware lock acquisition is only allowed in an async function",
-                )
-                .with_label(Label::primary(
-                    s.header_span(),
-                    format!("`{}` used in a synchronous function", s.mode.keyword()),
-                ))
-                .with_help(
-                    "mark the enclosing function `async fn`, or move the critical section into one",
-                ),
-            );
-        }
 
         // Evaluate every target in the outer scope, before introducing any
         // protected-value bindings or acquiring any member of the group.

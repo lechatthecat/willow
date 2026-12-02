@@ -108,7 +108,7 @@ impl Leaf {
                             ) => {}
                         ir_variants!(
                             LirRvalue;
-                            BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                            BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                             ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
                             FieldLoad, FieldStore, StaticField, StaticStore, StaticCall,
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
@@ -309,7 +309,7 @@ impl FuncGen<'_, '_> {
                 }
                 ir_variants!(
                     LirRvalue;
-                    BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                    BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                     ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad,
                     FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                     ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,

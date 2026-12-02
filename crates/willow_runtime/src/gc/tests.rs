@@ -6140,3 +6140,35 @@ fn checked_payload_validation_uses_only_the_selected_private_heap() {
 fn runtime_policy_check_due(bytes: u64) -> bool {
     runtime_policy_check_due_in(runtime(), bytes)
 }
+
+#[test]
+fn rootless_park_publishes_nothing_and_restores_relocation_state() {
+    let _guard = isolated_runtime();
+    reset_gc();
+    let before = parked_root_counts_for_test();
+    for relocatable in [false, true] {
+        let scope = relocatable.then(super::safepoint::RelocationSafeScope::enter);
+        // SAFETY: No shadow roots are live above depth 0 on this thread.
+        let token = unsafe { park_current_roots(0) };
+        assert_eq!(parked_root_counts_for_test(), before, "no entry published");
+        assert!(
+            !super::safepoint::relocation_safe(),
+            "scheduler side is runtime code"
+        );
+        crate::gc::minor_collect_internal();
+        // SAFETY: The token belongs to this park and no slots depend on it.
+        unsafe { resume_parked_roots(token) };
+        assert_eq!(super::safepoint::relocation_safe(), relocatable);
+        drop(scope);
+    }
+    for relocatable in [false, true] {
+        let scope = relocatable.then(super::safepoint::RelocationSafeScope::enter);
+        // SAFETY: No shadow roots are live above depth 0 on this thread.
+        let token = unsafe { park_current_roots(0) };
+        // SAFETY: Discarding a rootless park releases nothing any frame uses.
+        unsafe { discard_parked_roots(token) };
+        assert_eq!(parked_root_counts_for_test(), before);
+        drop(scope);
+    }
+    reset_gc();
+}

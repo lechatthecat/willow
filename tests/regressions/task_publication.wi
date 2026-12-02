@@ -16,7 +16,7 @@
 // A task result is handed over instead: a task handle cannot cross to
 // another task, so only the task holding it reads the result, and that task
 // becomes the owner of the result's young objects without publishing them
-// (`await build(1000)` below). The runtime publishes a result only if a
+// (`await builder` below). The runtime publishes a result only if a
 // handle reaches other tasks through a runtime path.
 //
 // A private long-lived container (`private`) is never published: its young
@@ -76,8 +76,10 @@ async fn producer(results: Channel<Item>, rounds: i64) -> i64 {
 
 async fn main() {
     // Task result handed over: main owns the 1000 items without
-    // publishing them.
-    let built = await build(1000);
+    // publishing them. (`await build(1000)` would run on main's own stack
+    // and allocate them as main's from the start.)
+    let builder = spawn build(1000);
+    let built = await builder;
     println(total(built));                      // 499500
 
     // Channel: the consumer reads lists the producer published.

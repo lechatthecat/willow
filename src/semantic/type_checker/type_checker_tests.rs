@@ -5197,32 +5197,19 @@ fn lock_check_11_unknown_target_reports_once() {
     );
 }
 
-// Perspective 12: a `lock` in a synchronous function is E2603 — V1 parks
-// the task, which only an async frame can do.
+// Perspective 12: a `lock` in a synchronous function is accepted. Every
+// function runs on a parkable task stack, so a contended acquisition parks
+// the task wherever the statement appears.
 #[test]
-fn lock_check_12_sync_function_rejected() {
-    let source = "fn helper(m: Mutex<i64>) { lock m as value { println(value); } }";
-    assert_lock_error_count(source, ErrorCode::E2603, 1);
-    let errors = lock_errors_ignoring_gate(source);
-    let e = errors.iter().find(|e| e.code == ErrorCode::E2603).unwrap();
-    assert!(
-        e.message.contains("only allowed in an async function"),
-        "{e:?}"
-    );
-    assert!(e.helps.iter().any(|h| h.contains("async fn")), "{e:?}");
+fn lock_check_12_sync_function_accepted() {
+    assert_lock_accepted("fn helper(m: Mutex<i64>) { lock m as value { println(value); } }");
 }
 
-// Perspective 13: E2603 names the form that was used, so `lock read` in a
-// sync fn does not talk about plain `lock`.
+// Perspective 13: both `RwLock` forms are accepted in a synchronous function.
 #[test]
-fn lock_check_13_sync_diagnostic_names_the_form() {
-    let errors =
-        lock_errors_ignoring_gate("fn helper(r: RwLock<i64>) { lock read r as value { } }");
-    let e = errors.iter().find(|e| e.code == ErrorCode::E2603).unwrap();
-    assert!(
-        e.labels.iter().any(|l| l.message.contains("`lock read`")),
-        "{e:?}"
-    );
+fn lock_check_13_sync_rwlock_forms_accepted() {
+    assert_lock_accepted("fn helper(r: RwLock<i64>) { lock read r as value { println(value); } }");
+    assert_lock_accepted("fn helper(r: RwLock<i64>) { lock write r as mut value { value = 1; } }");
 }
 
 // Perspective 14: an `await` inside the critical section is E2604 — holding
@@ -5471,14 +5458,11 @@ fn lock_check_30_mutex_has_no_accessor_methods() {
     );
 }
 
-// Perspective 31: a synchronous `main` is rejected like any other sync fn —
-// the entry point gets no exemption from the async requirement.
+// Perspective 31: a synchronous `main` takes a lock like any other function.
 #[test]
-fn lock_check_31_sync_main_rejected() {
-    assert_lock_error_count(
+fn lock_check_31_sync_main_accepted() {
+    assert_lock_accepted(
         "fn main() { let m = Mutex::new(0); lock m as value { println(value); } }",
-        ErrorCode::E2603,
-        1,
     );
 }
 
@@ -5881,8 +5865,8 @@ fn lock_check_58_waiting_interface_call_outside_lock_is_accepted() {
 //
 // Stage 5 lowers an arm that contains a lock to explicit LIR blocks, so a
 // contended acquisition has the same frame-backed resume edge as a lock in
-// the enclosing statement sequence. The former E2606 cases are accepted;
-// E2603 still rejects every lock in a synchronous function.
+// the enclosing statement sequence. The former E2606 cases are accepted,
+// in synchronous functions too.
 //
 // 20 perspectives:
 //   1 the reported ICE repro          11 arm of a match on an enum
@@ -5891,7 +5875,7 @@ fn lock_check_58_waiting_interface_call_outside_lock_is_accepted() {
 //   4 the help names a rewrite        14 `lock write` in an arm
 //   5 nested inside an `if`           15 the wildcard arm counts too
 //   6 nested inside a `while`         16 two arms report twice
-//   7 nested inside a `for`           17 sync fn reports E2603 alone
+//   7 nested inside a `for`           17 sync fn arm is accepted
 //   8 nested two matches deep         18 a match INSIDE the lock is fine
 //   9 a lock after a match is fine    19 a lock before a match is fine
 //  10 a lock with no match is fine    20 the three named rewrites compile
@@ -6065,15 +6049,13 @@ fn lock_arm_16_two_arms_report_twice() {
     );
 }
 
-// 17. A synchronous function reports E2603 alone. That the enclosing
-//     function is not async is the more basic fact about the same
-//     statement, and stacking a second rule on it would be noise.
+// 17. A lock in an arm of a synchronous function is accepted.
 #[test]
-fn lock_arm_17_sync_function_reports_only_e2603() {
-    let source = "fn main() { let m = Mutex::new(0); let w = 1; \
-                      match w { 1 => { lock m as mut v { v = v + 1; } } _ => {} } }";
-    assert_lock_error_count(source, ErrorCode::E2603, 1);
-    assert_lock_error_count(source, ErrorCode::E2606, 0);
+fn lock_arm_17_sync_function_arm_is_accepted() {
+    assert_lock_accepted(
+        "fn main() { let m = Mutex::new(0); let w = 1; \
+             match w { 1 => { lock m as mut v { v = v + 1; } } _ => {} } }",
+    );
 }
 
 // 18-19. The two orderings that stay legal, which is what makes the help's
@@ -6118,14 +6100,14 @@ fn lock_arm_20_awaiting_a_locking_helper_from_an_arm_is_accepted() {
 // `current_async_context`, `lock_depth`, `loop_depth`.
 //
 // Before the reset, an enclosing `async fn` kept the async context switched
-// on inside the body, so a `lock` there passed E2603 and an `await` there
-// passed E0801, and both reached codegen -- which panicked ("variable `v`
-// reached LIR codegen unbound", "a LIR value-position await reached
-// emission unsplit"). Both halves are covered here: that the body is
-// judged as its own function, and that the enclosing body is restored
-// afterwards, since a lambda is an expression the function continues past.
+// on inside the body, so an `await` there passed E0801 and reached codegen,
+// which panicked ("a LIR value-position await reached emission unsplit").
+// Both halves are covered here: that the body is judged as its own
+// function, and that the enclosing body is restored afterwards, since a
+// lambda is an expression the function continues past. A `lock` in a lambda
+// is accepted: the lifted body parks like any other function.
 //
-//   1 lock in an arm's lambda is E2603     7 async context is restored
+//   1 lock in an arm's lambda accepted     7 async context is restored
 //   2 and is NOT E2606                     8 await in a lambda is E0801
 //   3 lock in a lambda, no match at all    9 await after one still works
 //   4 lock in a section's lambda           10 a sync fn is unchanged
@@ -6137,14 +6119,12 @@ const TAKE_LOCK_FN: &str = "fn apply(m: Mutex<i64>, f: fn(Mutex<i64>) -> void) {
 /// The same, for a lambda that touches no lock.
 const TAKE_PLAIN_FN: &str = "fn call(f: fn(i64) -> i64) -> i64 { return f(1); } ";
 
-// 1-2. The reported ICE shape. It is E2603 -- the lambda body is not an
-// async function -- and specifically NOT E2606, whose premise (an arm of
-// the enclosing async fn) stops at the boundary.
+// 1-2. The reported ICE shape is accepted, and specifically NOT E2606,
+// whose premise (an arm of the enclosing function) stops at the boundary.
 #[test]
-fn lock_lambda_01_lock_in_an_arms_lambda_is_async_rejected() {
-    assert_lock_error_count(
-        &format!(
-            "{TAKE_LOCK_FN}\
+fn lock_lambda_01_lock_in_an_arms_lambda_is_accepted() {
+    assert_lock_accepted(&format!(
+        "{TAKE_LOCK_FN}\
                  async fn outer(m: Mutex<i64>, x: i64) {{ \
                      match x {{ \
                          1 => {{ apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); }} \
@@ -6152,10 +6132,7 @@ fn lock_lambda_01_lock_in_an_arms_lambda_is_async_rejected() {
                      }} \
                  }} \
                  async fn main() {{ let m = Mutex::new(0); await outer(m, 1); }}"
-        ),
-        ErrorCode::E2603,
-        1,
-    );
+    ));
 }
 
 #[test]
@@ -6176,25 +6153,21 @@ fn lock_lambda_02_lock_in_an_arms_lambda_is_not_an_arm_diagnostic() {
     );
 }
 
-// 3. No `match` anywhere: the leak was never about arms, so the plainest
-// shape has to be rejected too.
+// 3. No `match` anywhere: the plainest shape is accepted too.
 #[test]
-fn lock_lambda_03_lock_in_a_lambda_with_no_match_is_rejected() {
-    assert_lock_error_count(
-        &format!(
-            "{TAKE_LOCK_FN}\
-                 async fn outer(m: Mutex<i64>) {{ \
-                     apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); \
-                 }} \
-                 async fn main() {{ let m = Mutex::new(0); await outer(m); }}"
-        ),
-        ErrorCode::E2603,
-        1,
-    );
+fn lock_lambda_03_lock_in_a_lambda_with_no_match_is_accepted() {
+    assert_lock_accepted(&format!(
+        "{TAKE_LOCK_FN}\
+             async fn outer(m: Mutex<i64>) {{ \
+                 apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); \
+             }} \
+             async fn main() {{ let m = Mutex::new(0); await outer(m); }}"
+    ));
 }
 
 // 4. A lambda CONSTRUCTED in a critical section holds nothing when it
-// runs, so its body is not a nested acquisition: E2603, not E2605.
+// runs, so its body is not a nested acquisition: no E2605. Calling it
+// inside the section is E2604, because the lambda's lock may wait.
 #[test]
 fn lock_lambda_04_lock_in_a_sections_lambda_is_not_nesting() {
     let source = format!(
@@ -6207,7 +6180,7 @@ fn lock_lambda_04_lock_in_a_sections_lambda_is_not_nesting() {
              }} \
              async fn main() {{ let m = Mutex::new(0); let n = Mutex::new(0); await outer(m, n); }}"
     );
-    assert_lock_error_count(&source, ErrorCode::E2603, 1);
+    assert_lock_error_count(&source, ErrorCode::E2604, 1);
     assert_lock_error_count(&source, ErrorCode::E2605, 0);
 }
 
@@ -6217,7 +6190,7 @@ fn lock_lambda_04_lock_in_a_sections_lambda_is_not_nesting() {
 // a lock in an arm to explicit blocks and the rule is gone,
 // so what is pinned here is the shape itself: an arm that runs a lambda and
 // then acquires a lock is accepted, with no residue of the lambda's own
-// (synchronous, E2603-worthy) body left behind on the enclosing async fn.
+// own body left behind on the enclosing function.
 #[test]
 fn lock_lambda_05_an_arm_resumes_after_the_lambda() {
     assert_lock_accepted(&format!(
@@ -6294,40 +6267,30 @@ fn lock_lambda_09_await_after_a_lambda_is_still_accepted() {
     ));
 }
 
-// 10. A lambda in a SYNC function reported E2603 correctly before the
-// reset, because there was no async context to inherit. Pin that: the fix
-// must not change the case that already worked.
+// 10. A lambda in a synchronous function is accepted the same way.
 #[test]
-fn lock_lambda_10_a_sync_enclosing_function_is_unchanged() {
-    assert_lock_error_count(
-        &format!(
-            "{TAKE_LOCK_FN}\
-                 fn outer(m: Mutex<i64>) {{ \
-                     apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); \
-                 }} \
-                 fn main() {{ let m = Mutex::new(0); outer(m); }}"
-        ),
-        ErrorCode::E2603,
-        1,
-    );
+fn lock_lambda_10_a_sync_enclosing_function_is_accepted() {
+    assert_lock_accepted(&format!(
+        "{TAKE_LOCK_FN}\
+             fn outer(m: Mutex<i64>) {{ \
+                 apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); \
+             }} \
+             fn main() {{ let m = Mutex::new(0); outer(m); }}"
+    ));
 }
 
-// 11. Both `RwLock` modes park the same way, so both cross the boundary
-// the same way.
+// 11. Both `RwLock` modes park the same way, so both are accepted in a
+// lambda.
 #[test]
-fn lock_lambda_11_both_rwlock_modes_are_rejected_in_a_lambda() {
+fn lock_lambda_11_both_rwlock_modes_are_accepted_in_a_lambda() {
     for mode in ["read", "write"] {
-        assert_lock_error_count(
-            &format!(
-                "fn apply(l: RwLock<i64>, f: fn(RwLock<i64>) -> void) {{ f(l); }} \
-                     async fn outer(l: RwLock<i64>) {{ \
-                         apply(l, |c| {{ lock {mode} c as v {{ println(v); }} }}); \
-                     }} \
-                     async fn main() {{ let l = RwLock::new(0); await outer(l); }}"
-            ),
-            ErrorCode::E2603,
-            1,
-        );
+        assert_lock_accepted(&format!(
+            "fn apply(l: RwLock<i64>, f: fn(RwLock<i64>) -> void) {{ f(l); }} \
+                 async fn outer(l: RwLock<i64>) {{ \
+                     apply(l, |c| {{ lock {mode} c as v {{ println(v); }} }}); \
+                 }} \
+                 async fn main() {{ let l = RwLock::new(0); await outer(l); }}"
+        ));
     }
 }
 

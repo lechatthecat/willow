@@ -46,9 +46,10 @@ fn ppol_04_deep_chain_reported() {
         "async fn a() -> i64 { await yield(); panic(\"deep\"); }\nasync fn b() -> i64 { return await a(); }\nasync fn c() -> i64 { return await b(); }\nasync fn main() { println(await c()); }",
     );
     assert!(!ok);
-    assert!(out.contains("async a"), "{out}");
-    assert!(out.contains("async b"), "{out}");
-    assert!(out.contains("async c"), "{out}");
+    assert!(out.contains("0: a at "), "{out}");
+    assert!(out.contains("1: b at "), "{out}");
+    assert!(out.contains("2: c at "), "{out}");
+    assert!(out.contains("3: main at "), "{out}");
 }
 
 #[test]

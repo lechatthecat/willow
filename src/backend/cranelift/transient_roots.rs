@@ -239,7 +239,7 @@ fn called_value(value: &LirRvalue) -> Option<LirLocalId> {
         } if !args.iter().any(|arg| arg.locals().contains(callee)) => Some(*callee),
         ir_variants!(
             LirRvalue;
-            BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
+            BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
             StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
             EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
@@ -290,7 +290,7 @@ fn inspected_array(value: &LirRvalue) -> Option<LirLocalId> {
         } if scalar(element) => Some(*array),
         ir_variants!(
             LirRvalue;
-            BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
+            BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
             StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
             EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,

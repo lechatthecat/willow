@@ -625,8 +625,8 @@ fn channel_element_20_example_is_fully_lir() {
         ("buffered_numbers", ""),
         ("buffered_strings_explicit", ""),
         ("buffered_strings_bounded", ""),
-        ("consume", "async "),
-        ("main", "async "),
+        ("consume", ""),
+        ("main", ""),
     ] {
         let line = format!("[lir] compiling {prefix}`{function}` from lowered IR");
         assert!(

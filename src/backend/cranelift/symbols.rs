@@ -165,21 +165,15 @@ pub(crate) fn class_descriptor_symbol(class_name: &str) -> String {
     with_role(&backend_symbol_component(class_name), "descriptor")
 }
 
-/// `{fn}$poll` — the state-machine body of `async fn main`.
-pub(crate) fn poll_symbol(function_symbol: &str) -> String {
-    with_role(function_symbol, "poll")
+/// `{symbol}$body` — the synchronous body behind task constructor `symbol`.
+pub(crate) fn task_body_symbol(symbol: &str) -> String {
+    with_role(symbol, "body")
 }
 
-/// `{fn}$coop_poll` — the state-machine body of a cooperative async function
-/// or method.
-pub(crate) fn coop_poll_symbol(function_symbol: &str) -> String {
-    with_role(function_symbol, "coop_poll")
-}
-
-/// `{fn}$coop_cancel` — the cancellation entry point paired with a
-/// `$coop_poll` body.
-pub(crate) fn coop_cancel_symbol(function_symbol: &str) -> String {
-    with_role(function_symbol, "coop_cancel")
+/// `{symbol}$run` — the native-stack scheduler entry that runs task
+/// constructor `symbol`'s body.
+pub(crate) fn task_run_symbol(symbol: &str) -> String {
+    with_role(symbol, "run")
 }
 
 /// `$lambda.{n}` — the lifted top-level function for the `n`th lambda.
@@ -529,15 +523,14 @@ mod mangling_tests {
         assert_ne!(vtable_symbol("a::b", "c"), vtable_symbol("a", "b::c"));
     }
 
-    /// Perspective 44: the three async roles derived from one function are
+    /// Perspective 44: the task roles derived from one function are
     /// distinct from each other and from the function itself.
     #[test]
-    fn unit_mangle_44_async_roles_are_distinct() {
+    fn unit_mangle_44_task_roles_are_distinct() {
         let base = "math.compute";
         let derived = [
-            poll_symbol(base),
-            coop_poll_symbol(base),
-            coop_cancel_symbol(base),
+            task_body_symbol(base),
+            task_run_symbol(base),
             base.to_string(),
         ];
         assert_eq!(
@@ -545,7 +538,8 @@ mod mangling_tests {
             derived.len(),
             "{derived:?}"
         );
-        assert_eq!(poll_symbol(base), "math.compute$poll");
+        assert_eq!(task_body_symbol(base), "math.compute$body");
+        assert_eq!(task_run_symbol(base), "math.compute$run");
     }
 
     /// Perspective 45: lambda symbols are unique per index and unspellable in
@@ -611,9 +605,8 @@ mod mangling_tests {
             class_method_symbol_name(&known, "shapes::Square", "area"),
             static_property_symbol("Config", "size"),
             vtable_symbol("Dog", "Animal"),
-            poll_symbol("willow_user_main"),
-            coop_poll_symbol("worker"),
-            coop_cancel_symbol("worker"),
+            task_body_symbol("willow_user_main"),
+            task_run_symbol("worker"),
             lambda_symbol(3),
         ] {
             assert!(

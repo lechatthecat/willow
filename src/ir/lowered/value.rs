@@ -222,6 +222,17 @@ pub enum LirRvalue {
         future: LirOperand,
         result: Type,
     },
+    /// Wait for a started task to end and read its result. Parks the waiting
+    /// task; a cancelled waiter unwinds.
+    JoinTask {
+        task: LirOperand,
+        /// The task's own output type.
+        result_ty: Type,
+        /// `TaskResult<T>`: a cancelled task yields `Err(Cancelled)` instead
+        /// of a located failure.
+        cancel_aware: bool,
+        result: Type,
+    },
     StartTask {
         callee: FunctionId,
         args: Vec<LirOperand>,
@@ -285,6 +296,10 @@ pub enum LirRvalue {
         class: TypeId,
         method: String,
         is_async: bool,
+        /// `await` of this call without `spawn`; `result` is the task's
+        /// output. A declared-async target runs on the caller's stack;
+        /// otherwise the returned task is joined.
+        direct: bool,
         args: Vec<LirOperand>,
         arg_types: Vec<Type>,
         result: Type,
@@ -363,6 +378,10 @@ pub enum LirRvalue {
         /// Can dispatch to an async declaration (including an override).
         /// A synchronous Task-returning method alone does not set this bit.
         is_async: bool,
+        /// `await` of this call without `spawn`; `result` is the task's
+        /// output. A declared-async slot runs its resolved target on the
+        /// caller's stack; otherwise the returned task is joined.
+        direct: bool,
         args: Vec<LirOperand>,
         arg_types: Vec<Type>,
         result: Type,
@@ -483,7 +502,7 @@ impl LirRvalue {
             Self::Unary { op, operand, ty } => is_overflow_checked_unary(op, operand, ty),
             ir_variants!(
                 Self;
-                BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                 ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad,
                 FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
@@ -515,6 +534,9 @@ impl LirRvalue {
             Self::ReferenceDebug { argument, .. } => destination.ty == Type::Void && matches!(argument, LirOperand::Reference { .. }) && argument.ty(locals).is_some(),
             Self::Use(operand) => plain_ty(operand) == Some(&destination.ty),
             Self::StartTask { args, params, output, .. } => matches!(&destination.ty, Type::Generic(name, payloads) if builtin_types::resolve_name(name) == Some(Builtin::Task) && payloads == std::slice::from_ref(output)) && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| arg.ty(locals).as_ref() == Some(param)),
+            Self::JoinTask { task, result_ty, cancel_aware, result } => destination.ty == *result
+                && plain_ty(task).is_some_and(|task| crate::semantic::type_checker::types::awaitable_task_type(task) == Some((result_ty.clone(), *cancel_aware))
+                    && crate::semantic::type_checker::types::await_output_type(task).as_ref() == Some(result)),
             Self::AwaitFuture { future, result } => destination.ty == *result && matches!(plain_ty(future), Some(Type::Generic(name, payloads)) if builtin_types::resolve_name(name) == Some(Builtin::Future) && payloads == std::slice::from_ref(result)),
             Self::SelectIdleWait { deadlines, quiescent } => destination.ty == Type::Bool && plain_ty(quiescent) == Some(&Type::Bool) && deadlines.iter().all(|operand| plain_ty(operand) == Some(&Type::I64)),
             Self::Coerce { value, source, target } => plain_ty(value) == Some(source) && destination.ty == *target,
@@ -620,6 +642,7 @@ impl LirRvalue {
             | Self::StringLiteral(_)
             | Self::FunctionRef { .. } => (None, None, &[]),
             Self::AwaitFuture { future: value, .. }
+            | Self::JoinTask { task: value, .. }
             | Self::Use(value)
             | Self::Coerce { value, .. }
             | Self::StaticStore { value, .. }
@@ -1103,6 +1126,7 @@ mod tests {
                 receiver_ty: Type::Named(class),
                 method: "read".into(),
                 is_async: false,
+                direct: false,
                 args: vec![reference_to(1)],
                 arg_types: vec![Type::I64],
                 result: Type::Void,

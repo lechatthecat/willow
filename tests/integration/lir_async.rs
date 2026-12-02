@@ -138,11 +138,12 @@ fn assert_lir_logged(source: &str, expected: &str, functions: &[&str]) {
     let (ok, stderr) = compile_with_compiler_env(source, &[("WILLOW_LIR_LOG", "1")]);
     assert!(ok, "logged LIR compile failed: {stderr}");
     for function in functions {
+        // `async fn main` runs as a plain body on the root task.
         assert!(
             stderr.contains(&format!(
                 "[lir] compiling async `{function}` from lowered IR"
-            )),
-            "async function `{function}` did not use LIR: {stderr}"
+            )) || stderr.contains(&format!("[lir] compiling `{function}` from lowered IR")),
+            "function `{function}` did not use LIR: {stderr}"
         );
     }
 }
@@ -620,10 +621,11 @@ fn async_lir_26_await_example_is_fully_lir() {
         "tests/regressions/lir_async_await.wi did not compile: {stderr}"
     );
     // Compiling at all is the proof since the lowered-IR cutover — a body outside the
-    // subset is a hard `E0800` — so what is left to check is that the async
-    // bodies really went through the async LIR path and not some other one.
+    // subset is a hard `E0800` — so what is left to check is that task bodies
+    // went through the task-entry path and `main` through the plain one.
     assert!(
-        stderr.contains("[lir] compiling async `main` from lowered IR"),
+        stderr.contains("[lir] compiling async `double` from lowered IR")
+            && stderr.contains("[lir] compiling `main` from lowered IR"),
         "tests/regressions/lir_async_await.wi must be entirely LIR-compiled: {stderr}"
     );
 }
@@ -808,11 +810,10 @@ async fn main() {
 
 /// Every scheduler and GC stress switch produces `expected`.
 fn assert_value_position_is_stable(source: &str, expected: &str) {
-    let configs: [&[(&str, &str)]; 4] = [
+    let configs: [&[(&str, &str)]; 3] = [
         &[],
         &[("WILLOW_TASK_BUDGET", "1")],
         &[("WILLOW_GC_STRESS", "alloc")],
-        &[("WILLOW_ASYNC_FRAME_ALL", "1")],
     ];
     for env in configs {
         let (out, ok) = compile_and_run_with_env(source, env);

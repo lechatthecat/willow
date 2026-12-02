@@ -196,46 +196,34 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         msg: cranelift_codegen::ir::Value,
         span: crate::diagnostics::Span,
     ) -> cranelift_codegen::ir::Value {
-        if self.suspension.coop_frame.is_some() {
-            let result = self
-                .builder
-                .ins()
-                .iconst(reference_type(self.module.target_config()), 0);
-            self.emit_language_panic(msg, Some(span));
-            return result;
-        }
-        if !self.locals.is_async {
-            // Build file metadata while the message is rooted: creating the
-            // file String may collect before the runtime has taken ownership
-            // of either argument.
-            let msg_root = self.emit_push_relocatable_root(msg);
-            let source_file = self.diagnostics.source_file.to_string();
-            let file_ptr = self.emit_string_literal(&source_file);
-            let msg = self.emit_reload_root(msg_root, msg);
-            let line = self.builder.ins().iconst(types::I64, span.line as i64);
-            let col = self.builder.ins().iconst(types::I64, span.col as i64);
-            // Produce the expression's unreachable placeholder before the
-            // unwind emits a terminator. A recovery jumps to a lexical
-            // scope continuation and never consumes this value.
-            let result = self
-                .builder
-                .ins()
-                .iconst(reference_type(self.module.target_config()), 0);
-            self.emit_runtime_call_with_cleanup(
-                rt::willow_panic_raise,
-                &[msg, file_ptr, line, col],
-                |this| {
-                    this.emit_pop_roots_n(1);
-                    this.roots.gc_root_count -= 1;
-                },
-            );
-            // `willow_panic_raise` must always increase panic depth.
-            self.builder.ins().trap(TrapCode::unwrap_user(1));
-            self.locals.terminated = true;
-            return result;
-        }
-
-        unreachable!("async panic emission requires a cooperative frame")
+        // Build file metadata while the message is rooted: creating the
+        // file String may collect before the runtime has taken ownership
+        // of either argument.
+        let msg_root = self.emit_push_relocatable_root(msg);
+        let source_file = self.diagnostics.source_file.to_string();
+        let file_ptr = self.emit_string_literal(&source_file);
+        let msg = self.emit_reload_root(msg_root, msg);
+        let line = self.builder.ins().iconst(types::I64, span.line as i64);
+        let col = self.builder.ins().iconst(types::I64, span.col as i64);
+        // Produce the expression's unreachable placeholder before the
+        // unwind emits a terminator. A recovery jumps to a lexical
+        // scope continuation and never consumes this value.
+        let result = self
+            .builder
+            .ins()
+            .iconst(reference_type(self.module.target_config()), 0);
+        self.emit_runtime_call_with_cleanup(
+            rt::willow_panic_raise,
+            &[msg, file_ptr, line, col],
+            |this| {
+                this.emit_pop_roots_n(1);
+                this.roots.gc_root_count -= 1;
+            },
+        );
+        // `willow_panic_raise` must always increase panic depth.
+        self.builder.ins().trap(TrapCode::unwrap_user(1));
+        self.locals.terminated = true;
+        result
     }
 
     /// Lower the compiler-known `recover()` builtin. Runtime capability is

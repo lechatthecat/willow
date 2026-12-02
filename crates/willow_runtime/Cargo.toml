@@ -13,8 +13,6 @@ crate-type = ["staticlib", "rlib"]
 deterministic-test-clock = []
 # Explicit acceptance executable only; production compiler builds never enable this.
 gc-acceptance-faults = []
-# Acceptance-test runtime only; never enabled by the compiler's normal build.
-borrow-migration-probe = []
 # M3 comparison only; normal compiler/runtime builds retain the existing waiter.
 gc-notification-prototype = []
 

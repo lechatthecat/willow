@@ -42,7 +42,6 @@ defaults, diagnostics or sampling lifetimes changed in this consolidation.
 | --- | --- |
 | `WILLOW_GC_CONCURRENT_MARK`, `WILLOW_GC_ASSIST`, `WILLOW_GC_PACER`, `WILLOW_PANIC_SNAPSHOT_REUSE` | Enabled unless the value is exactly `0`; unset, empty, `false`, whitespace and non-Unicode values enable it |
 | `WILLOW_PANIC_EFFECTS` | Enabled unless exactly `0` or ASCII case-insensitive `false`; no trimming; unset/non-Unicode enables it |
-| `WILLOW_ASYNC_FRAME_ALL` | Enabled by any Unicode value, including empty and `0`; unset/non-Unicode disables it |
 | `WILLOW_QUERY_CACHE` | Enabled only by exactly `1`; all other values, including unset, disable it |
 
 ## The two memory limits

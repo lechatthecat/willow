@@ -129,6 +129,57 @@ fn rerouted_task_reaches_its_owner_without_waking_idle_thieves() {
     assert_eq!(queues.pop_for_worker(0), Some(66));
 }
 
+/// A task bound to one worker is never visible to thieves: stealing it would
+/// only reroute it back, and a yielding pinned task then ping-pongs between
+/// idle workers instead of running.
+#[test]
+fn pinned_tasks_are_never_stolen_and_share_turns_with_the_fifo_lane() {
+    let queues = RunQueues::new(4);
+    queues.push_pinned(2, 1);
+    queues.push_rerouted(2, 2);
+    assert!(!queues.locals[2].looks_empty());
+    assert_eq!(queues.len(), 2);
+    for thief in [0, 1, 3] {
+        assert_eq!(queues.pop_for_worker(thief), None, "worker {thief} stole");
+    }
+    assert!(queues.contains(1) && queues.contains(2));
+    // Placeholder removal reaches the pinned lane.
+    assert!(queues.remove(2));
+    assert_eq!(queues.len(), 1);
+
+    // The owner drains both lanes; neither starves the other.
+    queues.with_owner(2, || {
+        for id in 10..20 {
+            queues.locals[2].publish(id);
+        }
+        for id in 20..30 {
+            queues.push_pinned(2, id);
+        }
+        let mut popped = Vec::new();
+        while let Some(id) = queues.pop_for_worker(2) {
+            popped.push(id);
+        }
+        let first_pinned = popped.iter().position(|&id| id >= 20).unwrap();
+        let last_fifo = popped
+            .iter()
+            .rposition(|&id| (10..20).contains(&id))
+            .unwrap();
+        assert!(first_pinned < last_fifo, "pinned lane starved: {popped:?}");
+        popped.sort_unstable();
+        let mut expected: Vec<_> = (10..30).collect();
+        expected.insert(0, 1);
+        assert_eq!(popped, expected);
+    });
+    assert_eq!(queues.len(), 0);
+
+    // Out-of-range owners fall back to the shared reroute path.
+    queues.push_pinned(9, 40);
+    assert_eq!(queues.pop_for_worker(0), Some(40));
+    queues.push_pinned(1, 41);
+    queues.clear();
+    assert_eq!(queues.len(), 0);
+}
+
 /// a resumed task is not a first claim. Spreading every yield
 /// resume tripled yield_switch's shared-queue traffic and wall time.
 #[test]

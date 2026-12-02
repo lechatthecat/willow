@@ -966,8 +966,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ("example/select.wi", "0\n42\n7\nclosed\n"),
         (
             "example/select_blocking.wi",
-            "got 42\n0\n1\n2\nnothing ready\nrecovered: select would block forever: \
-             no case can become ready and there is no default case\ndone\n",
+            "got 42\n0\n1\n2\nnothing ready\ndone\n",
         ),
         ("example/self_demo.wi", "10\n10\n10\n"),
         ("example/send_sync_markers.wi", "36\n81\n"),

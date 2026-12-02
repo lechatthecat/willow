@@ -181,10 +181,6 @@ pub fn panic_effects() -> bool {
     panic_effects_value(std::env::var("WILLOW_PANIC_EFFECTS").ok().as_deref())
 }
 
-pub fn async_frame_all() -> bool {
-    std::env::var("WILLOW_ASYNC_FRAME_ALL").is_ok()
-}
-
 pub fn query_cache() -> bool {
     std::env::var_os("WILLOW_QUERY_CACHE").as_deref() == Some(OsStr::new("1"))
 }

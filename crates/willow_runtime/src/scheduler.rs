@@ -9,8 +9,8 @@ use parking::{notify_all_idle_waiters, thread_park_calls_for_test};
 mod task_api;
 pub use task_api::*;
 mod drive;
-mod nested_await;
-pub use nested_await::*;
+mod task_wait;
+pub use task_wait::*;
 #[cfg(all(test, debug_assertions))]
 #[path = "scheduler_worker_failure_tests.rs"]
 mod worker_failure_tests;
@@ -479,11 +479,10 @@ fn register_waiter_sharded(
     // A registering task is suspending at its latest published site; copy its
     // diagnostics where an awaitee's panic chain can read them from another
     // thread.
-    let (name, site, callers) = if current_task_id() == Some(waiter) {
-        let (name, site) = crate::stack_trace::async_trace_of(waiter);
-        (name, site, Some(nested_await::saved_nested_callers()))
+    let site = if current_task_id() == Some(waiter) {
+        crate::stack_trace::wait_site_of(waiter)
     } else {
-        (None, None, None)
+        None
     };
     tasks.with_two_mut(awaitee, waiter, |awaitee_task, waiter_task| {
         let Some(awaitee_task) = awaitee_task else {
@@ -497,14 +496,8 @@ fn register_waiter_sharded(
             if registered {
                 task.add_awaiting(awaitee);
             }
-            if let Some(name) = name {
-                task.set_name(name);
-            }
             if let Some(site) = site {
                 task.set_execution_site(crate::stack_trace::ExecutionSite::Published(site));
-            }
-            if let Some(callers) = callers {
-                task.set_nested_callers(callers);
             }
         }
         true
@@ -1910,16 +1903,16 @@ fn finish_poll_boundary_in(
             }
             GlobalPollBoundary::BlockedSyscall => task.state.block_on_syscall(),
         };
-        #[cfg(feature = "borrow-migration-probe")]
-        if task.state.lifecycle() == TaskLifecycle::Parked {
-            crate::borrow_migration_probe::parked(task.frame as usize);
-        }
         if outcome == BoundaryOutcome::Requeue {
             // A task that remains runnable after its poll keeps worker
             // affinity. External wakes and newly spawned work enter the shared
             // overflow queue, while other workers can still steal from this
-            // local queue.
-            run_queues.push_local(current_worker(), id);
+            // local queue. A task bound to one worker goes where no thief can
+            // take it only to reroute it back.
+            match task.required_worker() {
+                Some(owner) => run_queues.push_pinned(owner, id),
+                None => run_queues.push_local(current_worker(), id),
+            }
         }
         tasks.reconcile_blocked_transition(before, task.state.lifecycle());
     });
@@ -2299,21 +2292,6 @@ fn replace_global_scheduler_for_test(worker_count: usize) {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub unsafe extern "C" fn willow_task_stack_enter(
-    callback: RuntimePollFn,
-    frame: *mut c_void,
-) -> i32 {
-    task_stack_enter(callback, frame)
-}
-
-/// Generated-helper ABI: synchronous frames remain on their owning OS thread
-/// across implicit preemption, including frames holding non-Send local values.
-///
-/// # Safety
-/// The callback must accept this frame and both must remain valid across any suspension
-/// until the callback returns.
-#[unsafe(no_mangle)]
-#[willow_runtime_macros::ffi_boundary]
-pub unsafe extern "C" fn willow_task_stack_enter_generated(
     callback: RuntimePollFn,
     frame: *mut c_void,
 ) -> i32 {

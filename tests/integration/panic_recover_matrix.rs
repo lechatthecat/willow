@@ -120,13 +120,17 @@ fn main() {
     assert_eq!(out, "helper-none\nouter:outer-panic\n");
 }
 
+// Every function body runs on its task's own stack, so a wait inside a
+// recovering defer parks that task instead of re-entering the scheduler.
 #[test]
-fn prm_regression_004_scheduler_reentry_is_fatal_after_recover() {
+fn prm_regression_004_recovered_defer_parks_on_a_channel_wait() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
 fn receive(channel: Channel<i64>) { println(channel.recv()); }
+async fn sender(channel: Channel<i64>) { channel.send(7); }
 fn main() {
     let channel = Channel<i64>::new();
+    let _task = spawn sender(channel);
     if true {
         defer {
             match recover() {
@@ -137,48 +141,46 @@ fn main() {
         }
         panic("boom");
     }
+    println("after");
 }
 "#,
         &[],
         REGRESSION_TIMEOUT,
     );
-    assert!(!timed_out, "scheduler re-entry hung: {out}");
-    assert!(!ok, "scheduler re-entry unexpectedly succeeded: {out}");
-    assert!(
-        out.contains("runtime fatal: scheduler re-entry attempted from panic-unwinding defer"),
-        "wrong failure mode: {out}"
-    );
+    assert!(!timed_out, "the recovering defer's wait hung: {out}");
+    assert!(ok, "{out}");
+    assert_eq!(out, "recovered\n7\nafter\n");
 }
 
+// A wait inside cancellation cleanup parks too; cancellation stays suppressed
+// while the cleanup runs, so the defer completes once its value arrives.
 #[test]
-fn prm_regression_005_scheduler_reentry_is_fatal_in_cancellation_cleanup() {
+fn prm_regression_005_cancellation_cleanup_parks_on_a_channel_wait() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
 fn receive(channel: Channel<i64>) { println(channel.recv()); }
-async fn waiting(channel: Channel<i64>) {
+async fn waiting(ready: Channel<i64>, channel: Channel<i64>) {
     defer receive(channel);
+    ready.send(1);
     await sleep(10000);
 }
 async fn main() {
+    let ready = Channel<i64>::new();
     let channel = Channel<i64>::new();
-    let task = spawn waiting(channel);
-    await sleep(5);
+    let task = spawn waiting(ready, channel);
+    ready.recv();
     task.cancel();
-    await sleep(20);
+    channel.send(9);
+    await task.result();
+    println(task.is_cancelled());
 }
 "#,
         &[("WILLOW_WORKERS", "4")],
         REGRESSION_TIMEOUT,
     );
-    assert!(!timed_out, "cancellation cleanup re-entry hung: {out}");
-    assert!(
-        !ok,
-        "cancellation cleanup re-entry unexpectedly succeeded: {out}"
-    );
-    assert!(
-        out.contains("runtime fatal: scheduler re-entry attempted from panic-unwinding defer"),
-        "wrong failure mode: {out}"
-    );
+    assert!(!timed_out, "cancellation cleanup's wait hung: {out}");
+    assert!(ok, "{out}");
+    assert_eq!(out, "9\ntrue\n");
 }
 
 #[test]
@@ -1096,18 +1098,17 @@ if true {{
         source.push_str(&format!(
             r#"
 let channel_{id} = Channel<i64>::with_capacity(1);
-channel_{id}.send({id});
+channel_{id}.close();
 if true {{
     defer match recover() {{
-        Some(_) => println("prm-{id:03}:full-send"),
+        Some(_) => println("prm-{id:03}:closed-send"),
         None => println("prm-{id:03}:none")
     }}
-    channel_{id}.send({next});
+    channel_{id}.send({id});
 }}
 "#,
-            next = id + 1,
         ));
-        expected.push_str(&format!("prm-{id:03}:full-send\n"));
+        expected.push_str(&format!("prm-{id:03}:closed-send\n"));
     }
     source.push_str("}\n");
     run_matrix(&source, &[], &expected);

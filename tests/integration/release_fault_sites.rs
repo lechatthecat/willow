@@ -3,9 +3,10 @@
 // Release synchronous runtime faults are location-free, so
 // generated synchronous code must not call `willow_trace_site_set` before every
 // raising operation: the call cost a hot map loop ~2x and spilled loop-invariant
-// registers in array loops. Async code still publishes its own site, and a site
-// it published must not label a fault in synchronous code it calls, directly,
-// through a function value, method or interface, after an await, or in a runtime task.
+// registers in array loops. Every task body, `main` and awaited functions
+// included, is such a synchronous body: a release runtime fault anywhere is
+// location-free and the task rows carry no site, while an explicit `panic`
+// keeps its location and `--debug-info` restores every location and frame.
 
 use super::support::*;
 use std::process::Command;
@@ -173,7 +174,7 @@ fn rfs_05_debug_sync_code_still_publishes_its_leaf() {
 }
 
 #[test]
-fn rfs_06_release_async_code_still_publishes_its_site() {
+fn rfs_06_release_task_bodies_publish_no_site() {
     let source = r#"
 import std::collections::Array;
 async fn work(i: i64) -> i64 {
@@ -182,7 +183,8 @@ async fn work(i: i64) -> i64 {
 }
 async fn main() { println(await work(1)); }
 "#;
-    assert!(trace_site_calls(source, true) > 0);
+    assert_eq!(trace_site_calls(source, true), 0);
+    assert!(trace_site_calls(source, false) > 0);
 }
 
 #[test]
@@ -201,8 +203,8 @@ fn main() {
 }
 
 #[test]
-fn rfs_08_release_async_direct_fault_keeps_its_location() {
-    let (header, out) = panic_header(
+fn rfs_08_release_awaited_direct_fault_is_location_free() {
+    let out = assert_location_free(
         r#"
 import std::collections::Array;
 async fn work() -> i64 {
@@ -211,15 +213,13 @@ async fn work() -> i64 {
 }
 async fn main() { println(await work()); }
 "#,
-        true,
         "index out of bounds",
     );
-    assert!(header.ends_with(":5:18"), "{out}");
-    assert!(out.contains("async work at "), "{out}");
+    assert!(out.contains("0: async main [task 1]"), "{out}");
 }
 
 #[test]
-fn rfs_09_release_async_caller_site_does_not_label_a_sync_callee_fault() {
+fn rfs_09_release_task_row_carries_no_stale_site() {
     let out = assert_location_free(
         r#"
 fn boom(ch: Channel<i64>) -> i64 { return ch.recv(); }
@@ -232,7 +232,8 @@ async fn main() { println(await work()); }
 "#,
         "recv on closed empty channel",
     );
-    assert!(out.contains("async work at "), "{out}");
+    assert!(out.contains("0: async main [task 1]"), "{out}");
+    assert!(!out.contains("async work"), "{out}");
 }
 
 #[test]
@@ -349,8 +350,8 @@ async fn main() {
 }
 
 #[test]
-fn rfs_16_release_async_fault_after_a_sync_call_republishes_its_site() {
-    let (header, out) = panic_header(
+fn rfs_16_release_fault_after_a_sync_call_is_location_free() {
+    let out = assert_location_free(
         r#"
 import std::collections::Array;
 fn helper(values: Array<i64>) -> i64 { return values[0]; }
@@ -361,10 +362,9 @@ async fn work() -> i64 {
 }
 async fn main() { println(await work()); }
 "#,
-        true,
         "index out of bounds",
     );
-    assert!(header.ends_with(":7:26"), "{out}");
+    assert!(out.contains(MISSING_LOCATION), "{out}");
 }
 
 #[test]
@@ -547,13 +547,13 @@ fn rfs_23_debug_info_async_fault_inside_a_sync_helper_is_located() {
         [
             "0: Checker::check_logs :5:54",
             "1: helper :7:41",
-            "2: step :8:59"
+            "2: step :8:59",
+            "3: main :10:19"
         ],
         "{out}"
     );
-    assert!(out.contains("async step at "), "{out}");
     // `await step()` runs `step` inside main's task: no spawn site.
-    assert!(out.contains("1: async main at "), "{out}");
+    assert!(out.contains("0: async main at "), "{out}");
     assert!(!out.contains(", spawned at "), "{out}");
     assert!(!out.contains(CALL_LABEL), "{out}");
 }
@@ -567,44 +567,33 @@ fn rfs_24_release_sync_fault_points_at_debug_info() {
 }
 
 #[test]
-fn rfs_25_release_async_call_site_is_labelled_as_a_call() {
+fn rfs_25_release_task_fault_below_calls_points_at_debug_info() {
     let (header, out) = fault(ASYNC_INTO_SYNC, &["--release"], "index out of bounds");
     assert!(!header.contains(" at "), "{out}");
-    let top = out
-        .lines()
-        .find(|line| line.contains("0: async step at "))
-        .unwrap_or_else(|| panic!("no async frame: {out}"));
-    assert!(top.contains(":8:59 (in a call made here)"), "{out}");
     assert!(out.contains(MISSING_LOCATION), "{out}");
-    // The awaiting task is suspended at its await, not inside a call.
-    let caller = out
-        .lines()
-        .find(|line| line.contains("1: async main at "))
-        .unwrap_or_else(|| panic!("no awaiter: {out}"));
-    assert!(!caller.contains(CALL_LABEL), "{out}");
+    assert!(out.contains("0: async main [task 1]"), "{out}");
+    assert!(!out.contains(CALL_LABEL), "{out}");
 }
 
 #[test]
-fn rfs_26_release_async_direct_fault_has_neither_label_nor_note() {
+fn rfs_26_release_explicit_panic_in_an_awaited_body_keeps_its_location() {
     let (header, out) = fault(
         r#"
-import std::collections::Array;
 async fn work() -> i64 {
-    let values: Array<i64> = [1, 2];
-    return values[5];
+    panic("stop");
 }
 async fn main() { println(await work()); }
 "#,
         &["--release"],
-        "index out of bounds",
+        "stop",
     );
-    assert!(header.ends_with(":5:18"), "{out}");
+    assert!(header.ends_with(":3:5"), "{out}");
     assert!(!out.contains(CALL_LABEL), "{out}");
     assert!(!out.contains(MISSING_LOCATION), "{out}");
 }
 
 #[test]
-fn rfs_27_release_fault_after_the_call_returns_is_not_labelled() {
+fn rfs_27_debug_info_fault_after_the_call_returns_is_located() {
     let (header, out) = fault(
         r#"
 import std::collections::Array;
@@ -616,15 +605,16 @@ async fn work() -> i64 {
 }
 async fn main() { println(await work()); }
 "#,
-        &["--release"],
+        DEBUG_INFO,
         "index out of bounds",
     );
     assert!(header.ends_with(":7:26"), "{out}");
+    assert!(call_frames(&out)[0].starts_with("0: work "), "{out}");
     assert!(!out.contains(CALL_LABEL), "{out}");
 }
 
 #[test]
-fn rfs_28_release_call_label_covers_every_call_shape() {
+fn rfs_28_every_call_shape_is_location_free_in_release_and_located_with_debug_info() {
     for (name, body) in [
         ("function", "return helper(values);"),
         (
@@ -654,11 +644,8 @@ async fn main() {{ println(await work()); }}
         );
         let (header, out) = fault(&source, &["--release"], "index out of bounds");
         assert!(!header.contains(" at "), "{name}: {out}");
-        assert!(
-            out.lines()
-                .any(|line| line.contains("0: async work at ") && line.contains(CALL_LABEL)),
-            "{name}: {out}"
-        );
+        assert!(out.contains(MISSING_LOCATION), "{name}: {out}");
+        assert!(!out.contains(CALL_LABEL), "{name}: {out}");
         let (header, out) = fault(&source, DEBUG_INFO, "index out of bounds");
         assert!(header.ends_with(":4:53"), "{name}: {out}");
         assert!(

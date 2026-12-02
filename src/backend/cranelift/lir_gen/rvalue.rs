@@ -262,6 +262,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.emit_lir_calls_rvalue(function, value, span)
             }
             LirRvalue::AwaitFuture { .. }
+            | LirRvalue::JoinTask { .. }
             | LirRvalue::SelectIdleWait { .. }
             | LirRvalue::EnumMethod { .. }
             | LirRvalue::BuiltinCall { .. }
@@ -325,7 +326,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             LirRvalue::DirectCall { result, .. }
             | LirRvalue::StaticCall { result, .. }
             | LirRvalue::IndirectCall { result, .. }
-            | LirRvalue::AwaitFuture { result, .. } => {
+            | LirRvalue::AwaitFuture { result, .. }
+            | LirRvalue::JoinTask { result, .. } => {
                 self.emit_handle_debug_site(output, result, span);
             }
             _ => {}
@@ -376,6 +378,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 args,
                 result,
                 super_class,
+                direct,
+                is_async,
                 ..
             } => {
                 if self.flat_method_frame_enabled(method) {
@@ -406,14 +410,21 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let (args, roots) = self.emit_flat_call_operands(function, args);
                 let result = if matches!(receiver_ty, Type::Named(name) | Type::Generic(name, _) if self.classes.is_interface(name))
                 {
-                    self.emit_flat_interface_call(
+                    // An interface method is a declared Task producer: a
+                    // direct await joins whatever task its target returns.
+                    let task = self.emit_flat_interface_call(
                         (receiver, receiver_ty),
                         method,
                         &args,
                         span,
                         true,
                         true,
-                    )
+                    );
+                    if *direct {
+                        self.emit_task_join(task, result, false)
+                    } else {
+                        task
+                    }
                 } else {
                     self.emit_flat_class_method(
                         receiver,
@@ -424,6 +435,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                             args: &args,
                             ret_ty: result,
                             span,
+                            direct: *direct,
+                            is_async: *is_async,
                         },
                         receiver_rooted,
                         true,
@@ -439,6 +452,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 args,
                 arg_types,
                 result,
+                direct,
                 ..
             } => {
                 // The relocatable operand roots stay valid: on every static
@@ -449,10 +463,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let result = self.emit_lir_static_call_values(
                     &class.to_string(),
                     method,
-                    &args,
-                    arg_types,
+                    (&args, arg_types),
                     result,
                     span,
+                    *direct,
                 );
                 if !self.locals.terminated {
                     self.emit_pop_roots_n(roots);
@@ -468,7 +482,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             } => self.emit_flat_constructor_call(function, object, class, args, arg_types, span),
             ir_variants!(
                 LirRvalue;
-                BeginReferenceCall, Use, AwaitFuture, SelectIdleWait, Coerce, ArrayAlloc,
+                BeginReferenceCall, Use, AwaitFuture, JoinTask, SelectIdleWait, Coerce, ArrayAlloc,
                 CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore,
                 StaticField, StaticStore, EnumAlloc, EnumPayloadStore, Range, EnumMethod,
                 BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug, RebindResultError,
@@ -489,6 +503,15 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             LirRvalue::AwaitFuture { future, result } => {
                 let future = self.emit_lir_operand(function, future);
                 self.emit_flat_await_future(future, result)
+            }
+            LirRvalue::JoinTask {
+                task,
+                result_ty,
+                cancel_aware,
+                ..
+            } => {
+                let task = self.emit_lir_operand(function, task);
+                self.emit_task_join(task, result_ty, *cancel_aware)
             }
             LirRvalue::SelectIdleWait {
                 deadlines,
@@ -765,7 +788,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             }
             ir_variants!(
                 LirRvalue;
-                BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, StaticCall,
+                BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, StaticCall,
                 ConstructorCall, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                 ReferenceDebug, PrepareMethod, MethodCall, StringLiteral, FunctionRef, Closure,
                 Print, IntrinsicCall, DirectCall, IndirectCall, Unary, Binary, StringConcat
@@ -845,15 +868,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 }
                 env
             }
-            LirRvalue::DirectCall { callee, args, .. } => {
+            LirRvalue::DirectCall {
+                callee,
+                args,
+                result: result_ty,
+                ..
+            } => {
                 let has_references = args
                     .iter()
                     .any(|arg| matches!(arg, crate::ir::lowered::LirOperand::Reference { .. }));
                 let (values, roots) = self.emit_flat_call_operands(function, args);
-                let fid = *self
-                    .func_ids
-                    .get_id(callee)
-                    .expect("flat direct call is registered");
+                let (fid, join) = self.direct_call_target(callee);
                 let fref = self.module.declare_func_in_func(fid, self.builder.func);
                 let pushed = self.emit_callstack_push(&callee.to_string(), span);
                 let panic_depth = self.emit_pre_user_call_panic_depth(&callee.to_string());
@@ -873,11 +898,15 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.emit_pop_roots_n(roots);
                 self.roots.gc_root_count -= roots;
                 self.emit_post_willow_call_panic_check(panic_depth);
-                result
+                if join {
+                    self.emit_task_join(result, result_ty, false)
+                } else {
+                    result
+                }
             }
             ir_variants!(
                 LirRvalue;
-                BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                 ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad,
                 FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
@@ -1072,7 +1101,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             }
             ir_variants!(
                 LirRvalue;
-                BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                 ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad,
                 FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, Panic, Recover, ReferenceDebug,
@@ -1138,7 +1167,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             }
             ir_variants!(
                 LirRvalue;
-                BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                 ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad,
                 FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
@@ -1338,13 +1367,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         &mut self,
         class: &str,
         method: &str,
-        args: &[cranelift_codegen::ir::Value],
-        arg_types: &[Type],
+        (args, arg_types): (&[cranelift_codegen::ir::Value], &[Type]),
         ret_ty: &Type,
         span: Span,
+        direct: bool,
     ) -> cranelift_codegen::ir::Value {
-        self.emit_lir_static_call_values_inner(class, method, args, arg_types, ret_ty, span)
+        self.emit_lir_static_call_values_inner(class, method, args, arg_types, ret_ty, span, direct)
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the operand list mirrors one LIR static call"
+    )]
     fn emit_lir_static_call_values_inner(
         &mut self,
         class: &str,
@@ -1353,6 +1386,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         _arg_types: &[Type],
         ret_ty: &Type,
         span: crate::diagnostics::Span,
+        direct: bool,
     ) -> cranelift_codegen::ir::Value {
         let resolved_class = self.static_call_class_name(class);
         let class = resolved_class.as_str();
@@ -1449,14 +1483,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             class,
             method,
         ) {
-            let (arg_vals, arg_roots) = (args.to_vec(), 0usize);
             let result = self
-                .emit_runtime_call_with_cleanup(entry.runtime, &arg_vals, |this| {
-                    if arg_roots > 0 {
-                        this.emit_pop_roots_n(arg_roots);
-                        this.roots.gc_root_count -= arg_roots;
-                    }
-                })
+                .emit_runtime_call_with_cleanup(entry.runtime, args, |_| {})
                 .expect("every builtin namespace entry returns a value");
             return if entry.narrow_to_bool {
                 self.builder.ins().ireduce(types::I8, result)
@@ -1472,15 +1500,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     .any(|mode| matches!(mode, ParamMode::Reference { .. }))
             });
             let user_callee = QualifiedName::join(class, method);
-            let (arg_vals, arg_roots) = (args.to_vec(), 0usize);
             let fid = *self.func_ids.get(mangled.as_str()).unwrap_or_else(|| {
                 panic!("eligible LIR module call `{class}::{method}` has no declared function")
             });
-            let fref = self.module.declare_func_in_func(fid, self.builder.func);
+            let body = direct.then(|| self.task_body_of(fid)).flatten();
+            let fref = self
+                .module
+                .declare_func_in_func(body.unwrap_or(fid), self.builder.func);
             let pushed = self.emit_callstack_push(&user_callee, span);
             let panic_depth = self.emit_pre_user_call_panic_depth(&mangled);
-            self.emit_direct_await_arm_func(fref);
-            let call = self.builder.ins().call(fref, &arg_vals);
+            let call = self.builder.ins().call(fref, args);
             let result = self
                 .builder
                 .inst_results(call)
@@ -1499,15 +1528,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             if has_reference_args {
                 self.emit_flat_reference_call_end();
             }
-            if arg_roots > 0 {
-                self.emit_pop_roots_n(arg_roots);
-                self.roots.gc_root_count -= arg_roots;
-            }
             self.emit_post_willow_call_panic_check(panic_depth);
-            return result;
+            // A direct await of a non-async target joins the task it returned.
+            return if direct && body.is_none() {
+                self.emit_task_join(result, ret_ty, false)
+            } else {
+                result
+            };
         }
         let mangled = class_method_symbol_name(self.known_modules, class, method);
         let fid = self.func_ids[&mangled];
+        let body = direct.then(|| self.task_body_of(fid)).flatten();
         let dummy_self = self
             .builder
             .ins()
@@ -1517,13 +1548,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 .iter()
                 .any(|mode| matches!(mode, ParamMode::Reference { .. }))
         });
-        let (arg_vals, arg_roots) = (args.to_vec(), 0usize);
-        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        let fref = self
+            .module
+            .declare_func_in_func(body.unwrap_or(fid), self.builder.func);
         let mut call_args = vec![dummy_self];
-        call_args.extend(arg_vals);
+        call_args.extend_from_slice(args);
         let pushed = self.emit_callstack_push(method, span);
         let panic_depth = self.emit_pre_user_call_panic_depth(&mangled);
-        self.emit_direct_await_arm_func(fref);
         let call = self.builder.ins().call(fref, &call_args);
         let result = self
             .builder
@@ -1543,12 +1574,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         if has_reference_args {
             self.emit_flat_reference_call_end();
         }
-        if arg_roots > 0 {
-            self.emit_pop_roots_n(arg_roots);
-            self.roots.gc_root_count -= arg_roots;
-        }
         self.emit_post_willow_call_panic_check(panic_depth);
-        result
+        if direct && body.is_none() {
+            self.emit_task_join(result, ret_ty, false)
+        } else {
+            result
+        }
     }
 
     /// Instantiate all variants once for this enum type. Physical offsets are

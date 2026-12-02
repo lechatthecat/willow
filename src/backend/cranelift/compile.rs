@@ -12,7 +12,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 use willow_abi::runtime_symbols::names as rt;
 
+use super::async_codegen::{sync_function_decl, sync_method_decl, task_entry_stub};
 use super::*;
+use crate::ir::lowered::LirFunction;
 use anyhow::Context;
 
 /// The name of a lifted lambda's hidden trailing parameter — the function
@@ -1628,6 +1630,15 @@ impl UnitCodegenContext<'_> {
         export: bool,
     ) -> Result<()> {
         *self.dispatch_cache.get_mut() = Default::default();
+        // `main` always runs as the program's first task; its own body is an
+        // ordinary synchronous entry whether or not it is declared `async`.
+        let sync_main;
+        let f = if symbol_name == USER_MAIN_SYMBOL && f.is_async() {
+            sync_main = sync_function_decl(f);
+            &sync_main
+        } else {
+            f
+        };
         let mut sig = self.output.module.make_signature();
         let ptr_ty = reference_type(self.output.module.target_config());
         // `willow_user_main` is parameterless even when `fn main(args:
@@ -1761,6 +1772,11 @@ impl UnitCodegenContext<'_> {
         if f.is_async() && symbol_name != USER_MAIN_SYMBOL {
             self.cooperative_leaves
                 .insert(self.func_ids.scope().lookup_id(lookup_name));
+            // An async Rust bridge function is an imported task producer with
+            // no Willow body: a direct call starts and joins its native task.
+            if f.rust_bridge.is_none() {
+                self.declare_task_body(id, &f.return_type.clone().into())?;
+            }
         }
         self.func_return_types
             .insert(lookup_name, call_return_type.clone());
@@ -1963,14 +1979,6 @@ impl UnitCodegenContext<'_> {
         // `name` here is the lookup name (`main`), so map it to the symbol.
         let is_main = user_function_symbol(name) == USER_MAIN_SYMBOL;
 
-        let mut sig = self.output.module.make_signature();
-        let ptr_ty = reference_type(self.output.module.target_config());
-        if !is_main {
-            for param in &f.params {
-                sig.params
-                    .push(AbiParam::new(param_abi_type(param, ptr_ty, self.classes())));
-            }
-        }
         // Stage 5 function-body cutover: every checked function
         // compiles from lowered IR, and since the lowered-IR cutover there is no AST
         // emitter left to fall back to — a missing or rejected LIR body is an
@@ -1997,27 +2005,73 @@ impl UnitCodegenContext<'_> {
             self,
             &crate::semantic::ids::SemanticType::from(&f.return_type)
         );
-        if let Some(reason) = super::lir_gen::lir_rejection_reason(&lir_fn, &ctx).or_else(|| {
-            f.is_async()
-                .then(|| super::lir_gen::lir_async_rejection_reason(&lir_fn))
-                .flatten()
-        }) {
+        if let Some(reason) = super::lir_gen::lir_rejection_reason(&lir_fn, &ctx) {
             anyhow::bail!("function `{name}` has invalid lowered IR: {reason}");
         }
 
-        // Async functions still use the cooperative constructor/poll ABI, with
-        // the same mandatory lowered body.
-        if f.is_async() {
+        // An async function is an ordinary synchronous body (`{symbol}$body`)
+        // plus a task entry: its public symbol starts a scheduler task that
+        // runs the body on its own native stack.
+        if f.is_async() && !is_main {
             if *crate::diagnostic_settings::LIR_LOG {
                 eprintln!("[lir] compiling async `{name}` from lowered IR");
             }
-            return if is_main {
-                self.compile_cooperative_main(name, f, lir_fn)
-            } else {
-                self.compile_cooperative_leaf(name, f, lir_fn)
-            };
+            let ctor_fid = func_id;
+            let body_fid = self.task_body_id(ctor_fid);
+            let sync = sync_function_decl(f);
+            let stub = task_entry_stub(&lir_fn);
+            self.compile_sync_function_lir(
+                body_fid,
+                name,
+                &sync,
+                lir_fn,
+                false,
+                diagnostic_function,
+            )?;
+            let display_name = self.runtime_name(&f.name);
+            return self.compile_task_entry(super::async_codegen::TaskEntry {
+                ctor: ctor_fid,
+                body: body_fid,
+                params: &f.params,
+                returns: &f.return_type.clone().into(),
+                stub: &stub,
+                method: None,
+                span: f.span,
+                display_name: &display_name,
+            });
         }
+        let sync;
+        let f = if f.is_async() {
+            sync = sync_function_decl(f);
+            &sync
+        } else {
+            f
+        };
+        self.compile_sync_function_lir(func_id, name, f, lir_fn, is_main, diagnostic_function)
+    }
 
+    /// Emit one synchronous function body from its lowered IR into `func_id`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "parameter, capture and main-argument binding share one FuncGen and root reservation with the body emission"
+    )]
+    pub(super) fn compile_sync_function_lir(
+        &mut self,
+        func_id: FuncId,
+        name: &str,
+        f: &FunctionDecl,
+        lir_fn: LirFunction,
+        is_main: bool,
+        diagnostic_function: String,
+    ) -> Result<()> {
+        let mut sig = self.output.module.make_signature();
+        let ptr_ty = reference_type(self.output.module.target_config());
+        if !is_main {
+            for param in &f.params {
+                sig.params
+                    .push(AbiParam::new(param_abi_type(param, ptr_ty, self.classes())));
+            }
+        }
         let call_return_type = function_call_return_type(f);
         // For a `Result<void, E>` main, the error payload type `E` drives the
         // exit/report path emitted at each return.
@@ -2216,6 +2270,9 @@ impl UnitCodegenContext<'_> {
                 .module
                 .declare_function(&mangled, Linkage::Local, &sig)?;
             self.func_ids.insert(mangled.clone(), id);
+            if m.is_async() {
+                self.declare_task_body(id, &m.return_type.clone().into())?;
+            }
             self.method_functions
                 .entry(TypeId::from_source_name(&c.name))
                 .or_default()
@@ -2506,14 +2563,13 @@ impl UnitCodegenContext<'_> {
             self,
             &crate::semantic::ids::SemanticType::from(&m.return_type)
         );
-        if let Some(reason) = super::lir_gen::lir_rejection_reason(&lir_fn, &ctx).or_else(|| {
-            m.is_async()
-                .then(|| super::lir_gen::lir_async_rejection_reason(&lir_fn))
-                .flatten()
-        }) {
+        if let Some(reason) = super::lir_gen::lir_rejection_reason(&lir_fn, &ctx) {
             anyhow::bail!("method `{lir_name}` has invalid lowered IR: {reason}");
         }
-        if m.is_async() {
+        // An async method is a synchronous body (`{symbol}$body`) plus a task
+        // entry under the method's own symbol; see `compile_task_entry`.
+        let ctor_fid = self.func_ids[&mangled];
+        let task = m.is_async().then(|| {
             if *crate::diagnostic_settings::LIR_LOG {
                 let display = crate::diagnostics::diagnostic::source_names(
                     lir_name.to_string(),
@@ -2521,9 +2577,16 @@ impl UnitCodegenContext<'_> {
                 );
                 eprintln!("[lir] compiling async `{display}` from lowered IR");
             }
-            return self.compile_cooperative_method(class_name, &mangled, m, lir_fn);
-        }
-        let func_id = self.func_ids[&mangled];
+            (self.task_body_id(ctor_fid), task_entry_stub(&lir_fn))
+        });
+        let sync_method;
+        let m = if m.is_async() {
+            sync_method = sync_method_decl(m);
+            &sync_method
+        } else {
+            m
+        };
+        let func_id = task.as_ref().map_or(ctor_fid, |(body, _)| *body);
 
         let mut sig = self.output.module.make_signature();
         let ptr_ty = reference_type(self.output.module.target_config());
@@ -2647,6 +2710,19 @@ impl UnitCodegenContext<'_> {
         builder.finalize(self.output.module.target_config());
         super::block_layout::sink_cold_regions(&mut ctx.func);
         self.define_with_diagnostics(func_id, &mut ctx)?;
+        if let Some((body, stub)) = task {
+            let display_name = self.runtime_name(&QualifiedName::join(class_name, &m.name));
+            self.compile_task_entry(super::async_codegen::TaskEntry {
+                ctor: ctor_fid,
+                body,
+                params: &m.params,
+                returns: &m.return_type.clone().into(),
+                stub: &stub,
+                method: Some((class_name, m.is_static())),
+                span: m.span,
+                display_name: &display_name,
+            })?;
+        }
         Ok(())
     }
 }

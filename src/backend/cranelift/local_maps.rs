@@ -87,7 +87,7 @@ pub(super) fn confined_scalar_maps(f: &LirFunction) -> bool {
                             }
                             ir_variants!(
                                 LirRvalue;
-                                BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait,
+                                BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait,
                                 Coerce, ArrayAlloc, CaptureArrayOwner, ArrayStore, Index,
                                 ObjectAlloc, FieldLoad, FieldStore, StaticField, StaticStore,
                                 EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
@@ -130,7 +130,7 @@ pub(super) fn confined_scalar_maps(f: &LirFunction) -> bool {
                             }
                             ir_variants!(
                                 LirRvalue;
-                                BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait,
+                                BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait,
                                 Coerce, ArrayAlloc, CaptureArrayOwner, ArrayStore, Index,
                                 ObjectAlloc, FieldLoad, FieldStore, StaticField, StaticStore,
                                 StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,

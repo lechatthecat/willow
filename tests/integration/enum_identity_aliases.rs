@@ -808,18 +808,15 @@ fn alias_24_the_example_runs() {
         "tag",
         "read",
         "bumped",
+        "main",
     ] {
         assert!(
             log.contains(&format!("[lir] compiling `{function}` from lowered IR")),
             "`{function}` did not compile from lowered IR: {log}"
         );
     }
-    for function in ["measured", "main"] {
-        assert!(
-            log.contains(&format!(
-                "[lir] compiling async `{function}` from lowered IR"
-            )),
-            "`{function}` did not compile from lowered IR: {log}"
-        );
-    }
+    assert!(
+        log.contains("[lir] compiling async `measured` from lowered IR"),
+        "`measured` did not compile from lowered IR: {log}"
+    );
 }

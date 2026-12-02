@@ -25,7 +25,6 @@ impl FuncGen<'_, '_> {
         function: &LirFunction,
         graph: &CleanupGraph,
         blocks: &[cranelift_codegen::ir::Block],
-        cooperative: bool,
     ) -> LirCleanupBindings {
         let initial = LirCleanupState {
             entries: self.cleanup.defer_stack.clone(),
@@ -34,41 +33,20 @@ impl FuncGen<'_, '_> {
         };
         let roots = self.roots.gc_root_count;
         let variables = Rc::new(self.locals.vars.clone());
-        let bindings = Rc::new(if cooperative {
-            self.locals
-                .vars
-                .iter()
-                .filter(|(_, storage)| {
-                    matches!(
-                        storage,
-                        VarStorage::Frame { .. } | VarStorage::FrameReference { .. }
-                    )
-                })
-                .map(|(name, storage)| (name.clone(), storage.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        });
         let mut sites = HashMap::new();
         for block in &function.blocks {
             for instruction in &block.instrs {
                 if let LirInst::Defer { id, body, .. } = instruction {
-                    let slot = (!cooperative).then(|| {
-                        self.builder.create_sized_stack_slot(StackSlotData::new(
-                            StackSlotKind::ExplicitSlot,
-                            8,
-                            0,
-                        ))
-                    });
-                    if let Some(slot) = slot {
-                        self.cleanup.sync_defer_flags.insert(*id, slot);
-                    }
+                    let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        8,
+                        0,
+                    ));
+                    self.cleanup.sync_defer_flags.insert(*id, slot);
                     let entry = Rc::new(super::super::DeferEntry {
                         id: self.cleanup.defer_counter,
                         action: Rc::new(body.clone()),
-                        flag_offset: cooperative.then(|| self.suspension.lir_defer_offsets[id]),
                         sync_flag_slot: slot,
-                        bindings: bindings.clone(),
                         vars_at_registration: variables.clone(),
                         recovery_capable: body.contains_recover(),
                     });
@@ -92,19 +70,11 @@ impl FuncGen<'_, '_> {
         let mut scope_locks = Vec::with_capacity(graph.scopes.len());
         for (index, scope) in graph.scopes.iter().enumerate() {
             let defer_depth = initial.entries.len() + depths[scope.entry_state.unwrap().0] - 1;
-            let root_depth_at_entry = if cooperative {
-                super::super::RootDepth::Value(
-                    self.cleanup
-                        .panic_function_root_depth
-                        .expect("poll root depth"),
-                )
-            } else {
-                let var = self.builder.declare_var(types::I32);
-                // Entry initialization also gives dead cleanup blocks a definition.
-                let zero = self.builder.ins().iconst(types::I32, 0);
-                self.builder.def_var(var, zero);
-                super::super::RootDepth::Variable(var)
-            };
+            let var = self.builder.declare_var(types::I32);
+            // Entry initialization also gives dead cleanup blocks a definition.
+            let zero = self.builder.ins().iconst(types::I32, 0);
+            self.builder.def_var(var, zero);
+            let root_depth_at_entry = var;
             let LirInst::EnterDeferScope { lock, .. } =
                 &function.blocks[scope.location.0].instrs[scope.location.1]
             else {
@@ -134,7 +104,6 @@ impl FuncGen<'_, '_> {
                 root_depth_at_entry,
                 defer_depth,
                 vars_before: variables.clone(),
-                coop_root_depth_at_entry: cooperative.then(|| self.coop_root_depth()),
                 program: Rc::new(scope.panic_program.clone()),
                 entries: sites.clone(),
                 parent_cleanup: scope
@@ -142,45 +111,6 @@ impl FuncGen<'_, '_> {
                     .map(|id| cleanups[id.0])
                     .or_else(|| initial.panic.last().map(|scope| scope.cleanup)),
             });
-        }
-        // Scope registration order is a lexical property, not emission order.
-        // The graph walk visits an ancestor before its nested scope.
-        if cooperative {
-            for &block in &graph.order {
-                for (position, _) in function.blocks[block].instrs.iter().enumerate() {
-                    let Some(id) = graph.enters.get(&(block, position)) else {
-                        continue;
-                    };
-                    if let Some(lock) = &scope_locks[id.0] {
-                        let order = self.next_cleanup_order();
-                        self.cleanup
-                            .collected_lock_sites
-                            .push(super::super::AsyncLockSite {
-                                members: lock.members.clone(),
-                                mode: lock.mode,
-                                handle_offset: lock.handle_offset,
-                                token_offset: lock.token_offset,
-                                phase_offset: lock.phase_offset,
-                                value_offset: lock.value_offset,
-                                value_ty: lock.value_ty.clone(),
-                                order,
-                            });
-                    }
-                    for site in &graph.scopes[id.0].sites {
-                        let entry = &sites[site];
-                        let order = self.next_cleanup_order();
-                        self.cleanup
-                            .collected_defer_sites
-                            .push(super::super::AsyncDeferSite {
-                                action: entry.action.clone(),
-                                flag_offset: entry.flag_offset.unwrap(),
-                                bindings: entry.bindings.clone(),
-                                recovery_capable: entry.recovery_capable,
-                                order,
-                            });
-                    }
-                }
-            }
         }
         let mut states: Vec<LirCleanupState> = Vec::with_capacity(graph.states.len());
         let mut registration_states = HashMap::new();

@@ -226,9 +226,6 @@ pub(crate) struct TaskDebugInfo {
     /// panic/debug traces.
     spawn_site: Option<(String, u32)>,
     execution_site: Option<crate::stack_trace::ExecutionSite>,
-    /// Same-task callers of the function the task is suspended in, saved when
-    /// it registered as an awaiter from inside a direct-await chain.
-    nested_callers: Option<Box<crate::scheduler::NestedCallers>>,
 }
 
 /// A scheduler-owned task. Inspect it by borrowing; copying the record would
@@ -350,6 +347,33 @@ impl RuntimeTask {
 
     pub(crate) fn panic_context(&self) -> Arc<crate::panic_context::PanicContext> {
         Arc::clone(&self.panic_context)
+    }
+
+    /// The only worker that may poll this task: a suspended native stack or a
+    /// preemption lease binds it to one thread. The stack is the hard binding.
+    pub(crate) fn required_worker(&self) -> Option<usize> {
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(
+                target_os = "macos",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
+        ))]
+        if let Some(owner) = self
+            .native_stack
+            .as_ref()
+            .and_then(|stack| stack.required_worker())
+        {
+            return Some(owner);
+        }
+        self.worker_affinity
+            .as_ref()
+            .map(|affinity| affinity.worker())
     }
 
     // ── Lazy wait relationships ──────────────────────────────
@@ -641,21 +665,6 @@ impl RuntimeTask {
 
     pub fn name(&self) -> Option<&str> {
         self.debug.as_ref().and_then(|debug| debug.name.as_deref())
-    }
-
-    pub(crate) fn nested_callers(&self) -> Option<&crate::scheduler::NestedCallers> {
-        self.debug
-            .as_ref()
-            .and_then(|debug| debug.nested_callers.as_deref())
-    }
-
-    pub(crate) fn set_nested_callers(
-        &mut self,
-        callers: Option<Box<crate::scheduler::NestedCallers>>,
-    ) {
-        if callers.is_some() || self.debug.is_some() {
-            self.debug.get_or_insert_with(Box::default).nested_callers = callers;
-        }
     }
 
     pub fn set_name(&mut self, name: impl Into<std::borrow::Cow<'static, str>>) {

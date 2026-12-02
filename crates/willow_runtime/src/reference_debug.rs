@@ -16,8 +16,10 @@ pub struct ReferenceCallContext {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ReferenceCallState {
-    current: Option<ReferenceCallContext>,
-    parents: Vec<Option<ReferenceCallContext>>,
+    // Boxed: a task stack exchanges this state at every resume and suspend,
+    // so it stays two words wide instead of copying the whole context.
+    current: Option<Box<ReferenceCallContext>>,
+    parents: Vec<Option<Box<ReferenceCallContext>>>,
 }
 
 std::thread_local! {
@@ -45,7 +47,7 @@ unsafe fn ws(ptr: *const u8) -> String {
 }
 
 pub fn current_reference_call() -> Option<ReferenceCallContext> {
-    REFERENCE_CALL_STATE.with(|state| state.borrow().current.clone())
+    REFERENCE_CALL_STATE.with(|state| state.borrow().current.as_deref().cloned())
 }
 
 pub fn clear_current_reference_call() {
@@ -120,7 +122,7 @@ pub unsafe extern "C" fn willow_debug_reference_call(
                 place_name: ws(place_name),
             }
         };
-        state.borrow_mut().current = Some(context);
+        state.borrow_mut().current = Some(Box::new(context));
     });
 }
 

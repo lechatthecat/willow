@@ -154,15 +154,35 @@ pub(super) fn retain_transferred_roots(slots: impl IntoIterator<Item = *mut *mut
 /// Every slot in the suffix must remain allocated and unchanged until resume
 /// or discard. The caller must switch stacks without a intervening safepoint.
 pub(crate) unsafe fn park_current_roots(depth: usize) -> u64 {
-    let token = runtime().next_parked_stack.fetch_add(1, Ordering::Relaxed);
-    assert_ne!(token, 0, "parked native stack token exhausted");
-    let mut parked = runtime().parked_stack_roots.lock().unwrap();
     let depth = depth
         .checked_sub(crate::generated_context::parent_depth())
         .expect("root depth below parent context");
+    // A stack that parks without live shadow roots publishes nothing: the
+    // token alone carries its relocation state, so the common park takes no
+    // shared lock and allocates nothing.
+    let empty = ROOT_STACK.with(|roots| {
+        let roots = roots.borrow();
+        assert!(depth <= roots.len(), "native stack root depth mismatch");
+        depth == roots.len()
+    });
+    if empty {
+        let token = if relocation_safe() {
+            EMPTY_PARKED_RELOCATABLE
+        } else {
+            EMPTY_PARKED_FIXED
+        };
+        set_relocation_safe(false);
+        release_root_stack_owner_if_empty();
+        return token;
+    }
+    let token = runtime().next_parked_stack.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        token != 0 && token < EMPTY_PARKED_FIXED,
+        "parked native stack token exhausted"
+    );
+    let mut parked = runtime().parked_stack_roots.lock().unwrap();
     ROOT_STACK.with(|roots| {
         let mut roots = roots.borrow_mut();
-        assert!(depth <= roots.len(), "native stack root depth mismatch");
         retain_transferred_roots(roots[depth..].iter().copied());
         parked.insert(
             token,
@@ -176,12 +196,20 @@ pub(crate) unsafe fn park_current_roots(depth: usize) -> u64 {
     token
 }
 
+/// Tokens of parked stacks that published no roots, by relocation state.
+const EMPTY_PARKED_FIXED: u64 = u64::MAX - 1;
+const EMPTY_PARKED_RELOCATABLE: u64 = u64::MAX;
+
 /// Reattach a suspended stack's shadow roots immediately before resuming it.
 ///
 /// # Safety
 /// `token` must own a still-live suspended native stack. The caller must resume
 /// that stack without executing a safepoint against the wrong stack's slots.
 pub(crate) unsafe fn resume_parked_roots(token: u64) {
+    if token >= EMPTY_PARKED_FIXED {
+        set_relocation_safe(token == EMPTY_PARKED_RELOCATABLE);
+        return;
+    }
     // Legacy admission takes coord; never acquire it while holding parked,
     // because stopped root snapshots take coord -> parked. Token ownership
     // keeps the entry stable across these two lock holds.
@@ -216,6 +244,9 @@ pub(crate) unsafe fn resume_parked_roots(token: u64) {
 /// # Safety
 /// No live Willow frame may still depend on any root belonging to `token`.
 pub(crate) unsafe fn discard_parked_roots(token: u64) {
+    if token >= EMPTY_PARKED_FIXED {
+        return;
+    }
     runtime()
         .parked_stack_roots
         .lock()

@@ -229,8 +229,17 @@ pub(in crate::backend::cranelift) fn lir_rejection_reason(
                     return Some("a return has an incompatible operand or signature".into());
                 }
             }
-            Terminator::Suspend { .. } if !f.is_async => {
-                return Some("a synchronous function contains a suspension edge".to_string());
+            // Every body runs on a native task stack: only a `lock`
+            // acquisition or walk handoff stays a suspension edge, because its
+            // state lives in the function's lock frame. Every other wait is an
+            // ordinary runtime call that parks the stack.
+            Terminator::Suspend { operation, .. }
+                if !matches!(
+                    operation,
+                    SuspendOp::LockAcquire { .. } | SuspendOp::LockHandoff { .. }
+                ) =>
+            {
+                return Some("a function contains a non-lock suspension edge".to_string());
             }
             // A `lock` critical section. The protected value
             // is loaded into a frame slot on acquisition and committed back on
@@ -368,7 +377,11 @@ fn computation_rejection_reason(
             !matches!(signature,
         Type::Fn(declared, output) if declared.len() == params.len()
             && declared.iter().zip(params).all(|(declared, actual)| ctx.same_repr(declared, actual))
-            && ctx.same_repr(output, result))
+            && (ctx.same_repr(output, result)
+                // A task entry called on the current task runs its body,
+                // which returns the task's result type.
+                || crate::semantic::type_checker::types::awaitable_task_type(output)
+                    .is_some_and(|(body, cancel_aware)| !cancel_aware && ctx.same_repr(&body, result))))
         }) {
             return Some(format!(
                 "the call to `{callee}` at line {} has an incompatible signature",
@@ -399,7 +412,7 @@ fn computation_rejection_reason(
         }
         ir_variants!(
             LirRvalue;
-            BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait,
+            BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait,
             Coerce, ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
             FieldLoad, FieldStore, StaticField, StaticStore, StaticCall,
             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
@@ -462,7 +475,7 @@ fn computation_rejection_reason(
             }
             ir_variants!(
                 V;
-                BeginReferenceCall, Use, AwaitFuture, SelectIdleWait, Coerce,
+                BeginReferenceCall, Use, AwaitFuture, JoinTask, SelectIdleWait, Coerce,
                 ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, EnumAlloc,
                 EnumPayloadStore, Range, BuiltinCall, FormatScalar, Panic,
                 Recover, ReferenceDebug, RebindResultError, IntoError,
@@ -614,27 +627,6 @@ fn instruction_rejection_reason(
     None
 }
 
-/// Final LIR cannot embed expression-level suspension trees.
-pub(in crate::backend::cranelift) fn lir_async_rejection_reason(f: &LirFunction) -> Option<String> {
-    if let Some(reason) = crate::ir::lowered::async_liveness::stable_borrow_rejection(f) {
-        return Some(reason);
-    }
-    f.blocks
-        .iter()
-        .flat_map(|block| &block.instrs)
-        .find_map(|inst| match inst {
-            LirInst::Unsupported { span, reason } => {
-                Some(format!("{reason} at line {}", span.line))
-            }
-            ir_variants!(
-                LirInst;
-                Compute, Let, Assign, EnterDeferScope, LeaveDeferScope, FlushDefers, RestoreCallPreparation,
-                ClearScopeRoots, Defer, SelectInit, SelectProbe, SelectPick, SelectUnregister,
-                SelectCommit, ReleaseLock, MatchTest, MatchBind
-            ) => None,
-        })
-}
-
 /// Representation checks for resolved flat builtin methods. Receiver/result
 /// identity and arity are checked against the semantic intrinsic table first.
 pub(super) fn flat_intrinsic_supported(
@@ -698,12 +690,21 @@ fn flat_static_call_supported(
     class: &str,
     method: &str,
     args: &[Type],
-    result: &Type,
+    (result, direct): (&Type, bool),
     ctx: &LirTypeCtx<'_>,
 ) -> bool {
     let class = ctx.resolved_class(class);
     let builtin_class = B::from_name(class);
     if !ctx.supported_type(result) || args.iter().any(|ty| !ctx.supported_type(ty)) {
+        return false;
+    }
+    // A direct await reaches only a user function or method.
+    if direct
+        && (builtin_class.is_some()
+            || ctx.is_enum(class)
+            || namespace_builtin_call(ctx.known_modules, ctx.builtin_module_aliases, class, method)
+                .is_some())
+    {
         return false;
     }
     if builtin_class == Some(B::Map) && method == "new" && args.is_empty() {
@@ -794,7 +795,17 @@ fn flat_static_call_supported(
             .iter()
             .zip(args)
             .all(|(param, arg)| ctx.same_repr(param, arg))
-        && ctx.same_repr(ret, result)
+        && call_result_matches(ret, result, direct, ctx)
+}
+
+/// A call's declared return against its LIR result: a direct await yields
+/// the returned task's output.
+fn call_result_matches(ret: &Type, result: &Type, direct: bool, ctx: &LirTypeCtx<'_>) -> bool {
+    if direct {
+        builtin_types::unary_arg(ret, B::Task).is_some_and(|output| ctx.same_repr(output, result))
+    } else {
+        ctx.same_repr(ret, result)
+    }
 }
 
 /// Validate metadata that operand type equality alone cannot establish.
@@ -823,12 +834,13 @@ pub(super) fn flat_rvalue_supported(
             && ctx.fn_types.get_id(callee).is_some_and(|signature| matches!(signature, Type::Fn(declared, result) if declared.len() == params.len() && declared.iter().zip(params).all(|(expected, actual)| ctx.same_repr(expected, actual)) && builtin_types::unary_arg(result, B::Task).is_some_and(|payload| ctx.same_repr(payload, output))))
             && flat_argument_modes_match(args, ctx.func_param_modes.get_id(callee).map(Vec::as_slice).unwrap_or(&[])),
         V::AwaitFuture { result, .. } => ctx.supported_type(result),
+        V::JoinTask { result_ty, result, .. } => ctx.supported_type(result_ty) && ctx.supported_type(result),
         V::SelectIdleWait { .. } => true,
         V::PrepareMethod { receiver_ty, method, .. } => matches!(receiver_ty, Type::Array(_)) || flat_method_signature(receiver_ty, method, ctx).is_some(),
-        V::MethodCall { receiver_ty, method, args, arg_types, result, super_class, .. } => {
+        V::MethodCall { receiver_ty, method, args, arg_types, result, super_class, direct, .. } => {
             let dispatch = super_class.map(Type::Named);
             let receiver_ty = dispatch.as_ref().unwrap_or(receiver_ty);
-            flat_argument_modes_match(args, &flat_method_modes(receiver_ty, method, ctx)) && flat_method_signature(receiver_ty, method, ctx).is_some_and(|(params, ret)| params.len() == arg_types.len() && params.iter().zip(arg_types).all(|(param, arg)| ctx.same_repr(param, arg)) && ctx.same_repr(&ret, result))
+            flat_argument_modes_match(args, &flat_method_modes(receiver_ty, method, ctx)) && flat_method_signature(receiver_ty, method, ctx).is_some_and(|(params, ret)| params.len() == arg_types.len() && params.iter().zip(arg_types).all(|(param, arg)| ctx.same_repr(param, arg)) && call_result_matches(&ret, result, *direct, ctx))
         },
         V::IndirectCall { callee, params, result, .. } => ty(callee).is_some_and(|callee| ctx.supported_type(&callee)) && params.iter().all(|param| ctx.supported_type(param)) && ctx.supported_type(result),
         V::RebindResultError { source, target, .. } => ctx.supported_enum_type(source) && ctx.supported_enum_type(target)
@@ -856,9 +868,9 @@ pub(super) fn flat_rvalue_supported(
             let Some((_, params)) = params.split_first() else { return false; };
             **result == Type::Void && params.len() == arg_types.len() && params.iter().zip(arg_types).all(|(param, arg)| ctx.supported_type(param) && ctx.same_repr(param, arg))
         }
-        V::StaticCall { class, method, args, arg_types, result, .. } => {
-            if args.iter().any(|arg| matches!(arg, crate::ir::lowered::LirOperand::Reference { .. })) { flat_static_reference_call_supported(&class.to_string(), method, args, arg_types, result, ctx) }
-            else { flat_static_call_supported(&class.to_string(), method, arg_types, result, ctx) }
+        V::StaticCall { class, method, args, arg_types, result, direct, .. } => {
+            if args.iter().any(|arg| matches!(arg, crate::ir::lowered::LirOperand::Reference { .. })) { flat_static_reference_call_supported(&class.to_string(), method, args, (arg_types, result, *direct), ctx) }
+            else { flat_static_call_supported(&class.to_string(), method, arg_types, (result, *direct), ctx) }
         },
         V::EnumAlloc { class, variant, enum_ty } => ctx.supported_enum_type(enum_ty) && ctx.enum_instance(enum_ty).is_some_and(|(name, definition)| name == *class && definition.variant(variant).is_some()),
         V::EnumPayloadStore { class, variant, index, source, enum_ty, .. } => ctx.supported_enum_type(enum_ty) && ctx.supported_type(source) && ctx.enum_instance(enum_ty).is_some_and(|(name, definition)| name == *class && definition.variant(variant).and_then(|variant| variant.payloads.get(*index)).is_some_and(|slot| ctx.storable(slot, source))),
@@ -977,8 +989,7 @@ fn flat_static_reference_call_supported(
     class: &str,
     method: &str,
     args: &[crate::ir::lowered::LirOperand],
-    types: &[Type],
-    result: &Type,
+    (types, result, direct): (&[Type], &Type, bool),
     ctx: &LirTypeCtx<'_>,
 ) -> bool {
     let class = ctx.resolved_class(class);
@@ -1020,5 +1031,5 @@ fn flat_static_reference_call_supported(
             .iter()
             .zip(types)
             .all(|(param, arg)| ctx.supported_type(param) && ctx.same_repr(param, arg))
-        && ctx.same_repr(ret, result)
+        && call_result_matches(ret, result, direct, ctx)
 }

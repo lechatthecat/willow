@@ -46,86 +46,59 @@ fn test_workers_high_count_still_correct_under_gc_stress() {
     assert_eq!(out, "14\n");
 }
 
+/// Task locals live on the task's native stack, so a body with 1020 locals
+/// read across a suspension keeps a parameter-only frame and gets no
+/// large-frame warning.
 #[test]
-fn async_frame_call_safepoints_narrow_straight_line_locals() {
-    // Each value is read by the following arithmetic statement, but neither
-    // statement executes a call. With call-site preemption there is no preemption edge
-    // between them, so only `total`, which is live at the final println call,
-    // needs a frame slot.
+fn task_locals_stay_out_of_the_heap_frame() {
     let mut source = String::from("async fn oversized() {\n    let mut total: i64 = 0;\n");
     for index in 0..1019 {
         source.push_str(&format!("    let value_{index}: i64 = {index};\n"));
+    }
+    source.push_str("    await yield();\n");
+    for index in 0..1019 {
         source.push_str(&format!("    total = total + value_{index};\n"));
     }
     source.push_str("    println(total);\n}\nfn main() {}\n");
 
     let (ok, stderr) = compile_with_compiler_env(&source, &[]);
-    assert!(ok, "narrowed frame must compile: {stderr}");
+    assert!(ok, "stack-resident locals must compile: {stderr}");
     assert!(
         !stderr.contains("warning[W0801]"),
-        "straight-line locals must stay out of the frame: {stderr}"
+        "locals must stay out of the frame: {stderr}"
     );
+}
 
-    // The escape hatch still restores the old frame-everything layout:
-    // `total` + 1019 values + 2 fixed slots + the 3-word header = 8200 bytes.
-    let (ok, stderr) = compile_with_compiler_env(&source, &[("WILLOW_ASYNC_FRAME_ALL", "1")]);
-    assert!(ok, "frame-everything override must compile: {stderr}");
+/// The heap frame holds the result, the task id and the parameters, so
+/// 1020 i64 parameters (8200 bytes with the header) still warn.
+#[test]
+fn task_parameters_drive_the_large_frame_warning() {
+    let params: Vec<String> = (0..1020).map(|index| format!("p_{index}: i64")).collect();
+    let source = format!(
+        "async fn oversized({}) {{ }}\nfn main() {{}}\n",
+        params.join(", ")
+    );
+    let (ok, stderr) = compile_with_compiler_env(&source, &[]);
+    assert!(ok, "large frames only warn: {stderr}");
     assert!(
-        stderr.contains("async frame for `oversized` is large: 8200 bytes"),
+        stderr.contains("warning[W0801]")
+            && stderr.contains("async frame for `oversized` is large"),
         "stderr: {stderr}"
     );
 }
 
-/// `tests/regressions/async_frame_narrowing.wi` walks through every shape
-/// the frame-slot analysis distinguishes (dead-before-await, live-across-await,
-/// the loop back edge, branch union, shadowing, and GC-managed locals both read
-/// across a suspension and never read at all).
-///
-/// The narrowing is a codegen decision with no source-level meaning, so the
-/// example must produce byte-identical output with it on and with
-/// `WILLOW_ASYNC_FRAME_ALL=1` turning it off.
+/// `tests/regressions/async_frame_narrowing.wi` walks through locals that are
+/// dead before a suspension, live across it, carried by a loop back edge,
+/// merged from branches, shadowed, and GC-managed.
 #[test]
-fn async_frame_narrowing_example_output_is_independent_of_framing() {
+fn async_frame_narrowing_example_output() {
     let source = include_str!("../../../tests/regressions/async_frame_narrowing.wi");
     const EXPECTED: &str = "2\n1\n102\n13\n12\n3\n30\ntask\n4\n7\nhello\n6\n";
-
-    let (out, ok) = compile_and_run_with_env(source, &[]);
-    assert!(ok, "narrowed build must run: {out}");
-    assert_eq!(out, EXPECTED, "narrowed output");
-
-    let (out, ok) = compile_and_run_with_env(source, &[("WILLOW_ASYNC_FRAME_ALL", "1")]);
-    assert!(ok, "frame-everything build must run: {out}");
-    assert_eq!(out, EXPECTED, "un-narrowed output");
-}
-
-/// the same 1020 locals, but never read after their declaration,
-/// are dead at every suspension point and get no frame slot at all — so the
-/// frame stays tiny and the large-frame warning does not fire.
-///
-/// `WILLOW_ASYNC_FRAME_ALL=1` opts back out of the narrowing and must restore
-/// the warning, which is what makes this a test of the analysis rather than of
-/// the warning threshold.
-#[test]
-fn async_frame_narrowing_drops_locals_that_are_dead_at_every_suspension() {
-    let mut source = String::from("async fn oversized() {\n");
-    for index in 0..1020 {
-        source.push_str(&format!("    let value_{index}: i64 = {index};\n"));
+    for env in [&[][..], &[("WILLOW_GC_STRESS", "alloc")][..]] {
+        let (out, ok) = compile_and_run_with_env(source, env);
+        assert!(ok, "{env:?}: {out}");
+        assert_eq!(out, EXPECTED, "{env:?}");
     }
-    source.push_str("}\nfn main() {}\n");
-
-    let (ok, stderr) = compile_with_compiler_env(&source, &[]);
-    assert!(ok, "narrowed frame must still compile: {stderr}");
-    assert!(
-        !stderr.contains("warning[W0801]"),
-        "dead locals must not be frame-backed: {stderr}"
-    );
-
-    let (ok, stderr) = compile_with_compiler_env(&source, &[("WILLOW_ASYNC_FRAME_ALL", "1")]);
-    assert!(ok, "frame-everything override must still compile: {stderr}");
-    assert!(
-        stderr.contains("async frame for `oversized` is large: 8200 bytes"),
-        "override must restore the un-narrowed frame: {stderr}"
-    );
 }
 
 /// A GC local in the final statement of a cooperative poll segment is dead for
@@ -278,24 +251,18 @@ async fn main() {
     assert_eq!(out, "defer ok\n");
 }
 
-/// The reference-width root protocol makes async slot narrowing legal for GC locals,
-/// not only scalar locals. More dead GC locals than the 61-bit frame reference
-/// mask can represent must compile by staying in balanced stack-root slots. The
-/// frame-everything override also compiles, using the scalable bitmap when
-/// narrowing is disabled.
+/// More dead GC locals than the 61-bit frame reference mask can represent
+/// compile and run: locals are stack roots, not frame slots.
 #[test]
 fn async_frame_narrowing_drops_dead_gc_locals_beyond_frame_mask_capacity() {
     let mut source = String::from("async fn oversized() {\n");
     for index in 0..64 {
         source.push_str(&format!("    let value_{index}: String = \"dead\";\n"));
     }
-    source.push_str("    await sleep(0);\n}\nfn main() {}\n");
-
-    let (ok, stderr) = compile_with_compiler_env(&source, &[]);
-    assert!(ok, "narrowed GC frame must compile: {stderr}");
-
-    let (ok, stderr) = compile_with_compiler_env(&source, &[("WILLOW_ASYNC_FRAME_ALL", "1")]);
-    assert!(ok, "wide frames must compile with bitmap tracing: {stderr}");
+    source.push_str("    await sleep(0);\n}\nasync fn main() { await oversized(); println(1); }\n");
+    let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_GC_STRESS", "alloc")]);
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 #[test]

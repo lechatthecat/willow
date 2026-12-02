@@ -75,6 +75,7 @@ pub(super) unsafe fn spawn_global_task_initialized_inner(
     // runtime root back.
     let target = global_components().spawn_target();
     let id = target.reserve_task_id();
+    drive::require_static_mut_task_start(id);
     let runtime = crate::runtime::current();
     let mut root = PendingSpawnRoot::new(runtime, frame as *mut u8);
     initialize(id);
@@ -245,10 +246,6 @@ pub extern "C" fn willow_sched_cancel(id: u64) {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub unsafe extern "C" fn willow_sched_set_spawn_site(id: u64, file: *const u8, line: i64) {
-    // A frame started nested by a direct await has no task record.
-    if id == 0 {
-        return;
-    }
     // SAFETY: The string ABI permits null or a live UTF-8 payload throughout this borrow.
     let file = unsafe { crate::string::willow_string_as_str(file) }.to_string();
     let id = id as RuntimeTaskId;
@@ -259,6 +256,11 @@ pub unsafe extern "C" fn willow_sched_set_spawn_site(id: u64, file: *const u8, l
 
 /// Publish channel ownership under its task shard, without a safepoint.
 pub(crate) fn install_channel_ownership(task_id: u64, token: ChannelOwnershipToken) -> bool {
+    // The waiting task's last published site, kept for the deadlock witness
+    // as await registration does; `None` off the task's own thread.
+    let site = (crate::scheduler::current_task_id() == Some(task_id))
+        .then(|| crate::stack_trace::wait_site_of(task_id))
+        .flatten();
     global_task_table()
         .with_mut(task_id, |task| {
             let state = task.state.load();
@@ -267,6 +269,9 @@ pub(crate) fn install_channel_ownership(task_id: u64, token: ChannelOwnershipTok
                 || state.cancel_requested()
             {
                 return false;
+            }
+            if let Some(site) = site {
+                task.set_execution_site(crate::stack_trace::ExecutionSite::Published(site));
             }
             task.install_channel_ownership(token)
         })
@@ -545,10 +550,10 @@ pub extern "C" fn willow_sched_current_task() -> u64 {
     current_task_id().unwrap_or(0)
 }
 
-/// Tag the currently-running task with its async fn name (raw static UTF-8 bytes
-/// plus length, which must remain valid for the process lifetime). Emitted at
-/// the top of each async poll fn so a panic can render the async chain. No-op when no task is
-/// running.
+/// Name the currently-running task after its entry function (raw static
+/// UTF-8 bytes plus length, valid for the process lifetime). Emitted once at
+/// the start of every task entry so diagnostics can name the task, also after
+/// it migrated to another worker. No-op when no task is running.
 ///
 /// # Safety
 /// For each non-null pointer with a positive length, provide that many initialized immutable
@@ -560,15 +565,31 @@ pub unsafe extern "C" fn willow_sched_tag_current_task(name: *const u8, name_len
     if name.is_null() || name_len <= 0 {
         return;
     }
-    // Every poll entry tags, so this only publishes thread-locally; a task
-    // copies its name into its record when it registers as an awaiter.
+    // SAFETY: generated code passes its static string data.
+    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(name, name_len as usize) };
+    name_current_task(String::from_utf8_lossy(bytes));
+}
+
+/// Store `name` in the current task's record (one table write per task).
+pub(crate) fn name_current_task(name: std::borrow::Cow<'static, str>) {
     if let Some(id) = current_task_id() {
-        // SAFETY: generated code passes its static string data.
-        unsafe { crate::stack_trace::tag_async_task(id, name, name_len) };
+        global_task_table().with_mut(id, |task| task.set_name(name));
     }
 }
 
 /// Record an explicit panic location for the current task (cold path).
+/// Keep the calling task's last published site for the deadlock witness of a
+/// wait that registers no channel ownership itself (a `select` park).
+pub(crate) fn record_current_wait_site() {
+    if let Some(id) = current_task_id()
+        && let Some(site) = crate::stack_trace::wait_site_of(id)
+    {
+        global_task_table().with_mut(id, |task| {
+            task.set_execution_site(crate::stack_trace::ExecutionSite::Published(site))
+        });
+    }
+}
+
 pub(crate) fn set_current_execution_site(frame: crate::stack_trace::RuntimeFrame) {
     if let Some(id) = current_task_id() {
         global_task_table().with_mut(id, |task| {
@@ -604,59 +625,47 @@ pub fn async_chain_text() -> String {
     // Walk current task -> its awaiter -> ... via the reverse `waiters` link.
     while seen.insert(id) {
         let Some((line, awaiter)) = global_task_table().with(id, |task| {
-            // The running task's name and latest site stay thread-local;
-            // suspended awaiters carry the copies made when they registered.
-            let (published_name, published_site) = if Some(id) == current {
+            // The running task's latest published site stays thread-local;
+            // suspended awaiters carry the copy made when they registered.
+            let published_site = if Some(id) == current {
                 crate::stack_trace::async_trace_of(id)
             } else {
-                (None, None)
+                None
             };
-            let name = published_name
-                .as_deref()
-                .or(task.name())
-                .unwrap_or("<async task>");
+            let name = task.name().unwrap_or("<task>");
             let location = match published_site {
                 Some(site) if crate::stack_trace::async_trace_calls(id) => format!(
                     "{} (in a call made here)",
                     crate::stack_trace::ExecutionSite::Published(site).location_text()
                 ),
                 Some(site) => crate::stack_trace::ExecutionSite::Published(site).location_text(),
-                None => task
-                    .execution_site()
-                    .map_or_else(String::new, |site| site.location_text()),
+                None => task.execution_site().map_or_else(
+                    || {
+                        // A running task without a recorded site falls back
+                        // to its latest published call site.
+                        (Some(id) == current)
+                            .then(|| crate::stack_trace::wait_site_of(id))
+                            .flatten()
+                            .map_or_else(String::new, |site| {
+                                crate::stack_trace::ExecutionSite::Published(site).location_text()
+                            })
+                    },
+                    |site| site.location_text(),
+                ),
             };
-            let site = match task.spawn_site() {
-                Some((file, line)) => format!(" [task {id}, spawned at {file}:{line}]"),
-                None => format!(" [task {id}]"),
+            let block = match task.spawn_site() {
+                Some((file, line)) => {
+                    format!("async {name}{location} [task {id}, spawned at {file}:{line}]")
+                }
+                None => format!("async {name}{location} [task {id}]"),
             };
-            let mut block = vec![format!("async {name}{location}")];
-            // Callers that awaited the running function directly share its
-            // task; they are listed innermost first before the task's awaiter.
-            if Some(id) == current {
-                if let Some(callers) = super::nested_await::nested_callers(usize::MAX) {
-                    block.extend(callers.lines());
-                }
-            } else if let Some(callers) = task.nested_callers() {
-                block.extend(callers.lines());
-            }
-            // The spawn site belongs to the task's outermost function.
-            let last = block.len() - 1;
-            for (index, text) in block.iter_mut().enumerate() {
-                if index == last {
-                    text.push_str(&site);
-                } else {
-                    text.push_str(&format!(" [task {id}]"));
-                }
-            }
             // Only inspect the first live waiter; do not copy the task's
             // other relationships while rendering its diagnostic line.
             (block, task.first_live_waiter())
         }) else {
             break;
         };
-        for text in line {
-            lines.push(format!("  {}: {}", lines.len(), text));
-        }
+        lines.push(format!("  {}: {}", lines.len(), line));
         match awaiter {
             Some(awaiter) => id = awaiter,
             None => break,

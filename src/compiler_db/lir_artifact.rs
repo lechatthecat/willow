@@ -11,16 +11,6 @@ pub(crate) struct FlatLir {
 }
 
 impl FlatLir {
-    pub(crate) fn async_frame(&self) -> &crate::ir::lowered::async_liveness::LirAsyncFrameLayout {
-        &self.functions[0].async_frame
-    }
-    pub(crate) fn set_async_frame(
-        &mut self,
-        frame: crate::ir::lowered::async_liveness::LirAsyncFrameLayout,
-    ) {
-        self.functions[0].async_frame = frame;
-    }
-
     /// Move each region once into a flat array. No subtree is cloned or walked
     /// recursively, and each child index is greater than its parent's index.
     pub(crate) fn from_function(function: LirFunction) -> Self {
@@ -74,8 +64,6 @@ impl FlatLir {
                                 && placeholder.params.is_empty()
                                 && placeholder.locals.is_empty()
                                 && placeholder.captures.is_empty()
-                                && placeholder.async_frame.locals.is_empty()
-                                && placeholder.async_frame.slots.is_empty()
                                 && !placeholder.is_async
                                 && placeholder.name == crate::semantic::ids::FunctionId::free("")
                                 && placeholder.return_type

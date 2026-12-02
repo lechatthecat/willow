@@ -115,8 +115,6 @@ const OBJECT_FIELD_MASK_CAPACITY: usize = GC_REF_MASK_BITS - 1;
 const ASYNC_FRAME_HEADER_WORDS: usize = willow_abi::async_frame::HEADER_WORDS as usize;
 const ASYNC_FRAME_GC_SLOT_CAPACITY: usize = GC_REF_MASK_BITS - ASYNC_FRAME_HEADER_WORDS;
 const ASYNC_FRAME_LARGE_WARNING_BYTES: usize = 8 * 1024;
-const COOP_POLL_PREEMPTED: i64 = willow_abi::RuntimePollResult::Preempted as i64;
-const COOP_POLL_PANICKED: i64 = willow_abi::RuntimePollResult::Panicked as i64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsyncFrameSizeWarning {
@@ -1230,18 +1228,13 @@ impl UnitCodegenContext<'_> {
 /// A fully lowered cleanup region and its lexical capture identities.
 pub(super) type DeferredAction = crate::ir::lowered::LirDeferBody;
 
-/// One queued defer: the deferred action, the async
-/// registration-flag offset (None for sync), and the hidden frame bindings to
-/// re-insert at flush time — coop loop bodies restore `vars`, so the names
-/// must be rebound before the flush emits (async only; sync uses stack slots
-/// still in scope).
+/// One queued defer: the deferred action, its registration-flag stack slot,
+/// and the bindings visible where it was registered.
 #[derive(Clone)]
 pub(super) struct DeferEntry {
     id: usize,
     action: std::rc::Rc<DeferredAction>,
-    flag_offset: Option<i32>,
-    sync_flag_slot: Option<cranelift_codegen::ir::StackSlot>,
-    bindings: std::rc::Rc<Vec<(String, VarStorage)>>,
+    sync_flag_slot: cranelift_codegen::ir::StackSlot,
     vars_at_registration: std::rc::Rc<im::HashMap<String, VarStorage>>,
     /// The deferred body contains a direct call to the compiler-known
     /// `recover()` builtin. Calls hidden behind another function/lambda do not
@@ -1308,12 +1301,6 @@ struct SyncCancelCleanupKey {
     native_active: bool,
 }
 
-#[derive(Clone, Copy)]
-enum RootDepth {
-    Value(cranelift_codegen::ir::Value),
-    Variable(cranelift_frontend::Variable),
-}
-
 #[derive(Clone)]
 pub(super) struct PanicScope {
     /// Preparations live before this lexical scope must be replayed on recovery.
@@ -1321,12 +1308,9 @@ pub(super) struct PanicScope {
     reference_scopes_at_entry: im::Vector<im::Vector<FlatReferenceDebug>>,
     cleanup: cranelift_codegen::ir::Block,
     resume: cranelift_codegen::ir::Block,
-    root_depth_at_entry: RootDepth,
+    root_depth_at_entry: cranelift_frontend::Variable,
     defer_depth: usize,
     vars_before: std::rc::Rc<im::HashMap<String, VarStorage>>,
-    /// Native-stack root depth at cooperative scope entry. `None` for an
-    /// ordinary synchronous function.
-    coop_root_depth_at_entry: Option<usize>,
     program: std::rc::Rc<crate::ir::lowered::cleanup::PanicProgram>,
     entries: std::rc::Rc<HashMap<crate::ir::lowered::LirDeferId, std::rc::Rc<DeferEntry>>>,
     parent_cleanup: Option<cranelift_codegen::ir::Block>,
@@ -1371,46 +1355,6 @@ pub(super) struct CoopLockScope {
     defer_depth: usize,
 }
 
-/// A `lock` site an async fn's cancel entry has to clean up:
-/// enough to drop a pending wait, commit a value the cancelled task had
-/// already loaded, and release a lock it still owns.
-///
-/// It carries the same phase / value / ordering information as
-/// [`CoopLockScope`] because the cancel entry has to reproduce the clean-exit
-/// contract — commit through the write barrier, then release, then drop the
-/// frame root — at the right point in the defer sequence, and the frame is all
-/// it has to work from.
-#[derive(Clone)]
-pub(super) struct AsyncLockSite {
-    members: Vec<LockGroupMember>,
-    mode: LockMode,
-    handle_offset: i32,
-    token_offset: i32,
-    phase_offset: i32,
-    value_offset: i32,
-    value_ty: Type,
-    /// Position in the function's cleanup sequence, shared with
-    /// [`AsyncDeferSite::order`]: assigned where the critical section OPENS, so
-    /// reverse order runs the section's own defers first, then this release,
-    /// then the defers registered around it.
-    order: usize,
-}
-
-/// One `defer` site inside an async fn: the deferred action,
-/// the frame offset of its registration flag, and any hidden frame-backed
-/// operand bindings the action references.
-#[derive(Clone)]
-pub(super) struct AsyncDeferSite {
-    action: std::rc::Rc<DeferredAction>,
-    flag_offset: i32,
-    bindings: std::rc::Rc<Vec<(String, VarStorage)>>,
-    recovery_capable: bool,
-    /// Position in the function's cleanup sequence, shared with
-    /// [`AsyncLockSite::order`] so the cancel entry can interleave the two
-    /// kinds of cleanup instead of running all defers and then all releases.
-    order: usize,
-}
-
 /// Instantiated physical payload layout, reused by every store of a variant.
 struct EnumPayloadLayout {
     tag: i64,
@@ -1438,6 +1382,9 @@ struct FuncGen<'a, 'b> {
     gc_bitmap_descriptors: &'a mut HashMap<Vec<u64>, (DataId, u64)>,
     gc_layout_descriptors: &'a mut HashMap<willow_abi::GcLayoutDescriptor, DataId>,
     func_ids: &'a FunctionMap<'a, FuncId>,
+    /// Functions declared `async`: each has a task constructor plus a
+    /// synchronous `$body` that a same-task direct call targets.
+    task_entries: &'a HashSet<FunctionId>,
     func_return_types: &'a FunctionMap<'a, Type>,
     fn_types: &'a FunctionMap<'a, Type>,
     func_param_modes: &'a FunctionMap<'a, Vec<ParamMode>>,
@@ -1547,19 +1494,9 @@ struct CleanupState {
     /// task stacks) known to dominate the current LIR block.
     sync_native_active: Option<cranelift_codegen::ir::Value>,
     lir_cleanup_exit: Option<(cranelift_codegen::ir::Block, usize, bool)>,
-    /// Async defer sites recorded while emitting a poll fn — consumed by the
-    /// generated cancel entry.
-    collected_defer_sites: Vec<AsyncDeferSite>,
     /// `lock` critical sections enclosing the code currently being emitted,
     /// outermost first.
     lock_scopes: Chain<CoopLockScope>,
-    /// Every `lock` site seen while emitting a poll fn — consumed by the
-    /// generated cancel entry, which has no lexical context of its own.
-    collected_lock_sites: Vec<AsyncLockSite>,
-    /// Monotonic sequence shared by `collected_defer_sites` and
-    /// `collected_lock_sites`, so the cancel entry can merge them back into one
-    /// reverse-lexical cleanup order.
-    collected_cleanup_order: usize,
 }
 
 #[derive(Default)]
@@ -1613,14 +1550,6 @@ struct FunctionDiagnostics<'a> {
 
 #[derive(Default)]
 struct SuspensionState {
-    /// When emitting a cooperative poll fn: the async frame pointer, so a
-    /// `return` inside nested statement control flow (e.g. a statement-position
-    /// match arm) stores the result and returns the Ready status
-    /// instead of a future pointer.
-    coop_frame: Option<cranelift_codegen::ir::Value>,
-    coop_suspend_points: Option<CoopSuspendPoints>,
-    /// Byte offset of the poll frame's `__result` slot, when it has one.
-    coop_result_offset: Option<i32>,
     /// Base pointer of this function's heap async frame, if one was allocated
     /// (async fns with values that must survive `await`).
     async_frame: Option<cranelift_codegen::ir::Value>,
@@ -1631,14 +1560,6 @@ struct SuspensionState {
     /// poll emitter; source spans remain available only for diagnostics.
     lir_frame_offsets: HashMap<crate::ir::lowered::LirLocalId, i32>,
     lir_confined_maps: bool,
-    cleanup_selector_offset: Option<i32>,
-    lir_defer_offsets: HashMap<crate::ir::lowered::LirDeferId, i32>,
-    lir_send_offsets: HashMap<crate::ir::lowered::LirLocalId, i32>,
-    /// Task locals filled by the call of a direct `await f(args)`.
-    direct_await_tasks: std::rc::Rc<std::collections::HashSet<crate::ir::lowered::LirLocalId>>,
-    /// Set while emitting the value of such a local: the call instruction
-    /// that produces it arms its exact callee address first.
-    direct_await_arm: bool,
 }
 
 #[derive(Default)]
@@ -1649,7 +1570,6 @@ struct FunctionLocals<'a> {
     // Cleanup snapshots share unchanged bindings; replay only copies HAMT paths.
     vars: im::HashMap<String, VarStorage>,
     current_class: Option<&'a str>,
-    is_async: bool,
     terminated: bool,
     /// Locals of this function whose address is taken by some `&place`
     /// argument. They are bound to a stack slot at their declaration instead of
@@ -1666,45 +1586,6 @@ struct FunctionRoots {
     root_peak_count: usize,
     /// Temporary roots indexed by live root depth and spill width.
     temporary_root_slots: HashMap<(usize, u32), cranelift_codegen::ir::StackSlot>,
-    /// Cooperative poll functions may keep a GC local in a native stack slot
-    /// when liveness proves that its value does not cross a suspension. Track
-    /// those binding roots separately so every poll return can pop them and a
-    /// resumed poll can register the fresh invocation's corresponding slots.
-    /// `None` outside a cooperative poll function.
-    coop_shadow_roots: Option<CoopShadowRoots>,
-}
-
-#[derive(Default)]
-struct CoopShadowRoots {
-    /// Stable native-stack countdown shared with synchronous callees.
-    poll_counter: Option<cranelift_codegen::ir::Value>,
-    /// Binding-root slots active at the current source position, in shadow-stack
-    /// order. Temporary expression roots are deliberately excluded: reaching a
-    /// suspension while one is active is a codegen invariant violation.
-    active: Vec<cranelift_codegen::ir::StackSlot>,
-    /// Every binding-root slot allocated in the poll function. Dispatch clears
-    /// these slots before examining the saved state, so resume-time tracing sees
-    /// null rather than stale bytes from the new native stack frame.
-    all: Vec<cranelift_codegen::ir::StackSlot>,
-}
-
-#[derive(Clone, Default)]
-struct CoopSuspendPoints(std::rc::Rc<std::cell::RefCell<Vec<CoopSuspendPoint>>>);
-
-impl CoopSuspendPoints {
-    fn len(&self) -> usize {
-        self.0.borrow().len()
-    }
-    fn push(&self, point: CoopSuspendPoint) {
-        self.0.borrow_mut().push(point);
-    }
-}
-
-struct CoopSuspendPoint {
-    resume: cranelift_codegen::ir::Block,
-    roots: Vec<cranelift_codegen::ir::StackSlot>,
-    call_frames: im::Vector<(String, crate::diagnostics::Span)>,
-    reference_restore: Option<cranelift_codegen::ir::Block>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1800,6 +1681,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             gc_bitmap_descriptors: &mut unit.output.gc_bitmap_descriptors,
             gc_layout_descriptors: &mut unit.output.gc_layout_descriptors,
             func_ids: &unit.func_ids,
+            task_entries: &unit.cooperative_leaves,
             func_return_types: &unit.func_return_types,
             fn_types: &unit.fn_types,
             func_param_modes: &unit.func_param_modes,

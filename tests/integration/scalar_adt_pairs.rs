@@ -482,3 +482,22 @@ async fn main() {{ let a: Array<{ty}> = [{constructor}(1), {constructor}(2)]; wr
         assert_eq!(out, "4\n3\n99\n");
     }
 }
+
+#[test]
+fn pair_58_payload_free_result_unwrap_and_expect_check_the_tag() {
+    let decl = r#"
+fn f(ok: bool) -> Result<void, String> { if ok { return Result::Ok(); } return Result::Err("bad"); }
+"#;
+    check(
+        &format!(
+            "{decl}fn main() {{ f(true).unwrap(); f(true).expect(\"x\"); let v = f(true).unwrap(); println(\"ok\"); }}"
+        ),
+        "ok\n",
+    );
+    for call in ["unwrap()", "expect(\"custom\")"] {
+        let (out, ok) = compile_and_run(&format!(
+            "{decl}fn main() {{ f(false).{call}; println(\"after\"); }}"
+        ));
+        assert!(!ok && !out.contains("after"), "{call}: {out}");
+    }
+}

@@ -280,6 +280,8 @@ mod select_timeouts;
 mod send_sync;
 #[path = "concurrency/spawn_types.rs"]
 mod spawn_types;
+#[path = "concurrency/stackful_tasks.rs"]
+mod stackful_tasks;
 #[path = "concurrency/task_send.rs"]
 mod task_send;
 #[path = "concurrency/task_status.rs"]

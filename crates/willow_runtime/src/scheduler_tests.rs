@@ -1446,8 +1446,8 @@ fn async_chain_reads_awaiter_site_persisted_at_registration() {
         let main = unsafe { sched.spawn_task(poll_ready_now, std::ptr::null_mut()) };
         (inner, main)
     });
-    // main publishes its name and site thread-locally (no task-table write),
-    // then registers as inner's awaiter, which copies both into its record.
+    // main stores its name once in its record and publishes its site
+    // thread-locally; registering as inner's awaiter copies the site.
     set_current_task(Some(main));
     // SAFETY: The nonempty diagnostic names are byte literals with process lifetime and the
     // supplied lengths fit those literals.
@@ -1465,7 +1465,9 @@ fn async_chain_reads_awaiter_site_persisted_at_registration() {
             1,
         )
     };
-    assert!(with_global(|sched| sched.with_task(main, |task| task.name().is_none())).unwrap());
+    assert!(
+        with_global(|sched| sched.with_task(main, |task| task.name() == Some("main_fn"))).unwrap()
+    );
     with_global(|sched| sched.register_waiter(inner, main));
     // inner is now polled on this thread and overwrites the thread-local trace.
     set_current_task(Some(inner));

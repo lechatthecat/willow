@@ -34,10 +34,6 @@ impl BlockSets {
         }
     }
 
-    pub(crate) fn rows(&self) -> usize {
-        self.rows
-    }
-
     pub(crate) fn row(&self, block: usize) -> &[u64] {
         &self.bits[block * self.words..(block + 1) * self.words]
     }

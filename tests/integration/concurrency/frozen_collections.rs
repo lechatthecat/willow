@@ -102,10 +102,12 @@ async fn t(fa: FrozenArray<Array<i64>>) -> i64 { await sleep(1); return fa.len()
 async fn main() {
     let inner: Array<i64> = [1];
     let outer: Array<Array<i64>> = [inner];
-    println(await t(outer.freeze()));
+    let h = spawn t(outer.freeze());
+    println(await h);
 }
 "#,
     );
+    // Only `spawn` crosses a task boundary; a direct call stays on this task.
     assert!(!ok, "FrozenArray<Array<i64>> is not Sync");
 }
 

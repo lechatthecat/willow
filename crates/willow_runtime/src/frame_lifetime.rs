@@ -365,8 +365,6 @@ impl FrameLifetime {
         terminal: bool,
         sweep_epoch: u64,
     ) {
-        #[cfg(feature = "borrow-migration-probe")]
-        crate::borrow_migration_probe::removed(frame);
         if terminal {
             self.counts.terminal_reclaimed();
         }

@@ -56,92 +56,6 @@ fn async_array_operand_calls_keep_their_safepoints() {
 }
 
 #[test]
-fn sync_bodies_skip_final_async_analysis() {
-    for n in [1, 8, 64] {
-        let source = (0..n).map(|i| format!(
-                "fn f{i}(x: i64) {{ defer {{ print(x); }} let callback = |y: i64| -> i64 {{ defer {{ print(y); }} print(x); return y; }}; callback(x); }}"
-            )).collect::<String>();
-        FINAL_ASYNC_ANALYSES.with(|count| count.set(0));
-        let program = lir(&source);
-        assert_eq!(program.functions.len(), n);
-        assert_eq!(program.lambdas.len(), n);
-        for function in program
-            .functions
-            .iter()
-            .chain(program.lambdas.iter().map(|lambda| &lambda.function))
-        {
-            assert!(!function.is_async);
-            assert_eq!(function.async_frame, LirAsyncFrameLayout::default());
-        }
-        assert_eq!(FINAL_ASYNC_ANALYSES.with(|count| count.get()), 0);
-        println!("sync functions={n} lambdas={n} final_async_analyses=0 frame_slots=0");
-    }
-}
-
-#[test]
-fn async_layout_matches_final_transformed_graph() {
-    FINAL_ASYNC_ANALYSES.with(|count| count.set(0));
-    let program = lir(
-        "async fn f(s: String) { defer { print(s); } let first = 1; await yield(); print(first); let second = 2; await yield(); print(second); print(s); }",
-    );
-    let function = func(&program, "f");
-    assert_eq!(FINAL_ASYNC_ANALYSES.with(|count| count.get()), 1);
-    assert!(function.is_async);
-    assert!(!function.async_frame.slots.is_empty());
-    assert_eq!(
-        function.async_frame,
-        async_liveness::analyze(&function.blocks, &function.locals)
-    );
-    let captured = function
-        .locals
-        .iter()
-        .find(|local| local.name == "s")
-        .unwrap();
-    assert!(function.async_frame.slot(captured.id).is_some());
-}
-
-#[test]
-fn async_bodies_solve_liveness_once_per_lowered_body() {
-    // Root clearing and frame planning share one solve per body; earlier
-    // lowering and optimization stages no longer plan discarded frames.
-    for n in [1, 4, 16] {
-        let source = (0..n)
-                .map(|i| format!(
-                    "async fn f{i}(s: String) {{ defer {{ print(s); }} let a = 1; await yield(); print(a); let callback = |y: i64| -> i64 {{ return y; }}; print(callback(a)); }}"
-                ))
-                .collect::<String>();
-        liveness::SOLVES.with(|count| count.set(0));
-        FINAL_ASYNC_ANALYSES.with(|count| count.set(0));
-        let program = lir(&source);
-        let mut bodies = 0;
-        let mut pending: Vec<_> = program
-            .functions
-            .iter()
-            .chain(program.lambdas.iter().map(|lambda| &lambda.function))
-            .collect();
-        while let Some(function) = pending.pop() {
-            bodies += 1;
-            for inst in function.blocks.iter().flat_map(|block| &block.instrs) {
-                if let SourceInst::Defer { body, .. } = inst {
-                    pending.push(&body.function);
-                }
-            }
-        }
-        assert_eq!(bodies, 3 * n);
-        assert_eq!(FINAL_ASYNC_ANALYSES.with(|count| count.get()), n);
-        assert_eq!(liveness::SOLVES.with(|count| count.get()), bodies);
-        for i in 0..n {
-            let function = func(&program, &format!("f{i}"));
-            assert_eq!(
-                function.async_frame,
-                async_liveness::analyze(&function.blocks, &function.locals)
-            );
-        }
-        println!("async functions={n} lowered bodies={bodies} liveness solves={bodies}");
-    }
-}
-
-#[test]
 fn nested_async_loop_liveness_work_is_linear_in_result_size() {
     // Each level suspends inside its own loop and a string defined before
     // the nest is read innermost, so liveness crosses every backedge.
@@ -1986,26 +1900,11 @@ fn l27_synthetic_locals_have_identity_without_source_spans() {
     let ids: std::collections::HashSet<_> = synthetic.iter().map(|local| local.id).collect();
     assert_eq!(ids.len(), synthetic.len());
     assert!(
-        synthetic.iter().any(|local| {
-            local.name.starts_with("__for") && f.async_frame.slot(local.id).is_some()
-        }),
-        "locals/frame: {:#?} / {:#?}",
-        f.locals,
-        f.async_frame
-    );
-}
-
-#[test]
-fn l28_async_frame_is_keyed_by_local_id_not_span() {
-    let p = lir("async fn f() { let keep = 1; await yield(); print(keep); await yield(); }");
-    let f = func(&p, "f");
-    let keep = f.locals.iter().find(|local| local.name == "keep").unwrap();
-    assert!(f.async_frame.locals.contains_key(&keep.id));
-    assert!(
-        f.async_frame
-            .locals
-            .keys()
-            .all(|id| f.locals.get(id.0 as usize).is_some())
+        synthetic
+            .iter()
+            .any(|local| local.name.starts_with("__for")),
+        "{:#?}",
+        f.locals
     );
 }
 
@@ -2292,13 +2191,6 @@ async fn f(shape: Shape) -> i64 {
     assert_eq!(binds.len(), 2, "only the two payload arms bind");
     assert_eq!(binds[0].len(), 1);
     assert_eq!(binds[1].len(), 2);
-    // `h` is read after its arm's suspension, so it must be framed; `r` is
-    // dead by the time its arm suspends and must not be. Both bindings come
-    // out of the same instruction shape, so what separates them is which
-    // block each was defined in.
-    let local = |name: &str| f.locals.iter().find(|l| l.name == name).unwrap().id;
-    assert!(f.async_frame.slot(local("h")).is_some());
-    assert!(f.async_frame.slot(local("r")).is_none());
 }
 
 #[test]

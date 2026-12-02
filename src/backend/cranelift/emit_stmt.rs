@@ -24,20 +24,6 @@ pub(super) struct SyncPoll {
     emit_sync_try_defer_flush
 )]
 impl<'a, 'b> FuncGen<'a, 'b> {
-    /// Allocate one position in the cancellation cleanup stream shared by
-    /// deferred actions and lexical lock releases.  A lock takes its position
-    /// before its body is emitted, so reversing this sequence produces
-    /// `body defers -> lock cleanup -> enclosing defers`.
-    pub(super) fn next_cleanup_order(&mut self) -> usize {
-        let order = self.cleanup.collected_cleanup_order;
-        self.cleanup.collected_cleanup_order = self
-            .cleanup
-            .collected_cleanup_order
-            .checked_add(1)
-            .expect("async cleanup order overflow");
-        order
-    }
-
     /// Move the compile-time view to the enclosing lexical cleanup scope.
     pub(super) fn pop_cleanup_scope(&mut self) {
         self.cleanup.defer_stack.pop();
@@ -88,21 +74,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 if self.cleanup.unavailable_defer_ids.contains(&entry.id) {
                     continue;
                 }
-                let flag = if let (Some(off), Some(frame_ptr)) =
-                    (entry.flag_offset, self.suspension.coop_frame)
-                {
-                    Some(
-                        self.builder
-                            .ins()
-                            .load(types::I64, MemFlagsData::new(), frame_ptr, off),
-                    )
-                } else if *guarded {
-                    entry
-                        .sync_flag_slot
-                        .map(|slot| self.stack_load(types::I64, slot))
-                } else {
-                    None
-                };
+                let flag = guarded.then(|| self.stack_load(types::I64, entry.sync_flag_slot));
                 let inactive = flag.map(|flag| {
                     let active = self.builder.create_block();
                     let inactive = self.builder.create_block();
@@ -119,23 +91,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let previous =
                     std::mem::replace(&mut self.locals.vars, (*entry.vars_at_registration).clone());
                 vars_before.get_or_insert(previous);
-                // The captured map already includes hidden frame operands.
-                // Async: leave REGISTERED before entering user cleanup code.
-                // A future recoverable panic may unwind out of that code; if
-                // the flag stayed set until afterwards, cancellation/recovery
-                // could run this same registration twice.
-                if let (Some(off), Some(frame_ptr)) =
-                    (entry.flag_offset, self.suspension.coop_frame)
-                {
-                    let zero = self.builder.ins().iconst(types::I64, 0);
-                    self.builder
-                        .ins()
-                        .store(MemFlagsData::new(), zero, frame_ptr, off);
-                }
-                if let Some(slot) = entry.sync_flag_slot {
-                    let zero = self.builder.ins().iconst(types::I64, 0);
-                    self.stack_store(zero, slot);
-                }
+                // Leave REGISTERED before entering user cleanup code. A
+                // recoverable panic may unwind out of that code; if the flag
+                // stayed set until afterwards, recovery could run this same
+                // registration twice.
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                self.stack_store(zero, entry.sync_flag_slot);
                 // Normal-exit cleanup is NOT a recovery capability. The runtime
                 // panic-defer depth is per execution context, so a defer that
                 // runs while an OUTER frame is unwinding would otherwise be able
@@ -145,7 +106,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // recover; here `recover()` lowers to a constant `None`.
                 let eligible_before = self.cleanup.recover_eligible_depth;
                 self.cleanup.recover_eligible_depth = 0;
-                self.emit_deferred_action(&entry.action, entry.flag_offset);
+                self.emit_deferred_action(&entry.action);
                 self.cleanup.recover_eligible_depth = eligible_before;
                 if let Some(inactive) = inactive {
                     if !self.locals.terminated {
@@ -519,29 +480,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder.seal_block(done_b);
     }
 
-    pub(super) fn emit_deferred_action(
-        &mut self,
-        action: &super::DeferredAction,
-        flag_offset: Option<i32>,
-    ) {
-        if let (Some(frame), Some(mut suspends), Some(flag)) = (
-            self.suspension.coop_frame,
-            self.suspension.coop_suspend_points.clone(),
-            flag_offset,
-        ) && super::lir_gen::cleanup_needs_task_stack(&action.function)
-        {
-            let cranelift_codegen::ir::UserFuncName::User(name) = &self.builder.func.name else {
-                unreachable!("generated poll has a user id")
-            };
-            let symbol = super::lir_gen::task_cleanup_symbol(
-                name.index,
-                flag,
-                self.cleanup.recover_eligible_depth > 0,
-            );
-            self.emit_task_boundary(None, &symbol, &mut suspends, frame);
-        } else {
-            self.emit_lir_cleanup_region(&action.function);
-        }
+    pub(super) fn emit_deferred_action(&mut self, action: &super::DeferredAction) {
+        self.emit_lir_cleanup_region(&action.function);
     }
 
     /// The frame's spare countdown, armed at function entry. Outside task
@@ -697,7 +637,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // ordinary synchronous functions share this terminal path.
         let guarded = !self.cleanup.defer_stack.unguarded;
         let key = (self.suspension.async_frame.is_none()
-            && self.suspension.coop_frame.is_none()
             && self.cleanup.panic_return_block.is_some())
         .then(|| SyncCancelCleanupKey {
             return_target: self.cleanup.panic_return_block,
@@ -773,23 +712,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.cleanup.recover_eligible_depth = 0;
         self.cleanup.emitting_sync_cancel_cleanup = true;
         self.emit_void_runtime_call(rt::willow_sync_cleanup_enter, &[]);
-        if self.suspension.coop_frame.is_some() {
-            // The runtime invokes this poll's collected cleanup entry, whose
-            // frame flags cover every registration on the actual runtime path.
-            self.emit_void_runtime_call(rt::willow_sync_poll_cancel_cleanup, &[]);
-            self.emit_void_runtime_call(rt::willow_sync_cleanup_leave, &[]);
-            // Cancellation abandons this poll rather than resuming at a LIR
-            // suspension point. Constructor/call temporaries can still be
-            // rooted here; pop them together with lexical binding roots.
-            self.emit_pop_roots_n(self.roots.gc_root_count);
-            // Cleanup can raise a panic even while cancellation is sticky.
-            // Publish that outcome before the scheduler wakes any awaiter.
-            let active = self.emit_value_runtime_call(rt::willow_panic_active, &[]);
-            let ready = self.builder.ins().iconst(types::I32, 1);
-            let panicked = self.builder.ins().iconst(types::I32, COOP_POLL_PANICKED);
-            let outcome = self.builder.ins().select(active, panicked, ready);
-            self.builder.ins().return_(&[outcome]);
-        } else if let Some(return_block) = self.cleanup.panic_return_block {
+        if let Some(return_block) = self.cleanup.panic_return_block {
             // Guarded lexical sites clear their flag before calling user code.
             // A shared cancellation body must include every site: its first
             // caller may already have consumed a different prefix than later
@@ -898,14 +821,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         } else if let Some(panic_return) = self.cleanup.panic_return_block {
             self.builder.ins().jump(panic_return, &[]);
         } else {
-            if self.suspension.coop_frame.is_some() {
-                self.emit_unhandled_panic_exit();
-            } else {
-                if self.roots.gc_root_count > 0 {
-                    self.emit_pop_roots_n(self.roots.gc_root_count);
-                }
-                self.emit_unhandled_panic_exit();
+            if self.roots.gc_root_count > 0 {
+                self.emit_pop_roots_n(self.roots.gc_root_count);
             }
+            self.emit_unhandled_panic_exit();
         }
         self.cleanup.panic_defer_codegen_depth = codegen_depth_before;
         self.cleanup.recover_eligible_depth = eligible_depth_before;
@@ -914,9 +833,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     }
 
     /// Emit one shared panic cleanup block for a defer-owning lexical scope.
-    /// Synchronous scopes use stack flags; cooperative async scopes use frame
-    /// flags. Both consume a registration before user cleanup, so a nested
-    /// panic cannot run the same action twice.
+    /// Registration flags live in stack slots and are consumed before user
+    /// cleanup, so a nested panic cannot run the same action twice.
     pub(super) fn emit_shared_panic_cleanup(&mut self, scope: &super::PanicScope) {
         let vars_before = self.locals.vars.clone();
         // Every incoming panic edge already removed the function-owned frames.
@@ -926,11 +844,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let callstack_depth_before =
             std::mem::replace(&mut self.diagnostics.callstack_frame_depth, 0);
         let roots_before = self.roots.gc_root_count;
-        let coop_active_before = self
-            .roots
-            .coop_shadow_roots
-            .as_ref()
-            .map(|roots| roots.active.clone());
         let unavailable_before = self.cleanup.unavailable_defer_ids.clone();
         let codegen_depth_before = self.cleanup.panic_defer_codegen_depth;
         let eligible_depth_before = self.cleanup.recover_eligible_depth;
@@ -941,15 +854,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // suffix. Enclosing deferred actions are suspended, not installed,
         // until a recovered edge resumes them.
         self.cleanup.panic_defer_codegen_depth = 0;
-        if let Some(depth) = scope.coop_root_depth_at_entry {
-            self.roots.gc_root_count = depth;
-            self.roots
-                .coop_shadow_roots
-                .as_mut()
-                .expect("cooperative panic scope requires a root tracker")
-                .active
-                .truncate(depth);
-        }
         let cleanup_reservation = self.begin_cleanup_root_reservation();
         use crate::ir::lowered::cleanup::{PanicInstruction as I, PanicTerminator as T};
         let program = &scope.program;
@@ -969,17 +873,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     I::Consume(id) => {
                         let entry = &scope.entries[id];
                         let zero = self.builder.ins().iconst(types::I64, 0);
-                        if let Some(slot) = entry.sync_flag_slot {
-                            self.stack_store(zero, slot);
-                        } else {
-                            let frame = self.suspension.coop_frame.expect("poll cleanup frame");
-                            self.builder.ins().store(
-                                MemFlagsData::new(),
-                                zero,
-                                frame,
-                                entry.flag_offset.expect("poll cleanup flag"),
-                            );
-                        }
+                        self.stack_store(zero, entry.sync_flag_slot);
                     }
                     I::Invoke(id) => {
                         let entry = &scope.entries[id];
@@ -988,7 +882,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         self.cleanup.panic_defer_codegen_depth = 1;
                         self.cleanup.recover_eligible_depth =
                             eligible_depth_before + usize::from(entry.recovery_capable);
-                        self.emit_deferred_action(&entry.action, entry.flag_offset);
+                        self.emit_deferred_action(&entry.action);
                         if !self.locals.terminated {
                             self.emit_void_runtime_call(rt::willow_panic_leave_defer, &[]);
                         }
@@ -999,28 +893,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     I::ReleaseLock(_) => self.emit_lock_release_at_depth(scope.defer_depth),
                     I::RestoreRoots(_) => {
                         let current = self.emit_value_runtime_call(rt::willow_root_depth, &[]);
-                        let base = match scope.root_depth_at_entry {
-                            RootDepth::Value(value) => value,
-                            RootDepth::Variable(var) => self.builder.use_var(var),
-                        };
-                        let target = if let Some(depth) = scope.coop_root_depth_at_entry {
-                            let depth = self.builder.ins().iconst(types::I32, depth as i64);
-                            self.builder.ins().iadd(base, depth)
-                        } else {
-                            base
-                        };
+                        let target = self.builder.use_var(scope.root_depth_at_entry);
                         let count = self.builder.ins().isub(current, target);
                         self.emit_void_runtime_call(rt::willow_pop_roots, &[count]);
                         self.locals.vars = (*scope.vars_before).clone();
-                        if let Some(depth) = scope.coop_root_depth_at_entry {
-                            self.roots.gc_root_count = depth;
-                            self.roots
-                                .coop_shadow_roots
-                                .as_mut()
-                                .expect("poll root tracker")
-                                .active
-                                .truncate(depth);
-                        }
                     }
                 }
                 if self.locals.terminated {
@@ -1033,17 +909,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             match block.terminator {
                 T::IfRegistered { site, run, next } => {
                     let entry = &scope.entries[&site];
-                    let flag = if let Some(slot) = entry.sync_flag_slot {
-                        self.stack_load(types::I64, slot)
-                    } else {
-                        let frame = self.suspension.coop_frame.expect("poll cleanup frame");
-                        self.builder.ins().load(
-                            types::I64,
-                            MemFlagsData::new(),
-                            frame,
-                            entry.flag_offset.expect("poll cleanup flag"),
-                        )
-                    };
+                    let flag = self.stack_load(types::I64, entry.sync_flag_slot);
                     let registered = self.builder.ins().icmp_imm_u(IntCC::NotEqual, flag, 0);
                     self.builder
                         .ins()
@@ -1101,34 +967,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.cleanup.unavailable_defer_ids = unavailable_before;
         self.cleanup.panic_defer_codegen_depth = codegen_depth_before;
         self.cleanup.recover_eligible_depth = eligible_depth_before;
-        if let (Some(active), Some(roots)) =
-            (coop_active_before, self.roots.coop_shadow_roots.as_mut())
-        {
-            roots.active = active;
-        }
         self.locals.terminated = true;
     }
 
-    /// Leave the generated Willow boundary while preserving the active panic.
-    /// Cooperative polls publish the Panicked outcome to the scheduler first;
-    /// synchronous native boundaries report and abort here.
+    /// Leave the generated Willow boundary while preserving the active panic:
+    /// the native boundary reports and aborts here.
     fn emit_unhandled_panic_exit(&mut self) {
-        if self.suspension.coop_frame.is_some() {
-            // Unlike an ordinary suspension boundary, an unhandled panic can
-            // be observed immediately after a call while expression
-            // temporaries are still rooted.  The native poll frame is being
-            // abandoned, so remove every root registered on this CFG path;
-            // requiring all of them to be tracked lexical bindings would
-            // reject otherwise-valid allocating expressions.
-            if self.roots.gc_root_count > 0 {
-                self.emit_pop_roots_n(self.roots.gc_root_count);
-            }
-            let panicked = self.builder.ins().iconst(types::I32, COOP_POLL_PANICKED);
-            self.builder.ins().return_(&[panicked]);
-        } else {
-            self.emit_void_runtime_call(rt::willow_panic_finish_unhandled, &[]);
-            self.builder.ins().trap(TrapCode::unwrap_user(1));
-        }
+        self.emit_void_runtime_call(rt::willow_panic_finish_unhandled, &[]);
+        self.builder.ins().trap(TrapCode::unwrap_user(1));
     }
 
     pub(super) fn emit_void_runtime_call(
@@ -1477,15 +1323,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
         self.builder.switch_to_block(panicked);
         self.builder.seal_block(panicked);
-        if self.suspension.coop_frame.is_some() {
-            self.emit_sync_panic_unwind();
-        } else if self.locals.is_async {
-            self.emit_void_runtime_call(rt::willow_panic_finish_unhandled, &[]);
-            self.builder.ins().trap(TrapCode::unwrap_user(1));
-            self.locals.terminated = true;
-        } else {
-            self.emit_sync_panic_unwind();
-        }
+        self.emit_sync_panic_unwind();
 
         self.builder.switch_to_block(normal);
         self.builder.seal_block(normal);

@@ -6,6 +6,10 @@ use super::*;
 // Runtime-level perspectives live in willow_runtime's `frame_reclaim` and
 // `scheduler_tests` (frame_reclaim_*); these cover the generated-code paths.
 
+// Only spawned tasks and task scopes own frames: a direct `await f()` runs
+// `f` as an ordinary call on the caller's stack, so the reclamation targets
+// count one frame per spawn plus one per scope.
+//
 // Completion and grace periods are separate: a poll that was already running
 // when a task completed must end before its frame can be unrooted. Bound each
 // batch, await its scope, then explicitly yield; do not rely on an await of an
@@ -37,7 +41,7 @@ async fn main() {
     }
     let deadline = time::now_ns() + 30000000000;
     gc_collect();
-    while test_frames_reclaimed() < 3 * 20000 + 2 * ((20000 + BATCH - 1) / BATCH) {
+    while test_frames_reclaimed() < 20000 + (20000 + BATCH - 1) / BATCH {
         if time::now_ns() >= deadline {
             gc_task_frame_diagnostics();
             panic("terminal frame reclamation did not complete");
@@ -121,7 +125,7 @@ async fn main() {
     while i < 128 { n = n + await batch(i); await yield(); i = i + 1; }
     let deadline = time::now_ns() + 30000000000;
     gc_collect();
-    while test_frames_reclaimed() < 4 * 128 {
+    while test_frames_reclaimed() < 3 * 128 {
         if time::now_ns() >= deadline {
             gc_task_frame_diagnostics();
             panic("terminal result frame reclamation did not complete");
@@ -217,23 +221,21 @@ fn m2_int_reclamation_failure_outputs_process_local_lifecycle_fields() {
             ] {
                 assert!(counter(field) <= counter("frames_created"), "{out}");
             }
+            // `main` carries no task frame; the child's own poll exits show
+            // the snapshot came from the running child process.
             assert!(
-                counter("task_frames_running") > 0,
+                counter("poll_exits") > 0,
                 "snapshot must come from the running child process: {out}"
             );
             assert!(counter("task_frames_reclaimed") > 0, "{out}");
             let expected_frames = if case == "long_await" {
-                3 * 20000 + 2 * 20000usize.div_ceil(7) + 1
+                20000 + 20000usize.div_ceil(7)
             } else {
-                4 * 128 + 1
+                3 * 128
             } as u64;
             assert_eq!(counter("frames_created"), expected_frames, "{out}");
-            assert_eq!(
-                counter("task_frames_reclaimed"),
-                expected_frames - 1,
-                "{out}"
-            );
-            assert_eq!(counter("task_frames_rooted"), 1, "{out}");
+            assert_eq!(counter("task_frames_reclaimed"), expected_frames, "{out}");
+            assert_eq!(counter("task_frames_rooted"), 0, "{out}");
             assert_eq!(counter("task_frames_retired"), 0, "{out}");
             assert_eq!(counter("task_frames_terminal"), 0, "{out}");
             assert_eq!(counter("metadata_removed_bytes"), reclaimed, "{out}");

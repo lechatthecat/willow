@@ -110,34 +110,31 @@ fn check_call_and_frame_perspectives(task: bool) {
             );
             assert!(!overflow.status.success(), "{name} release={release}");
             let stderr = String::from_utf8_lossy(&overflow.stderr);
-            let diagnostic = if task {
-                "Willow runtime error: task stack overflow while executing synchronous helper "
-            } else {
-                "Willow runtime error: native stack overflow"
-            };
+            // `main` is the first task, so a plain `fn main` overflows its
+            // task stack exactly like a spawned task does.
+            let diagnostic =
+                "Willow runtime error: task stack overflow while executing synchronous helper ";
             assert!(
                 stderr.contains(diagnostic),
                 "{name} release={release}: {overflow:?}"
             );
-            if task {
-                assert!(
-                    !stderr.contains("<unknown>"),
-                    "{name} release={release}: {stderr}"
-                );
-                let expected: &[&str] = match name {
-                    "mutual" => &["dive", "other"],
-                    "method" | "static" => &["Dive::run"],
-                    "virtual" | "interface" => &["Dive::run", "invoke"],
-                    "constructor" => &["Dive::init"],
-                    "closure" => &["dive", "$lambda."],
-                    _ => &["dive"],
-                };
-                let helper = stderr.split(diagnostic).nth(1).unwrap();
-                assert!(
-                    expected.iter().any(|name| helper.starts_with(name)),
-                    "{name} release={release}: {stderr}"
-                );
-            }
+            assert!(
+                !stderr.contains("<unknown>"),
+                "{name} release={release}: {stderr}"
+            );
+            let expected: &[&str] = match name {
+                "mutual" => &["dive", "other"],
+                "method" | "static" => &["Dive::run"],
+                "virtual" | "interface" => &["Dive::run", "invoke"],
+                "constructor" => &["Dive::init"],
+                "closure" => &["dive", "$lambda."],
+                _ => &["dive"],
+            };
+            let helper = stderr.split(diagnostic).nth(1).unwrap();
+            assert!(
+                expected.iter().any(|name| helper.starts_with(name)),
+                "{name} release={release}: {stderr}"
+            );
         }
     }
 }
@@ -228,8 +225,9 @@ fn check_after_return_runtime(cleanup: bool) {
     }
 }
 
-// Linux exposes a reproducible process stack budget through RLIMIT_STACK.
-// Other hosts retain the portable overflow perspectives above.
+// `main` runs on a task-owned native stack whose reservation is fixed by the
+// runtime, not by the process stack limit. Linux lets the test vary
+// RLIMIT_STACK reproducibly; other hosts keep the portable perspectives above.
 #[cfg(target_os = "linux")]
 mod depth_regression {
     use super::*;
@@ -269,7 +267,7 @@ mod depth_regression {
         } else {
             assert!(
                 String::from_utf8_lossy(&output.stderr)
-                    .contains("Willow runtime error: native stack overflow"),
+                    .contains("Willow runtime error: task stack overflow while executing synchronous helper dive"),
                 "unexpected failure at depth {depth}: {output:?}"
             );
             false
@@ -311,38 +309,33 @@ mod depth_regression {
         }
         let output = command.output().expect("compile depth fixture");
         assert!(output.status.success(), "{output:?}");
-        // Include 8 MiB so the regression crosses the originally reported
-        // 32k boundary, rather than only measuring shallower recursion.
-        let depths = [1024, 2048, 4096, 8192].map(|stack_kib| {
+        // The process stack limit no longer bounds `main`: every budget yields
+        // the same task-stack boundary, and that boundary is set by stack bytes
+        // rather than a hidden root-count cap (the original report stopped at 32k).
+        let depths = [1024, 8192].map(|stack_kib| {
             let interval = maximum_depth(&binary, stack_kib);
             eprintln!("Result release={release}: {stack_kib} KiB={interval:?}");
             interval
         });
         let _ = fs::remove_file(source);
         remove_output_artifacts(&binary);
-        // A hidden root-count/depth cap cannot scale with the stack budget.
-        // Tolerate ASLR, process startup frames and the 128-level search interval.
-        assert!(depths[0].0 >= 2048, "unexpected per-frame cost: {depths:?}");
-        for pair in depths.windows(2) {
-            let [small, large] = pair else { unreachable!() };
-            assert!(
-                large.0 * 10 >= small.1 * 18,
-                "nonproportional depth: {small:?}, {large:?}"
-            );
-            assert!(
-                large.1 * 10 <= small.0 * 22,
-                "unexpected depth ratio: {small:?}, {large:?}"
-            );
-        }
+        assert!(
+            depths[0].0.abs_diff(depths[1].0) <= STEP,
+            "process stack limit leaked into main: {depths:?}"
+        );
+        assert!(
+            depths[0].0 >= 40_000,
+            "unexpected per-frame cost: {depths:?}"
+        );
     }
 
     #[test]
-    fn result_maximum_depth_scales_with_stack_debug() {
+    fn result_maximum_depth_follows_task_stack_debug() {
         check_result_depth(false);
     }
 
     #[test]
-    fn result_maximum_depth_scales_with_stack_release() {
+    fn result_maximum_depth_follows_task_stack_release() {
         check_result_depth(true);
     }
 }

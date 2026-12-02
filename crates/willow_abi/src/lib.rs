@@ -300,11 +300,6 @@ pub enum RuntimePollResult {
     Preempted = 3,
     Panicked = 4,
     BlockedSyscall = 5,
-    /// Same-task direct await: a nested frame entered its callee, which is
-    /// now the top of the task's nested frame stack. Only exchanged between
-    /// generated polls and the runtime's nested-frame driver; the scheduler
-    /// never observes it.
-    Call = 6,
 }
 
 impl RuntimePollResult {
@@ -332,9 +327,6 @@ pub mod frame_status {
     /// Runtime-only: the task finished before its handle escaped and handed
     /// its result over to the handle's holder unpublished.
     pub const RESULT_HANDED_OVER: i64 = 1 << 10;
-    /// Runtime-only: the frame was started by a direct `await` and runs
-    /// inside the awaiting task instead of as a scheduler task.
-    pub const NESTED: i64 = 1 << 11;
 }
 
 /// Status returned by scheduler-aware lock acquisition and polling.
@@ -539,8 +531,16 @@ pub mod dispatch_layout {
         slot * pointer_bytes
     }
 
+    /// Words per class-descriptor method slot: the dispatch entry, then the
+    /// direct entry (the synchronous body of an `async` method, else null).
+    pub const CLASS_SLOT_WORDS: u32 = 2;
+
     pub const fn class_slot_offset(slot: u32, pointer_bytes: u32) -> u32 {
-        CLASS_ID_BYTES + table_slot_offset(slot, pointer_bytes)
+        CLASS_ID_BYTES + table_slot_offset(CLASS_SLOT_WORDS * slot, pointer_bytes)
+    }
+
+    pub const fn class_direct_slot_offset(slot: u32, pointer_bytes: u32) -> u32 {
+        class_slot_offset(slot, pointer_bytes) + pointer_bytes
     }
 }
 
@@ -751,8 +751,8 @@ mod tests {
 
     #[test]
     fn dispatch_layout_preserves_scalar_ids_and_scales_pointer_slots() {
-        // Twenty-two width/shape cases: box size, vtable offset and nine
-        // dispatch slots on each of the 32-bit and 64-bit layout models.
+        // Box size, vtable offset and nine dispatch slots (table, class
+        // dispatch and class direct entries) on the 32- and 64-bit models.
         for pointer_bytes in [4, 8] {
             assert_eq!(
                 dispatch_layout::interface_bytes(pointer_bytes),
@@ -766,7 +766,11 @@ mod tests {
                 );
                 assert_eq!(
                     dispatch_layout::class_slot_offset(slot, pointer_bytes),
-                    8 + slot * pointer_bytes
+                    8 + 2 * slot * pointer_bytes
+                );
+                assert_eq!(
+                    dispatch_layout::class_direct_slot_offset(slot, pointer_bytes),
+                    8 + (2 * slot + 1) * pointer_bytes
                 );
             }
         }
@@ -951,7 +955,6 @@ mod tests {
         assert_eq!(GcStoreDestination::BlockingRwCell as i64, 13);
         assert_eq!(RuntimePollResult::Pending as i32, 0);
         assert_eq!(RuntimePollResult::BlockedSyscall as i32, 5);
-        assert_eq!(RuntimePollResult::Call as i32, 6);
         assert_eq!(FrameTerminalStatus::Cancelled as i64, 2);
         assert_eq!(frame_status::CANCEL_REQUESTED, 1 << 8);
         assert_eq!(LockAcquireStatus::Cancelled as i32, -3);

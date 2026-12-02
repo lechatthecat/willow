@@ -126,6 +126,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder.switch_to_block(ok_block);
         self.builder.seal_block(ok_block);
         self.locals.terminated = false;
+        if *payload_ty == Type::Void {
+            // No payload is stored; the unit result is a zero placeholder.
+            let ty = self.clif_type(&Type::Void);
+            return self.builder.ins().iconst(ty, 0);
+        }
         let raw = self.emit_enum_payload_bits(ptr, payload_ty);
         self.coerce_i64_to(raw, payload_ty)
     }

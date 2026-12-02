@@ -279,10 +279,25 @@ mod tests {
                 .contains(RuntimeEffects::MAY_ALLOCATE.union(RuntimeEffects::MAY_PANIC))
         );
         assert!(effects(rt::willow_frame_await_check).contains(RuntimeEffects::MAY_PANIC));
-        assert!(
-            effects(rt::willow_select_idle_wait)
-                .contains(RuntimeEffects::MAY_BLOCK.union(RuntimeEffects::MAY_PANIC))
-        );
+        // Task waits park the native stack and report the waiter's
+        // cancellation through the generated unwind check.
+        for wait in [
+            rt::willow_task_join,
+            rt::willow_task_sleep,
+            rt::willow_task_yield,
+            rt::willow_select_park,
+            rt::willow_task_lock_park,
+            rt::willow_timer_value_await,
+        ] {
+            assert!(
+                effects(wait).contains(
+                    RuntimeEffects::MAY_SUSPEND
+                        .union(RuntimeEffects::MAY_PANIC)
+                        .union(RuntimeEffects::MAY_ALLOCATE)
+                ),
+                "{wait}"
+            );
+        }
         assert!(
             !effects(rt::willow_panic).contains(RuntimeEffects::MAY_PANIC),
             "legacy fatal ABI must not be mistaken for recoverable propagation"
@@ -641,7 +656,13 @@ mod alloc_effects_tests {
         rt::willow_int_overflow_panic,
         rt::willow_panic_raise,
         rt::willow_async_frame_alloc,
-        rt::willow_select_idle_wait,
+        // Task waits: a park can run a collection while this task is off-CPU.
+        rt::willow_select_park,
+        rt::willow_task_join,
+        rt::willow_task_lock_park,
+        rt::willow_task_sleep,
+        rt::willow_task_yield,
+        rt::willow_timer_value_await,
         rt::willow_fs_temp_path,
         rt::willow_fs_read_to_string,
         rt::willow_fs_write_string,
@@ -667,7 +688,6 @@ mod alloc_effects_tests {
         rt::willow_cancellation_token_cancel,
         rt::willow_task_scope_new,
         rt::willow_task_stack_enter,
-        rt::willow_task_stack_enter_generated,
         rt::willow_task_scope_child,
         rt::willow_task_scope_add,
         rt::willow_task_scope_cancel,
@@ -970,8 +990,8 @@ mod alloc_effects_tests {
         // The sweep added one bit; it must not have replaced a combination.
         assert!(effects(rt::willow_array_get).contains(RuntimeEffects::MAY_PANIC));
         assert!(effects(rt::willow_fs_read_to_string).contains(RuntimeEffects::MAY_BLOCK));
-        assert!(effects(rt::willow_select_idle_wait).contains(RuntimeEffects::MAY_BLOCK));
-        assert!(effects(rt::willow_select_idle_wait).contains(RuntimeEffects::MAY_PANIC));
+        assert!(effects(rt::willow_select_park).contains(RuntimeEffects::MAY_SUSPEND));
+        assert!(effects(rt::willow_select_park).contains(RuntimeEffects::MAY_PANIC));
     }
 
     #[test]

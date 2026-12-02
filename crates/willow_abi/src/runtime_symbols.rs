@@ -66,9 +66,6 @@ const ALLOC: RuntimeEffects = RuntimeEffects::MAY_ALLOCATE;
 const BLOCK: RuntimeEffects = RuntimeEffects::MAY_BLOCK;
 const PANIC_ALLOC: RuntimeEffects = RuntimeEffects::MAY_PANIC.union(RuntimeEffects::MAY_ALLOCATE);
 const BLOCK_ALLOC: RuntimeEffects = RuntimeEffects::MAY_BLOCK.union(RuntimeEffects::MAY_ALLOCATE);
-const BLOCK_PANIC_ALLOC: RuntimeEffects = RuntimeEffects::MAY_BLOCK
-    .union(RuntimeEffects::MAY_PANIC)
-    .union(RuntimeEffects::MAY_ALLOCATE);
 const SUSPEND: RuntimeEffects = RuntimeEffects::MAY_SUSPEND;
 const SUSPEND_ALLOC: RuntimeEffects = SUSPEND.union(ALLOC);
 const PREEMPT: RuntimeEffects = RuntimeEffects::MAY_PREEMPT;
@@ -76,15 +73,14 @@ const TASK_STACK: RuntimeEffects = RuntimeEffects::MAY_PREEMPT
     .union(RuntimeEffects::MAY_PANIC)
     .union(RuntimeEffects::MAY_ALLOCATE);
 const NO_PREEMPT: RuntimeEffects = RuntimeEffects::NO_PREEMPT_REGION;
-/// A runtime driver that polls generated async code in place: anything a poll
-/// may do, except opening a no-preemption region for its caller. A callee
-/// panic is reported in the returned poll code, never through the panic
-/// depth: a callee suspended inside its own panic cleanup leaves that depth
-/// raised while the caller only suspends.
-const NESTED_POLL: RuntimeEffects = RuntimeEffects::ALL
-    .difference(NO_PREEMPT)
-    .difference(RuntimeEffects::MAY_PANIC);
-
+/// A task wait that parks the running native stack: it suspends the task,
+/// blocks a caller outside a task stack, lets other tasks run (and collect)
+/// meanwhile, and reports the waiter's cancellation through the unwind check.
+const TASK_WAIT: RuntimeEffects = RuntimeEffects::MAY_SUSPEND
+    .union(RuntimeEffects::MAY_BLOCK)
+    .union(RuntimeEffects::MAY_PREEMPT)
+    .union(RuntimeEffects::MAY_PANIC)
+    .union(RuntimeEffects::MAY_ALLOCATE);
 use AbiTy::{F64, I8, I32, I64, Ptr, Word};
 
 /// Declare the backend-facing runtime ABI once and generate the typed table
@@ -304,7 +300,7 @@ runtime_abi_schema! {
     // --- allocation-free generated Future<void> deadline values ---
     NONE; willow_timer_value_sleep => ([I64] -> Some(I64));
     NONE; willow_timer_value_yield => ([] -> Some(I64));
-    BLOCK; willow_timer_value_await => ([I64] -> Some(I8));
+    TASK_WAIT; willow_timer_value_await => ([I64] -> Some(I8));
     // --- legacy native timer handles ---
     NONE; willow_runtime_sleep => ([I64] -> Some(Ptr));
     NONE; willow_runtime_yield => ([] -> Some(Ptr));
@@ -470,9 +466,13 @@ runtime_abi_schema! {
     NONE; willow_sched_run_until => ([I64] -> Some(I64));
     NONE; willow_sched_run_main => ([I64] -> Some(I64));
     NONE; willow_sched_run_until_deadline => ([I64] -> Some(I64));
-    BLOCK_PANIC_ALLOC; willow_select_idle_wait => ([] -> None);
-    NONE; willow_select_drive_is_quiescent => ([] -> Some(I8));
-    BLOCK; willow_select_wait_until => ([I64] -> None);
+    // Park/wake waits of a task on its native stack (synchronous fallback
+    // outside one).
+    TASK_WAIT; willow_task_join => ([Ptr, I64] -> Some(I32));
+    TASK_WAIT; willow_task_sleep => ([I64] -> None);
+    TASK_WAIT; willow_task_yield => ([] -> None);
+    TASK_WAIT; willow_select_park => ([I64, I8] -> Some(I8));
+    TASK_WAIT; willow_task_lock_park => ([I32, Ptr] -> None);
     NONE; willow_sched_wake => ([I64] -> None);
     NONE; willow_sched_cancel => ([I64] -> None);
     NONE; willow_sched_is_cancelled => ([I64] -> Some(I64));
@@ -572,14 +572,6 @@ runtime_abi_schema! {
     NONE; willow_frame_is_cancelled => ([Ptr] -> Some(I64));
     SUSPEND; willow_frame_await => ([Ptr, I64] -> Some(I32));
     PANIC_ALLOC; willow_frame_await_check => ([Ptr, I64] -> None);
-    // --- same-task direct await: the callee frame runs nested in the awaiting
-    // task. Enter/resume poll generated code, so they carry every effect a
-    // poll has; unwind runs generated cancellation cleanup. ---
-    NONE; willow_frame_arm => ([Ptr] -> None);
-    NO_PREEMPT; willow_frame_start => ([Ptr, Ptr, Ptr, Ptr, I32] -> Some(I64));
-    NESTED_POLL; willow_frame_enter => ([Ptr, Ptr, Ptr] -> Some(I32));
-    NESTED_POLL; willow_frame_resume => ([Ptr, Ptr] -> Some(I32));
-    NESTED_POLL; willow_frame_unwind => ([Ptr] -> None);
     // --- preemption (preemption primitives, spec §7-9,22-23). Flags are native pointers.
     // Emitted by compiler-inserted safepoints in preemption support; declared here so
     // the runtime ABI surface + symbol-export tests cover them from stage 1. ---
@@ -594,7 +586,6 @@ runtime_abi_schema! {
     NONE; willow_preempt_end => ([] -> None);
     PREEMPT; willow_preempt_check => ([] -> Some(I32));
     NONE; willow_gc_current_tlab => ([] -> Some(Ptr));
-    TASK_STACK; willow_task_stack_enter_generated => ([Ptr, Ptr] -> Some(I32));
     TASK_STACK; willow_task_stack_enter => ([Ptr, Ptr] -> Some(I32));
     NONE; willow_task_stack_leave => ([] -> None);
     NO_PREEMPT; willow_sched_spawn_cooperative => ([Ptr, Ptr] -> Some(I64));
@@ -651,8 +642,6 @@ mod tests {
         assert!(PANIC_ALLOC.contains(RuntimeEffects::MAY_PANIC));
         assert!(BLOCK_ALLOC.contains(ALLOC));
         assert!(BLOCK_ALLOC.contains(BLOCK));
-        assert!(BLOCK_PANIC_ALLOC.contains(BLOCK_ALLOC));
-        assert!(BLOCK_PANIC_ALLOC.contains(RuntimeEffects::MAY_PANIC));
         // The remaining aliases deliberately do not imply allocation.
         assert!(!SUSPEND.contains(ALLOC));
         assert!(!PREEMPT.contains(ALLOC));

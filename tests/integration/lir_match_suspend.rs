@@ -69,8 +69,9 @@ fn assert_lir_suspends(source: &str, expected: &str, functions: &[&str]) {
     assert!(ok, "logged LIR compile failed: {stderr}");
     for function in functions {
         assert!(
-            stderr.contains(&format!("compiling async `{function}` from lowered IR")),
-            "`{function}` was not &PLAIN[..]-compiled:\n{stderr}"
+            // Every task body, `main` included, is a synchronous LIR body.
+            stderr.contains(&format!("[lir] compiling `{function}` from lowered IR")),
+            "`{function}` was not LIR-compiled:\n{stderr}"
         );
     }
 }

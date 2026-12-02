@@ -59,19 +59,11 @@ fn scheduler_callbacks_and_frame_handles_are_native_pointers() {
     let _: extern "C" fn() -> u64 = scheduler::willow_sched_current_task;
     let _: extern "C" fn() -> u64 = scheduler::willow_sched_active_workers;
     let _: unsafe extern "C" fn(*mut c_void, u64) -> i32 = scheduler::willow_frame_await;
-    let _: extern "C" fn(*const c_void) = scheduler::willow_frame_arm;
-    let _: unsafe extern "C" fn(
-        *const c_void,
-        task::RuntimePollFn,
-        *mut c_void,
-        *const c_void,
-        i32,
-    ) -> i64 = scheduler::willow_frame_start;
-    let _: unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut c_void) -> i32 =
-        scheduler::willow_frame_enter;
-    let _: unsafe extern "C" fn(*mut *mut c_void, *mut c_void) -> i32 =
-        scheduler::willow_frame_resume;
-    let _: unsafe extern "C" fn(*mut *mut c_void) = scheduler::willow_frame_unwind;
+    let _: unsafe extern "C" fn(*mut c_void, u64) -> i32 = scheduler::willow_task_join;
+    let _: extern "C" fn(i64) = scheduler::willow_task_sleep;
+    let _: extern "C" fn() = scheduler::willow_task_yield;
+    let _: extern "C" fn(i64, i8) -> i8 = scheduler::willow_select_park;
+    let _: unsafe extern "C" fn(i32, *mut c_void) = scheduler::willow_task_lock_park;
     let _: extern "C" fn(i64, u64) -> *mut c_void = async_frame::willow_async_frame_alloc;
 }
 
@@ -409,11 +401,11 @@ fn flags_ids_and_sizes_are_i64_next_to_native_pointers() {
         None,
     );
     assert_schema("willow_frame_await", &[Ptr, I64], Some(I32));
-    assert_schema("willow_frame_arm", &[Ptr], None);
-    assert_schema("willow_frame_start", &[Ptr, Ptr, Ptr, Ptr, I32], Some(I64));
-    assert_schema("willow_frame_enter", &[Ptr, Ptr, Ptr], Some(I32));
-    assert_schema("willow_frame_resume", &[Ptr, Ptr], Some(I32));
-    assert_schema("willow_frame_unwind", &[Ptr], None);
+    assert_schema("willow_task_join", &[Ptr, I64], Some(I32));
+    assert_schema("willow_task_sleep", &[I64], None);
+    assert_schema("willow_task_yield", &[], None);
+    assert_schema("willow_select_park", &[I64, I8], Some(I8));
+    assert_schema("willow_task_lock_park", &[I32, Ptr], None);
     assert_schema(
         "willow_callstack_push",
         &[Ptr, I64, Ptr, I64, I32, I32],
@@ -526,8 +518,6 @@ fn lazy_task_stack_entrypoints_keep_pointer_callback_abi() {
         crate::scheduler::willow_sched_spawn_cooperative;
     let _: unsafe extern "C" fn(crate::task::RuntimePollFn, *mut c_void) -> i32 =
         crate::scheduler::willow_task_stack_enter;
-    let _: unsafe extern "C" fn(crate::task::RuntimePollFn, *mut c_void) -> i32 =
-        crate::scheduler::willow_task_stack_enter_generated;
     let _: extern "C" fn() -> *mut crate::gc::GcTlabState = crate::gc::willow_gc_current_tlab;
     let _: extern "C" fn() = crate::scheduler::willow_task_stack_leave;
 }
@@ -620,7 +610,7 @@ fn abi_handshake_mismatch_exits_with_diagnostic() {
 }
 
 #[test]
-fn timer_value_abi_is_scalar_and_wait_may_block() {
+fn timer_value_abi_is_scalar_and_wait_parks_the_task() {
     let _: extern "C" fn(i64) -> u64 = crate::timer::willow_timer_value_sleep;
     let _: extern "C" fn() -> u64 = crate::timer::willow_timer_value_yield;
     let _: extern "C" fn(u64) -> u8 = crate::timer::willow_timer_value_await;
@@ -641,7 +631,12 @@ fn timer_value_abi_is_scalar_and_wait_may_block() {
             "willow_timer_value_await",
             &[I64][..],
             Some(I8),
-            willow_abi::RuntimeEffects::MAY_BLOCK,
+            // Parks the calling task's native stack; a cancel unwinds from here.
+            willow_abi::RuntimeEffects::MAY_SUSPEND
+                .union(willow_abi::RuntimeEffects::MAY_BLOCK)
+                .union(willow_abi::RuntimeEffects::MAY_PREEMPT)
+                .union(willow_abi::RuntimeEffects::MAY_PANIC)
+                .union(willow_abi::RuntimeEffects::MAY_ALLOCATE),
         ),
     ] {
         assert_schema(name, params, ret);

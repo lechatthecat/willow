@@ -155,7 +155,6 @@ pub(crate) enum QueryNode {
     InterfaceLayout(crate::semantic::ids::TypeId),
     LirBody(BodyId),
     LirUnit(UnitId),
-    AsyncFrameLayout(BodyId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

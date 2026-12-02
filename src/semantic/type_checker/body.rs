@@ -97,8 +97,8 @@ pub(super) struct BodyState {
     /// Whether the body being checked is an `async fn` (or async method), i.e.
     /// whether it has a task frame to suspend into. Cleared inside a lambda
     /// body: a lambda has no `async` form and the backend lifts it into a plain
-    /// private function, so `lock` and `await` written there are E2603/E0801
-    /// however the enclosing function was declared.
+    /// private function, so `await` written there is E0801 however the
+    /// enclosing function was declared.
     pub(super) current_async_context: bool,
     /// The operand of the `await` being checked. An async call written
     /// directly there (`await f(x)`) needs no `spawn`.

@@ -783,10 +783,6 @@ impl<'r> Builder<'r> {
         location: (Span, bool),
     ) {
         let (span, walk) = location;
-        if !self.is_async {
-            self.lower_scope(body);
-            return;
-        }
         let first = self.prepare_lock(mode, target, binding, span);
         let slots = if additional.is_empty() {
             first

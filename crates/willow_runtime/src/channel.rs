@@ -719,6 +719,33 @@ unsafe fn willow_channel_send_value(raw: *mut c_void, value: WillowChannelValue)
         is_ref.then(|| crate::gc::GcRootHandle::new(unsafe { value.ptr_value }.cast()));
     #[cfg(feature = "deterministic-test-clock")]
     crate::test_clock::sync_send_wait();
+    if crate::scheduler::willow_sched_current_task() != 0 && crate::scheduler::can_park() {
+        // The failed attempt registered this task as a send waiter. Park until
+        // a receive or close wakes it, then retry with reloaded operands.
+        loop {
+            if crate::scheduler::park_cancelled() {
+                // SAFETY: The handle is the live channel retained for this operation.
+                unsafe { willow_channel_unregister_waiter(raw_root.load().cast()) };
+                return;
+            }
+            {
+                let _relocation = crate::gc::RelocationSafeScope::enter();
+                crate::scheduler::park(crate::task::RUNTIME_POLL_PENDING);
+            }
+            let raw: *mut c_void = raw_root.load().cast();
+            let value = value_root
+                .as_ref()
+                .map_or(value, |root| WillowChannelValue {
+                    ptr_value: root.load().cast(),
+                });
+            // SAFETY: Operands were reloaded from their roots after the park.
+            if (unsafe { channel_try_send_value(raw, value) }) != 0 {
+                // SAFETY: The handle is the live channel retained for this operation.
+                unsafe { willow_channel_unregister_waiter(raw_root.load().cast()) };
+                return;
+            }
+        }
+    }
     // Bounded channel is FULL in a synchronous context: help drive the
     // scheduler so consumers can free space (mirror of sync recv). If no
     // task can progress and the buffer is still full/open, abort with a
@@ -1135,6 +1162,9 @@ fn wait_for_value(
     let root = crate::gc::GcRootHandle::new(raw.cast());
     #[cfg(feature = "deterministic-test-clock")]
     crate::test_clock::sync_recv_wait();
+    if current != 0 && crate::scheduler::can_park() {
+        return park_for_value(&root, channel, current);
+    }
     loop {
         let completed = crate::scheduler::willow_sched_run_until_deadline(
             crate::scheduler::willow_monotonic_millis().saturating_add(1),
@@ -1151,6 +1181,35 @@ fn wait_for_value(
             }
             crate::scheduler::wait_for_any_wake_briefly();
         }
+    }
+}
+
+/// Task-stack receive: register as a receive waiter, park until a send or
+/// close wakes this task, and re-probe. The channel wrapper may move while
+/// parked, so every probe reloads it from `root`. A cancelled waiter removes
+/// its registration and returns; the caller's unwind check then cancels.
+fn park_for_value(
+    root: &crate::gc::GcRootHandle,
+    channel: &ChannelCore,
+    current: u64,
+) -> Option<WillowChannelValue> {
+    loop {
+        if crate::scheduler::park_cancelled() {
+            // SAFETY: The rooted handle names the live channel of this receive.
+            unsafe { willow_channel_unregister_waiter(root.load().cast()) };
+            return Some(WillowChannelValue::default());
+        }
+        // SAFETY: The rooted handle names the live channel of this receive.
+        if unsafe { willow_channel_recv_ready(root.load().cast()) } != 0 {
+            if let std::task::Poll::Ready(result) =
+                try_recv_or_closed(root.load().cast(), channel, current)
+            {
+                return result;
+            }
+            continue;
+        }
+        let _relocation = crate::gc::RelocationSafeScope::enter();
+        crate::scheduler::park(crate::task::RUNTIME_POLL_PENDING);
     }
 }
 

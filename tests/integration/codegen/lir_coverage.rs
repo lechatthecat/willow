@@ -161,7 +161,9 @@ async fn main() { spawn work(1); }
     );
     assert!(
         ok && stderr.contains("[lir] compiling async `work` from lowered IR")
-            && stderr.contains("[lir] compiling async `main` from lowered IR"),
+            // `main` is the program's first task; its body is an ordinary
+            // synchronous entry.
+            && stderr.contains("[lir] compiling `main` from lowered IR"),
         "non-suspending async poll bodies must compile from LIR and report it: {stderr}"
     );
 }
@@ -183,7 +185,7 @@ async fn main() {
         LIR_LOG,
     );
     assert!(
-        ok && stderr.contains("[lir] compiling async `main` from lowered IR"),
+        ok && stderr.contains("[lir] compiling `main` from lowered IR"),
         "an awaiting poll body must compile from LIR and report it: {stderr}"
     );
 }

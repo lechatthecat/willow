@@ -142,7 +142,7 @@ pub(crate) fn inline_scalar_recursion(
                         },
                         ir_variants!(
                             LirRvalue;
-                            BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                            BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                             ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
                             FieldLoad, FieldStore, StaticField, StaticStore, StaticCall,
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
@@ -255,7 +255,7 @@ fn scalar_recursion_depth(function: &SourceFunction, overflow_checks: OverflowCh
                         }
                         ir_variants!(
                             LirRvalue;
-                            BeginReferenceCall, AwaitFuture, StartTask, SelectIdleWait, Coerce,
+                            BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                             ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
                             FieldLoad, FieldStore, StaticField, StaticStore, StaticCall,
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,

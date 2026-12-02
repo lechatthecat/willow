@@ -115,9 +115,7 @@ pub(super) fn scheduler_has_wake_source_with_peer_probe(peer_poll: impl FnOnce()
 /// Report drive quiescence without diagnosing select failure. A peer may have
 /// published a ready case before becoming quiescent, so generated code must
 /// re-probe its cases after this returns true and before its final idle step.
-#[unsafe(no_mangle)]
-#[willow_runtime_macros::ffi_boundary]
-pub extern "C" fn willow_select_drive_is_quiescent() -> i8 {
+pub(crate) fn willow_select_drive_is_quiescent() -> i8 {
     i8::from(!scheduler_has_wake_source())
 }
 
@@ -125,9 +123,7 @@ pub extern "C" fn willow_select_drive_is_quiescent() -> i8 {
 /// Generated code has already re-probed after its scheduler drive. A source
 /// appearing since the quiescence observation requires another drive instead
 /// of sleeping through a channel or task becoming ready.
-#[unsafe(no_mangle)]
-#[willow_runtime_macros::ffi_boundary]
-pub extern "C" fn willow_select_wait_until(deadline_ms: i64) {
+pub(crate) fn willow_select_wait_until(deadline_ms: i64) {
     let generation = current_wake_generation();
     if scheduler_has_wake_source() {
         return;
@@ -156,9 +152,7 @@ pub(crate) fn wait_for_any_wake_briefly() {
 /// select would block forever, so it raises a language panic instead of
 /// spinning — the same policy sync channel `recv`/`send` use for a blocking
 /// operation with no counterpart.
-#[unsafe(no_mangle)]
-#[willow_runtime_macros::ffi_boundary]
-pub extern "C" fn willow_select_idle_wait() {
+pub(crate) fn willow_select_idle_wait() {
     if scheduler_has_wake_source() {
         wait_for_any_wake_briefly();
         return;
@@ -655,6 +649,21 @@ pub extern "C" fn willow_sched_require_single_worker_statics() {
         .store(true, Ordering::Release);
 }
 
+/// Starting any task besides the entry task makes `static mut` storage shared
+/// between tasks, which is sound only on a single configured worker.
+pub(super) fn require_static_mut_task_start(id: RuntimeTaskId) {
+    if id > 1
+        && crate::runtime::current()
+            .single_worker_statics
+            .load(Ordering::Acquire)
+        && !static_mut_workers_allowed(true, runtime_worker_config().active_workers())
+    {
+        crate::panic_context::fatal_invariant(
+            "static mut requires single-worker execution; set WILLOW_WORKERS=1 or use immutable static Atomic/Mutex values",
+        );
+    }
+}
+
 pub(super) fn static_mut_workers_allowed(has_static_mut: bool, workers: usize) -> bool {
     !has_static_mut || workers <= 1
 }
@@ -686,9 +695,13 @@ pub(super) fn sched_run_parallel_in(
             }
         }
     };
-    let workers = workers.max(1);
+    // `static mut` storage is safe while the entry task runs alone, so such a
+    // program drives on one worker; starting a second task is checked against
+    // the configured worker count in `require_static_mut_task_start`.
+    let static_mut = owner.single_worker_statics.load(Ordering::Acquire);
+    let workers = if static_mut { 1 } else { workers.max(1) };
     let workers = workers.max(owner.affinities.required_workers());
-    if !static_mut_workers_allowed(owner.single_worker_statics.load(Ordering::Acquire), workers) {
+    if !static_mut_workers_allowed(static_mut, workers) {
         crate::panic_context::fatal_invariant(
             "static mut requires single-worker execution; set WILLOW_WORKERS=1 or use immutable static Atomic/Mutex values",
         );
@@ -1040,63 +1053,8 @@ pub(super) fn claim_ready_for_worker_in(
         }
         let claim = tasks
             .with_mut(id, |task| {
-                if let Some(affinity) = &task.worker_affinity
-                    && affinity.worker() != worker
-                {
-                    return Claim::Reroute(affinity.worker());
-                }
-                #[cfg(feature = "borrow-migration-probe")]
-                let probe_poll = std::cell::Cell::new(task.cooperative_poll);
-                #[cfg(feature = "borrow-migration-probe")]
-                let probe_native = std::cell::Cell::new(false);
-                #[cfg(any(
-                    all(
-                        target_os = "linux",
-                        target_env = "gnu",
-                        any(target_arch = "x86_64", target_arch = "aarch64")
-                    ),
-                    all(
-                        target_os = "macos",
-                        any(target_arch = "x86_64", target_arch = "aarch64")
-                    ),
-                    all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
-                ))]
-                {
-                    if let Some(owner) = task
-                        .native_stack
-                        .as_ref()
-                        .and_then(|stack| stack.required_worker())
-                        && owner != worker
-                    {
-                        return Claim::Reroute(owner);
-                    }
-                    // Native stacks remain pinned across implicit preemption;
-                    // the probe verifies ownership as well as source-await migration.
-                    #[cfg(feature = "borrow-migration-probe")]
-                    {
-                        probe_poll.set(
-                            task.cooperative_poll
-                                && task
-                                    .native_stack
-                                    .as_ref()
-                                    .is_none_or(|stack| stack.required_worker().is_none()),
-                        );
-                        probe_native.set(
-                            task.native_stack
-                                .as_ref()
-                                .is_some_and(|stack| stack.is_suspended()),
-                        );
-                    }
-                }
-                #[cfg(feature = "borrow-migration-probe")]
-                if probe_poll.get()
-                    && task.worker_affinity.is_none()
-                    && task.state.lifecycle() == TaskLifecycle::Ready
-                    && let Some(owner) = crate::borrow_migration_probe::route(
-                        task.frame as usize,
-                        worker,
-                        queues.worker_count(),
-                    )
+                if let Some(owner) = task.required_worker()
+                    && owner != worker
                 {
                     return Claim::Reroute(owner);
                 }
@@ -1107,16 +1065,6 @@ pub(super) fn claim_ready_for_worker_in(
                 match task.claim_for_poll() {
                     ClaimOutcome::Drop => Claim::Drop,
                     ClaimOutcome::Poll => {
-                        #[cfg(feature = "borrow-migration-probe")]
-                        if task.cooperative_poll {
-                            crate::borrow_migration_probe::claimed(
-                                task.frame as usize,
-                                worker,
-                                id,
-                                probe_native.get(),
-                                task.worker_affinity.is_some() || !probe_poll.get(),
-                            );
-                        }
                         task.yield_requested = false;
                         task.started = true;
                         Claim::Work(

@@ -1,4 +1,4 @@
-import native::remember_thread;
+import native::progressed;
 import native::unknown;
 import native::blocking;
 
@@ -7,10 +7,10 @@ async fn progress() {
     gc_minor_collect();
     gc_collect();
     println(42);
+    progressed();
 }
 
 fn main() {
-    remember_thread();
     spawn progress();
     println(unknown("unknown input survives"));
     spawn progress();

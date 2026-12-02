@@ -7,7 +7,8 @@
 //!   owns a frame-backed resume edge;
 //! * a lambda body -- the type checker inherited the enclosing `async fn`'s
 //!   context across a boundary the backend treats as a separate lifted
-//!   function, so E2603 and E0801 both waved the body through.
+//!   function, so E0801 waved the body through. A lock in a lambda is now
+//!   ordinary: every task parks on contention, so the lambda's lock runs.
 //!
 //! The unit tests in `src/semantic/type_checker/mod.rs` cover which diagnostic
 //! each shape gets. These run the real `willow` binary, because the property
@@ -67,41 +68,48 @@ fn lock_arm_e2e_01_lock_in_a_match_arm_resumes() {
     assert_eq!(out, "1\n");
 }
 
-// 2. The same statement one level further in, behind a lambda. Both leaks
-// apply, and the lambda boundary wins: the body is its own function, so the
-// fact reported is that it is not an async one.
+// 2. The same statement one level further in, behind a lambda. The lambda
+// body is its own function, and a lock there parks like any other.
 #[test]
-fn lock_arm_e2e_02_lock_in_an_arms_lambda_is_reported_not_aborted() {
-    assert_rejected_without_aborting(
-        &format!(
-            "{APPLY}
-             async fn outer(m: Mutex<i64>, x: i64) {{
-                 match x {{
-                     1 => {{ apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); }}
-                     _ => {{}}
-                 }}
+fn lock_arm_e2e_02_lock_in_an_arms_lambda_runs() {
+    let source = format!(
+        "{APPLY}
+         async fn outer(m: Mutex<i64>, x: i64) {{
+             match x {{
+                 1 => {{ apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); }}
+                 _ => {{}}
              }}
-             async fn main() {{ let m = Mutex::new(0); await outer(m, 1); }}"
-        ),
-        "E2603",
+         }}
+         async fn main() {{
+             let m = Mutex::new(41);
+             await outer(m, 1);
+             lock m as v {{ println(v); }}
+         }}"
     );
+    let (out, ok) = compile_and_run_with_env(&source, &[]);
+    assert!(ok, "{out}");
+    assert_eq!(out, "42\n");
 }
 
 // 3. No `match` at all. The lambda leak never needed one, so this is the
 // shortest program that used to abort with `variable `v` reached LIR codegen
 // unbound`.
 #[test]
-fn lock_arm_e2e_03_lock_in_a_lambda_is_reported_not_aborted() {
-    assert_rejected_without_aborting(
-        &format!(
-            "{APPLY}
-             async fn outer(m: Mutex<i64>) {{
-                 apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }});
-             }}
-             async fn main() {{ let m = Mutex::new(0); await outer(m); }}"
-        ),
-        "E2603",
+fn lock_arm_e2e_03_lock_in_a_lambda_runs() {
+    let source = format!(
+        "{APPLY}
+         async fn outer(m: Mutex<i64>) {{
+             apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }});
+         }}
+         async fn main() {{
+             let m = Mutex::new(6);
+             await outer(m);
+             lock m as v {{ println(v); }}
+         }}"
     );
+    let (out, ok) = compile_and_run_with_env(&source, &[]);
+    assert!(ok, "{out}");
+    assert_eq!(out, "7\n");
 }
 
 // 4. `lock write` takes the same resumable arm path as the Mutex form.
@@ -119,12 +127,11 @@ fn lock_arm_e2e_04_rwlock_write_in_a_match_arm_resumes() {
     assert_eq!(out, "1\n");
 }
 
-// 5. A lambda CONSTRUCTED inside a critical section. Before the boundary reset
-// this reported E2605 -- a nested acquisition -- which is the wrong fact: the
-// body holds nothing when it runs. It must report the boundary fact instead,
-// and must not report nesting.
+// 5. A lambda constructed inside a critical section and called there through
+// `apply`. The call may wait on `n` while `m` is held, which is the
+// waiting-call-under-a-lock fact, not a nested acquisition of a known lock.
 #[test]
-fn lock_arm_e2e_05_lock_in_a_sections_lambda_is_not_called_nesting() {
+fn lock_arm_e2e_05_lock_taking_call_in_a_section_is_rejected() {
     let source = format!(
         "{APPLY}
          async fn outer(m: Mutex<i64>, n: Mutex<i64>) {{
@@ -139,12 +146,7 @@ fn lock_arm_e2e_05_lock_in_a_sections_lambda_is_not_called_nesting() {
              await outer(m, n);
          }}"
     );
-    assert_rejected_without_aborting(&source, "E2603");
-    let stderr = compile_error_stderr(&source);
-    assert!(
-        !stderr.contains("E2605"),
-        "a lambda body holds no outer lock, so this is not nesting:\n{stderr}"
-    );
+    assert_rejected_without_aborting(&source, "E2604");
 }
 
 // 6. `await` rode the same lambda leak into a different abort -- `a LIR

@@ -58,7 +58,7 @@ fn task_arguments(value: &LirRvalue) -> &[LirOperand] {
         }
         | ir_variants!(
             LirRvalue;
-            BeginReferenceCall, Use, AwaitFuture, SelectIdleWait, Coerce, ArrayAlloc,
+            BeginReferenceCall, Use, AwaitFuture, JoinTask, SelectIdleWait, Coerce, ArrayAlloc,
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore,
             StaticField, StaticStore, EnumAlloc, EnumPayloadStore, ConstructorCall,
             Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,

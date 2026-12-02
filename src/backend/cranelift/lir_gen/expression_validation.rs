@@ -375,9 +375,10 @@ pub(super) fn option_result_method<'a>(
         },
         B::Result => match method {
             AdtMethod::IsOk | AdtMethod::IsErr => no_args(&BOOL),
-            AdtMethod::Unwrap => no_args(payload(0)?),
+            // A payload-free `Ok` still checks the tag and panics on `Err`.
+            AdtMethod::Unwrap => no_args(resolved.args.first()?),
             AdtMethod::UnwrapErr => no_args(payload(1)?),
-            AdtMethod::Expect => one_string(payload(0)?),
+            AdtMethod::Expect => one_string(resolved.args.first()?),
             AdtMethod::UnwrapOr => one_of(payload(0)?),
             AdtMethod::Map => Some(EnumMethodResult::Result(
                 unary_fn(0).filter(non_void)?,

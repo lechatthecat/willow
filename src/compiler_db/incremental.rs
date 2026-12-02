@@ -1153,8 +1153,7 @@ impl SyntaxQueries {
                     | QueryNode::AsyncBorrowReport(id)
                     | QueryNode::ResolvedReferences(id)
                     | QueryNode::DirectEffects(id)
-                    | QueryNode::LirBody(id)
-                    | QueryNode::AsyncFrameLayout(id) => bodies.contains_key(id),
+                    | QueryNode::LirBody(id) => bodies.contains_key(id),
                     _ => false,
                 },
                 |node| captured.contains(node),
@@ -1773,8 +1772,7 @@ impl QueryProvider for SyntaxProvider<'_> {
             | QueryNode::AsyncBorrowReport(_)
             | QueryNode::ResolvedReferences(_)
             | QueryNode::LirBody(_)
-            | QueryNode::LirUnit(_)
-            | QueryNode::AsyncFrameLayout(_) => {
+            | QueryNode::LirUnit(_) => {
                 let Some(prepared) = self.derived.get(node) else {
                     return Ok(QueryOutcome::Deferred(Box::new(node.clone())));
                 };

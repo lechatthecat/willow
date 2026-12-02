@@ -249,7 +249,8 @@ fn deep_task_result_is_handed_over_then_publishes_without_stack_exhaustion() {
             return n; \
         } \
         async fn main() { \
-            let head = await build(200000); \
+            let builder = spawn build(200000); \
+            let head = await builder; \
             let ch = Channel<Item>::new(); \
             let counter = spawn count(ch); \
             ch.send(head); \

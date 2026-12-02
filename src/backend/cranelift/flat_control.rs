@@ -4,24 +4,42 @@ use cranelift_codegen::ir::{InstBuilder, Value, types};
 use willow_abi::runtime_symbols::names as rt;
 
 impl<'a, 'b> FuncGen<'a, 'b> {
-    /// Immediately before the call instruction of a direct `await f(args)`,
-    /// arm `target`, the exact address that instruction calls. Only an async
-    /// constructor at that address starts its frame inside the current task.
-    pub(super) fn emit_direct_await_arm(&mut self, target: Value) {
-        if std::mem::take(&mut self.suspension.direct_await_arm) {
-            self.emit_void_runtime_call(rt::willow_frame_arm, &[target]);
+    /// The function a direct call of `callee` enters: an `async` function is
+    /// entered through its synchronous body on the caller's own task stack.
+    /// The function a same-task direct call enters, and whether it is a task
+    /// constructor without a Willow body (an async Rust bridge import) whose
+    /// returned task the caller must join.
+    pub(super) fn direct_call_target(
+        &self,
+        callee: &crate::semantic::ids::FunctionId,
+    ) -> (FuncId, bool) {
+        let fid = *self
+            .func_ids
+            .get_id(callee)
+            .expect("flat direct call is registered");
+        if !self
+            .task_entries
+            .contains(&self.func_ids.scope().resolve(callee))
+        {
+            return (fid, false);
+        }
+        match self.task_body_of(fid) {
+            Some(body) => (body, false),
+            None => (fid, true),
         }
     }
 
-    /// [`Self::emit_direct_await_arm`] for a direct call of `fref`.
-    pub(super) fn emit_direct_await_arm_func(&mut self, fref: cranelift_codegen::ir::FuncRef) {
-        if self.suspension.direct_await_arm {
-            let target = self
-                .builder
-                .ins()
-                .func_addr(reference_type(self.module.target_config()), fref);
-            self.emit_direct_await_arm(target);
-        }
+    /// The synchronous body behind `func` when it is a task constructor.
+    pub(super) fn task_body_of(&self, func: FuncId) -> Option<FuncId> {
+        let symbol = self
+            .module
+            .declarations()
+            .get_function_decl(func)
+            .name
+            .as_deref()?;
+        self.func_ids
+            .get(&super::symbols::task_body_symbol(symbol))
+            .copied()
     }
 
     pub(super) fn emit_flat_start_task(
@@ -37,7 +55,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let fref = self.module.declare_func_in_func(fid, self.builder.func);
         let pushed = self.emit_callstack_push(&callee.to_string(), span);
         let depth = self.emit_pre_user_call_panic_depth(&callee.to_string());
-        self.emit_direct_await_arm_func(fref);
         let call = self.builder.ins().call(fref, args);
         let frame = self.builder.inst_results(call)[0];
         if pushed {
@@ -57,13 +74,51 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         frame
     }
 
+    /// Park until `task` (a task frame) ends, then read its result. The frame
+    /// stays rooted across the wait; a cancelled waiter takes the call's
+    /// cleanup edge.
+    pub(super) fn emit_task_join(
+        &mut self,
+        task: Value,
+        result_ty: &Type,
+        cancel_aware: bool,
+    ) -> Value {
+        let id = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            task,
+            super::async_frame_slot_offset(
+                super::FRAME_SLOT_TASK_ID,
+                super::reference_type(self.module.target_config()).bytes(),
+            ),
+        );
+        let before = self.roots.gc_root_count;
+        let root = self.emit_push_relocatable_root(task);
+        self.emit_runtime_call_with_cleanup(rt::willow_task_join, &[task, id], |this| {
+            this.emit_pop_roots_n(this.roots.gc_root_count - before);
+            this.roots.gc_root_count = before;
+        });
+        let task = self.emit_reload_root(root, task);
+        let value = self
+            .emit_task_terminal_value(task, id, result_ty, cancel_aware)
+            .unwrap_or_else(|| self.builder.ins().iconst(types::I8, 0));
+        self.emit_pop_roots_n(self.roots.gc_root_count - before);
+        self.roots.gc_root_count = before;
+        value
+    }
+
     pub(super) fn emit_flat_await_future(&mut self, future: Value, result_ty: &Type) -> Value {
         // Future<void> is an allocation-free deadline word. Other output
         // types retain the native handle ABI; neither is a GC heap pointer.
-        let value = self.emit_value_runtime_call(
-            super::type_helpers::future_await_runtime_name(result_ty),
-            &[future],
-        );
+        // The deadline wait parks the task and reports its cancellation
+        // through the unwind check.
+        let name = super::type_helpers::future_await_runtime_name(result_ty);
+        let value = if *result_ty == Type::Void {
+            self.emit_runtime_call_with_cleanup(name, &[future], |_| {})
+                .expect("deadline await returns a status byte")
+        } else {
+            self.emit_value_runtime_call(name, &[future])
+        };
         if result_ty.scalar_layout().is_some_and(|l| l.bits < 64) {
             self.emit_from_storage_word(value, result_ty)
         } else {
@@ -84,37 +139,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 .icmp(IntCC::SignedLessThan, deadline, current);
             self.builder.ins().select(before, deadline, current)
         });
-        let drive = self.builder.create_block();
-        let wait = self.builder.create_block();
-        let done = self.builder.create_block();
-        self.builder.append_block_param(done, types::I8);
-        self.builder.ins().brif(quiescent, wait, &[], drive, &[]);
-        self.builder.switch_to_block(drive);
-        self.builder.seal_block(drive);
-        match minimum {
-            Some(deadline) => {
-                self.emit_value_runtime_call(rt::willow_sched_run_until_deadline, &[deadline]);
-            }
-            None => {
-                self.emit_value_runtime_call(rt::willow_sched_run, &[]);
-            }
-        }
-        // Observe producers before re-entering the one shared case-probe block.
-        // The local completion count cannot establish whether a peer published data.
-        let quiescent = self.emit_value_runtime_call(rt::willow_select_drive_is_quiescent, &[]);
-        self.builder.ins().jump(done, &[quiescent.into()]);
-        self.builder.switch_to_block(wait);
-        self.builder.seal_block(wait);
-        match minimum {
-            Some(deadline) => {
-                self.emit_void_runtime_call(rt::willow_select_wait_until, &[deadline])
-            }
-            None => self.emit_void_runtime_call(rt::willow_select_idle_wait, &[]),
-        }
-        let retry = self.builder.ins().iconst(types::I8, 0);
-        self.builder.ins().jump(done, &[retry.into()]);
-        self.builder.switch_to_block(done);
-        self.builder.seal_block(done);
-        self.builder.block_params(done)[0]
+        let deadline = minimum.unwrap_or_else(|| self.builder.ins().iconst(types::I64, i64::MAX));
+        // On a task stack this parks until a case registration or the timeout
+        // wakes the task; a cancelled waiter takes the cleanup edge.
+        self.emit_runtime_call_with_cleanup(rt::willow_select_park, &[deadline, quiescent], |_| {})
+            .expect("select park returns a quiescence flag")
     }
 }

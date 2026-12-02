@@ -24,6 +24,9 @@ thread_local! {
 }
 
 use crate::worker_affinity::{WorkerAffinity, acquire_in};
+
+/// Idle task stacks each worker thread keeps for reuse.
+const IDLE_STACK_LIMIT: usize = 256;
 #[cfg(test)]
 pub(crate) use crate::worker_affinity::{affinity_counts_for_test, required_workers};
 
@@ -51,6 +54,11 @@ pub(crate) struct NativeStack {
     /// Epoch of the table that owns the leasing task.
     cancel_epoch_source: *const crate::task_state::CancelEpoch,
     cleanup_depth: u32,
+    /// Set once cancellation cleanup has started on this stack. A panic raised
+    /// from that cleanup then unwinds through the remaining panic-cleanup
+    /// defers (which may recover it) without the cancellation cutting them
+    /// short; panic cleanup that a later cancellation interrupts is unaffected.
+    cancel_unwinding: bool,
     /// Countdown that generated synchronous safepoints decrement inline; they
     /// enter `willow_sync_safepoint` only when it reaches zero. Generated code
     /// reaches it through the stable pointer from `willow_sync_poll_counter`.
@@ -106,6 +114,7 @@ impl NativeStack {
             stack.cancel_epoch = snapshot.epoch;
             stack.cancel_epoch_source = snapshot.source;
             stack.cleanup_depth = 0;
+            stack.cancel_unwinding = false;
             stack.poll_countdown = 0;
             stack.poll_granted = 0;
             stack.entry_panic_depth = crate::panic_context::willow_panic_depth();
@@ -139,13 +148,26 @@ impl NativeStack {
         stack.cancel_entry = Some(cancel);
         stack.cancelled = true;
         stack.cleanup_depth = 1;
+        stack.cancel_unwinding = true;
         stack
     }
 
     pub(crate) fn recycle(mut stack: Box<Self>) {
         assert!(!stack.suspended);
         stack.affinity = None;
-        IDLE_STACKS.with(|pool| pool.borrow_mut().push(stack));
+        // Keep enough stacks for spawn/finish churn, but not the resident
+        // pages of a past burst of live tasks for the thread's lifetime: a
+        // stack beyond the cap is unmapped, outside the pool borrow.
+        let surplus = IDLE_STACKS.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < IDLE_STACK_LIMIT {
+                pool.push(stack);
+                None
+            } else {
+                Some(stack)
+            }
+        });
+        drop(surplus);
     }
 
     #[cfg(test)]
@@ -190,6 +212,7 @@ impl NativeStack {
             cancel_epoch: snapshot.epoch,
             cancel_epoch_source: snapshot.source,
             cleanup_depth: 0,
+            cancel_unwinding: false,
             poll_countdown: 0,
             poll_granted: 0,
             poll_saved: (0, 0),
@@ -234,21 +257,30 @@ impl NativeStack {
             (*stack).poll_countdown = 0;
             (*stack).poll_granted = 0;
             let previous = CURRENT.with(|slot| slot.replace(stack));
-            let outer_trace = crate::stack_trace::snapshot_current();
-            let outer_reference = crate::reference_debug::snapshot_current();
+            // A suspended stack swaps its own diagnostics in; a fresh one starts
+            // from a copy of the caller's.
+            let (outer_trace, outer_reference) = if (*stack).suspended {
+                (
+                    crate::stack_trace::replace_current(std::mem::take(&mut (*stack).trace)),
+                    crate::reference_debug::replace_current(std::mem::take(
+                        &mut (*stack).reference_context,
+                    )),
+                )
+            } else {
+                (
+                    crate::stack_trace::snapshot_current(),
+                    crate::reference_debug::snapshot_current(),
+                )
+            };
             (*stack).root_depth = crate::gc::gc_thread_root_depth();
             let outer_base = crate::gc::replace_root_base((*stack).root_depth);
             let outer_relocation = crate::gc::set_relocation_safe(false);
             let context = std::ptr::addr_of!((*stack).context);
             let outer_context = crate::generated_context::replace(context);
-            if (*stack).suspended {
-                crate::stack_trace::replace_current(std::mem::take(&mut (*stack).trace));
-                crate::reference_debug::replace_current(std::mem::take(
-                    &mut (*stack).reference_context,
-                ));
-                if let Some(token) = (*stack).parked_roots.take() {
-                    crate::gc::resume_parked_roots(token);
-                }
+            if (*stack).suspended
+                && let Some(token) = (*stack).parked_roots.take()
+            {
+                crate::gc::resume_parked_roots(token);
             }
             #[cfg(unix)]
             let guard = crate::stack_overflow::replace_guard((*stack).guard.0, (*stack).guard.1);
@@ -516,7 +548,14 @@ pub(crate) fn cancelled() -> i32 {
                 (*stack).cancel_epoch = epoch;
             }
         }
-        i32::from((*stack).cancelled)
+        // A panic raised by cancellation cleanup continues through the
+        // remaining panic-cleanup defers (which may recover it) before the
+        // sticky cancellation is observed again.
+        let unwinding = (*stack).cancel_unwinding;
+        i32::from(
+            (*stack).cancelled
+                && !(unwinding && crate::panic_context::panic_unwind_cleanup_active()),
+        )
     }
 }
 
@@ -539,6 +578,7 @@ pub(crate) fn cleanup_enter() {
         // owner retains the allocation across yields.
         unsafe {
             (*stack).cleanup_depth += 1;
+            (*stack).cancel_unwinding = true;
         }
     }
 }
@@ -793,6 +833,56 @@ mod tests {
         reset_global_scheduler_for_test();
     }
 
+    /// `sleep(ms)` keeps one absolute deadline: early wakes re-park the task for
+    /// the remaining time and never restart the full duration.
+    #[test]
+    fn task_sleep_rechecks_its_deadline_after_early_wakes() {
+        use crate::scheduler::*;
+        static DONE: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn sleeper(_: *mut c_void) -> i32 {
+            willow_task_sleep(8);
+            DONE.fetch_add(1, Ordering::SeqCst);
+            RUNTIME_POLL_READY
+        }
+        let _guard = crate::gc::isolated_runtime();
+        let _watchdog =
+            crate::test_sync::Watchdog::new("task_sleep_rechecks_its_deadline_after_early_wakes");
+        let _ = willow_monotonic_millis();
+        let clock = crate::test_sync::SchedulerClock::new();
+        reset_global_scheduler_for_test();
+        DONE.store(0, Ordering::SeqCst);
+        let sleeps = crate::test_sync::count("legacy_future_sleep_await");
+        // SAFETY: The callback accepts a null frame and uses no frame storage.
+        let task = unsafe { willow_sched_spawn(sleeper, std::ptr::null_mut()) };
+        crate::test_sync::drive_until("sleeper parked", &clock, || {
+            willow_sched_task_state(task) == 2
+        });
+        // Each `drive_until` advances the virtual clock by 1 ms after its
+        // observation, so these early wakes land at 1..=7 ms, all before the
+        // 8 ms deadline, and each must re-park.
+        for wake in 1..=7 {
+            willow_sched_wake(task);
+            crate::test_sync::drive_until("sleeper re-parked after an early wake", &clock, || {
+                willow_sched_task_state(task) == 2
+            });
+            assert_eq!(DONE.load(Ordering::SeqCst), 0, "woke early at wake {wake}");
+        }
+        willow_sched_run_until(task);
+        assert_eq!(DONE.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            crate::test_sync::count("legacy_future_sleep_await"),
+            sleeps + 1,
+            "one sleep call, one deadline"
+        );
+        reset_global_scheduler_for_test();
+    }
+
+    #[test]
+    fn sleep_past_the_instant_range_does_not_panic() {
+        let future = crate::future::WillowFutureVoid::sleep_after_millis(i64::MAX);
+        assert!(!future.is_ready());
+    }
+
     #[test]
     fn timer_value_wait_parks_and_cancels_without_sleeping_worker() {
         use crate::scheduler::*;
@@ -842,6 +932,36 @@ mod tests {
         assert_eq!(required_workers(), 0);
 
         unsafe extern "C" fn cleanup_noop(_: *mut c_void) {}
+    }
+
+    /// A burst of live tasks must not pin its stacks to the worker forever;
+    /// the pool keeps at most its cap and reuses what it keeps.
+    #[test]
+    fn idle_stack_pool_keeps_at_most_its_cap() {
+        let _guard = crate::gc::isolated_runtime();
+        crate::scheduler::reset_global_scheduler_for_test();
+        unsafe extern "C" fn ready(_: *mut c_void) -> i32 {
+            RUNTIME_POLL_READY
+        }
+        IDLE_STACKS.with(|pool| pool.borrow_mut().clear());
+        let burst: Vec<_> = (0..IDLE_STACK_LIMIT + 8)
+            .map(|_| NativeStack::acquire(ready, std::ptr::null_mut()))
+            .collect();
+        let kept: std::collections::HashSet<usize> = burst
+            .iter()
+            .take(IDLE_STACK_LIMIT)
+            .map(|stack| &**stack as *const NativeStack as usize)
+            .collect();
+        burst.into_iter().for_each(NativeStack::recycle);
+        assert_eq!(
+            IDLE_STACKS.with(|pool| pool.borrow().len()),
+            IDLE_STACK_LIMIT
+        );
+        assert_eq!(required_workers(), 0);
+        let reused = NativeStack::acquire(ready, std::ptr::null_mut());
+        assert!(kept.contains(&(&*reused as *const NativeStack as usize)));
+        NativeStack::recycle(reused);
+        IDLE_STACKS.with(|pool| pool.borrow_mut().clear());
     }
 
     #[test]

@@ -244,7 +244,7 @@ error_codes! {
     // Scheduler-aware `lock` statement E26xx
     E2601, // malformed `lock` statement (e.g. a `mut` binding on `lock read`)
     E2602, // `lock` target is not the lock type the statement's mode requires
-    E2603, // scheduler-aware `lock` is only allowed inside an `async fn`
+    E2603, // reserved: `lock` is allowed in every function since tasks park
     E2604, // cannot suspend (`await`/`select`) while holding a Willow lock
     E2607, // statically certain permanent channel/Task wait
     E2605, // cyclic lock order, same-lock reacquisition, or nesting of unknown identity

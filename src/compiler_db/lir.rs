@@ -275,17 +275,11 @@ impl LirQueries {
                 Ok(result)
             })?;
             for (body, function) in inventory.bodies {
-                let mut function = self.derived(
+                let function = self.derived(
                     super::tracked::QueryNode::LirBody(body),
                     vec![super::tracked::QueryNode::LirUnit(unit)],
                     || Ok(function),
                 )?;
-                let frame = self.derived(
-                    super::tracked::QueryNode::AsyncFrameLayout(body),
-                    vec![super::tracked::QueryNode::LirBody(body)],
-                    || Ok(function.async_frame().clone()),
-                )?;
-                function.set_async_frame(frame);
                 self.bodies.query(body, || self.store.write(&function))?;
             }
             Ok(LirUnit {

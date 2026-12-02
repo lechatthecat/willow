@@ -53,7 +53,6 @@ pub(super) fn analyze(f: &LirFunction) -> Proof {
     };
     // Cleanup/resume can introduce entries not described by normal CFG edges.
     if f.is_async
-        || !f.async_frame.locals.is_empty()
         || !f.captures.is_empty()
         || f.blocks.iter().any(|b| {
             !b.recovery.is_empty()
@@ -210,7 +209,7 @@ pub(super) fn analyze(f: &LirFunction) -> Proof {
                             V::Use(O::Int(n)) if *n >= 0 => out.locals[local.0 as usize] = true,
                             ir_variants!(
                                 V;
-                                BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait,
+                                BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait,
                                 Coerce, ArrayAlloc, CaptureArrayOwner, ArrayStore, Index,
                                 ObjectAlloc, FieldLoad, FieldStore, StaticField, StaticStore,
                                 StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
@@ -232,7 +231,7 @@ pub(super) fn analyze(f: &LirFunction) -> Proof {
                         }
                         ir_variants!(
                             V;
-                            BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait,
+                            BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait,
                             Coerce, ArrayAlloc, CaptureArrayOwner, ArrayStore, Index,
                             ObjectAlloc, FieldLoad, FieldStore, StaticField, StaticStore,
                             StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,

@@ -232,7 +232,7 @@ fn concat_parts(value: &LirRvalue, string_result: bool) -> Option<Vec<Part>> {
         LirRvalue::Use(op) if string_result => vec![Part::String(op.clone())],
         ir_variants!(
             LirRvalue;
-            BeginReferenceCall, Use, AwaitFuture, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
+            BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
             StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
             EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
@@ -804,7 +804,7 @@ fn storage_transfer(value: &LirRvalue) -> StorageTransfer<'_> {
         }
         ir_variants!(
             LirRvalue;
-            StartTask, AwaitFuture, SelectIdleWait, ConstructorCall, MethodCall, StaticCall,
+            StartTask, AwaitFuture, JoinTask, SelectIdleWait, ConstructorCall, MethodCall, StaticCall,
             IndirectCall, BuiltinCall, EnumMethod, IntoError, StaticStore, Panic, Recover
         ) => (Unknown, Unknown),
         ir_variants!(

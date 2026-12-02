@@ -11,7 +11,8 @@
 //
 // The last form is the one this example is about. A blocking `select` never
 // falls through: either a case runs, or — when no case can ever become ready —
-// the program reports a deadlock instead of silently skipping the statement.
+// the program stops with a runtime deadlock report instead of silently
+// skipping the statement.
 
 async fn producer(ch: Channel<i64>) -> i64 {
     // The value is not available yet, so the select below has nothing to take
@@ -53,24 +54,6 @@ fn drain(n: i64) {
     }
 }
 
-// No task will ever send on this channel, so no case can become ready. The
-// select raises a runtime panic naming the problem; `recover` turns it into an
-// ordinary error path here.
-fn deadlock() {
-    let ch = Channel<i64>::new();
-    select {
-        let v = ch.recv() => { println(v); }
-    }
-}
-
-fn guarded_deadlock() {
-    defer match recover() {
-        Some(info) => println("recovered: " + info.message),
-        None => println("no panic")
-    }
-    deadlock();
-}
-
 fn main() {
     wait_for_one();
     drain(3);
@@ -82,6 +65,8 @@ fn main() {
         default => { println("nothing ready"); }
     }
 
-    guarded_deadlock();
+    // A select that no case can ever complete is a fatal runtime deadlock:
+    // the program stops with a report naming the waiting task and the select
+    // line. `recover` cannot catch it, since no task could run afterwards.
     println("done");
 }

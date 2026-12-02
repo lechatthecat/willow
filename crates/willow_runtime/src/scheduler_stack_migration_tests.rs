@@ -153,7 +153,7 @@ unsafe extern "C" fn helper(_: *mut c_void) -> i32 {
 unsafe extern "C" fn poll(_: *mut c_void) -> i32 {
     // SAFETY: The supplied callback matches this frame layout; the frame storage remains live
     // across scheduling and callback execution.
-    let result = unsafe { willow_task_stack_enter_generated(helper, std::ptr::null_mut()) };
+    let result = unsafe { willow_task_stack_enter(helper, std::ptr::null_mut()) };
     willow_task_stack_leave();
     result
 }
@@ -172,7 +172,7 @@ unsafe extern "C" fn cached_helper(_: *mut c_void) -> i32 {
 unsafe extern "C" fn cached_poll(_: *mut c_void) -> i32 {
     // SAFETY: The supplied callback matches this frame layout; the frame storage remains live
     // across scheduling and callback execution.
-    let result = unsafe { willow_task_stack_enter_generated(cached_helper, std::ptr::null_mut()) };
+    let result = unsafe { willow_task_stack_enter(cached_helper, std::ptr::null_mut()) };
     willow_task_stack_leave();
     result
 }
@@ -286,9 +286,11 @@ fn generated_stack_preserves_affinity_roots_and_context_after_moving_collection(
                     let id = (unsafe { willow_sched_spawn_cooperative(poll, std::ptr::null_mut()) })
                         as u64;
                     run_claim(id, 1, 1, false);
+                    // A stack parked without roots publishes no entry.
+                    let slots = count * (depth + 1);
                     assert_eq!(
                         parked_root_counts_for_test(),
-                        (parked.0 + 1, parked.1 + count * (depth + 1))
+                        (parked.0 + usize::from(slots > 0), parked.1 + slots)
                     );
                     minor_collect_internal();
                     if mode == 2 {

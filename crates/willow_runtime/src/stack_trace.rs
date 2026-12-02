@@ -116,8 +116,7 @@ pub struct RuntimeStackTrace {
     current_async: bool,
 }
 
-/// Diagnostics of the async task last polled on this thread: its async fn name
-/// (tagged at every poll entry) and latest published site. They are kept here
+/// Diagnostics of the task last run on this thread: its latest published site. They are kept here
 /// rather than in the shared task table so publishing costs no lock or
 /// allocation on the hot path. The owner id keeps another task
 /// polled on this worker from reading them, and the cell is deliberately not
@@ -127,7 +126,6 @@ pub struct RuntimeStackTrace {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsyncTaskTrace {
     task: crate::task::RuntimeTaskId,
-    name: Option<&'static [u8]>,
     site: Option<TraceSite>,
     /// `site` is a release call into another Willow function, which publishes
     /// no site of its own, so a fault reported here may lie inside that call.
@@ -144,7 +142,6 @@ fn update_async_trace(task: crate::task::RuntimeTaskId, update: impl FnOnce(&mut
             Some(trace) if trace.task == task => trace,
             _ => AsyncTaskTrace {
                 task,
-                name: None,
                 site: None,
                 calling: false,
             },
@@ -154,61 +151,24 @@ fn update_async_trace(task: crate::task::RuntimeTaskId, update: impl FnOnce(&mut
     });
 }
 
-/// Tag `task` with the static name of the async fn whose poll it entered.
-///
-/// # Safety
-/// `name` must reference `len` bytes of process-lifetime static data.
-pub(crate) unsafe fn tag_async_task(task: crate::task::RuntimeTaskId, name: *const u8, len: i64) {
-    // SAFETY: The generated call-site records supply process-lifetime byte strings with their
-    // lengths. The helper handles absent strings.
-    let name = unsafe { static_bytes(name, len) };
-    update_async_trace(task, |trace| trace.name = Some(name));
-}
-
 /// Whether the site `task` last published on this thread is a release call
 /// whose callee published no site of its own.
 pub(crate) fn async_trace_calls(task: crate::task::RuntimeTaskId) -> bool {
     matches!(ASYNC_TRACE.with(Cell::get), Some(trace) if trace.task == task && trace.calling)
 }
 
-/// The trace this thread last published, saved by a same-task direct await
-/// while its callee runs.
-pub(crate) fn async_trace_snapshot() -> Option<AsyncTaskTrace> {
-    ASYNC_TRACE.with(Cell::get)
+/// The site the running `task` is waiting at: its async-published site, or
+/// else the debug site this thread published last. Called only on the
+/// waiting task's own thread, before it parks.
+pub(crate) fn wait_site_of(task: crate::task::RuntimeTaskId) -> Option<TraceSite> {
+    async_trace_of(task).or_else(|| CALL_STACK.with(|slot| slot.borrow().current))
 }
 
-/// Republish a trace saved by [`async_trace_snapshot`]: the awaiting function
-/// continues after its same-task callee returned.
-pub(crate) fn restore_async_trace(trace: Option<AsyncTaskTrace>) {
-    ASYNC_TRACE.with(|slot| slot.set(trace));
-}
-
-impl AsyncTaskTrace {
-    /// Function name and location text of a saved same-task frame.
-    pub(crate) fn describe(&self) -> (std::borrow::Cow<'static, str>, String) {
-        let name = self.name.map_or(
-            std::borrow::Cow::Borrowed("<async fn>"),
-            String::from_utf8_lossy,
-        );
-        let location = match self.site {
-            Some(site) if self.calling => format!(
-                "{} (in a call made here)",
-                ExecutionSite::Published(site).location_text()
-            ),
-            Some(site) => ExecutionSite::Published(site).location_text(),
-            None => String::new(),
-        };
-        (name, location)
-    }
-}
-
-/// The name and site `task` last published on this thread.
-pub(crate) fn async_trace_of(
-    task: crate::task::RuntimeTaskId,
-) -> (Option<std::borrow::Cow<'static, str>>, Option<TraceSite>) {
+/// The site `task` last published on this thread.
+pub(crate) fn async_trace_of(task: crate::task::RuntimeTaskId) -> Option<TraceSite> {
     match ASYNC_TRACE.with(Cell::get) {
-        Some(trace) if trace.task == task => (trace.name.map(String::from_utf8_lossy), trace.site),
-        _ => (None, None),
+        Some(trace) if trace.task == task => trace.site,
+        _ => None,
     }
 }
 
@@ -405,30 +365,29 @@ pub unsafe extern "C" fn willow_trace_site_set(
 /// Explicit panic locations take precedence over the enclosing LIR statement.
 pub(crate) fn panic_call_stack_text(file: &str, line: usize, col: usize) -> String {
     CALL_STACK.with(|slot| {
-        let trace = slot.borrow();
-        let Some(current) = trace.current else {
-            drop(trace);
-            return current_call_stack_text();
-        };
-        let current_async = trace.current_async;
-        drop(trace);
-        if current_async && !file.is_empty() {
-            let function = current.function_name().into_owned();
-            if let Some(task) = crate::scheduler::current_task() {
-                // The explicit location supersedes the last published site.
-                update_async_trace(task, |trace| {
-                    trace.site = None;
-                    trace.calling = false;
-                });
-            }
+        let current = slot.borrow().current;
+        if !file.is_empty()
+            && let Some(task) = crate::scheduler::current_task()
+        {
+            // Every task body runs on its own stack, so the panic location is
+            // the running task's site even in release builds, which publish
+            // no call sites. It supersedes the last published site.
+            update_async_trace(task, |trace| {
+                trace.site = None;
+                trace.calling = false;
+            });
             crate::scheduler::set_current_execution_site(RuntimeFrame {
-                function,
+                function: current
+                    .map_or_else(String::new, |site| site.function_name().into_owned()),
                 file: file.to_owned(),
                 line,
                 col,
                 active: true,
             });
         }
+        let Some(current) = current else {
+            return current_call_stack_text();
+        };
         let trace = slot.borrow();
         let mut out = String::from("call stack (most recent call first):");
         use std::fmt::Write;
@@ -577,7 +536,7 @@ mod tests {
                 willow_trace_site_set(b"caller".as_ptr(), 6, b"a.wi".as_ptr(), 4, 8, 5, 1 | 4)
             };
             assert_eq!(current_fault_site(), (String::new(), 0, 0));
-            let site = async_trace_of(41).1.expect("task site kept");
+            let site = async_trace_of(41).expect("task site kept");
             assert_eq!((site.line(), site.col()), (8, 5));
             assert!(async_trace_calls(41), "release call site is labelled");
             // SAFETY: The nonempty diagnostic names are byte literals with process lifetime
@@ -612,28 +571,14 @@ mod tests {
         // SAFETY: The generated call-site records supply process-lifetime byte strings with their
         // lengths. The helper handles absent strings.
         let site = unsafe { TraceSite::from_static(b"f".as_ptr(), 1, b"a.wi".as_ptr(), 4, 3, 2) };
-        // SAFETY: The generated call-site records supply process-lifetime byte strings with their
-        // lengths. The helper handles absent strings.
-        unsafe { tag_async_task(7, b"seven".as_ptr(), 5) };
         update_async_trace(7, |trace| trace.site = Some(site));
-        let (name, published) = async_trace_of(7);
-        assert_eq!(name.as_deref(), Some("seven"));
-        assert_eq!(published, Some(site));
-        // Re-tagging the same task keeps its site; another task resets both.
-        // SAFETY: The generated call-site records supply process-lifetime byte strings with their
-        // lengths. The helper handles absent strings.
-        unsafe { tag_async_task(7, b"seven".as_ptr(), 5) };
-        assert_eq!(async_trace_of(7).1, Some(site));
-        // SAFETY: The generated call-site records supply process-lifetime byte strings with their
-        // lengths. The helper handles absent strings.
-        unsafe { tag_async_task(8, b"eight".as_ptr(), 5) };
-        assert_eq!(async_trace_of(7), (None, None));
-        assert_eq!(async_trace_of(8).0.as_deref(), Some("eight"));
-        assert_eq!(async_trace_of(8).1, None);
-        // Empty or null names never become a dangling slice.
-        // SAFETY: The helper accepts a null name and returns an empty byte slice.
-        unsafe { tag_async_task(9, std::ptr::null(), 4) };
-        assert_eq!(async_trace_of(9).0.as_deref(), Some(""));
+        assert_eq!(async_trace_of(7), Some(site));
+        // Updating the same task keeps its site; another task resets it.
+        update_async_trace(7, |trace| trace.calling = false);
+        assert_eq!(async_trace_of(7), Some(site));
+        update_async_trace(8, |trace| trace.calling = false);
+        assert_eq!(async_trace_of(7), None);
+        assert_eq!(async_trace_of(8), None);
     }
 
     #[test]

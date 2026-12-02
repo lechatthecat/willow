@@ -515,6 +515,8 @@ fn scalar<'e>(
                 || static_call(class, method, args, &node.ty, callables, plan)
         }
         HirExprKind::Await { inner, .. } => crate::semantic::builtin_types::unary_arg(&inner.ty, crate::semantic::builtin_types::BuiltinTypeId::Future) == Some(&node.ty)
+            || (crate::semantic::type_checker::types::awaitable_task_type(&inner.ty).is_some()
+                && crate::semantic::type_checker::types::await_output_type(&inner.ty).as_ref() == Some(&node.ty))
             || (!is_async && node.ty == Type::Void && matches!(&inner.kind, HirExprKind::Call { callee, args, binding: HirCallBinding::Function } if (callee.is_free_named("sleep") || callee.is_free_named("yield")) && builtin_call(callee, args, &inner.ty, || false))),
         HirExprKind::Array { .. } => matches!(node.ty, Type::Array(_)),
         HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. } | HirExprKind::Range { .. } => true,
@@ -689,11 +691,11 @@ pub(in crate::ir::lowered) fn lower_calls<'r>(
                 is_async: f.is_async,
             },
         );
-        pending.push((&mut f.blocks, &mut f.locals, f.is_async));
+        pending.push((&mut f.blocks, &mut f.locals, false));
     }
     for lambda in lambdas {
         let f = &mut lambda.function;
-        pending.push((&mut f.blocks, &mut f.locals, f.is_async));
+        pending.push((&mut f.blocks, &mut f.locals, false));
     }
     for (name, sig) in &resolution.functions {
         let std::collections::hash_map::Entry::Vacant(slot) = callables.signatures.entry(*name)
@@ -768,7 +770,7 @@ pub(in crate::ir::lowered) fn lower_calls<'r>(
                 }
                 if let SourceInst::Defer { body, .. } = inst {
                     let f = &mut body.function;
-                    pending.push((&mut f.blocks, &mut f.locals, f.is_async));
+                    pending.push((&mut f.blocks, &mut f.locals, false));
                 }
             }
         }
@@ -1034,7 +1036,6 @@ mod tests {
                                     return_type: ty.clone(),
                                     locals: vec![],
                                     blocks: vec![],
-                                    async_frame: Default::default(),
                                     captures: vec![],
                                 });
                             }
