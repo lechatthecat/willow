@@ -1109,27 +1109,10 @@ fn mark_queue_33_nightly_high_volume_stress() {
 //     abort instead of a test run that never returns.
 #[test]
 fn mark_queue_34_flush_races_local_refill_without_deadlock() {
+    let _watchdog = crate::test_sync::Watchdog::new("mark queue flush/refill lock order");
     let queue = MarkWorkQueue::new(4);
     let epoch = queue.begin_epoch();
     let rounds = 2000usize;
-    let done = Arc::new(AtomicBool::new(false));
-
-    {
-        let done = Arc::clone(&done);
-        std::thread::spawn(crate::runtime::serving(move || {
-            let deadline = Instant::now() + Duration::from_secs(120);
-            while !done.load(Ordering::SeqCst) {
-                if Instant::now() > deadline {
-                    eprintln!(
-                        "mark_queue_34: flush/refill deadlocked — the lock order \
-                         (injector < shared < private) has been broken"
-                    );
-                    std::process::abort();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }));
-    }
 
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -1155,8 +1138,6 @@ fn mark_queue_34_flush_races_local_refill_without_deadlock() {
             }
         }));
     });
-
-    done.store(true, Ordering::SeqCst);
 
     // Whatever the interleaving, the flushes may have parked work in the
     // injector; nothing may have been lost or miscounted.

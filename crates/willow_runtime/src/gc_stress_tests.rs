@@ -126,7 +126,7 @@ fn assert_local_region_valid(region: &OldRegion) {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in allocation stress: 200,000 churn allocations and 200 collections"]
 fn stress_region_01_middle_hole_churn_reuses_one_region() {
     let _guard = isolated_runtime();
     reset_gc();
@@ -194,7 +194,7 @@ fn stress_region_01_middle_hole_churn_reuses_one_region() {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in allocator stress: 100,000 randomized operations with metadata checks"]
 fn stress_region_02_randomized_free_span_allocator_preserves_invariants() {
     let capacity = 64 * 1024;
     let mut region = OldRegion::new(
@@ -248,7 +248,7 @@ fn stress_region_02_randomized_free_span_allocator_preserves_invariants() {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in sparse-region stress: 50,000 allocations with retained roots"]
 fn stress_region_03_sparse_survivors_across_many_regions_stay_stable() {
     let _guard = isolated_runtime();
     reset_gc();
@@ -307,7 +307,7 @@ fn stress_region_03_sparse_survivors_across_many_regions_stay_stable() {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in region stress: 100 large-object allocation and collection cycles"]
 fn stress_region_04_large_and_regular_cycles_release_every_region() {
     let _guard = isolated_runtime();
     reset_gc();
@@ -361,7 +361,7 @@ fn stress_region_04_large_and_regular_cycles_release_every_region() {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in remembered-set stress: 1,000 interleaved minor/major collection rounds"]
 fn stress_region_05_minor_major_and_remembered_set_interleave() {
     let _guard = isolated_runtime();
     reset_gc();
@@ -465,7 +465,7 @@ fn assert_no_pinned_retention(context: &str) {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in relocation stress: 64 filled nursery chunks with sparse survivors"]
 fn stress_region_06_many_sparse_survivor_chunks_relocate_and_release() {
     let _guard = isolated_runtime();
     reset_gc();
@@ -532,7 +532,7 @@ fn stress_region_06_many_sparse_survivor_chunks_relocate_and_release() {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in graph stress: 18,000 rooted objects and reachability-model verification"]
 fn stress_region_07_deterministic_random_graph_matches_reachability_model() {
     let _guard = isolated_runtime();
     reset_gc();
@@ -598,7 +598,7 @@ fn stress_region_07_deterministic_random_graph_matches_reachability_model() {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in moving-graph stress: three sizes, three seeds and repeated relocation"]
 fn stress_region_11_generated_graph_preserves_edges_through_moving_collection() {
     let _guard = isolated_runtime();
     // Allocation stress deliberately bypasses the nursery. The runner also
@@ -721,7 +721,7 @@ fn stress_region_11_generated_graph_preserves_edges_through_moving_collection() 
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in concurrent GC stress: five mutators, 500 allocations each, repeated collections"]
 fn stress_region_08_five_mutators_allocate_and_collect_concurrently() {
     let _guard = isolated_runtime();
     reset_gc();
@@ -756,7 +756,7 @@ fn stress_region_08_five_mutators_allocate_and_collect_concurrently() {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in retention stress: eight waves of 64 filled nursery chunks"]
 fn stress_region_09_sparse_survivor_waves_do_not_retain_source_capacity() {
     let _guard = isolated_runtime();
     if skip_filled_tlab_fixture("stress_region_09") {
@@ -857,7 +857,7 @@ fn stress_region_09_sparse_survivor_waves_do_not_retain_source_capacity() {
 }
 
 #[test]
-#[ignore = "explicit GC stress suite"]
+#[ignore = "opt-in runtime-root stress: 32 waves of 16 nursery chunks with bounded lifetimes"]
 fn stress_region_10_runtime_root_slots_relocate_bounded_lifetimes() {
     let _guard = isolated_runtime();
     if skip_filled_tlab_fixture("stress_region_10") {

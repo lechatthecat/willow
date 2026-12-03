@@ -1679,9 +1679,9 @@ fn proof_no_panic_driver_unknown_and_timeout_fail_closed() {
     let solver = fixture.0.join("solver.py");
     for (action, message) in [
         ("print('unknown', flush=True)", "UNKNOWN"),
-        ("time.sleep(30)", "timeout"),
+        ("silent = True", "timeout"),
     ] {
-        fs::write(&solver, format!("#!/usr/bin/env python3\nimport sys,time\nfor line in sys.stdin:\n if 'get-info' in line: print('(:version \"4.15.4\")', flush=True)\n elif 'check-sat' in line: {action}\n elif 'echo' in line: print('willow-end', flush=True)\n")).unwrap();
+        fs::write(&solver, format!("#!/usr/bin/env python3\nimport sys\nsilent = False\nfor line in sys.stdin:\n if 'get-info' in line: print('(:version \"4.15.4\")', flush=True)\n elif 'check-sat' in line: {action}\n elif 'echo' in line and not silent: print('willow-end', flush=True)\n")).unwrap();
         fs::set_permissions(&solver, fs::Permissions::from_mode(0o700)).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_willow"))
             .current_dir(&fixture.0)

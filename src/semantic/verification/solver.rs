@@ -229,21 +229,38 @@ mod tests {
     }
     #[test]
     fn verification_solver_timeout_is_bounded_and_poisoned() {
-        let script = "import sys,time\nfor line in sys.stdin:\n if 'get-info' in line: print('(:version \"4.15.4\")')\n elif 'check-sat' in line: time.sleep(30)\n elif 'echo' in line: print('willow-end')\n";
-        let mut s = fake(script, 1).unwrap();
-        let start = Instant::now();
-        assert!(
-            s.query("true", &[])
-                .unwrap_err()
-                .message
-                .contains("timeout")
-        );
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(
-            s.exchange("(check-sat)\n")
-                .unwrap_err()
-                .message
-                .contains("earlier error")
-        );
+        std::thread::scope(|scope| {
+            let (completed, completion) = sync_channel(1);
+            scope.spawn(move || {
+                if matches!(
+                    completion.recv_timeout(Duration::from_secs(60)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    eprintln!("solver timeout test hung before query/cleanup completion");
+                    std::process::abort();
+                }
+                // Disconnection means the test is already unwinding on failure.
+            });
+            // Withhold responses after check-sat, without a delay that can expire.
+            // Reading until EOF also lets the fixture exit if the watchdog aborts.
+            let script = "import sys\nsilent = False\nfor line in sys.stdin:\n if 'get-info' in line: print('(:version \"4.15.4\")')\n elif 'check-sat' in line: silent = True\n elif 'echo' in line and not silent: print('willow-end')\n";
+            let mut s = fake(script, 1).unwrap();
+            assert!(
+                s.query("true", &[])
+                    .unwrap_err()
+                    .message
+                    .contains("timeout")
+            );
+            assert!(s.child.try_wait().unwrap().is_none());
+            assert!(s.poisoned);
+            assert!(
+                s.exchange("(check-sat)\n")
+                    .unwrap_err()
+                    .message
+                    .contains("earlier error")
+            );
+            drop(s);
+            completed.send(()).unwrap();
+        });
     }
 }

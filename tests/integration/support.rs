@@ -252,7 +252,11 @@ fn timeout_reader_child() {
     std::io::stdout().write_all(&vec![1; 256 * 1024]).unwrap();
     std::io::stderr().write_all(&vec![2; 256 * 1024]).unwrap();
     if mode == "hang" {
-        std::thread::sleep(Duration::from_secs(60));
+        // Only the parent's timeout/kill may end this fixture. A delayed
+        // parent must never mistake a finite sleep's exit for completion.
+        loop {
+            std::thread::park();
+        }
     }
 }
 
