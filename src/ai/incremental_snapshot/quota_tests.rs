@@ -23,6 +23,30 @@ fn legacy_bound(value: &impl Serialize) -> usize {
     serde_json::to_vec(&value).unwrap().len() + slack(&value)
 }
 
+// Count the former full-JSON writer's work without retaining its output.
+fn counted_wire(value: &impl Serialize) -> (usize, usize) {
+    struct Count {
+        bytes: usize,
+        writes: usize,
+    }
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes += bytes.len();
+            self.writes += 1;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count {
+        bytes: 0,
+        writes: 0,
+    };
+    serde_json::to_writer(&mut count, value).unwrap();
+    (count.bytes, count.writes)
+}
+
 fn fixture(n: usize, start: usize, end: usize) -> Snapshot {
     let location = Location {
         path: "test.wi".into(),
@@ -174,6 +198,12 @@ fn typed_snapshot_quota_matches_wire_bound_and_scales() {
                 bounded_encoded(&snapshot, snapshot_slack(&snapshot)).unwrap(),
                 legacy_bound(&snapshot)
             );
+            let (wire_bytes, writer_calls) = counted_wire(&snapshot);
+            let structural_bound = bounded_encoded(&snapshot, snapshot_slack(&snapshot)).unwrap();
+            assert_eq!(structural_bound, wire_bytes + snapshot_slack(&snapshot));
+            eprintln!(
+                "quota_metadata records={n} start={start} end={end} bytes={wire_bytes} bound={structural_bound} old_writer_calls={writer_calls}"
+            );
             let projection = Projection {
                 anchor: None,
                 key: None,
@@ -186,6 +216,12 @@ fn typed_snapshot_quota_matches_wire_bound_and_scales() {
             assert_eq!(
                 encoded(&projection).unwrap(),
                 legacy_bound(&(&projection.function, &projection.semantic))
+            );
+            let (wire_bytes, writer_calls) =
+                counted_wire(&(&projection.function, &projection.semantic));
+            eprintln!(
+                "quota_projection records={n} bytes={wire_bytes} bound={} old_writer_calls={writer_calls}",
+                encoded(&projection).unwrap()
             );
         }
     }
@@ -257,4 +293,140 @@ fn typed_snapshot_relocation_preserves_all_witness_coordinates() {
         encoded(&projection).unwrap(),
         legacy_bound(&(&projection.function, &projection.semantic))
     );
+}
+
+#[test]
+fn structural_quota_conservative_fallback_accepts_exact_limit_and_rejects_excess() {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let mut snapshot = fixture(1, 0, 1);
+    snapshot.sources.insert("padding".into(), String::new());
+    // Exercise the same split and accounting used by cold capture.
+    let (metadata, records) = split(&snapshot);
+    let mut state = VerificationSnapshotState {
+        metadata: Some(Arc::new(metadata)),
+        records: records
+            .into_iter()
+            .map(|(id, record)| (id, Arc::new(record)))
+            .collect(),
+        ..Default::default()
+    };
+    let exact = serde_json::to_vec(&state.materialize().unwrap())
+        .unwrap()
+        .len();
+    Arc::make_mut(state.metadata.as_mut().unwrap())
+        .sources
+        .insert("padding".into(), "x".repeat(LIMIT - exact));
+    for extra in [0, 1] {
+        if extra != 0 {
+            Arc::make_mut(state.metadata.as_mut().unwrap())
+                .sources
+                .get_mut("padding")
+                .unwrap()
+                .push('x');
+        }
+        let metadata = state.metadata.as_ref().unwrap();
+        state.bytes = bounded_encoded(metadata.as_ref(), snapshot_slack(metadata)).unwrap()
+            + state
+                .records
+                .values()
+                .map(|record| encoded(record).unwrap())
+                .sum::<usize>();
+        assert!(
+            state.bytes > LIMIT,
+            "conservative slack must trigger exact fallback"
+        );
+        let actual =
+            super::super::json_size::size(&state.materialize().unwrap(), u64::MAX).unwrap();
+        assert_eq!(actual, (LIMIT + extra) as u64);
+        let result = state.enforce_size();
+        if extra == 0 {
+            result.unwrap();
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("verification snapshot exceeds 64 MiB")
+            );
+        }
+        eprintln!(
+            "quota_fallback actual={actual} bound={} accepted={}",
+            state.bytes,
+            extra == 0
+        );
+    }
+    assert!(bounded_encoded(&0, usize::MAX).is_err());
+}
+
+#[test]
+fn structural_quota_cold_and_delta_accounting_matches_legacy_wire() {
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let directory = Fixture(std::env::temp_dir().join(format!(
+        "willow-size-accounting-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let path = directory.0.join("main.wi");
+    let opts = crate::CompilerOptions::debug();
+    let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
+    let mut deltas = 0;
+    for (step, padding, value) in [(0, 0, 1), (1, 120, 1), (2, 120, 22), (3, 0, 3)] {
+        std::fs::write(
+            &path,
+            format!(
+                "{}fn value() -> i64 {{ return {value}; }} fn main() {{ println(value()); }}",
+                " ".repeat(padding)
+            ),
+        )
+        .unwrap();
+        let update = revision
+            .analyze_verification_delta(
+                crate::CompilerSession::new(path.to_str().unwrap(), "", &opts, None),
+                &mut crate::diagnostics::HumanEmitter,
+            )
+            .unwrap();
+        match update {
+            SnapshotOutcome::Done(VerificationSnapshotUpdate::Full(_)) => assert_eq!(step, 0),
+            SnapshotOutcome::Done(VerificationSnapshotUpdate::Delta { .. }) => deltas += 1,
+            SnapshotOutcome::Retry(reason) => panic!("unexpected retry: {reason}"),
+        }
+        let state = &mut revision.snapshot_state;
+        let metadata = state.metadata.as_ref().unwrap();
+        let mut expected = legacy_bound(metadata.as_ref());
+        for (id, record) in &state.records {
+            let bound = legacy_bound(&(&record.function, &record.semantic));
+            assert_eq!(state.encoded[id], bound);
+            expected += bound;
+        }
+        assert_eq!(state.bytes, expected);
+        let materialized = state.materialize().unwrap();
+        assert!(
+            materialized
+                .semantic
+                .witnesses
+                .values()
+                .any(|facts| !facts.is_empty())
+        );
+        let bytes = serde_json::to_vec(&materialized).unwrap().len();
+        assert_eq!(
+            super::super::json_size::size(&materialized, u64::MAX).unwrap(),
+            bytes as u64
+        );
+        assert!(bytes <= state.bytes + state.instance_bytes);
+        state.enforce_size().unwrap();
+        eprintln!(
+            "quota_revision step={step} records={} bytes={bytes} bound={} instance_bound={}",
+            state.records.len(),
+            state.bytes,
+            state.instance_bytes
+        );
+    }
+    assert_eq!(deltas, 3);
 }

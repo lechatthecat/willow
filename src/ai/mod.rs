@@ -23,6 +23,7 @@ pub use packages::{ModuleEvidence, ModuleIdentity, SymbolIdentity, UpdateDelta};
 mod incremental_dispatch;
 mod incremental_indirect;
 pub(crate) mod incremental_snapshot;
+mod json_size;
 mod semantic;
 mod storage;
 pub(crate) use incremental_snapshot::{

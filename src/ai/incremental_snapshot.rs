@@ -371,10 +371,8 @@ impl VerificationSnapshotState {
             self.instance_bytes = self.instance_bytes.saturating_add(bound);
         }
         if self.bytes.saturating_add(self.instance_bytes) > 64 * 1024 * 1024 {
-            ensure!(
-                serde_json::to_vec(&self.materialize()?)?.len() <= 64 * 1024 * 1024,
-                "verification snapshot exceeds 64 MiB"
-            );
+            super::json_size::size(&self.materialize()?, 64 * 1024 * 1024)
+                .context("verification snapshot exceeds 64 MiB")?;
         }
         Ok(())
     }
@@ -1658,21 +1656,10 @@ fn snapshot_slack(snapshot: &Snapshot) -> usize {
         + semantic_slack(&snapshot.semantic)
 }
 fn bounded_encoded(value: &impl Serialize, coordinate_slack: usize) -> Result<usize> {
-    struct ByteCount(usize);
-    impl std::io::Write for ByteCount {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    // Object key order does not affect byte length. Count directly without a
-    // whole-record JSON tree or encoded buffer allocation.
-    let mut count = ByteCount(0);
-    serde_json::to_writer(&mut count, value)?;
-    Ok(count.0 + coordinate_slack)
+    let bytes = super::json_size::size(value, u64::MAX)?;
+    usize::try_from(bytes)?
+        .checked_add(coordinate_slack)
+        .context("verification snapshot size overflow")
 }
 fn encoded(record: &Projection) -> Result<usize> {
     bounded_encoded(

@@ -1,5 +1,5 @@
 use super::*;
-use std::io::{Read, Write};
+use std::io::Read;
 
 pub(super) fn compiler_stamp() -> String {
     static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -45,6 +45,7 @@ impl Snapshot {
         ))
     }
 
+    #[cfg(test)]
     fn digest_sized(&self) -> Result<(String, u64)> {
         Ok((self.digest()?, serialized_size(self)?))
     }
@@ -58,11 +59,11 @@ impl Snapshot {
             self.compiler == compiler_stamp(),
             "incompatible compiler snapshot"
         );
-        let (digest, bytes) = self.digest_sized()?;
-        ensure!(
-            limit.is_none_or(|limit| bytes <= limit),
-            "expanded snapshot exceeds 64 MiB limit"
-        );
+        if let Some(limit) = limit {
+            super::json_size::size(self, limit)
+                .context("expanded snapshot exceeds 64 MiB limit")?;
+        }
+        let digest = self.digest()?;
         ensure!(self.revision == digest, "corrupt snapshot digest");
         let mut module_paths = std::collections::HashSet::new();
         for module in &self.semantic.modules {
@@ -480,45 +481,13 @@ fn change(old: Option<&Function>, new: Option<&Function>, kind: &str) -> Functio
     }
 }
 
-/// Count the actual Serde wire schema without retaining serialized bytes.
-#[derive(Default)]
-struct CountingWriter(u64);
-
-impl Write for CountingWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| std::io::Error::other("serialized size overflow"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
+#[cfg(test)]
 fn serialized_size(value: &impl Serialize) -> Result<u64> {
-    let mut writer = CountingWriter::default();
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(writer.0)
+    Ok(super::json_size::size(value, u64::MAX)?)
 }
 
 pub(crate) fn check_size(snapshot: &Snapshot) -> Result<()> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            if self.0 > 64 * 1024 * 1024 {
-                return Err(std::io::Error::other("analysis state exceeds 64 MiB"));
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(&mut Counter(0), snapshot)?;
+    super::json_size::size(snapshot, 64 * 1024 * 1024).context("analysis state exceeds 64 MiB")?;
     Ok(())
 }
 

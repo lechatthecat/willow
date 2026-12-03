@@ -357,9 +357,11 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-// Stored evidence used JSON objects historically. Canonicalize one record at
-// the serialization boundary to retain its lexical key order in snapshot hashes.
-// No JSON objects are retained or consulted by semantic consumers.
+mod canonical;
+
+// Stored evidence used JSON objects historically. Borrow each record through
+// its canonical wire view to retain lexical key order without constructing an
+// owned JSON tree, including when the consumer only needs its size.
 pub(super) fn serialize_facts<S: serde::Serializer>(
     facts: &std::collections::BTreeMap<String, Vec<EffectFact>>,
     serializer: S,
@@ -370,8 +372,7 @@ pub(super) fn serialize_facts<S: serde::Serializer>(
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
             for fact in self.0 {
-                let value = serde_json::to_value(fact).map_err(serde::ser::Error::custom)?;
-                seq.serialize_element(&value)?;
+                seq.serialize_element(&canonical::Canonical(fact))?;
             }
             seq.end()
         }
@@ -405,5 +406,153 @@ mod tests {
             serde_json::to_string(&Stored(&facts)).unwrap(),
             serde_json::to_string(&input).unwrap()
         );
+    }
+
+    #[test]
+    fn growing_witnesses_preserve_canonical_bytes_sizes_and_snapshot_digests() {
+        use super::super::{SemanticFacts, Snapshot, hash, json_size};
+        use std::collections::BTreeMap;
+        #[derive(Serialize)]
+        struct Facts<'a>(
+            #[serde(serialize_with = "serialize_facts")] &'a BTreeMap<String, Vec<EffectFact>>,
+        );
+        for n in [1, 8, 64] {
+            for width in [0, 16, 1024] {
+                let text = "é\n\"\\".repeat(width);
+                let location = super::super::Location {
+                    path: text.clone(),
+                    start: 9,
+                    end: 100,
+                    display: Some(Box::new(super::super::DisplayPosition {
+                        line: 3,
+                        column: 4,
+                    })),
+                };
+                let records: Vec<_> = (0..n)
+                    .map(|i| {
+                        let source = match i % 3 {
+                            0 => CauseSource::Captured {
+                                span: Span::new(1, 100, 2, 3),
+                            },
+                            1 => CauseSource::Located { location: None },
+                            _ => CauseSource::Located {
+                                location: Some(location.clone()),
+                            },
+                        };
+                        let target = match i % 3 {
+                            0 => Some(SourcePoint::Captured(Span::new(1, 100, 2, 3))),
+                            1 => None,
+                            _ => Some(SourcePoint::Located(location.clone())),
+                        };
+                        let mut witness = Witness::new(WitnessKind::Wait);
+                        witness.awaited_type = match i % 3 {
+                            0 => None,
+                            1 => Some(None),
+                            _ => Some(Some(text.clone())),
+                        };
+                        witness.owner = (i % 2 == 0).then(|| text.clone());
+                        witness.target = (i % 2 == 1).then(|| text.clone());
+                        witness.reason = Some(text.clone());
+                        witness.certainty = (i % 2 == 0).then_some(Certainty::ConservativeBound);
+                        witness.spawned = (i % 3 != 0).then_some(i % 3 == 1);
+                        witness.cause = Some(Cause {
+                            source,
+                            operation: CapabilityOperation::Other(text.clone()),
+                            kind: (i % 2 == 0)
+                                .then_some(crate::compiler_db::effects::LockEffectKind::Io),
+                            is_conservative: i % 2 == 1,
+                            lock: (i % 4 != 3).then(|| {
+                                Box::new(LockRecord {
+                                    mode: if i % 2 == 0 {
+                                        LockMode::Qualified(text.clone())
+                                    } else {
+                                        LockMode::Plain(text.clone())
+                                    },
+                                    target,
+                                    ty: (i % 2 == 0).then(|| {
+                                        Type::Fn(
+                                            vec![Type::Generic(
+                                                text.clone(),
+                                                vec![Type::Array(Box::new(Type::I64))],
+                                            )],
+                                            Box::new(Type::Closure(
+                                                vec![Type::Named(text.clone())],
+                                                Box::new(Type::Void),
+                                            )),
+                                        )
+                                    }),
+                                    type_display: (i % 2 == 0).then(|| text.clone()),
+                                    expression: (i % 2 == 1).then(|| text.clone()),
+                                })
+                            }),
+                        });
+                        EffectFact {
+                            effect: 1,
+                            witness,
+                            paths: (i % 4 != 0).then(|| BuiltinPaths {
+                                normal: AllocationPaths {
+                                    may_allocate: AllocationPath::None,
+                                },
+                                panic: AllocationPaths {
+                                    may_allocate: AllocationPath::May,
+                                },
+                                scope: text.clone(),
+                                operation: (i % 2 == 0).then_some(CapabilityOperation::Await),
+                                location: match i % 3 {
+                                    0 => None,
+                                    1 => Some(None),
+                                    _ => Some(Some(location.clone())),
+                                },
+                            }),
+                        }
+                    })
+                    .collect();
+                let facts = BTreeMap::from([(String::from("f"), records)]);
+                // The original writer sorted every nested object via to_value.
+                // Serialize the original derived records, not their new views.
+                let legacy = serde_json::to_string(&serde_json::to_value(&facts).unwrap()).unwrap();
+                let current = serde_json::to_string(&Facts(&facts)).unwrap();
+                assert_eq!(current, legacy, "records={n} width={width}");
+                assert_eq!(
+                    json_size::size(&Facts(&facts), u64::MAX).unwrap(),
+                    legacy.len() as u64
+                );
+                let snapshot = Snapshot {
+                    edit_context: None,
+                    version: 1,
+                    compiler: "stable-compiler".into(),
+                    compatibility: "stable-options".into(),
+                    workspace: "/w".into(),
+                    revision: String::new(),
+                    sources: BTreeMap::new(),
+                    functions: vec![],
+                    semantic: SemanticFacts {
+                        witnesses: facts,
+                        ..Default::default()
+                    },
+                };
+                let tuple = serde_json::to_string(&(
+                    snapshot.version,
+                    &snapshot.compiler,
+                    &snapshot.compatibility,
+                    &snapshot.workspace,
+                    &snapshot.sources,
+                    &snapshot.functions,
+                    &snapshot.semantic,
+                ))
+                .unwrap();
+                let needle = format!("\"witnesses\":{current}");
+                assert_eq!(tuple.matches(&needle).count(), 1);
+                let legacy_tuple = tuple.replacen(&needle, &format!("\"witnesses\":{legacy}"), 1);
+                assert_eq!(snapshot.digest().unwrap(), hash(legacy_tuple.as_bytes()));
+                let bytes = serde_json::to_vec(&snapshot).unwrap();
+                assert_eq!(
+                    json_size::size(&snapshot, u64::MAX).unwrap(),
+                    bytes.len() as u64
+                );
+                let copy: Snapshot = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(copy.digest().unwrap(), snapshot.digest().unwrap());
+            }
+        }
     }
 }

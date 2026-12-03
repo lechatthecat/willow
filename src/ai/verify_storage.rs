@@ -36,20 +36,18 @@ struct StoredState {
     materialized: Option<Arc<Baseline>>,
 }
 
-struct Count(u64);
-impl Write for Count {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len() as u64;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-fn encoded_len(value: &impl Serialize) -> Result<u64> {
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, value)?;
-    Ok(count.0)
+/// Reuse one bounded record buffer for both its prefix and payload. No record
+/// is serialized again for its length or for the trailing offset table.
+fn encode_record(value: &impl Serialize, bytes: &mut Vec<u8>, limit: usize) -> Result<()> {
+    bytes.clear();
+    serde_json::to_writer(
+        &mut LimitedWriter {
+            inner: bytes,
+            remaining: limit,
+        },
+        value,
+    )?;
+    Ok(())
 }
 fn word(writer: &mut impl Write, value: u64) -> Result<()> {
     writer.write_all(&value.to_le_bytes())?;
@@ -76,8 +74,8 @@ pub(super) fn save(baseline: &Baseline, path: &Path, limit: usize) -> Result<()>
 }
 
 fn write(baseline: &Baseline, file: File, limit: usize) -> Result<()> {
-    // Borrow the header's variable-sized fields: saving must not duplicate all
-    // diagnostics or retain encoded facts just to determine record lengths.
+    // Borrow the header's variable-sized fields and retain at most one encoded
+    // record, bounded by the remaining output budget.
     #[derive(Serialize)]
     struct HeaderRef<'a> {
         schema_version: u32,
@@ -99,19 +97,28 @@ fn write(baseline: &Baseline, file: File, limit: usize) -> Result<()> {
         facts: baseline.facts.len() as u64,
         inputs: baseline.inputs.len() as u64,
     };
-    let header_len = encoded_len(&header)?;
+    let mut record = Vec::new();
     let mut writer = LimitedWriter {
         inner: BufWriter::new(file),
         remaining: limit,
     };
     writer.write_all(MAGIC)?;
-    word(&mut writer, header_len)?;
-    serde_json::to_writer(&mut writer, &header)?;
+    encode_record(&header, &mut record, writer.remaining.saturating_sub(8))?;
+    word(&mut writer, record.len() as u64)?;
+    writer.write_all(&record)?;
+    let mut offsets = Vec::new();
     for (key, fact) in &baseline.facts {
+        let offset = (limit - writer.remaining) as u64;
         word(&mut writer, key.len() as u64)?;
-        word(&mut writer, encoded_len(fact)?)?;
+        encode_record(
+            fact,
+            &mut record,
+            writer.remaining.saturating_sub(8 + key.len()),
+        )?;
+        word(&mut writer, record.len() as u64)?;
         writer.write_all(key.as_bytes())?;
-        serde_json::to_writer(&mut writer, fact)?;
+        writer.write_all(&record)?;
+        offsets.push(offset);
     }
     for (key, value) in &baseline.inputs {
         word(&mut writer, key.len() as u64)?;
@@ -119,12 +126,9 @@ fn write(baseline: &Baseline, file: File, limit: usize) -> Result<()> {
         writer.write_all(key.as_bytes())?;
         writer.write_all(value.as_bytes())?;
     }
-    // A fixed-width offset table supports binary-search callee validation with
-    // no in-memory key index. Recounting serialization is linear in input bytes.
-    let mut offset = MAGIC.len() as u64 + 8 + header_len;
-    for (key, fact) in &baseline.facts {
+    // Keep only fixed-width positions, never a second copy of facts or keys.
+    for offset in offsets {
         word(&mut writer, offset)?;
-        offset += 16 + key.len() as u64 + encoded_len(fact)?;
     }
     writer.flush()?;
     Ok(())
@@ -551,6 +555,123 @@ mod tests {
         let path = fixture.path(name);
         baseline.save(&path).unwrap();
         Baseline::load(&path).unwrap()
+    }
+
+    #[test]
+    fn addressed_save_reuses_encoded_records_and_preserves_wire_bytes() {
+        let fixture = Fixture::new();
+        for count in [0, 1, 16, 64] {
+            let mut baseline = sample("", true);
+            baseline.facts.clear();
+            for i in 0..count {
+                baseline.facts.insert(
+                    format!("key-{i:03}-日本語"),
+                    Arc::new(Fact {
+                        signature: None,
+                        effects: None,
+                        body: "escaped\n\"\\日本語".repeat(i + 1),
+                        callees: if i == 0 {
+                            vec![]
+                        } else {
+                            vec!["key-000-日本語".into()]
+                        },
+                    }),
+                );
+            }
+            baseline.reindex().unwrap();
+            baseline.revision = baseline.digest().unwrap();
+            let header = Header {
+                schema_version: baseline.schema_version,
+                compiler: baseline.compiler.clone(),
+                compatibility: baseline.compatibility.clone(),
+                revision: baseline.revision.clone(),
+                complete: baseline.complete,
+                diagnostics: baseline.diagnostics.clone(),
+                facts: baseline.facts.len() as u64,
+                inputs: baseline.inputs.len() as u64,
+            };
+            // Independently construct the established length-prefixed wire
+            // format, including each absolute position in the trailing table.
+            let mut expected = MAGIC.to_vec();
+            let header = serde_json::to_vec(&header).unwrap();
+            word(&mut expected, header.len() as u64).unwrap();
+            expected.extend(header);
+            let mut offsets = vec![];
+            for (key, fact) in &baseline.facts {
+                offsets.push(expected.len() as u64);
+                let bytes = serde_json::to_vec(fact).unwrap();
+                word(&mut expected, key.len() as u64).unwrap();
+                word(&mut expected, bytes.len() as u64).unwrap();
+                expected.extend(key.bytes());
+                expected.extend(bytes);
+            }
+            for (key, value) in &baseline.inputs {
+                word(&mut expected, key.len() as u64).unwrap();
+                word(&mut expected, value.len() as u64).unwrap();
+                expected.extend(key.bytes());
+                expected.extend(value.bytes());
+            }
+            for offset in offsets {
+                word(&mut expected, offset).unwrap();
+            }
+            let path = fixture.path(&format!("exact-{count}"));
+            save(&baseline, &path, expected.len()).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            let loaded = load(&path, expected.len()).unwrap().unwrap();
+            let restored = loaded
+                .stored
+                .as_ref()
+                .unwrap()
+                .materialize(&loaded)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&*restored).unwrap(),
+                serde_json::to_value(&baseline).unwrap()
+            );
+            for limit in [0, 8, expected.len() - 1] {
+                let rejected = fixture.path(&format!("rejected-{count}-{limit}"));
+                assert!(save(&baseline, &rejected, limit).is_err());
+                assert!(!rejected.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn addressed_record_encoding_is_single_pass_bounded_and_reuses_scratch() {
+        struct Observed<'a> {
+            visits: &'a std::cell::Cell<usize>,
+            payload: &'a str,
+        }
+        impl Serialize for Observed<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                self.visits.set(self.visits.get() + 1);
+                serializer.serialize_str(self.payload)
+            }
+        }
+        for count in [1, 16, 64, 256] {
+            let visits = std::cell::Cell::new(0);
+            let payload = "日本語\n\"\\".repeat(count);
+            let value = Observed {
+                visits: &visits,
+                payload: &payload,
+            };
+            let expected = serde_json::to_vec(&payload).unwrap();
+            let mut bytes = Vec::new();
+            for _ in 0..count {
+                encode_record(&value, &mut bytes, expected.len()).unwrap();
+                assert_eq!(bytes, expected);
+            }
+            assert_eq!(visits.get(), count);
+            let capacity = bytes.capacity();
+            encode_record(&"short", &mut bytes, expected.len()).unwrap();
+            assert_eq!(bytes, b"\"short\"");
+            assert_eq!(bytes.capacity(), capacity);
+            assert!(encode_record(&value, &mut bytes, expected.len() - 1).is_err());
+            assert!(bytes.len() < expected.len());
+        }
     }
 
     #[test]
