@@ -34,7 +34,7 @@ fn normalization_matches_exact_subtrees_before_and_after_rebuilding() {
         (named("C"), named("D")),
     ]);
     let id = ExprId::fresh();
-    let expr_types = HashMap::from([(id, generic("Input", vec![named("Self")]))]);
+    let expr_types = IdMap::from_iter([(id, generic("Input", vec![named("Self")]))]);
     let tables = PartialCheckerTables {
         expr_types: Some(&expr_types),
         normalized_types: (&rows).into(),
@@ -375,7 +375,7 @@ fn recorded_index_result_still_validates_the_receiver() {
     let Item::Function(f) = &program.items[0] else {
         unreachable!()
     };
-    let facts: HashMap<_, _> = AstWalk::new(AstEvent::Block(&f.body))
+    let facts: IdMap<_, _> = AstWalk::new(AstEvent::Block(&f.body))
         .filter_map(|event| match event {
             AstEvent::Expr(e) => Some((e.id(), Type::I64)),
             _ => None,

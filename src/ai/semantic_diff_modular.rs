@@ -1,5 +1,6 @@
 //! Contract snapshots use the normal typed module graph and resolved call IDs.
 use super::*;
+use crate::id_collections::IdMap;
 use crate::{
     diagnostics::{Diagnostic, DiagnosticEmitter, Severity, source_map::SourceLookup},
     module::UnitId,
@@ -60,7 +61,7 @@ pub(super) fn capture(
         instantiation_types: Vec::new(),
         module: None,
     };
-    let mut targets = HashMap::new();
+    let mut targets = IdMap::default();
     let mut panic_evidence = HashMap::new();
     for (unit, declarations) in frontend
         .module_graph

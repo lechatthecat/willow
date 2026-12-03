@@ -2,6 +2,7 @@
 use super::incremental::SourceOwner;
 use super::normalize::{LambdaSplit, StdCollectionImports};
 use super::{ids::BodyIndex, query::QueryTable};
+use crate::id_collections::IdMap;
 use crate::parser::ast::{
     ConstructorDecl, FieldDecl, FunctionDecl, Item, LambdaBody, MethodDecl, Program,
 };
@@ -1068,11 +1069,8 @@ impl BodyQueries {
     pub(crate) fn check_async_borrows(
         &self,
         program: &Program,
-        types: &std::collections::HashMap<crate::parser::ast::ExprId, crate::parser::ast::Type>,
-        modes: &std::collections::HashMap<
-            crate::parser::ast::ExprId,
-            crate::semantic::async_borrows::ReferenceArgMode,
-        >,
+        types: &IdMap<crate::parser::ast::ExprId, crate::parser::ast::Type>,
+        modes: &IdMap<crate::parser::ast::ExprId, crate::semantic::async_borrows::ReferenceArgMode>,
         calls: &crate::semantic::intrinsics::BuiltinCalls,
     ) -> Result<Vec<crate::diagnostics::Diagnostic>> {
         use crate::semantic::async_borrows::{self, BorrowRoot};

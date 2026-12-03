@@ -19,6 +19,7 @@ pub mod parallel;
 pub mod query_result;
 mod rename;
 pub mod verify;
+use crate::id_collections::IdMap;
 pub use packages::{ModuleEvidence, ModuleIdentity, SymbolIdentity, UpdateDelta};
 mod incremental_dispatch;
 mod incremental_indirect;
@@ -210,9 +211,9 @@ pub(crate) struct CapturedUnit {
 
 pub(crate) struct CaptureInputs<'a> {
     pub indirect: &'a crate::semantic::indirect_lock::IndirectInputs,
-    pub types: &'a HashMap<ExprId, Type>,
-    pub calls: &'a HashMap<ExprId, Option<FunctionId>>,
-    pub patterns: &'a HashMap<PatternId, Pattern>,
+    pub types: &'a IdMap<ExprId, Type>,
+    pub calls: &'a IdMap<ExprId, Option<FunctionId>>,
+    pub patterns: &'a IdMap<PatternId, Pattern>,
     pub symbols: &'a crate::semantic::analysis_symbols::Facts,
 }
 
@@ -593,7 +594,7 @@ fn capture_body_roots<'a>(
 }
 
 /// Whether `id` is a call resolved to the builtin `print`/`println`.
-fn is_output_call(calls: &HashMap<ExprId, Option<FunctionId>>, id: ExprId) -> bool {
+fn is_output_call(calls: &IdMap<ExprId, Option<FunctionId>>, id: ExprId) -> bool {
     calls
         .get(&id)
         .and_then(Option::as_ref)
@@ -604,8 +605,8 @@ fn is_output_call(calls: &HashMap<ExprId, Option<FunctionId>>, id: ExprId) -> bo
 
 struct CaptureExpressionContext<'a> {
     id: FunctionId,
-    types: &'a HashMap<ExprId, Type>,
-    calls: &'a HashMap<ExprId, Option<FunctionId>>,
+    types: &'a IdMap<ExprId, Type>,
+    calls: &'a IdMap<ExprId, Option<FunctionId>>,
     symbols: &'a crate::semantic::symbols::SymbolTable,
     builtin_aliases: &'a HashMap<String, String>,
 }

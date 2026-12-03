@@ -2,6 +2,7 @@
 //! optimization; only artifact offsets and symbol bindings remain resident.
 use super::{ids::BodyIndex, lir_artifact::FlatLir, query::QueryTable};
 use crate::driver::OverflowChecks;
+use crate::id_collections::IdMap;
 use crate::{
     diagnostics::{Diagnostic, Span},
     ir::{
@@ -239,8 +240,8 @@ impl LirQueries {
                 // Keep contextual lambda identities when injected defaults share
                 // source ExprIds. No scan over every body for each lookup.
                 roots.extend(methods);
-                let mut lambdas = HashMap::new();
-                let mut spawned = HashMap::new();
+                let mut lambdas = IdMap::default();
+                let mut spawned = IdMap::default();
                 for (root, event) in roots {
                     collect_callable_sites(index, root, event, &mut lambdas, &mut spawned)?;
                 }
@@ -324,8 +325,8 @@ impl LirQueries {
             lower::lower_foreign_methods(scope, scope_tables, receivers, classes);
         require_complete_facts(&diagnostics)?;
         let mut names = HashMap::new();
-        let mut lambdas = HashMap::new();
-        let mut spawned = HashMap::new();
+        let mut lambdas = IdMap::default();
+        let mut spawned = IdMap::default();
         for receiver in receivers {
             let owner = TypeId::from_source_name(receiver.key);
             for &(body, method) in &receiver.methods {
@@ -473,8 +474,8 @@ fn collect_callable_sites(
     index: &BodyIndex,
     root: BodyId,
     event: AstEvent<'_>,
-    lambdas: &mut HashMap<ExprId, VecDeque<BodyId>>,
-    spawned: &mut HashMap<ExprId, VecDeque<BodyId>>,
+    lambdas: &mut IdMap<ExprId, VecDeque<BodyId>>,
+    spawned: &mut IdMap<ExprId, VecDeque<BodyId>>,
 ) -> Result<()> {
     let mut parents = vec![root];
     for event in AstWalk::new(event) {

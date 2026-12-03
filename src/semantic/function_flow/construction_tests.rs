@@ -20,8 +20,8 @@ fn function_flow_storage_constraint_construction_is_linear() {
         let Item::Function(function) = &program.items[0] else {
             panic!()
         };
-        let mut types = HashMap::new();
-        let mut resolved = HashMap::new();
+        let mut types = IdMap::default();
+        let mut resolved = IdMap::default();
         let mut origins = HashMap::new();
         let mut super_calls = HashMap::new();
         for event in AstWalk::new(AstEvent::Block(&function.body)) {
@@ -54,7 +54,7 @@ fn function_flow_storage_constraint_construction_is_linear() {
         }
         let mut builder = Builder {
             solver: Solver::default(),
-            exprs: HashMap::new(),
+            exprs: Default::default(),
             origins,
             calls: HashMap::new(),
             fields: HashMap::new(),
@@ -125,10 +125,10 @@ fn function_flow_field_binding_construction_is_linear() {
                 }
             })
             .collect();
-        let resolved = HashMap::new();
+        let resolved = IdMap::default();
         let mut builder = Builder {
             solver: Solver::default(),
-            exprs: HashMap::new(),
+            exprs: Default::default(),
             origins: HashMap::new(),
             calls: HashMap::new(),
             fields: HashMap::new(),

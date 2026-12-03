@@ -8,6 +8,7 @@ mod construction_tests;
 mod signature;
 mod solver;
 use crate::diagnostics::Span;
+use crate::id_collections::IdMap;
 use crate::parser::{
     ast::*,
     iter::{AstEvent, AstWalk},
@@ -46,7 +47,7 @@ impl Env {
 }
 struct Builder<'a> {
     solver: Solver,
-    exprs: HashMap<ExprId, usize>,
+    exprs: IdMap<ExprId, usize>,
     origins: HashMap<Span, Option<FunctionId>>,
     calls: HashMap<Span, usize>,
     fields: HashMap<String, usize>,
@@ -55,8 +56,8 @@ struct Builder<'a> {
     open_methods: HashSet<FunctionId>,
     storage_escape: bool,
     forwarded: HashMap<Span, usize>,
-    types: &'a HashMap<ExprId, Type>,
-    resolved: &'a HashMap<ExprId, Option<FunctionId>>,
+    types: &'a IdMap<ExprId, Type>,
+    resolved: &'a IdMap<ExprId, Option<FunctionId>>,
     super_calls: HashMap<Span, FunctionId>,
     escape: usize,
 }
@@ -483,8 +484,8 @@ impl Builder<'_> {
 /// elsewhere change an unchanged caller's targets.
 pub(crate) fn resolve(
     program: &Program,
-    types: &HashMap<ExprId, Type>,
-    calls: &HashMap<ExprId, Option<FunctionId>>,
+    types: &IdMap<ExprId, Type>,
+    calls: &IdMap<ExprId, Option<FunctionId>>,
     inputs: &mut IndirectInputs,
 ) -> bool {
     if inputs.calls.is_empty() {
@@ -492,7 +493,7 @@ pub(crate) fn resolve(
     }
     let mut b = Builder {
         solver: Solver::default(),
-        exprs: HashMap::new(),
+        exprs: Default::default(),
         origins: inputs.values.iter().map(|v| (v.span, v.target)).collect(),
         calls: HashMap::new(),
         fields: HashMap::new(),

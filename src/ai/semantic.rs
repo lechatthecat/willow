@@ -8,6 +8,7 @@ use super::query_result::{
 };
 use super::*;
 use crate::ai::SymbolKind;
+use crate::id_collections::IdMap;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 use serde_json::{Value, json};
@@ -132,12 +133,12 @@ pub struct FlowNode {
     pub loop_header: bool,
 }
 pub(super) struct CaptureContext<'a> {
-    pub types: &'a HashMap<ExprId, Type>,
-    pub calls: &'a HashMap<ExprId, Option<FunctionId>>,
-    pub patterns: &'a HashMap<PatternId, Pattern>,
+    pub types: &'a IdMap<ExprId, Type>,
+    pub calls: &'a IdMap<ExprId, Option<FunctionId>>,
+    pub patterns: &'a IdMap<PatternId, Pattern>,
 }
 impl std::ops::Deref for CaptureContext<'_> {
-    type Target = HashMap<ExprId, Type>;
+    type Target = IdMap<ExprId, Type>;
     fn deref(&self) -> &Self::Target {
         self.types
     }

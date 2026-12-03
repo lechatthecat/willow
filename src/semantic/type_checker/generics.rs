@@ -5,6 +5,7 @@ mod classes;
 
 use super::precheck_journal::{Map, Set};
 use super::*;
+use crate::id_collections::IdMap;
 use crate::parser::ownership::NodeMut;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::symbols::{EnumInfo, FuncInfo, InstantiationType, InterfaceInfo};
@@ -1138,8 +1139,8 @@ pub(crate) struct Instantiation {
 #[derive(Default)]
 pub(crate) struct FreshIds {
     bodies: HashMap<BodyId, BodyId>,
-    expressions: HashMap<ExprId, ExprId>,
-    patterns: HashMap<PatternId, PatternId>,
+    expressions: IdMap<ExprId, ExprId>,
+    patterns: IdMap<PatternId, PatternId>,
 }
 impl FreshIds {
     /// Original id -> fresh id of every renumbered block.
@@ -1147,7 +1148,7 @@ impl FreshIds {
         &self.bodies
     }
     /// Original id -> fresh id of every renumbered expression.
-    pub(crate) fn expressions(&self) -> &HashMap<ExprId, ExprId> {
+    pub(crate) fn expressions(&self) -> &IdMap<ExprId, ExprId> {
         &self.expressions
     }
     fn record_bodies(&self, origins: &mut GeneratedOrigins) {

@@ -16,6 +16,7 @@ pub(crate) mod tuples;
 mod types;
 
 use crate::diagnostics::{Diagnostic, ErrorCode, FixSuggestion, Label, Severity, Span};
+use crate::id_collections::IdMap;
 use crate::lexer::token::{Token, TokenKind};
 use ast::*;
 
@@ -25,7 +26,7 @@ pub struct Parser {
     /// Payload nesting of the pattern being parsed; bounded by
     /// `pattern::MAX_PATTERN_DEPTH` so every pattern walk has a bounded depth.
     pattern_depth: usize,
-    tail_expressions: Option<std::collections::HashMap<ExprId, Option<Span>>>,
+    tail_expressions: Option<IdMap<ExprId, Option<Span>>>,
     /// Parsing one operand of an `if let ... && ...` chain: `&&` ends the
     /// operand instead of combining it. Nested delimiters reset it.
     in_let_chain: bool,

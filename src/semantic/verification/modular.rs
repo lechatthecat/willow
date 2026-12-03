@@ -1,6 +1,7 @@
 //! Session-owned modular summaries. Imported verified bodies are never expanded
 //! into callers; only their proved contracts and contract dependencies are loaded.
 use super::*;
+use crate::id_collections::IdMap;
 use crate::parser::iter::{AstEvent, AstWalk};
 use std::sync::Arc;
 
@@ -84,7 +85,7 @@ impl World {
     pub(super) fn imports(
         &self,
         program: &Program,
-        targets: Option<&HashMap<ExprId, String>>,
+        targets: Option<&IdMap<ExprId, String>>,
     ) -> Vec<Arc<Export>> {
         let local: BTreeSet<_> = program
             .items
@@ -177,7 +178,7 @@ impl World {
         program: &Program,
         previous: &[Diagnostic],
         data_calls: &crate::semantic::intrinsics::BuiltinCalls,
-        targets: &HashMap<ExprId, String>,
+        targets: &IdMap<ExprId, String>,
         writes: &crate::semantic::field_writes::FieldWrites,
         options: &Options,
     ) -> (Vec<Diagnostic>, Verification) {

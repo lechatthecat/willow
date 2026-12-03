@@ -10,6 +10,7 @@
 //! before it is ordered before each of them, and each of them is ordered before
 //! anything taken under it. Nesting two such locks of one type is then a cycle,
 //! while a parent reached before its differently typed child is ordered.
+use crate::id_collections::IdMap;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 use std::collections::{HashMap, HashSet};
 
@@ -237,8 +238,8 @@ impl Graph {
 }
 
 struct Analysis<'a> {
-    types: &'a HashMap<ExprId, Type>,
-    resolved_calls: &'a HashMap<ExprId, Option<FunctionId>>,
+    types: &'a IdMap<ExprId, Type>,
+    resolved_calls: &'a IdMap<ExprId, Option<FunctionId>>,
     /// Declaration identity of a type, independent of import spelling.
     identity: &'a dyn Fn(&str) -> String,
     /// Lock class node to value-type key, for every class with a concrete type.
@@ -561,10 +562,10 @@ fn type_key(
 
 pub(crate) fn collect(
     program: &Program,
-    types: &HashMap<ExprId, Type>,
+    types: &IdMap<ExprId, Type>,
     identity: &dyn Fn(&str) -> String,
     calls: &CallGraph,
-    resolved_calls: &HashMap<ExprId, Option<FunctionId>>,
+    resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
 ) -> Inputs {
     let mut graph = Graph::default();
     let opaque = graph.node(false);
@@ -824,10 +825,10 @@ fn collapse_groups(graph: &mut Graph, groups: &[Vec<usize>]) -> Vec<usize> {
 
 pub(super) fn analyze(
     program: &Program,
-    types: &HashMap<ExprId, Type>,
+    types: &IdMap<ExprId, Type>,
     identity: &dyn Fn(&str) -> String,
     calls: &CallGraph,
-    resolved_calls: &HashMap<ExprId, Option<FunctionId>>,
+    resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
 ) -> Vec<Diagnostic> {
     analyze_all(
         vec![(
@@ -849,10 +850,10 @@ mod tests {
         let calls = super::super::TypeChecker::resolved_effect_graph(&program);
         analyze(
             &program,
-            &HashMap::new(),
+            &IdMap::default(),
             &str::to_owned,
             &calls,
-            &HashMap::new(),
+            &IdMap::default(),
         )
     }
 

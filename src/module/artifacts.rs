@@ -2,6 +2,7 @@
 //! coordinates and syntax identities, but no statements or initializer trees.
 //! Desugaring can therefore compose default signatures without retaining their
 //! bodies; a copied default shell refers to the same immutable body artifact.
+use crate::id_collections::IdMap;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -75,7 +76,7 @@ pub(crate) struct UnitArtifacts {
     blocks: HashMap<BodyId, usize>,
     /// Keyed by expression: a parsed initializer and its expanded copy share
     /// one body identity, so the body cannot tell their syntax apart.
-    initializers: HashMap<crate::parser::ast::ExprId, usize>,
+    initializers: IdMap<crate::parser::ast::ExprId, usize>,
     /// Field writes of each offloaded body or initializer, recorded while its
     /// syntax is still resident.
     field_writes: HashMap<BodyId, HashSet<RawFieldWrite>>,
@@ -88,14 +89,14 @@ pub(crate) struct UnitArtifacts {
     pub(crate) parsed: ParsedRecords,
     pub(crate) expanded: HashMap<FileId, usize>,
     reconciled_bodies: HashMap<BodyId, BodyId>,
-    reconciled_initializers: HashMap<crate::parser::ast::ExprId, crate::parser::ast::ExprId>,
+    reconciled_initializers: IdMap<crate::parser::ast::ExprId, crate::parser::ast::ExprId>,
     pub(crate) previous_expanded: Option<(Rc<ArtifactStore>, HashMap<FileId, usize>)>,
     pub(crate) previous_parsed: Option<(Rc<ArtifactStore>, ParsedRecords)>,
     pub(crate) correspondence: crate::compiler_db::syntax::Correspondence,
     pub(crate) syntax_queries: Option<Rc<RefCell<crate::compiler_db::incremental::SyntaxQueries>>>,
     pub(crate) previous_modules: Vec<(super::UnitId, PathBuf)>,
     pub(crate) syntax_owners: HashMap<BodyId, (FileId, String)>,
-    pub(crate) initializer_owners: HashMap<crate::parser::ast::ExprId, (FileId, String)>,
+    pub(crate) initializer_owners: IdMap<crate::parser::ast::ExprId, (FileId, String)>,
 }
 
 /// Shared session pack. Query handles can retain it independently of declaration
@@ -367,7 +368,7 @@ impl UnitArtifacts {
                         store: Rc::new(store),
                         metrics: Rc::default(),
                         blocks: HashMap::new(),
-                        initializers: HashMap::new(),
+                        initializers: Default::default(),
                         field_writes: HashMap::new(),
                         callable_stores: HashMap::new(),
                         sources: HashMap::new(),
@@ -376,7 +377,7 @@ impl UnitArtifacts {
                         parsed: HashMap::new(),
                         expanded: HashMap::new(),
                         reconciled_bodies: HashMap::new(),
-                        reconciled_initializers: HashMap::new(),
+                        reconciled_initializers: Default::default(),
                         previous_expanded: None,
                         previous_parsed: None,
                         correspondence: Default::default(),

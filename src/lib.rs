@@ -15,6 +15,7 @@ mod diagnostic_settings;
 pub mod diagnostics;
 pub mod errors;
 mod hex;
+pub mod id_collections;
 pub mod interpolate;
 pub mod ir;
 pub mod lexer;

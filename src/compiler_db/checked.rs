@@ -1,3 +1,4 @@
+use crate::id_collections::IdMap;
 use crate::semantic::async_borrows::ReferenceArgMode;
 use crate::{
     diagnostics::Diagnostic,
@@ -11,22 +12,22 @@ use std::collections::HashMap;
 /// state crosses the frontend/backend boundary.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct CheckedUnit {
-    pub analysis_calls: HashMap<ExprId, Option<crate::semantic::ids::FunctionId>>,
+    pub analysis_calls: IdMap<ExprId, Option<crate::semantic::ids::FunctionId>>,
     pub(crate) bodies: Vec<BodyId>,
     /// Injected default copies checked with their interface, not here.
     pub(crate) reused_bodies: Vec<BodyId>,
     pub diagnostics: Vec<Diagnostic>,
     pub symbols: SymbolTable,
-    pub expr_types: HashMap<ExprId, Type>,
-    pub reference_arg_modes: HashMap<ExprId, ReferenceArgMode>,
-    pub enum_variant_resolutions: HashMap<ExprId, String>,
-    pub pattern_resolutions: HashMap<PatternId, Pattern>,
+    pub expr_types: IdMap<ExprId, Type>,
+    pub reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
+    pub enum_variant_resolutions: IdMap<ExprId, String>,
+    pub pattern_resolutions: IdMap<PatternId, Pattern>,
     pub arm_leaves: HashMap<BodyId, bool>,
     #[serde(with = "super::map_entries")]
     pub normalized_types: HashMap<Type, Type>,
-    pub static_call_classes: HashMap<ExprId, crate::semantic::ids::TypeId>,
+    pub static_call_classes: IdMap<ExprId, crate::semantic::ids::TypeId>,
     pub builtin_calls: crate::semantic::intrinsics::BuiltinCalls,
-    pub lambda_captures: HashMap<ExprId, Vec<LambdaCapture>>,
+    pub lambda_captures: IdMap<ExprId, Vec<LambdaCapture>>,
 }
 
 impl From<TypeChecker> for CheckedUnit {
@@ -92,20 +93,20 @@ impl CheckedDeclarations {
 
     pub fn into_unit(self) -> CheckedUnit {
         CheckedUnit {
-            analysis_calls: HashMap::new(),
+            analysis_calls: Default::default(),
             bodies: Vec::new(),
             reused_bodies: Vec::new(),
             diagnostics: Vec::new(),
             symbols: self.symbols,
             normalized_types: self.normalized_types,
-            expr_types: HashMap::new(),
-            reference_arg_modes: HashMap::new(),
-            enum_variant_resolutions: HashMap::new(),
-            pattern_resolutions: HashMap::new(),
+            expr_types: Default::default(),
+            reference_arg_modes: Default::default(),
+            enum_variant_resolutions: Default::default(),
+            pattern_resolutions: Default::default(),
             arm_leaves: HashMap::new(),
-            static_call_classes: HashMap::new(),
+            static_call_classes: Default::default(),
             builtin_calls: Default::default(),
-            lambda_captures: HashMap::new(),
+            lambda_captures: Default::default(),
         }
     }
 }

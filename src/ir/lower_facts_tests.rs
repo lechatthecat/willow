@@ -13,6 +13,14 @@ fn checked(source: &str) -> (Program, TypeChecker) {
 
 #[test]
 fn semantic_facts_twenty_perspectives() {
+    fn reorder<K: Ord + std::hash::Hash, V>(map: &mut crate::id_collections::IdMap<K, V>) {
+        let mut entries: Vec<_> = map.drain().collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        // Change both insertion order and bucket layout. Correct output must
+        // follow syntax, not the iteration order of the fact tables.
+        map.reserve(entries.len() * 4);
+        map.extend(entries);
+    }
     let cases = [
         "fn f() -> i64 { return 1; }",
         "fn f() -> f64 { return 1.5; }",
@@ -38,10 +46,21 @@ fn semantic_facts_twenty_perspectives() {
         "class C { pub static fn value() -> i64 { return 1; } } fn f() -> i64 { return C::value(); }",
     ];
     for source in cases {
-        let (program, checker) = checked(source);
-        let (_, errors) = lower_program_with(&program, &SemanticFacts::from_checker(&checker));
+        let (program, mut checker) = checked(source);
+        let (hir, errors) = lower_program_with(&program, &SemanticFacts::from_checker(&checker));
         assert!(errors.is_empty(), "{source}: {errors:?}");
-        let empty = HashMap::new();
+        let expected = crate::ir::dump::format_program(&hir);
+        reorder(&mut checker.expr_types);
+        reorder(&mut checker.analysis_calls);
+        reorder(&mut checker.reference_arg_modes);
+        reorder(&mut checker.enum_variant_resolutions);
+        reorder(&mut checker.pattern_resolutions);
+        reorder(&mut checker.static_call_classes);
+        reorder(&mut checker.lambda_captures);
+        let (hir, errors) = lower_program_with(&program, &SemanticFacts::from_checker(&checker));
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        assert_eq!(crate::ir::dump::format_program(&hir), expected, "{source}");
+        let empty = crate::id_collections::IdMap::default();
         let mut facts = SemanticFacts::from_checker(&checker);
         facts.expr_types = &empty;
         let (_, errors) = lower_program_with(&program, &facts);

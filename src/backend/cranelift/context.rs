@@ -1,5 +1,6 @@
 //! Construction is the lifetime boundary for unit-local codegen state.
 use super::*;
+use crate::id_collections::IdMap;
 impl Codegen {
     pub(crate) fn declaration_context(&mut self) -> UnitCodegenContext<'_> {
         assert!(
@@ -125,7 +126,7 @@ impl<'a> UnitCodegenContext<'a> {
 /// Standalone callers supply all transient state explicitly for one unit.
 #[derive(Default)]
 pub struct StandaloneUnitInput {
-    pub expr_types: HashMap<ExprId, Type>,
+    pub expr_types: IdMap<ExprId, Type>,
     pub lir: Option<crate::ir::lowered::LirProgram>,
 }
 
@@ -294,7 +295,7 @@ pub(crate) struct CheckedUnitInput<'a> {
     pub unit: crate::module::UnitId,
 }
 impl UnitCodegenContext<'_> {
-    fn checked_expr_types(&self) -> HashMap<ExprId, Type> {
+    fn checked_expr_types(&self) -> IdMap<ExprId, Type> {
         self.checked
             .as_ref()
             .expect("checked declaration input")

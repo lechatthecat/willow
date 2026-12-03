@@ -1,5 +1,6 @@
 //! Declaration and emission of lifted callable bodies.
 use super::*;
+use crate::id_collections::IdMap;
 
 impl UnitCodegenContext<'_> {
     /// Declare the signature for a lambda private function.
@@ -7,7 +8,7 @@ impl UnitCodegenContext<'_> {
         &mut self,
         name: &str,
         l: &LambdaExpr,
-        expr_types: &HashMap<ExprId, Type>,
+        expr_types: &IdMap<ExprId, Type>,
         effect_body: Option<BodyId>,
     ) -> Result<()> {
         // LIR normalizes imported type spellings to their declaration identities.
@@ -159,7 +160,7 @@ impl UnitCodegenContext<'_> {
     /// The checker's callable type for a lambda expression, if it recorded one.
     fn lambda_value_type<'a>(
         l: &LambdaExpr,
-        expr_types: &'a HashMap<ExprId, Type>,
+        expr_types: &'a IdMap<ExprId, Type>,
     ) -> Option<&'a Type> {
         match expr_types.get(&l.id) {
             Some(ty @ (Type::Fn(..) | Type::Closure(..))) => Some(ty),

@@ -2,6 +2,7 @@
 //! Imported facts use semantic names; linker spelling belongs to the backend.
 
 mod delta;
+use crate::id_collections::IdMap;
 use delta::*;
 
 use super::{incremental::SourceOwner, query::QueryTable};
@@ -1286,7 +1287,7 @@ fn default_external(target: &FunctionId) -> RuntimeEffects {
 pub(crate) fn solve_unit<N: std::fmt::Display>(
     program: &Program,
     graph: &CallGraph,
-    types: &HashMap<ExprId, Type<N>>,
+    types: &IdMap<ExprId, Type<N>>,
     origins: Option<(&super::ids::BodyIndex, &EffectQueries)>,
     callables: &HashSet<FunctionId>,
     direct: &HashMap<FunctionId, DirectLockEffects>,
@@ -1659,7 +1660,7 @@ impl<'a> ColdUnitSolve<'a> {
     fn scan_bodies<N: std::fmt::Display>(
         &mut self,
         mut pending: Vec<(FunctionId, BodyId, &Block)>,
-        types: &HashMap<ExprId, Type<N>>,
+        types: &IdMap<ExprId, Type<N>>,
         contract_spans: &HashMap<BodyId, ContractRuntimeEffects>,
         reused: &HashSet<BodyId>,
     ) -> usize {
@@ -1789,7 +1790,7 @@ impl<'a> ColdUnitSolve<'a> {
         id: FunctionId,
         body_id: BodyId,
         body: &Block,
-        types: &HashMap<ExprId, Type<N>>,
+        types: &IdMap<ExprId, Type<N>>,
         contract_span: Option<ContractRuntimeEffects>,
     ) {
         let (origins, index, overflow_checks) = (self.origins, self.index, self.overflow_checks);
@@ -2234,7 +2235,7 @@ fn scan_direct_effects<N: std::fmt::Display>(
     id: FunctionId,
     body_id: BodyId,
     body: &Block,
-    types: &HashMap<ExprId, Type<N>>,
+    types: &IdMap<ExprId, Type<N>>,
     index: Option<&super::ids::BodyIndex>,
     overflow_checks: OverflowChecks,
 ) -> Vec<DirectBodyEffects> {
@@ -2408,7 +2409,7 @@ fn source_callable(index: &super::ids::BodyIndex, body: BodyId) -> FunctionId {
 pub(crate) fn analyze(
     program: &Program,
     lambdas: &[(FunctionId, &LambdaExpr)],
-    expr_types: &HashMap<ExprId, Type<TypeId>>,
+    expr_types: &IdMap<ExprId, Type<TypeId>>,
     external: impl Fn(&FunctionId) -> RuntimeEffects,
 ) -> HashMap<FunctionId, bool> {
     let graph = crate::semantic::TypeChecker::resolved_effect_graph(program);
@@ -2447,7 +2448,7 @@ struct HazardVisitor<'a, N> {
     checked_panics: bool,
     checked_span: Option<crate::diagnostics::Span>,
     panic_span: Option<crate::diagnostics::Span>,
-    expr_types: &'a HashMap<ExprId, Type<N>>,
+    expr_types: &'a IdMap<ExprId, Type<N>>,
     overflow_checks: OverflowChecks,
 }
 
@@ -2966,7 +2967,7 @@ fn quantified_runtime_effect_inventory() {
                 FunctionId::free(&f.name),
                 f.body.id,
                 &f.body,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 true.into(),
             ),

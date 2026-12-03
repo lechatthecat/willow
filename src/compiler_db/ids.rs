@@ -1,3 +1,4 @@
+use crate::id_collections::IdMap;
 use std::collections::HashMap;
 
 pub use crate::parser::ast::BodyId;
@@ -211,8 +212,8 @@ pub struct BodyIndex {
     symbol_modules: HashMap<UnitId, crate::semantic::ids::SymbolModule>,
     #[serde(with = "crate::compiler_db::map_entries")]
     bodies: HashMap<(UnitId, BodyOwner), BodyId>,
-    lambdas: HashMap<ExprId, BodyId>,
-    static_ids: HashMap<ExprId, StaticId>,
+    lambdas: IdMap<ExprId, BodyId>,
+    static_ids: IdMap<ExprId, StaticId>,
     origins: HashMap<BodyId, BodyId>,
     children: HashMap<BodyId, Vec<BodyId>>,
     #[serde(skip)]

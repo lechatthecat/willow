@@ -1,4 +1,5 @@
 use super::*;
+use crate::id_collections::{IdMap, IdSet};
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 
 /// Recovery can reuse an expression's type even when the expression reported
@@ -20,17 +21,17 @@ pub(super) type DeclaredTypeParams = indexmap::IndexSet<String, crate::counted_h
 /// keeps this same lexical/inference state until independent lambda inputs exist.
 /// Immutable declarations and unit orchestration are deliberately absent.
 pub(super) struct BodyState {
-    pub(super) native_captures: HashMap<ExprId, Vec<String>>,
+    pub(super) native_captures: IdMap<ExprId, Vec<String>>,
     /// Direct child capture inputs for the enclosing ownership walk. Child
     /// output tables stay in their own artifacts; no descendant tables are
     /// copied into ancestors. This projection is discarded with the root body.
-    pub(super) ownership_captures: HashMap<ExprId, Vec<(String, Type)>>,
+    pub(super) ownership_captures: IdMap<ExprId, Vec<(String, Type)>>,
     /// One causal witness per expression/binding, shared across alias chains.
     /// Diagnostic-only: callable kinds remain the authority for sharing.
     pub(super) callable_causes: HashMap<Span, std::rc::Rc<Label>>,
     pub(super) capture_bindings: super::callable_capture::CaptureBindings,
     pub(super) capture_flow: super::capture_flow::Inputs,
-    pub(super) capture_syntax: HashMap<ExprId, super::check_lambda_match::CaptureSyntax>,
+    pub(super) capture_syntax: IdMap<ExprId, super::check_lambda_match::CaptureSyntax>,
     pub(super) failed_checks: HashSet<FailedCheck>,
     /// Nesting depth of enclosing loops; `break`/`continue` outside a loop is
     /// E0904. Reset to 0 inside a lambda body (a loop outside the lambda is
@@ -46,16 +47,16 @@ pub(super) struct BodyState {
     /// capability cannot cross a function boundary.
     pub(crate) lexical_block_depth: u32,
     /// Capture arguments awaiting the body-local exclusive-loan proof.
-    pub(super) task_loan_args: HashSet<ExprId>,
+    pub(super) task_loan_args: IdSet<ExprId>,
     /// Calls to `@sending` functions: their results are fresh owned values.
-    pub(super) sending_results: HashSet<ExprId>,
+    pub(super) sending_results: IdSet<ExprId>,
     /// Arguments bound to `@sending` parameters: each call transfers them.
-    pub(super) sending_args: HashSet<ExprId>,
+    pub(super) sending_args: IdSet<ExprId>,
     /// The function body whose returns must be fresh (`@sending fn`) and the
     /// `@sending` parameters it owns.
     pub(super) sending_body: Option<(BodyId, bool, Vec<String>)>,
     /// Coverage facts reused by source retention, scoped to the current body.
-    pub(super) exhaustive_matches: std::collections::HashSet<ExprId>,
+    pub(super) exhaustive_matches: IdSet<ExprId>,
     /// The type parameters of the generic declaration whose written types are
     /// being normalized or validated (`T` inside `enum Wrap<T>` or `interface Conv<T>`).
     /// A bare `T` there names a parameter, not a missing type, so
@@ -64,16 +65,16 @@ pub(super) struct BodyState {
     pub(super) declared_type_params: DeclaredTypeParams,
     /// Empty array bindings awaiting a concrete same-body use.
     pub(super) inferred_arrays: HashMap<Span, super::empty_arrays::PendingArray>,
-    pub(super) inferred_array_values: HashMap<ExprId, super::empty_arrays::PendingArrayValue>,
+    pub(super) inferred_array_values: IdMap<ExprId, super::empty_arrays::PendingArrayValue>,
     /// Push calls whose argument was already checked to infer the receiver.
-    pub(super) inferred_array_calls: HashSet<ExprId>,
+    pub(super) inferred_array_calls: IdSet<ExprId>,
     /// Element-independent calls awaiting their concrete source specialization.
-    pub(super) pending_array_methods: HashSet<ExprId>,
+    pub(super) pending_array_methods: IdSet<ExprId>,
     /// Unannotated map constructors and uses awaiting their first insertion.
     pub(super) inferred_maps: HashMap<Span, Vec<ExprId>>,
     /// Every use recorded in `inferred_maps`, for the lambda boundary: a use
     /// typed before its map is resolved holds a placeholder.
-    pub(super) pending_map_uses: HashSet<ExprId>,
+    pub(super) pending_map_uses: IdSet<ExprId>,
     /// Assignment statements already reported as writes to a capture. The lambda body is
     /// checked again afterwards, where
     /// the target still resolves to the enclosing function's immutable local;
@@ -95,13 +96,13 @@ pub(super) struct BodyState {
     pub(super) self_interface: Option<Type>,
     /// Calls written with `spawn`: only their arguments cross a task
     /// boundary. Unallocated in a body without `spawn`.
-    pub(super) spawned_calls: HashSet<ExprId>,
+    pub(super) spawned_calls: IdSet<ExprId>,
     /// Spawn arguments already checked against a resolved parameter contract.
     /// The common expression tail checks all remaining specialized call paths.
-    pub(super) checked_spawn_captures: HashSet<ExprId>,
+    pub(super) checked_spawn_captures: IdSet<ExprId>,
     /// The statically resolved targets of each call in this body, for the
     /// ownership walk's argument-retention facts. Empty when unknown.
-    pub(super) call_targets: HashMap<ExprId, Vec<FunctionId>>,
+    pub(super) call_targets: IdMap<ExprId, Vec<FunctionId>>,
     /// Set while checking a `static fn` body — `self` is unavailable there
     /// (static member support §9.2 → E0831).
     pub(super) in_static_method: bool,
@@ -127,25 +128,25 @@ impl Default for BodyState {
             callable_causes: HashMap::new(),
             capture_bindings: Default::default(),
             capture_flow: Default::default(),
-            capture_syntax: HashMap::new(),
+            capture_syntax: Default::default(),
             failed_checks: HashSet::new(),
             loop_depth: 0,
             lock_depth: 0,
             lexical_block_depth: 0,
-            task_loan_args: HashSet::new(),
-            native_captures: HashMap::new(),
-            ownership_captures: HashMap::new(),
-            sending_results: HashSet::new(),
-            sending_args: HashSet::new(),
+            task_loan_args: Default::default(),
+            native_captures: Default::default(),
+            ownership_captures: Default::default(),
+            sending_results: Default::default(),
+            sending_args: Default::default(),
             sending_body: None,
-            exhaustive_matches: std::collections::HashSet::new(),
+            exhaustive_matches: Default::default(),
             declared_type_params: Default::default(),
             inferred_arrays: HashMap::new(),
-            inferred_array_values: HashMap::new(),
-            inferred_array_calls: HashSet::new(),
-            pending_array_methods: HashSet::new(),
+            inferred_array_values: Default::default(),
+            inferred_array_calls: Default::default(),
+            pending_array_methods: Default::default(),
             inferred_maps: HashMap::new(),
-            pending_map_uses: HashSet::new(),
+            pending_map_uses: Default::default(),
             capture_writes: HashSet::new(),
             current_capture_declarations: HashSet::new(),
             current_return_type: Type::Void,
@@ -153,9 +154,9 @@ impl Default for BodyState {
             lambda_holes_deferred: false,
             current_class: None,
             self_interface: None,
-            spawned_calls: HashSet::new(),
-            checked_spawn_captures: HashSet::new(),
-            call_targets: HashMap::new(),
+            spawned_calls: Default::default(),
+            checked_spawn_captures: Default::default(),
+            call_targets: Default::default(),
             in_static_method: false,
             in_static_initializer: false,
             in_constructor: false,
@@ -195,20 +196,20 @@ pub(super) struct BodyOutputs {
     static_sync: HashMap<(TypeId, Span), bool>,
     static_markers: super::send_sync::MarkerCache,
     errors: Vec<Diagnostic>,
-    expr_types: HashMap<ExprId, Type>,
-    reference_arg_modes: HashMap<ExprId, ReferenceArgMode>,
-    enum_variant_resolutions: HashMap<ExprId, String>,
-    pattern_resolutions: HashMap<PatternId, Pattern>,
+    expr_types: IdMap<ExprId, Type>,
+    reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
+    enum_variant_resolutions: IdMap<ExprId, String>,
+    pattern_resolutions: IdMap<PatternId, Pattern>,
     arm_leaves: HashMap<BodyId, bool>,
     normalized_types: HashMap<Type, Type>,
-    static_call_classes: HashMap<ExprId, crate::semantic::ids::TypeId>,
+    static_call_classes: IdMap<ExprId, crate::semantic::ids::TypeId>,
     builtin_calls: crate::semantic::intrinsics::BuiltinCalls,
-    lambda_captures: HashMap<ExprId, Vec<LambdaCapture>>,
+    lambda_captures: IdMap<ExprId, Vec<LambdaCapture>>,
     lock_edges: HashMap<FunctionId, HashSet<FunctionId>>,
     resolved_calls: HashMap<FunctionId, crate::semantic::call_graph::CallSites>,
     static_reads: HashMap<FunctionId, HashSet<FunctionId>>,
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
-    analysis_calls: HashMap<ExprId, Option<FunctionId>>,
+    analysis_calls: IdMap<ExprId, Option<FunctionId>>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
     loan_retention: HashMap<FunctionId, crate::compiler_db::effects::LoanRetention>,
@@ -227,16 +228,16 @@ pub(super) struct BodyOutputs {
 pub(crate) struct TypedBody {
     id: BodyId,
     diagnostics: Vec<Diagnostic>,
-    expr_types: HashMap<ExprId, Type>,
-    reference_arg_modes: HashMap<ExprId, ReferenceArgMode>,
-    enum_variant_resolutions: HashMap<ExprId, String>,
-    pattern_resolutions: HashMap<PatternId, Pattern>,
+    expr_types: IdMap<ExprId, Type>,
+    reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
+    enum_variant_resolutions: IdMap<ExprId, String>,
+    pattern_resolutions: IdMap<PatternId, Pattern>,
     arm_leaves: HashMap<BodyId, bool>,
     #[serde(with = "crate::compiler_db::map_entries")]
     normalized_types: HashMap<Type, Type>,
-    static_call_classes: HashMap<ExprId, crate::semantic::ids::TypeId>,
+    static_call_classes: IdMap<ExprId, crate::semantic::ids::TypeId>,
     builtin_calls: crate::semantic::intrinsics::BuiltinCalls,
-    lambda_captures: HashMap<ExprId, Vec<LambdaCapture>>,
+    lambda_captures: IdMap<ExprId, Vec<LambdaCapture>>,
     #[serde(with = "crate::compiler_db::map_entries")]
     lock_edges: HashMap<FunctionId, HashSet<FunctionId>>,
     #[serde(with = "crate::compiler_db::map_entries")]
@@ -244,7 +245,7 @@ pub(crate) struct TypedBody {
     #[serde(with = "crate::compiler_db::map_entries")]
     static_reads: HashMap<FunctionId, HashSet<FunctionId>>,
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
-    analysis_calls: HashMap<ExprId, Option<FunctionId>>,
+    analysis_calls: IdMap<ExprId, Option<FunctionId>>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
     #[serde(with = "crate::compiler_db::map_entries")]
@@ -314,9 +315,9 @@ impl TypedBody {
 
     pub(crate) fn snapshot_tables(
         self,
-        types: &mut HashMap<ExprId, Type>,
-        calls: &mut HashMap<ExprId, Option<FunctionId>>,
-        patterns: &mut HashMap<PatternId, Pattern>,
+        types: &mut IdMap<ExprId, Type>,
+        calls: &mut IdMap<ExprId, Option<FunctionId>>,
+        patterns: &mut IdMap<PatternId, Pattern>,
     ) {
         types.extend(self.expr_types);
         calls.extend(self.analysis_calls);
@@ -804,9 +805,9 @@ mod tests {
         ))
     }
 
-    fn assert_map_eq<K: Eq + Hash + Debug, V: serde::Serialize>(
-        actual: &HashMap<K, V>,
-        expected: &HashMap<K, V>,
+    fn assert_map_eq<K: Eq + Hash + Debug, V: serde::Serialize, S: std::hash::BuildHasher>(
+        actual: &HashMap<K, V, S>,
+        expected: &HashMap<K, V, S>,
         name: &str,
     ) {
         assert_eq!(actual.len(), expected.len(), "{name} length");
@@ -1168,7 +1169,7 @@ mod tests {
         assert_eq!(mutable.len(), 2);
         assert_eq!(mutable[0].declaration_span, mutable[1].declaration_span);
         let encoded = serde_json::to_string(&checker.lambda_captures).unwrap();
-        let decoded: HashMap<ExprId, Vec<LambdaCapture>> = serde_json::from_str(&encoded).unwrap();
+        let decoded: IdMap<ExprId, Vec<LambdaCapture>> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, checker.lambda_captures);
     }
 

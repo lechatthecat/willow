@@ -1,3 +1,4 @@
+use crate::id_collections::{IdMap, IdSet};
 use crate::ir::ir_variants;
 use crate::qualified_name::QualifiedName;
 use anyhow::Result;
@@ -242,13 +243,13 @@ pub struct UnitCodegenContext<'a> {
     module_init_plan: Storage<'a, ModuleInitPlan>,
     visible_modules: HashSet<String>,
     builtin_module_aliases: HashMap<String, String>,
-    lambda_names: HashMap<ExprId, FunctionId>,
+    lambda_names: IdMap<ExprId, FunctionId>,
     generated_lambda_names: HashMap<BodyId, Vec<(ExprId, FunctionId)>>,
     generated_lir: HashMap<FunctionId, (crate::module::UnitId, BodyId, ExprId)>,
     /// The lambda expressions among `lambda_names` whose lifted body is a
     /// safepoint-free leaf, so it can neither raise nor reach a GC point. Their closures tag
     /// the code word.
-    leaf_lambdas: HashSet<ExprId>,
+    leaf_lambdas: IdSet<ExprId>,
     indirect_leaves: indirect_leaf::Candidates,
     effect_queries: Option<(
         std::rc::Rc<crate::compiler_db::effects::EffectQueries>,
@@ -257,7 +258,7 @@ pub struct UnitCodegenContext<'a> {
     source_file: String,
     dispatch_cache: std::cell::RefCell<emit_interface::DispatchCache>,
     lir_functions: HashMap<FunctionId, crate::ir::lowered::LirFunction>,
-    lir_lambdas: HashMap<ExprId, crate::ir::lowered::LirFunction>,
+    lir_lambdas: IdMap<ExprId, crate::ir::lowered::LirFunction>,
 }
 
 /// Whether `symbol` belongs to the runtime or to the compiler rather than to
@@ -1476,8 +1477,8 @@ struct FuncGen<'a, 'b> {
     /// Local alias -> canonical builtin schema module, for the file being
     /// compiled. Only the LIR path reads it.
     builtin_module_aliases: &'a HashMap<String, String>,
-    lambda_names: &'a HashMap<ExprId, FunctionId>,
-    leaf_lambdas: &'a HashSet<ExprId>,
+    lambda_names: &'a IdMap<ExprId, FunctionId>,
+    leaf_lambdas: &'a IdSet<ExprId>,
     cooperative_leaves: &'a HashSet<FunctionId>,
     indirect_leaves: &'a indirect_leaf::Candidates,
     string_literals: &'a HashMap<String, StringLiteralData>,

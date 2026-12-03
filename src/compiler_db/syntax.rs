@@ -1,5 +1,6 @@
 //! Revision syntax correspondence. The artifact representation is flat for
 //! executable syntax, so these passes do not recurse with expression depth.
+use crate::id_collections::IdSet;
 use crate::{
     diagnostics::Span,
     parser::ast::{BodyId, Expr, ExprId, Program},
@@ -19,7 +20,7 @@ struct TokenBoundaries {
 pub(crate) struct Correspondence {
     pub spans: HashMap<Span, Span>,
     pub unchanged: HashSet<BodyId>,
-    pub unchanged_initializers: HashSet<ExprId>,
+    pub unchanged_initializers: IdSet<ExprId>,
     token_ranges: Vec<(Span, Span)>,
     token_boundaries: TokenBoundaries,
 }

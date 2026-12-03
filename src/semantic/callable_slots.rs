@@ -27,6 +27,7 @@
 //! plus one per distinct by-name target/source, one edge per store, and one
 //! worklist pass — linear in declarations + stores.
 
+use crate::id_collections::IdMap;
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::{FileId, Span};
@@ -180,7 +181,7 @@ struct Collector<'a> {
     /// makes it task-local (`usize::MAX`: none yet).
     lambdas: Vec<(ExprId, usize)>,
     /// Closed lambdas: whether each is task-local.
-    lambda_task_local: HashMap<ExprId, bool>,
+    lambda_task_local: IdMap<ExprId, bool>,
     lets: Vec<PendingLet<'a>>,
     stores: HashSet<RawStore>,
 }
@@ -204,7 +205,7 @@ impl<'a> BodyRef<'a> {
             bindings: Scopes::with_frame([]),
             scope_kinds: Vec::new(),
             lambdas: Vec::new(),
-            lambda_task_local: HashMap::new(),
+            lambda_task_local: Default::default(),
             lets: Vec::new(),
             stores: HashSet::new(),
         };

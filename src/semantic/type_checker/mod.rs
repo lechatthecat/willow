@@ -4,6 +4,7 @@ mod contracts_tests;
 #[cfg(test)]
 mod core_models;
 mod effect_contracts;
+use crate::id_collections::IdMap;
 pub use effect_contracts::{PanicBasis, PanicEvidence, PanicStatus, RuntimeChecks};
 pub(crate) mod lock_order;
 pub(crate) mod purity;
@@ -216,12 +217,12 @@ pub struct TypeChecker {
     /// expected-enum position) to the enum it resolved to. The backend consults
     /// this to lower such a `Call` as a variant allocation instead of a function
     /// call. The variant name is the call's callee.
-    pub enum_variant_resolutions: HashMap<ExprId, String>,
+    pub enum_variant_resolutions: IdMap<ExprId, String>,
     /// Maps an unqualified match pattern's ID (`Ok(v)` / `Closed`, which parse as
     /// `ClassDowncast` / `Binding`) to the enum-variant pattern it was
     /// reinterpreted as when the scrutinee is an enum. The backend consults this
     /// to lower the arm as a variant match.
-    pub pattern_resolutions: HashMap<PatternId, Pattern>,
+    pub pattern_resolutions: IdMap<PatternId, Pattern>,
     /// Syntax-only arm-exit facts; transported with body outputs for HIR reuse.
     pub arm_leaves: HashMap<BodyId, bool>,
     /// The resolved type of every checked expression, keyed by its node ID. The
@@ -229,11 +230,11 @@ pub struct TypeChecker {
     /// re-derive types from the AST (typed HIR lowering checker pivot). A node ID is
     /// syntax identity rather than a source coordinate, so a pass that rebuilds
     /// a node cannot silently inherit its neighbour's type.
-    pub expr_types: HashMap<ExprId, Type>,
+    pub expr_types: IdMap<ExprId, Type>,
     // One-shot argument results used to infer a source Array static call.
-    prechecked_array_args: HashMap<ExprId, Type>,
+    prechecked_array_args: IdMap<ExprId, Type>,
     /// Reference modes and async retention of resolved calls, keyed by argument identity.
-    pub reference_arg_modes: HashMap<ExprId, ReferenceArgMode>,
+    pub reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
     /// What every type ANNOTATION the checker normalized became: the written
     /// spelling (`Arr<i64>`, `std::result::Result<i64, String>`, a module's own
     /// `Level`) mapped to the type the rest of the compiler uses for it. HIR lowering takes
@@ -249,13 +250,13 @@ pub struct TypeChecker {
     signature_reads: Option<HashMap<crate::compiler_db::checks::CheckInput, serde_json::Value>>,
     /// Resolved class/module identity for every static call and field, including
     /// unchanged spellings. Interned identities avoid per-site name allocation.
-    pub static_call_classes: HashMap<ExprId, crate::semantic::ids::TypeId>,
+    pub static_call_classes: IdMap<ExprId, crate::semantic::ids::TypeId>,
     pub builtin_calls: crate::semantic::intrinsics::BuiltinCalls,
     /// What each lambda captures from its enclosing function, keyed by the
     /// lambda expression's ID and ordered as the closure environment lays the
     /// slots out. An empty vector denotes a non-capturing
     /// lambda; an absent entry is a missing required fact at lowering.
-    pub lambda_captures: HashMap<ExprId, Vec<LambdaCapture>>,
+    pub lambda_captures: IdMap<ExprId, Vec<LambdaCapture>>,
     /// Canonical names of every class already labelled by an E0426 class
     /// `extends` cycle diagnostic. Each member of a cycle discovers the same
     /// cycle from its own declaration; the first one in declaration order
@@ -272,7 +273,7 @@ pub struct TypeChecker {
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
     static_sync: HashMap<(TypeId, Span), bool>,
     static_markers: send_sync::MarkerCache,
-    pub(crate) analysis_calls: HashMap<ExprId, Option<FunctionId>>,
+    pub(crate) analysis_calls: IdMap<ExprId, Option<FunctionId>>,
     /// Constructor bodies whose call-agnostic flow reported a missing field;
     /// `finish_effect_analysis` decides their E0842 with panic facts.
     pending_constructor_flow: Vec<crate::parser::ast::BodyId>,
@@ -445,21 +446,21 @@ impl TypeChecker {
             local: body::BodyState::default(),
             errors: Vec::new(),
             error_generation: 0,
-            enum_variant_resolutions: HashMap::new(),
-            pattern_resolutions: HashMap::new(),
+            enum_variant_resolutions: Default::default(),
+            pattern_resolutions: Default::default(),
             arm_leaves: HashMap::new(),
-            expr_types: HashMap::new(),
-            prechecked_array_args: HashMap::new(),
-            reference_arg_modes: HashMap::new(),
+            expr_types: Default::default(),
+            prechecked_array_args: Default::default(),
+            reference_arg_modes: Default::default(),
             normalized_types: HashMap::new(),
             signature_reads: None,
             signature_qualified: HashSet::new(),
             signature_array_before: None,
             signature_normalized: HashMap::new(),
             signature_values: Default::default(),
-            static_call_classes: HashMap::new(),
+            static_call_classes: Default::default(),
             builtin_calls: Default::default(),
-            lambda_captures: HashMap::new(),
+            lambda_captures: Default::default(),
             reported_class_cycles: ObservedSet::new("resolution.reported_class_cycles"),
             invalid_type_names: std::rc::Rc::new(std::cell::RefCell::new(ObservedSet::new(
                 "resolution.invalid_type_names",
@@ -476,7 +477,7 @@ impl TypeChecker {
             unsafe_static_accesses: Vec::new(),
             static_sync: HashMap::new(),
             static_markers: Default::default(),
-            analysis_calls: HashMap::new(),
+            analysis_calls: Default::default(),
             pending_constructor_flow: Vec::new(),
             analysis_symbols: Default::default(),
             member_uses: HashMap::new(),

@@ -2,6 +2,7 @@
 //! Resolved joins and locally tracked TaskScope joins discharge captured loans.
 //! Shared and mutable scalar declarations are supported; this pass still rejects task
 //! escape independently of the declaration restrictions for other references.
+use crate::id_collections::{IdMap, IdSet};
 use std::collections::{HashMap, HashSet};
 
 use super::builtin_types::{self, BuiltinTypeId};
@@ -29,8 +30,8 @@ struct BorrowedTask {
 
 pub fn check(
     program: &Program,
-    types: &HashMap<ExprId, Type>,
-    modes: &HashMap<ExprId, ReferenceArgMode>,
+    types: &IdMap<ExprId, Type>,
+    modes: &IdMap<ExprId, ReferenceArgMode>,
     calls: &BuiltinCalls,
 ) -> Vec<Diagnostic> {
     check_with(program, types, modes, calls, |_, compute| Ok(compute()))
@@ -47,8 +48,8 @@ pub(crate) enum BorrowRoot {
 /// set at aggregation retains injected defaults with shared source ExprIds.
 pub(crate) fn check_with(
     program: &Program,
-    types: &HashMap<ExprId, Type>,
-    modes: &HashMap<ExprId, ReferenceArgMode>,
+    types: &IdMap<ExprId, Type>,
+    modes: &IdMap<ExprId, ReferenceArgMode>,
     calls: &BuiltinCalls,
     mut evaluate: impl FnMut(
         BorrowRoot,
@@ -86,7 +87,7 @@ pub(crate) fn check_with(
         modes,
         calls,
         errors: Vec::new(),
-        reported: HashSet::new(),
+        reported: Default::default(),
     };
     let mut reports = Vec::new();
     for (initializer, boundary) in initializers {
@@ -97,7 +98,7 @@ pub(crate) fn check_with(
         // before the single-walk rewrite; bodies report at the call itself.
         let id = initializer.id();
         reports.extend(evaluate(BorrowRoot::Initializer(id), &mut || {
-            checker.reported = HashSet::new();
+            checker.reported = Default::default();
             checker.walk(
                 AstEvent::Expr(initializer),
                 boundary,
@@ -111,7 +112,7 @@ pub(crate) fn check_with(
             continue;
         }
         reports.extend(evaluate(BorrowRoot::Block(block.id), &mut || {
-            checker.reported = HashSet::new();
+            checker.reported = Default::default();
             checker.walk(AstEvent::Block(block), block.span, None);
             std::mem::take(&mut checker.errors)
         })?);
@@ -127,7 +128,7 @@ pub(crate) fn check_with(
 /// Otherwise removing the last spawn drops every root's cached empty report,
 /// and adding it back needlessly rechecks all unrelated functions. Walking
 /// each top-level root once is linear in syntax size, including lambdas.
-fn has_retained_argument(root: AstEvent<'_>, modes: &HashMap<ExprId, ReferenceArgMode>) -> bool {
+fn has_retained_argument(root: AstEvent<'_>, modes: &IdMap<ExprId, ReferenceArgMode>) -> bool {
     AstWalk::new(root).any(|event| {
         matches!(event, AstEvent::Expr(expr) if modes.get(&expr.id()).is_some_and(|mode| mode.retained))
     })
@@ -136,11 +137,11 @@ fn has_retained_argument(root: AstEvent<'_>, modes: &HashMap<ExprId, ReferenceAr
 pub(crate) type BorrowReport = Vec<(ExprId, Diagnostic)>;
 
 struct Checker<'a> {
-    types: &'a HashMap<ExprId, Type>,
-    modes: &'a HashMap<ExprId, ReferenceArgMode>,
+    types: &'a IdMap<ExprId, Type>,
+    modes: &'a IdMap<ExprId, ReferenceArgMode>,
     calls: &'a BuiltinCalls,
     errors: BorrowReport,
-    reported: HashSet<ExprId>,
+    reported: IdSet<ExprId>,
 }
 
 impl Checker<'_> {
@@ -526,7 +527,7 @@ fn reference_call_args(expr: &Expr) -> Option<&[CallArg]> {
 
 fn reference_places<'a>(
     args: &'a [CallArg],
-    modes: &'a HashMap<ExprId, ReferenceArgMode>,
+    modes: &'a IdMap<ExprId, ReferenceArgMode>,
 ) -> impl Iterator<Item = (String, bool, Span)> + 'a {
     args.iter().filter_map(|arg| {
         let mode = modes.get(&arg.expr.id())?;
@@ -564,11 +565,11 @@ struct WalkState<'a> {
     names: HashMap<&'a str, Vec<(usize, Option<ExprId>)>>,
     next_binding: usize,
     places: HashMap<(usize, String), PlaceLoans>,
-    task_places: HashMap<ExprId, Vec<(usize, String)>>,
+    task_places: IdMap<ExprId, Vec<(usize, String)>>,
     blocks: Vec<BlockState<'a>>,
-    active: HashMap<ExprId, (BorrowedTask, usize, usize)>,
-    by_callable: HashMap<usize, HashSet<ExprId>>,
-    by_loop: HashMap<(usize, usize), HashSet<ExprId>>,
+    active: IdMap<ExprId, (BorrowedTask, usize, usize)>,
+    by_callable: HashMap<usize, IdSet<ExprId>>,
+    by_loop: HashMap<(usize, usize), IdSet<ExprId>>,
 }
 struct TaskScopeState {
     children: Vec<usize>,
@@ -587,7 +588,7 @@ struct PlaceLoans {
 #[derive(Default)]
 struct LoanSet {
     entries: Vec<(ExprId, Span)>,
-    positions: HashMap<ExprId, usize>,
+    positions: IdMap<ExprId, usize>,
 }
 impl LoanSet {
     fn insert(&mut self, call: ExprId, span: Span) {
@@ -890,14 +891,25 @@ impl<'a> WalkState<'a> {
             Some(loops) => self.by_loop.remove(&(callable, loops)),
             None => self.by_callable.remove(&callable),
         };
-        for call in calls.into_iter().flatten() {
+        let Some(calls) = calls else {
+            return;
+        };
+        let first_error = checker.errors.len();
+        for call in calls {
             self.escape(checker, call, span);
         }
+        // These errors share an exit span. Order their capture-origin labels,
+        // not the pending-task set's buckets. Sort only emitted diagnostics;
+        // successful discharge neither allocates nor sorts an index.
+        checker.errors[first_error..].sort_unstable_by_key(|(_, diagnostic)| {
+            let origin = diagnostic.labels[1].span;
+            (origin.file_id, origin.start, origin.end)
+        });
     }
 }
 
 fn remove_active_index<K: std::hash::Hash + Eq>(
-    index: &mut HashMap<K, HashSet<ExprId>>,
+    index: &mut HashMap<K, IdSet<ExprId>>,
     key: K,
     call: ExprId,
 ) {
@@ -1414,8 +1426,8 @@ mod tests {
                 assert!(
                     check(
                         &program,
-                        &HashMap::new(),
-                        &HashMap::new(),
+                        &IdMap::default(),
+                        &IdMap::default(),
                         &Default::default()
                     )
                     .is_empty()
@@ -1470,6 +1482,29 @@ mod tests {
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(borrows.len(), 1, "{borrows:?}");
+    }
+
+    #[test]
+    fn pending_task_diagnostics_follow_capture_source_order() {
+        for count in [8, 32, 128] {
+            let pending = (0..count)
+                .map(|i| format!("let pending_{i} = spawn borrow(&x);"))
+                .collect::<String>();
+            for exit in ["return;", "if true { return; }"] {
+                let (borrows, errors) = analyze(&format!("{pending}{exit}"));
+                assert!(
+                    errors.iter().all(|d| d.severity != Severity::Error),
+                    "{errors:?}"
+                );
+                assert_eq!(borrows.len(), count);
+                assert!(borrows.iter().all(|d| d.code == ErrorCode::E1708));
+                let origins: Vec<_> = borrows.iter().map(|d| d.labels[1].span.start).collect();
+                assert!(
+                    origins.windows(2).all(|pair| pair[0] < pair[1]),
+                    "{origins:?}"
+                );
+            }
+        }
     }
 
     #[test]

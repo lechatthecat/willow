@@ -4,6 +4,7 @@
 //! storage; artifacts serialize names rather than handles. Context-free adapters
 //! resolve through the owning session and return shared, owned strings.
 
+use crate::id_collections::IdMap;
 use crate::module::ModuleId;
 use crate::qualified_name::{NameMetadata, QualifiedName, SyntheticKind};
 use std::cell::{Ref, RefCell};
@@ -245,8 +246,8 @@ struct SymbolTable {
     functions: Vec<FunctionName>,
     // Only synthetic Option/Result leaf targets have entries. Decode their
     // canonical symbol once, including when a persisted graph is restored.
-    adt_targets: HashMap<FunctionId, crate::semantic::intrinsics::AdtMethod>,
-    builtin_targets: HashMap<FunctionId, crate::semantic::intrinsics::FreeBuiltin>,
+    adt_targets: IdMap<FunctionId, crate::semantic::intrinsics::AdtMethod>,
+    builtin_targets: IdMap<FunctionId, crate::semantic::intrinsics::FreeBuiltin>,
     function_ids: HashMap<FunctionName, FunctionId>,
     names: NameMetadata,
 }
@@ -1024,13 +1025,13 @@ pub struct ResolvedSymbolRef {
     pub symbol: SymbolId,
 }
 
-type CodegenUnitAliases = std::rc::Rc<std::cell::RefCell<HashMap<FunctionId, Option<FunctionId>>>>;
+type CodegenUnitAliases = std::rc::Rc<std::cell::RefCell<IdMap<FunctionId, Option<FunctionId>>>>;
 
 /// One unit's local spellings resolve to canonical function identities.
 /// Clones retain immutable alias snapshots while sharing build-wide declarations.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionScope {
-    aliases: std::rc::Rc<HashMap<FunctionId, FunctionId>>,
+    aliases: std::rc::Rc<IdMap<FunctionId, FunctionId>>,
     /// Backend unit views share a private overlay; ordinary clones remain snapshots.
     unit_aliases: Option<CodegenUnitAliases>,
     frozen_declarations: bool,
@@ -1057,7 +1058,7 @@ impl FunctionScope {
         self.aliases.get(id).copied()
     }
 
-    fn snapshot_aliases(&self) -> std::rc::Rc<HashMap<FunctionId, FunctionId>> {
+    fn snapshot_aliases(&self) -> std::rc::Rc<IdMap<FunctionId, FunctionId>> {
         let mut aliases = std::rc::Rc::clone(&self.aliases);
         if let Some(unit) = &self.unit_aliases {
             let unit = unit.borrow();
@@ -1154,7 +1155,7 @@ impl FunctionScope {
 /// being accidentally queried with a type or module ID.
 #[derive(Debug, Clone)]
 pub struct FunctionMap<V> {
-    values: HashMap<FunctionId, V>,
+    values: IdMap<FunctionId, V>,
     scope: FunctionScope,
 }
 
@@ -1195,7 +1196,7 @@ impl<V: Clone> FunctionMap<V> {
 impl<V> FunctionMap<V> {
     pub fn with_scope(scope: FunctionScope) -> Self {
         Self {
-            values: HashMap::new(),
+            values: Default::default(),
             scope,
         }
     }

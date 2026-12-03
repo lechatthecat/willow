@@ -35,6 +35,7 @@
 //!
 //! Every node is visited once, so a body's uses cost O(log F) each.
 
+use crate::id_collections::IdMap;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -142,7 +143,7 @@ impl ConstructorFlow<'_> {
 pub(super) fn analyze<'a>(
     body: &'a Block,
     fields: impl Iterator<Item = &'a str>,
-    types: &HashMap<ExprId, Type>,
+    types: &IdMap<ExprId, Type>,
     call_may_panic: CallMayPanic<'_>,
     builtins: &crate::semantic::intrinsics::BuiltinCalls,
 ) -> ConstructorFlow<'a> {
@@ -179,7 +180,7 @@ pub(super) fn analyze<'a>(
 pub(super) fn uninitialized_fields<'a>(
     body: &'a Block,
     fields: impl Iterator<Item = &'a str>,
-    types: &HashMap<ExprId, Type>,
+    types: &IdMap<ExprId, Type>,
     call_may_panic: CallMayPanic<'_>,
 ) -> Vec<bool> {
     let mut builtins = crate::semantic::intrinsics::BuiltinCalls::default();
@@ -255,7 +256,7 @@ struct Graph<'a, 'f> {
     base: Option<usize>,
     /// Own fields plus the base pseudo-field.
     width: usize,
-    types: &'f HashMap<ExprId, Type>,
+    types: &'f IdMap<ExprId, Type>,
     call_may_panic: CallMayPanic<'f>,
     builtins: &'f crate::semantic::intrinsics::BuiltinCalls,
 }
@@ -264,7 +265,7 @@ impl<'a, 'f> Graph<'a, 'f> {
     fn new(
         fields: &'f HashMap<&'a str, usize>,
         base: Option<usize>,
-        types: &'f HashMap<ExprId, Type>,
+        types: &'f IdMap<ExprId, Type>,
         call_may_panic: CallMayPanic<'f>,
         builtins: &'f crate::semantic::intrinsics::BuiltinCalls,
     ) -> Self {

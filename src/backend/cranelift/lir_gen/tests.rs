@@ -1,6 +1,7 @@
 use super::*;
 use crate::backend::cranelift::symbols::{backend_symbol_component, class_member_symbol};
 use crate::backend::cranelift::type_index::TypeMap;
+use crate::id_collections::IdMap;
 use crate::ir::typed_ast::HirCallBinding;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -62,7 +63,7 @@ struct TestTables {
     /// in for the backend's `lambda_names`. Registered
     /// from the lowered IR's own lambda list, so a test's symbol table and
     /// its lambda bodies cannot describe different signatures.
-    lambdas: HashMap<ExprId, String>,
+    lambdas: IdMap<ExprId, String>,
     /// Functions admitted by a backend continuation plan. Source-lowering
     /// fixtures start empty: ordinary calls are split by suspension planning,
     /// not by a source modifier or the declared result type.
@@ -141,7 +142,7 @@ impl TestTables {
             builtin_module_aliases:
                 crate::backend::cranelift::std_collection::builtin_module_aliases(program),
             ret: Type::Void,
-            lambdas: HashMap::new(),
+            lambdas: Default::default(),
         };
         // Every lifted lambda is a declared, linkable symbol with the
         // signature its lowered body carries — what `declare_lambda` does

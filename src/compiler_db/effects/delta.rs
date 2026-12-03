@@ -1,4 +1,5 @@
 use super::*;
+use crate::id_collections::IdMap;
 
 /// Suspension selects the stackless ABI independently of helper preemption.
 /// Remove only a waiting body's own native-loop seed, retaining any native
@@ -50,7 +51,7 @@ pub(super) struct DeltaOrigin<'a> {
 pub(super) fn solve_unit_delta<N: std::fmt::Display>(
     program: &Program,
     graph: &CallGraph,
-    types: &HashMap<ExprId, Type<N>>,
+    types: &IdMap<ExprId, Type<N>>,
     origin: DeltaOrigin<'_>,
     callables: &HashSet<FunctionId>,
     direct: &HashMap<FunctionId, DirectLockEffects>,
@@ -367,7 +368,7 @@ impl DeltaSolve<'_> {
         result: &mut UnitEffects,
         roots: HashSet<BodyId>,
         removed_roots: &HashSet<BodyId>,
-        types: &HashMap<ExprId, Type<N>>,
+        types: &IdMap<ExprId, Type<N>>,
     ) -> Option<HashSet<FunctionId>> {
         let mut changed = HashSet::new();
         for root in roots.into_iter().chain(removed_roots.iter().copied()) {
@@ -402,7 +403,7 @@ impl DeltaSolve<'_> {
         &self,
         result: &mut UnitEffects,
         root: BodyId,
-        types: &HashMap<ExprId, Type<N>>,
+        types: &IdMap<ExprId, Type<N>>,
         changed: &mut HashSet<FunctionId>,
     ) -> Option<()> {
         let (program, index, queries) = (self.program, self.index, self.queries);

@@ -2215,7 +2215,7 @@ mod frontend_phase_tests {
                 compiler_db::effects::solve_unit(
                     &program,
                     &graph,
-                    &std::collections::HashMap::<parser::ast::ExprId, parser::ast::Type>::new(),
+                    &crate::id_collections::IdMap::<parser::ast::ExprId, parser::ast::Type>::default(),
                     None,
                     &Default::default(),
                     &Default::default(),

@@ -1,5 +1,6 @@
 //! Versioned scalar and immutable-data contract comparison. Unknown evidence is never preservation.
 use super::*;
+use crate::id_collections::IdMap;
 #[path = "comparison_calls.rs"]
 mod calls;
 use crate::parser::iter::{AstEvent, AstWalk};
@@ -113,7 +114,7 @@ fn relevant(f: &FunctionDecl) -> bool {
         || has(f, EffectContractKind::Verified)
 }
 pub struct Snapshot {
-    pub(crate) targets: HashMap<ExprId, String>,
+    pub(crate) targets: IdMap<ExprId, String>,
     pub program: Program,
     pub lock: Lock,
     pub verification: Verification,
@@ -194,7 +195,7 @@ pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> S
     *cache = std::mem::take(&mut checker.verification_cache);
     from_checked(
         program,
-        HashMap::new(),
+        Default::default(),
         verification,
         errors,
         purity_losses,
@@ -203,7 +204,7 @@ pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> S
 }
 pub(crate) fn from_checked(
     program: Program,
-    targets: HashMap<ExprId, String>,
+    targets: IdMap<ExprId, String>,
     verification: Verification,
     mut errors: Vec<String>,
     purity_losses: BTreeSet<String>,

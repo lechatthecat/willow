@@ -24,6 +24,7 @@
 pub(super) mod defer_stability;
 mod expressions;
 mod normalization;
+use crate::id_collections::IdMap;
 pub use normalization::NormalizedTypes;
 mod resolution;
 
@@ -62,16 +63,16 @@ use crate::semantic::intrinsics::{BuiltinMethod, Intrinsic};
 /// optional per-node facts, never an optional checking phase. The references
 /// borrow one checked unit; no fact maps are cloned at this boundary.
 pub struct SemanticFacts<'a> {
-    pub analysis_calls: &'a HashMap<ExprId, Option<crate::semantic::ids::FunctionId>>,
+    pub analysis_calls: &'a IdMap<ExprId, Option<crate::semantic::ids::FunctionId>>,
     pub symbols: &'a symbols::SymbolTable,
-    pub expr_types: &'a HashMap<ExprId, Type>,
-    pub enum_variant_resolutions: &'a HashMap<ExprId, String>,
-    pub pattern_resolutions: &'a HashMap<PatternId, crate::parser::ast::Pattern>,
+    pub expr_types: &'a IdMap<ExprId, Type>,
+    pub enum_variant_resolutions: &'a IdMap<ExprId, String>,
+    pub pattern_resolutions: &'a IdMap<PatternId, crate::parser::ast::Pattern>,
     pub arm_leaves: &'a HashMap<crate::parser::ast::BodyId, bool>,
     pub normalized_types: NormalizedTypes<'a>,
-    pub static_call_classes: &'a HashMap<ExprId, crate::semantic::ids::TypeId>,
+    pub static_call_classes: &'a IdMap<ExprId, crate::semantic::ids::TypeId>,
     pub builtin_calls: &'a crate::semantic::intrinsics::BuiltinCalls,
-    pub lambda_captures: &'a HashMap<ExprId, Vec<LambdaCapture>>,
+    pub lambda_captures: &'a IdMap<ExprId, Vec<LambdaCapture>>,
 }
 
 impl<'a> SemanticFacts<'a> {
@@ -162,7 +163,7 @@ pub(crate) fn lower_resolution(
 /// per-node facts diagnosed instead of using standalone inference.
 #[derive(Default)]
 pub struct PartialCheckerTables<'a> {
-    pub analysis_calls: Option<&'a HashMap<ExprId, Option<crate::semantic::ids::FunctionId>>>,
+    pub analysis_calls: Option<&'a IdMap<ExprId, Option<crate::semantic::ids::FunctionId>>>,
     pub(crate) checked: bool,
     /// One unit-wide index, shared by all lowered functions and nested lambdas.
     pub mutable_capture_declarations: std::sync::OnceLock<std::collections::HashSet<Span>>,
@@ -173,14 +174,14 @@ pub struct PartialCheckerTables<'a> {
     /// Unqualified enum-variant constructions (`Ok(42)` in an expected-enum
     /// position), keyed by the call's node ID; the value is the resolved enum
     /// name and the variant is the call's callee.
-    pub enum_variant_resolutions: Option<&'a HashMap<ExprId, String>>,
+    pub enum_variant_resolutions: Option<&'a IdMap<ExprId, String>>,
     /// Checked reinterpretations of bare match patterns. When this table is
     /// present, an absent entry preserves the parsed binding or downcast;
     /// knowing an enum's identity does not grant access to its bare variants.
-    pub pattern_resolutions: Option<&'a HashMap<PatternId, crate::parser::ast::Pattern>>,
+    pub pattern_resolutions: Option<&'a IdMap<PatternId, crate::parser::ast::Pattern>>,
     /// Authoritative checked types. Production lowering transcribes these onto
     /// HIR expressions; standalone tests may omit the table.
-    pub expr_types: Option<&'a HashMap<ExprId, Type>>,
+    pub expr_types: Option<&'a IdMap<ExprId, Type>>,
     /// Every enum the checker registered, under every name it registered it
     /// by: a program's own `Color`, an imported module's `palette::Color`, and
     /// the bare local name a direct type import binds (`Kind` for
@@ -199,13 +200,13 @@ pub struct PartialCheckerTables<'a> {
     pub normalized_types: NormalizedTypes<'a>,
     /// Resolved class/module name for every checked static expression, including
     /// unchanged spellings. Absence is an error on the production path.
-    pub static_call_classes: Option<&'a HashMap<ExprId, crate::semantic::ids::TypeId>>,
+    pub static_call_classes: Option<&'a IdMap<ExprId, crate::semantic::ids::TypeId>>,
     pub builtin_calls: Option<&'a crate::semantic::intrinsics::BuiltinCalls>,
     /// What each lambda captures from its enclosing function, keyed by the
     /// lambda's node ID and ordered as the closure environment lays its slots out. Only the
     /// checker knows this: capture is decided by
     /// name resolution, which the AST does not record.
-    pub lambda_captures: Option<&'a HashMap<ExprId, Vec<LambdaCapture>>>,
+    pub lambda_captures: Option<&'a IdMap<ExprId, Vec<LambdaCapture>>>,
 }
 
 #[willow_continuations::methods(normalize)]

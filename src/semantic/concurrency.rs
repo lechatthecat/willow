@@ -1,5 +1,6 @@
 use crate::compiler_db::checks::{CheckInput, CheckKind, CheckRecord, CheckValue};
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
+use crate::id_collections::IdMap;
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::ids::{FunctionId, TypeId};
@@ -550,7 +551,7 @@ fn helpers_from_graph(
     let effects = crate::compiler_db::effects::solve_unit(
         program,
         graph,
-        &HashMap::<ExprId, Type>::new(),
+        &IdMap::<ExprId, Type>::default(),
         None,
         &HashSet::new(),
         &HashMap::new(),

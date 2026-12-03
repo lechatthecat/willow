@@ -13,6 +13,7 @@
 //! [`backend_symbol`].
 
 use super::ModuleSymbols;
+use crate::id_collections::IdMap;
 use crate::qualified_name::QualifiedName;
 use std::collections::HashMap;
 
@@ -52,7 +53,7 @@ pub(super) fn analyze_program(
     known: &FunctionMap<bool>,
     known_modules: &ModuleSymbols,
     lambdas: &[(String, LambdaExpr)],
-    expr_types: &HashMap<ExprId, Type<crate::semantic::ids::TypeId>>,
+    expr_types: &IdMap<ExprId, Type<crate::semantic::ids::TypeId>>,
 ) -> HashMap<String, bool> {
     analyze_program_with_queries(
         program,
@@ -84,7 +85,7 @@ fn analyze_program_with_queries(
     known: &FunctionMap<bool>,
     known_modules: &ModuleSymbols,
     lambdas: &[(String, LambdaExpr)],
-    expr_types: &HashMap<ExprId, Type<crate::semantic::ids::TypeId>>,
+    expr_types: &IdMap<ExprId, Type<crate::semantic::ids::TypeId>>,
     session: Option<Session<'_>>,
 ) -> anyhow::Result<HashMap<String, bool>> {
     let mut free_keys = HashMap::new();
@@ -203,7 +204,7 @@ impl UnitCodegenContext<'_> {
         naming: UnitNaming<'_>,
         lambdas: &[(String, LambdaExpr)],
         lambda_declarations: &[crate::parser::ast::BodyId],
-        expr_types: &HashMap<ExprId, Type<crate::semantic::ids::TypeId>>,
+        expr_types: &IdMap<ExprId, Type<crate::semantic::ids::TypeId>>,
     ) -> anyhow::Result<()> {
         let effects = if let Some((queries, unit)) = &self.effect_queries {
             // The checker publishes lambda edges under checked body identities,
@@ -506,7 +507,7 @@ mod tests {
             &FunctionMap::default(),
             &ModuleSymbols::default(),
             &[],
-            &HashMap::new(),
+            &Default::default(),
         )
     }
 

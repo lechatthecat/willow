@@ -1,6 +1,7 @@
 //! Deliberately closed, straight-line wait regions. Unknown syntax invalidates a
 //! region, never establishes safety. Summaries are built once; leaf task bodies
 //! are instantiated without recursive call expansion or repeated AST walks.
+use crate::id_collections::IdMap;
 use std::collections::HashMap;
 
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
@@ -80,7 +81,7 @@ struct Summary {
 
 /// Types distinguish builtins from user methods with the same spelling. Local
 /// names are resolved in declaration order; function values are not direct calls.
-fn tracked(e: &Expr, types: &HashMap<ExprId, Type>) -> bool {
+fn tracked(e: &Expr, types: &IdMap<ExprId, Type>) -> bool {
     types
         .get(&e.id())
         .and_then(builtin_types::resolve)
@@ -90,10 +91,10 @@ fn tracked(e: &Expr, types: &HashMap<ExprId, Type>) -> bool {
 fn summarize(
     f: &FunctionDecl,
     functions: &HashMap<&str, usize>,
-    types: &HashMap<ExprId, Type>,
-    owners: &HashMap<ExprId, TypeId>,
+    types: &IdMap<ExprId, Type>,
+    owners: &IdMap<ExprId, TypeId>,
     builtin_calls: &BuiltinCalls,
-    resolved_calls: &HashMap<ExprId, Option<FunctionId>>,
+    resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
     counts: &mut Counts,
 ) -> Option<Summary> {
     if !f.type_params.is_empty()
@@ -521,10 +522,10 @@ impl Region {
 
 pub(crate) fn check(
     program: &Program,
-    types: &HashMap<ExprId, Type>,
-    owners: &HashMap<ExprId, TypeId>,
+    types: &IdMap<ExprId, Type>,
+    owners: &IdMap<ExprId, TypeId>,
     builtin_calls: &BuiltinCalls,
-    resolved_calls: &HashMap<ExprId, Option<FunctionId>>,
+    resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
 ) -> Analysis {
     let mut result = Analysis::default();
     let functions: Vec<_> = program

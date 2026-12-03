@@ -1,5 +1,6 @@
 use super::*;
 use crate::diagnostics::ErrorCode;
+use crate::id_collections::IdMap;
 
 fn check(body: &str, expected_missing: &[&str]) {
     check_items("", body, expected_missing);
@@ -229,13 +230,13 @@ fn parse_body(source: &str) -> Block {
 }
 
 fn measure(source: &str, names: &[String]) -> (Vec<bool>, Counts) {
-    measure_with(source, names, &HashMap::new(), &every_call_may_panic)
+    measure_with(source, names, &Default::default(), &every_call_may_panic)
 }
 
 fn measure_with(
     source: &str,
     names: &[String],
-    types: &HashMap<ExprId, Type>,
+    types: &IdMap<ExprId, Type>,
     call_may_panic: CallMayPanic<'_>,
 ) -> (Vec<bool>, Counts) {
     let body = parse_body(source);
@@ -377,7 +378,7 @@ fn constructor_flow_deep_branches_use_small_native_stack() {
                     span,
                 };
             }
-            let types = HashMap::new();
+            let types = IdMap::default();
             assert_eq!(
                 uninitialized_fields(&body, ["x"].into_iter(), &types, &every_call_may_panic),
                 [true]
@@ -667,7 +668,7 @@ fn constructor_flow_effect_query_counts() {
                 "class C {{ x: i64; y: i64; init(self) {{ {recovery} {calls} self.x = 1; self.y = 2; }} }}"
             );
             let names = ["x".to_string(), "y".to_string()];
-            let (missing, c) = measure_with(&source, &names, &HashMap::new(), &oracle);
+            let (missing, c) = measure_with(&source, &names, &Default::default(), &oracle);
             assert_eq!(missing, [false, false], "{shape}");
             // The recovery defer's recover() call is the one extra query.
             assert_eq!(queries.get(), call_sites + 1, "{shape}");
@@ -745,7 +746,7 @@ fn constructor_self_use_scaling_counts() {
                 .enumerate()
                 .map(|(i, s)| (s.as_str(), i))
                 .collect();
-            let types = HashMap::new();
+            let types = IdMap::default();
             let builtins = Default::default();
             let mut graph = Graph::new(&fields, None, &types, &every_call_may_panic, &builtins);
             let entry = graph.schedule(Input::Block(&body.stmts), EXIT, Flow::ROOT);

@@ -952,6 +952,7 @@ dependencies = [
  "indexmap",
  "object",
  "proc-macro2",
+ "rustc-hash",
  "semver",
  "serde",
  "serde_json",

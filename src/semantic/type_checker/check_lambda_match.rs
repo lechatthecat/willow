@@ -1,4 +1,5 @@
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
+use crate::id_collections::IdMap;
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
@@ -2132,7 +2133,7 @@ struct CaptureScan<'a> {
     checker: &'a TypeChecker,
     scopes: crate::semantic::scopes::Scopes<usize>,
     active: Vec<(ExprId, CaptureSyntax)>,
-    finished: HashMap<ExprId, CaptureSyntax>,
+    finished: IdMap<ExprId, CaptureSyntax>,
 }
 
 impl<'a> CaptureScan<'a> {
@@ -2141,7 +2142,7 @@ impl<'a> CaptureScan<'a> {
             checker,
             scopes: crate::semantic::scopes::Scopes::with_frame([]),
             active: Vec::new(),
-            finished: HashMap::new(),
+            finished: Default::default(),
         }
     }
 

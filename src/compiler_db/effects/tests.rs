@@ -108,7 +108,7 @@ fn memberwise_constructor_facts_scale_without_local_uses() {
             let effects = solve_unit(
                 &program,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -164,7 +164,7 @@ fn complete_dispatch_effects_scale_and_incomplete_slots_fail_closed() {
             let effects = solve_unit(
                 &program,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &callables,
                 &HashMap::new(),
@@ -209,7 +209,7 @@ fn complete_dispatch_effects_scale_and_incomplete_slots_fail_closed() {
         let effects = solve_unit(
             &program,
             &graph,
-            &HashMap::<ExprId, Type>::new(),
+            &IdMap::<ExprId, Type>::default(),
             None,
             &callables,
             &HashMap::new(),
@@ -274,7 +274,7 @@ fn deep_read_only_scans_use_a_one_megabyte_stack() {
                     expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
                 }
                 statement.expr = expr;
-                let types = HashMap::<ExprId, Type<TypeId>>::new();
+                let types = IdMap::<ExprId, Type<TypeId>>::default();
                 let mut hazards = HazardVisitor {
                     panics: false,
                     checked_panics: false,
@@ -338,7 +338,7 @@ fn overflow_override_panic_effects_distinguish_arithmetic_and_shifts() {
         let Item::Function(function) = &program.items[0] else {
             unreachable!()
         };
-        let mut types = HashMap::new();
+        let mut types = IdMap::default();
         for event in AstWalk::new(AstEvent::Block(&function.body)) {
             if let AstEvent::Expr(expression) = event {
                 types.insert(expression.id(), Type::<String>::I64);
@@ -401,7 +401,7 @@ fn integer_arithmetic_may_panic_only_with_overflow_checks() {
                 checked_panics: false,
                 checked_span: None,
                 panic_span: None,
-                expr_types: &HashMap::<ExprId, Type<TypeId>>::new(),
+                expr_types: &IdMap::<ExprId, Type<TypeId>>::default(),
                 overflow_checks: overflow_checks.into(),
             };
             hazards.visit_block(&function.body);
@@ -433,7 +433,7 @@ fn runtime_integer_exponent_keeps_its_sign_guard_in_every_mode() {
                 checked_panics: false,
                 checked_span: None,
                 panic_span: None,
-                expr_types: &HashMap::<ExprId, Type<TypeId>>::new(),
+                expr_types: &IdMap::<ExprId, Type<TypeId>>::default(),
                 overflow_checks: overflow_checks.into(),
             };
             hazards.visit_block(&function.body);
@@ -453,9 +453,9 @@ fn float_exponent_has_no_guard_but_untyped_power_stays_conservative() {
     };
     let power = ret.value.as_ref().unwrap().id();
     for (types, panics) in [
-        (HashMap::new(), true),
-        (HashMap::from([(power, Type::<TypeId>::F64)]), false),
-        (HashMap::from([(power, Type::<TypeId>::I64)]), true),
+        (IdMap::default(), true),
+        (IdMap::from_iter([(power, Type::<TypeId>::F64)]), false),
+        (IdMap::from_iter([(power, Type::<TypeId>::I64)]), true),
     ] {
         let mut hazards = HazardVisitor {
             panics: false,
@@ -512,7 +512,7 @@ fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
             let lock_only = solve_unit(
                 &program,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -525,7 +525,7 @@ fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
             let effects = solve_unit(
                 &program,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &HashSet::new(),
                 &direct,
@@ -565,7 +565,7 @@ fn lock_scan_isolates_lambda_and_roundtrips_cached_evidence() {
         FunctionId::free("outer"),
         function.body.id,
         &function.body,
-        &HashMap::<ExprId, Type>::new(),
+        &IdMap::<ExprId, Type>::default(),
         None,
         true.into(),
     );
@@ -632,7 +632,7 @@ fn cached_lock_evidence_relocates_after_coordinate_only_edit() {
         FunctionId::free("acquire"),
         old.body.id,
         &old.body,
-        &HashMap::<ExprId, Type>::new(),
+        &IdMap::<ExprId, Type>::default(),
         None,
         true.into(),
     );
@@ -677,7 +677,7 @@ fn lock_scan_records_operand_mode_range_and_checked_type() {
             ty.into(),
             vec![Type::Generic("Map".into(), vec![Type::I64, Type::I64])],
         );
-        let types = HashMap::from([(first.target.id(), checked.clone())]);
+        let types = IdMap::from_iter([(first.target.id(), checked.clone())]);
         let direct = scan_direct_effects(
             FunctionId::free("f"),
             function.body.id,
@@ -713,7 +713,7 @@ fn lock_scan_records_operand_mode_range_and_checked_type() {
         FunctionId::free("f"),
         function.body.id,
         &function.body,
-        &HashMap::<ExprId, Type>::new(),
+        &IdMap::<ExprId, Type>::default(),
         None,
         true.into(),
     );
@@ -747,7 +747,7 @@ fn buildgraph_cached_loop_evidence_relocates() {
         FunctionId::free("work"),
         old.body.id,
         &old.body,
-        &HashMap::<ExprId, Type>::new(),
+        &IdMap::<ExprId, Type>::default(),
         None,
         true.into(),
     );
@@ -812,7 +812,7 @@ fn combined_masks_keep_lock_helper_and_panic_contracts_distinct() {
     let effects = solve_unit(
         &program,
         &graph,
-        &HashMap::<ExprId, Type>::new(),
+        &IdMap::<ExprId, Type>::default(),
         None,
         &HashSet::from([task]),
         &direct,
@@ -926,7 +926,7 @@ fn stackless_loops_and_recursive_calls_keep_native_descendant_regions() {
     let result = solve_unit(
         &source,
         &graph,
-        &HashMap::<ExprId, Type>::new(),
+        &IdMap::<ExprId, Type>::default(),
         None,
         &HashSet::new(),
         &direct,
@@ -1160,7 +1160,7 @@ fn inventory_counts_scale_with_syntax_and_edges_and_classify_shared_targets_once
             solve_unit(
                 &program,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -1240,7 +1240,7 @@ fn tracked_capabilities_backdate_and_gate_real_solver() {
                 solve_unit(
                     &source,
                     &graph,
-                    &HashMap::<ExprId, Type>::new(),
+                    &IdMap::<ExprId, Type>::default(),
                     None,
                     &HashSet::new(),
                     &HashMap::new(),
@@ -1357,7 +1357,7 @@ fn callable_capabilities_separate_io_and_evidence() {
                 solve_unit(
                     &source,
                     &graph,
-                    &HashMap::<ExprId, Type>::new(),
+                    &IdMap::<ExprId, Type>::default(),
                     None,
                     &HashSet::new(),
                     &HashMap::new(),
@@ -1554,7 +1554,7 @@ fn imported_lock_callable_unknown_and_dependency_deduplication() {
             solve_unit(
                 &source,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &HashSet::from([FunctionId::free("run")]),
                 &HashMap::new(),
@@ -1600,7 +1600,7 @@ fn imported_capabilities_resolve_aliases_and_keep_unknown_units_conservative() {
             solve_unit(
                 &source,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -1691,7 +1691,7 @@ fn pure() { pow(2, 3); }
             solve_unit(
                 &source,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -1742,7 +1742,7 @@ fn io_propagates_through_cycles_and_unknown_calls() {
             solve_unit(
                 &source,
                 &graph,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 None,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -1863,7 +1863,7 @@ fn output_capability_shared_target_classification_is_bounded() {
         let effects = solve_unit(
             &source,
             &graph,
-            &HashMap::<ExprId, Type>::new(),
+            &IdMap::<ExprId, Type>::default(),
             None,
             &HashSet::new(),
             &HashMap::new(),
@@ -1902,7 +1902,7 @@ fn unified_query_reuses_all_facts_and_isolates_units() {
                 solve_unit(
                     &source,
                     &graph,
-                    &HashMap::<ExprId, Type<TypeId>>::new(),
+                    &IdMap::<ExprId, Type<TypeId>>::default(),
                     None,
                     &HashSet::new(),
                     &HashMap::new(),
@@ -1926,7 +1926,7 @@ fn recursive_components_guards_and_unknown_calls_keep_their_effects() {
     let program = program(
         "fn a() { b(); } fn b() { a(); } fn danger(n: i64) -> i64 { return 10 / n; } fn caller(n: i64) -> i64 { return danger(n); } fn indirect(f: fn() -> i64) -> i64 { return f(); }",
     );
-    let facts = analyze(&program, &[], &HashMap::new(), |_| PANIC);
+    let facts = analyze(&program, &[], &Default::default(), |_| PANIC);
     assert!(!facts[&FunctionId::free("a")]);
     assert!(!facts[&FunctionId::free("b")]);
     assert!(facts[&FunctionId::free("danger")]);
@@ -1948,7 +1948,12 @@ fn nested_lambda_hazards_belong_to_the_lambda_and_constructors_union() {
         panic!("lambda");
     };
     let lambda_id = FunctionId::free("lifted_lambda");
-    let facts = analyze(&program, &[(lambda_id, lambda)], &HashMap::new(), |_| PANIC);
+    let facts = analyze(
+        &program,
+        &[(lambda_id, lambda)],
+        &Default::default(),
+        |_| PANIC,
+    );
     assert!(!facts[&FunctionId::free("outer")]);
     assert!(facts[&lambda_id]);
     assert!(facts[&FunctionId::method(TypeId::local("C"), "init")]);
@@ -1978,7 +1983,7 @@ fn function_field_expression_lambda_inventory_is_linear_and_owned() {
                 FunctionId::free("root"),
                 root.body.id,
                 &root.body,
-                &HashMap::<ExprId, Type>::new(),
+                &IdMap::<ExprId, Type>::default(),
                 Some(&index),
                 true.into(),
             );

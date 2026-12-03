@@ -11,6 +11,7 @@
 //! argument-dependent contracts.
 
 mod free_functions;
+use crate::id_collections::IdMap;
 pub use free_functions::FreeBuiltin;
 
 use crate::parser::ast::Type;
@@ -198,8 +199,8 @@ pub enum IntrinsicReturn<N = String> {
 /// recovery diagnostics, while executable consumers see only complete calls.
 #[derive(Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BuiltinCalls(
-    std::collections::HashMap<crate::parser::ast::ExprId, (BuiltinMethod, bool)>,
-    std::collections::HashMap<crate::parser::ast::ExprId, FreeBuiltin>,
+    IdMap<crate::parser::ast::ExprId, (BuiltinMethod, bool)>,
+    IdMap<crate::parser::ast::ExprId, FreeBuiltin>,
 );
 
 impl BuiltinCalls {

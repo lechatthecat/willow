@@ -1,0 +1,22 @@
+// Compiler fact tables preserve source order across calls, captures and patterns.
+enum Choice { Left(i64), Right(i64) }
+
+class Offset {
+    pub value: i64;
+    pub fn apply(n: i64) -> i64 { return self.value + n; }
+    pub static fn base() -> i64 { return 20; }
+}
+
+fn choose(value: Choice, extra: i64) -> i64 {
+    let add = |n: i64| n + extra;
+    return match value {
+        Left(n) => add(n),
+        Right(n) => n,
+    };
+}
+
+fn main() {
+    let offset = new Offset(Offset::base());
+    println(choose(Choice::Left(offset.apply(20)), 2));
+    println(choose(Choice::Right(7), 100));
+}

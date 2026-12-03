@@ -6,6 +6,7 @@ mod lambdas;
 mod vtables;
 
 use crate::diagnostics::Span;
+use crate::id_collections::IdMap;
 use crate::qualified_name::QualifiedName;
 use anyhow::Result;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, UserFuncName, types};
@@ -194,7 +195,7 @@ pub struct DeclaredModule {
     /// Checked payload types extended by cooperative ANF for its fresh nodes.
     /// The driver lowers this exact program with these types; original-node
     /// captures and enum/pattern resolutions still come from its source checker.
-    normalized_expr_types: HashMap<ExprId, crate::parser::ast::Type>,
+    normalized_expr_types: IdMap<ExprId, crate::parser::ast::Type>,
     module_prefix: String,
     module_classes: Vec<(String, ClassDecl)>,
     /// Lambdas collected and declared by this module's declaration phase, under
@@ -228,7 +229,7 @@ pub struct DeclaredProgram {
     /// Checked payload types extended by cooperative ANF for its fresh nodes.
     /// The driver lowers this exact program with these types; original-node
     /// captures and enum/pattern resolutions still come from its source checker.
-    normalized_expr_types: HashMap<ExprId, crate::parser::ast::Type>,
+    normalized_expr_types: IdMap<ExprId, crate::parser::ast::Type>,
     /// Lambdas collected and declared by the declaration phase; the body phase
     /// compiles these same symbols, so they are not re-collected (the collector
     /// numbers them by traversal order).
@@ -263,7 +264,7 @@ impl DeclaredModule {
             .map(|(local, class)| (local.as_str(), class.name.as_str()))
             .collect()
     }
-    pub fn normalized_expr_types(&self) -> &HashMap<ExprId, crate::parser::ast::Type> {
+    pub fn normalized_expr_types(&self) -> &IdMap<ExprId, crate::parser::ast::Type> {
         &self.normalized_expr_types
     }
 }
@@ -272,7 +273,7 @@ impl DeclaredProgram {
     pub fn normalized_program(&self) -> &Program {
         &self.program
     }
-    pub fn normalized_expr_types(&self) -> &HashMap<ExprId, crate::parser::ast::Type> {
+    pub fn normalized_expr_types(&self) -> &IdMap<ExprId, crate::parser::ast::Type> {
         &self.normalized_expr_types
     }
 }
@@ -557,7 +558,7 @@ impl UnitCodegenContext<'_> {
         canonical_path: &str,
         program: &Program,
         source_file: &str,
-        expr_types: &HashMap<ExprId, Type>,
+        expr_types: &IdMap<ExprId, Type>,
         scope: crate::compiler_db::scope::UnitScope,
     ) -> Result<DeclaredModule> {
         let init_unit = self.module_init_plan.ensure_module(canonical_path);
@@ -1202,7 +1203,7 @@ impl UnitCodegenContext<'_> {
         mut self,
         program: &Program,
         source_file: &str,
-        expr_types: &HashMap<ExprId, Type>,
+        expr_types: &IdMap<ExprId, Type>,
         scope: crate::compiler_db::scope::UnitScope,
     ) -> Result<DeclaredProgram> {
         // Recorded from the RAW program, because the normalization on the next
@@ -1395,7 +1396,7 @@ impl UnitCodegenContext<'_> {
     fn declare_generated_callables(
         &mut self,
         program: &Program,
-        _expr_types: &HashMap<ExprId, Type>,
+        _expr_types: &IdMap<ExprId, Type>,
         prefix: Option<&str>,
     ) -> Result<Vec<GeneratedCallable>> {
         let Some((_, unit)) = self.effect_queries.as_ref() else {

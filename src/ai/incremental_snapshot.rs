@@ -8,6 +8,7 @@ use crate::ai::SymbolKind;
 use crate::compiler_db::{
     body::BodyQueries, effects::EffectQueries, ids::BodyOwner, incremental::SourceOwner,
 };
+use crate::id_collections::IdMap;
 use crate::qualified_name::QualifiedName;
 use std::{
     cell::RefCell,
@@ -914,9 +915,9 @@ struct CaptureSelection {
     selected_graph: CallGraph,
     selected_symbols: crate::semantic::analysis_symbols::Facts,
     selected_indirect: crate::semantic::indirect_lock::IndirectInputs,
-    selected_types: HashMap<ExprId, Type>,
-    selected_calls: HashMap<ExprId, Option<FunctionId>>,
-    selected_patterns: HashMap<PatternId, Pattern>,
+    selected_types: IdMap<ExprId, Type>,
+    selected_calls: IdMap<ExprId, Option<FunctionId>>,
+    selected_patterns: IdMap<PatternId, Pattern>,
 }
 
 fn changed_capture_roots(
@@ -1096,9 +1097,9 @@ fn select_capture(
         items: vec![],
     };
     let mut selected_graph = CallGraph::default();
-    let mut selected_types = HashMap::new();
-    let mut selected_calls = HashMap::new();
-    let mut selected_patterns = HashMap::new();
+    let mut selected_types = IdMap::default();
+    let mut selected_calls = IdMap::default();
+    let mut selected_patterns = IdMap::default();
     let mut constructor_items = HashMap::<usize, usize>::new();
     let mut selected_symbols = crate::semantic::analysis_symbols::Facts::default();
     let mut selected_indirect = crate::semantic::indirect_lock::IndirectInputs::default();

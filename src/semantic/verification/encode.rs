@@ -1,4 +1,5 @@
 use super::*;
+use crate::id_collections::IdMap;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::qualified_name::QualifiedName;
 use error::FailureKind::Unsupported;
@@ -108,7 +109,7 @@ struct Encoder<'a> {
     sites: Vec<ProofSite>,
     phase: &'static str,
     location: Span,
-    locations: HashMap<ExprId, Span>,
+    locations: IdMap<ExprId, Span>,
     assumptions: Vec<String>,
     dependencies: BTreeSet<usize>,
     depth: usize,
@@ -1644,8 +1645,8 @@ pub(super) fn encode(
 }
 // Some parser spans identify only an operator. Fold descendant token ranges
 // once, bottom-up, instead of rescanning the expression at every safety check.
-fn source_locations(function: &FunctionDecl) -> HashMap<ExprId, Span> {
-    let mut locations = HashMap::new();
+fn source_locations(function: &FunctionDecl) -> IdMap<ExprId, Span> {
+    let mut locations = IdMap::default();
     let mut stack: Vec<Span> = Vec::new();
     for event in AstWalk::new(AstEvent::Block(&function.body)).chain(
         function
@@ -1735,7 +1736,7 @@ fn index_loop_writes(
 pub(super) fn resolved_edges(
     f: &FunctionDecl,
     names: &HashMap<&str, usize>,
-    targets: Option<&HashMap<ExprId, String>>,
+    targets: Option<&IdMap<ExprId, String>>,
 ) -> BTreeSet<usize> {
     AstWalk::new(AstEvent::Block(&f.body))
         .chain(

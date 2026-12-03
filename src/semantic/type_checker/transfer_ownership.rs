@@ -4,6 +4,7 @@
 //! contributes a bounded number of edges; facts are reduced once per component.
 //! Assignments and branches deliberately join identities rather than assuming
 //! that a particular path or rebinding removes an alias.
+use crate::id_collections::{IdMap, IdSet};
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
@@ -32,7 +33,7 @@ struct Graph {
     loan_borrowed: Vec<bool>,
     external: Vec<bool>,
     locks: Vec<Option<(usize, usize)>>,
-    values: HashMap<ExprId, usize>,
+    values: IdMap<ExprId, usize>,
     names: HashMap<String, Vec<usize>>,
     scopes: Vec<Vec<String>>,
     uses: Vec<(usize, usize, Span)>,
@@ -76,7 +77,7 @@ struct OwnershipState {
     pending_bindings: HashMap<usize, ExprId>,
     lock_bindings: HashMap<usize, usize>,
     sync: super::send_sync::MarkerCache,
-    select_sends: HashSet<ExprId>,
+    select_sends: IdSet<ExprId>,
     select_receives: HashSet<usize>,
     deferred: i32,
     conditional: usize,
