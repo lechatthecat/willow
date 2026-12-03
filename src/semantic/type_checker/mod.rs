@@ -49,6 +49,7 @@ mod builtin_method_diagnostic_tests;
 mod check_ops;
 #[cfg(test)]
 mod class_cycle_tests;
+mod constant_arithmetic;
 mod constructor_flow;
 mod diagnostics;
 #[cfg(test)]

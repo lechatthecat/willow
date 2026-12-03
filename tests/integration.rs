@@ -15,6 +15,8 @@ mod cleanup_cfg;
 #[path = "integration/preemption_completeness.rs"]
 mod preemption_completeness;
 
+#[path = "integration/constant_division.rs"]
+mod constant_division;
 #[path = "integration/diagnostics.rs"]
 mod diagnostics;
 #[path = "integration/lexer.rs"]

@@ -336,7 +336,7 @@ fn lir_callstack_interface_argument_panic_reports_the_argument_as_the_top_frame(
     // An argument panic must show the argument, its actual caller, and main.
     let source = dispatch_source(
         r#"
-fn bad() -> i64 { return 1 / 0; }
+fn bad() -> i64 { let zero = 0; return 1 / zero; }
 fn measure(s: Shape) -> i64 { return s.scaled(bad()); }
 fn main() { println(measure(new Square(3))); }
 "#,

@@ -429,7 +429,7 @@ fn scalar_widths_checked_recovery_and_unchecked_wrapping() {
 }
 
 #[test]
-fn scalar_widths_signed_minimum_remainder_overflow_constant_and_dynamic() {
+fn scalar_widths_signed_minimum_remainder_overflow_local_and_dynamic() {
     let mut source = String::new();
     let mut main = String::from("fn main() {\n");
     for &(ty, bits, signed) in ALL_INTEGERS.iter().filter(|(_, _, signed)| *signed) {
@@ -440,7 +440,7 @@ fn scalar_widths_signed_minimum_remainder_overflow_constant_and_dynamic() {
         )
         .unwrap();
         for statement in [
-            format!("let value: {ty} = {min} % -1; println(value);"),
+            format!("let minimum: {ty} = {min}; let value = minimum % -1; println(value);"),
             format!("println(remainder_{ty}({min}, -1));"),
         ] {
             writeln!(main, "if true {{ defer match recover() {{ Some(info) => println(\"panic\"), None => {{}} }} {statement} }}").unwrap();

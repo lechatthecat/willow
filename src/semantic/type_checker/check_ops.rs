@@ -200,6 +200,7 @@ impl TypeChecker {
                 }
             }
         }
+        self.check_constant_arithmetic(expr);
         value
     }
 

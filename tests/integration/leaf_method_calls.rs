@@ -12,7 +12,7 @@
 //!      so checked builds keep the root/poll
 //!   03 a literal divisor other than 0/-1 stays a leaf and keeps no guard
 //!   04 a parameter divisor keeps the guard and the entry root
-//!   05 a literal 0 divisor still panics
+//!   05 a local zero divisor still panics
 //!   06 a literal -1 divisor still traps `i64::MIN / -1` as a panic
 //!   07 a literal `%` divisor computes truncated remainders
 //!   08 a loop keeps the poll
@@ -369,8 +369,8 @@ fn disabled_panic_effects_keep_interface_bracket() {
 }
 
 #[test]
-fn literal_zero_divisor_still_panics() {
-    let source = "class C { pub n: i64; pub fn bad(self) -> i64 { return self.n / 0; } }\n\
+fn local_zero_divisor_still_panics() {
+    let source = "class C { pub n: i64; pub fn bad(self) -> i64 { let zero = 0; return self.n / zero; } }\n\
          fn main() { let c = new C(1); println(c.bad()); }";
     for (out, ok) in [compile_and_run(source), compile_and_run_release(source)] {
         assert!(!ok, "{out}");

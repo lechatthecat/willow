@@ -437,7 +437,7 @@ fn constructor_flow_recovery_exits_require_initialization() {
         ("panic(\"before registration\"); RECOVER", &[]),
         ("RECOVER self.x = 1; self.y = 2;", &[]),
         (
-            "RECOVER let n = 1 / 0; self.x = 1; self.y = 2;",
+            "RECOVER let zero = 0; let n = 1 / zero; self.x = 1; self.y = 2;",
             &["x", "y"],
         ),
         ("RECOVER while true { break; } self.x = 1; self.y = 2;", &[]),

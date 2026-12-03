@@ -8,8 +8,8 @@ fn int_one(a: i64) -> i64 { return a / 1; }
 fn rem_one(a: i64) -> i64 { return a % 1; }
 fn int_variable(a: i64, b: i64) -> i64 { return a / b; }
 fn rem_variable(a: i64, b: i64) -> i64 { return a % b; }
-fn int_zero(a: i64) -> i64 { return a / 0; }
-fn rem_zero(a: i64) -> i64 { return a % 0; }
+fn int_zero(a: i64) -> i64 { let zero = 0; return a / zero; }
+fn rem_zero(a: i64) -> i64 { let zero = 0; return a % zero; }
 fn int_negative_one(a: i64) -> i64 { return a / -1; }
 fn concat(a: String, b: String) -> String { return a + b; }
 fn concat_relay(a: String, b: String) -> String { return concat(a, b); }

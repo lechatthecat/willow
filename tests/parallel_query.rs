@@ -368,10 +368,10 @@ fn parallel_query_argument_effects_prevent_overlap() {
     for (arg, code) in [
         ("noisy()", "effect.io"),
         ("waiting()", "progress.unknown"),
-        ("1 / 0", "effect.panic"),
+        ("1 / zero", "effect.panic"),
     ] {
         let f = Fixture::new(&format!(
-            "fn id(x:i64)->i64{{return x;}} fn noisy()->i64{{println(1);return 1;}} fn waiting()->i64{{sleep(1);return 1;}} fn test(){{let a=id({arg});let b=id(2);}} fn main(){{}}"
+            "fn id(x:i64)->i64{{return x;}} fn noisy()->i64{{println(1);return 1;}} fn waiting()->i64{{sleep(1);return 1;}} fn test(){{let zero = 0; let a=id({arg});let b=id(2);}} fn main(){{}}"
         ));
         let value = f.query("test", &[]);
         assert!(has_code(&value, code), "{value}");

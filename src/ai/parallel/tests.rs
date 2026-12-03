@@ -131,7 +131,7 @@ fn parallel_query_empty_and_singleton_have_no_groups() {
 #[test]
 fn parallel_query_panicking_operands_and_callees_are_not_safe() {
     for body in [
-        "let a = id(1 / 0); let b = id(2);",
+        "let zero = 0; let a = id(1 / zero); let b = id(2);",
         "let a = id(1 + 2); let b = id(2);",
     ] {
         let r = report(body);

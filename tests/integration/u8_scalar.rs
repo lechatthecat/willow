@@ -273,14 +273,16 @@ fn u8_scalar_ai_type_output() {
 fn u8_scalar_runtime_contract_arithmetic() {
     let mut source = String::new();
     let expressions = [
-        "x + 1", "0 - x", "x * 2", "-x", "x ** 2", "x << 8", "x >> 8", "x / 0", "x % 0",
+        "x + 1", "0 - x", "x * 2", "-x", "x ** 2", "x << 8", "x >> 8", "x / zero", "x % zero",
     ];
     for (i, expr) in expressions.iter().enumerate() {
-        source.push_str(&format!("fn c{i}(x: u8) requires ({expr}) == 0 {{}}\n"));
+        source.push_str(&format!(
+            "fn c{i}(x: u8, zero: u8) requires ({expr}) == 0 {{}}\n"
+        ));
     }
     source.push_str("fn shift(x: u8) requires (x << 1) == 254 {} fn main() { shift(255);\n");
     for i in 0..expressions.len() {
-        source.push_str(&format!("if true {{ defer match recover() {{ Some(info) => println(\"panic\"), None => {{}} }} c{i}(255); }}\n"));
+        source.push_str(&format!("if true {{ defer match recover() {{ Some(info) => println(\"panic\"), None => {{}} }} c{i}(255, 0); }}\n"));
     }
     source.push_str("println(\"end\"); }");
     for release in [false, true] {

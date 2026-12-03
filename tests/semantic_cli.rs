@@ -7520,7 +7520,7 @@ fn open_self_call_effects_preserve_effectful_overrides() {
     for (body, bit) in [
         ("select { sleep(0) => {} } return 2;", 4),
         ("let values = [1, 2]; return 2;", 1),
-        ("return 1 / 0;", 32),
+        ("let zero = 0; return 1 / zero;", 32),
     ] {
         let f = Fixture::new();
         let source = include_str!("../tests/regressions/open_method_effect_queries.wi")

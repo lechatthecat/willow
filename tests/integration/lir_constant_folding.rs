@@ -6,7 +6,8 @@ fn lir_constant_folding_preserves_evaluation_and_recovery() {
 fn base() -> i64 { print("base "); return 2; }
 fn divide() {
     defer { match recover() { Some(_) => println("recovered"), None => {} } }
-    println(10 / (2 - 2));
+    let two = 2;
+    println(10 / (two - two));
 }
 fn main() {
     println(base() ** (1 + 2));

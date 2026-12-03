@@ -53,7 +53,7 @@ fn verified_rejections_reach_build_gate() {
             "COUNTEREXAMPLE",
         ),
         (
-            "@pure @verified fn f()->i64 {return (-9223372036854775807-1)%-1;}",
+            "@pure @verified fn f()->i64 {let minimum = -9223372036854775808; return minimum % -1;}",
             "COUNTEREXAMPLE",
         ),
     ] {
@@ -201,10 +201,11 @@ fn verified_immutable_data_example_both_modes() {
 fn verified_quantifier_runtime_short_circuit_and_bounds() {
     let source = r#"
 fn main() {
-    println(forall(0, 3, |i:i64| i == 0 ? false : 1 / 0 > 0));
-    println(exists(0, 3, |i:i64| i == 0 ? true : 1 / 0 > 0));
+    let zero = 0;
+    println(forall(0, 3, |i:i64| i == 0 ? false : 1 / zero > 0));
+    println(exists(0, 3, |i:i64| i == 0 ? true : 1 / zero > 0));
     println(forall(9223372036854775806, 9223372036854775807, |i:i64| i == 9223372036854775806));
-    println(exists(1, 1, |i:i64| 1 / 0 > 0));
+    println(exists(1, 1, |i:i64| 1 / zero > 0));
     let iteration = 9;
     let a = [1,2].freeze();
     let mut total = 0;
@@ -304,8 +305,8 @@ fn inferred_loop_artifacts_and_build_gate() {
 fn inferred_loop_runtime_boundaries_and_captures_both_modes() {
     let source = r#"
 @pure @verified fn boundaries()->i64 ensures result==0 {
-    for i in 3..0 {return 1/0;}
-    for i in 9223372036854775807..(-9223372036854775807-1) {return 1/0;}
+    for i in 3..0 {return 1/(i-i);}
+    for i in 9223372036854775807..(-9223372036854775807-1) {return 1/(i-i);}
     for i in 9223372036854775806..9223372036854775807 {let x=i+1;continue;}
     for i in (-9223372036854775807-1)..(-9223372036854775806) {let x=i+1;}
     return 0;

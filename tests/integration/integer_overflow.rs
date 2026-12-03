@@ -546,7 +546,7 @@ fn integer_division_faults_recover_in_both_modes() {
     let mut source = String::from(
         "fn div(a: i64, b: i64) -> i64 { defer println(\"cleanup\"); return a / b; }\n\
          fn rem(a: i64, b: i64) -> i64 { defer println(\"cleanup\"); return a % b; }\n\
-         fn main() {\n",
+         fn main() { let zero = 0; let minimum = -9223372036854775808;\n",
     );
     let mut expected = String::new();
     for (expression, message, cleanup) in [
@@ -562,18 +562,10 @@ fn integer_division_faults_recover_in_both_modes() {
         ),
         ("div(7, 0)", "division by zero", true),
         ("rem(-7, 0)", "remainder by zero", true),
-        (
-            "(0 - 9223372036854775807 - 1) / (-1)",
-            "integer overflow: `i64::MIN / -1`",
-            false,
-        ),
-        (
-            "(0 - 9223372036854775807 - 1) % (-1)",
-            "integer overflow: `i64::MIN % -1`",
-            false,
-        ),
-        ("7 / 0", "division by zero", false),
-        ("(-7) % 0", "remainder by zero", false),
+        ("minimum / (-1)", "integer overflow: `i64::MIN / -1`", false),
+        ("minimum % (-1)", "integer overflow: `i64::MIN % -1`", false),
+        ("7 / zero", "division by zero", false),
+        ("(-7) % zero", "remainder by zero", false),
     ] {
         source.push_str(&format!(
             "if true {{ defer match recover() {{ Some(info) => println(info.message), None => {{}} }}\n\

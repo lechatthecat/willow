@@ -74,7 +74,7 @@ fn nonnegative_induction_faults_and_signed_remainders() {
             "0\n1\n0",
         ),
         (
-            "let mut i = 0; while i < 3 { println(i % 0); i = i + 1; }",
+            "let zero = 0; let mut i = 0; while i < 3 { println(i % zero); i = i + 1; }",
             "remainder by zero",
         ),
         (

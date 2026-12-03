@@ -351,7 +351,7 @@ fn main() { build(); }
 #[test]
 fn lir_callstack_constructor_frame_starts_after_argument_evaluation() {
     let source = r#"
-fn bad() -> i64 { return 1 / 0; }
+fn bad() -> i64 { let zero = 0; return 1 / zero; }
 class Item {
     pub init(self, value: i64) {}
 }
