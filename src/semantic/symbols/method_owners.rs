@@ -1,5 +1,5 @@
 //! Declaration-snapshot-local, path-compressed defining-class queries.
-use super::{SymbolRead, SymbolTable, record_read};
+use super::{SymbolRead, SymbolTable};
 use crate::semantic::ids::TypeId;
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +27,7 @@ impl SymbolTable {
     /// Keep the usual aggregate query for that external suffix of the chain.
     fn record_precheck_method_owner(&self, class: &str, method: &str, result: &Option<String>) {
         use crate::semantic::type_checker::precheck_journal as journal;
-        if !journal::is_active() {
+        if !self.journal.is_active() {
             return;
         }
         let mut current = class;
@@ -37,7 +37,7 @@ impl SymbolTable {
                 "symbols",
                 Some(serde_json::to_value(SymbolRead::Class(current.to_owned())).unwrap()),
             );
-            if !journal::has_written(&key) {
+            if !self.journal.has_written(&key) {
                 let external;
                 let value = if current == class {
                     result
@@ -69,7 +69,8 @@ impl SymbolTable {
     fn resolved_method_class_raw(&self, class: &str, method: &str) -> Option<String> {
         // Record the query even on a cache hit. Replaying all ancestor Class
         // reads would reintroduce depth-proportional work in every body.
-        record_read(|| SymbolRead::MethodOwner(class.to_owned(), method.to_owned()));
+        self.reads
+            .record(|| SymbolRead::MethodOwner(class.to_owned(), method.to_owned()));
         let mut cache = self.method_owners.borrow_mut();
         let MethodOwners {
             by_method,
@@ -119,7 +120,7 @@ mod tests {
     use super::*;
     use crate::diagnostics::Span;
     use crate::parser::ast::Type;
-    use crate::semantic::symbols::{ClassInfo, MethodInfo, SymbolReadCapture};
+    use crate::semantic::symbols::{ClassInfo, MethodInfo};
 
     fn class(name: &str, base: Option<&str>, methods: &[&str]) -> ClassInfo {
         ClassInfo {
@@ -320,7 +321,7 @@ mod tests {
         symbols.define_class("Child".into(), class("Child", Some("Base"), &[]));
         let read = SymbolRead::MethodOwner("Child".into(), "m".into());
         for _ in 0..2 {
-            let capture = SymbolReadCapture::begin();
+            let capture = symbols.reads.begin();
             assert_eq!(
                 symbols.resolved_method_class("Child", "m"),
                 Some("Base".into())
@@ -332,7 +333,7 @@ mod tests {
         assert_ne!(symbols.symbol_value(&read), before);
         let miss = SymbolRead::MethodOwner("Child".into(), "new".into());
         for _ in 0..2 {
-            let capture = SymbolReadCapture::begin();
+            let capture = symbols.reads.begin();
             assert_eq!(symbols.resolved_method_class("Child", "new"), None);
             assert_eq!(capture.finish(), vec![miss.clone()]);
         }
@@ -345,7 +346,7 @@ mod tests {
         use crate::semantic::type_checker::precheck_journal as journal;
         let mut symbols = SymbolTable::default();
         symbols.define_class("Base".into(), class("Base", None, &[]));
-        let capture = journal::begin();
+        let capture = symbols.journal.begin();
         symbols.define_class("Middle".into(), class("Middle", Some("Base"), &[]));
         symbols.define_class("Child".into(), class("Child", Some("Middle"), &[]));
         for _ in 0..2 {
@@ -377,9 +378,8 @@ mod tests {
 
     #[test]
     fn method_owner_precheck_own_hits_and_cycles_need_no_external_query() {
-        use crate::semantic::type_checker::precheck_journal as journal;
         let mut symbols = SymbolTable::default();
-        let capture = journal::begin();
+        let capture = symbols.journal.begin();
         symbols.define_class("A".into(), class("A", Some("B"), &["direct"]));
         symbols.define_class("B".into(), class("B", Some("A"), &[]));
         assert_eq!(

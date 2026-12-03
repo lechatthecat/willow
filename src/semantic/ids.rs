@@ -286,6 +286,10 @@ struct InternerOwner {
     id: u32,
     table: RefCell<SymbolTable>,
 }
+// Copy symbol IDs resolve through standard formatting/serialization callbacks,
+// which cannot accept an interner parameter. This registry is an adapter to
+// explicitly owned SymbolInterner arenas; final-owner drop reclaims an arena.
+// ACTIVE selects the entered arena, with guards restoring nesting on unwind.
 thread_local! {
     static OWNERS: RefCell<HashMap<u32, Rc<InternerOwner>>> = RefCell::new(HashMap::new());
     static ACTIVE: RefCell<Vec<SymbolInterner>> = const { RefCell::new(Vec::new()) };

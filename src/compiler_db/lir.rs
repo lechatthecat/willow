@@ -93,14 +93,23 @@ fn require_complete_facts(diagnostics: &[Diagnostic]) -> Result<()> {
 }
 
 impl LirQueries {
+    pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
+        self.units.set_context(context);
+        self.bodies.set_context(context);
+        self
+    }
+
     pub(crate) fn new(store: Rc<ArtifactStore>, overflow_checks: OverflowChecks) -> Self {
-        Self {
-            overflow_checks,
-            tracking: Default::default(),
-            store,
-            units: QueryTable::named("lir_unit"),
-            bodies: QueryTable::named("lir_body"),
-            generated: Default::default(),
+        {
+            let context = super::query::QueryContext::default();
+            Self {
+                overflow_checks,
+                tracking: Default::default(),
+                store,
+                units: QueryTable::in_context("lir_unit", &context),
+                bodies: QueryTable::in_context("lir_body", &context),
+                generated: Default::default(),
+            }
         }
     }
 

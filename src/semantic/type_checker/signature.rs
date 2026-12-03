@@ -126,7 +126,7 @@ impl TypeChecker {
 
     pub(super) fn normalized_signature(&mut self, f: &FunctionDecl) -> FuncInfo {
         if let Some(cache) = self.prechecks.clone()
-            && !super::precheck_journal::is_active()
+            && !self.symbols.journal.is_active()
         {
             let syntax = crate::compiler_db::syntax::input(&(
                 &f.name,
@@ -188,7 +188,7 @@ impl TypeChecker {
             self.signature_normalized.clear();
         }
         let missing_before = self.missing_collection_imports_reported.clone();
-        let capture = queries.as_ref().map(|_| SymbolReadCapture::begin());
+        let capture = queries.as_ref().map(|_| self.symbols.reads.begin());
         let start = self.errors.len();
         let params = self.normalize_param_types(&f.params);
         let param_infos = self.normalize_param_infos(&f.params);

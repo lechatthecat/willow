@@ -342,7 +342,13 @@ impl TypeChecker {
 
         if let Some((queries, unit)) = &self.declaration_queries {
             match queries.freeze(*unit, &self.symbols) {
-                Ok(symbols) => self.symbols = symbols,
+                Ok(mut symbols) => {
+                    // Serialized declarations contain no observation state. Keep
+                    // the checker's explicit contexts when hydrating the shell.
+                    symbols.reads = self.symbols.reads.clone();
+                    symbols.journal = self.symbols.journal.clone();
+                    self.symbols = symbols;
+                }
                 Err(error) => {
                     self.body_query_error = Some(error);
                     return;

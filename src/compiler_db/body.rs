@@ -116,6 +116,7 @@ pub(crate) struct BodySnapshot {
 }
 
 pub(crate) struct BodyQueries {
+    pub(crate) reads: crate::semantic::symbols::SymbolReadContext,
     expanded: std::cell::RefCell<HashMap<BodyId, Rc<serde_json::Value>>>,
     checks: std::cell::RefCell<HashMap<(BodyId, CheckKind), Rc<CheckRecord>>>,
     active_checks: std::cell::RefCell<HashSet<(BodyId, CheckKind)>>,
@@ -144,6 +145,14 @@ pub(crate) struct BodyQueries {
 }
 
 impl BodyQueries {
+    pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
+        self.typed.set_context(context);
+        self.normalized.set_context(context);
+        self.assignment.set_context(context);
+        self.borrows.set_context(context);
+        self
+    }
+
     pub(crate) fn reuse_checks(
         &self,
         previous: &Self,
@@ -403,7 +412,8 @@ impl BodyQueries {
         class: crate::semantic::ids::TypeId,
         method: &str,
     ) -> Vec<crate::semantic::ids::FunctionId> {
-        crate::semantic::symbols::record_read(|| SymbolRead::Dispatch(class, method.to_owned()));
+        self.reads
+            .record(|| SymbolRead::Dispatch(class, method.to_owned()));
         let (unit, _) = self
             .index
             .owner(body)
@@ -864,28 +874,32 @@ impl BodyQueries {
     }
 
     pub(crate) fn new(store: Rc<ArtifactStore>, index: Rc<BodyIndex>) -> Self {
-        Self {
-            expanded: Default::default(),
-            checks: Default::default(),
-            active_checks: Default::default(),
-            signature_checks: Default::default(),
-            concurrency_checks: Default::default(),
-            async_borrow_checks: Default::default(),
-            store,
-            index,
-            typed: QueryTable::named("typed_body"),
-            tracking: Default::default(),
-            dispatch: Default::default(),
-            correspondence: Default::default(),
-            candidates: Default::default(),
-            signatures: Default::default(),
-            dependencies: Default::default(),
-            typechecks: Default::default(),
-            reused: Default::default(),
-            seeded: Default::default(),
-            normalized: QueryTable::named("normalized_body"),
-            assignment: QueryTable::named("definite_assignment"),
-            borrows: QueryTable::named("async_borrow_report"),
+        {
+            let context = super::query::QueryContext::default();
+            Self {
+                reads: Default::default(),
+                expanded: Default::default(),
+                checks: Default::default(),
+                active_checks: Default::default(),
+                signature_checks: Default::default(),
+                concurrency_checks: Default::default(),
+                async_borrow_checks: Default::default(),
+                store,
+                index,
+                typed: QueryTable::in_context("typed_body", &context),
+                tracking: Default::default(),
+                dispatch: Default::default(),
+                correspondence: Default::default(),
+                candidates: Default::default(),
+                signatures: Default::default(),
+                dependencies: Default::default(),
+                typechecks: Default::default(),
+                reused: Default::default(),
+                seeded: Default::default(),
+                normalized: QueryTable::in_context("normalized_body", &context),
+                assignment: QueryTable::in_context("definite_assignment", &context),
+                borrows: QueryTable::in_context("async_borrow_report", &context),
+            }
         }
     }
 
@@ -997,7 +1011,7 @@ impl BodyQueries {
         let Some((unit, owner_id)) = self.index.owner(id) else {
             return self.definite_assignment(id, compute);
         };
-        let mut reads = crate::semantic::symbols::SymbolReadCapture::current();
+        let mut reads = self.reads.current();
         if let super::ids::BodyOwner::Constructor { owner, .. } = owner_id {
             let key = SymbolRead::Class(owner.name().to_string());
             if !reads.contains(&key) {
@@ -1101,7 +1115,7 @@ impl BodyQueries {
             .typed
             .query_async(id, async {
                 self.typechecks.set(self.typechecks.get() + 1);
-                let reads = crate::semantic::symbols::SymbolReadCapture::begin();
+                let reads = self.reads.begin();
                 let value = compute.await?;
                 self.dependencies.borrow_mut().insert(id, reads.finish());
                 let artifact = self.store.write(&value)?;

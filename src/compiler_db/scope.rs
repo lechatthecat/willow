@@ -81,6 +81,11 @@ pub(crate) struct ScopeQueries {
 }
 
 impl ScopeQueries {
+    pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
+        self.scopes.set_context(context);
+        self
+    }
+
     pub(crate) fn new(store: Rc<ArtifactStore>) -> Self {
         Self {
             store,

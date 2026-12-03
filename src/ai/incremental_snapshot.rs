@@ -311,22 +311,17 @@ impl Plan {
         }
     }
 }
-thread_local! { static PLAN: RefCell<Option<Rc<RefCell<Plan>>>> = const { RefCell::new(None) }; }
-/// Installs a revision's snapshot plan for the type-checker hooks below and
-/// restores the enclosing plan on drop.
-///
-/// The hooks (`record_*`, `capture_incremental`) run deep inside the frontend
-/// checking pass, which is shared with ordinary builds that never snapshot, so
-/// they reach the plan through `PLAN` instead of a parameter threaded through
-/// every checking entry point. Consumers after the frontend pass, such as
-/// [`incremental_snapshot`], take the plan explicitly from this scope.
+/// Revision-owned capture context, passed through compiler inputs to effect queries.
+/// Clones share only this revision's plan; ordinary compilations use an empty context.
+#[derive(Clone, Default)]
 pub(crate) struct CaptureScope {
     plan: Option<Rc<RefCell<Plan>>>,
-    previous: Option<Rc<RefCell<Plan>>>,
 }
-impl Drop for CaptureScope {
-    fn drop(&mut self) {
-        PLAN.with(|p| *p.borrow_mut() = self.previous.take());
+impl std::fmt::Debug for CaptureScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptureScope")
+            .field("active", &self.plan.is_some())
+            .finish()
     }
 }
 impl VerificationSnapshotState {
@@ -413,10 +408,7 @@ impl VerificationSnapshotState {
                 owner_checks: 0,
             }))
         });
-        CaptureScope {
-            previous: PLAN.with(|slot| slot.replace(plan.clone())),
-            plan,
-        }
+        CaptureScope { plan }
     }
     fn current_function(&self, id: &str) -> Function {
         let record = &self.records[id];
@@ -611,169 +603,175 @@ impl VerificationSnapshotState {
     }
 }
 
-pub(crate) fn record_annotation_start(unit: UnitId, start: usize) {
-    PLAN.with(|slot| {
-        if let Some(plan) = slot.borrow().as_ref() {
-            plan.borrow_mut().annotation_starts.insert(unit, start);
+impl CaptureScope {
+    pub(crate) fn record_annotation_start(&self, unit: UnitId, start: usize) {
+        {
+            if let Some(plan) = self.plan.as_ref() {
+                plan.borrow_mut().annotation_starts.insert(unit, start);
+            }
         }
-    });
-}
-pub(crate) fn record_declaration(unit: UnitId, item: &Item) {
-    let declaration = match item {
-        Item::Class(value) => Some((format!("class:{}", value.name), value.span)),
-        Item::Interface(value) => Some((format!("interface:{}", value.name), value.span)),
-        Item::Enum(value) => Some((format!("enum:{}", value.name), value.span)),
-        _ => None,
-    };
-    if let Some((name, span)) = declaration {
-        PLAN.with(|slot| {
-            if let Some(plan) = slot.borrow().as_ref() {
-                let mut plan = plan.borrow_mut();
-                plan.symbol_owners
-                    .extend(symbols::owners_of(std::iter::once(item)));
-                let key = (unit, name);
-                plan.pending_declarations.remove(&key);
-                plan.declarations.insert(key, span);
-                match item {
-                    Item::Class(class) if class.constructors.is_empty() => {
-                        plan.bodyless.insert((unit, class.name.clone()), false);
+    }
+    pub(crate) fn record_declaration(&self, unit: UnitId, item: &Item) {
+        let declaration = match item {
+            Item::Class(value) => Some((format!("class:{}", value.name), value.span)),
+            Item::Interface(value) => Some((format!("interface:{}", value.name), value.span)),
+            Item::Enum(value) => Some((format!("enum:{}", value.name), value.span)),
+            _ => None,
+        };
+        if let Some((name, span)) = declaration {
+            {
+                if let Some(plan) = self.plan.as_ref() {
+                    let mut plan = plan.borrow_mut();
+                    plan.symbol_owners
+                        .extend(symbols::owners_of(std::iter::once(item)));
+                    let key = (unit, name);
+                    plan.pending_declarations.remove(&key);
+                    plan.declarations.insert(key, span);
+                    match item {
+                        Item::Class(class) if class.constructors.is_empty() => {
+                            plan.bodyless.insert((unit, class.name.clone()), false);
+                        }
+                        Item::Enum(enumeration) => {
+                            plan.bodyless.insert((unit, enumeration.name.clone()), true);
+                        }
+                        _ => {}
                     }
-                    Item::Enum(enumeration) => {
-                        plan.bodyless.insert((unit, enumeration.name.clone()), true);
-                    }
-                    _ => {}
                 }
             }
-        });
+        }
     }
-}
-pub(crate) fn record_root(unit: UnitId, item: usize, function: &FunctionDecl) {
-    PLAN.with(|slot| {
-        if let Some(plan) = slot.borrow().as_ref() {
-            let mut plan = plan.borrow_mut();
-            let source = generics::source_spelling(&function.name);
-            plan.source_keys
-                .entry((unit, FunctionId::free(&source)))
-                .or_default()
-                .insert(function.body.id);
-            if plan
-                .current_keys
-                .insert((unit, FunctionId::free(&function.name)), function.body.id)
-                .is_some()
-            {
-                plan.retry = Some(SnapshotRetry::ColdCompilation);
+    pub(crate) fn record_root(&self, unit: UnitId, item: usize, function: &FunctionDecl) {
+        {
+            if let Some(plan) = self.plan.as_ref() {
+                let mut plan = plan.borrow_mut();
+                let source = generics::source_spelling(&function.name);
+                plan.source_keys
+                    .entry((unit, FunctionId::free(&source)))
+                    .or_default()
+                    .insert(function.body.id);
+                if plan
+                    .current_keys
+                    .insert((unit, FunctionId::free(&function.name)), function.body.id)
+                    .is_some()
+                {
+                    plan.retry = Some(SnapshotRetry::ColdCompilation);
+                }
+                plan.current_roots.insert(
+                    function.body.id,
+                    Root {
+                        item,
+                        kind: RootKind::Function,
+                        span: function.span,
+                        key: (unit, FunctionId::free(&function.name)),
+                    },
+                );
             }
-            plan.current_roots.insert(
-                function.body.id,
-                Root {
-                    item,
-                    kind: RootKind::Function,
-                    span: function.span,
-                    key: (unit, FunctionId::free(&function.name)),
-                },
-            );
         }
-    });
-}
-pub(crate) fn record_method(
-    unit: UnitId,
-    item: usize,
-    member: usize,
-    class: &ClassDecl,
-    method: &crate::parser::ast::MethodDecl,
-) {
-    PLAN.with(|slot| {
-        if let Some(plan) = slot.borrow().as_ref() {
-            let mut plan = plan.borrow_mut();
-            let key = (
-                unit,
-                FunctionId::method(
-                    crate::semantic::ids::TypeId::local(&class.name),
-                    &method.name,
-                ),
-            );
-            if plan.current_keys.insert(key, method.body.id).is_some() {
-                plan.retry = Some(SnapshotRetry::ColdCompilation);
+    }
+    pub(crate) fn record_method(
+        &self,
+        unit: UnitId,
+        item: usize,
+        member: usize,
+        class: &ClassDecl,
+        method: &crate::parser::ast::MethodDecl,
+    ) {
+        {
+            if let Some(plan) = self.plan.as_ref() {
+                let mut plan = plan.borrow_mut();
+                let key = (
+                    unit,
+                    FunctionId::method(
+                        crate::semantic::ids::TypeId::local(&class.name),
+                        &method.name,
+                    ),
+                );
+                if plan.current_keys.insert(key, method.body.id).is_some() {
+                    plan.retry = Some(SnapshotRetry::ColdCompilation);
+                }
+                plan.current_roots.insert(
+                    method.body.id,
+                    Root {
+                        item,
+                        kind: RootKind::Method(member),
+                        span: method.span,
+                        key,
+                    },
+                );
             }
-            plan.current_roots.insert(
-                method.body.id,
-                Root {
-                    item,
-                    kind: RootKind::Method(member),
-                    span: method.span,
-                    key,
-                },
-            );
         }
-    });
-}
-pub(crate) fn record_constructor(
-    unit: UnitId,
-    item: usize,
-    member: usize,
-    class: &ClassDecl,
-    constructor: &crate::parser::ast::ConstructorDecl,
-) {
-    record_member_root(
-        unit,
-        item,
-        RootKind::Constructor(member),
-        constructor.body.id,
-        constructor.span,
-        FunctionId::method(TypeId::local(&class.name), "init"),
-    );
-}
-pub(crate) fn record_default(
-    unit: UnitId,
-    item: usize,
-    member: usize,
-    interface: &crate::parser::ast::InterfaceDecl,
-    method: &crate::parser::ast::InterfaceMethodDecl,
-) {
-    if let Some(body) = &method.default_body {
-        record_member_root(
+    }
+    pub(crate) fn record_constructor(
+        &self,
+        unit: UnitId,
+        item: usize,
+        member: usize,
+        class: &ClassDecl,
+        constructor: &crate::parser::ast::ConstructorDecl,
+    ) {
+        self.record_member_root(
             unit,
             item,
-            RootKind::Default(member),
-            body.id,
-            method.span,
-            FunctionId::synthetic_method(
-                TypeId::local(&interface.name),
-                format!("$default${}", method.name),
-                crate::qualified_name::SyntheticKind::InterfaceDefault,
-            ),
+            RootKind::Constructor(member),
+            constructor.body.id,
+            constructor.span,
+            FunctionId::method(TypeId::local(&class.name), "init"),
         );
     }
-}
-fn record_member_root(
-    unit: UnitId,
-    item: usize,
-    kind: RootKind,
-    body: BodyId,
-    span: Span,
-    id: FunctionId,
-) {
-    PLAN.with(|slot| {
-        if let Some(plan) = slot.borrow().as_ref() {
-            let mut plan = plan.borrow_mut();
-            let key = (unit, id);
-            if matches!(kind, RootKind::Constructor(_)) {
-                plan.current_keys.entry(key).or_insert(body);
-                plan.constructor_groups.entry(key).or_default().insert(body);
-            } else if plan.current_keys.insert(key, body).is_some() {
-                plan.retry = Some(SnapshotRetry::ColdCompilation);
-            }
-            plan.current_roots.insert(
-                body,
-                Root {
-                    item,
-                    kind,
-                    span,
-                    key,
-                },
+    pub(crate) fn record_default(
+        &self,
+        unit: UnitId,
+        item: usize,
+        member: usize,
+        interface: &crate::parser::ast::InterfaceDecl,
+        method: &crate::parser::ast::InterfaceMethodDecl,
+    ) {
+        if let Some(body) = &method.default_body {
+            self.record_member_root(
+                unit,
+                item,
+                RootKind::Default(member),
+                body.id,
+                method.span,
+                FunctionId::synthetic_method(
+                    TypeId::local(&interface.name),
+                    format!("$default${}", method.name),
+                    crate::qualified_name::SyntheticKind::InterfaceDefault,
+                ),
             );
         }
-    });
+    }
+    fn record_member_root(
+        &self,
+        unit: UnitId,
+        item: usize,
+        kind: RootKind,
+        body: BodyId,
+        span: Span,
+        id: FunctionId,
+    ) {
+        {
+            if let Some(plan) = self.plan.as_ref() {
+                let mut plan = plan.borrow_mut();
+                let key = (unit, id);
+                if matches!(kind, RootKind::Constructor(_)) {
+                    plan.current_keys.entry(key).or_insert(body);
+                    plan.constructor_groups.entry(key).or_default().insert(body);
+                } else if plan.current_keys.insert(key, body).is_some() {
+                    plan.retry = Some(SnapshotRetry::ColdCompilation);
+                }
+                plan.current_roots.insert(
+                    body,
+                    Root {
+                        item,
+                        kind,
+                        span,
+                        key,
+                    },
+                );
+            }
+        }
+    }
 }
 fn imports(program: &Program) -> String {
     hash_serialized(&crate::compiler_db::syntax::semantic(&(
@@ -805,8 +803,8 @@ pub(crate) fn capture_incremental(
         queries,
     } = origin;
     let local_effects = |id| queries.effect_seed(unit, id);
-    let plan = PLAN.with(|slot| slot.borrow().clone());
-    let Some(plan) = plan else {
+    let snapshot = queries.snapshot.borrow();
+    let Some(plan) = snapshot.plan.as_ref() else {
         return capture(
             program,
             graph,

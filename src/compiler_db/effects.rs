@@ -261,6 +261,7 @@ impl EffectRootLocation {
 }
 
 pub(crate) struct EffectQueries {
+    pub(crate) snapshot: std::cell::RefCell<crate::ai::incremental_snapshot::CaptureScope>,
     pub(crate) proofs: std::cell::RefCell<crate::semantic::verification::modular::World>,
     /// Body-derived purity for this checking session; external declarations and
     /// persistent runtime-effect summaries cannot supply these proofs.
@@ -317,6 +318,7 @@ pub(crate) struct EffectQueries {
 impl Default for EffectQueries {
     fn default() -> Self {
         Self {
+            snapshot: Default::default(),
             proofs: Default::default(),
             purity_facts: Default::default(),
             loan_retention_facts: Default::default(),
@@ -558,6 +560,11 @@ impl StoredEffectUnit {
 }
 
 impl EffectQueries {
+    pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
+        self.units.set_context(context);
+        self
+    }
+
     pub(crate) fn register_root(&self, unit: UnitId, body: BodyId, location: EffectRootLocation) {
         self.unseen_roots
             .borrow_mut()

@@ -162,6 +162,7 @@ impl AnalysisRevision {
             ai::VerificationSnapshotState::default()
         };
         let capture_scope = delta.then(|| snapshot_state.capture_scope());
+        inputs.snapshot = capture_scope.clone().unwrap_or_default();
         let frontend = crate::run_frontend_revision(
             &source,
             root,
@@ -205,6 +206,9 @@ impl AnalysisRevision {
                 session.project_root.as_deref(),
             )?)
         };
+        // The retained frontend needs query results, not this revision's capture
+        // plan (which owns the previous snapshot and temporary selection maps).
+        *frontend.db.effects.snapshot.borrow_mut() = Default::default();
         drop(capture_scope);
         let snapshot = match &update {
             ai::VerificationSnapshotUpdate::Full(snapshot) => snapshot,

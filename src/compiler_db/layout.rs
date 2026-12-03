@@ -315,24 +315,27 @@ pub(crate) struct LayoutQueries {
 
 impl Default for LayoutQueries {
     fn default() -> Self {
-        let queries = Self {
-            tracking: Default::default(),
-            declarations: Default::default(),
-            pending: Default::default(),
-            completed: Default::default(),
-            bases: QueryTable::named("class_base"),
-            runtime_ids: QueryTable::named("runtime_type_id"),
-            registered_runtime_ids: Default::default(),
-            fields: QueryTable::named("class_layout"),
-            slots: QueryTable::named("class_vslots"),
-            interfaces: QueryTable::named("interface_composition"),
-            object_layouts: QueryTable::named("object_layout"),
-            gc_layouts: QueryTable::named("gc_trace_layout"),
-            gc_named_types: QueryTable::named("gc_named_type"),
-            #[cfg(test)]
-            work: Default::default(),
-            #[cfg(test)]
-            declaration_visits: Default::default(),
+        let queries = {
+            let context = super::query::QueryContext::default();
+            Self {
+                tracking: Default::default(),
+                declarations: Default::default(),
+                pending: Default::default(),
+                completed: Default::default(),
+                bases: QueryTable::in_context("class_base", &context),
+                runtime_ids: QueryTable::in_context("runtime_type_id", &context),
+                registered_runtime_ids: Default::default(),
+                fields: QueryTable::in_context("class_layout", &context),
+                slots: QueryTable::in_context("class_vslots", &context),
+                interfaces: QueryTable::in_context("interface_composition", &context),
+                object_layouts: QueryTable::in_context("object_layout", &context),
+                gc_layouts: QueryTable::in_context("gc_trace_layout", &context),
+                gc_named_types: QueryTable::in_context("gc_named_type", &context),
+                #[cfg(test)]
+                work: Default::default(),
+                #[cfg(test)]
+                declaration_visits: Default::default(),
+            }
         };
         // The one builtin class with a field layout but no declaration: a
         // panic handler reads `PanicInfo` fields, while a user class that
@@ -358,6 +361,18 @@ impl Default for LayoutQueries {
 }
 
 impl LayoutQueries {
+    pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
+        self.bases.set_context(context);
+        self.runtime_ids.set_context(context);
+        self.fields.set_context(context);
+        self.slots.set_context(context);
+        self.interfaces.set_context(context);
+        self.object_layouts.set_context(context);
+        self.gc_layouts.set_context(context);
+        self.gc_named_types.set_context(context);
+        self
+    }
+
     pub(crate) fn set_tracking(
         &self,
         queries: std::rc::Rc<RefCell<super::incremental::SyntaxQueries>>,

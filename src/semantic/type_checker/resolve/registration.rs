@@ -141,8 +141,8 @@ impl TypeChecker {
     }
 
     pub(super) fn registration_module_path(&self, path: &str) -> Option<&String> {
-        if super::precheck_journal::is_active() {
-            super::precheck_journal::read(
+        if self.symbols.journal.is_active() {
+            self.symbols.journal.read(
                 super::precheck_journal::Key::new("registration_path", Some(path.into())),
                 serde_json::to_value(self.registration_import_paths.get(path)).unwrap(),
             );

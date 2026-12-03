@@ -60,6 +60,11 @@ pub(crate) struct ModuleDependencies {
 }
 
 impl ModuleDependencies {
+    pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
+        self.closure_queries.set_context(context);
+        self
+    }
+
     /// Source spans retain the consumer unit even after bodies are offloaded.
     /// Entry is absent from the imported modules and uses the session root.
     pub(crate) fn paths_for(&self, program: &crate::parser::ast::Program) -> ModulePaths<'_> {

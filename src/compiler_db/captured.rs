@@ -6,6 +6,11 @@ use super::{
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
+// This is a scoped candidate-filesystem transaction, shared by source reads,
+// module discovery and package resolution invoked through public compiler entry
+// points. It deliberately covers the entire synchronous verification call, not
+// a particular query table. SourceOverlay is thread-bound and restores the prior
+// transaction on every exit; independent threads keep independent file views.
 thread_local! {
     static SOURCE_OVERLAY: std::cell::RefCell<OverlayInputs> = const { std::cell::RefCell::new(OverlayInputs { sources: std::collections::BTreeMap::new(), inventory: None }) };
 }

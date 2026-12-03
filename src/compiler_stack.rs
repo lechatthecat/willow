@@ -11,15 +11,20 @@ use std::task::{Context, Poll, Waker};
 #[derive(Clone, Copy)]
 struct Task {
     data: *mut (),
-    poll: unsafe fn(*mut (), &mut Context<'_>) -> Poll<()>,
+    poll: unsafe fn(*mut (), &Executor, &mut Context<'_>) -> Poll<()>,
     child: unsafe fn(*mut ()) -> Option<Task>,
     cancel: unsafe fn(*mut ()),
 }
 struct Executor {
-    child: Option<Task>,
+    child: Cell<Option<Task>>,
 }
+// Only an adapter for Future::poll and Drop, whose standard signatures cannot
+// receive our executor. Work and child state belong to run's stack-local context;
+// task polling passes that context explicitly. The scoped pointer is restored on
+// unwind/nested runs, never retained in compiler data or shared across threads.
+// Keeping this adapter avoids allocating/refcounting a context for every frame.
 thread_local! {
-    static EXECUTOR: Cell<*mut Executor> = const { Cell::new(std::ptr::null_mut()) };
+    static EXECUTOR: Cell<*const Executor> = const { Cell::new(std::ptr::null()) };
 }
 #[cfg(test)]
 thread_local! {
@@ -68,7 +73,7 @@ impl<'a, T> Continuation<'a, T> {
 }
 // Moving the wrapper never moves its boxed state or pinned future.
 impl<T> Unpin for Continuation<'_, T> {}
-unsafe fn poll_state<T>(data: *mut (), context: &mut Context<'_>) -> Poll<()> {
+unsafe fn poll_state<T>(data: *mut (), executor: &Executor, context: &mut Context<'_>) -> Poll<()> {
     // SAFETY: the executor retains the owning parent until this task finishes.
     // The box is stable; only its active leaf is polled. No parent is polled
     // concurrently, and a parent's next poll is the only operation that can
@@ -88,10 +93,7 @@ unsafe fn poll_state<T>(data: *mut (), context: &mut Context<'_>) -> Poll<()> {
             Poll::Ready(())
         }
         Poll::Pending => {
-            state.child = EXECUTOR.with(|slot| {
-                // SAFETY: the executor is live throughout this poll.
-                unsafe { (*slot.get()).child }
-            });
+            state.child = executor.child.get();
             Poll::Pending
         }
     }
@@ -115,17 +117,17 @@ impl<T> Future for Continuation<'_, T> {
             );
             // SAFETY: run installs its live executor for each synchronous poll.
             // Child polls only register work; they never poll another task.
-            let executor = unsafe { &mut *executor };
+            let executor = unsafe { &*executor };
             assert!(
-                executor.child.is_none(),
+                executor.child.get().is_none(),
                 "multiple active compiler children"
             );
-            executor.child = Some(Task {
+            executor.child.set(Some(Task {
                 data: (&mut **state as *mut State<'_, T>).cast(),
                 poll: poll_state::<T>,
                 child: child_state::<T>,
                 cancel: cancel_state::<T>,
-            });
+            }));
         });
         Poll::Pending
     }
@@ -153,9 +155,13 @@ impl<T> Drop for Continuation<'_, T> {
                 // SAFETY: run retains the active executor. A custom Future may
                 // poll then drop a temporary child before yielding; remove that
                 // registration before its state is freed.
-                let executor = unsafe { &mut *executor };
-                if executor.child.is_some_and(|task| task.data == address) {
-                    executor.child = None;
+                let executor = unsafe { &*executor };
+                if executor
+                    .child
+                    .get()
+                    .is_some_and(|task| task.data == address)
+                {
+                    executor.child.set(None);
                 }
             }
         });
@@ -186,8 +192,10 @@ pub(crate) fn run_ready<T>(future: impl Future<Output = T>) -> T {
 
 /// Drive a recursive compiler computation with constant native poll depth.
 pub(crate) fn run<T>(mut root: Continuation<'_, T>) -> T {
-    let mut executor = Executor { child: None };
-    struct Restore(*mut Executor);
+    let executor = Executor {
+        child: Cell::new(None),
+    };
+    struct Restore(*const Executor);
     impl Drop for Restore {
         fn drop(&mut self) {
             EXECUTOR.with(|slot| slot.set(self.0));
@@ -200,7 +208,7 @@ pub(crate) fn run<T>(mut root: Continuation<'_, T>) -> T {
         let live = n.get().0 + 1;
         n.set((live, live.max(n.get().1)));
     });
-    let _restore = Restore(EXECUTOR.with(|slot| slot.replace(&mut executor)));
+    let _restore = Restore(EXECUTOR.with(|slot| slot.replace(&executor)));
     let state = root.state.as_mut().unwrap();
     let mut work = vec![Task {
         data: (&mut **state as *mut State<'_, T>).cast(),
@@ -210,12 +218,12 @@ pub(crate) fn run<T>(mut root: Continuation<'_, T>) -> T {
     }];
     let mut context = Context::from_waker(Waker::noop());
     while let Some(task) = work.pop() {
-        executor.child = None;
+        executor.child.set(None);
         // SAFETY: work contains the root and children registered by retained
         // ancestors. Each child finishes before its ancestor is polled again.
-        match unsafe { (task.poll)(task.data, &mut context) } {
+        match unsafe { (task.poll)(task.data, &executor, &mut context) } {
             Poll::Ready(()) => {
-                assert!(executor.child.is_none());
+                assert!(executor.child.get().is_none());
             }
             Poll::Pending => {
                 let child = executor

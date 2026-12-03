@@ -3,7 +3,7 @@
 mod calls;
 mod classes;
 
-use super::precheck_journal::{Map, Set};
+use super::precheck_journal::{JournalContext, Map, Set};
 use super::*;
 use crate::id_collections::IdMap;
 use crate::parser::ownership::NodeMut;
@@ -31,6 +31,7 @@ struct DeferredClass {
 
 /// One owned template per source declaration across every checker in a build.
 pub(crate) struct TemplateRegistry {
+    pub(crate) journal: JournalContext,
     pub capture_source_references: bool,
     pub module_paths: Rc<Map<crate::diagnostics::FileId, String>>,
     requested: Map<InstantiationKey, ()>,
@@ -71,19 +72,25 @@ pub(crate) struct TemplateRegistry {
 }
 impl Default for TemplateRegistry {
     fn default() -> Self {
+        Self::new(&JournalContext::default())
+    }
+}
+impl TemplateRegistry {
+    pub(crate) fn new(context: &JournalContext) -> Self {
         Self {
+            journal: context.clone(),
             capture_source_references: Default::default(),
-            module_paths: Rc::new(Map::new("registry.module_paths")),
-            requested: Map::new("registry.requested"),
-            nominal_types: Map::new("registry.nominal_types"),
-            instantiated_classes: Map::new("registry.instantiated_classes"),
-            requested_methods: Map::new("registry.requested_methods"),
-            deferred_classes: Map::new("registry.deferred_classes"),
-            method_templates: Map::new("registry.method_templates"),
-            functions: Map::new("registry.functions"),
-            classes: Rc::new(Map::new("registry.classes")),
-            interfaces: Map::new("registry.interfaces"),
-            interface_instances: Map::new("registry.interface_instances"),
+            module_paths: Rc::new(Map::new("registry.module_paths", context)),
+            requested: Map::new("registry.requested", context),
+            nominal_types: Map::new("registry.nominal_types", context),
+            instantiated_classes: Map::new("registry.instantiated_classes", context),
+            requested_methods: Map::new("registry.requested_methods", context),
+            deferred_classes: Map::new("registry.deferred_classes", context),
+            method_templates: Map::new("registry.method_templates", context),
+            functions: Map::new("registry.functions", context),
+            classes: Rc::new(Map::new("registry.classes", context)),
+            interfaces: Map::new("registry.interfaces", context),
+            interface_instances: Map::new("registry.interface_instances", context),
             #[cfg(test)]
             interface_specializations: Default::default(),
             #[cfg(test)]
@@ -96,8 +103,8 @@ impl Default for TemplateRegistry {
             function_copies: Default::default(),
             #[cfg(test)]
             class_copies: Default::default(),
-            origins: Default::default(),
-            runtime_names: Map::new("registry.runtime_names"),
+            origins: GeneratedOrigins::new(context),
+            runtime_names: Map::new("registry.runtime_names", context),
         }
     }
 }
@@ -108,9 +115,14 @@ pub(crate) struct GeneratedOrigins {
 }
 impl Default for GeneratedOrigins {
     fn default() -> Self {
+        Self::new(&JournalContext::default())
+    }
+}
+impl GeneratedOrigins {
+    pub(crate) fn new(context: &JournalContext) -> Self {
         Self {
-            bodies: Map::new("origins.bodies"),
-            initializers: Map::new("origins.initializers"),
+            bodies: Map::new("origins.bodies", context),
+            initializers: Map::new("origins.initializers", context),
         }
     }
 }
@@ -215,26 +227,31 @@ pub(crate) struct Generics {
 }
 impl Default for Generics {
     fn default() -> Self {
+        Self::new(&JournalContext::default())
+    }
+}
+impl Generics {
+    pub(crate) fn new(context: &JournalContext) -> Self {
         Self {
-            registry: Default::default(),
+            registry: Rc::new(RefCell::new(TemplateRegistry::new(context))),
             abstract_check: Default::default(),
             parameter_names: Default::default(),
-            rejected_parameter_methods: Set::new("generic.rejected_parameter_methods"),
+            rejected_parameter_methods: Set::new("generic.rejected_parameter_methods", context),
             source_symbols: Default::default(),
-            functions: Map::new("generic.functions"),
-            classes: Map::new("generic.classes"),
-            instances: Map::new("generic.instances"),
+            functions: Map::new("generic.functions", context),
+            classes: Map::new("generic.classes", context),
+            instances: Map::new("generic.instances", context),
             pending: Default::default(),
-            imported_types: Map::new("generic.imported_types"),
+            imported_types: Map::new("generic.imported_types", context),
             emitted: Default::default(),
-            logical_types: Map::new("generic.logical_types"),
-            nominal_aliases: Rc::new(Map::new("generic.nominal_aliases")),
+            logical_types: Map::new("generic.logical_types", context),
+            nominal_aliases: Rc::new(Map::new("generic.nominal_aliases", context)),
             active_class_depth: Default::default(),
-            calls: Map::new("generic.calls"),
-            function_paths: Map::new("generic.function_paths"),
-            class_paths: Map::new("generic.class_paths"),
-            objects: Map::new("generic.objects"),
-            default_copies: Map::new("generic.default_copies"),
+            calls: Map::new("generic.calls", context),
+            function_paths: Map::new("generic.function_paths", context),
+            class_paths: Map::new("generic.class_paths", context),
+            objects: Map::new("generic.objects", context),
+            default_copies: Map::new("generic.default_copies", context),
         }
     }
 }
@@ -1649,14 +1666,13 @@ impl TypeChecker {
         name.to_owned()
     }
 
-    pub(crate) fn validate_generic_templates(
-        &mut self,
-        file: crate::diagnostics::FileId,
-        program: &Program,
-    ) {
+    fn abstract_checker(&self) -> TypeChecker {
         // Abstract checking has a separate symbol/output epoch: no symbolic
         // type or speculative body can escape into the concrete artifact set.
-        let mut checker = TypeChecker::new();
+        let mut checker = TypeChecker::with_journal(&self.symbols.journal);
+        checker.generics.registry = Rc::new(RefCell::new(TemplateRegistry::new(
+            &self.generics.registry.borrow().journal,
+        )));
         checker.capture_call_sites = self.generics.registry.borrow().capture_source_references;
         *checker.symbols = self.symbols.clone();
         checker.resolution = self.resolution.clone();
@@ -1675,6 +1691,15 @@ impl TypeChecker {
         checker.generics.abstract_check = true;
         checker.prechecks = self.prechecks.clone();
         checker.precheck_context = self.precheck_context.clone();
+        checker
+    }
+
+    pub(crate) fn validate_generic_templates(
+        &mut self,
+        file: crate::diagnostics::FileId,
+        program: &Program,
+    ) {
+        let mut checker = self.abstract_checker();
         let contracts = program.items.iter().any(|item| match item {
             Item::Function(f) => !f.type_params.is_empty() && !f.effect_contracts.is_empty(),
             Item::Class(c) => {
@@ -1866,7 +1891,7 @@ impl TypeChecker {
 
     pub(crate) fn check_generic_instance(&mut self, instance: Instantiation) {
         if let Some(cache) = self.prechecks.clone()
-            && !super::precheck_journal::is_active()
+            && !self.symbols.journal.is_active()
         {
             let (name, file, id) = match &instance.item {
                 Item::Function(f) => (f.name.clone(), f.span.file_id, f.body.id),

@@ -90,15 +90,26 @@ fn partition<K: Copy + Eq + Hash, V: PartialEq>(
 }
 
 impl DeclarationQueries {
+    pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
+        self.scopes.set_context(context);
+        self.modules.set_context(context);
+        self.functions.set_context(context);
+        self.types.set_context(context);
+        self
+    }
+
     pub(crate) fn new(store: Rc<ArtifactStore>) -> Self {
-        Self {
-            tracking: Default::default(),
-            store,
-            prelude: OnceCell::new(),
-            scopes: QueryTable::named("visible_scope"),
-            modules: QueryTable::named("module_declarations"),
-            functions: QueryTable::named("function_signature"),
-            types: QueryTable::named("type_decl"),
+        {
+            let context = super::query::QueryContext::default();
+            Self {
+                tracking: Default::default(),
+                store,
+                prelude: OnceCell::new(),
+                scopes: QueryTable::in_context("visible_scope", &context),
+                modules: QueryTable::in_context("module_declarations", &context),
+                functions: QueryTable::in_context("function_signature", &context),
+                types: QueryTable::in_context("type_decl", &context),
+            }
         }
     }
 

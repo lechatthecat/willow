@@ -1,5 +1,5 @@
 //! Pre-expansion semantic results. Generic state changes are sparse replay logs.
-use super::precheck_journal::{self as journal, Key};
+use super::precheck_journal::Key;
 use super::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -605,7 +605,11 @@ impl TypeChecker {
         syntax: Input,
         check: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let Some(cache) = self.prechecks.clone().filter(|_| !journal::is_active()) else {
+        let Some(cache) = self
+            .prechecks
+            .clone()
+            .filter(|_| !self.symbols.journal.is_active())
+        else {
             return check(self);
         };
         let replay_start = std::time::Instant::now();
@@ -678,7 +682,10 @@ impl TypeChecker {
         let emitted = std::mem::take(&mut self.generics.emitted);
         let source_symbols = std::mem::take(&mut self.generics.source_symbols);
         let generation = self.error_generation;
-        let capture = journal::begin();
+        let capture = self
+            .symbols
+            .journal
+            .begin_with(&self.generics.registry.borrow().journal);
         let result = check(self);
         let journal = capture.finish();
         cache
@@ -729,7 +736,7 @@ impl TypeChecker {
         init: &Expr,
         class: &ClassDecl,
     ) {
-        if self.prechecks.is_none() || journal::is_active() {
+        if self.prechecks.is_none() || self.symbols.journal.is_active() {
             self.check_static_initializer(field, init, class);
             return;
         }
@@ -750,8 +757,8 @@ impl TypeChecker {
             name,
             |_| input(&(name, span)),
             |checker| {
-                if journal::is_active() {
-                    journal::read(
+                if checker.symbols.journal.is_active() {
+                    checker.symbols.journal.read(
                         Key::new("import_span", Some(name.into())),
                         crate::compiler_db::syntax::artifact(checker.imported_names.get(name))
                             .unwrap(),
@@ -767,8 +774,8 @@ impl TypeChecker {
             &f.name,
             |_| input(&(&f.name, f.span, &f.constant)),
             |checker| {
-                if journal::is_active() {
-                    journal::read(
+                if checker.symbols.journal.is_active() {
+                    checker.symbols.journal.read(
                         Key::new("function_span", Some(f.name.clone().into())),
                         crate::compiler_db::syntax::artifact(
                             checker
@@ -830,7 +837,7 @@ impl TypeChecker {
             .prechecks
             .clone()
             .or_else(|| self.declaration_cache.clone())
-            .filter(|_| !journal::is_active())
+            .filter(|_| !self.symbols.journal.is_active())
         else {
             return check(self);
         };
@@ -922,7 +929,7 @@ impl TypeChecker {
             .prechecks
             .clone()
             .or_else(|| self.declaration_cache.clone())
-            .filter(|_| !journal::is_active())
+            .filter(|_| !self.symbols.journal.is_active())
         else {
             check(self, None);
             return;
@@ -1118,7 +1125,7 @@ mod tests {
         assert_eq!(builds.get(), 0);
 
         checker.declaration_cache = Some(Rc::default());
-        let capture = journal::begin();
+        let capture = checker.symbols.journal.begin();
         assert_eq!(validate(&mut checker), 42);
         assert_eq!(builds.get(), 0);
         drop(capture);

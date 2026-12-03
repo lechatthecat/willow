@@ -129,6 +129,10 @@ pub(crate) fn cached_id_ends() -> [u64; 2] {
     ]
 }
 
+// Allocation caches, not semantic session state: disjoint atomic-reserved ranges
+// keep identities unique across independently compiled/retained syntax. AST
+// constructors and serde callbacks have no allocator parameter; thread caching
+// avoids an atomic operation per node. NodeIdSession scopes/restores both ranges.
 thread_local! {
     static BODY_IDS: std::cell::Cell<NodeIds> = const {
         std::cell::Cell::new(NodeIds { next: 0, end: 0 })

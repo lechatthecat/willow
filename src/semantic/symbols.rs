@@ -22,40 +22,56 @@ pub(crate) enum SymbolRead {
     Dispatch(TypeId, String),
 }
 
-thread_local! {
-    static BODY_READS: std::cell::RefCell<Vec<std::collections::HashSet<SymbolRead>>> = const { std::cell::RefCell::new(Vec::new()) };
+/// Read observations belong to one checking context. Body forks explicitly share
+/// it; unrelated symbol tables on the same thread never contribute dependencies.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SymbolReadContext(
+    Rc<std::cell::RefCell<Vec<std::collections::HashSet<SymbolRead>>>>,
+);
+
+impl SymbolReadContext {
+    pub(crate) fn begin(&self) -> SymbolReadCapture {
+        self.0.borrow_mut().push(Default::default());
+        SymbolReadCapture {
+            context: self.clone(),
+            finished: false,
+        }
+    }
+    pub(crate) fn current(&self) -> Vec<SymbolRead> {
+        self.0
+            .borrow()
+            .last()
+            .map(|reads| reads.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+    pub(crate) fn record(&self, make: impl FnOnce() -> SymbolRead) {
+        if let Some(reads) = self.0.borrow_mut().last_mut() {
+            reads.insert(make());
+        }
+    }
 }
 
-pub(crate) struct SymbolReadCapture;
+pub(crate) struct SymbolReadCapture {
+    context: SymbolReadContext,
+    finished: bool,
+}
 impl SymbolReadCapture {
-    pub(crate) fn begin() -> Self {
-        BODY_READS.with(|reads| reads.borrow_mut().push(Default::default()));
-        Self
-    }
-    pub(crate) fn current() -> Vec<SymbolRead> {
-        BODY_READS.with(|reads| {
-            reads
-                .borrow()
-                .last()
-                .map(|reads| reads.iter().cloned().collect())
-                .unwrap_or_default()
-        })
-    }
-    pub(crate) fn finish(self) -> Vec<SymbolRead> {
-        let reads = BODY_READS.with(|stack| {
-            let mut stack = stack.borrow_mut();
-            let reads = stack.pop().expect("body read capture");
-            reads.into_iter().collect()
-        });
-        std::mem::forget(self);
-        reads
+    pub(crate) fn finish(mut self) -> Vec<SymbolRead> {
+        let reads = self
+            .context
+            .0
+            .borrow_mut()
+            .pop()
+            .expect("body read capture");
+        self.finished = true;
+        reads.into_iter().collect()
     }
 }
 impl Drop for SymbolReadCapture {
     fn drop(&mut self) {
-        BODY_READS.with(|stack| {
-            stack.borrow_mut().pop();
-        });
+        if !self.finished {
+            self.context.0.borrow_mut().pop();
+        }
     }
 }
 /// Position-free key of one nominal declaration: its file and declared name
@@ -70,14 +86,6 @@ fn nominal_key_into(span: Span, declared: &str, key: &mut String) {
         .split_last()
         .map_or(base, |(_, name)| name);
     let _ = write!(key, "@{}:{base}", span.file_id.0);
-}
-
-pub(crate) fn record_read(make: impl FnOnce() -> SymbolRead) {
-    BODY_READS.with(|reads| {
-        if let Some(reads) = reads.borrow_mut().last_mut() {
-            reads.insert(make());
-        }
-    });
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -441,6 +449,10 @@ impl Default for DeclarationSymbols {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SymbolTable {
     #[serde(skip)]
+    pub(crate) reads: SymbolReadContext,
+    #[serde(skip)]
+    pub(crate) journal: crate::semantic::type_checker::precheck_journal::JournalContext,
+    #[serde(skip)]
     precheck_values: Rc<std::cell::RefCell<HashMap<SymbolRead, serde_json::Value>>>,
     scopes: super::scopes::Scopes<VarInfo>,
     #[serde(skip)]
@@ -626,6 +638,8 @@ impl SymbolTable {
     /// declarations is O(1), regardless of the number of registered symbols.
     pub(crate) fn fork_body_scope(&self) -> Self {
         Self {
+            reads: self.reads.clone(),
+            journal: self.journal.clone(),
             scopes: Default::default(),
             precheck_values: Rc::clone(&self.precheck_values),
             bare_enum_names: Rc::clone(&self.bare_enum_names),
@@ -638,6 +652,8 @@ impl SymbolTable {
     /// the `shared` modules, which the caller restores from its own copy.
     pub(crate) fn declaration_shell(&self, shared: &[ModuleId]) -> Self {
         Self {
+            reads: Default::default(),
+            journal: Default::default(),
             scopes: Default::default(),
             precheck_values: Default::default(),
             bare_enum_names: Default::default(),
@@ -723,7 +739,7 @@ impl SymbolTable {
         result
     }
     fn lookup_func_raw(&self, name: &str) -> Option<&FuncInfo> {
-        record_read(|| SymbolRead::Function(name.to_owned()));
+        self.reads.record(|| SymbolRead::Function(name.to_owned()));
         self.functions.get(&FunctionId::free_from_source_name(name))
     }
 
@@ -742,7 +758,7 @@ impl SymbolTable {
         result
     }
     fn lookup_class_raw(&self, name: &str) -> Option<&ClassInfo> {
-        record_read(|| SymbolRead::Class(name.to_owned()));
+        self.reads.record(|| SymbolRead::Class(name.to_owned()));
         self.classes.get(&TypeId::from_source_name(name))
     }
 
@@ -777,7 +793,7 @@ impl SymbolTable {
         result
     }
     fn lookup_module_raw(&self, name: &str) -> Option<&ModuleInfo> {
-        record_read(|| SymbolRead::Module(name.to_owned()));
+        self.reads.record(|| SymbolRead::Module(name.to_owned()));
         self.modules.get(self.module_names.get(name)?)
     }
 
@@ -790,7 +806,8 @@ impl SymbolTable {
         result
     }
     fn lookup_module_func_raw(&self, module: &str, name: &str) -> Option<&FuncInfo> {
-        record_read(|| SymbolRead::ModuleFunction(module.to_owned(), name.to_owned()));
+        self.reads
+            .record(|| SymbolRead::ModuleFunction(module.to_owned(), name.to_owned()));
         self.modules
             .get(self.module_names.get(module)?)?
             .functions
@@ -812,7 +829,7 @@ impl SymbolTable {
         result
     }
     fn lookup_enum_raw(&self, name: &str) -> Option<&EnumInfo> {
-        record_read(|| SymbolRead::Enum(name.to_owned()));
+        self.reads.record(|| SymbolRead::Enum(name.to_owned()));
         self.enums.get(&TypeId::from_source_name(name))
     }
 
@@ -822,7 +839,8 @@ impl SymbolTable {
         result
     }
     fn enum_nameable_bare_raw(&self, identity: &str) -> bool {
-        record_read(|| SymbolRead::EnumBare(identity.to_owned()));
+        self.reads
+            .record(|| SymbolRead::EnumBare(identity.to_owned()));
         self.bare_enum_names
             .borrow_mut()
             .get_or_insert_with(|| {
@@ -856,7 +874,7 @@ impl SymbolTable {
         result
     }
     fn lookup_interface_raw(&self, name: &str) -> Option<&InterfaceInfo> {
-        record_read(|| SymbolRead::Interface(name.to_owned()));
+        self.reads.record(|| SymbolRead::Interface(name.to_owned()));
         self.interfaces.get(&TypeId::from_source_name(name))
     }
 }
@@ -966,10 +984,10 @@ impl SymbolTable {
     }
     fn precheck_symbol_read(&self, read: SymbolRead, value: impl serde::Serialize) {
         use crate::semantic::type_checker::precheck_journal as journal;
-        if journal::is_active() {
+        if self.journal.is_active() {
             let value =
                 self.precheck_fingerprint(&read, || crate::compiler_db::syntax::semantic(&value));
-            journal::read(
+            self.journal.read(
                 journal::Key::new("symbols", Some(serde_json::to_value(read).unwrap())),
                 value,
             );
@@ -977,10 +995,10 @@ impl SymbolTable {
     }
     fn precheck_symbol_write(&self, read: SymbolRead) {
         use crate::semantic::type_checker::precheck_journal as journal;
-        if journal::is_active() {
+        if self.journal.is_active() {
             let key = journal::Key::new("symbols", Some(serde_json::to_value(&read).unwrap()));
             let value = self.precheck_value(&read);
-            journal::write(key, value);
+            self.journal.write(key, value);
         }
     }
     pub(crate) fn precheck_output(&self, read: &SymbolRead) -> serde_json::Value {
@@ -1072,7 +1090,7 @@ mod tests {
                 .collect(),
             },
         );
-        let capture = SymbolReadCapture::begin();
+        let capture = symbols.reads.begin();
         assert!(symbols.lookup_func("missing").is_none());
         assert!(symbols.lookup_module("m").is_some());
         assert!(symbols.lookup_module_func("m", "f").is_some());
@@ -1213,5 +1231,54 @@ mod tests {
         );
         assert_eq!(restored.lookup_var("local").unwrap().ty, Type::I64);
         assert_eq!(restored.next_synthetic_module_id, u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod observation_context_tests {
+    use super::*;
+
+    #[test]
+    fn independent_symbol_contexts_and_body_forks_capture_only_their_reads() {
+        let first = SymbolTable::default();
+        let second = SymbolTable::default();
+        let first_capture = first.reads.begin();
+        let second_capture = second.reads.begin();
+        first.lookup_func("first");
+        second.lookup_class("second");
+        first.fork_body_scope().lookup_enum("fork");
+        let restored: SymbolTable =
+            serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
+        restored.lookup_interface("detached");
+        assert_eq!(
+            second_capture.finish(),
+            vec![SymbolRead::Class("second".into())]
+        );
+        let reads: std::collections::HashSet<_> = first_capture.finish().into_iter().collect();
+        assert_eq!(
+            reads,
+            [
+                SymbolRead::Function("first".into()),
+                SymbolRead::Enum("fork".into())
+            ]
+            .into()
+        );
+    }
+
+    #[test]
+    fn nested_symbol_capture_unwind_restores_the_parent_without_leaks() {
+        let symbols = SymbolTable::default();
+        let outer = symbols.reads.begin();
+        symbols.lookup_func("outer");
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _inner = symbols.reads.begin();
+                symbols.lookup_func("inner");
+                panic!("abort inner");
+            }))
+            .is_err()
+        );
+        assert_eq!(outer.finish(), vec![SymbolRead::Function("outer".into())]);
+        assert!(symbols.reads.0.borrow().is_empty());
     }
 }

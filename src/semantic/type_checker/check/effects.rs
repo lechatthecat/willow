@@ -67,6 +67,10 @@ impl TypeChecker {
         self.indirect_lock.clear();
 
         let root_queries = self.effect_queries.clone();
+        let capture = root_queries
+            .as_ref()
+            .map(|(queries, _)| queries.snapshot.borrow().clone())
+            .unwrap_or_default();
         let register_root = |body, location| {
             if let Some((queries, unit)) = &root_queries {
                 queries.register_root(*unit, body, location);
@@ -75,12 +79,12 @@ impl TypeChecker {
         use crate::compiler_db::effects::EffectRootLocation;
         for (item_index, item) in program.items.iter().enumerate() {
             if let Some((_, unit)) = &root_queries {
-                crate::ai::incremental_snapshot::record_declaration(*unit, item);
+                capture.record_declaration(*unit, item);
             }
             match item {
                 Item::Function(function) => {
                     if let Some((_, unit)) = &root_queries {
-                        crate::ai::incremental_snapshot::record_root(*unit, item_index, function);
+                        capture.record_root(*unit, item_index, function);
                     }
                     register_root(function.body.id, EffectRootLocation::Function(item_index));
                     self.effect_index
@@ -95,9 +99,7 @@ impl TypeChecker {
                         .map_or(owner, |info| TypeId::from_source_name(&info.name));
                     for (member, method) in class.methods.iter().enumerate() {
                         if let Some((_, unit)) = &root_queries {
-                            crate::ai::incremental_snapshot::record_method(
-                                *unit, item_index, member, class, method,
-                            );
+                            capture.record_method(*unit, item_index, member, class, method);
                         }
                         register_root(
                             method.body.id,
@@ -116,7 +118,7 @@ impl TypeChecker {
                     }
                     for (member, constructor) in class.constructors.iter().enumerate() {
                         if let Some((_, unit)) = &root_queries {
-                            crate::ai::incremental_snapshot::record_constructor(
+                            capture.record_constructor(
                                 *unit,
                                 item_index,
                                 member,
@@ -146,9 +148,8 @@ impl TypeChecker {
                     for (member, method) in interface.methods.iter().enumerate() {
                         if let Some(body) = &method.default_body {
                             if let Some((_, unit)) = &root_queries {
-                                crate::ai::incremental_snapshot::record_default(
-                                    *unit, item_index, member, interface, method,
-                                );
+                                capture
+                                    .record_default(*unit, item_index, member, interface, method);
                             }
                             register_root(
                                 body.id,

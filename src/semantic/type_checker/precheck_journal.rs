@@ -52,7 +52,7 @@ impl<'de> Deserialize<'de> for Key {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Journal {
     pub reads: HashMap<Key, Value>,
     pub touched: HashSet<Key>,
@@ -60,46 +60,83 @@ pub(crate) struct Journal {
     // its entry state without an O(map size) snapshot around every mutation.
     before: HashMap<Key, Value>,
 }
-thread_local! {
-    static JOURNALS: RefCell<Vec<(u64, Journal)>> = const { RefCell::new(Vec::new()) };
-    static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+/// Observation state is owned by a checker or its shared template registry.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct JournalContext(std::rc::Rc<RefCell<JournalState>>);
+#[derive(Debug, Default)]
+struct JournalState {
+    next: u64,
+    stack: Vec<(u64, Journal)>,
 }
-pub(crate) fn is_active() -> bool {
-    JOURNALS.with(|stack| !stack.borrow().is_empty())
+impl JournalContext {
+    pub(crate) fn is_active(&self) -> bool {
+        !self.0.as_ref().borrow().stack.is_empty()
+    }
+    pub(crate) fn begin(&self) -> Capture {
+        let mut state = self.0.borrow_mut();
+        let id = state.next;
+        state.next = id.checked_add(1).expect("journal identities exhausted");
+        state.stack.push((id, Journal::default()));
+        Capture {
+            context: self.clone(),
+            id,
+            finished: false,
+        }
+    }
+    pub(crate) fn begin_with(&self, other: &Self) -> Captures {
+        Captures {
+            first: self.begin(),
+            second: (!std::rc::Rc::ptr_eq(&self.0, &other.0)).then(|| other.begin()),
+        }
+    }
+}
+pub(crate) struct Captures {
+    first: Capture,
+    second: Option<Capture>,
+}
+impl Captures {
+    pub(crate) fn finish(self) -> Journal {
+        let mut result = self.first.finish();
+        if let Some(second) = self.second {
+            let second = second.finish();
+            // Checker and registry fields use disjoint labels.
+            result.reads.extend(second.reads);
+            result.touched.extend(second.touched);
+            result.before.extend(second.before);
+        }
+        result
+    }
 }
 pub(crate) struct Capture {
+    context: JournalContext,
     id: u64,
     finished: bool,
 }
-pub(crate) fn begin() -> Capture {
-    let id = NEXT.with(|next| {
-        let id = next.get();
-        next.set(id.wrapping_add(1));
-        id
-    });
-    JOURNALS.with(|stack| stack.borrow_mut().push((id, Journal::default())));
-    Capture {
-        id,
-        finished: false,
-    }
-}
 impl Capture {
+    fn remove(&self) -> Journal {
+        let mut state = self.context.0.borrow_mut();
+        // Normal nested completion is constant time. Support abandoning an
+        // outer capture without disturbing surviving inner observations.
+        if state.stack.last().is_some_and(|(id, _)| *id == self.id) {
+            return state.stack.pop().unwrap().1;
+        }
+        let index = state
+            .stack
+            .iter()
+            .position(|(id, _)| *id == self.id)
+            .expect("live journal");
+        state.stack.remove(index).1
+    }
     pub fn finish(mut self) -> Journal {
+        let journal = self.remove();
         self.finished = true;
-        JOURNALS.with(|stack| {
-            let mut stack = stack.borrow_mut();
-            let index = stack
-                .iter()
-                .position(|(id, _)| *id == self.id)
-                .expect("live journal");
-            stack.remove(index).1
-        })
+        journal
     }
 }
 impl Drop for Capture {
     fn drop(&mut self) {
         if !self.finished {
-            JOURNALS.with(|stack| stack.borrow_mut().retain(|(id, _)| *id != self.id));
+            self.remove();
         }
     }
 }
@@ -112,18 +149,21 @@ fn entry(value: Option<&()>) -> Value {
 fn own_write(journal: &Journal, key: &Key) -> bool {
     journal.touched.contains(key) || journal.touched.contains(&Key::new(&key.field, None))
 }
-pub(crate) fn read(key: Key, value: Value) {
-    JOURNALS.with(|stack| {
-        for (_, journal) in stack.borrow_mut().iter_mut() {
-            if !own_write(journal, &key) {
-                journal
-                    .reads
-                    .entry(key.clone())
-                    .or_insert_with(|| value.clone());
+impl JournalContext {
+    pub(crate) fn read(&self, key: Key, value: Value) {
+        {
+            for (_, journal) in self.0.borrow_mut().stack.iter_mut() {
+                if !own_write(journal, &key) {
+                    journal
+                        .reads
+                        .entry(key.clone())
+                        .or_insert_with(|| value.clone());
+                }
             }
         }
-    });
+    }
 }
+
 fn baseline(journal: &Journal, field: &str, current: &Value) -> Value {
     let whole = Key::new(field, None);
     if let Some(before) = journal.before.get(&whole) {
@@ -167,35 +207,41 @@ fn baseline(journal: &Journal, field: &str, current: &Value) -> Value {
             .collect(),
     )
 }
-fn read_whole(field: &str, value: Value) {
-    JOURNALS.with(|stack| {
-        for (_, journal) in stack.borrow_mut().iter_mut() {
-            let key = Key::new(field, None);
-            if !own_write(journal, &key) && !journal.reads.contains_key(&key) {
-                let before = baseline(journal, field, &value);
-                journal.reads.insert(key, before);
+impl JournalContext {
+    fn read_whole(&self, field: &str, value: Value) {
+        {
+            for (_, journal) in self.0.borrow_mut().stack.iter_mut() {
+                let key = Key::new(field, None);
+                if !own_write(journal, &key) && !journal.reads.contains_key(&key) {
+                    let before = baseline(journal, field, &value);
+                    journal.reads.insert(key, before);
+                }
             }
         }
-    });
+    }
 }
-pub(crate) fn write(key: Key, before: Value) {
-    JOURNALS.with(|stack| {
-        for (_, journal) in stack.borrow_mut().iter_mut() {
-            if !own_write(journal, &key) {
-                let before = if key.key.is_none() {
-                    baseline(journal, &key.field, &before)
-                } else {
-                    before.clone()
-                };
-                journal.before.entry(key.clone()).or_insert(before);
+
+impl JournalContext {
+    pub(crate) fn write(&self, key: Key, before: Value) {
+        {
+            for (_, journal) in self.0.borrow_mut().stack.iter_mut() {
+                if !own_write(journal, &key) {
+                    let before = if key.key.is_none() {
+                        baseline(journal, &key.field, &before)
+                    } else {
+                        before.clone()
+                    };
+                    journal.before.entry(key.clone()).or_insert(before);
+                }
+                journal.touched.insert(key.clone());
             }
-            journal.touched.insert(key.clone());
         }
-    });
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Map<K: Eq + Hash + Serialize, V: Serialize> {
+    context: JournalContext,
     label: &'static str,
     inner: HashMap<K, V>,
     // Cloning a map clones this memo independently: divergent clones must not
@@ -204,12 +250,13 @@ pub(crate) struct Map<K: Eq + Hash + Serialize, V: Serialize> {
 }
 impl<K: Eq + Hash + Serialize, V: Serialize> Default for Map<K, V> {
     fn default() -> Self {
-        Self::new("")
+        Self::new("", &JournalContext::default())
     }
 }
 impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
-    pub fn new(label: &'static str) -> Self {
+    pub fn new(label: &'static str, context: &JournalContext) -> Self {
         Self {
+            context: context.clone(),
             label,
             inner: HashMap::new(),
             fingerprints: RefCell::new(HashMap::new()),
@@ -263,8 +310,8 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
         Value::Array(pairs.into_iter().map(|(_, pair)| pair).collect())
     }
     fn observe_whole(&self) {
-        if is_active() {
-            read_whole(self.label, self.whole());
+        if self.context.is_active() {
+            self.context.read_whole(self.label, self.whole());
         }
     }
     pub fn get<Q: Hash + Eq + Serialize + ?Sized>(&self, key: &Q) -> Option<&V>
@@ -272,10 +319,10 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
         K: Borrow<Q>,
     {
         let value = self.inner.get(key);
-        if is_active() {
+        if self.context.is_active() {
             let key = self.key(key);
             let fingerprint = self.fingerprint(&key, value);
-            read(key, fingerprint);
+            self.context.read(key, fingerprint);
         }
         value
     }
@@ -286,11 +333,11 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
         self.get(key).is_some()
     }
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let active = is_active();
+        let active = self.context.is_active();
         if active || !self.fingerprints.get_mut().is_empty() {
             let observed = self.key(&key);
             if active {
-                write(
+                self.context.write(
                     observed.clone(),
                     self.fingerprint(&observed, self.inner.get(&key)),
                 );
@@ -306,11 +353,11 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
     where
         K: Borrow<Q>,
     {
-        let active = is_active();
+        let active = self.context.is_active();
         if active || !self.fingerprints.get_mut().is_empty() {
             let observed = self.key(key);
             if active {
-                write(
+                self.context.write(
                     observed.clone(),
                     self.fingerprint(&observed, self.inner.get(key)),
                 );
@@ -322,13 +369,13 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
         self.inner.remove(key)
     }
     pub fn entry(&mut self, key: K) -> hash_map::Entry<'_, K, V> {
-        let active = is_active();
+        let active = self.context.is_active();
         if active || !self.fingerprints.get_mut().is_empty() {
             let observed = self.key(&key);
             if active {
                 let fingerprint = self.fingerprint(&observed, self.inner.get(&key));
-                read(observed.clone(), fingerprint.clone());
-                write(observed.clone(), fingerprint);
+                self.context.read(observed.clone(), fingerprint.clone());
+                self.context.write(observed.clone(), fingerprint);
             }
             // Entry exposes &mut V, including occupied entries returned by
             // or_insert. Invalidate before lending that mutable reference.
@@ -446,8 +493,8 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Deref for Map<K, V> {
 impl<K: Eq + Hash + Serialize, V: Serialize> DerefMut for Map<K, V> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.observe_whole();
-        if is_active() {
-            write(Key::new(self.label, None), self.whole());
+        if self.context.is_active() {
+            self.context.write(Key::new(self.label, None), self.whole());
         }
         self.fingerprints.get_mut().clear();
         &mut self.inner
@@ -463,6 +510,7 @@ impl<'de, K: Eq + Hash + Serialize + Deserialize<'de>, V: Serialize + Deserializ
 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(Self {
+            context: Default::default(),
             label: "",
             fingerprints: RefCell::new(HashMap::new()),
             inner: Vec::<(K, V)>::deserialize(deserializer)?
@@ -476,17 +524,19 @@ impl<'de, K: Eq + Hash + Serialize + Deserialize<'de>, V: Serialize + Deserializ
 /// insertion still records the state that a cached operation must restore.
 #[derive(Clone, Debug)]
 pub(crate) struct Set<K: Eq + Hash + Serialize> {
+    context: JournalContext,
     label: &'static str,
     inner: HashSet<K>,
 }
 impl<K: Eq + Hash + Serialize> Default for Set<K> {
     fn default() -> Self {
-        Self::new("")
+        Self::new("", &JournalContext::default())
     }
 }
 impl<K: Eq + Hash + Serialize> Set<K> {
-    pub fn new(label: &'static str) -> Self {
+    pub fn new(label: &'static str, context: &JournalContext) -> Self {
         Self {
+            context: context.clone(),
             label,
             inner: HashSet::new(),
         }
@@ -520,8 +570,8 @@ impl<K: Eq + Hash + Serialize> Set<K> {
         Value::Array(entries.into_iter().map(|(_, value)| value).collect())
     }
     fn observe_whole(&self) {
-        if is_active() {
-            read_whole(self.label, self.whole());
+        if self.context.is_active() {
+            self.context.read_whole(self.label, self.whole());
         }
     }
     pub fn contains<Q: Hash + Eq + Serialize + ?Sized>(&self, key: &Q) -> bool
@@ -529,17 +579,18 @@ impl<K: Eq + Hash + Serialize> Set<K> {
         K: Borrow<Q>,
     {
         let present = self.inner.contains(key);
-        if is_active() {
-            read(self.key(key), entry(present.then_some(&())));
+        if self.context.is_active() {
+            self.context
+                .read(self.key(key), entry(present.then_some(&())));
         }
         present
     }
     pub fn insert(&mut self, key: K) -> bool {
-        if is_active() {
+        if self.context.is_active() {
             let journal_key = self.key(&key);
             let before = entry(self.inner.contains(&key).then_some(&()));
-            read(journal_key.clone(), before.clone());
-            write(journal_key, before);
+            self.context.read(journal_key.clone(), before.clone());
+            self.context.write(journal_key, before);
         }
         self.inner.insert(key)
     }
@@ -548,18 +599,18 @@ impl<K: Eq + Hash + Serialize> Set<K> {
     where
         K: Borrow<Q>,
     {
-        if is_active() {
+        if self.context.is_active() {
             let journal_key = self.key(key);
             let before = entry(self.inner.contains(key).then_some(&()));
-            read(journal_key.clone(), before.clone());
-            write(journal_key, before);
+            self.context.read(journal_key.clone(), before.clone());
+            self.context.write(journal_key, before);
         }
         self.inner.remove(key)
     }
     pub fn extend<I: IntoIterator<Item = K>>(&mut self, values: I) {
         for key in values {
-            if is_active() {
-                write(
+            if self.context.is_active() {
+                self.context.write(
                     self.key(&key),
                     entry(self.inner.contains(&key).then_some(&())),
                 );
@@ -630,8 +681,8 @@ impl<K: Eq + Hash + Serialize> Deref for Set<K> {
 impl<K: Eq + Hash + Serialize> DerefMut for Set<K> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.observe_whole();
-        if is_active() {
-            write(Key::new(self.label, None), self.whole());
+        if self.context.is_active() {
+            self.context.write(Key::new(self.label, None), self.whole());
         }
         &mut self.inner
     }
@@ -639,6 +690,7 @@ impl<K: Eq + Hash + Serialize> DerefMut for Set<K> {
 impl<K: Eq + Hash + Serialize> FromIterator<K> for Set<K> {
     fn from_iter<I: IntoIterator<Item = K>>(iter: I) -> Self {
         Self {
+            context: Default::default(),
             label: "",
             inner: iter.into_iter().collect(),
         }
@@ -672,44 +724,112 @@ impl<K: Eq + Hash + Serialize> Serialize for Set<K> {
 impl<'de, K: Eq + Hash + Serialize + Deserialize<'de>> Deserialize<'de> for Set<K> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(Self {
+            context: Default::default(),
             label: "",
             inner: HashSet::<K>::deserialize(deserializer)?,
         })
     }
 }
 
-pub(crate) fn has_written(key: &Key) -> bool {
-    JOURNALS.with(|stack| {
-        stack
-            .borrow()
-            .last()
-            .is_some_and(|(_, journal)| own_write(journal, key))
-    })
+impl JournalContext {
+    pub(crate) fn has_written(&self, key: &Key) -> bool {
+        {
+            self.0
+                .as_ref()
+                .borrow()
+                .stack
+                .last()
+                .is_some_and(|(_, journal)| own_write(journal, key))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn journal_contexts_isolate_interleaved_maps_at_increasing_sizes() {
+        for count in [16, 64, 256] {
+            let first = JournalContext::default();
+            let second = JournalContext::default();
+            let mut a = Map::new("values", &first);
+            let mut b = Map::new("values", &second);
+            let ca = first.begin();
+            let cb = second.begin();
+            for key in 0..count {
+                assert!(a.get(&key).is_none());
+                a.insert(key, key);
+                b.insert(key + count, key);
+            }
+            let a = ca.finish();
+            let b = cb.finish();
+            assert_eq!((a.reads.len(), a.touched.len()), (count, count));
+            assert_eq!((b.reads.len(), b.touched.len()), (0, count));
+            assert!(a.touched.is_disjoint(&b.touched));
+            assert!(!first.is_active());
+            assert!(!second.is_active());
+        }
+    }
+
+    #[test]
+    fn journal_context_pair_merges_checker_and_shared_registry_observations() {
+        let checker = JournalContext::default();
+        let registry = JournalContext::default();
+        let mut local = Map::new("local", &checker);
+        let mut shared = Map::new("registry", &registry);
+        let captures = checker.begin_with(&registry);
+        local.insert(1, 10);
+        shared.insert(2, 20);
+        assert_eq!(captures.finish().touched.len(), 2);
+        let captures = checker.begin_with(&checker);
+        assert_eq!(checker.0.as_ref().borrow().stack.len(), 1);
+        assert_eq!(captures.finish().touched.len(), 0);
+    }
+
+    #[test]
+    fn journal_context_unwind_and_out_of_order_drop_preserve_surviving_capture() {
+        let context = JournalContext::default();
+        let mut map = Map::new("values", &context);
+        let outer = context.begin();
+        let inner = context.begin();
+        drop(outer);
+        map.insert(1, 2);
+        assert_eq!(inner.finish().touched.len(), 1);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _capture = context.begin();
+                map.insert(2, 3);
+                panic!("cancel capture");
+            }))
+            .is_err()
+        );
+        assert!(!context.is_active());
+        let capture = context.begin();
+        assert_eq!(map.get(&2), Some(&3));
+        assert_eq!(capture.finish().reads.len(), 1);
+    }
+
+    #[test]
     fn typed_span_keys_and_values_relocate_in_sparse_and_whole_journals() {
+        let context = JournalContext::default();
         use crate::compiler_db::syntax::Correspondence;
         use crate::diagnostics::Span;
         let old = Span::new(1, 2, 1, 1);
         let new = Span::new(10, 20, 2, 3);
         let mut correspondence = Correspondence::default();
         correspondence.spans.insert(old, new);
-        let mut map = Map::new("spans");
+        let mut map = Map::new("spans", &context);
         map.insert(old, Some(old));
-        let mut set = Set::new("spans");
+        let mut set = Set::new("spans", &context);
         set.insert(old);
         for key in [map.key(&old), Key::new("spans", None)] {
             let moved = correspondence.remap(&key).unwrap();
             let payload = correspondence.remap(&map.output_value(&key)).unwrap();
-            let mut restored: Map<Span, Option<Span>> = Map::new("spans");
+            let mut restored: Map<Span, Option<Span>> = Map::new("spans", &context);
             restored.restore_value(&moved, payload).unwrap();
             assert_eq!(restored.raw().get(&new), Some(&Some(new)));
             assert!(!restored.raw().contains_key(&old));
             let payload = correspondence.remap(&set.output_value(&key)).unwrap();
-            let mut restored: Set<Span> = Set::new("spans");
+            let mut restored: Set<Span> = Set::new("spans", &context);
             restored.restore_value(&moved, payload).unwrap();
             assert!(restored.raw().contains(&new));
             assert!(!restored.raw().contains(&old));
@@ -719,8 +839,9 @@ mod tests {
     use super::*;
     #[test]
     fn precheck_journal_records_negative_reads_and_own_writes() {
-        let mut map = Map::<String, i32>::new("values");
-        let capture = begin();
+        let context = JournalContext::default();
+        let mut map = Map::<String, i32>::new("values", &context);
+        let capture = context.begin();
         assert_eq!(map.get("missing"), None);
         map.insert("new".into(), 3);
         assert_eq!(map.get("new"), Some(&3));
@@ -730,14 +851,15 @@ mod tests {
     }
     #[test]
     fn precheck_journal_nested_capture_and_whole_read_preserve_entry_state() {
-        let mut map = Map::<String, i32>::new("values");
+        let context = JournalContext::default();
+        let mut map = Map::<String, i32>::new("values", &context);
         map.insert("old".into(), 1);
         let whole = Key::new("values", None);
         let outer_before = map.read_value(&whole);
-        let outer = begin();
+        let outer = context.begin();
         map.insert("old".into(), 2);
         let inner_before = map.read_value(&whole);
-        let inner = begin();
+        let inner = context.begin();
         map.insert("new".into(), 3);
         let _ = map.values().count();
         let inner = inner.finish();
@@ -747,16 +869,17 @@ mod tests {
         assert_eq!(inner.reads[&key], inner_before);
         assert_eq!(outer.touched.len(), 2);
         assert_eq!(inner.touched.len(), 1);
-        assert!(!is_active());
+        assert!(!context.is_active());
     }
     #[test]
     fn precheck_journal_replays_raw_values_without_observation() {
-        let mut source = Map::<String, i32>::new("values");
-        let capture = begin();
+        let context = JournalContext::default();
+        let mut source = Map::<String, i32>::new("values", &context);
+        let capture = context.begin();
         source.insert("a".into(), 7);
         let journal = capture.finish();
-        let mut target = Map::<String, i32>::new("values");
-        let guard = begin();
+        let mut target = Map::<String, i32>::new("values", &context);
+        let guard = context.begin();
         for key in journal.touched {
             target
                 .restore_value(&key, source.output_value(&key))
@@ -764,13 +887,14 @@ mod tests {
         }
         assert!(guard.finish().touched.is_empty());
         assert_eq!(target.raw().get("a"), Some(&7));
-        let abandoned = begin();
+        let abandoned = context.begin();
         drop(abandoned);
-        assert!(!is_active());
+        assert!(!context.is_active());
     }
     #[test]
     fn precheck_journal_unit_values_are_distinct_from_absence() {
-        let mut map = Map::<String, ()>::new("requests");
+        let context = JournalContext::default();
+        let mut map = Map::<String, ()>::new("requests", &context);
         let key = Key::new("requests", Some(Value::String("one".into())));
         assert_eq!(map.read_value(&key), serde_json::json!([false, null]));
         map.insert("one".into(), ());
@@ -778,7 +902,7 @@ mod tests {
         let present = map.read_value(&key);
         assert_eq!(present[0], Value::Bool(true));
         assert!(present[1].is_string());
-        let mut restored = Map::<String, ()>::new("requests");
+        let mut restored = Map::<String, ()>::new("requests", &context);
         restored
             .restore_value(&key, map.output_value(&key))
             .unwrap();
@@ -791,9 +915,10 @@ mod tests {
     }
     #[test]
     fn precheck_journal_set_presence_and_repeated_insertion_replay() {
-        let mut set = Set::<String>::new("names");
+        let context = JournalContext::default();
+        let mut set = Set::<String>::new("names", &context);
         set.insert("existing".into());
-        let capture = begin();
+        let capture = context.begin();
         assert!(!set.contains("missing"));
         assert!(!set.insert("existing".into()));
         assert!(set.contains("existing"));
@@ -802,14 +927,14 @@ mod tests {
         let journal = capture.finish();
         assert_eq!(journal.reads.len(), 3);
         assert_eq!(journal.touched.len(), 2);
-        let mut restored = Set::<String>::new("names");
+        let mut restored = Set::<String>::new("names", &context);
         for key in journal.touched {
             restored
                 .restore_value(&key, set.output_value(&key))
                 .unwrap();
         }
         assert_eq!(set.raw(), restored.raw());
-        let capture = begin();
+        let capture = context.begin();
         set.remove("new");
         let journal = capture.finish();
         for key in journal.touched {
@@ -821,9 +946,10 @@ mod tests {
     }
     #[test]
     fn precheck_journal_index_reads_and_key_validation() {
-        let mut map = Map::<String, i32>::new("values");
+        let context = JournalContext::default();
+        let mut map = Map::<String, i32>::new("values", &context);
         map.insert("one".into(), 1);
-        let capture = begin();
+        let capture = context.begin();
         assert_eq!(map["one"], 1);
         let journal = capture.finish();
         assert_eq!(journal.reads.len(), 1);
@@ -837,7 +963,7 @@ mod tests {
             map.validate_key(&Key::new("other", key.key.clone()))
                 .is_err()
         );
-        let set = Set::<String>::new("names");
+        let set = Set::<String>::new("names", &context);
         assert!(set.validate_key(&Key::new("names", None)).is_ok());
         assert!(
             set.validate_key(&Key::new("names", Some(Value::Bool(true))))
@@ -860,6 +986,7 @@ mod tests {
     }
     #[test]
     fn precheck_journal_map_fingerprints_serialize_once_per_value_epoch() {
+        let context = JournalContext::default();
         for readers in [8, 32, 128] {
             for width in [8, 32, 128] {
                 MAP_SERIALIZATION_WORK.with(|work| work.set((0, 0)));
@@ -870,13 +997,13 @@ mod tests {
                         "readers={readers}, width={width}"
                     );
                 };
-                let mut map = Map::<String, CountedValue>::new("templates");
+                let mut map = Map::<String, CountedValue>::new("templates", &context);
                 map.insert("shared".into(), CountedValue(vec![1; width]));
                 assert_work(0); // No capture: insertion does not serialize a value.
                 let key = Key::new("templates", Some(Value::String("shared".into())));
                 let mut dependency_bytes = 0;
                 for _ in 0..readers {
-                    let capture = begin();
+                    let capture = context.begin();
                     assert_eq!(map.get("shared").unwrap().0.len(), width);
                     let journal = capture.finish();
                     assert_eq!(journal.reads.len(), 1);

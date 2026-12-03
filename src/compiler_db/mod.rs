@@ -77,19 +77,22 @@ impl CompilerDb {
         self._symbols.enter()
     }
     pub(crate) fn with_dependencies(
-        inputs: inputs::CompilerInputs,
+        mut inputs: inputs::CompilerInputs,
         modules: &[crate::module::ResolvedModule],
         bodies: std::rc::Rc<ids::BodyIndex>,
         store: std::rc::Rc<crate::module::artifacts::ArtifactStore>,
         dependencies: dependencies::ModuleDependencies,
     ) -> Self {
-        let dependencies = std::rc::Rc::new(dependencies);
+        let query_context = query::QueryContext::default();
+        let dependencies = std::rc::Rc::new(dependencies.with_query_context(&query_context));
         let overflow_checks = inputs.options.target.resolved_overflow_checks();
         let effects = effects::EffectQueries::new(
             modules,
             std::rc::Rc::clone(&dependencies),
             overflow_checks,
         );
+        let mut effects = effects.with_query_context(&query_context);
+        effects.snapshot = std::cell::RefCell::new(std::mem::take(&mut inputs.snapshot));
         effects.proofs.borrow_mut().namespaces = modules
             .iter()
             .map(|m| (m.id, m.identity_path().to_owned()))
@@ -103,24 +106,28 @@ impl CompilerDb {
             rust_bridge_symbols: Default::default(),
             _symbols: crate::semantic::ids::SymbolInterner::current(),
             references: Default::default(),
-            scopes: scope::ScopeQueries::new(std::rc::Rc::clone(&store)),
-            declarations: std::rc::Rc::new(declarations::DeclarationQueries::new(
-                std::rc::Rc::clone(&store),
-            )),
-            lir: std::rc::Rc::new(lir::LirQueries::new(
-                std::rc::Rc::clone(&store),
-                overflow_checks,
-            )),
-            typed_bodies: std::rc::Rc::new(body::BodyQueries::new(
-                store,
-                std::rc::Rc::clone(&bodies),
-            )),
+            scopes: scope::ScopeQueries::new(std::rc::Rc::clone(&store))
+                .with_query_context(&query_context),
+            declarations: std::rc::Rc::new(
+                declarations::DeclarationQueries::new(std::rc::Rc::clone(&store))
+                    .with_query_context(&query_context),
+            ),
+            lir: std::rc::Rc::new(
+                lir::LirQueries::new(std::rc::Rc::clone(&store), overflow_checks)
+                    .with_query_context(&query_context),
+            ),
+            typed_bodies: std::rc::Rc::new(
+                body::BodyQueries::new(store, std::rc::Rc::clone(&bodies))
+                    .with_query_context(&query_context),
+            ),
             inputs,
-            layouts: Default::default(),
+            layouts: std::rc::Rc::new(
+                layout::LayoutQueries::default().with_query_context(&query_context),
+            ),
             effects: std::rc::Rc::new(effects),
             bodies,
             dependencies,
-            checked: QueryTable::named("checked_unit"),
+            checked: QueryTable::in_context("checked_unit", &query_context),
             revision_work: Default::default(),
         }
     }

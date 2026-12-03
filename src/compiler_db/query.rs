@@ -30,13 +30,17 @@ pub struct QueryStats {
 }
 
 pub struct QueryTable<K, V> {
+    context: QueryContext,
     states: RefCell<HashMap<K, State<V>>>,
     name: &'static str,
     stats: RefCell<QueryStats>,
 }
 
-thread_local! {
-    static CHAIN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+/// Evaluation history shared explicitly by related query tables. Independent
+/// databases may be interleaved on one thread without sharing depth or cycles.
+#[derive(Clone, Default)]
+pub struct QueryContext {
+    chain: std::rc::Rc<RefCell<Vec<String>>>,
 }
 
 impl<K, V> Default for QueryTable<K, V> {
@@ -46,8 +50,17 @@ impl<K, V> Default for QueryTable<K, V> {
 }
 
 impl<K, V> QueryTable<K, V> {
+    pub(crate) fn set_context(&mut self, context: &QueryContext) {
+        self.context = context.clone();
+    }
+
     pub fn named(name: &'static str) -> Self {
+        Self::in_context(name, &QueryContext::default())
+    }
+
+    pub fn in_context(name: &'static str, context: &QueryContext) -> Self {
         Self {
+            context: context.clone(),
             states: RefCell::default(),
             name,
             stats: RefCell::default(),
@@ -118,7 +131,7 @@ impl<K: Clone + Eq + Hash + Debug, V> QueryTable<K, V> {
             Some(State::Computing) => {
                 anyhow::bail!(
                     "E0800: compiler query cycle: {} -> {}({key:?})",
-                    CHAIN.with(|chain| chain.borrow().join(" -> ")),
+                    self.context.chain.borrow().join(" -> "),
                     self.name
                 );
             }
@@ -128,18 +141,18 @@ impl<K: Clone + Eq + Hash + Debug, V> QueryTable<K, V> {
         self.states
             .borrow_mut()
             .insert(key.clone(), State::Computing);
-        let depth = CHAIN.with(|chain| {
-            let mut chain = chain.borrow_mut();
+        let depth = {
+            let mut chain = self.context.chain.borrow_mut();
             chain.push(frame);
             chain.len()
-        });
+        };
         {
             let mut stats = self.stats.borrow_mut();
             stats.computations += 1;
             stats.max_depth = stats.max_depth.max(depth);
         }
         crate::query_stats::query_enter(self.name, depth, |write| {
-            CHAIN.with(|chain| write(chain.borrow().last().unwrap()));
+            write(self.context.chain.borrow().last().unwrap());
         });
         // A caught panic must not leave a false cycle in a reusable table.
         struct Guard<'a, K: Eq + Hash, V> {
@@ -155,11 +168,9 @@ impl<K: Clone + Eq + Hash + Debug, V> QueryTable<K, V> {
                     .map_or(0, |started| started.elapsed().as_nanos());
                 self.table.stats.borrow_mut().compute_ns += elapsed;
                 crate::query_stats::query_exit(self.table.name, self.depth, elapsed, |write| {
-                    CHAIN.with(|chain| write(chain.borrow().last().unwrap()));
+                    write(self.table.context.chain.borrow().last().unwrap());
                 });
-                CHAIN.with(|chain| {
-                    chain.borrow_mut().pop();
-                });
+                self.table.context.chain.borrow_mut().pop();
                 if matches!(
                     self.table.states.borrow().get(&self.key),
                     Some(State::Computing)
@@ -195,6 +206,58 @@ impl<K: Clone + Eq + Hash + Debug, V> QueryTable<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_query_contexts_do_not_share_depth_or_cycle_paths() {
+        let outer = QueryTable::named("outer");
+        let inner = QueryTable::named("inner");
+        outer
+            .query(1, || {
+                let error = inner
+                    .query(2, || inner.query(2, || Ok(0)).map(|v| *v))
+                    .unwrap_err();
+                assert!(error.to_string().contains("inner(2) -> inner(2)"));
+                assert!(!error.to_string().contains("outer"));
+                assert_eq!(outer.context.chain.borrow().len(), 1);
+                Ok(42)
+            })
+            .unwrap();
+        assert_eq!(outer.stats().max_depth, 1);
+        assert_eq!(inner.stats().max_depth, 1);
+        assert!(outer.context.chain.borrow().is_empty());
+        assert!(inner.context.chain.borrow().is_empty());
+    }
+
+    #[test]
+    fn independent_query_contexts_run_concurrently_and_recover_from_panics() {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = (0..2)
+            .map(|value| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let table = QueryTable::named("worker");
+                    table
+                        .query(0, || {
+                            barrier.wait();
+                            Ok(value)
+                        })
+                        .unwrap();
+                    assert!(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            table.query(1, || -> Result<i32> { panic!("cancel") })
+                        }))
+                        .is_err()
+                    );
+                    assert_eq!(*table.query(1, || Ok(value + 10)).unwrap(), value + 10);
+                    assert_eq!(table.stats().max_depth, 1);
+                    assert!(table.context.chain.borrow().is_empty());
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
     fn nested_query(
         table: &QueryTable<usize, usize>,
         depth: usize,
@@ -230,7 +293,7 @@ mod tests {
                         }))
                         .is_err()
                     );
-                    CHAIN.with(|chain| assert!(chain.borrow().is_empty()));
+                    assert!(table.context.chain.borrow().is_empty());
                     assert!(table.states.borrow().is_empty());
                     assert_eq!(
                         *crate::compiler_stack::run(nested_query(&table, depth, false)).unwrap(),
@@ -244,7 +307,7 @@ mod tests {
                     assert_eq!(stats.computations, 2 * (depth + 1));
                     assert_eq!(stats.hits, 1);
                     assert_eq!(stats.max_depth, depth + 1);
-                    CHAIN.with(|chain| assert!(chain.borrow().is_empty()));
+                    assert!(table.context.chain.borrow().is_empty());
                     println!(
                         "query depth={depth} computations={} hits={} max_depth={}",
                         stats.computations, stats.hits, stats.max_depth
@@ -271,8 +334,9 @@ mod tests {
     }
     #[test]
     fn cycle_chain_includes_other_query_tables() {
-        let first = QueryTable::named("checked_body");
-        let second = QueryTable::named("body_effects");
+        let context = QueryContext::default();
+        let first = QueryTable::in_context("checked_body", &context);
+        let second = QueryTable::in_context("body_effects", &context);
         let error = first
             .query(7, || {
                 second
@@ -287,7 +351,7 @@ mod tests {
         );
         assert_eq!(first.stats().max_depth, 1);
         assert_eq!(second.stats().max_depth, 2);
-        CHAIN.with(|chain| assert!(chain.borrow().is_empty()));
+        assert!(context.chain.borrow().is_empty());
         assert!(first.query(7, || Ok(1)).is_err());
     }
 

@@ -252,6 +252,10 @@ struct EvalFrame {
     dependencies: Edges,
     recording: bool,
 }
+// Purity/ownership sentinel only: evaluation frames and dependency edges live in
+// TrackedQueryTable and are passed to providers explicitly. The ambient sentinel
+// detects *any* accidental untracked I/O or cross-database read in a provider,
+// including APIs that do not receive a table. The pointer is compared, not read.
 thread_local! {
     static ACTIVE: Cell<(usize, *const TrackedQueryTable)> = const { Cell::new((0, std::ptr::null())) };
 }

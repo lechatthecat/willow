@@ -383,35 +383,57 @@ impl TypeChecker {
     }
 
     pub fn new() -> Self {
+        Self::with_journal(&precheck_journal::JournalContext::default())
+    }
+
+    fn with_journal(journal: &precheck_journal::JournalContext) -> Self {
         crate::query_stats::add(crate::query_stats::Counter::TypeChecker, 1);
+        let mut symbols = SymbolTable::default();
+        symbols.journal = journal.clone();
         let resolution = std::rc::Rc::new(ResolutionContext {
             entry_program: false,
             module_path: None,
             class_module_path: None,
             task_sync_preemption: crate::compiler_db::inputs::TargetCapabilities::native()
                 .sync_stack_preemption,
-            imported_names: ObservedMap::new("resolution.imported_names"),
-            module_access_names: ObservedMap::new("resolution.module_access_names"),
+            imported_names: ObservedMap::new("resolution.imported_names", journal),
+            module_access_names: ObservedMap::new("resolution.module_access_names", journal),
             registration_import_paths: std::rc::Rc::new(HashMap::new()),
-            signature_only_modules: ObservedSet::new("resolution.signature_only_modules"),
-            imported_collection_types: ObservedSet::new("resolution.imported_collection_types"),
-            imported_collection_targets: ObservedSet::new("resolution.imported_collection_targets"),
-            array_classes: ObservedMap::new("resolution.array_classes"),
-            array_abi_files: ObservedSet::new("resolution.array_abi_files"),
-            provider_template_files: ObservedSet::new("resolution.provider_template_files"),
-            imported_collection_aliases: ObservedMap::new("resolution.imported_collection_aliases"),
-            imported_std_modules: ObservedMap::new("resolution.imported_std_modules"),
+            signature_only_modules: ObservedSet::new("resolution.signature_only_modules", journal),
+            imported_collection_types: ObservedSet::new(
+                "resolution.imported_collection_types",
+                journal,
+            ),
+            imported_collection_targets: ObservedSet::new(
+                "resolution.imported_collection_targets",
+                journal,
+            ),
+            array_classes: ObservedMap::new("resolution.array_classes", journal),
+            array_abi_files: ObservedSet::new("resolution.array_abi_files", journal),
+            provider_template_files: ObservedSet::new(
+                "resolution.provider_template_files",
+                journal,
+            ),
+            imported_collection_aliases: ObservedMap::new(
+                "resolution.imported_collection_aliases",
+                journal,
+            ),
+            imported_std_modules: ObservedMap::new("resolution.imported_std_modules", journal),
             imported_blocking_std_functions: ObservedMap::new(
                 "resolution.imported_blocking_std_functions",
+                journal,
             ),
-            imported_output_functions: ObservedMap::new("resolution.imported_output_functions"),
+            imported_output_functions: ObservedMap::new(
+                "resolution.imported_output_functions",
+                journal,
+            ),
             enforce_send_sync: false,
             field_writes: None,
             nonpreemptible_methods: Default::default(),
             nonpreemptible_module_methods: HashMap::new(),
             effect_index: Default::default(),
         });
-        let mut checker = Self::empty(resolution, SymbolTable::default());
+        let mut checker = Self::empty(resolution, symbols);
         checker.register_builtin_functions();
         checker.register_builtin_modules();
         checker.register_builtin_panic_surface();
@@ -419,14 +441,15 @@ impl TypeChecker {
     }
 
     fn empty(resolution: std::rc::Rc<ResolutionContext>, symbols: SymbolTable) -> Self {
+        let journal = symbols.journal.clone();
         Self {
             verification_options: None,
             verification_cache: Default::default(),
             verification: Default::default(),
             panic_evidence: Default::default(),
-            generics: generics::Generics::default(),
-            marker_contracts: ObservedMap::new("resolution.marker_contracts"),
-            marker_contract_proven: ObservedSet::new("resolution.marker_contract_proven"),
+            generics: generics::Generics::new(&journal),
+            marker_contracts: ObservedMap::new("resolution.marker_contracts", &journal),
+            marker_contract_proven: ObservedSet::new("resolution.marker_contract_proven", &journal),
             resolution,
             signature_metadata: false,
             body_queries: None,
@@ -462,16 +485,19 @@ impl TypeChecker {
             static_call_classes: Default::default(),
             builtin_calls: Default::default(),
             lambda_captures: Default::default(),
-            reported_class_cycles: ObservedSet::new("resolution.reported_class_cycles"),
+            reported_class_cycles: ObservedSet::new("resolution.reported_class_cycles", &journal),
             invalid_type_names: std::rc::Rc::new(std::cell::RefCell::new(ObservedSet::new(
                 "resolution.invalid_type_names",
+                &journal,
             ))),
             import_type_hints: Default::default(),
             fully_qualified_collection_types: ObservedSet::new(
                 "resolution.fully_qualified_collection_types",
+                &journal,
             ),
             missing_collection_imports_reported: ObservedSet::new(
                 "resolution.missing_collection_imports_reported",
+                &journal,
             ),
             resolved_calls: HashMap::new(),
             static_reads: HashMap::new(),
@@ -529,8 +555,8 @@ impl TypeChecker {
             .field_writes
             .as_ref()
             .is_some_and(|writes| writes.is_reassigned(&field.name, field.span));
-        if precheck_journal::is_active() {
-            precheck_journal::read(
+        if self.symbols.journal.is_active() {
+            self.symbols.journal.read(
                 precheck_journal::Key::new(
                     "field_write",
                     Some(
@@ -1550,8 +1576,8 @@ impl TypeChecker {
 
     fn unknown_type_help(&self, name: &str) -> String {
         let value = self.unknown_type_help_value(name);
-        if precheck_journal::is_active() {
-            precheck_journal::read(
+        if self.symbols.journal.is_active() {
+            self.symbols.journal.read(
                 precheck_journal::Key::new("type_help", Some(name.into())),
                 value.clone().into(),
             );

@@ -425,6 +425,7 @@ impl TypeChecker {
         &mut self,
         queries: std::rc::Rc<crate::compiler_db::body::BodyQueries>,
     ) {
+        self.symbols.reads = queries.reads.clone();
         self.body_queries = Some(queries);
     }
 
@@ -444,7 +445,7 @@ impl TypeChecker {
         check: impl FnOnce(&mut TypeChecker),
     ) {
         if self.prechecks.is_some() {
-            if !super::precheck_journal::is_active()
+            if !self.symbols.journal.is_active()
                 && let Some(syntax) = self.precheck_bodies.get(&id).cloned()
             {
                 self.precheck_operation(format!("body:{id:?}"), id, syntax, |checker| {
