@@ -1,0 +1,664 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Willow parallel direct command, schema 1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "kind": {
+      "const": "parallel"
+    },
+    "status": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "string"
+    },
+    "result": {},
+    "message": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "kind",
+    "status"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "ok"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "revision",
+          "result"
+        ],
+        "properties": {
+          "result": {
+            "$ref": "#/$defs/report"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "location": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "path",
+        "start",
+        "end"
+      ]
+    },
+    "proof": {
+      "enum": [
+        "proven",
+        "blocked",
+        "unknown"
+      ]
+    },
+    "reason": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "enum": [
+            "data.raw",
+            "data.war",
+            "data.waw",
+            "memory.alias-unknown",
+            "effect.io",
+            "effect.panic",
+            "effect.unknown",
+            "sync.lock",
+            "sync.channel",
+            "sync.atomic",
+            "task.spawn",
+            "task.join",
+            "task.lifetime",
+            "task.identity",
+            "task.select",
+            "ownership.loan",
+            "ownership.capture",
+            "control.branch",
+            "control.loop",
+            "control.exit",
+            "cleanup.defer",
+            "cleanup.resource",
+            "cleanup.unwind",
+            "dispatch.incomplete",
+            "native.boundary",
+            "progress.unknown",
+            "analysis.budget",
+            "rewrite.contract"
+          ]
+        },
+        "certainty": {
+          "enum": [
+            "known",
+            "may_conflict",
+            "policy",
+            "unknown"
+          ]
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/location"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence_truncated": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "certainty",
+        "location",
+        "origin",
+        "memory",
+        "evidence_truncated"
+      ]
+    },
+    "access": {
+      "type": "object",
+      "properties": {
+        "memory": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        }
+      },
+      "required": [
+        "memory",
+        "kind",
+        "location"
+      ]
+    },
+    "footprint": {
+      "type": "object",
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "reads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/access"
+          }
+        },
+        "writes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/access"
+          }
+        },
+        "escape": {
+          "$ref": "#/$defs/proof"
+        },
+        "retention": {
+          "$ref": "#/$defs/proof"
+        },
+        "ownership": {
+          "$ref": "#/$defs/proof"
+        }
+      },
+      "required": [
+        "complete",
+        "reads",
+        "writes",
+        "escape",
+        "retention",
+        "ownership"
+      ]
+    },
+    "operation": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "cfg_node": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cfg_flow": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "binding": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result_type": {},
+        "operands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          }
+        },
+        "footprint": {
+          "$ref": "#/$defs/footprint"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reason"
+          }
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "location",
+        "cfg_node",
+        "cfg_flow",
+        "binding",
+        "result_type",
+        "operands",
+        "footprint",
+        "reasons",
+        "complete"
+      ]
+    },
+    "dependency": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/reason"
+        },
+        "from_location": {
+          "$ref": "#/$defs/location"
+        },
+        "to_location": {
+          "$ref": "#/$defs/location"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "reason",
+        "from_location",
+        "to_location"
+      ]
+    },
+    "group": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "operations": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "string"
+          }
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "independence": {
+          "$ref": "#/$defs/proof"
+        },
+        "rewrite_safety": {
+          "$ref": "#/$defs/proof"
+        },
+        "benefit": {
+          "enum": [
+            "unknown",
+            "likely_beneficial",
+            "likely_not_beneficial"
+          ]
+        },
+        "benefit_reason": {
+          "type": "string"
+        },
+        "transformation": {
+          "const": "spawn_join"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reason"
+          }
+        },
+        "recommendation": {
+          "enum": [
+            "sequential",
+            "consider_spawn_join"
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "operations",
+        "bindings",
+        "requires",
+        "independence",
+        "rewrite_safety",
+        "benefit",
+        "benefit_reason",
+        "transformation",
+        "reasons",
+        "recommendation",
+        "complete",
+        "truncated"
+      ]
+    },
+    "region": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "region"
+        },
+        "id": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/operation"
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dependency"
+          }
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/group"
+          }
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "shown": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "location",
+        "operations",
+        "dependencies",
+        "groups",
+        "complete",
+        "total",
+        "shown",
+        "truncated"
+      ]
+    },
+    "barrier": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "barrier"
+        },
+        "id": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "operation": {
+          "$ref": "#/$defs/operation"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reason"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "location",
+        "operation",
+        "reasons"
+      ]
+    },
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "shown": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "complete",
+        "truncated",
+        "total",
+        "shown"
+      ]
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "exhausted": {
+          "type": "boolean"
+        },
+        "operation_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expression_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "work": {
+          "type": "object",
+          "properties": {
+            "bodies": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "statements": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "expressions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "summary_edges": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "access_visits": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "dependency_edges": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "call_resolutions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "contract_nodes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "contract_edges": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "contract_scope_events": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "bodies",
+            "statements",
+            "expressions",
+            "summary_edges",
+            "access_visits",
+            "dependency_edges",
+            "call_resolutions",
+            "contract_nodes",
+            "contract_edges",
+            "contract_scope_events"
+          ]
+        },
+        "total_statements": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "analyzed_statements": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "exhausted",
+        "operation_limit",
+        "expression_limit",
+        "work",
+        "total_statements",
+        "analyzed_statements"
+      ]
+    },
+    "report": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "proof_policy": {
+          "const": "strict-v1"
+        },
+        "coverage": {
+          "$ref": "#/$defs/coverage"
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cancellation_policy": {
+          "type": "string"
+        },
+        "segments": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/region"
+              },
+              {
+                "$ref": "#/$defs/barrier"
+              }
+            ]
+          }
+        },
+        "budget": {
+          "$ref": "#/$defs/budget"
+        }
+      },
+      "required": [
+        "status",
+        "symbol",
+        "proof_policy",
+        "coverage",
+        "assumptions",
+        "cancellation_policy",
+        "segments",
+        "budget"
+      ]
+    }
+  }
+}

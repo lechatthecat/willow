@@ -261,6 +261,10 @@ impl<'a> Parser<'a> {
             result.max_chars.is_none() || result.command != DirectCommand::Rename || result.dry_run,
             "--max-chars requires --dry-run for rename"
         );
+        anyhow::ensure!(
+            result.command != DirectCommand::Parallel || result.max_chars.is_none(),
+            "parallel uses complete-segment presentation limits; --max-chars is unsupported"
+        );
         Ok(result)
     }
 }
@@ -319,12 +323,18 @@ impl Options {
             show: self.warnings,
             count: warnings,
         };
-        let snapshot = if self.command == DirectCommand::Rename {
+        let mut parallel = None;
+        let snapshot = if self.command == DirectCommand::Parallel {
+            let (snapshot, inputs) = compiler.parallel_with_emitter(emitter)?;
+            parallel = Some(inputs);
+            snapshot
+        } else if self.command == DirectCommand::Rename {
             compiler.analysis_for_edit_with_emitter(emitter)?
         } else {
             compiler.overview_with_emitter(emitter)?
         };
         let mut session = DirectSession::new(snapshot)?;
+        session.parallel = parallel;
         if self.command == DirectCommand::Rename {
             let mut result = session.rename_typed_with_emitter(
                 std::path::Path::new(&entry),
@@ -670,6 +680,9 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
             Status::Ambiguous => lines.push("Multiple semantic candidates overlap this position. Select a declaration identifier or a qualified symbol.".into()),
             _ => {}
         }
+    }
+    if let DirectQueryData::Parallel(report) = &result.data {
+        lines.extend(report.human(options.explain, options.show_id));
     }
     if let Some(effects) = result.effects() {
         effect_lines(effects, selected, options.all, options.explain, &mut lines);

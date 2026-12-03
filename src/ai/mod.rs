@@ -15,6 +15,7 @@ pub mod interop;
 pub mod operation;
 pub mod overview;
 mod packages;
+pub mod parallel;
 pub mod query_result;
 mod rename;
 pub mod verify;

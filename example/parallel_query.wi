@@ -1,0 +1,22 @@
+// Inspect sequential with: willow parallel sequential --source example/parallel_query.wi
+// Bitwise scalar computations have no observable effects or failing checks.
+fn mask(value: i64) -> i64 { return value & 255; }
+fn invert(value: i64) -> i64 { return !value; }
+
+fn sequential() {
+    let a = mask(513);
+    let b = invert(0);
+    println(a);
+    println(b);
+}
+
+fn explicit_tasks() {
+    let (a, b) = join(spawn mask(513), spawn invert(0));
+    println(a);
+    println(b);
+}
+
+fn main() {
+    sequential();
+    explicit_tasks();
+}

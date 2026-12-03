@@ -47,6 +47,8 @@ pub struct AgentCapabilities {
     #[serde(serialize_with = "available")]
     pub direct_effects: Option<&'static str>,
     #[serde(serialize_with = "available")]
+    pub direct_parallel: Option<&'static str>,
+    #[serde(serialize_with = "available")]
     pub direct_impact: Option<&'static str>,
     #[serde(serialize_with = "available")]
     pub direct_rename: Option<&'static str>,
@@ -79,6 +81,7 @@ impl AgentCapabilities {
             self.direct_symbol,
             self.direct_type,
             self.direct_effects,
+            self.direct_parallel,
             self.direct_impact,
             self.direct_rename,
         ]
@@ -131,11 +134,15 @@ pub fn render_agent_instructions(agent: Agent, caps: AgentCapabilities) -> Strin
         text.push_str("\n## Optional deeper analysis\n\nUse effects or impact when the question needs transitive behavior or cross-file risk analysis, especially with heavy dispatch or a large codebase. Source reading is often enough for small local changes; do not run every query as a checklist.\n");
         for (label, command) in [
             ("Effects", caps.direct_effects),
+            ("Parallel opportunities", caps.direct_parallel),
             ("Impact", caps.direct_impact),
         ] {
             if let Some(command) = command {
                 text.push_str(&format!("- {label}: `{command}`.\n"));
             }
+        }
+        if caps.direct_parallel.is_some() {
+            text.push_str("\nParallel is read-only. Read independence, rewrite_safety, coverage and budget separately; only a proven exact spawn_join group is a supported candidate. Unknown or blocked never authorizes a rewrite. Benefit is independent of safety. Re-query after edits, and validate an independently authorized transformation with focused behavior tests.\n");
         }
         if caps.direct_impact.is_some() {
             text.push_str("\nImpact lists definitions (for a method: its overrides and implementations), then direct callers, then indirect callers. When a signature changes, the definitions and direct callers are the code to edit.\n");
@@ -267,7 +274,7 @@ mod tests {
     #[test]
     fn capability_flags_and_independent_omission() {
         let disabled = serde_json::to_value(AgentCapabilities::default()).unwrap();
-        assert_eq!(disabled.as_object().unwrap().len(), 14);
+        assert_eq!(disabled.as_object().unwrap().len(), 15);
         assert!(disabled.as_object().unwrap().values().all(|v| v == false));
         let caps = AgentCapabilities {
             references: Some("references-command"),

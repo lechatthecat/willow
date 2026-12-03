@@ -1,0 +1,938 @@
+use serde_json::Value;
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new(source: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "willow-parallel-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("main.wi"), source).unwrap();
+        Self(root)
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_willow"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn query(&self, selector: &str, extra: &[&str]) -> Value {
+        let mut args = vec![
+            "parallel", selector, "--source", "main.wi", "--format", "json", "--all",
+        ];
+        args.extend(extra);
+        let o = self.run(&args);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+const PURE: &str = "fn id(x:i64)->i64{return x;} fn test(){let a=id(1);let b=id(2);} fn main(){}";
+fn groups(v: &Value) -> Vec<&Value> {
+    v["result"]["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["groups"].as_array().into_iter().flatten())
+        .collect()
+}
+fn has_code(v: &Value, code: &str) -> bool {
+    serde_json::to_string(v)
+        .unwrap()
+        .contains(&format!("\"code\":\"{code}\""))
+}
+#[test]
+fn parallel_query_formats_share_facts_and_revision() {
+    let f = Fixture::new(PURE);
+    let expected = f.query("test", &[]);
+    assert_eq!(expected["schema"], 1);
+    assert_eq!(expected["kind"], "parallel");
+    assert_eq!(expected["status"], "ok");
+    for format in ["json", "ndjson"] {
+        let o = f.run(&[
+            "parallel",
+            "test",
+            "--source",
+            "main.wi",
+            "--format",
+            format,
+            "--all",
+            "--explain",
+        ]);
+        assert!(o.status.success());
+        let value: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(expected, value);
+        if format == "ndjson" {
+            assert_eq!(o.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+        }
+    }
+    let o = f.run(&["parallel", "test", "--source", "main.wi", "--explain"]);
+    assert!(o.status.success());
+    let text = String::from_utf8(o.stdout).unwrap();
+    for word in [
+        "strict-v1",
+        "independence: proven",
+        "rewrite_safety: proven",
+        "benefit: unknown",
+        "coverage.complete=",
+        "budget.exhausted=false",
+    ] {
+        assert!(text.contains(word), "{text}");
+    }
+}
+#[test]
+fn parallel_query_rejects_invalid_options_and_never_applies() {
+    let f = Fixture::new(PURE);
+    for extra in [
+        vec!["--apply"],
+        vec!["--single"],
+        vec!["--max-chars", "1000"],
+        vec!["other"],
+        vec!["--dry-run"],
+        vec!["--format", "yaml"],
+        vec!["--source", "main.wi", "--project-dir", "."],
+        vec!["--all", "--all"],
+    ] {
+        let mut args = vec!["parallel", "test"];
+        args.extend(extra);
+        let o = f.run(&args);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+    }
+    assert_eq!(f.run(&["parallel"]).status.code(), Some(2));
+    assert!(f.run(&["parallel", "--help"]).status.success());
+}
+#[test]
+fn parallel_query_missing_and_noncallable_selectors_fail() {
+    let f = Fixture::new(PURE);
+    for selector in ["missing", "main.wi:1:9999", "main.wi:0:1", "test::a"] {
+        let o = f.run(&[
+            "parallel", selector, "--source", "main.wi", "--format", "json",
+        ]);
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "{selector}: {}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_ne!(v["status"], "ok");
+    }
+}
+#[test]
+fn parallel_query_method_selection_and_unicode_positions() {
+    let f = Fixture::new(
+        "/* 猫 */ fn id(x:i64)->i64{return x;} class C {pub fn test(self){let a=id(1);let b=id(2);}} fn main(){}",
+    );
+    let v = f.query("C::test", &["--kind", "method"]);
+    assert_eq!(groups(&v).len(), 1);
+    let source = fs::read_to_string(f.0.join("main.wi")).unwrap();
+    let offset = source.find("test(self)").unwrap();
+    let column = source[..offset].chars().count() + 1;
+    assert_eq!(
+        f.query(&format!("main.wi:1:{column}"), &[])["result"]["symbol"],
+        v["result"]["symbol"]
+    );
+    let invalid = source.chars().count() + 2;
+    assert_eq!(
+        f.run(&[
+            "parallel",
+            &format!("main.wi:1:{invalid}"),
+            "--source",
+            "main.wi"
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+}
+#[test]
+fn parallel_query_ambiguity_is_not_resolved_by_all() {
+    let f = Fixture::new("fn same(){} class C {pub fn same(self){}} fn main(){}");
+    for all in [false, true] {
+        let mut args = vec![
+            "parallel", "same", "--source", "main.wi", "--format", "json",
+        ];
+        if all {
+            args.push("--all");
+        }
+        let o = f.run(&args);
+        assert_eq!(o.status.code(), Some(1));
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["status"], "ambiguous");
+        assert!(v["result"]["candidates"].as_array().unwrap().len() >= 2);
+    }
+    assert_eq!(f.query("same", &["--kind", "function"])["status"], "ok");
+}
+#[test]
+fn parallel_query_does_not_execute_or_write_source_or_transactions() {
+    let f = Fixture::new("fn main(){println(\"EXECUTION_MARKER\");}");
+    let before = fs::read(f.0.join("main.wi")).unwrap();
+    let v = f.query("main", &[]);
+    assert!(has_code(&v, "effect.io"));
+    assert_eq!(fs::read(f.0.join("main.wi")).unwrap(), before);
+    assert!(!f.0.join(".willow").join("edit").exists());
+    assert!(!f.0.join("main").exists());
+    let o = f.run(&["parallel", "main", "--source", "main.wi"]);
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("EXECUTION_MARKER"));
+}
+#[test]
+fn parallel_query_invalid_source_uses_analysis_failure() {
+    let f = Fixture::new("fn main(){let x:bool=12;}");
+    let o = f.run(&[
+        "parallel", "main", "--source", "main.wi", "--format", "json",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["kind"], "parallel");
+    assert_ne!(v["status"], "ok");
+}
+#[test]
+fn parallel_query_waiting_calls_are_sequential_barriers() {
+    let f = Fixture::new(
+        "fn wait()->i64{sleep(1);return 1;} fn test(){let a=wait();let b=wait();} fn main(){}",
+    );
+    let v = f.query("test", &[]);
+    assert!(groups(&v).is_empty());
+    assert!(has_code(&v, "progress.unknown"));
+    assert!(!has_code(&v, "task.spawn"));
+}
+#[test]
+fn parallel_query_spawn_and_join_keep_lifetime_boundaries() {
+    let f = Fixture::new(
+        "fn id(x:i64)->i64{return x;} fn test(){let t=spawn id(1);let a=t.join();let b=id(2);} fn main(){}",
+    );
+    let v = f.query("test", &[]);
+    assert!(has_code(&v, "task.spawn"));
+    assert!(has_code(&v, "task.join"));
+    assert!(groups(&v).is_empty());
+}
+#[test]
+fn parallel_query_select_is_readiness_not_eager_calls() {
+    let f = Fixture::new(
+        "fn id(x:i64)->i64{return x;} fn test(){let t=spawn id(1);let ch:Channel<i64>=Channel::new();select{let x=t.join()=>{println(x);}let y=ch.recv()=>{println(y);}sleep(1)=>{}default=>{}}} fn main(){}",
+    );
+    let v = f.query("test", &[]);
+    assert!(has_code(&v, "task.select"));
+    assert!(has_code(&v, "task.lifetime"));
+    assert!(groups(&v).is_empty());
+    assert!(
+        v["result"]["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["operation"]["kind"] == "select_readiness_commit")
+    );
+}
+#[test]
+fn parallel_query_sync_and_atomic_operations_are_boundaries() {
+    for (body, code) in [
+        ("let m=Mutex::new(0);lock m as v{println(v);}", "sync.lock"),
+        (
+            "let a=Mutex::new(0);let b=Mutex::new(1);lock a as x,b as y{println(x);println(y);}",
+            "sync.lock",
+        ),
+        (
+            "let mut m=Mutex::new(0);lock walk m as v{break;}",
+            "sync.lock",
+        ),
+        (
+            "let ch:Channel<i64>=Channel::new();ch.send(1);",
+            "sync.channel",
+        ),
+        ("let a=AtomicI64::new(0);a.store(1);", "sync.atomic"),
+    ] {
+        let f = Fixture::new(&format!("fn main(){{{body}}}"));
+        let v = f.query("main", &[]);
+        assert!(has_code(&v, code), "{v}");
+        assert!(groups(&v).is_empty());
+    }
+}
+#[test]
+fn parallel_query_capture_legality_is_separate_from_independence() {
+    let f = Fixture::new(
+        "fn ignore(f:fn()->i64)->i64{return 1;} fn test(){let mut x=1;let f=||{x=2;return x;};let a=ignore(f);let b=ignore(f);} fn main(){}",
+    );
+    let v = f.query("test", &[]);
+    let g = groups(&v);
+    assert!(!g.is_empty(), "{v}");
+    assert_eq!(g[0]["independence"], "proven");
+    assert_eq!(g[0]["rewrite_safety"], "blocked");
+    assert!(has_code(&v, "ownership.capture"));
+}
+#[test]
+fn parallel_query_mutable_aliases_and_unknown_targets_never_prove() {
+    for source in [
+        "class Cell{pub x:i64;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell){let a=read(c);let b=read(c);} fn main(){}",
+        "fn test(f:fn(i64)->i64){let a=f(1);let b=f(2);} fn main(){}",
+    ] {
+        let f = Fixture::new(source);
+        let v = f.query("test", &[]);
+        assert!(groups(&v).iter().all(|g| g["rewrite_safety"] != "proven"));
+        assert_eq!(v["result"]["coverage"]["complete"], false);
+    }
+}
+#[test]
+fn parallel_query_time_and_native_state_are_not_pure() {
+    let f = Fixture::new(
+        "import std::time; fn test(){let a=time::now_ns();let b=time::now_ns();} fn main(){}",
+    );
+    let v = f.query("test", &[]);
+    assert!(groups(&v).is_empty());
+    assert!(has_code(&v, "native.boundary") || has_code(&v, "dispatch.incomplete"));
+}
+#[test]
+fn parallel_query_nested_callable_declaration_does_not_execute_body() {
+    let f = Fixture::new(
+        "fn id(x:i64)->i64{return x;} fn test(){let f=||{println(1);};let a=id(1);let b=id(2);} fn main(){}",
+    );
+    let v = f.query("test", &[]);
+    assert_eq!(groups(&v).len(), 1);
+    assert_eq!(groups(&v)[0]["rewrite_safety"], "proven");
+    assert!(!has_code(&v, "effect.io"));
+}
+#[test]
+fn parallel_query_shadowed_bindings_never_mix_branches() {
+    let f = Fixture::new(
+        "fn id(x:i64)->i64{return x;} fn test(){let x=1;if true{let x=2;let a=id(x);}else{let x=3;let b=id(x);}let c=id(x);} fn main(){}",
+    );
+    let v = f.query("test", &[]);
+    assert!(groups(&v).is_empty());
+    assert!(has_code(&v, "control.branch"));
+}
+#[test]
+fn parallel_query_exact_statement_ranges_cover_operands() {
+    let f = Fixture::new(
+        "fn id(x:i64)->i64{return x;} fn test(){let mut x=1; x=2; id(x); return;} fn main(){}",
+    );
+    let v = f.query("test", &[]);
+    let source = fs::read_to_string(f.0.join("main.wi")).unwrap();
+    let mut slices = Vec::new();
+    for segment in v["result"]["segments"].as_array().unwrap() {
+        let ops = segment["operations"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![segment["operation"].clone()]);
+        for op in ops {
+            let l = &op["location"];
+            slices.push(
+                &source[l["start"].as_u64().unwrap() as usize..l["end"].as_u64().unwrap() as usize],
+            );
+        }
+    }
+    assert_eq!(slices, ["let mut x=1;", "x=2;", "id(x);", "return;"]);
+}
+
+#[allow(dead_code, reason = "Reuse the focused native execution harness")]
+#[path = "integration/support.rs"]
+mod support;
+
+#[test]
+fn parallel_query_exact_proven_transform_matches_native_behavior() {
+    let source = include_str!("../example/parallel_query.wi");
+    let f = Fixture::new(source);
+    let value = f.query("sequential", &[]);
+    assert_eq!(groups(&value).len(), 1);
+    assert_eq!(groups(&value)[0]["rewrite_safety"], "proven");
+    for workers in ["1", "4"] {
+        let (output, ok) =
+            support::compile_and_run_with_env(source, &[("WILLOW_WORKERS", workers)]);
+        assert!(ok, "{output}");
+        assert_eq!(output, "1\n-1\n1\n-1\n");
+    }
+}
+#[test]
+fn parallel_query_argument_effects_prevent_overlap() {
+    for (arg, code) in [
+        ("noisy()", "effect.io"),
+        ("waiting()", "progress.unknown"),
+        ("1 / 0", "effect.panic"),
+    ] {
+        let f = Fixture::new(&format!(
+            "fn id(x:i64)->i64{{return x;}} fn noisy()->i64{{println(1);return 1;}} fn waiting()->i64{{sleep(1);return 1;}} fn test(){{let a=id({arg});let b=id(2);}} fn main(){{}}"
+        ));
+        let value = f.query("test", &[]);
+        assert!(has_code(&value, code), "{value}");
+        assert!(
+            groups(&value)
+                .iter()
+                .all(|g| g["rewrite_safety"] != "proven")
+        );
+    }
+}
+#[test]
+fn parallel_query_contract_failure_is_not_hidden_by_pure_body() {
+    let f = Fixture::new(
+        "@pure @verified fn checked(x:i64)->i64 requires x>=0 {return x;} fn test(){let a=checked(1);let b=checked(2);} fn main(){}",
+    );
+    let value = f.query("test", &[]);
+    assert!(has_code(&value, "effect.panic"), "{value}");
+    assert!(
+        groups(&value)
+            .iter()
+            .all(|g| g["rewrite_safety"] != "proven")
+    );
+}
+#[test]
+fn parallel_query_project_imports_and_filter_reuse() {
+    let f =
+        Fixture::new("import other; fn test(){let a=other::id(1);let b=other::id(2);} fn main(){}");
+    fs::create_dir_all(f.0.join("src")).unwrap();
+    fs::rename(f.0.join("main.wi"), f.0.join("src/main.wi")).unwrap();
+    fs::write(
+        f.0.join("src/other.wi"),
+        "module other; pub fn id(x:i64)->i64{return x;}",
+    )
+    .unwrap();
+    fs::write(f.0.join("project.toml"),"[willow]\nmanifest-version=1\n[project]\nname='parallel'\nversion='0.1.0'\nentry='src/main.wi'\n").unwrap();
+    let out = f.run(&[
+        "parallel",
+        "test",
+        "--project-dir",
+        ".",
+        "--format",
+        "json",
+        "--all",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(groups(&value)[0]["rewrite_safety"], "proven");
+    for command in ["symbol", "effects", "refs"] {
+        assert!(
+            f.run(&[command, "test", "--format", "json"])
+                .status
+                .success()
+        );
+    }
+    assert!(f.run(&["check", "."]).status.success());
+    let manifest = f.0.join("project.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("0.1.0", "0.2.0"),
+    )
+    .unwrap();
+    let configured = f.run(&["parallel", "test", "--format", "json", "--all"]);
+    assert!(configured.status.success());
+    let configured: Value = serde_json::from_slice(&configured.stdout).unwrap();
+    assert_ne!(value["revision"], configured["revision"]);
+    assert_eq!(groups(&value), groups(&configured));
+    fs::write(
+        f.0.join("src/other.wi"),
+        "module other; pub fn id(x:i64)->i64{println(x);return x;}",
+    )
+    .unwrap();
+    let out = f.run(&["parallel", "test", "--format", "json", "--all"]);
+    assert!(out.status.success());
+    let changed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_ne!(value["revision"], changed["revision"]);
+    assert!(has_code(&changed, "effect.io"));
+    assert!(groups(&changed).is_empty());
+}
+
+#[test]
+fn parallel_query_complete_dynamic_dispatch_unions_targets() {
+    let f = Fixture::new(
+        "fn first(x:i64)->i64{return x;} fn second(x:i64)->i64{println(x);return x;} fn test(flag:bool){let f=flag?first:second;let a=f(1);let b=f(2);} fn main(){}",
+    );
+    let value = f.query("test", &[]);
+    assert!(
+        groups(&value)
+            .iter()
+            .all(|g| g["rewrite_safety"] != "proven")
+    );
+    assert!(
+        has_code(&value, "effect.io") || has_code(&value, "dispatch.incomplete"),
+        "{value}"
+    );
+}
+#[test]
+fn parallel_query_paths_and_expanded_evidence_keep_revision() {
+    let f = Fixture::new(PURE);
+    let relative = f.query("test", &[]);
+    let absolute = f.query("test", &["--absolute-paths"]);
+    assert_eq!(relative["revision"], absolute["revision"]);
+    assert_eq!(
+        relative["result"]["selected"]["location"]["path"],
+        "main.wi"
+    );
+    assert!(
+        std::path::Path::new(
+            absolute["result"]["selected"]["location"]["path"]
+                .as_str()
+                .unwrap()
+        )
+        .is_absolute()
+    );
+    assert_eq!(groups(&relative), groups(&absolute));
+}
+
+#[test]
+fn parallel_query_task_cancellation_and_scheduler_observation_are_boundaries() {
+    for body in [
+        "let t=spawn id(1); t.cancel(); let stopped=t.is_cancelled();",
+        "let a=sched_global_pushes();let b=sched_global_pushes();",
+    ] {
+        let f = Fixture::new(&format!(
+            "fn id(x:i64)->i64{{return x;}} fn test(){{{body}}} fn main(){{}}"
+        ));
+        let value = f.query("test", &[]);
+        assert!(groups(&value).is_empty());
+        assert!(
+            has_code(&value, "task.lifetime")
+                || has_code(&value, "native.boundary")
+                || has_code(&value, "dispatch.incomplete")
+        );
+    }
+}
+
+#[test]
+fn parallel_query_bounds_and_explicit_panic_keep_exact_causes() {
+    for source in [
+        "import std::collections::Array;fn test(xs:Array<i64>){let a=xs[0];let b=xs[1];}fn main(){}",
+        "fn test(){panic(\"stop\");}fn main(){}",
+    ] {
+        let f = Fixture::new(source);
+        let value = f.query("test", &[]);
+        assert!(has_code(&value, "effect.panic"), "{value}");
+        assert!(groups(&value).is_empty());
+        for segment in value["result"]["segments"].as_array().unwrap() {
+            for reason in segment["reasons"].as_array().into_iter().flatten() {
+                if reason["code"] == "effect.panic" {
+                    let start = reason["location"]["start"].as_u64().unwrap() as usize;
+                    let end = reason["location"]["end"].as_u64().unwrap() as usize;
+                    let witness = &source[start..end];
+                    assert!(
+                        witness.contains('[') || witness.contains("panic"),
+                        "{witness}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+const CONTRACT_BODY: &str = "let a=id(1);let b=id(2);";
+const CONTRACT_TRANSFORM: &str = "let (a,b)=join(spawn id(1),spawn id(2));";
+fn contract_rewrite_case(source: &str, selector: &str, error: Option<&str>) -> Value {
+    let f = Fixture::new(source);
+    let original = f.run(&["check", "main.wi"]);
+    assert!(
+        original.status.success(),
+        "{}",
+        String::from_utf8_lossy(&original.stderr)
+    );
+    let value = f.query(selector, &[]);
+    assert!(!groups(&value).is_empty(), "{value}");
+    assert!(
+        groups(&value).iter().all(|g| g["independence"] == "proven"),
+        "{value}"
+    );
+    if error.is_some() {
+        assert!(
+            groups(&value)
+                .iter()
+                .all(|g| g["rewrite_safety"] != "proven"),
+            "{value}"
+        );
+        assert!(has_code(&value, "rewrite.contract"), "{value}");
+    } else {
+        assert!(
+            groups(&value)
+                .iter()
+                .all(|g| g["rewrite_safety"] == "proven"),
+            "{value}"
+        );
+    }
+    fs::write(
+        f.0.join("main.wi"),
+        source.replace(CONTRACT_BODY, CONTRACT_TRANSFORM),
+    )
+    .unwrap();
+    let changed = f.run(&["check", "main.wi"]);
+    if let Some(code) = error {
+        assert!(!changed.status.success());
+        assert!(
+            String::from_utf8_lossy(&changed.stderr).contains(code),
+            "{}",
+            String::from_utf8_lossy(&changed.stderr)
+        );
+    } else {
+        assert!(
+            changed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&changed.stderr)
+        );
+    }
+    value
+}
+#[test]
+fn parallel_query_rewrite_checks_enclosing_and_transitive_effect_contracts() {
+    for (attribute, error) in [
+        ("@effects(no_suspend)", "E2610"),
+        ("@effects(no_wait)", "E2610"),
+        ("@effects(no_alloc)", "E2610"),
+        ("@effects(no_panic)", "E2610"),
+        ("@pure", "E2620"),
+    ] {
+        for transitive in [false, true] {
+            let declaration = if transitive {
+                format!(
+                    "fn test(){{{CONTRACT_BODY}}}fn middle(){{test();}}{attribute} fn caller(){{middle();}}"
+                )
+            } else {
+                format!("{attribute} fn test(){{{CONTRACT_BODY}}}")
+            };
+            let source = format!("fn id(x:i64)->i64{{return x;}}{declaration}fn main(){{}}");
+            let value = contract_rewrite_case(&source, "test", Some(error));
+            let reason = groups(&value)[0]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["code"] == "rewrite.contract")
+                .unwrap();
+            assert_eq!(reason["certainty"], "policy");
+            let origin = &reason["origin"];
+            let at = origin["start"].as_u64().unwrap() as usize;
+            assert!(
+                source[at..].starts_with(if transitive { "caller" } else { "test" }),
+                "{reason}"
+            );
+            if transitive {
+                assert_eq!(reason["evidence_truncated"], true);
+            }
+        }
+    }
+}
+#[test]
+fn parallel_query_rewrite_preserves_compatible_contracts_and_spawn_masks() {
+    for attribute in ["@effects(no_block)", "@effects(no_io)"] {
+        contract_rewrite_case(
+            &format!(
+                "fn id(x:i64)->i64{{return x;}}{attribute} fn test(){{{CONTRACT_BODY}}}fn main(){{}}"
+            ),
+            "test",
+            None,
+        );
+    }
+    let source = format!(
+        "@pure fn id(x:i64)->i64{{return x;}}fn test(){{{CONTRACT_BODY}}}@effects(no_suspend) fn caller(){{let task=spawn test();}}fn main(){{}}"
+    );
+    contract_rewrite_case(&source, "test", None);
+    contract_rewrite_case(
+        &source.replace("let task=spawn test();", "let task=spawn test();test();"),
+        "test",
+        Some("E2610"),
+    );
+    contract_rewrite_case(
+        &source.replace("let task=spawn test();", "let f=test;f();"),
+        "test",
+        Some("E2610"),
+    );
+}
+#[test]
+fn parallel_query_rewrite_inherited_obligations_never_become_empty_proofs() {
+    for source in [
+        format!(
+            "fn id(x:i64)->i64{{return x;}}interface I{{@effects(no_suspend) fn test(self);}}class C implements I{{pub fn test(self){{{CONTRACT_BODY}}}}}fn main(){{}}"
+        ),
+        format!(
+            "fn id(x:i64)->i64{{return x;}}open class B{{@effects(no_alloc) pub open fn test(self){{}}}}class C extends B{{pub override fn test(self){{{CONTRACT_BODY}}}}}fn main(){{}}"
+        ),
+    ] {
+        contract_rewrite_case(&source, "C::test", Some("E2610"));
+    }
+    let source = format!(
+        "fn id(x:i64)->i64{{return x;}}interface I{{@effects(no_suspend)fn test(self);}}open class B{{pub open fn test(self){{{CONTRACT_BODY}}}}}class C extends B implements I{{}}fn main(){{}}"
+    );
+    contract_rewrite_case(&source, "B::test", Some("E2610"));
+}
+#[test]
+fn parallel_query_rewrite_imported_caller_contract_and_invalidation() {
+    let f = Fixture::new("import other;@effects(no_suspend)fn guard(){other::test();}fn main(){}");
+    let other =
+        format!("module other;fn id(x:i64)->i64{{return x;}}pub fn test(){{{CONTRACT_BODY}}}");
+    fs::write(f.0.join("other.wi"), &other).unwrap();
+    let restricted = f.query("other::test", &[]);
+    assert_eq!(groups(&restricted)[0]["rewrite_safety"], "blocked");
+    fs::write(
+        f.0.join("other.wi"),
+        other.replace(CONTRACT_BODY, CONTRACT_TRANSFORM),
+    )
+    .unwrap();
+    let checked = f.run(&["check", "main.wi"]);
+    assert!(!checked.status.success());
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("E2610"));
+    fs::write(f.0.join("other.wi"), other).unwrap();
+    fs::write(
+        f.0.join("main.wi"),
+        "import other;fn guard(){other::test();}fn main(){}",
+    )
+    .unwrap();
+    let allowed = f.query("other::test", &[]);
+    assert_ne!(restricted["revision"], allowed["revision"]);
+    assert_eq!(groups(&allowed)[0]["rewrite_safety"], "proven");
+}
+fn display_location(value: &Value) -> String {
+    format!(
+        "{}:{}:{}",
+        value["path"].as_str().unwrap(),
+        value["line"],
+        value["column"]
+    )
+}
+#[test]
+fn parallel_query_human_explains_all_witnesses_and_limitations() {
+    for body in ["let a=bad(1);let b=bad(2);", "let a=bad(1);", "println(1);"] {
+        let f = Fixture::new(&format!(
+            "fn bad(x:i64)->i64{{return x+1;}}fn test(){{{body}}}fn main(){{}}"
+        ));
+        let value = f.query("test", &[]);
+        for explain in [false, true] {
+            let mut args = vec!["parallel", "test", "--source", "main.wi", "--all"];
+            if explain {
+                args.push("--explain");
+            }
+            let output = f.run(&args);
+            assert!(output.status.success());
+            let human = String::from_utf8(output.stdout).unwrap();
+            for assumption in value["result"]["assumptions"].as_array().unwrap() {
+                assert!(human.contains(assumption.as_str().unwrap()), "{human}");
+            }
+            assert!(human.contains(value["result"]["cancellation_policy"].as_str().unwrap()));
+            for segment in value["result"]["segments"].as_array().unwrap() {
+                let mut reasons: Vec<&Value> = segment["reasons"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                for group in segment["groups"].as_array().into_iter().flatten() {
+                    reasons.extend(group["reasons"].as_array().unwrap());
+                }
+                if explain || groups(&value).is_empty() {
+                    for op in segment["operations"].as_array().into_iter().flatten() {
+                        reasons.extend(op["reasons"].as_array().unwrap());
+                    }
+                }
+                for reason in reasons {
+                    assert!(
+                        human
+                            .lines()
+                            .any(|line| line.contains(reason["code"].as_str().unwrap())
+                                && line.contains(&display_location(&reason["location"]))
+                                && line.contains(&format!(
+                                    "certainty={}",
+                                    reason["certainty"].as_str().unwrap()
+                                ))
+                                && line.contains(&format!(
+                                    "evidence_truncated={}",
+                                    reason["evidence_truncated"]
+                                ))
+                                && (reason["origin"].is_null()
+                                    || line.contains(&format!(
+                                        "origin {}",
+                                        display_location(&reason["origin"])
+                                    )))),
+                        "{reason}\n{human}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_query_rewrite_checks_lock_call_scopes_and_task_boundaries() {
+    let prefix =
+        format!("fn id(x:i64)->i64{{return x;}}fn test(){{{CONTRACT_BODY}}}fn middle(){{test();}}");
+    for body in [
+        "let m=Mutex::new(0);lock m as v{test();}",
+        "let m=Mutex::new(0);lock m as v{middle();}",
+        "let m=Mutex::new(0);lock m as v{if true{test();}}",
+        "let f=||{let m=Mutex::new(0);lock m as v{test();}};f();",
+        "let m=Mutex::new(0);let f=test;lock m as v{f();}",
+    ] {
+        contract_rewrite_case(
+            &format!("{prefix}fn main(){{{body}}}"),
+            "test",
+            Some("E2604"),
+        );
+    }
+    contract_rewrite_case(
+        &format!(
+            "{prefix}class C{{pub init(self){{let m=Mutex::new(0);lock m as v{{test();}}}}}}fn main(){{}}"
+        ),
+        "test",
+        Some("E2604"),
+    );
+    for body in [
+        "let m=Mutex::new(0);lock m as v{let child=spawn test();}",
+        "let m=Mutex::new(0);lock m as v{let child=spawn middle();}",
+        "let m=Mutex::new(0);lock m as v{}test();",
+        "let m=Mutex::new(0);lock m as v{let f=||{test();};}",
+    ] {
+        contract_rewrite_case(&format!("{prefix}fn main(){{{body}}}"), "test", None);
+    }
+}
+
+#[test]
+fn parallel_query_rewrite_cleanup_exact_execution_before_and_after_recovery() {
+    for recovered in [false, true] {
+        for transitive in [false, true] {
+            let call = if transitive { "middle();" } else { "test();" };
+            let cleanup = if recovered {
+                format!("match recover(){{Some(_) => {{{call}}},None => {{}}}}")
+            } else {
+                call.to_owned()
+            };
+            let source = format!(
+                "fn id(x:i64)->i64{{return x;}}fn test(){{{CONTRACT_BODY}println(a);println(b);}}fn middle(){{test();}}fn main(){{defer {{{cleanup}}}panic(\"stop\");}}"
+            );
+            let f = Fixture::new(&source);
+            let value = f.query("test", &[]);
+            let group = groups(&value)[0];
+            assert_eq!(group["independence"], "proven", "{value}");
+            assert_eq!(group["rewrite_safety"], "unknown", "{value}");
+            let reason = group["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["code"] == "cleanup.unwind")
+                .unwrap();
+            assert_eq!(reason["certainty"], "unknown");
+            let at = reason["origin"]["start"].as_u64().unwrap() as usize;
+            assert_eq!(at, source.rfind(call).unwrap(), "{reason}");
+            if transitive {
+                assert_eq!(reason["evidence_truncated"], true);
+            }
+            let human = f.run(&["parallel", "test", "--source", "main.wi", "--explain"]);
+            assert!(human.status.success());
+            let human = String::from_utf8(human.stdout).unwrap();
+            assert!(
+                human.contains("cleanup.unwind") && human.contains("certainty=unknown"),
+                "{human}"
+            );
+            assert!(
+                human.contains(&format!("origin {}", display_location(&reason["origin"]))),
+                "{human}"
+            );
+            for transformed in [false, true] {
+                fs::write(
+                    f.0.join("main.wi"),
+                    if transformed {
+                        source.replace(CONTRACT_BODY, CONTRACT_TRANSFORM)
+                    } else {
+                        source.clone()
+                    },
+                )
+                .unwrap();
+                let checked = f.run(&["check", "main.wi"]);
+                assert!(
+                    checked.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&checked.stderr)
+                );
+                let built = f.run(&["build", "main.wi", "-o", "program"]);
+                assert!(
+                    built.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&built.stderr)
+                );
+                for workers in ["1", "4"] {
+                    let output = Command::new(f.0.join("program"))
+                        .current_dir(&f.0)
+                        .env("WILLOW_WORKERS", workers)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if transformed && !recovered {
+                        assert!(!output.status.success());
+                        let forbidden =
+                            stderr.contains("suspension attempted from panic-unwinding defer");
+                        // One worker must park to run the queued children. With
+                        // several workers they may already be ready at join.
+                        if workers == "1" {
+                            assert!(forbidden, "{stderr}");
+                        }
+                        if forbidden {
+                            assert_eq!(stdout, "");
+                        } else {
+                            assert_eq!(stdout, "1\n2\n");
+                            assert!(stderr.contains("runtime panic: stop"), "{stderr}");
+                        }
+                    } else {
+                        assert_eq!(stdout, "1\n2\n", "{stderr}");
+                        assert_eq!(output.status.success(), recovered, "{stderr}");
+                        if !recovered {
+                            assert!(stderr.contains("runtime panic: stop"), "{stderr}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_query_rewrite_cleanup_scopes_and_task_boundaries() {
+    let prefix =
+        format!("fn id(x:i64)->i64{{return x;}}fn test(){{{CONTRACT_BODY}}}fn middle(){{test();}}");
+    for body in [
+        "defer test();",
+        "defer {middle();}",
+        "defer {let f=test;f();}",
+        "defer {let f=||{test();};f();}",
+        "let f=||{defer test();};f();",
+        "defer {defer test();}",
+    ] {
+        let source = format!("{prefix}fn main(){{{body}}}");
+        let value = Fixture::new(&source).query("test", &[]);
+        assert_eq!(groups(&value)[0]["independence"], "proven", "{value}");
+        assert_eq!(groups(&value)[0]["rewrite_safety"], "unknown", "{value}");
+        assert!(has_code(&value, "cleanup.unwind"), "{value}");
+    }
+    for body in [
+        "defer {let task=spawn test();}",
+        "defer {let task=spawn middle();}",
+        "defer {let f=||{test();};}",
+        "defer {println(0);}test();",
+    ] {
+        contract_rewrite_case(&format!("{prefix}fn main(){{{body}}}"), "test", None);
+    }
+    // A definite contract conflict must not be replaced by cleanup uncertainty.
+    let value = Fixture::new(&format!(
+        "{prefix}@effects(no_suspend)fn caller(){{test();}}fn main(){{defer test();}}"
+    ))
+    .query("test", &[]);
+    assert_eq!(groups(&value)[0]["rewrite_safety"], "blocked", "{value}");
+    assert!(has_code(&value, "rewrite.contract") && has_code(&value, "cleanup.unwind"));
+}

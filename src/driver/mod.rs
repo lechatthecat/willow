@@ -107,11 +107,31 @@ impl<'a> CompilerSession<'a> {
         self.analysis_with_policy(emitter, AnalysisMode::Verification)
     }
 
+    /// Capture read-only parallel facts exclusively on this query path.
+    pub fn parallel_with_emitter(
+        self,
+        emitter: &mut dyn diagnostics::DiagnosticEmitter,
+    ) -> Result<(ai::Snapshot, ai::parallel::Inputs)> {
+        self.analysis_with_consumer(emitter, AnalysisMode::Overview, |frontend, snapshot| {
+            let inputs = ai::parallel::Inputs::capture(frontend, &snapshot)?;
+            Ok((snapshot, inputs))
+        })
+    }
+
     fn analysis_with_policy(
         self,
         emitter: &mut dyn diagnostics::DiagnosticEmitter,
         mode: AnalysisMode,
     ) -> Result<ai::Snapshot> {
+        self.analysis_with_consumer(emitter, mode, |_, snapshot| Ok(snapshot))
+    }
+
+    fn analysis_with_consumer<T>(
+        self,
+        emitter: &mut dyn diagnostics::DiagnosticEmitter,
+        mode: AnalysisMode,
+        consume: impl FnOnce(&Frontend, ai::Snapshot) -> Result<T>,
+    ) -> Result<T> {
         let _symbols = self.symbols.enter();
         let _query_stats = query_stats::Session::enter();
         let _node_ids = parser::ast::NodeIdSession::enter();
@@ -156,7 +176,7 @@ impl<'a> CompilerSession<'a> {
         let mut snapshot = ai::snapshot(&frontend, &path, &source, self.project_root.as_deref())?;
         context.verify_files()?;
         snapshot.edit_context = Some(context);
-        Ok(snapshot)
+        consume(&frontend, snapshot)
     }
 
     /// Reuse the checked frontend IR for Cargo-only adapter validation. This

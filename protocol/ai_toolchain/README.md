@@ -229,3 +229,102 @@ one-time session index construction and JSON output serialization.
 See [Rust bridge query, update impact, and repair](RUST_BRIDGE.md) for standalone
 and batch queries, external dependency boundaries, read-only update previews,
 and the combined Cargo/declaration/caller diagnostic workflow.
+
+## Parallel opportunity reports
+
+`willow parallel SELECTOR` inspects one checked function or method. It accepts
+`--source FILE` or project discovery/`--project-dir DIR`, the ordinary selector
+filters, `--format human|json|ndjson`, `--explain`, `--all`, `--absolute-paths`
+and `--show-id`. It uses the direct schema-1 envelope and exits 0 for a report,
+1 for unavailable analysis or selection, and 2 for invalid arguments. There is
+no apply mode. The command does not build or run the selected program.
+
+[parallel-v1.schema.json](parallel-v1.schema.json) describes the response.
+Source-ordered segments contain indivisible statements or conservative barriers.
+Operation ranges include the entire statement; operand and dependency locations
+identify the compiler's exact expression/access sites. `cfg_flow` and `cfg_node`
+refer to captured compiler flow facts; null means unavailable. Memory identities
+are revision-scoped resolved declarations, including distinct shadowed bindings.
+Missing memory facts have `footprint.complete: false`, never an empty proof.
+For a complete scalar footprint, `escape` and `retention` being `proven` mean
+no reachable storage escapes or is retained by the operation.
+
+The current `strict-v1` policy proves only finite scalar computations with
+complete resolved call summaries and no observable failure, synchronization,
+retention or cleanup. Arguments execute in the parent; their reads and effects
+are part of the operation. A call summary's parameter reads substitute the
+caller's actual argument reads. Reference arguments and unmodeled heap paths
+remain conservative. Recursive summaries reach a bounded monotone fixed point;
+recursion does not establish termination. Native/unknown dispatch cannot supply
+an absent effect or footprint by omission.
+
+`independence`, `rewrite_safety` and `benefit` answer different questions.
+A candidate identifies an exact group of at least two calls, result bindings,
+and prerequisite operations. Topological levels preserve dependent chains;
+they are not a claim of maximum parallelism. Only `rewrite_safety: proven`
+supports considering the indicated `spawn_join` transformation. Other operations
+must retain their dependency order and region boundaries. A blocked capture or
+unknown progress property never authorizes an alternative execution mode.
+Benefit currently remains `unknown`; no speedup or cost estimate is implied.
+
+Proofs exclude resource exhaustion and unobservable scheduler/GC bookkeeping.
+A proven group's children cannot expose task identity, retained storage, external
+effects or cleanup after cancellation of their parent. Additional cancellation
+observation is accepted only for these finite, unobservable scalar computations;
+other cancellation-sensitive work is not proven. The report states this policy.
+
+Presentation keeps complete segments within a 50-operation default limit;
+`--all` removes that cap. `coverage.total/shown/truncated` describe presentation,
+while `coverage.complete` and `budget.exhausted` describe available analysis.
+A large indivisible segment can therefore be omitted entirely; request `--all`
+to inspect it. Analysis is limited to 2,048 statements and 16,384 expressions
+per body. `budget.total_statements/analyzed_statements` count the selected body's
+source statements, independently of synthetic budget markers. Exhaustion in a
+required callee summary also sets `budget.exhausted`. Summary witnesses retain
+one origin per reason category;
+`evidence_truncated` discloses shortened or coalesced evidence. Counts in
+`budget.work` cover query capture, summary propagation and dependence construction,
+not frontend parsing/type checking or JSON serialization.
+
+Reports are cached only within their immutable compiler revision. Each new
+invocation recomputes from checked current source/configuration, including imported
+bodies and native assumptions. Re-query after any edit. Normal check/build and
+other semantic queries do not request parallel facts. Applying a transformation
+is a distinct, explicitly authorized edit, followed by compiler checks, focused
+behavioral tests and measurement when performance matters.
+
+The rewrite proof also checks enclosing and transitive caller contracts against
+introduced task allocation, join suspension and retained failure checks.
+`rewrite.contract` preserves data independence while blocking an incompatible
+rewrite; its `detail` and declaration `origin` identify the restriction. These
+obligations are propagated once per effect over the existing compiler call graph,
+including dispatch routes and the suspension mask on spawn-only edges. Effective
+inherited method obligations that are unavailable to this query stay explicitly
+unknown. When the checked workspace contains inheritance or conformance, method
+bodies (including base implementations reused by a derived class) conservatively
+carry that uncertainty. The query does not reconstruct inheritance or accept
+missing contracts.
+`budget.work.contract_nodes/contract_edges` include this bounded graph work.
+
+Human reports include the assumptions and cancellation policy. Reason entries
+show certainty, declaration/callee origins and `evidence_truncated`, including
+coalesced evidence. `--explain` also prints each operation's reasons; operations
+without a candidate still expose their reasons in the default report.
+
+The rewrite check also follows calls made while a Willow lock is held. It uses
+resolved compiler call sites and the shared AST walker, including nested callable
+bodies, and propagates the no-wait restriction through ordinary calls. Starting a
+child task masks its suspension as in the compiler effect model. The originating
+locked call is retained as proof evidence. `budget.work.contract_scope_events`
+counts this query-only traversal; nested locks do not cause repeated body scans.
+
+Deferred cleanup is another caller-context restriction. A helper reached from a
+`defer` body can run while a panic is unwinding, when an introduced join may abort
+instead of suspending. `cleanup.unwind` keeps data independence separate and marks
+rewrite safety unknown when safe suspension has not been established. It carries
+the originating deferred call and propagates through ordinary transitive calls;
+a child task does not inherit the parent's unwind context. The query currently
+keeps this uncertainty even after a visible `recover()` or for normal-return
+cleanup because recovery and execution-order facts are not available in its
+snapshot. The compiler and runtime still permit supported recovered cleanup;
+the query does not infer that permission from missing context facts.

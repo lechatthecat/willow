@@ -27,7 +27,10 @@ When executable validation is needed, run `willow build .`.
 
 Use effects or impact when the question needs transitive behavior or cross-file risk analysis, especially with heavy dispatch or a large codebase. Source reading is often enough for small local changes; do not run every query as a checklist.
 - Effects: `willow effects module::function`.
+- Parallel opportunities: `willow parallel module::function --format json --all --explain`.
 - Impact: `willow impact module::function`.
+
+Parallel is read-only. Read independence, rewrite_safety, coverage and budget separately; only a proven exact spawn_join group is a supported candidate. Unknown or blocked never authorizes a rewrite. Benefit is independent of safety. Re-query after edits, and validate an independently authorized transformation with focused behavior tests.
 
 Impact lists definitions (for a method: its overrides and implementations), then direct callers, then indirect callers. When a signature changes, the definitions and direct callers are the code to edit.
 

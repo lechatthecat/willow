@@ -319,6 +319,29 @@ impl Parser {
     }
 
     pub(super) fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let mut statement = self.parse_stmt_inner()?;
+        let end = self.previous_span();
+        let span = match &mut statement {
+            Stmt::Let(s) => &mut s.span,
+            Stmt::Assign(s) => &mut s.span,
+            Stmt::FieldAssign(s) => &mut s.span,
+            Stmt::SuperInit(s) => &mut s.span,
+            Stmt::StaticFieldAssign(s) => &mut s.span,
+            Stmt::IndexAssign(s) => &mut s.span,
+            Stmt::If(s) => &mut s.span,
+            Stmt::While(s) => &mut s.span,
+            Stmt::Break(s) | Stmt::Continue(s) => s,
+            Stmt::Defer(s) => &mut s.span,
+            Stmt::Lock(s) => &mut s.span,
+            Stmt::For(s) => &mut s.span,
+            Stmt::Return(s) => &mut s.span,
+            Stmt::Expr(s) => &mut s.span,
+        };
+        *span = span.to(end);
+        Ok(statement)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, Diagnostic> {
         match self.peek_kind().clone() {
             TokenKind::Let => self.parse_let(),
             TokenKind::Const => Err(self

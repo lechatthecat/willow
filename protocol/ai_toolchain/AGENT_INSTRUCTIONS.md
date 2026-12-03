@@ -69,3 +69,22 @@ skips equal semantic-index subtrees while retaining existing contract violations
 Input capture, fresh declaration discovery, snapshot construction and output
 serialization still depend on total input/output size; query reuse does not make
 these phases proportional to the edit alone.
+
+The `direct_parallel` capability adds `willow parallel module::function --format
+json --all --explain` to optional analysis. Read the strict proof policy, exact
+group, prerequisites, coverage and budget before considering a spawn/join edit.
+Unknown/blocked results do not authorize a rewrite; a proven rewrite does not
+predict a performance benefit. The query never edits or executes source. Any edit
+still needs its own authorization and focused behavioral validation. Re-query
+after changing code, configuration or dependencies. The direct response schema
+is [parallel-v1.schema.json](parallel-v1.schema.json).
+
+A `rewrite.contract` reason can originate in an enclosing declaration or a
+transitive caller. Inspect its declaration origin and detail, along with any
+unknown inherited obligations; data independence alone does not discharge it.
+Human reports disclose proof assumptions, cancellation policy and evidence limits.
+
+Treat `cleanup.unwind` as a limit on the proposed spawn/join rewrite even when
+independence is proven: a deferred caller can execute during panic unwinding.
+Inspect its origin and certainty. A visible recovery call does not establish a
+safe suspension proof in this query; retain sequential code when safety is unknown.

@@ -145,7 +145,7 @@ impl<'a> Request<'a> {
                     human_errors: output.human(),
                 }
             }
-            "refs" | "references" | "symbol" | "type" | "effects" | "rename" => {
+            "refs" | "references" | "symbol" | "type" | "effects" | "parallel" | "rename" => {
                 Self::direct(name, &mut args, false)
             }
             "impact"

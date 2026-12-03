@@ -14,6 +14,7 @@ pub enum DirectCommand {
     Symbol,
     Type,
     Effects,
+    Parallel,
     Impact,
     Rename,
 }
@@ -25,6 +26,7 @@ impl DirectCommand {
             "symbol" => Self::Symbol,
             "type" => Self::Type,
             "effects" => Self::Effects,
+            "parallel" => Self::Parallel,
             "impact" => Self::Impact,
             "rename" => Self::Rename,
             _ => return None,
@@ -37,6 +39,7 @@ impl DirectCommand {
             Self::Symbol => "symbol",
             Self::Type => "type",
             Self::Effects => "effects",
+            Self::Parallel => "parallel",
             Self::Impact => "impact",
             Self::Rename => "rename",
         }
@@ -122,6 +125,7 @@ pub struct DirectQueryResult {
 #[serde(untagged)]
 pub enum DirectQueryData {
     Semantic(super::query_result::QueryData),
+    Parallel(Box<super::parallel::Report>),
     Unknown {
         suggestions: Vec<String>,
     },
@@ -327,6 +331,7 @@ pub fn split_location(selector: &str) -> Option<(&str, &str, &str)> {
 
 pub struct DirectSession {
     pub session: QuerySession,
+    pub parallel: Option<super::parallel::Inputs>,
     sources: HashMap<String, SourceIndex>,
     function_names: HashMap<String, String>,
     source_methods: HashMap<String, usize>,
@@ -411,6 +416,7 @@ impl DirectSession {
             .collect();
         let mut session = Self {
             session: QuerySession::new(snapshot)?,
+            parallel: None,
             sources: HashMap::new(),
             function_names,
             source_methods: HashMap::new(),
@@ -1224,6 +1230,9 @@ impl DirectSession {
             return Ok(result);
         };
         let symbol = *symbol;
+        if command == DirectCommand::Parallel {
+            return Ok(self.parallel_query(symbol, all));
+        }
         let function = if matches!(command, DirectCommand::Effects | DirectCommand::Impact) {
             self.constructor_bodies
                 .get(&symbol.id)
@@ -1372,6 +1381,27 @@ impl DirectSession {
             self.spell_lock_targets(effects)?;
         }
         Ok(result)
+    }
+    fn parallel_query(&mut self, symbol: SelectedSymbol, all: bool) -> DirectQueryResult {
+        use super::query_result::Status;
+        let report = self
+            .parallel
+            .as_mut()
+            .and_then(|inputs| inputs.report(&self.session.snapshot, &symbol.id, all));
+        let mut result = match report {
+            Some(mut report) => {
+                report.symbol = symbol.selector.clone();
+                DirectQueryResult::new(Status::Ok, DirectQueryData::Parallel(Box::new(report)))
+            }
+            None => {
+                let mut result =
+                    DirectQueryResult::new(Status::Unanalyzed, DirectQueryData::Empty {});
+                result.reason = Some("Parallel requires one source function or method with an available checked body.".into());
+                result
+            }
+        };
+        result.selected = Some(symbol);
+        result
     }
     /// Source declarations are the presentation unit, including inherited
     /// copies that were materialized only after a concrete call. Keep the
@@ -1798,6 +1828,9 @@ impl DirectSession {
             self.display_selected(selected, absolute)?;
         }
         match &mut result.data {
+            DirectQueryData::Parallel(report) => {
+                report.locations(|location| self.display_location(location, absolute))?
+            }
             DirectQueryData::Resolved { symbol } => self.display_selected(symbol, absolute)?,
             DirectQueryData::Ambiguous { candidates } => {
                 for candidate in candidates {

@@ -3073,3 +3073,24 @@ fn else_if_15_long_ladder_parses_on_small_stack() {
         .unwrap();
     assert_eq!(depth, RUNGS);
 }
+
+#[test]
+fn statement_spans_cover_complete_syntax_without_adjacent_statements() {
+    let statements = [
+        "let mut x=1;",
+        "x=2;",
+        "println(x);",
+        "if true {x=3;} else {x=4;}",
+        "while false {break;}",
+        "defer {println(x);}",
+        "return;",
+    ];
+    let source = format!("fn main() {{ {} }}", statements.join(" "));
+    let program = parse_ok(&source);
+    let body = &first_function(&program).body;
+    assert_eq!(body.stmts.len(), statements.len());
+    for (statement, expected) in body.stmts.iter().zip(statements) {
+        let span = statement.span();
+        assert_eq!(&source[span.start..span.end], expected);
+    }
+}
