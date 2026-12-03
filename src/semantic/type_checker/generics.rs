@@ -276,7 +276,7 @@ mod name_provenance_replay_tests {
             let (names, alias) = checker.precheck_operation(
                 "synthetic_names".into(),
                 body,
-                json!(size),
+                crate::compiler_db::syntax::input(&size),
                 |checker| {
                     cache.bodies.set(cache.bodies.get() + 1);
                     let mut names = Vec::new();
@@ -1714,7 +1714,7 @@ impl TypeChecker {
             checker.precheck_operation(
                 format!("abstract_function:{}:{}", file.0, f.name),
                 f.body.id,
-                serde_json::to_value(&f).unwrap(),
+                crate::compiler_db::syntax::input(&f),
                 |state| {
                     if let Some(cache) = &state.prechecks {
                         cache.templates.set(cache.templates.get() + 1);
@@ -1747,7 +1747,7 @@ impl TypeChecker {
             checker.precheck_operation(
                 format!("abstract_class:{}:{}", file.0, c.name),
                 BodyId::fresh(),
-                serde_json::to_value(&c).unwrap(),
+                crate::compiler_db::syntax::input(&c),
                 |state| {
                     if let Some(cache) = &state.prechecks {
                         cache.templates.set(cache.templates.get() + 1);
@@ -1882,7 +1882,7 @@ impl TypeChecker {
                 Item::Interface(i) => (i.name.clone(), i.span.file_id, BodyId::fresh()),
                 Item::Enum(_) => unreachable!(),
             };
-            let syntax = serde_json::to_value(&instance).unwrap();
+            let syntax = crate::compiler_db::syntax::identified_input(&instance);
             self.precheck_operation(
                 format!("instance:{}:{name}", file.0),
                 id,

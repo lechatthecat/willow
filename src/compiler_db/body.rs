@@ -54,7 +54,7 @@ impl NormalizedBody {
 }
 
 fn canonical_typed_body(body: &TypedBody) -> Result<serde_json::Value> {
-    let mut value = super::syntax::semantic(&serde_json::to_value(body)?);
+    let mut value = super::syntax::semantic_artifact(body)?;
     // These fields use sequence encoding because their map keys are structured.
     // Canonicalize only unordered collections, preserving diagnostic/source order.
     for name in ["lock_edges", "resolved_calls", "static_reads"] {
@@ -536,8 +536,7 @@ impl BodyQueries {
         if self.tracking.borrow().is_none() {
             return;
         }
-        let value =
-            super::syntax::semantic(&serde_json::to_value(syntax).expect("expanded syntax"));
+        let value = super::syntax::semantic(syntax);
         let digest = Sha256::digest(serde_json::to_vec(&value).expect("expanded syntax"));
         let value = Rc::new(serde_json::json!(format!("{:x}", crate::hex::Hex(&digest))));
         let mut expanded = self.expanded.borrow_mut();
@@ -956,13 +955,11 @@ impl BodyQueries {
                 DerivedCoordinates::Previous => self.correspondence.borrow().remap(&value)?,
                 DerivedCoordinates::Stale => compute()?,
             };
-            syntax
-                .borrow_mut()
-                .refresh_derived(node, serde_json::to_value(&result)?)?;
+            syntax.borrow_mut().refresh_derived(node, &result)?;
             return Ok(result);
         }
         let result = compute()?;
-        let wire = serde_json::to_value(&result)?;
+        let wire = &result;
         syntax.borrow_mut().publish_derived(node, wire, deps)?;
         Ok(result)
     }

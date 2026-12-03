@@ -673,7 +673,7 @@ impl LayoutQueries {
                 // The composed header includes inherited member signatures.
                 // Keep current spans in the frozen record, but exclude them
                 // from semantic query equality, as for class declarations.
-                let value = super::syntax::semantic(&serde_json::to_value(&info)?);
+                let value = super::syntax::semantic(&info);
                 let fingerprint = ResultFingerprint::bytes(&serde_json::to_vec(&value)?);
                 queries.borrow_mut().capture_input(
                     InputNode::InterfaceDeclaration(id),

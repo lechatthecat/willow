@@ -21,6 +21,7 @@ impl FileId {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(rename = "willow::diagnostics::Span")]
 pub struct Span {
     pub file_id: FileId,
     pub start: usize,

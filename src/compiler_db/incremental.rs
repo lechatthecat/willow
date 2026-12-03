@@ -882,7 +882,11 @@ impl SyntaxQueries {
             DerivedCoordinates::Stale
         }
     }
-    pub(crate) fn refresh_derived(&self, node: QueryNode, wire: Value) -> Result<()> {
+    pub(crate) fn refresh_derived(
+        &self,
+        node: QueryNode,
+        wire: impl serde::Serialize,
+    ) -> Result<()> {
         let canonical = serde_json::to_vec(&super::syntax::without_spans(&wire))?;
         let fingerprint = ResultFingerprint::bytes(&canonical);
         let mut encoded = vec![DERIVED_WIRE_VERSION];
@@ -909,7 +913,7 @@ impl SyntaxQueries {
     pub(crate) fn publish_derived(
         &mut self,
         node: QueryNode,
-        wire: Value,
+        wire: impl serde::Serialize,
         dependencies: Vec<QueryNode>,
     ) -> Result<()> {
         self.capture_input(
@@ -1428,7 +1432,7 @@ impl Eq for DerivedValue {}
 struct ParsedValue {
     #[serde(with = "json_buffer")]
     wire: Vec<u8>,
-    #[serde(with = "json_buffer")]
+    #[serde(with = "canonical_buffer")]
     canonical: Vec<u8>,
     #[serde(with = "json_buffer")]
     tokens: Vec<u8>,
@@ -1524,6 +1528,34 @@ mod json_buffer {
         Ok(String::deserialize(deserializer)?.into_bytes().into())
     }
 }
+// Canonical syntax is binary, unlike the JSON artifact and token buffers.
+// Encode only at persistence, retaining exact bytes for in-memory equality.
+mod canonical_buffer {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&super::super::syntax::hex_key(bytes))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if !text.len().is_multiple_of(2) {
+            return Err(serde::de::Error::custom("odd canonical key length"));
+        }
+        text.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let digit = |v| match v {
+                    b'0'..=b'9' => Some(v - b'0'),
+                    b'a'..=b'f' => Some(v - b'a' + 10),
+                    _ => None,
+                };
+                match (digit(pair[0]), digit(pair[1])) {
+                    (Some(a), Some(b)) => Ok((a << 4) | b),
+                    _ => Err(serde::de::Error::custom("invalid canonical key digit")),
+                }
+            })
+            .collect()
+    }
+}
 impl CompactJson {
     fn new(value: &Value) -> Result<Self> {
         Ok(Self::from_bytes(serde_json::to_vec(value)?))
@@ -1549,78 +1581,108 @@ impl Retained for CompactJson {
 pub(crate) fn value(value: Value) -> Result<QueryValue> {
     Ok(CompactJson::new(&value)?.into_query())
 }
-/// Exclude executable trees before semantic canonicalization, avoiding scans of
-/// bodies in every declaration projection. Initializers remain declarations:
-/// inferred field types and constant values can affect declaration semantics.
-fn declarations(mut syntax: Value) -> Value {
-    fn strip(value: &mut Value) {
-        match value {
-            Value::Object(values) => {
-                values.remove("body");
-                values.remove("default_body");
-                for value in values.values_mut() {
-                    strip(value);
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    strip(value);
-                }
-            }
-            _ => {}
-        }
+// Build one inventory directly from typed declarations. Body projections are
+// indexed once; header projections skip executable body fields.
+type DeclarationIndex = HashMap<SourceOwner, (Value, Value, Span)>;
+fn index_declarations(items: &[crate::parser::ast::Item], index: &mut DeclarationIndex) {
+    use crate::parser::ast::Item;
+    fn insert<T: serde::Serialize, B: serde::Serialize>(
+        index: &mut DeclarationIndex,
+        wire: String,
+        kind: SourceOwnerKind,
+        decl: &T,
+        body: &B,
+        span: Span,
+    ) {
+        index.insert(
+            SourceOwner { wire, kind },
+            (
+                super::syntax::header(decl),
+                super::syntax::semantic(body),
+                span,
+            ),
+        );
     }
-    strip(&mut syntax);
-    super::syntax::semantic(&syntax)
-}
-// One inventory per parse; projection lookups never scan the file again.
-fn index_declarations(
-    items: &Value,
-    prefix: &str,
-    root_kind: Option<SourceOwnerKind>,
-    index: &mut std::collections::BTreeMap<SourceOwner, Value>,
-) {
-    let Some(items) = items.as_array() else {
-        return;
-    };
-    for (position, item) in items.iter().enumerate() {
-        let Some(object) = item.as_object() else {
-            continue;
-        };
-        let (kind, declaration) = if object.len() == 1 {
-            let (kind, value) = object.iter().next().unwrap();
-            (kind.as_str(), value)
-        } else {
-            ("", item)
-        };
-        let fallback = position.to_string();
-        let name = declaration
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(&fallback);
-        let owner_kind = root_kind.unwrap_or(if kind == "Function" {
-            SourceOwnerKind::Function
-        } else {
-            SourceOwnerKind::Other
-        });
-        let owner = SourceOwner {
-            wire: format!("{prefix}{kind}:{name}"),
-            kind: owner_kind,
-        };
-        let body = declaration
-            .get("body")
-            .or_else(|| declaration.get("default_body"))
-            .or_else(|| declaration.get("initializer"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        index.insert(owner.clone(), serde_json::json!({"signature": declarations(declaration.clone()), "body": super::syntax::semantic(&body), "span": declaration.get("span")}));
-        for field in ["methods", "static_methods", "constructors", "fields"] {
-            index_declarations(
-                &declaration[field],
-                &format!("{}/{field}", owner.wire_key()),
-                Some(owner_kind),
+    for item in items {
+        match item {
+            Item::Function(f) => insert(
                 index,
-            );
+                format!("Function:{}", f.name),
+                SourceOwnerKind::Function,
+                f,
+                &f.body,
+                f.span,
+            ),
+            Item::Class(c) => {
+                let prefix = format!("Class:{}", c.name);
+                insert(
+                    index,
+                    prefix.clone(),
+                    SourceOwnerKind::Other,
+                    c,
+                    &(),
+                    c.span,
+                );
+                for m in &c.methods {
+                    insert(
+                        index,
+                        format!("{prefix}/methods:{}", m.name),
+                        SourceOwnerKind::Other,
+                        m,
+                        &m.body,
+                        m.span,
+                    );
+                }
+                for (i, c) in c.constructors.iter().enumerate() {
+                    insert(
+                        index,
+                        format!("{prefix}/constructors:{i}"),
+                        SourceOwnerKind::Other,
+                        c,
+                        &c.body,
+                        c.span,
+                    );
+                }
+                for f in &c.fields {
+                    insert(
+                        index,
+                        format!("{prefix}/fields:{}", f.name),
+                        SourceOwnerKind::Other,
+                        f,
+                        &f.initializer,
+                        f.span,
+                    );
+                }
+            }
+            Item::Interface(i) => {
+                let prefix = format!("Interface:{}", i.name);
+                insert(
+                    index,
+                    prefix.clone(),
+                    SourceOwnerKind::Other,
+                    i,
+                    &(),
+                    i.span,
+                );
+                for m in &i.methods {
+                    insert(
+                        index,
+                        format!("{prefix}/methods:{}", m.name),
+                        SourceOwnerKind::Other,
+                        m,
+                        &m.default_body,
+                        m.span,
+                    );
+                }
+            }
+            Item::Enum(e) => insert(
+                index,
+                format!("Enum:{}", e.name),
+                SourceOwnerKind::Other,
+                e,
+                &(),
+                e.span,
+            ),
         }
     }
 }
@@ -1693,41 +1755,31 @@ impl QueryProvider for SyntaxProvider<'_> {
                         ),
                     }
                 };
-                let parsed = serde_json::to_value((program, diagnostics, lexer_failed))?;
-                let mut index = std::collections::BTreeMap::new();
-                index_declarations(&parsed[0]["items"], "", None, &mut index);
+                let mut index = DeclarationIndex::new();
+                index_declarations(&program.items, &mut index);
                 let owner_spans = index
                     .iter()
-                    .filter_map(|(owner, projection)| {
-                        serde_json::from_value::<Span>(projection["span"].clone())
-                            .ok()
-                            .map(|span| (owner.clone(), span))
-                    })
+                    .map(|(owner, (_, _, span))| (owner.clone(), *span))
                     .collect();
                 let owners = index
                     .into_iter()
-                    .map(|(owner, projection)| {
+                    .map(|(owner, (signature, body, _))| {
                         Ok((
                             owner,
-                            (
-                                CompactJson::new(&projection["signature"])?,
-                                CompactJson::new(&projection["body"])?,
-                            ),
+                            (CompactJson::new(&signature)?, CompactJson::new(&body)?),
                         ))
                     })
                     .collect::<Result<_>>()?;
-                // The owner index is derived solely from the program, so it
-                // need not be duplicated in the semantic comparison payload.
                 let canonical =
-                    serde_json::to_vec(&(super::syntax::without_ids(&parsed), &inventory))?;
+                    super::syntax::without_ids(&(&program, &diagnostics, lexer_failed, &inventory));
                 let fingerprint = ResultFingerprint::bytes(&canonical);
                 Ok(QueryValue::new(
                     ParsedValue {
-                        wire: serde_json::to_vec(&parsed)?,
+                        wire: serde_json::to_vec(&(&program, &diagnostics, lexer_failed))?,
                         canonical,
                         tokens: serde_json::to_vec(&inventory)?,
-                        declarations: CompactJson::new(&declarations(parsed[0]["items"].clone()))?,
-                        imports: CompactJson::new(&super::syntax::semantic(&parsed[0]["imports"]))?,
+                        declarations: CompactJson::new(&super::syntax::header(&program.items))?,
+                        imports: CompactJson::new(&super::syntax::semantic(&program.imports))?,
                         owners,
                         owner_spans,
                     },

@@ -776,11 +776,11 @@ fn record_member_root(
     });
 }
 fn imports(program: &Program) -> String {
-    hash_serialized(&crate::compiler_db::syntax::semantic(&serde_json::json!([
-        program.module,
-        program.imports,
-        program.instantiation_types
-    ])))
+    hash_serialized(&crate::compiler_db::syntax::semantic(&(
+        &program.module,
+        &program.imports,
+        &program.instantiation_types,
+    )))
     .expect("unit imports")
 }
 

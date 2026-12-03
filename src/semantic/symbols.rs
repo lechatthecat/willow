@@ -595,23 +595,31 @@ impl SymbolTable {
     /// Current normalized value of one recorded lookup. Evaluated once per
     /// revision/key by the body reuse scheduler, never by scanning the scope.
     pub(crate) fn symbol_value(&self, read: &SymbolRead) -> serde_json::Value {
-        let value = match read {
+        match read {
             SymbolRead::Dispatch(..) => unreachable!("dispatch is evaluated by BodyQueries"),
-            SymbolRead::Function(name) => serde_json::to_value(self.lookup_func(name)),
-            SymbolRead::Class(name) => serde_json::to_value(self.lookup_class(name)),
-            SymbolRead::MethodOwner(class, method) => {
-                serde_json::to_value(self.resolved_method_class(class, method))
+            SymbolRead::Function(name) => {
+                crate::compiler_db::syntax::semantic(&self.lookup_func(name))
             }
-            SymbolRead::Enum(name) => serde_json::to_value(self.lookup_enum(name)),
-            SymbolRead::EnumBare(name) => serde_json::to_value(self.enum_nameable_bare(name)),
-            SymbolRead::Interface(name) => serde_json::to_value(self.lookup_interface(name)),
-            SymbolRead::Module(name) => serde_json::to_value(self.lookup_module(name).is_some()),
+            SymbolRead::Class(name) => {
+                crate::compiler_db::syntax::semantic(&self.lookup_class(name))
+            }
+            SymbolRead::MethodOwner(class, method) => {
+                crate::compiler_db::syntax::semantic(&self.resolved_method_class(class, method))
+            }
+            SymbolRead::Enum(name) => crate::compiler_db::syntax::semantic(&self.lookup_enum(name)),
+            SymbolRead::EnumBare(name) => {
+                crate::compiler_db::syntax::semantic(&self.enum_nameable_bare(name))
+            }
+            SymbolRead::Interface(name) => {
+                crate::compiler_db::syntax::semantic(&self.lookup_interface(name))
+            }
+            SymbolRead::Module(name) => {
+                crate::compiler_db::syntax::semantic(&self.lookup_module(name).is_some())
+            }
             SymbolRead::ModuleFunction(module, name) => {
-                serde_json::to_value(self.lookup_module_func(module, name))
+                crate::compiler_db::syntax::semantic(&self.lookup_module_func(module, name))
             }
         }
-        .expect("declaration serialization");
-        crate::compiler_db::syntax::semantic(&value)
     }
 
     /// Start an independent body with no inherited local scopes. Sharing global
@@ -944,10 +952,7 @@ impl SymbolTable {
         if cached && let Some(value) = self.precheck_values.borrow().get(read) {
             return value.clone();
         }
-        let digest = Sha256::digest(
-            serde_json::to_vec(&crate::compiler_db::syntax::semantic(&value()))
-                .expect("symbol fingerprint"),
-        );
+        let digest = Sha256::digest(serde_json::to_vec(&value()).expect("symbol fingerprint"));
         let value = serde_json::json!(format!("{:x}", crate::hex::Hex(&digest)));
         if cached {
             self.precheck_values
@@ -962,9 +967,8 @@ impl SymbolTable {
     fn precheck_symbol_read(&self, read: SymbolRead, value: impl serde::Serialize) {
         use crate::semantic::type_checker::precheck_journal as journal;
         if journal::is_active() {
-            let value = self.precheck_fingerprint(&read, || {
-                serde_json::to_value(value).expect("symbol fingerprint")
-            });
+            let value =
+                self.precheck_fingerprint(&read, || crate::compiler_db::syntax::semantic(&value));
             journal::read(
                 journal::Key::new("symbols", Some(serde_json::to_value(read).unwrap())),
                 value,
@@ -981,10 +985,16 @@ impl SymbolTable {
     }
     pub(crate) fn precheck_output(&self, read: &SymbolRead) -> serde_json::Value {
         match read {
-            SymbolRead::Function(name) => serde_json::to_value(self.lookup_func(name)),
-            SymbolRead::Class(name) => serde_json::to_value(self.lookup_class(name)),
-            SymbolRead::Enum(name) => serde_json::to_value(self.lookup_enum(name)),
-            SymbolRead::Interface(name) => serde_json::to_value(self.lookup_interface(name)),
+            SymbolRead::Function(name) => {
+                crate::compiler_db::syntax::artifact(self.lookup_func(name))
+            }
+            SymbolRead::Class(name) => {
+                crate::compiler_db::syntax::artifact(self.lookup_class(name))
+            }
+            SymbolRead::Enum(name) => crate::compiler_db::syntax::artifact(self.lookup_enum(name)),
+            SymbolRead::Interface(name) => {
+                crate::compiler_db::syntax::artifact(self.lookup_interface(name))
+            }
             _ => return serde_json::Value::Null,
         }
         .unwrap()
@@ -995,11 +1005,17 @@ impl SymbolTable {
         value: serde_json::Value,
     ) -> anyhow::Result<()> {
         match read {
-            SymbolRead::Function(name) => self.define_func(name, serde_json::from_value(value)?),
-            SymbolRead::Class(name) => self.define_class(name, serde_json::from_value(value)?),
-            SymbolRead::Enum(name) => self.define_enum(name, serde_json::from_value(value)?),
+            SymbolRead::Function(name) => {
+                self.define_func(name, crate::compiler_db::syntax::decode_artifact(value)?)
+            }
+            SymbolRead::Class(name) => {
+                self.define_class(name, crate::compiler_db::syntax::decode_artifact(value)?)
+            }
+            SymbolRead::Enum(name) => {
+                self.define_enum(name, crate::compiler_db::syntax::decode_artifact(value)?)
+            }
             SymbolRead::Interface(name) => {
-                self.define_interface(name, serde_json::from_value(value)?)
+                self.define_interface(name, crate::compiler_db::syntax::decode_artifact(value)?)
             }
             _ => anyhow::bail!("invalid precheck symbol output"),
         }

@@ -8,185 +8,16 @@ use std::{
     rc::Rc,
 };
 
-/// Registration and signature validation depend on the interface header. Default
-/// bodies have their own precheck records.
-fn interface_header_syntax(decl: &InterfaceDecl) -> Value {
-    let InterfaceDecl {
-        default_import_uses,
-        name,
-        public,
-        type_params,
-        extends,
-        methods,
-        instance_of,
-        template_checked,
-        span,
-    } = decl;
-    let mut header = json!({
-        "name": name,
-        "public": public,
-        "type_params": type_params,
-        "extends": extends,
-        "instance_of": instance_of,
-        "span": span,
-    });
-    if !default_import_uses.is_empty() {
-        header["default_import_uses"] = json!(default_import_uses);
-    }
-    if *template_checked {
-        header["template_checked"] = Value::Bool(true);
-    }
-    header["methods"] = Value::Array(
-        methods
-            .iter()
-            .map(|method| {
-                let InterfaceMethodDecl {
-                    effect_contracts,
-                    name,
-                    params,
-                    is_static,
-                    return_type,
-                    default_body: _,
-                    span,
-                } = method;
-                let mut signature = json!({
-                    "name": name,
-                    "params": params,
-                    "is_static": is_static,
-                    "return_type": return_type,
-                    "default_body": null,
-                    "span": span,
-                });
-                if !effect_contracts.is_empty() {
-                    signature["effect_contracts"] = json!(effect_contracts);
-                }
-                signature
-            })
-            .collect(),
-    );
-    header
-}
+use crate::compiler_db::syntax::{Input, header_input, input};
 
-/// Registration keeps the same wire form as a signature-only class without
-/// constructing a second declaration or walking executable syntax.
-fn class_registration_syntax(class: &ClassDecl, isolation: &ClassIsolation) -> Value {
-    let ClassDecl {
-        abi_storage,
-        type_params,
-        name,
-        modifiers: _,
-        base_class,
-        implements,
-        source_implements_len,
-        fields,
-        methods,
-        constructors,
-        span,
-    } = class;
-    let mut header = json!({
-        "abi_storage": abi_storage,
-        "type_params": type_params,
-        "name": name,
-        "public": class.public(),
-        "is_open": class.is_open(),
-        "base_class": base_class,
-        "implements": implements,
-        "source_implements_len": source_implements_len,
-        "span": span,
-    });
-    let empty_block = |body: &Block| Block {
-        id: body.id,
-        span: body.span,
-        stmts: Vec::new(),
-    };
-    header["fields"] = Value::Array(
-        fields
-            .iter()
-            .map(|f| {
-                let FieldDecl {
-                    name,
-                    ty,
-                    modifiers: _,
-                    span,
-                    initializer: _,
-                } = f;
-                json!({
-                    "name": name,
-                    "ty": ty,
-                    "public": f.public(),
-                    "protected": f.protected(),
-                    "is_static": f.is_static(),
-                    "is_mut": f.is_mut(),
-                    "initializer": null,
-                    "span": span,
-                })
-            })
-            .collect(),
-    );
-    header["constructors"] = Value::Array(
-        constructors
-            .iter()
-            .map(|c| {
-                let ConstructorDecl {
-                    modifiers: _,
-                    params,
-                    body,
-                    span,
-                } = c;
-                json!({
-                    "public": c.public(),
-                    "protected": c.protected(),
-                    "params": params,
-                    "body": empty_block(body),
-                    "span": span,
-                })
-            })
-            .collect(),
-    );
-    header["methods"] = Value::Array(
-        methods
-            .iter()
-            .map(|m| {
-                let MethodDecl {
-                    effect_contracts,
-                    array_body_optimization,
-                    constraint,
-                    name,
-                    modifiers: _,
-                    params,
-                    return_type,
-                    body,
-                    span,
-                    is_default_injected,
-                    is_interface_default,
-                } = m;
-                let mut method = json!({
-                    "array_body_optimization": array_body_optimization,
-                    "constraint": constraint,
-                    "name": name,
-                    "public": m.public(),
-                    "protected": m.protected(),
-                    "is_open": m.is_open(),
-                    "is_override": m.is_override(),
-                    "is_static": m.is_static(),
-                    "params": params,
-                    "return_type": return_type,
-                    "body": empty_block(body),
-                    "span": span,
-                    "is_default_injected": is_default_injected,
-                    "is_interface_default": is_interface_default,
-                });
-                if !effect_contracts.is_empty() {
-                    method["effect_contracts"] = json!(effect_contracts);
-                }
-                method
-            })
-            .collect(),
-    );
-    Value::Array(vec![header, json!(isolation)])
+/// Registration excludes executable bodies without cloning their syntax.
+fn interface_header_syntax(decl: &InterfaceDecl) -> Input {
+    header_input(decl, false)
 }
-
-fn class_header_syntax(class: &ClassDecl, constructors: &[Rc<SuperInitPlacement>]) -> Value {
+fn class_registration_syntax(class: &ClassDecl, isolation: &ClassIsolation) -> Input {
+    header_input(&(class, isolation), true)
+}
+fn class_header_syntax(class: &ClassDecl, constructors: &[Rc<SuperInitPlacement>]) -> Input {
     let methods: Vec<_> = class
         .methods
         .iter()
@@ -209,27 +40,26 @@ fn class_header_syntax(class: &ClassDecl, constructors: &[Rc<SuperInitPlacement>
         .zip(&class.constructors)
         .map(|(placement, ctor)| (placement, ctor.span))
         .collect();
-    json!({
-        "name": class.name, "span": class.span, "abi_storage": class.abi_storage,
-        "type_params": class.type_params, "base_class": class.base_class,
-        "implements": class.implements, "source_implements_len": class.source_implements_len,
-        "fields": fields, "methods": methods, "constructors": constructors,
-    })
+    input(&(
+        &class.name,
+        class.span,
+        &class.abi_storage,
+        &class.type_params,
+        &class.base_class,
+        &class.implements,
+        class.source_implements_len,
+        fields,
+        methods,
+        constructors,
+    ))
 }
-
-fn foreign_defaults_syntax(class: &ClassDecl, copies: &[(&str, Span)]) -> Value {
-    // The provider compares the complete body span for equality. Encode it as
-    // an identity, since the cache normally relocates diagnostic spans.
+fn foreign_defaults_syntax(class: &ClassDecl, copies: &[(&str, Span)]) -> Input {
+    // These explicit numeric tuples represent origin identities, not spans.
     let origins: Vec<_> = copies
         .iter()
-        .map(|(name, span)| {
-            (
-                name,
-                (span.file_id, span.start, span.end, span.line, span.col),
-            )
-        })
+        .map(|(name, s)| (name, (s.file_id, s.start, s.end, s.line, s.col)))
         .collect();
-    json!({"implements": class.implements, "span": class.span, "copies": origins})
+    crate::compiler_db::syntax::identified_input(&(&class.implements, class.span, origins))
 }
 
 #[derive(Serialize)]
@@ -416,7 +246,8 @@ impl Cache {
         for (key, record) in records {
             // Decode into an isolated checker before a persisted record can
             // mutate the live build. Malformed cache data is a cache miss.
-            let body: super::body::TypedBody = serde_json::from_value(record.body.clone())?;
+            let body: super::body::TypedBody =
+                crate::compiler_db::syntax::decode_artifact(record.body.clone())?;
             scratch.absorb_body(body, None)?;
             for (key, _) in &record.reads {
                 scratch.validate_precheck_key(key)?;
@@ -473,7 +304,7 @@ impl TypeChecker {
             "resolution.marker_contracts" => self.marker_contracts.validate_key(key),
             "resolution.marker_contract_proven" => self.marker_contract_proven.validate_key(key),
             "field_write" => {
-                let _: (String, Span) = serde_json::from_value(
+                let _: (String, Span) = crate::compiler_db::syntax::decode_artifact(
                     key.key
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("missing field key"))?,
@@ -505,14 +336,14 @@ impl TypeChecker {
     }
     fn precheck_input(&self, key: &Key, raw: bool) -> Value {
         if key.field == "import_span" {
-            return serde_json::to_value(
+            return crate::compiler_db::syntax::artifact(
                 self.imported_names
                     .get(key.key.as_ref().unwrap().as_str().unwrap()),
             )
             .unwrap();
         }
         if key.field == "function_span" {
-            return serde_json::to_value(
+            return crate::compiler_db::syntax::artifact(
                 self.symbols
                     .lookup_func(key.key.as_ref().unwrap().as_str().unwrap())
                     .map(|info| info.declaration_span),
@@ -634,8 +465,9 @@ impl TypeChecker {
         }
 
         if key.field == "field_write" {
-            let (name, span): (String, Span) = serde_json::from_value(key.key.clone().unwrap())
-                .expect("validated field dependency");
+            let (name, span): (String, Span) =
+                crate::compiler_db::syntax::decode_artifact(key.key.clone().unwrap())
+                    .expect("validated field dependency");
             return self
                 .field_writes
                 .as_ref()
@@ -770,7 +602,7 @@ impl TypeChecker {
         &mut self,
         key: String,
         id: BodyId,
-        syntax: Value,
+        syntax: Input,
         check: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let Some(cache) = self.prechecks.clone().filter(|_| !journal::is_active()) else {
@@ -783,15 +615,8 @@ impl TypeChecker {
         let occurrence = self.precheck_occurrences.entry(key.clone()).or_default();
         let key = format!("{key}:occurrence:{occurrence}");
         *occurrence += 1;
-        let input_spans = crate::compiler_db::syntax::spans(&syntax);
-        // Recreated specializations carry new node identities. Their outputs
-        // must be checked against those identities; replayed requests retain
-        // the original identities and can reuse their checked instance.
-        let syntax = if key.contains(":instance:") || key.contains("_validate:defaults:") {
-            crate::compiler_db::syntax::without_spans(&syntax)
-        } else {
-            crate::compiler_db::syntax::semantic(&syntax)
-        };
+        let input_spans = syntax.spans;
+        let syntax = syntax.semantic;
         let context = json!([
             self.precheck_context,
             self.local.current_class,
@@ -817,8 +642,8 @@ impl TypeChecker {
                 && self.generics.replay_budget_allows(&record.writes)
                 && self.precheck_matches(&record)
             {
-                let result = serde_json::from_value(record.result.clone());
-                let body = serde_json::from_value(record.body.clone());
+                let result = crate::compiler_db::syntax::decode_artifact(record.result.clone());
+                let body = crate::compiler_db::syntax::decode_artifact(record.body.clone());
                 if let (Ok(result), Ok(body)) = (result, body) {
                     for (key, value) in &record.writes {
                         self.precheck_apply(key, value.clone())
@@ -874,8 +699,8 @@ impl TypeChecker {
             context,
             reads: journal.reads.into_iter().collect(),
             writes,
-            body: serde_json::to_value(&body).expect("precheck outputs"),
-            result: serde_json::to_value(&result).expect("precheck result"),
+            body: crate::compiler_db::syntax::artifact(&body).expect("precheck outputs"),
+            result: crate::compiler_db::syntax::artifact(&result).expect("precheck result"),
             pending: self.generics.pending.iter().cloned().collect(),
             emitted: self.generics.emitted.clone(),
             source_symbols: self.generics.source_symbols.clone(),
@@ -911,7 +736,7 @@ impl TypeChecker {
         self.precheck_operation(
             format!("initializer:{}:{}", class.name, field.name),
             BodyId::fresh(),
-            json!([class.name, field]),
+            input(&(&class.name, field)),
             |checker| {
                 let cache = checker.prechecks.as_ref().unwrap();
                 cache.bodies.set(cache.bodies.get() + 1);
@@ -923,12 +748,13 @@ impl TypeChecker {
         self.cached_validation(
             "import_collision",
             name,
-            |_| json!([name, span]),
+            |_| input(&(name, span)),
             |checker| {
                 if journal::is_active() {
                     journal::read(
                         Key::new("import_span", Some(name.into())),
-                        serde_json::to_value(checker.imported_names.get(name)).unwrap(),
+                        crate::compiler_db::syntax::artifact(checker.imported_names.get(name))
+                            .unwrap(),
                     );
                 }
                 checker.check_local_decl_collision_uncached(name, span);
@@ -939,12 +765,12 @@ impl TypeChecker {
         self.cached_validation(
             "constant_collision",
             &f.name,
-            |_| json!([f.name, f.span, f.constant]),
+            |_| input(&(&f.name, f.span, &f.constant)),
             |checker| {
                 if journal::is_active() {
                     journal::read(
                         Key::new("function_span", Some(f.name.clone().into())),
-                        serde_json::to_value(
+                        crate::compiler_db::syntax::artifact(
                             checker
                                 .symbols
                                 .lookup_func(&f.name)
@@ -967,15 +793,15 @@ impl TypeChecker {
             "duplicate",
             name,
             |_| {
-                json!([
+                input(&(
                     name,
                     span,
                     kind,
                     generic,
                     first_span,
                     first_kind,
-                    first_generic
-                ])
+                    first_generic,
+                ))
             },
             |checker| {
                 if generic || first_generic {
@@ -997,7 +823,7 @@ impl TypeChecker {
         &mut self,
         kind: &str,
         name: &str,
-        syntax: impl FnOnce(&Cache) -> Value,
+        syntax: impl FnOnce(&Cache) -> Input,
         check: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let Some(cache) = self
@@ -1032,7 +858,7 @@ impl TypeChecker {
         self.cached_validation(
             "enum",
             &decl.name,
-            |_| serde_json::to_value(decl).unwrap(),
+            |_| input(decl),
             |checker| checker.check_enum_types(decl),
         );
     }
@@ -1116,12 +942,7 @@ impl TypeChecker {
                     Some(isolation),
                 )
             }
-            Item::Enum(e) => (
-                "enum",
-                e.name.as_str(),
-                serde_json::to_value(e).unwrap(),
-                None,
-            ),
+            Item::Enum(e) => ("enum", e.name.as_str(), input(e), None),
             Item::Interface(i) => (
                 "interface",
                 i.name.as_str(),
@@ -1161,23 +982,22 @@ impl TypeChecker {
         for item in &program.items {
             match item {
                 Item::Function(f) => {
-                    self.precheck_bodies
-                        .insert(f.body.id, serde_json::to_value(f).unwrap());
+                    self.precheck_bodies.insert(f.body.id, input(f));
                 }
                 Item::Class(c) => {
                     for m in &c.methods {
-                        self.precheck_bodies.insert(m.body.id, json!([c.name, m]));
+                        self.precheck_bodies.insert(m.body.id, input(&(&c.name, m)));
                     }
                     for ctor in &c.constructors {
                         self.precheck_bodies
-                            .insert(ctor.body.id, json!([c.name, ctor]));
+                            .insert(ctor.body.id, input(&(&c.name, ctor)));
                     }
                 }
                 Item::Interface(i) => {
                     for method in &i.methods {
                         if let Some(body) = &method.default_body {
                             self.precheck_bodies
-                                .insert(body.id, json!([i.name, i.type_params, method]));
+                                .insert(body.id, input(&(&i.name, &i.type_params, method)));
                         }
                     }
                 }
@@ -1192,6 +1012,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constant_collision_reuses_present_function_and_relocates_diagnostics() {
+        use crate::compiler_db::syntax::Correspondence;
+
+        fn parse(lines: usize) -> Program {
+            let source = format!(
+                "{}  fn value() -> i64 {{ return 1; }}\nconst value: i64 = 2;",
+                "\n".repeat(lines)
+            );
+            let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+            let (program, errors) = crate::parser::Parser::new(tokens).parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            program
+        }
+        fn declarations(program: &Program) -> (&FunctionDecl, &FunctionDecl) {
+            let [Item::Function(function), Item::Function(constant)] = program.items.as_slice()
+            else {
+                panic!("expected function and constant")
+            };
+            (function, constant)
+        }
+        fn check(
+            first: Option<&FunctionDecl>,
+            candidate: &FunctionDecl,
+            cache: Option<Rc<Cache>>,
+        ) -> (bool, Vec<Diagnostic>) {
+            let mut checker = TypeChecker::new();
+            if let Some(first) = first {
+                let info = checker.normalized_signature(first);
+                checker.symbols.define_func(first.name.clone(), info);
+            }
+            checker.declaration_cache = cache;
+            let rejected = checker.cached_constant_collision(candidate);
+            (rejected, checker.errors)
+        }
+
+        for collision in [false, true] {
+            let mut previous_span = None;
+            let mut previous_cache: Option<Rc<Cache>> = None;
+            for lines in [0, 0, 3, 11, 0] {
+                let program = parse(lines);
+                let (function, constant) = declarations(&program);
+                let candidate = if collision { constant } else { function };
+                let mut correspondence = Correspondence::default();
+                if let Some(previous_span) = previous_span {
+                    // The dependency's declaration is outside the constant's
+                    // local input spans, so it needs revision correspondence.
+                    correspondence.spans.insert(previous_span, function.span);
+                }
+                let cache = Rc::new(Cache::revision(previous_cache.as_deref(), &correspondence));
+                let result = check(Some(function), candidate, Some(Rc::clone(&cache)));
+                assert_eq!(result, check(Some(function), candidate, None));
+                assert_eq!(result.0, collision);
+                assert_eq!(result.1.len(), usize::from(collision));
+                if collision {
+                    assert_eq!(result.1[0].code, ErrorCode::E0706);
+                    assert_eq!(result.1[0].labels[0].span, constant.span);
+                    assert_eq!(result.1[0].labels[1].span, function.span);
+                }
+                assert_eq!(
+                    cache.validations.get(),
+                    usize::from(previous_cache.is_none())
+                );
+                previous_span = Some(function.span);
+                previous_cache = Some(cache);
+            }
+
+            let program = parse(0);
+            let (function, constant) = declarations(&program);
+            let candidate = if collision { constant } else { function };
+            let missing = Rc::new(Cache::revision(
+                previous_cache.as_deref(),
+                &Default::default(),
+            ));
+            assert_eq!(
+                check(None, candidate, Some(Rc::clone(&missing))),
+                (false, vec![])
+            );
+            assert_eq!(missing.validations.get(), 1);
+            let restored = Rc::new(Cache::revision(Some(&missing), &Default::default()));
+            assert_eq!(
+                check(Some(function), candidate, Some(Rc::clone(&restored))),
+                check(Some(function), candidate, None)
+            );
+            assert_eq!(restored.validations.get(), 1);
+        }
+    }
+
+    #[test]
     fn validation_builds_syntax_only_for_an_active_cache_lookup() {
         let builds = Cell::new(0);
         let validate = |checker: &mut TypeChecker| {
@@ -1200,7 +1108,7 @@ mod tests {
                 "Example",
                 |_| {
                     builds.set(builds.get() + 1);
-                    json!("header")
+                    input(&"header")
                 },
                 |_| 42,
             )
@@ -1241,7 +1149,7 @@ mod tests {
             assert_eq!(SERIALIZED_TYPE_NODES.get(), 0);
             assert!(checker.errors.is_empty());
             // The eager key would have serialized every variant's payload.
-            let _ = serde_json::to_value(decl).unwrap();
+            let _ = input(decl);
             assert_eq!(SERIALIZED_TYPE_NODES.get(), count);
         }
     }
@@ -1285,7 +1193,10 @@ mod tests {
             let mut signature = interface.clone();
             assert_eq!(CLONED_EXPR_NODES.get(), size + 1);
             signature.methods[0].default_body = None;
-            assert_eq!(interface_header_syntax(interface), json!(signature));
+            assert_eq!(
+                interface_header_syntax(interface).semantic,
+                header_input(&signature, false).semantic
+            );
             check(&item, None);
 
             let cold = Rc::new(Cache::default());
@@ -1412,10 +1323,13 @@ mod tests {
                 };
                 let isolation = Cache::default().class_isolation(class, false);
                 REBUILT_TYPE_NODES.set(0);
-                let original = json!([generics::class_signature(class), isolation]);
+                let original = header_input(&(generics::class_signature(class), &isolation), true);
                 assert_eq!(REBUILT_TYPE_NODES.get(), (2 + 2 * width) * (depth + 1));
                 REBUILT_TYPE_NODES.set(0);
-                assert_eq!(class_registration_syntax(class, &isolation), original);
+                assert_eq!(
+                    class_registration_syntax(class, &isolation).semantic,
+                    original.semantic
+                );
                 assert_eq!(REBUILT_TYPE_NODES.get(), 0);
             }
         }

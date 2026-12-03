@@ -104,10 +104,10 @@ impl Drop for Capture {
     }
 }
 fn canonical(value: impl Serialize) -> Value {
-    crate::compiler_db::syntax::semantic(&serde_json::to_value(value).expect("journal value"))
+    crate::compiler_db::syntax::semantic(&value)
 }
-fn entry<V: Serialize>(value: Option<&V>) -> Value {
-    canonical((value.is_some(), value))
+fn entry(value: Option<&()>) -> Value {
+    serde_json::json!([value.is_some(), null])
 }
 fn own_write(journal: &Journal, key: &Key) -> bool {
     journal.touched.contains(key) || journal.touched.contains(&Key::new(&key.field, None))
@@ -221,7 +221,7 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
     fn key<Q: Serialize + ?Sized>(&self, key: &Q) -> Key {
         Key::new(
             self.label,
-            Some(serde_json::to_value(key).expect("map key")),
+            Some(crate::compiler_db::syntax::artifact(key).expect("map key")),
         )
     }
     /// One serialization per key/value epoch, shared by every reader of this
@@ -365,9 +365,9 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned, V: Serialize> Map<K, V> {
     pub fn validate_key(&self, key: &Key) -> anyhow::Result<()> {
         anyhow::ensure!(key.field == self.label, "journal field mismatch");
         if let Some(value) = &key.key {
-            let decoded: K = serde_json::from_value(value.clone())?;
+            let decoded: K = crate::compiler_db::syntax::decode_artifact(value.clone())?;
             anyhow::ensure!(
-                serde_json::to_value(decoded)? == *value,
+                crate::compiler_db::syntax::artifact(decoded)? == *value,
                 "noncanonical journal key"
             );
         }
@@ -377,7 +377,7 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned, V: Serialize> Map<K, V> {
     pub fn read_value(&self, key: &Key) -> Value {
         match &key.key {
             None => self.whole(),
-            Some(value) => serde_json::from_value::<K>(value.clone())
+            Some(value) => crate::compiler_db::syntax::decode_artifact::<K>(value.clone())
                 .map_or(Value::Null, |decoded| {
                     self.fingerprint(key, self.inner.get(&decoded))
                 }),
@@ -385,13 +385,16 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned, V: Serialize> Map<K, V> {
     }
     pub fn output_value(&self, key: &Key) -> Value {
         match &key.key {
-            None => {
-                serde_json::to_value(self.inner.iter().collect::<Vec<_>>()).expect("journal output")
-            }
-            Some(key) => serde_json::from_value::<K>(key.clone()).map_or(Value::Null, |key| {
-                let value = self.inner.get(&key);
-                serde_json::to_value((value.is_some(), value)).expect("journal output")
-            }),
+            None => crate::compiler_db::syntax::artifact(self.inner.iter().collect::<Vec<_>>())
+                .expect("journal output"),
+            Some(key) => crate::compiler_db::syntax::decode_artifact::<K>(key.clone()).map_or(
+                Value::Null,
+                |key| {
+                    let value = self.inner.get(&key);
+                    crate::compiler_db::syntax::artifact((value.is_some(), value))
+                        .expect("journal output")
+                },
+            ),
         }
     }
 }
@@ -400,10 +403,11 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned, V: Serialize + DeserializeOwne
     pub fn restore_value(&mut self, key: &Key, value: Value) -> anyhow::Result<()> {
         self.validate_key(key)?;
         if let Some(encoded) = &key.key {
-            let decoded = serde_json::from_value::<K>(encoded.clone())?;
-            let (present, value): (bool, Value) = serde_json::from_value(value)?;
+            let decoded = crate::compiler_db::syntax::decode_artifact::<K>(encoded.clone())?;
+            let (present, value): (bool, Value) =
+                crate::compiler_db::syntax::decode_artifact(value)?;
             if present {
-                let value = serde_json::from_value(value)?;
+                let value = crate::compiler_db::syntax::decode_artifact(value)?;
                 self.fingerprints
                     .get_mut()
                     .remove(key.encoded.as_ref().unwrap());
@@ -415,7 +419,7 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned, V: Serialize + DeserializeOwne
                 self.inner.remove(&decoded);
             }
         } else {
-            let entries = serde_json::from_value::<Vec<(K, V)>>(value)?;
+            let entries = crate::compiler_db::syntax::decode_artifact::<Vec<(K, V)>>(value)?;
             self.fingerprints.get_mut().clear();
             self.inner = entries.into_iter().collect();
         }
@@ -497,7 +501,7 @@ impl<K: Eq + Hash + Serialize> Set<K> {
     fn key<Q: Serialize + ?Sized>(&self, key: &Q) -> Key {
         Key::new(
             self.label,
-            Some(serde_json::to_value(key).expect("set key")),
+            Some(crate::compiler_db::syntax::artifact(key).expect("set key")),
         )
     }
     fn whole(&self) -> Value {
@@ -505,7 +509,7 @@ impl<K: Eq + Hash + Serialize> Set<K> {
             .inner
             .iter()
             .map(|key| {
-                let key = serde_json::to_value(key).expect("set key");
+                let key = crate::compiler_db::syntax::artifact(key).expect("set key");
                 (
                     serde_json::to_string(&key).expect("set key"),
                     Value::Array(vec![key, Value::Null]),
@@ -578,9 +582,9 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned> Set<K> {
     pub fn validate_key(&self, key: &Key) -> anyhow::Result<()> {
         anyhow::ensure!(key.field == self.label, "journal field mismatch");
         if let Some(value) = &key.key {
-            let decoded: K = serde_json::from_value(value.clone())?;
+            let decoded: K = crate::compiler_db::syntax::decode_artifact(value.clone())?;
             anyhow::ensure!(
-                serde_json::to_value(decoded)? == *value,
+                crate::compiler_db::syntax::artifact(decoded)? == *value,
                 "noncanonical journal key"
             );
         }
@@ -589,9 +593,10 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned> Set<K> {
     pub fn read_value(&self, key: &Key) -> Value {
         match &key.key {
             None => self.whole(),
-            Some(key) => serde_json::from_value::<K>(key.clone()).map_or(Value::Null, |key| {
-                entry(self.inner.contains(&key).then_some(&()))
-            }),
+            Some(key) => crate::compiler_db::syntax::decode_artifact::<K>(key.clone())
+                .map_or(Value::Null, |key| {
+                    entry(self.inner.contains(&key).then_some(&()))
+                }),
         }
     }
     pub fn output_value(&self, key: &Key) -> Value {
@@ -600,7 +605,7 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned> Set<K> {
     pub fn restore_value(&mut self, key: &Key, value: Value) -> anyhow::Result<()> {
         self.validate_key(key)?;
         if let Some(key) = &key.key {
-            let key = serde_json::from_value::<K>(key.clone())?;
+            let key = crate::compiler_db::syntax::decode_artifact::<K>(key.clone())?;
             let (present, _): (bool, ()) = serde_json::from_value(value)?;
             if present {
                 self.inner.insert(key);
@@ -608,7 +613,7 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned> Set<K> {
                 self.inner.remove(&key);
             }
         } else {
-            self.inner = serde_json::from_value::<Vec<(K, ())>>(value)?
+            self.inner = crate::compiler_db::syntax::decode_artifact::<Vec<(K, ())>>(value)?
                 .into_iter()
                 .map(|(key, ())| key)
                 .collect();
@@ -684,6 +689,33 @@ pub(crate) fn has_written(key: &Key) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typed_span_keys_and_values_relocate_in_sparse_and_whole_journals() {
+        use crate::compiler_db::syntax::Correspondence;
+        use crate::diagnostics::Span;
+        let old = Span::new(1, 2, 1, 1);
+        let new = Span::new(10, 20, 2, 3);
+        let mut correspondence = Correspondence::default();
+        correspondence.spans.insert(old, new);
+        let mut map = Map::new("spans");
+        map.insert(old, Some(old));
+        let mut set = Set::new("spans");
+        set.insert(old);
+        for key in [map.key(&old), Key::new("spans", None)] {
+            let moved = correspondence.remap(&key).unwrap();
+            let payload = correspondence.remap(&map.output_value(&key)).unwrap();
+            let mut restored: Map<Span, Option<Span>> = Map::new("spans");
+            restored.restore_value(&moved, payload).unwrap();
+            assert_eq!(restored.raw().get(&new), Some(&Some(new)));
+            assert!(!restored.raw().contains_key(&old));
+            let payload = correspondence.remap(&set.output_value(&key)).unwrap();
+            let mut restored: Set<Span> = Set::new("spans");
+            restored.restore_value(&moved, payload).unwrap();
+            assert!(restored.raw().contains(&new));
+            assert!(!restored.raw().contains(&old));
+        }
+    }
+
     use super::*;
     #[test]
     fn precheck_journal_records_negative_reads_and_own_writes() {

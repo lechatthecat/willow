@@ -3,7 +3,7 @@
 use crate::id_collections::IdSet;
 use crate::{
     diagnostics::Span,
-    parser::ast::{BodyId, Expr, ExprId, Program},
+    parser::ast::{BodyId, ExprId, Program},
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -25,253 +25,341 @@ pub(crate) struct Correspondence {
     token_boundaries: TokenBoundaries,
 }
 
-fn span(value: &Value) -> Option<Span> {
-    let object = value.as_object()?;
-    if object.len() != 5 {
-        return None;
-    }
-    // This predicate runs for every wire node during canonicalization and
-    // correspondence. Read the fixed schema without cloning an object tree.
-    Some(Span {
-        file_id: crate::diagnostics::FileId(object.get("file_id")?.as_u64()?.try_into().ok()?),
-        start: object.get("start")?.as_u64()?.try_into().ok()?,
-        end: object.get("end")?.as_u64()?.try_into().ok()?,
-        line: object.get("line")?.as_u64()?.try_into().ok()?,
-        col: object.get("col")?.as_u64()?.try_into().ok()?,
+mod key;
+mod transport;
+
+/// Structural artifacts still use their existing JSON wire; metadata is erased
+/// while its Rust type is available, never by inspecting the resulting JSON.
+pub(crate) fn semantic_artifact(value: &impl serde::Serialize) -> Result<Value> {
+    Ok(serde_json::to_value(transport::Mapped {
+        value,
+        map: &|_| None,
+        erase_ids: true,
+        tag_spans: false,
+    })?)
+}
+
+// Private artifact discriminant, emitted only by the typed transport above.
+// Unlike historical coordinate-shape probing, this cannot erase ordinary data
+// with fields named file_id/start/end/line/col.
+const SPAN_TAG: &str = "$willow::syntax::Span";
+pub(crate) fn artifact(value: impl serde::Serialize) -> serde_json::Result<Value> {
+    serde_json::to_value(transport::Mapped {
+        value: &value,
+        map: &Some,
+        erase_ids: false,
+        tag_spans: true,
     })
 }
-
-/// Presentation coordinates in structural order, including signature-only items.
-pub(crate) fn spans(value: &Value) -> Vec<Span> {
-    fn visit(value: &Value, out: &mut Vec<Span>) {
-        if let Some(value) = span(value) {
-            out.push(value);
-            return;
-        }
-        match value {
-            Value::Object(values) => {
-                for value in values.values() {
-                    visit(value, out);
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    visit(value, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    visit(value, &mut out);
-    out
+pub(crate) fn decode_artifact<T: serde::de::DeserializeOwned>(
+    mut value: Value,
+) -> serde_json::Result<T> {
+    tagged_spans(&mut value, &Some, true)?;
+    serde_json::from_value(value)
 }
-
-/// The flat AST wire has named IDs and tuple-expression IDs immediately after
-/// a Span. Child indices and numeric literals are semantic and stay intact.
-fn tuple_id(values: &[Value], index: usize) -> bool {
-    index + 1 == values.len() && index > 0 && span(&values[index - 1]).is_some()
-}
-
-pub(crate) fn semantic(value: &Value) -> Value {
-    canonical(value, false, false)
-}
-
-pub(crate) fn without_ids(value: &Value) -> Value {
-    canonical(value, true, false)
-}
-
-pub(crate) fn without_spans(value: &Value) -> Value {
-    canonical(value, false, true)
-}
-
-fn canonical(value: &Value, keep_spans: bool, keep_ids: bool) -> Value {
-    if !keep_spans && span(value).is_some() {
-        // Optional syntax markers (notably `spawn`) carry their meaning in
-        // presence, independently of their presentation coordinates. Keep
-        // Some(span) distinct from None while erasing its location.
-        return Value::Bool(true);
-    }
+fn tagged_spans(
+    value: &mut Value,
+    map: &dyn Fn(Span) -> Option<Span>,
+    unwrap: bool,
+) -> serde_json::Result<()> {
     match value {
-        Value::Object(values) => Value::Object(
-            values
-                .iter()
-                .filter(|(key, _)| keep_ids || key.as_str() != "id")
-                .map(|(key, value)| (key.clone(), canonical(value, keep_spans, keep_ids)))
-                .collect(),
-        ),
-        Value::Array(values) => Value::Array(
-            values
-                .iter()
-                .enumerate()
-                .map(|(i, value)| {
-                    if !keep_ids && tuple_id(values, i) {
-                        Value::Null
-                    } else {
-                        canonical(value, keep_spans, keep_ids)
-                    }
-                })
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-fn copy_ids(old: &Value, new: &mut Value, spans: &mut HashMap<Span, Span>) {
-    if let (Some(a), Some(b)) = (span(old), span(new)) {
-        spans.insert(a, b);
-        return;
-    }
-    match (old, new) {
-        (Value::Object(a), Value::Object(b)) => {
-            for (key, value) in b {
-                if let Some(previous) = a.get(key) {
-                    if key == "id" {
-                        *value = previous.clone();
-                    } else {
-                        copy_ids(previous, value, spans);
-                    }
-                }
-            }
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            for (i, (previous, value)) in a.iter().zip(b).enumerate() {
-                if tuple_id(a, i) {
-                    *value = previous.clone();
-                } else {
-                    copy_ids(previous, value, spans);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn name(value: &Value) -> Option<String> {
-    if let Some(name) = value.get("name").and_then(Value::as_str) {
-        return Some(name.to_owned());
-    }
-    let object = value.as_object()?;
-    if object.len() == 1 {
-        let (kind, value) = object.iter().next()?;
-        return Some(format!("{kind}:{}", value.get("name")?.as_str()?));
-    }
-    None
-}
-
-fn reconcile(old: &Value, new: &mut Value, result: &mut Correspondence) {
-    if let (Some(a), Some(b)) = (span(old), span(new)) {
-        result.spans.insert(a, b);
-        return;
-    }
-    match (old, new) {
-        (Value::Object(a), Value::Object(b)) => {
-            if let (Some(old), Some(new)) =
-                (a.get("span").and_then(span), b.get("span").and_then(span))
-            {
-                let old_body = a
-                    .get("body")
-                    .or_else(|| a.get("default_body"))
-                    .and_then(|v| v.get("span"))
-                    .and_then(span);
-                let new_body = b
-                    .get("body")
-                    .or_else(|| b.get("default_body"))
-                    .and_then(|v| v.get("span"))
-                    .and_then(span);
-                if let (Some(old_body), Some(new_body)) = (old_body, new_body) {
-                    result.token_ranges.push((
-                        Span {
-                            end: old_body.start,
-                            ..old
-                        },
-                        Span {
-                            end: new_body.start,
-                            ..new
-                        },
-                    ));
-                }
-            }
-            let contracts_unchanged = ["requires", "ensures"]
-                .iter()
-                .all(|key| a.get(*key).map(semantic) == b.get(*key).map(semantic));
-            for (key, value) in b {
-                let Some(previous) = a.get(key) else { continue };
-                if matches!(key.as_str(), "requires" | "ensures") && contracts_unchanged {
-                    copy_ids(previous, value, &mut result.spans);
-                } else if matches!(key.as_str(), "body" | "default_body" | "initializer") {
-                    if contracts_unchanged && semantic(previous) == semantic(value) {
-                        if let (Some(a), Some(b)) = (
-                            previous.get("span").and_then(span),
-                            value.get("span").and_then(span),
-                        ) {
-                            result.token_ranges.push((a, b));
-                        }
-                        copy_ids(previous, value, &mut result.spans);
-                        if let Some(id) = previous.get("id") {
-                            result
-                                .unchanged
-                                .insert(serde_json::from_value(id.clone()).expect("body id"));
-                        } else if key == "initializer" && !previous.is_null() {
-                            let expr: Expr =
-                                serde_json::from_value(previous.clone()).expect("initializer");
-                            result.unchanged_initializers.insert(expr.id());
-                        }
-                    } else {
-                        // Changed bodies still have unchanged token prefixes and
-                        // suffixes. Relocate their evidence without reusing the
-                        // changed body's semantic identities or check results.
-                        if let (Some(a), Some(b)) = (
-                            previous.get("span").and_then(span),
-                            value.get("span").and_then(span),
-                        ) {
-                            result.token_ranges.push((a, b));
-                        }
-                        if let (Some(old), Some(new)) = (previous.get("id"), value.get_mut("id")) {
-                            // The semantic owner survives a body edit; descendants
-                            // of changed syntax keep their fresh identities.
-                            *new = old.clone();
-                        }
-                    }
-                } else {
-                    reconcile(previous, value, result);
-                }
-            }
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            // Named declarations match by kind/name, never by byte offset or
-            // position in their containing declaration list.
-            if a.iter().all(|v| name(v).is_some()) && b.iter().all(|v| name(v).is_some()) {
-                let mut names = HashMap::new();
-                for value in a {
-                    names
-                        .entry(name(value).unwrap())
-                        .and_modify(|v| *v = None)
-                        .or_insert(Some(value));
-                }
-                let mut unique = HashSet::new();
-                let mut duplicates = HashSet::new();
-                for value in b.iter() {
-                    let key = name(value).unwrap();
-                    if !unique.insert(key.clone()) {
-                        duplicates.insert(key);
-                    }
-                }
-                for value in b {
-                    let key = name(value).unwrap();
-                    if !duplicates.contains(&key)
-                        && let Some(Some(previous)) = names.get(&key)
-                    {
-                        reconcile(previous, value, result);
-                    }
+        Value::Object(object) => {
+            if let Some(wire) = object.get_mut(SPAN_TAG) {
+                let span = serde_json::from_value(wire.clone())?;
+                *wire = serde_json::to_value(map(span).unwrap_or(span))?;
+                if unwrap {
+                    *value = wire.take();
                 }
             } else {
-                for (previous, value) in a.iter().zip(b) {
-                    reconcile(previous, value, result);
+                for value in object.values_mut() {
+                    tagged_spans(value, map, unwrap)?;
                 }
             }
         }
+        Value::Array(values) => {
+            for value in values {
+                tagged_spans(value, map, unwrap)?;
+            }
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Equality payloads are exact canonical bytes, not just a digest. JSON strings
+/// here are the existing query table envelope, never an AST representation.
+fn key_value(bytes: &[u8]) -> Value {
+    Value::String(hex_key(bytes))
+}
+pub(crate) fn hex_key(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        text.push(char::from(HEX[usize::from(byte >> 4)]));
+        text.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    text
+}
+fn encoded(value: &impl serde::Serialize, mode: key::Mode) -> Value {
+    let (bytes, _) = key::encode(value, mode);
+    key_value(&bytes)
+}
+pub(crate) fn semantic(value: &impl serde::Serialize) -> Value {
+    encoded(value, key::Mode::default())
+}
+pub(crate) fn without_spans(value: &impl serde::Serialize) -> Value {
+    encoded(
+        value,
+        key::Mode {
+            ids: true,
+            ..Default::default()
+        },
+    )
+}
+pub(crate) fn without_ids(value: &impl serde::Serialize) -> Vec<u8> {
+    key::encode(
+        value,
+        key::Mode {
+            spans: true,
+            ..Default::default()
+        },
+    )
+    .0
+}
+pub(crate) fn header(value: &impl serde::Serialize) -> Value {
+    encoded(
+        value,
+        key::Mode {
+            headers: true,
+            ..Default::default()
+        },
+    )
+}
+pub(crate) fn spans(value: &impl serde::Serialize) -> Vec<Span> {
+    key::encode(
+        value,
+        key::Mode {
+            collect_spans: true,
+            ..Default::default()
+        },
+    )
+    .1
+}
+#[derive(Clone)]
+pub(crate) struct Input {
+    pub semantic: Value,
+    pub spans: Vec<Span>,
+}
+pub(crate) fn input(value: &impl serde::Serialize) -> Input {
+    input_mode(value, key::Mode::default())
+}
+pub(crate) fn header_input(value: &impl serde::Serialize, initializers: bool) -> Input {
+    input_mode(
+        value,
+        key::Mode {
+            headers: true,
+            initializers,
+            ..Default::default()
+        },
+    )
+}
+/// Specializations retain syntax identities in their dependency key: freshly
+/// instantiated outputs must never be replayed against different node IDs.
+pub(crate) fn identified_input(value: &impl serde::Serialize) -> Input {
+    input_mode(
+        value,
+        key::Mode {
+            ids: true,
+            ..Default::default()
+        },
+    )
+}
+fn input_mode(value: &impl serde::Serialize, mode: key::Mode) -> Input {
+    let (bytes, spans) = key::encode(
+        value,
+        key::Mode {
+            collect_spans: true,
+            ..mode
+        },
+    );
+    Input {
+        semantic: key_value(&bytes),
+        spans,
+    }
+}
+
+fn named<T>(
+    old: &[T],
+    new: &mut [T],
+    name: impl Fn(&T) -> String,
+    mut visit: impl FnMut(&T, &mut T),
+) {
+    let mut names = HashMap::new();
+    for value in old {
+        names
+            .entry(name(value))
+            .and_modify(|v| *v = None)
+            .or_insert(Some(value));
+    }
+    let mut unique = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for value in new.iter() {
+        let key = name(value);
+        if !unique.insert(key.clone()) {
+            duplicates.insert(key);
+        }
+    }
+    for value in new {
+        let key = name(value);
+        if !duplicates.contains(&key)
+            && let Some(Some(previous)) = names.get(&key)
+        {
+            visit(previous, value);
+        }
+    }
+}
+impl Correspondence {
+    fn metadata(&mut self, old: &impl serde::Serialize, new: &impl serde::Serialize) {
+        self.spans.extend(spans(old).into_iter().zip(spans(new)));
+    }
+    fn retain<T: serde::Serialize + serde::de::DeserializeOwned>(&mut self, old: &T, new: &mut T) {
+        let local: HashMap<_, _> = spans(old).into_iter().zip(spans(new)).collect();
+        *new = self
+            .remap_with_spans(old, &local)
+            .expect("typed syntax relocation");
+        self.spans.extend(local);
+    }
+    fn block(
+        &mut self,
+        old: &crate::parser::ast::Block,
+        new: &mut crate::parser::ast::Block,
+        contracts: bool,
+    ) {
+        self.token_ranges.push((old.span, new.span));
+        if contracts && semantic(old) == semantic(new) {
+            self.retain(old, new);
+            self.unchanged.insert(old.id);
+        } else {
+            new.id = old.id;
+        }
+    }
+    fn signature(
+        &mut self,
+        old: &impl serde::Serialize,
+        new: &impl serde::Serialize,
+        a: Span,
+        b: Span,
+        old_body: Option<Span>,
+        new_body: Option<Span>,
+    ) {
+        self.spans.insert(a, b);
+        let mode = key::Mode {
+            headers: true,
+            initializers: true,
+            collect_spans: true,
+            ..Default::default()
+        };
+        let (old_key, old_spans) = key::encode(old, mode);
+        let (new_key, new_spans) = key::encode(new, mode);
+        if old_key == new_key {
+            self.spans.extend(old_spans.into_iter().zip(new_spans));
+        }
+        if let (Some(x), Some(y)) = (old_body, new_body) {
+            self.token_ranges
+                .push((Span { end: x.start, ..a }, Span { end: y.start, ..b }));
+        }
+    }
+    pub(crate) fn reconcile(&mut self, old: &Program, new: &mut Program) -> Result<()> {
+        use crate::parser::ast::*;
+        self.metadata(&old.module, &new.module);
+        self.metadata(&old.imports, &new.imports);
+        self.metadata(&old.type_uses, &new.type_uses);
+        let name = |item: &Item| match item {
+            Item::Function(f) => format!("function:{}", f.name),
+            Item::Class(c) => format!("class:{}", c.name),
+            Item::Enum(e) => format!("enum:{}", e.name),
+            Item::Interface(i) => format!("interface:{}", i.name),
+        };
+        named(&old.items, &mut new.items, name, |old, new| {
+            match (old, new) {
+                (Item::Function(a), Item::Function(b)) => {
+                    self.signature(a, b, a.span, b.span, Some(a.body.span), Some(b.body.span));
+                    let contracts = semantic(&(&a.requires, &a.ensures))
+                        == semantic(&(&b.requires, &b.ensures));
+                    if contracts {
+                        self.retain(&a.requires, &mut b.requires);
+                        self.retain(&a.ensures, &mut b.ensures);
+                    }
+                    self.block(&a.body, &mut b.body, contracts);
+                }
+                (Item::Class(a), Item::Class(b)) => {
+                    self.spans.insert(a.span, b.span);
+                    named(
+                        &a.methods,
+                        &mut b.methods,
+                        |m| m.name.clone(),
+                        |a, b| {
+                            self.signature(
+                                a,
+                                b,
+                                a.span,
+                                b.span,
+                                Some(a.body.span),
+                                Some(b.body.span),
+                            );
+                            self.block(&a.body, &mut b.body, true);
+                        },
+                    );
+                    for (a, b) in a.constructors.iter().zip(&mut b.constructors) {
+                        self.signature(a, b, a.span, b.span, Some(a.body.span), Some(b.body.span));
+                        self.block(&a.body, &mut b.body, true);
+                    }
+                    named(
+                        &a.fields,
+                        &mut b.fields,
+                        |f| f.name.clone(),
+                        |a, b| {
+                            self.signature(a, b, a.span, b.span, None, None);
+                            if let (Some(a), Some(b)) = (&a.initializer, &mut b.initializer)
+                                && semantic(a) == semantic(b)
+                            {
+                                self.retain(a, b);
+                                self.unchanged_initializers.insert(a.id());
+                            }
+                        },
+                    );
+                }
+                (Item::Interface(a), Item::Interface(b)) => {
+                    self.spans.insert(a.span, b.span);
+                    named(
+                        &a.methods,
+                        &mut b.methods,
+                        |m| m.name.clone(),
+                        |a, b| {
+                            self.signature(
+                                a,
+                                b,
+                                a.span,
+                                b.span,
+                                a.default_body.as_ref().map(|b| b.span),
+                                b.default_body.as_ref().map(|b| b.span),
+                            );
+                            if let (Some(a), Some(b)) = (&a.default_body, &mut b.default_body) {
+                                self.block(a, b, true);
+                            }
+                        },
+                    );
+                }
+                (Item::Enum(a), Item::Enum(b)) => {
+                    self.spans.insert(a.span, b.span);
+                    if semantic(a) == semantic(b) {
+                        self.metadata(a, b);
+                    }
+                }
+                _ => unreachable!("declarations matched by kind"),
+            }
+        });
+        Ok(())
     }
 }
 
@@ -313,14 +401,6 @@ impl Correspondence {
             }
         }
     }
-    pub(crate) fn reconcile(&mut self, old: &Program, new: &mut Program) -> Result<()> {
-        let old = serde_json::to_value(old)?;
-        let mut value = serde_json::to_value(&*new)?;
-        reconcile(&old, &mut value, self);
-        *new = serde_json::from_value(value)?;
-        Ok(())
-    }
-
     /// Rebase presentation metadata after semantic reuse. The semantic result
     /// retains its stable IDs while diagnostics and AI references follow edits.
     pub(crate) fn remap<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -335,34 +415,22 @@ impl Correspondence {
         value: &T,
         local: &HashMap<Span, Span>,
     ) -> Result<T> {
-        fn walk(
-            value: &mut Value,
-            spans: &HashMap<Span, Span>,
-            local: &HashMap<Span, Span>,
-            boundaries: &TokenBoundaries,
-        ) {
-            if let Some(old) = span(value) {
-                if let Some(new) = local
+        let map = |old| {
+            Some(
+                local
                     .get(&old)
                     .copied()
-                    .or_else(|| relocate_span(spans, boundaries, old))
-                {
-                    *value = serde_json::to_value(new).expect("span");
-                }
-                return;
-            }
-            match value {
-                Value::Object(object) => object
-                    .values_mut()
-                    .for_each(|v| walk(v, spans, local, boundaries)),
-                Value::Array(array) => array
-                    .iter_mut()
-                    .for_each(|v| walk(v, spans, local, boundaries)),
-                _ => {}
-            }
-        }
-        let mut value = serde_json::to_value(value)?;
-        walk(&mut value, &self.spans, local, &self.token_boundaries);
+                    .or_else(|| relocate_span(&self.spans, &self.token_boundaries, old))
+                    .unwrap_or(old),
+            )
+        };
+        let mut value = serde_json::to_value(transport::Mapped {
+            value,
+            map: &map,
+            erase_ids: false,
+            tag_spans: false,
+        })?;
+        tagged_spans(&mut value, &map, false)?;
         Ok(serde_json::from_value(value)?)
     }
 
@@ -530,41 +598,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn span_probe_matches_exact_serde_schema() {
-        let base = serde_json::json!({"file_id": 7, "start": 1, "end": 9, "line": 2, "col": 3});
-        let mut cases = vec![base.clone(), Value::Null, serde_json::json!([])];
-        for field in ["file_id", "start", "end", "line", "col"] {
-            for value in [
-                Value::Null,
-                serde_json::json!(false),
-                serde_json::json!("1"),
-                serde_json::json!(-1),
-                serde_json::json!(1.0),
-                serde_json::json!(0),
-                serde_json::json!(u32::MAX),
-                serde_json::json!(u64::MAX),
-            ] {
-                let mut changed = base.clone();
-                changed[field] = value;
-                cases.push(changed);
-            }
-            let mut missing = base.clone();
-            missing.as_object_mut().unwrap().remove(field);
-            cases.push(missing);
-        }
-        let mut extra = base;
-        extra["extra"] = Value::Null;
-        cases.push(extra);
-        for value in cases {
-            let expected = value
-                .as_object()
-                .filter(|object| object.len() == 5)
-                .and_then(|_| serde_json::from_value::<Span>(value.clone()).ok());
-            assert_eq!(span(&value), expected, "{value}");
-        }
-    }
-
     fn parse(source: &str) -> Program {
         let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
         let (program, errors) = crate::parser::Parser::new(tokens).parse();
@@ -661,11 +694,11 @@ mod tests {
         let mut new = parse(
             "\n// prefix\nfn f(x: i64) -> i64 {\n let g = |y: i64| {\n return match y { 0 => 1, _ => x }; };\n return g(2); }\n",
         );
-        let expected = semantic(&serde_json::to_value(&new).unwrap());
+        let expected = semantic(&new);
         let mut correspondence = Correspondence::default();
         correspondence.reconcile(&old, &mut new).unwrap();
         assert_eq!(ids(&old, "f"), ids(&new, "f"));
-        assert_eq!(semantic(&serde_json::to_value(&new).unwrap()), expected);
+        assert_eq!(semantic(&new), expected);
         assert!(correspondence.spans.iter().any(|(a, b)| a.start != b.start));
         let Item::Function(f) = &new.items[0] else {
             panic!()
@@ -685,3 +718,6 @@ mod tests {
         assert_ne!(before[1], after[1]);
     }
 }
+
+#[cfg(test)]
+mod canonical_tests;

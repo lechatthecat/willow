@@ -82,16 +82,16 @@ impl TypeChecker {
                     self.array_abi_files
                         .contains(&class.declaration_span.file_id)
                 });
-                crate::compiler_db::syntax::semantic(&json!([
+                crate::compiler_db::syntax::semantic(&(
                     template.map(|t| (&t.type_params, &t.abi_storage, t.public(), t.span.file_id)),
                     self.local.declared_type_params.contains(name),
-                    self.signature_metadata,
+                    &self.signature_metadata,
                     module.is_some_and(|module| self.signature_only_modules.contains(module)),
                     class_is_abi,
                     self.imported_collection_aliases.get(name),
                     std_module.map(|m| (&m.module, m.span)),
                     collection,
-                ]))
+                ))
             }
             _ => unreachable!("non-signature input"),
         }
@@ -128,15 +128,15 @@ impl TypeChecker {
         if let Some(cache) = self.prechecks.clone()
             && !super::precheck_journal::is_active()
         {
-            let syntax = json!([
-                f.name,
-                f.params,
-                f.return_type,
+            let syntax = crate::compiler_db::syntax::input(&(
+                &f.name,
+                &f.params,
+                &f.return_type,
                 f.public(),
-                f.constant,
-                f.rust_bridge,
-                sending_function(f)
-            ]);
+                &f.constant,
+                &f.rust_bridge,
+                sending_function(f),
+            ));
             return self.precheck_operation(
                 format!("signature:{:?}", f.body.id),
                 f.body.id,
@@ -147,15 +147,15 @@ impl TypeChecker {
                 },
             );
         }
-        let syntax = crate::compiler_db::syntax::semantic(&json!([
-            f.name,
-            f.params,
-            f.return_type,
+        let syntax = crate::compiler_db::syntax::semantic(&(
+            &f.name,
+            &f.params,
+            &f.return_type,
             f.public(),
-            f.constant,
-            f.rust_bridge,
+            &f.constant,
+            &f.rust_bridge,
             sending_function(f),
-        ]));
+        ));
         let queries = self.body_queries.clone();
         let cached = queries.as_ref().and_then(|q| {
             q.cached_check(f.body.id, CheckKind::Signature, &syntax, |key| {

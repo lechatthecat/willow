@@ -12,6 +12,7 @@ use modifiers::declaration;
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
+#[serde(rename = "willow::parser::ExprId")]
 pub struct ExprId(u64);
 
 /// The same identity for patterns; `Pattern::id` is what the checker's binding
@@ -19,6 +20,7 @@ pub struct ExprId(u64);
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
+#[serde(rename = "willow::parser::PatternId")]
 pub struct PatternId(u64);
 
 /// Identity of executable syntax, independent of source spans. Cloning a body
@@ -26,6 +28,7 @@ pub struct PatternId(u64);
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
+#[serde(rename = "willow::parser::BodyId")]
 pub struct BodyId(u64);
 impl BodyId {
     pub fn fresh() -> Self {

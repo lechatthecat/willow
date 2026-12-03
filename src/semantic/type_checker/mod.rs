@@ -184,7 +184,7 @@ pub struct TypeChecker {
     resolution: std::rc::Rc<ResolutionContext>,
     pub(crate) prechecks: Option<std::rc::Rc<precheck::Cache>>,
     pub(crate) declaration_cache: Option<std::rc::Rc<precheck::Cache>>,
-    precheck_bodies: HashMap<BodyId, serde_json::Value>,
+    precheck_bodies: HashMap<BodyId, crate::compiler_db::syntax::Input>,
     precheck_context: serde_json::Value,
     precheck_occurrences: HashMap<String, usize>,
     body_queries: Option<std::rc::Rc<crate::compiler_db::body::BodyQueries>>,
@@ -532,7 +532,10 @@ impl TypeChecker {
             precheck_journal::read(
                 precheck_journal::Key::new(
                     "field_write",
-                    Some(serde_json::json!([field.name, field.span])),
+                    Some(
+                        crate::compiler_db::syntax::artifact((&field.name, field.span))
+                            .expect("field dependency"),
+                    ),
                 ),
                 value.into(),
             );

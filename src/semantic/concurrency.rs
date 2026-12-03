@@ -259,9 +259,7 @@ impl ConcurrencyAnalyzer {
                         self.check_function(function, calls);
                         continue;
                     };
-                    let syntax = crate::compiler_db::syntax::semantic(
-                        &serde_json::to_value(function).expect("function serialization"),
-                    );
+                    let syntax = crate::compiler_db::syntax::semantic(function);
                     self.check_cached(function.body.id, syntax, calls, queries, |s| {
                         s.check_function(function, calls)
                     });
@@ -272,10 +270,7 @@ impl ConcurrencyAnalyzer {
                             self.check_method(&class.name, method, calls);
                             continue;
                         };
-                        let syntax = crate::compiler_db::syntax::semantic(
-                            &serde_json::to_value((&class.name, method))
-                                .expect("method serialization"),
-                        );
+                        let syntax = crate::compiler_db::syntax::semantic(&(&class.name, method));
                         self.check_cached(method.body.id, syntax, calls, queries, |s| {
                             s.check_method(&class.name, method, calls)
                         });
@@ -731,8 +726,7 @@ mod tests {
                 let Item::Function(probe) = program.items.last().unwrap() else {
                     unreachable!()
                 };
-                let syntax =
-                    crate::compiler_db::syntax::semantic(&serde_json::to_value(probe).unwrap());
+                let syntax = crate::compiler_db::syntax::semantic(probe);
                 let positive = Cell::new(0);
                 let negative = Cell::new(0);
                 // Replaying a hit enumerates the dependencies actually stored in the record.

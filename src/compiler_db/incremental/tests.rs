@@ -27,16 +27,13 @@ fn source_owner_classification_preserves_wire_keys_and_borrowed_lookup() {
             assert_eq!(owner, SourceOwner::function(name));
         }
     }
-    let mut index = std::collections::BTreeMap::new();
-    index_declarations(
-        &serde_json::json!([
-            {"Function": {"name": "f", "body": null}},
-            {"Class": {"name": "C", "methods": [{"name": "m", "body": null}]}}
-        ]),
-        "",
-        None,
-        &mut index,
-    );
+    let mut index = DeclarationIndex::new();
+    let tokens = crate::lexer::Lexer::new("fn f() {} class C { fn m(self) {} }")
+        .tokenize()
+        .unwrap();
+    let (program, errors) = crate::parser::Parser::new(tokens).parse();
+    assert!(errors.is_empty());
+    index_declarations(&program.items, &mut index);
     let function = index.get_key_value("Function:f").unwrap().0;
     assert_eq!(function.function_name(), Some("f"));
     let method = index.get_key_value("Class:C/methods:m").unwrap().0;
@@ -1088,4 +1085,16 @@ fn candidate_rollback_and_unchanged_parse() {
     let mut next = accepted.candidate().unwrap();
     next.parse(path, FileId::ENTRY, source).unwrap();
     assert_eq!(next.stats().recomputed, 0);
+}
+
+#[test]
+fn canonical_binary_persistence_preserves_all_bytes_and_rejects_malformed_keys() {
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Key(#[serde(with = "canonical_buffer")] Vec<u8>);
+    let key = Key((0..=255).collect());
+    let wire = serde_json::to_vec(&key).unwrap();
+    assert_eq!(serde_json::from_slice::<Key>(&wire).unwrap(), key);
+    for malformed in ["\"a\"", "\"zz\"", "\"é\""] {
+        assert!(serde_json::from_str::<Key>(malformed).is_err());
+    }
 }

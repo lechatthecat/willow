@@ -1,0 +1,10 @@
+// Source coordinates and fresh node identities do not change syntax semantics.
+// Changing the contract, match arms or object fields does change them.
+fn select_value(value: i64) -> i64 requires value > 0 {
+    let choose = |x: i64| match x { 1 => 7, _ => 9 };
+    return choose(value);
+}
+
+fn main() {
+    println(select_value(1));
+}

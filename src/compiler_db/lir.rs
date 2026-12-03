@@ -137,11 +137,11 @@ impl LirQueries {
             tracking
                 .queries
                 .borrow_mut()
-                .refresh_derived(node, serde_json::to_value(&result)?)?;
+                .refresh_derived(node, &result)?;
             return Ok(result);
         }
         let result = compute()?;
-        let wire = serde_json::to_value(&result)?;
+        let wire = &result;
         tracking
             .queries
             .borrow_mut()
