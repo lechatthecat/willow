@@ -4,6 +4,22 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use willow_runtime::{array as a, channel as c, gc, scheduler as s, string, task};
 
+fn worker<T: Send + 'static>(
+    body: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .spawn(body)
+        .unwrap_or_else(|error| {
+            super::input_error(&format!("cannot start workload worker: {error}"))
+        })
+}
+
+fn insufficient_measurement(message: &str) -> ! {
+    super::input_error(&format!(
+        "insufficient measurement: {message}; increase GC_ACCEPTANCE_OPERATIONS"
+    ))
+}
+
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static CHECKSUM: AtomicU64 = AtomicU64::new(0);
 static OVERLOAD_PEAK: AtomicU64 = AtomicU64::new(0);
@@ -34,7 +50,7 @@ pub fn burst_counts() -> (u64, u64) {
 pub fn burst(roots: &[Cell<*mut u8>], count: usize) {
     use willow_runtime::gc_telemetry::milestones::{CycleMilestones, snapshot};
     let prior = snapshot().epoch;
-    let collector = std::thread::spawn(|| {
+    let collector = worker(|| {
         let _registration = gc::MutatorRegistration::new();
         gc::willow_gc_collect();
         gc::willow_gc_safepoint();
@@ -191,7 +207,7 @@ fn spawn(value: usize, count: usize, channel: *mut c_void, mode: u64) -> u64 {
 
 pub fn tasks(shape: &str, count: usize, workers: usize) -> u64 {
     let collector = (shape == "producer_consumer").then(|| {
-        std::thread::spawn(|| {
+        worker(|| {
             let _registration = gc::MutatorRegistration::new();
             for _ in 0..3 {
                 gc::willow_gc_collect();
@@ -238,11 +254,8 @@ pub fn tasks(shape: &str, count: usize, workers: usize) -> u64 {
             }
             s::willow_sched_run();
             assert_eq!(COMPLETED.load(Ordering::Acquire), n as u64);
-            if shape == "cancellation" {
-                assert!(
-                    CANCELLED.load(Ordering::Acquire) > 0,
-                    "no cancellation executed"
-                );
+            if shape == "cancellation" && CANCELLED.load(Ordering::Acquire) == 0 {
+                insufficient_measurement("no cancellation executed");
             }
         }
         total += CHECKSUM.load(Ordering::Acquire);
@@ -364,18 +377,16 @@ pub fn managed(shape: &str, count: usize) -> u64 {
         unsafe { gc::willow_pop_root() };
     }
     let after = willow_runtime::gc_telemetry::survivor_snapshot();
-    if shape == "young" {
-        assert!(
-            after.tenured_bytes + after.survivor_bytes
-                > before.tenured_bytes + before.survivor_bytes,
-            "young copy path not exercised"
-        );
+    if shape == "young"
+        && after.tenured_bytes + after.survivor_bytes
+            <= before.tenured_bytes + before.survivor_bytes
+    {
+        insufficient_measurement("young copy path not exercised");
     }
     if !loan.is_null() {
-        assert!(
-            after.pin_reasons[4] > before.pin_reasons[4],
-            "scoped young pin path not exercised"
-        );
+        if after.pin_reasons[4] <= before.pin_reasons[4] {
+            insufficient_measurement("scoped young pin path not exercised");
+        }
         // SAFETY: The workload owns this bridge frame from creation through the final drop,
         // retaining each registered object.
         unsafe { willow_rust_bridge_frame_drop(loan) };
@@ -423,7 +434,7 @@ fn parallel_prepared<T>(
         .map(|_| {
             let ready = ready.clone();
             let start = start.clone();
-            std::thread::spawn(move || {
+            worker(move || {
                 let _registration = gc::MutatorRegistration::new();
                 ready.fetch_add(1, Ordering::Release);
                 while !start.load(Ordering::Acquire) {
@@ -454,14 +465,13 @@ fn parallel_prepared<T>(
     (sum, prepared)
 }
 
-pub fn overload(count: usize, workers: usize) -> u64 {
+pub fn overload(count: usize, workers: usize, payload: i64) -> u64 {
     // Registration during an active epoch may join it. Register every allocator
     // first, then start marking and release the already-enrolled allocators.
-    let payload =
-        std::env::var("GC_ACCEPTANCE_OVERLOAD_PAYLOAD").map_or(128, |value| value.parse().unwrap());
+    // The entry parser validates payload >= size_of::<u64>() before GC setup.
     let (sum, collector) = parallel_prepared(count, workers, payload, || {
         let prior = willow_runtime::gc_telemetry::milestones::snapshot().epoch;
-        let collector = std::thread::spawn(|| {
+        let collector = worker(|| {
             let _registration = gc::MutatorRegistration::new();
             // Workers stay held until the requested cycle begins.
             OVERLOAD_PEAK.store(gc::acceptance_collect_scoped(), Ordering::Relaxed);
@@ -517,10 +527,9 @@ pub fn fragmented(count: usize) -> u64 {
                 roots[i].set(std::ptr::null_mut());
             }
             gc::willow_gc_collect();
-            assert!(
-                super::snapshot().baseline.memory.fragmentation_bytes > 0,
-                "fragmented retained regions not exercised"
-            );
+            if super::snapshot().baseline.memory.fragmentation_bytes == 0 {
+                insufficient_measurement("fragmented retained regions not exercised");
+            }
         }
     }
     let mut checksum = 0;
@@ -573,7 +582,7 @@ pub fn overlap(count: usize, workers: usize, young: bool) -> u64 {
         unsafe { gc::willow_pop_root() };
     }
     let prior = willow_runtime::gc_telemetry::milestones::snapshot().epoch;
-    let collector = std::thread::spawn(|| {
+    let collector = worker(|| {
         let _registration = gc::MutatorRegistration::new();
         gc::willow_gc_collect();
         gc::willow_gc_safepoint();

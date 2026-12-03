@@ -5,6 +5,13 @@
 
 #[path = "preemption_gate/async_probe.rs"]
 mod async_probe;
+#[path = "preemption_gate/input.rs"]
+mod input;
+#[path = "probe_support/output.rs"]
+mod probe_output;
+macro_rules! output {
+    ($($arg:tt)*) => { probe_output::line(format_args!($($arg)*), true) };
+}
 
 use std::ffi::c_void;
 use std::hint::black_box;
@@ -117,13 +124,10 @@ fn work<const INSTRUMENTED: bool>(state: *mut Work, wake: bool) {
     // before a task yields.
     unsafe { (*state).checksum = value };
     black_box(value);
-    if wake {
-        assert!(
-            // SAFETY: The single-worker probe retains this typed state through both tasks.
-            // Accesses finish before a task yields.
-            unsafe { (*state).peer_ran },
-            "helper finished before peer ran"
-        );
+    // SAFETY: The single-worker probe retains this typed state through both tasks.
+    // Accesses finish before a task yields.
+    if wake && !unsafe { (*state).peer_ran } {
+        input_error("iteration budget ended before the peer ran; increase ITERATIONS");
     }
 }
 
@@ -183,16 +187,21 @@ unsafe extern "C" fn task_control(frame: *mut c_void) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn willow_user_main() {
-    assert_eq!(std::env::var("WILLOW_WORKERS").as_deref(), Ok("1"));
-    let args: Vec<_> = std::env::args().collect();
-    let mode = args.get(1).expect("mode");
-    let iterations: u64 = args.get(2).expect("iterations").parse().unwrap();
-    assert!(iterations > 0);
+    let args: Vec<_> = std::env::args_os()
+        .map(|value| {
+            value
+                .into_string()
+                .unwrap_or_else(|_| input_error("arguments must be UTF-8"))
+        })
+        .collect();
+    let workers = std::env::var("WILLOW_WORKERS").ok();
+    let (mode, iterations) =
+        input::parse(&args, workers.as_deref()).unwrap_or_else(|error| input_error(error));
     // SAFETY: The standalone driver exclusively controls this heap between workloads; no
     // mutator or borrowed payload crosses reset.
     unsafe { gc::willow_gc_init() };
     if mode == "async" {
-        println!(
+        output!(
             "{{\"elapsed_ns\":{},\"operations\":{}}}",
             async_probe::run(iterations),
             2 * (iterations + 1)
@@ -210,7 +219,7 @@ pub extern "C" fn willow_user_main() {
         slow_calls: 0,
     };
     let start = Instant::now();
-    match mode.as_str() {
+    match mode {
         "control" => work::<false>(&raw mut state, false),
         "never" => work::<true>(&raw mut state, false),
         "task-control" | "task-helper" | "wake" => {
@@ -221,7 +230,7 @@ pub extern "C" fn willow_user_main() {
                     (unsafe { scheduler::willow_sched_spawn_cooperative(peer, frame_for(&raw mut state)) })
                         as u64;
             }
-            let poll = match mode.as_str() {
+            let poll = match mode {
                 "task-control" => task_control,
                 "task-helper" => task_helper,
                 _ => task_wake,
@@ -231,19 +240,27 @@ pub extern "C" fn willow_user_main() {
             unsafe { scheduler::willow_sched_spawn_cooperative(poll, frame_for(&raw mut state)) };
             scheduler::willow_sched_run();
         }
-        _ => panic!("unknown mode"),
+        _ => input_error("unknown mode"),
     }
     let elapsed = start.elapsed().as_nanos();
     if mode == "never" {
         assert_eq!(state.slow_calls, 0, "never-task entered slow path");
     }
-    if mode == "task-helper" || mode == "wake" {
-        assert!(state.slow_calls > 0, "helper did not exercise preemption");
+    if (mode == "task-helper" || mode == "wake") && state.slow_calls == 0 {
+        input_error("iteration budget did not exercise preemption; increase ITERATIONS");
     }
-    println!(
+    output!(
         "{{\"elapsed_ns\":{elapsed},\"operations\":{iterations},\"checksum\":{},\"slow_calls\":{},\"latency_ns\":{}}}",
-        state.checksum, state.slow_calls, state.latency
+        state.checksum,
+        state.slow_calls,
+        state.latency
     );
+}
+
+fn input_error(message: &str) -> ! {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "preemption_gate: {message}");
+    std::process::exit(2);
 }
 
 #[unsafe(no_mangle)]

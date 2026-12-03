@@ -1,0 +1,23 @@
+import native;
+
+fn main() {
+    let output = native::make();
+    let optional = output.optional.unwrap();
+    let error = output.result.unwrap_err();
+    println(native::value(output.direct));
+    println(native::value(optional));
+    println(native::value(error));
+    native::Handle_close(output.direct);
+    native::Handle_close(optional);
+    native::Handle_close(error);
+
+    let later = native::later();
+    let next = later.optional.unwrap();
+    let failed = later.result.unwrap_err();
+    println(native::value(later.direct));
+    println(native::value(next));
+    println(native::value(failed));
+    native::Handle_close(later.direct);
+    native::Handle_close(next);
+    native::Handle_close(failed);
+}

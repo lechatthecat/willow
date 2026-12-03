@@ -29,6 +29,7 @@ thread_local! {
     static CONVERSION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INTERFACE_NAME_VISITS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
     static ADAPTER_PARSE_COUNTS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static OWNED_HANDLE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone)]
@@ -153,6 +154,24 @@ impl NativeType {
         }
     }
 
+    fn contains_owned_handle(&self) -> bool {
+        let mut pending = vec![self];
+        while let Some(ty) = pending.pop() {
+            #[cfg(test)]
+            OWNED_HANDLE_VISITS.set(OWNED_HANDLE_VISITS.get() + 1);
+            match ty {
+                Self::OwnedOpaque(_) => return true,
+                Self::Option(ty) | Self::Array(ty) => pending.push(ty),
+                Self::Result(ok, error) => {
+                    pending.push(ok);
+                    pending.push(error);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Convert a mutable reference to owned task input. Borrowed native leaves
     /// retain their storage across await; owned leaves move without cloning.
     fn append_owned_conversion(&self, out: &mut String, value: &str, module: &str) {
@@ -160,6 +179,8 @@ impl NativeType {
         CONVERSION_VISITS.set(CONVERSION_VISITS.get() + 1);
         match self {
             Self::Value(_) => write!(out, "*({value})").unwrap(),
+            // Function arguments validate nested ownership before conversion;
+            // records with owned handles only emit their output conversion.
             Self::OwnedOpaque(_) => unreachable!("owned handles move directly"),
             Self::String { borrowed: true } => write!(out, "({value}).as_str()").unwrap(),
             Self::Bytes { borrowed: true } => write!(out, "({value}).as_slice()").unwrap(),
@@ -470,16 +491,8 @@ impl Deriver<'_> {
             };
             self.attributes(&p.attrs)?;
             let ty = self.ty(&p.ty, true)?;
-            if !matches!(ty, NativeType::OwnedOpaque(_)) {
-                let mut pending = vec![&ty];
-                while let Some(t) = pending.pop() {
-                    match t {
-                        NativeType::OwnedOpaque(_) => return Err(self.error(p.ty.span(), "owned handles in container arguments are unsupported; pass the handle directly")),
-                        NativeType::Option(t) | NativeType::Array(t) => pending.push(t),
-                        NativeType::Result(a, b) => { pending.push(a); pending.push(b); }
-                        _ => {}
-                    }
-                }
+            if !matches!(ty, NativeType::OwnedOpaque(_)) && ty.contains_owned_handle() {
+                return Err(self.error(p.ty.span(), "owned handles in container arguments are unsupported; pass the handle directly"));
             }
 
             if matches!(ty, NativeType::Value(Scalar::Void)) {
@@ -1299,6 +1312,7 @@ impl RecordInterfaces {
         let mut input_fields = String::new();
         let mut output_fields = String::new();
         let mut owned_input_fields = String::new();
+        let mut supports_owned_input = true;
         for f in &s.fields {
             d.attributes(&f.attrs)?;
             if !matches!(f.vis, syn::Visibility::Public(_)) {
@@ -1332,13 +1346,20 @@ impl RecordInterfaces {
                 span: d.span(f.span()),
             });
             bridge_fields.push((n.clone(), ty.scalar(&d.module)));
-            write!(owned_input_fields, "r#{n}: ").unwrap();
-            ty.append_owned_conversion(
-                &mut owned_input_fields,
-                &format!("&mut v.r#{n}"),
-                &d.module,
-            );
-            owned_input_fields.push(',');
+            // A record may export an owned handle as an output. It cannot be
+            // consumed as input: input_record_names diagnoses that use before
+            // finish selects input helpers. Do not generate an impossible
+            // borrowed-to-owned conversion while merely declaring the output.
+            supports_owned_input &= !ty.contains_owned_handle();
+            if supports_owned_input {
+                write!(owned_input_fields, "r#{n}: ").unwrap();
+                ty.append_owned_conversion(
+                    &mut owned_input_fields,
+                    &format!("&mut v.r#{n}"),
+                    &d.module,
+                );
+                owned_input_fields.push(',');
+            }
             write!(
                 input_fields,
                 "r#{n}: {},",
@@ -1370,7 +1391,9 @@ impl RecordInterfaces {
         } else {
             format!("crate::{}::r#{name} {{ {owned_input_fields} }}", d.module)
         };
-        self.owned_input_helpers.insert(unique.clone(), format!("fn to_native_owned_{unique}(v: &mut crate::record_owned::{unique}) -> crate::{}::r#{name} {{ {owned_construct} }}\n",d.module));
+        if supports_owned_input {
+            self.owned_input_helpers.insert(unique.clone(), format!("fn to_native_owned_{unique}(v: &mut crate::record_owned::{unique}) -> crate::{}::r#{name} {{ {owned_construct} }}\n",d.module));
+        }
         self.input_helpers.insert(unique.clone(), format!("fn to_native_{unique}(v: crate::record_inputs::{unique}<'_>) -> crate::{}::r#{name} {{ {native_construct} }}\n",d.module));
         writeln!(&mut self.helpers,"fn from_native_{unique}(v: crate::{}::r#{name}) -> crate::record_outputs::{unique} {{ crate::records::{unique} {{ {output_fields} }} }}",d.module).unwrap();
         program.items.push(Item::Class(ClassDecl {

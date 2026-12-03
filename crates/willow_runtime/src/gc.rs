@@ -2680,7 +2680,7 @@ pub fn acceptance_collect_scoped() -> u64 {
 /// Controlled protocol faults for the opt-in acceptance executable. These enter
 /// real stop/heap-lock paths; no trace line or snapshot is forged by the probe.
 #[cfg(feature = "gc-acceptance-faults")]
-pub fn acceptance_inject(kind: &str) {
+pub fn acceptance_inject(kind: &str) -> Result<(), &'static str> {
     use crate::gc_telemetry::stops::StopReason;
     // Stop initiators must own collector election, like real cycles, so an
     // injected stop never races a background sweep or another stop request.
@@ -2747,7 +2747,16 @@ pub fn acceptance_inject(kind: &str) {
             }
             worker.join().unwrap();
         }
-        _ => panic!("unknown acceptance fault"),
+        _ => return Err("unknown acceptance fault"),
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "gc-acceptance-faults"))]
+#[test]
+fn acceptance_rejects_unknown_fault_without_panicking() {
+    for name in ["", "unknown", "SHORT_STW", "fallback ", "\0"] {
+        assert_eq!(acceptance_inject(name), Err("unknown acceptance fault"));
     }
 }
 

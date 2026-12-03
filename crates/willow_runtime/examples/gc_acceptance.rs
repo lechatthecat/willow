@@ -2,6 +2,16 @@
 #![no_main]
 use std::cell::Cell;
 use std::time::Instant;
+#[path = "gc_acceptance/input.rs"]
+mod input;
+#[path = "probe_support/output.rs"]
+mod probe_output;
+macro_rules! output {
+    ($($arg:tt)*) => { probe_output::line(format_args!($($arg)*), true) };
+}
+macro_rules! progress {
+    ($($arg:tt)*) => { probe_output::line(format_args!($($arg)*), false) };
+}
 #[path = "gc_acceptance/transport.rs"]
 mod transport;
 #[path = "gc_acceptance/workloads.rs"]
@@ -28,7 +38,7 @@ fn endpoint(label: &str) {
     let o = t::observations::snapshot();
     let b = s.baseline.baseline.baseline;
     let stop = t::stops::snapshot_stops();
-    println!(
+    output!(
         "{{\"schema\":1,\"event\":\"endpoint\",\"label\":\"{label}\",\"timestamp_ns\":{},\"observation\":{{\"sequence\":{},\"flags\":{},\"dropped\":{},\"active\":{},\"registered\":{},\"unregistered\":{},\"progress\":{},\"trace_errors\":{},\"reset_generation\":{}}},\"stop\":{{\"version\":2,\"flags\":{},\"reset_generation\":{},\"last_sequence\":{},\"active_sequence\":{},\"events_dropped\":{},\"events_pending\":{},\"requests\":{:?},\"completed\":{:?},\"aborted\":{:?},\"trace_errors\":{},\"completed_cycles\":{}}}}}",
         s.timestamp_ns,
         o.sequence,
@@ -63,8 +73,9 @@ fn sample(index: usize, elapsed: u128, operations: usize, checksum: u64, workloa
     let sweep = t::sweep::snapshot();
     let (sweep_objects, sweep_bytes, sweep_ns) = (sweep.objects, sweep.bytes, sweep.wall_ns);
     let (peak_committed, wasted_bytes) = t::footprint::snapshot();
-    let peak_rss = t::peak_resident_bytes().expect("OS peak RSS unavailable");
-    println!(
+    let peak_rss =
+        t::peak_resident_bytes().unwrap_or_else(|| input_error("OS peak RSS unavailable"));
+    output!(
         "{{\"schema\":1,\"event\":\"sample\",\"index\":{index},\"elapsed_ns\":{elapsed},\"operations\":{operations},\"checksum\":{checksum},\"workload_checksum\":{workload_checksum},\"channel_overlap\":{channel_overlap},\"sweep_overlap\":{sweep_overlap},\"burst_allocation_overlap\":{burst_allocation_overlap},\"burst_mutation_overlap\":{burst_mutation_overlap},\"overload_peak\":{overload_peak},\"peak_committed_bytes\":{peak_committed},\"peak_rss_bytes\":{peak_rss},\"wasted_bytes\":{wasted_bytes},\"sweep_objects\":{sweep_objects},\"sweep_bytes\":{sweep_bytes},\"sweep_ns\":{sweep_ns},\"timestamp_ns\":{},\"allocation_bytes\":{},\"committed_bytes\":{},\"reserved_bytes\":{},\"rss_bytes\":{},\"rss_valid\":{},\"live_bytes\":{},\"quarantine_bytes\":{},\"reclaimed_bytes\":{},\"copied_bytes\":{},\"promoted_bytes\":{},\"fragmentation_bytes\":{},\"barrier_ops\":{},\"gc_cpu_ns\":{},\"cpu_missing_cycles\":{},\"goal_bytes\":{},\"cycles\":{}}}",
         s.timestamp_ns,
         b.counters.allocation_bytes,
@@ -90,82 +101,95 @@ fn sample(index: usize, elapsed: u128, operations: usize, checksum: u64, workloa
     t::flush_observations();
 }
 
-fn input_arguments() -> (Vec<String>, usize, usize) {
-    let args: Vec<_> = std::env::args().collect();
-    assert_eq!(
-        args.len(),
-        6,
-        "shape live-bytes roots warmup measured-cycles"
-    );
-    let shape = args[1].as_str();
-    assert!(
-        [
-            "linked",
-            "array",
-            "fanout",
-            "burst",
-            "fragmented",
-            "tasks",
-            "cancellation",
-            "pingpong",
-            "fanin",
-            "producer_consumer",
-            "young",
-            "young_overlap",
-            "sweep_overlap",
-            "ffi_pins",
-            "catalog",
-            "workers",
-            "overload",
-            "cyclic",
-            "churn"
-        ]
-        .contains(&shape)
-    );
-    let workers: usize = std::env::var("WILLOW_WORKERS")
-        .unwrap_or("1".into())
-        .parse()
-        .unwrap();
-    let work: usize = std::env::var("GC_ACCEPTANCE_OPERATIONS")
-        .unwrap_or("1024".into())
-        .parse()
-        .unwrap();
-    assert!(workers > 0 && work > 0);
-    (args, workers, work)
+fn input_error(message: &str) -> ! {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "gc_acceptance: {message}");
+    std::process::exit(2);
+}
+
+struct Observer {
+    draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drainer: std::thread::JoinHandle<std::io::Result<(u64, Option<u64>)>>,
+}
+
+impl Observer {
+    fn start() -> Self {
+        // Only the V4 drainer consumes observations; without it the runtime sink
+        // keeps flushing even when a spool path is configured.
+        let v4 = std::env::var("WILLOW_GC_TRACE_VERSION").as_deref() == Ok("4");
+        t::acceptance_external_observation_consumer(
+            v4 && std::env::var_os("GC_ACCEPTANCE_EVENT_SPOOL").is_some(),
+        );
+        let draining = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v4));
+        let drain_flag = draining.clone();
+        let drainer = std::thread::Builder::new()
+            .name("gc-observation-consumer".into())
+            .spawn(move || transport::drain(drain_flag))
+            .unwrap_or_else(|error| {
+                input_error(&format!("cannot start observation consumer: {error}"))
+            });
+        Self { draining, drainer }
+    }
+
+    fn finish(self) {
+        self.draining
+            .store(false, std::sync::atomic::Ordering::Release);
+        let (flushes, observer_cpu_ns) = self
+            .drainer
+            .join()
+            .unwrap_or_else(|_| input_error("observation consumer failed"))
+            .unwrap_or_else(|error| input_error(&format!("observation spool: {error}")));
+        t::acceptance_external_observation_consumer(false);
+        progress!(
+            "observer flushes={flushes} cpu_ns={observer_cpu_ns:?} event_capacity={} event_size={} stop_capacity={} stop_size={}",
+            t::observations::transport_capacity(),
+            std::mem::size_of::<t::observations::Event>(),
+            t::stops::transport_capacity(),
+            std::mem::size_of::<t::stops::StopEventV2>()
+        );
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn willow_user_main() {
-    let (args, workers, work) = input_arguments();
-    let shape = args[1].as_str();
-    let bytes: usize = args[2].parse().unwrap();
-    let roots_count: usize = args[3].parse().unwrap();
-    let warmup: usize = args[4].parse().unwrap();
-    let cycles: usize = args[5].parse().unwrap();
-    assert!(roots_count > 0 && roots_count <= i32::MAX as usize && cycles > 0);
-    let payload = if shape == "array" {
-        65536
-    } else if shape == "overload" {
-        1024
+    let args: Vec<_> = std::env::args_os()
+        .map(|value| {
+            value
+                .into_string()
+                .unwrap_or_else(|_| input_error("arguments must be UTF-8"))
+        })
+        .collect();
+    let workers = std::env::var("WILLOW_WORKERS").unwrap_or_else(|_| "1".into());
+    let work = std::env::var("GC_ACCEPTANCE_OPERATIONS").unwrap_or_else(|_| "1024".into());
+    let parsed = input::parse(&args, &workers, &work).unwrap_or_else(|error| input_error(error));
+    let input::Plan {
+        payload,
+        count,
+        allocations,
+        operations,
+    } = parsed.plan().unwrap_or_else(|error| input_error(error));
+    let input::Input {
+        shape,
+        roots: roots_count,
+        warmup,
+        cycles,
+        workers,
+        work,
+        ..
+    } = parsed;
+    let overload_payload = if shape == "overload" {
+        input::overload_payload(std::env::var_os("GC_ACCEPTANCE_OVERLOAD_PAYLOAD").as_deref())
+            .unwrap_or_else(|error| input_error(error))
     } else {
-        256
+        128
     };
     let id_offset = if shape == "overload" { 1016 } else { 128 };
-    let count = bytes.div_ceil(payload).max(roots_count);
     let roots = vec![Cell::new(std::ptr::null_mut()); roots_count];
     // SAFETY: The standalone driver exclusively controls this heap between workloads; no
     // mutator or borrowed payload crosses reset.
     unsafe { gc::willow_gc_init() };
     endpoint("before");
-    // Only the V4 drainer consumes observations; without it the runtime sink
-    // keeps flushing even when a spool path is configured.
-    let v4 = std::env::var("WILLOW_GC_TRACE_VERSION").as_deref() == Ok("4");
-    t::acceptance_external_observation_consumer(
-        v4 && std::env::var_os("GC_ACCEPTANCE_EVENT_SPOOL").is_some(),
-    );
-    let draining = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v4));
-    let drain_flag = draining.clone();
-    let drainer = std::thread::spawn(move || transport::drain(drain_flag));
+    let observer = Observer::start();
     {
         let _registration = gc::MutatorRegistration::new();
         for root in &roots {
@@ -228,19 +252,12 @@ pub extern "C" fn willow_user_main() {
                 "young" | "ffi_pins" | "catalog" => workloads::managed(shape, work),
                 "fragmented" => workloads::fragmented(work),
                 "workers" => workloads::parallel(work, workers),
-                "overload" => workloads::overload(work, workers),
+                "overload" => workloads::overload(work, workers, overload_payload),
                 "young_overlap" => workloads::overlap(work, workers, true),
                 "sweep_overlap" => workloads::overlap(work, workers, false),
                 _ => 0,
             };
-            eprintln!("workload cycle={cycle} checksum={workload_checksum}");
-            let allocations = if shape == "churn" {
-                work
-            } else if shape == "burst" {
-                count / 2 + 1
-            } else {
-                256
-            };
+            progress!("workload cycle={cycle} checksum={workload_checksum}");
             if shape == "burst" {
                 workloads::burst(&roots, allocations);
             } else {
@@ -259,7 +276,9 @@ pub extern "C" fn willow_user_main() {
             }
             if let Ok(fault) = std::env::var("GC_ACCEPTANCE_FAULT") {
                 gc::willow_gc_collect();
-                gc::acceptance_inject(&fault);
+                if let Err(error) = gc::acceptance_inject(&fault) {
+                    input_error(&format!("{error}: {fault}"));
+                }
             }
             gc::willow_gc_collect();
             let mut checksum = 0u64;
@@ -316,33 +335,7 @@ pub extern "C" fn willow_user_main() {
             assert_eq!(visited, count);
             assert_eq!(checksum, (count as u64).wrapping_mul(count as u64 - 1) / 2);
             let elapsed = start.elapsed().as_nanos();
-            sample(
-                cycle,
-                elapsed,
-                allocations
-                    + count
-                    + if matches!(shape, "workers" | "overload" | "sweep_overlap") {
-                        workers * work
-                    } else if matches!(
-                        shape,
-                        "tasks"
-                            | "cancellation"
-                            | "pingpong"
-                            | "fanin"
-                            | "producer_consumer"
-                            | "young"
-                            | "ffi_pins"
-                            | "catalog"
-                            | "fragmented"
-                            | "young_overlap"
-                    ) {
-                        work
-                    } else {
-                        0
-                    },
-                checksum,
-                workload_checksum,
-            );
+            sample(cycle, elapsed, operations, checksum, workload_checksum);
         }
         // SAFETY: The removed shadow-stack entries belong to this operation and their slot
         // storage is still live.
@@ -350,16 +343,7 @@ pub extern "C" fn willow_user_main() {
         gc::willow_gc_collect();
         gc::willow_gc_safepoint();
     }
-    draining.store(false, std::sync::atomic::Ordering::Release);
-    let (flushes, observer_cpu_ns) = drainer.join().unwrap();
-    t::acceptance_external_observation_consumer(false);
-    eprintln!(
-        "observer flushes={flushes} cpu_ns={observer_cpu_ns:?} event_capacity={} event_size={} stop_capacity={} stop_size={}",
-        t::observations::transport_capacity(),
-        std::mem::size_of::<t::observations::Event>(),
-        t::stops::transport_capacity(),
-        std::mem::size_of::<t::stops::StopEventV2>()
-    );
+    observer.finish();
     endpoint("after");
 }
 #[unsafe(no_mangle)]

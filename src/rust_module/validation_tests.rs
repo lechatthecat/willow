@@ -1,5 +1,96 @@
 use super::*;
 
+#[test]
+fn owned_handle_detection_visits_each_type_node_at_most_once() {
+    for depth in [1, 16, 64] {
+        for branching in [false, true] {
+            let mut ty = NativeType::Value(Scalar::I64);
+            for _ in 0..depth {
+                ty = if branching {
+                    NativeType::Result(Box::new(ty), Box::new(NativeType::Value(Scalar::Bool)))
+                } else {
+                    NativeType::Option(Box::new(ty))
+                };
+            }
+            OWNED_HANDLE_VISITS.set(0);
+            assert!(!ty.contains_owned_handle());
+            assert_eq!(
+                OWNED_HANDLE_VISITS.get(),
+                1 + depth * if branching { 2 } else { 1 }
+            );
+            let ty = NativeType::Result(
+                Box::new(ty),
+                Box::new(NativeType::OwnedOpaque("Handle".into())),
+            );
+            OWNED_HANDLE_VISITS.set(0);
+            assert!(ty.contains_owned_handle());
+            assert_eq!(OWNED_HANDLE_VISITS.get(), 2);
+        }
+    }
+}
+
+#[test]
+fn owned_handle_record_outputs_do_not_generate_input_conversions() {
+    for field in [
+        "Handle",
+        "Option<Handle>",
+        "Result<Handle, i64>",
+        "Result<i64, Handle>",
+        "Option<Result<i64, Option<Handle>>>",
+    ] {
+        for asynchronous in [false, true] {
+            let source = format!(
+                "pub struct Handle {{ value: i64 }} pub fn value(v: &Handle) -> i64 {{ v.value }} pub struct Output {{ pub value: {field} }} pub {}fn make() -> Output {{ todo!() }}",
+                if asynchronous { "async " } else { "" }
+            );
+            let program = interface(&source);
+            let helpers = program
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Function(f) => f.rust_bridge.as_ref().and_then(|s| s.native.as_ref()),
+                    _ => None,
+                })
+                .map(|n| n.adapter.as_str())
+                .collect::<String>();
+            assert!(!helpers.contains("fn to_native_owned_"), "{source}");
+            assert!(!helpers.contains("fn to_native_"), "{source}");
+            assert!(helpers.contains("fn from_native_"), "{source}");
+        }
+    }
+}
+
+#[test]
+fn owned_handle_record_inputs_report_diagnostics_before_conversion() {
+    for field in [
+        "Handle",
+        "Option<Handle>",
+        "Result<Handle, i64>",
+        "Result<i64, Handle>",
+        "Option<Result<i64, Option<Handle>>>",
+    ] {
+        for asynchronous in [false, true] {
+            for indirect in [false, true] {
+                let source = format!(
+                    "pub struct Handle {{ value: i64 }} pub fn value(v: &Handle) -> i64 {{ v.value }} pub struct Inner {{ pub value: {field} }} pub struct Outer {{ pub inner: Inner }} pub {}fn read(v: {}) {{}}",
+                    if asynchronous { "async " } else { "" },
+                    if indirect { "Outer" } else { "Inner" }
+                );
+                let (_, errors) = parse(Path::new("src/native.rs"), &source, FileId(7));
+                assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+                assert_eq!(errors[0].code, ErrorCode::E0102);
+                assert!(
+                    errors[0]
+                        .message
+                        .contains("record inputs cannot consume owned opaque handles"),
+                    "{errors:?}"
+                );
+                assert_eq!(errors[0].labels[0].span.file_id, FileId(7));
+            }
+        }
+    }
+}
+
 fn interface(source: &str) -> Program {
     let (program, errors) = parse(Path::new("src/native.rs"), source, FileId(7));
     assert!(errors.is_empty(), "{errors:?}");

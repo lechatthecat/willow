@@ -134,11 +134,19 @@ thread_local! {
 }
 
 pub(crate) fn protect_current_thread() {
+    install_thread_protection(platform::Protection::new);
+}
+
+fn install_thread_protection(create: impl FnOnce() -> Result<platform::Protection, String>) {
     PROTECTION.with(|slot| {
         let mut protection = slot.borrow_mut();
         if protection.is_none() {
-            *protection = Some(platform::Protection::new().unwrap_or_else(|error| {
-                panic!("cannot initialize Willow native stack protection: {error}")
+            *protection = Some(create().unwrap_or_else(|error| {
+                // OS setup can fail under resource limits or denied operations.
+                // Generated code cannot run safely without its stack protection.
+                crate::failure::resource_exhausted(format_args!(
+                    "cannot initialize Willow native stack protection: {error}"
+                ))
             }));
         }
     });
@@ -1121,6 +1129,48 @@ mod platform {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn protection_setup_failure_reports_runtime_error_without_unwinding() {
+        const KEY: &str = "WILLOW_TEST_STACK_PROTECTION_FAILURE";
+        if std::env::var_os(KEY).is_some() {
+            install_thread_protection(|| Err("injected OS setup failure".into()));
+            panic!("failed stack protection returned");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stack_overflow::diagnostic_tests::protection_setup_failure_reports_runtime_error_without_unwinding",
+                "--nocapture",
+            ])
+            .env(KEY, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("runtime resource exhausted: cannot initialize Willow native stack protection: injected OS setup failure"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+        assert!(!stderr.contains("runtime fatal"), "{stderr}");
+    }
+
+    #[test]
+    fn protection_setup_runs_once_per_thread() {
+        std::thread::spawn(|| {
+            let calls = std::cell::Cell::new(0);
+            for _ in 0..3 {
+                install_thread_protection(|| {
+                    calls.set(calls.get() + 1);
+                    platform::Protection::new()
+                });
+            }
+            assert_eq!(calls.get(), 1);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn task_names_are_static_and_native_stacks_remain_untagged() {
