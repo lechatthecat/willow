@@ -19,6 +19,41 @@ impl Drop for Project {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn compiler_pipeline_five_thousand_parens_and_three_thousand_ifs_on_one_mib() {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let project = Project::new();
+            let source = format!(
+                "fn parens() -> i64 {{ return {}11{}; }}\n\
+                 fn nested(flag: bool) -> i64 {{ {}return 7;{} return 9; }}\n\
+                 fn main() {{ println(parens()); println(nested(true)); println(nested(false)); }}\n",
+                "(".repeat(5_000),
+                ")".repeat(5_000),
+                "if flag {".repeat(3_000),
+                "}".repeat(3_000),
+            );
+            let input = project.0.join("main.wi");
+            let output = project.0.join("program");
+            std::fs::write(&input, source).unwrap();
+            willow_compiler::compile(
+                input.to_str().unwrap(),
+                output.to_str().unwrap(),
+                &willow_compiler::CompilerOptions::debug(),
+                None,
+            )
+            .unwrap();
+            let run = std::process::Command::new(&output).output().unwrap();
+            assert!(run.status.success(), "{run:?}");
+            assert_eq!(String::from_utf8_lossy(&run.stdout), "11\n7\n9\n");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn compiler_pipeline_deep_contexts_on_one_mib() {
     std::thread::Builder::new().stack_size(1024*1024).spawn(|| {
