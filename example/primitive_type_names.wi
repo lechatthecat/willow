@@ -1,0 +1,13 @@
+// Primitive type names are reserved: use a suffix for a function or variable.
+// `fn f64()` reports that f64 is a type name. `f32` is an ordinary name.
+fn f32() -> i64 { return 32; }
+fn f64_value() -> f64 { return 64.0; }
+
+fn main() {
+    let i64_value: i64 = f32();
+    let f64_value: f64 = f64_value();
+    let bool_value: bool = f64::parse("64").unwrap() == f64_value;
+    println(i64_value);
+    println(f64_value);
+    println(bool_value);
+}

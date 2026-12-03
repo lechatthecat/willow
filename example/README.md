@@ -510,3 +510,12 @@ character elements at their native widths (char uses four bytes). Array
 operations share the same implementation for every width. Other element types
 retain their storage representation. Rust bridges preserve each scalar type,
 with checked Unicode conversion through a `u32` wire representation for char.
+
+## Primitive type names and identifiers
+
+[primitive_type_names.wi](primitive_type_names.wi) demonstrates names such as
+`f64_value` alongside type annotations and `f64::parse`. The primitive names
+`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f64`, `bool`, and `char`
+are reserved. Using one as a declaration or member name produces a diagnostic
+explaining that it is a type name and suggesting a different identifier.
+`f32` is an ordinary identifier; Willow does not currently have an `f32` type.

@@ -13,6 +13,11 @@ pub(super) fn validate_name(name: &str) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("invalid identifier"))?;
     if tokens.len() == 2 {
         if let Some(keyword) = tokens[0].kind.keyword_name() {
+            if tokens[0].kind.is_primitive_type_keyword() {
+                anyhow::bail!(
+                    "rename requires an identifier; '{keyword}' is a reserved keyword; '{keyword}' is a type name reserved by the language; choose a non-keyword identifier"
+                );
+            }
             anyhow::bail!("rename requires an identifier; '{keyword}' is a reserved keyword");
         }
         if matches!(&tokens[0].kind, TokenKind::Ident(s) if s == name) {
@@ -796,6 +801,28 @@ fn reject(message: &str, path: &str, span: &Span) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn primitive_type_names_explain_rename_rejection() {
+        for name in [
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f64", "bool", "char",
+        ] {
+            let error = validate_name(name).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("'{name}' is a type name")),
+                "{error}"
+            );
+            assert!(error.contains("choose a non-keyword identifier"), "{error}");
+            validate_name(&format!("{name}_value")).unwrap();
+        }
+        for name in ["f32", "f0", "f65", "String", "open"] {
+            validate_name(name).unwrap();
+        }
+        for name in ["if", "return", "true", "fn", "123", ""] {
+            let error = validate_name(name).unwrap_err().to_string();
+            assert!(!error.contains("is a type name"), "{error}");
+        }
+    }
+
     #[test]
     fn hierarchy_relations_share_deep_chains_and_distinct_method_queries() {
         for n in [16, 64, 256, 1024] {

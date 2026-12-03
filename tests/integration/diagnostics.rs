@@ -1542,3 +1542,20 @@ fn match_arm_multiple_errors_in_one_check() {
     );
     assert!(stderr.contains("{ break; }"), "{stderr}");
 }
+
+#[test]
+fn primitive_type_names_cli_diagnostic_explains_reservation() {
+    for name in [
+        "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f64", "bool", "char",
+    ] {
+        let stderr = compile_error_stderr(&format!("fn {name}() {{}} fn main() {{}}"));
+        for expected in [
+            "error[E0102]".to_string(),
+            format!("'{name}' is a reserved keyword"),
+            format!("'{name}' is a type name"),
+            "rename it to a non-keyword identifier".to_string(),
+        ] {
+            assert!(stderr.contains(&expected), "{name}: {stderr}");
+        }
+    }
+}

@@ -96,6 +96,12 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "example/verified_data.wi",
             "4\n7\n0\n3\n3\ntrue\ntrue\nfalse\ntrue\n",
         ),
+        ("example/primitive_type_names.wi", "32\n64.0\ntrue\n"),
+        (
+            "example/builtin_name_resolution.wi",
+            "user:42\nbuiltin:42\nrecovered:message 42\n42\n",
+        ),
+        ("example/parallel_query.wi", "1\n-1\n1\n-1\n"),
         ("example/contextual_open.wi", "5\n8\n1\n3\n3\n3\n3\n3\n"),
         (
             "example/array_utilities.wi",
@@ -2651,4 +2657,11 @@ fn test_contextual_open_example() {
     let (out, ok) = compile_file_and_run("example/contextual_open.wi");
     assert!(ok, "{out}");
     assert_eq!(out, "5\n8\n1\n3\n3\n3\n3\n3\n");
+}
+
+#[test]
+fn test_primitive_type_names_example() {
+    let (out, ok) = compile_file_and_run("example/primitive_type_names.wi");
+    assert!(ok, "{out}");
+    assert_eq!(out, "32\n64.0\ntrue\n");
 }

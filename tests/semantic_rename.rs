@@ -872,6 +872,15 @@ fn rename_keywords_name_the_reserved_word_for_all_target_kinds() {
                     .contains(&format!("'{keyword}' is a reserved keyword")),
                 "{result}"
             );
+            if keyword == "i64" {
+                assert!(
+                    result["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("'i64' is a type name"),
+                    "{result}"
+                );
+            }
             assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
         }
     }

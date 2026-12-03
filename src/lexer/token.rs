@@ -118,6 +118,24 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// Whether this token reserves a primitive type spelling as a keyword.
+    pub(crate) fn is_primitive_type_keyword(&self) -> bool {
+        matches!(
+            self,
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::F64
+                | Self::Bool
+                | Self::Char
+        )
+    }
+
     /// Source spelling for every lexically recognized keyword, including types.
     pub fn keyword_name(&self) -> Option<&'static str> {
         match self {

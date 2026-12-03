@@ -504,6 +504,11 @@ impl Parser {
             diagnostic
                 .message
                 .push_str(&format!("; '{keyword}' is a reserved keyword"));
+            if self.peek_kind().is_primitive_type_keyword() {
+                diagnostic.helps.push(format!(
+                    "'{keyword}' is a type name reserved by the language"
+                ));
+            }
             diagnostic.helps.push(format!(
                 "if you intended '{keyword}' as a name, rename it to a non-keyword identifier"
             ));

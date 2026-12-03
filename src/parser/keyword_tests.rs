@@ -219,3 +219,120 @@ fn keyword_open_preserves_modifiers_and_recovery() {
     assert_eq!(class.methods[0].name, "open");
     assert!(class.methods[0].is_open());
 }
+
+const PRIMITIVE_TYPES: &[&str] = &[
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f64", "bool", "char",
+];
+
+#[test]
+fn primitive_type_names_explain_reservation_in_identifier_positions() {
+    // Each position exercises its own declaration/member/binding path.
+    for template in [
+        "fn NAME() {}",
+        "class C { pub fn NAME(self) {} }",
+        "interface I { fn NAME(self); }",
+        "fn f() { let NAME = 1; }",
+        "fn f() { let mut NAME = 1; }",
+        "fn f(NAME: i64) {}",
+        "fn f() { let g = |NAME: i64| 1; }",
+        "class C { pub NAME: i64; }",
+        "class C { pub static NAME: i64 = 1; }",
+        "class C { pub static mut NAME: i64 = 1; }",
+        "const NAME: i64 = 1;",
+        "class NAME {}",
+        "interface NAME {}",
+        "enum NAME { Value }",
+        "enum E { NAME }",
+        "fn f() { value.NAME(); }",
+        "fn f() { value.NAME = 1; }",
+        "fn f() { C::NAME(); }",
+        "import library as NAME;",
+        "import library::{value as NAME};",
+        "fn f() { for NAME in values {} }",
+        "fn f() { let (NAME, other) = pair; }",
+    ] {
+        for name in PRIMITIVE_TYPES {
+            let source = template.replace("NAME", name);
+            let errors = parse_errors(&source);
+            let error = errors
+                .iter()
+                .find(|error| {
+                    error.code == ErrorCode::E0102
+                        && error
+                            .helps
+                            .iter()
+                            .any(|help| help.contains(&format!("'{name}' is a type name")))
+                })
+                .unwrap_or_else(|| panic!("{source}: {errors:?}"));
+            assert!(
+                error
+                    .message
+                    .contains(&format!("'{name}' is a reserved keyword"))
+            );
+            assert!(error.helps.iter().any(|help| help.contains("rename")));
+            let span = error.primary_span().unwrap();
+            assert_eq!(&source[span.start..span.end], *name, "{source}");
+        }
+    }
+}
+
+#[test]
+fn primitive_type_names_preserve_type_positions_and_similar_identifiers() {
+    for name in PRIMITIVE_TYPES {
+        parse_ok(&format!(
+            "fn value(input: {name}) -> {name} {{ return input; }}"
+        ));
+        parse_ok(&format!("fn {name}_value() {{ let {name}Value = 1; }}"));
+    }
+    for name in [
+        "f32", "f0", "f31", "f33", "f63", "f65", "String", "open", "new",
+    ] {
+        parse_ok(&format!("fn {name}() {{}}"));
+    }
+    parse_ok(r#"fn main() { let value = f64::parse("1.5"); }"#);
+    for source in ["fn while() {}", "fn 123() {}", "fn () {}", "fn"] {
+        let errors = parse_errors(source);
+        assert!(!errors.is_empty());
+        assert!(errors.iter().all(|error| {
+            error
+                .helps
+                .iter()
+                .all(|help| !help.contains("is a type name"))
+        }));
+    }
+}
+
+#[test]
+fn primitive_type_diagnostic_recovery_and_token_reads_scale_linearly() {
+    for name in PRIMITIVE_TYPES {
+        let mut samples = Vec::new();
+        for n in [8, 16, 32, 64] {
+            let source = format!(
+                "fn main() {{ {} let valid = 1; }} fn after() {{}}",
+                format!("let {name} = 1;").repeat(n)
+            );
+            let tokens = Lexer::new(&source).tokenize().unwrap();
+            PARSER_TOKEN_READS.with(|count| count.set(0));
+            let (program, errors) = Parser::new(tokens).parse();
+            samples.push((n, PARSER_TOKEN_READS.with(|count| count.get())));
+            assert_eq!(errors.len(), n);
+            assert!(errors.iter().all(|error| {
+                error
+                    .helps
+                    .iter()
+                    .any(|help| help.contains(&format!("'{name}' is a type name")))
+            }));
+            let ast::Item::Function(main) = &program.items[0] else {
+                panic!("missing main");
+            };
+            assert_eq!(main.name, "main");
+            assert_eq!(main.body.stmts.len(), 1);
+            assert!(matches!(&program.items[1], ast::Item::Function(f) if f.name == "after"));
+        }
+        let slope = (samples[1].1 - samples[0].1) / 8;
+        for pair in samples.windows(2) {
+            assert_eq!(pair[1].1 - pair[0].1, slope * (pair[1].0 - pair[0].0));
+        }
+        eprintln!("primitive type {name} diagnostic token reads: {samples:?}");
+    }
+}
