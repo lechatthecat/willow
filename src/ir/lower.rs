@@ -382,6 +382,31 @@ pub fn lower_program_with_partial(
     program: &Program,
     tables: &PartialCheckerTables,
 ) -> (HirProgram, Vec<Diagnostic>) {
+    // Standalone callers still resolve builtin identity in the checker once.
+    // Production already supplies these facts and never enters this adapter.
+    if tables.builtin_calls.is_none() {
+        let (_, builtins) =
+            crate::semantic::type_checker::TypeChecker::resolved_effect_graph_and_builtins(program);
+        return lower_program_except_partial(
+            program,
+            &PartialCheckerTables {
+                builtin_calls: Some(&builtins),
+                analysis_calls: tables.analysis_calls,
+                checked: tables.checked,
+                mutable_capture_declarations: Default::default(),
+                arm_leaves: tables.arm_leaves,
+                symbols: tables.symbols,
+                enum_variant_resolutions: tables.enum_variant_resolutions,
+                pattern_resolutions: tables.pattern_resolutions,
+                expr_types: tables.expr_types,
+                enums: tables.enums,
+                normalized_types: tables.normalized_types.reborrow(),
+                static_call_classes: tables.static_call_classes,
+                lambda_captures: tables.lambda_captures,
+            },
+            &|_| false,
+        );
+    }
     lower_program_except_partial(program, tables, &|_| false)
 }
 
@@ -580,63 +605,11 @@ struct LowerEnv {
 fn lower_env(program: &Program, tables: &PartialCheckerTables) -> LowerEnv {
     // Builtin functions the checker registers (register_builtin_functions):
     // their call-site types, so calls to them lower like any other call.
-    let mut fn_returns: HashMap<String, Type> = HashMap::from([
-        ("pow".to_string(), Type::F64),
-        ("powf".to_string(), Type::F64),
-        ("gc_collect".to_string(), Type::Void),
-        ("gc_minor_collect".to_string(), Type::Void),
-        ("gc_task_frame_diagnostics".to_string(), Type::Void),
-        ("sched_local_pop_hits".to_string(), Type::I64),
-        ("sched_global_pop_hits".to_string(), Type::I64),
-        ("sched_global_pop_attempts".to_string(), Type::I64),
-        ("sched_steal_attempts".to_string(), Type::I64),
-        ("sched_steal_successes".to_string(), Type::I64),
-        ("sched_steal_failures".to_string(), Type::I64),
-        ("sched_victim_locks".to_string(), Type::I64),
-        ("sched_global_pushes".to_string(), Type::I64),
-        ("sched_local_pushes".to_string(), Type::I64),
-        ("gc_allocated_bytes".to_string(), Type::I64),
-        ("gc_total_allocated_bytes".to_string(), Type::I64),
-        ("gc_tlab_fast_allocations".to_string(), Type::I64),
-        ("gc_tlab_slow_allocations".to_string(), Type::I64),
-        ("gc_tlab_refills".to_string(), Type::I64),
-        ("gc_tlab_large_allocations".to_string(), Type::I64),
-        ("gc_tlab_reserved_bytes".to_string(), Type::I64),
-        ("gc_minor_collections".to_string(), Type::I64),
-        ("gc_promoted_objects".to_string(), Type::I64),
-        ("gc_moved_objects".to_string(), Type::I64),
-        ("gc_pause_count".to_string(), Type::I64),
-        ("gc_pause_total_ns".to_string(), Type::I64),
-        ("gc_pause_max_ns".to_string(), Type::I64),
-        ("gc_survivor_copies".to_string(), Type::I64),
-        ("gc_survivor_bytes".to_string(), Type::I64),
-        ("gc_tenured_objects".to_string(), Type::I64),
-        ("gc_tenured_bytes".to_string(), Type::I64),
-        ("gc_pinned_promotions".to_string(), Type::I64),
-        ("gc_survivor_space_reserved".to_string(), Type::I64),
-        ("gc_survivor_space_live".to_string(), Type::I64),
-        ("gc_remembered_set_size".to_string(), Type::I64),
-        ("gc_dirty_card_count".to_string(), Type::I64),
-        ("gc_write_barrier_hits".to_string(), Type::I64),
-        ("gc_old_region_count".to_string(), Type::I64),
-        ("gc_old_region_reserved_bytes".to_string(), Type::I64),
-        ("gc_old_region_live_bytes".to_string(), Type::I64),
-        ("gc_old_region_fragmentation_bytes".to_string(), Type::I64),
-        ("gc_large_object_region_count".to_string(), Type::I64),
-        ("gc_pinned_region_count".to_string(), Type::I64),
-        ("gc_old_region_allocations".to_string(), Type::I64),
-        ("gc_old_region_reuses".to_string(), Type::I64),
-        ("gc_old_regions_released".to_string(), Type::I64),
-        ("gc_major_collections".to_string(), Type::I64),
-        ("panic".to_string(), Type::Never),
-        (
-            "recover".to_string(),
-            B::Option.apply(vec![Type::Named("PanicInfo".to_string())]),
-        ),
-        ("format".to_string(), Type::String),
-        ("sleep".to_string(), Type::Void),
-        ("yield".to_string(), Type::Void),
-    ]);
+    let mut fn_returns: HashMap<String, Type> = crate::semantic::intrinsics::FreeBuiltin::ALL
+        .iter()
+        .filter(|&&builtin| builtin != crate::semantic::intrinsics::FreeBuiltin::Join)
+        .map(|&builtin| (builtin.name().to_owned(), builtin.result()))
+        .collect();
     // `PanicInfo` first: a program cannot redeclare it (the checker refuses),
     // so nothing here overwrites it.
     let mut classes = Classes::with_runtime_types();

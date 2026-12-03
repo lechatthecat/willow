@@ -110,23 +110,26 @@ pub(crate) fn collect_reference_debug_strings_in_block(block: &Block, out: &mut 
     });
 }
 
-pub(crate) fn collect_string_literals_in_program(program: &Program) -> Vec<String> {
+pub(crate) fn collect_string_literals_in_program(
+    program: &Program,
+    builtins: &crate::semantic::intrinsics::BuiltinCalls,
+) -> Vec<String> {
     let mut out = Vec::new();
     for item in &program.items {
         match item {
-            Item::Function(f) => collect_string_literals_in_block(&f.body, &mut out),
+            Item::Function(f) => collect_string_literals_in_block(&f.body, &mut out, builtins),
             Item::Class(c) => {
                 for method in &c.methods {
-                    collect_string_literals_in_block(&method.body, &mut out);
+                    collect_string_literals_in_block(&method.body, &mut out, builtins);
                 }
                 for ctor in &c.constructors {
-                    collect_string_literals_in_block(&ctor.body, &mut out);
+                    collect_string_literals_in_block(&ctor.body, &mut out, builtins);
                 }
                 // Static-property initializers are emitted in __willow_static_init, so their
                 // string literals must be declared too.
                 for field in &c.fields {
                     if let Some(init) = &field.initializer {
-                        collect_string_literals_in_expr(init, &mut out);
+                        collect_string_literals_in_expr(init, &mut out, builtins);
                     }
                 }
             }
@@ -137,17 +140,37 @@ pub(crate) fn collect_string_literals_in_program(program: &Program) -> Vec<Strin
     out
 }
 
-pub(crate) fn collect_string_literals_in_block(block: &Block, out: &mut Vec<String>) {
-    collect_strings(AstWalk::new(AstEvent::Block(block)), out);
+pub(crate) fn collect_string_literals_in_block(
+    block: &Block,
+    out: &mut Vec<String>,
+    builtins: &crate::semantic::intrinsics::BuiltinCalls,
+) {
+    collect_strings(AstWalk::new(AstEvent::Block(block)), out, builtins);
 }
-pub(crate) fn collect_string_literals_in_expr(expr: &Expr, out: &mut Vec<String>) {
-    collect_strings(AstWalk::new(AstEvent::Expr(expr)), out);
+pub(crate) fn collect_string_literals_in_expr(
+    expr: &Expr,
+    out: &mut Vec<String>,
+    builtins: &crate::semantic::intrinsics::BuiltinCalls,
+) {
+    collect_strings(AstWalk::new(AstEvent::Expr(expr)), out, builtins);
 }
-fn collect_strings(walk: AstWalk<'_>, out: &mut Vec<String>) {
+fn collect_strings(
+    walk: AstWalk<'_>,
+    out: &mut Vec<String>,
+    builtins: &crate::semantic::intrinsics::BuiltinCalls,
+) {
     for event in walk {
         match event {
             AstEvent::Expr(Expr::String(value, _, _)) => out.push(value.clone()),
-            AstEvent::ExitExpr(Expr::Call(c)) if c.callee == "format" || c.callee == "panic" => {
+            AstEvent::ExitExpr(Expr::Call(c))
+                if matches!(
+                    builtins.free(&c.id),
+                    Some(
+                        crate::semantic::intrinsics::FreeBuiltin::Format
+                            | crate::semantic::intrinsics::FreeBuiltin::Panic
+                    )
+                ) =>
+            {
                 if let Some(Expr::String(spec, _, _)) = c.args.first().map(|a| &a.expr)
                     && let Ok(segments) = crate::interpolate::parse_spec(spec)
                 {
@@ -275,7 +298,7 @@ mod tests {
                     expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
                 }
                 let mut strings = Vec::new();
-                collect_string_literals_in_expr(&expr, &mut strings);
+                collect_string_literals_in_expr(&expr, &mut strings, &Default::default());
                 assert_eq!(strings, ["deep"]);
                 drop(expr);
             })

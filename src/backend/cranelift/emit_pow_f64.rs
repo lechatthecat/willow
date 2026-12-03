@@ -118,14 +118,22 @@ impl UnitCodegenContext<'_> {
         self.define_pow_f64(pow_id, pow_sig)?;
 
         let fn_ty = Type::Fn(vec![Type::F64, Type::F64], Box::new(Type::F64));
-        let names = crate::semantic::intrinsics::ADDRESSABLE_BUILTINS;
-        for name in std::iter::once(POW_F64_SYMBOL).chain(names) {
-            self.func_ids.insert(name, pow_id);
-            self.func_return_types.insert(name, Type::F64);
-            self.fn_types.insert(name, fn_ty.clone());
+        use crate::semantic::intrinsics::FreeBuiltin;
+        let names = [
+            FreeBuiltin::Pow.function_id(),
+            FreeBuiltin::Powf.function_id(),
+        ];
+        for id in names {
+            self.func_ids.scope().declare(&id.to_string(), id);
+        }
+        for name in std::iter::once(POW_F64_SYMBOL.to_owned()).chain(names.map(|id| id.to_string()))
+        {
+            self.func_ids.insert(&name, pow_id);
+            self.func_return_types.insert(&name, Type::F64);
+            self.fn_types.insert(&name, fn_ty.clone());
             self.func_param_modes
-                .insert(name, vec![ParamMode::Value, ParamMode::Value]);
-            self.func_param_debug.insert(name, Vec::new());
+                .insert(&name, vec![ParamMode::Value, ParamMode::Value]);
+            self.func_param_debug.insert(&name, Vec::new());
         }
         Ok(())
     }

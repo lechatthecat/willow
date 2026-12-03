@@ -34,33 +34,8 @@ impl TypeChecker {
         }
     }
 
-    /// Introduce a local binding (let, parameter, loop variable, pattern
-    /// binding, ...), rejecting the reserved builtin names first.
-    ///
-    /// `recover()` is not an ordinary function: whether it lowers to a runtime
-    /// call or to a constant `None` depends on the enclosing defer, and both
-    /// the checker and the backend dispatch it by callee name. A local binding
-    /// or parameter named `recover` would therefore be silently ignored at the
-    /// call site and compile to the builtin instead of the bound value, so the name is
-    /// reserved at every binding site the same
-    /// way a top-level `fn recover` is.
+    /// Introduce a lexical binding. Values shadow free functions and builtins.
     pub(super) fn define_var(&mut self, name: String, info: VarInfo) {
-        if name == "recover" {
-            self.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0351,
-                    "`recover` is a reserved builtin function",
-                )
-                .with_label(Label::primary(
-                    info.declaration_span,
-                    "cannot bind `recover` as a variable or parameter",
-                ))
-                .with_help(
-                    "rename this binding; `recover()` always refers to the panic-recovery builtin",
-                ),
-            );
-        }
         if self.capture_call_sites {
             self.analysis_symbols.declarations.push(
                 crate::semantic::analysis_symbols::Declaration::new(
@@ -349,17 +324,6 @@ impl TypeChecker {
         for item in &program.items {
             if let Item::Function(f) = item {
                 self.check_local_decl_collision(&f.name, f.span);
-                if f.name == "recover" {
-                    self.push(
-                        Diagnostic::new(
-                            Severity::Error,
-                            ErrorCode::E0351,
-                            "`recover` is a reserved builtin function",
-                        )
-                        .with_label(Label::primary(f.span, "cannot redeclare `recover`")),
-                    );
-                    continue;
-                }
                 if self.cached_constant_collision(f) {
                     continue;
                 }
@@ -853,8 +817,11 @@ impl TypeChecker {
                     self.capture_call_sites || matches!(info.constant, Some(ConstValue::String(_)))
                 }) && self.symbols.lookup_var(name).is_none() =>
             {
-                self.analysis_calls
-                    .insert(*id, Some(FunctionId::free_from_source_name(name)));
+                let target = self.builtin_calls.free(id).map_or_else(
+                    || FunctionId::free_from_source_name(name),
+                    crate::semantic::intrinsics::FreeBuiltin::function_id,
+                );
+                self.analysis_calls.insert(*id, Some(target));
                 return;
             }
             // Internally generated output nodes use the same trusted runtime edge.
@@ -869,6 +836,9 @@ impl TypeChecker {
             Expr::Call(call) if matches!(call.callee.as_str(), "forall" | "exists") => return,
             Expr::Call(call) if self.builtin_calls.get(&call.id) == Some(&Intrinsic::TaskJoin) => {
                 vec![Intrinsic::TaskJoin.function_id()]
+            }
+            Expr::Call(call) if self.builtin_calls.free(&call.id).is_some() => {
+                vec![self.builtin_calls.free(&call.id).unwrap().function_id()]
             }
             Expr::Call(call) => {
                 if self.symbols.lookup_var(&call.callee).is_some() {
@@ -1360,14 +1330,19 @@ impl TypeChecker {
                 // value do not report follow-on errors.
                 return Type::Fn(params, Box::new(ret));
             }
+            let builtin = (info.declaration_span == Span::dummy() && info.module_path.is_none())
+                .then(|| crate::semantic::intrinsics::FreeBuiltin::from_name(name))
+                .flatten();
+            if let Some(builtin) = builtin {
+                self.builtin_calls.record_free(expr.id(), builtin);
+            }
+            let target = builtin.map_or_else(
+                || FunctionId::free_from_source_name(name),
+                crate::semantic::intrinsics::FreeBuiltin::function_id,
+            );
             let arity = params.len();
             let ty = Type::Fn(params, Box::new(ret));
-            self.record_function_value(
-                Some(FunctionId::free_from_source_name(name)),
-                arity,
-                *span,
-                &ty,
-            );
+            self.record_function_value(Some(target), arity, *span, &ty);
             return ty;
         }
         // Give a specialized error for receiver keywords used outside instance methods.
@@ -1624,13 +1599,24 @@ impl TypeChecker {
                 format!("function `{}` does not accept type arguments", c.callee),
             );
         }
-        if c.callee == "format" {
-            return self.check_format_call(c);
+        // Name resolution has already excluded local and generic bindings.
+        // A real declaration (including a constant/import) wins over every builtin.
+        let builtin = self
+            .symbols
+            .lookup_func(&c.callee)
+            .is_none_or(|info| info.declaration_span == Span::dummy() && info.module_path.is_none())
+            .then(|| crate::semantic::intrinsics::FreeBuiltin::from_name(&c.callee))
+            .flatten();
+        if let Some(builtin) = builtin {
+            self.builtin_calls.record_free(c.id, builtin);
         }
-        // Variadic formatted panic: `panic(spec, args...)`.
-        // The one-argument form stays a plain-String builtin call.
-        if c.callee == "panic" && c.args.len() != 1 {
-            return self.check_panic_interpolation(c);
+        use crate::semantic::intrinsics::FreeBuiltin;
+        match builtin {
+            Some(FreeBuiltin::Format) => return self.check_format_call(c),
+            Some(FreeBuiltin::Panic) if c.args.len() != 1 => {
+                return self.check_panic_interpolation(c);
+            }
+            _ => {}
         }
 
         // Direct call to a named function.
@@ -1659,23 +1645,18 @@ impl TypeChecker {
             self.check_call_args_against_param_infos(&info.param_infos, &c.args, false);
             self.check_spawn_captures(c.id, &info.param_infos, &c.args);
             self.record_sending_call(c.id, &info, &c.args);
-            if info.declaration_span == Span::dummy()
-                && info.module_path.is_none()
-                && c.spawn.is_none()
-                && matches!(c.callee.as_str(), "sleep" | "yield")
-            {
-                let operation = if c.callee == "sleep" {
-                    "sleep"
-                } else {
-                    "yield"
-                };
+            if builtin.is_some_and(FreeBuiltin::suspends) && c.spawn.is_none() {
+                let operation = builtin.unwrap().name();
                 self.record_direct_lock_effect(c.span, operation, LockEffectKind::Suspend);
             }
             if let Some(operation) = self.imported_blocking_std_functions.get(&c.callee).copied() {
                 self.record_direct_lock_effect(c.span, operation, LockEffectKind::Block);
             }
             self.record_spawnable_lock_effect_call(
-                FunctionId::free_from_source_name(&c.callee),
+                builtin.map_or_else(
+                    || FunctionId::free_from_source_name(&c.callee),
+                    FreeBuiltin::function_id,
+                ),
                 c.span,
                 c.spawn.is_some(),
             );
@@ -1684,7 +1665,7 @@ impl TypeChecker {
 
         // Join is variadic, but still resolved after local/imported/user
         // functions. Parser spelling never determines its semantic identity.
-        if c.callee == "join" {
+        if builtin == Some(FreeBuiltin::Join) {
             self.reject_reference_args("join", &c.args);
             let mut outputs = Vec::with_capacity(c.args.len());
             for arg in &c.args {
@@ -2369,10 +2350,14 @@ fn defer_control_flow_violations(body: &DeferBody) -> Vec<(Span, &'static str)> 
 /// `recover()` builtin. The generic defer walker deliberately treats lambdas
 /// as opaque, so a helper/lambda cannot inherit the caller's recovery
 /// capability.
-pub(crate) fn defer_body_contains_direct_recover(body: &DeferBody) -> bool {
+pub(crate) fn defer_body_contains_direct_recover(
+    body: &DeferBody,
+    builtins: &crate::semantic::intrinsics::BuiltinCalls,
+) -> bool {
     let mut contains = false;
     walk_defer_body(body, &mut |_| {}, &mut |expr| {
-        contains |= matches!(expr, Expr::Call(call) if call.callee == "recover");
+        contains |=
+            builtins.free(&expr.id()) == Some(crate::semantic::intrinsics::FreeBuiltin::Recover);
     });
     contains
 }

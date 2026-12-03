@@ -8,7 +8,7 @@ use super::support::*;
 //      invocation, including after `recover()` consumed the panic,
 //   3. an unhandled async panic publishes the terminal state and aborts without
 //      letting an awaiter run its continuation,
-//   4. `recover` is a reserved builtin name at every binding site,
+//   4. `recover` follows ordinary lexical shadowing at every binding site,
 //   5. `PanicInfo` fields are read-only through `&mut` as well as assignment,
 //   6. runtime-raised faults record a source location, not `:0:0`, and that
 //      location is the code that faulted — including inside a callee compiled
@@ -327,24 +327,25 @@ fn main() {
     assert!(!out.contains("unreachable"), "{out}");
 }
 
-// --- 4. `recover` is a reserved binding name ---------------------------------
+// --- 4. `recover` may be shadowed ---------------------------------
 
 /// Perspective 12. Same for a parameter.
 #[test]
-fn prr_12_parameter_named_recover_is_rejected() {
-    assert_compile_error_contains(
+fn prr_12_parameter_named_recover_shadows_builtin() {
+    let (out, ok) = compile_and_run(
         r#"
 fn helper(recover: i64) -> i64 { return recover; }
 fn main() { println(helper(1)); }
 "#,
-        &["E0351", "reserved builtin function"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 /// Perspective 13. Same for a `for` loop binding.
 #[test]
-fn prr_13_for_binding_named_recover_is_rejected() {
-    assert_compile_error_contains(
+fn prr_13_for_binding_named_recover_shadows_builtin() {
+    let (out, ok) = compile_and_run(
         r#"
 fn main() {
     for recover in 0..2 {
@@ -352,28 +353,30 @@ fn main() {
     }
 }
 "#,
-        &["E0351", "reserved builtin function"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "0\n1\n");
 }
 
 /// Perspective 14. Same for a lambda parameter.
 #[test]
-fn prr_14_lambda_parameter_named_recover_is_rejected() {
-    assert_compile_error_contains(
+fn prr_14_lambda_parameter_named_recover_shadows_builtin() {
+    let (out, ok) = compile_and_run(
         r#"
 fn main() {
     let f = |recover: i64| { return recover; };
     println(f(1));
 }
 "#,
-        &["E0351", "reserved builtin function"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 /// Perspective 15. Same for a match pattern binding.
 #[test]
-fn prr_15_match_binding_named_recover_is_rejected() {
-    assert_compile_error_contains(
+fn prr_15_match_binding_named_recover_shadows_builtin() {
+    let (out, ok) = compile_and_run(
         r#"
 fn main() {
     let value: Option<i64> = Some(1);
@@ -383,20 +386,22 @@ fn main() {
     }
 }
 "#,
-        &["E0351", "reserved builtin function"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
-/// Perspective 16. A top-level `fn recover` stays rejected (unchanged rule).
+/// Perspective 16. A top-level `fn recover` uses the user declaration.
 #[test]
-fn prr_16_top_level_fn_recover_is_still_rejected() {
-    assert_compile_error_contains(
+fn prr_16_top_level_fn_recover_shadows_builtin() {
+    let (out, ok) = compile_and_run(
         r#"
 fn recover() -> i64 { return 1; }
 fn main() { println(recover()); }
 "#,
-        &["E0351", "cannot redeclare `recover`"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 /// Perspective 17. The reservation does not over-reach: a class member named

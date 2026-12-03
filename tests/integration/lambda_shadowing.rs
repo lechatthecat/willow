@@ -4,7 +4,7 @@
 //!  01 same-scope lambda, 02 nested block, 03 fn-valued parameter,
 //!  04 fn-valued lambda parameter, 05 shadow ends at scope exit,
 //!  06 free function declared after its caller, 07 `format` builtin shadow,
-//!  08 `panic` builtin shadow, 09 reserved `recover` remains unshadowable,
+//!  08 `panic` builtin shadow, 09 `recover` builtin shadow,
 //!  10 mutable function local reassignment, 11 two nested shadows,
 //!  12 noncapturing block lambda, 13 a CAPTURING shadow is still the callee,
 //!  14 local arity diagnostic wins, 15 local parameter-type diagnostic wins,
@@ -103,10 +103,10 @@ fn main() {
     );
     assert!(ok, "{out}");
     assert_eq!(out, "101\n");
-    assert_compile_error_contains(
-        r#"fn main() { let recover = |x: i64| x; println(recover(1)); }"#,
-        &["error[E0351]", "`recover` is a reserved builtin function"],
-    );
+    let (out, ok) =
+        compile_and_run(r#"fn main() { let recover = |x: i64| x; println(recover(1)); }"#);
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 #[test]

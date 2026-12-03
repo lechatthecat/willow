@@ -37,6 +37,12 @@ impl<'a> From<&'a HashMap<Type, Type>> for NormalizedTypes<'a> {
 }
 
 impl NormalizedTypes<'_> {
+    pub(super) fn reborrow(&self) -> NormalizedTypes<'_> {
+        self.0
+            .as_ref()
+            .map_or_else(NormalizedTypes::default, |rules| rules.table.into())
+    }
+
     pub(super) fn index(&self) -> Option<&RuleIndex<'_>> {
         let rules = self.0.as_ref()?;
         let index = rules.index.get_or_init(|| RuleIndex::new(rules.table));

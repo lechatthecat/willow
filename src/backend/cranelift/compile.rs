@@ -1582,7 +1582,19 @@ impl UnitCodegenContext<'_> {
     }
 
     pub(super) fn declare_string_literals(&mut self, program: &Program) -> Result<()> {
-        for value in collect_string_literals_in_program(program) {
+        let fallback;
+        let builtins = match &self.checked {
+            Some(facts) => facts.builtin_calls,
+            None => {
+                fallback =
+                    crate::semantic::type_checker::TypeChecker::resolved_effect_graph_and_builtins(
+                        program,
+                    )
+                    .1;
+                &fallback
+            }
+        };
+        for value in collect_string_literals_in_program(program, builtins) {
             self.declare_string_literal(&value)?;
         }
         // Pre-declare builtin panic messages used by Option/Result helper methods.

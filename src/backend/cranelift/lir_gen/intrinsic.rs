@@ -755,7 +755,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         callee: &crate::semantic::ids::FunctionId,
         args: &[cranelift_codegen::ir::Value],
     ) -> cranelift_codegen::ir::Value {
-        let runtime = builtin_call_runtime_name(callee.unqualified_name().as_deref().unwrap_or(""))
+        let runtime = callee
+            .builtin()
+            .and_then(crate::semantic::intrinsics::FreeBuiltin::runtime)
             .expect("resolved builtin function");
         self.emit_runtime_call_with_cleanup(runtime, args, |_| {})
             .unwrap_or_else(|| self.builder.ins().iconst(types::I8, 0))

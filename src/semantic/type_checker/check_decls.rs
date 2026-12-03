@@ -389,6 +389,7 @@ impl TypeChecker {
                 fields.iter().map(|field| field.name.as_str()),
                 &self.expr_types,
                 &super::constructor_flow::every_call_may_panic,
+                &self.builtin_calls,
             )
             .summary()
         };
@@ -441,6 +442,7 @@ impl TypeChecker {
                     fields.iter().map(|field| field.name.as_str()),
                     &self.expr_types,
                     call_may_panic,
+                    &self.builtin_calls,
                 );
                 self.constructor_use_diagnostics(c, ctor, &fields, &flow, &mut diagnostics);
                 for (field, missing) in fields.iter().zip(flow.missing) {

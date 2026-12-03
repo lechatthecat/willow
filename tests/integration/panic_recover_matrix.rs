@@ -67,21 +67,22 @@ fn push_recovering_panic(source: &mut String, expected: &mut String, id: usize, 
 }
 
 #[test]
-fn prm_regression_001_local_named_recover_is_rejected_as_reserved() {
-    assert_compile_error_contains(
+fn prm_regression_001_local_named_recover_shadows_builtin() {
+    let (out, ok) = compile_and_run(
         r#"
 fn main() {
     let recover = || { return 7; };
     println(recover());
 }
 "#,
-        &["E0351", "reserved builtin function"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "7\n");
 }
 
 #[test]
-fn prm_regression_002_parameter_named_recover_is_rejected_as_reserved() {
-    assert_compile_error_contains(
+fn prm_regression_002_parameter_named_recover_shadows_builtin() {
+    let (out, ok) = compile_and_run(
         r#"
 fn invoke(recover: fn() -> i64) -> i64 { return recover(); }
 fn main() {
@@ -89,8 +90,9 @@ fn main() {
     println(invoke(value));
 }
 "#,
-        &["E0351", "reserved builtin function"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "9\n");
 }
 
 #[test]

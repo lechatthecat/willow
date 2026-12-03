@@ -2,6 +2,7 @@
 //! bindings. Each nested cleanup passes its free names to its immediate parent.
 use super::*;
 use crate::ir::typed_ast::{HirNodeRef, HirSelectCaseKind};
+use crate::semantic::intrinsics::FreeBuiltin;
 use indexmap::IndexSet;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -196,7 +197,7 @@ pub(super) fn analyze(
                 } => {
                     if binding.is_local() {
                         scope.callees.insert(*callee);
-                    } else if callee.is_free_named("recover") {
+                    } else if callee.builtin() == Some(FreeBuiltin::Recover) {
                         scope.recovers = true;
                     }
                 }

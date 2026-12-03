@@ -1,0 +1,25 @@
+// Free-function and local names use ordinary lexical shadowing.
+fn value() -> i64 { return 42; }
+class Formatter {
+    pub fn format(self, n: i64) -> String { return "user:" + n.to_string(); }
+}
+fn main() {
+    println(new Formatter().format(42));
+    if true {
+        let format = |n: i64| n + 1;
+        let panic = |a: i64, b: i64| a + b;
+        let recover = |n: i64| n;
+        let result = recover(panic(format(39), 2));
+        println("builtin:" + result.to_string());
+    }
+    if true {
+        defer match recover() {
+            Some(info) => println(format("recovered:{}", info.message)),
+            None => {}
+        }
+        panic("message {}", 42);
+    }
+    yield();
+    sleep(0);
+    println(join(spawn value()));
+}

@@ -32,6 +32,7 @@ use crate::driver::OverflowChecks;
 use crate::ir::ir_variants;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::ids::SemanticType as Type;
+use crate::semantic::intrinsics::FreeBuiltin;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use willow_abi::runtime_symbols::names as rt;
@@ -65,10 +66,7 @@ use super::emit_interface::{collection_elem_kind, is_self_or_descendant};
 use super::gc_codegen::{GcLayoutMetadata, GcObjectKind, GcStoreDestination};
 use super::option_repr::{OptionRepr, is_scalar_pair};
 use super::symbols::{class_method_symbol_name, class_name_for_object_type, module_item_symbol};
-use super::type_helpers::{
-    builtin_call_runtime_name, clif_type, is_gc_managed, reference_type,
-    runtime_stat_builtin_runtime_name,
-};
+use super::type_helpers::{clif_type, is_gc_managed, reference_type};
 use super::{
     CoopSuspendPoints, FRAME_SLOT_TASK_ID, FuncGen, VarStorage, array_element_type,
     async_frame_slot_offset, channel_runtime_symbol,
@@ -1400,7 +1398,8 @@ pub(super) fn task_stack_boundary(value: &crate::ir::lowered::LirRvalue) -> bool
     // nominal heads now have builtin identities.
     match value {
         R::BuiltinCall { callee, .. } => {
-            callee.is_free_named("sleep") || callee.is_free_named("yield")
+            callee.builtin() == Some(FreeBuiltin::Sleep)
+                || callee.builtin() == Some(FreeBuiltin::Yield)
         }
         R::IntrinsicCall { intrinsic, .. } => intrinsic.is_suspension_point(),
         R::DirectCall { .. }

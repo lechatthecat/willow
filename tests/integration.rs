@@ -450,3 +450,6 @@ mod static_task_sharing;
 mod concise_surface;
 #[path = "integration/new_only_construction.rs"]
 mod new_only_construction;
+
+#[path = "integration/builtin_name_resolution.rs"]
+mod builtin_name_resolution;

@@ -226,7 +226,7 @@ fn deep_hir_predicates_use_a_one_megabyte_stack() {
                     kind: if has_call {
                         HirExprKind::Call {
                             binding: HirCallBinding::Function,
-                            callee: "recover".into(),
+                            callee: crate::semantic::intrinsics::FreeBuiltin::Recover.function_id(),
                             args: Vec::new(),
                         }
                     } else {
@@ -1915,7 +1915,7 @@ fn l26_wait_is_an_explicit_typed_operation() {
     assert_eq!(f.blocks.iter().flat_map(|block| &block.instrs).filter(|inst| {
         matches!(inst, SourceInst::Compute {
             value: LirRvalue::BuiltinCall { callee, args, params, result }, ..
-        } if callee.is_free_named("sleep") && args == &[LirOperand::Int(1)] && params == &[Type::I64] && *result == Type::Void)
+        } if callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Sleep) && args == &[LirOperand::Int(1)] && params == &[Type::I64] && *result == Type::Void)
     }).count(), 1, "sleep must remain one typed wait for suspension planning");
 }
 
@@ -2034,7 +2034,7 @@ fn f(ch: Channel<i64>) {
     );
     assert_eq!(f.blocks.iter().flat_map(|block| &block.instrs).filter(|inst| {
         matches!(inst, SourceInst::Compute { value: LirRvalue::BuiltinCall { callee, args, result, .. }, .. }
-            if callee.is_free_named("yield") && args.is_empty() && *result == Type::Void)
+            if callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Yield) && args.is_empty() && *result == Type::Void)
     }).count(), 1, "the receive arm retains its independent yield");
 }
 

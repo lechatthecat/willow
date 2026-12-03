@@ -1,5 +1,6 @@
 //! Expression lowering and pattern binding.
 use super::*;
+use crate::semantic::intrinsics::FreeBuiltin;
 
 #[willow_continuations::function(
     lower_array_literal_expr,
@@ -241,16 +242,13 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
             builtin: Some(_), ..
         } => true,
         HirExprKind::Call {
-            callee,
             binding: HirCallBinding::Function,
             ..
         } => ctx
             .tables
-            .symbols
-            .and_then(|symbols| symbols.functions.get(callee))
-            .is_some_and(|info| {
-                info.declaration_span == Span::dummy() && info.module_path.is_none()
-            }),
+            .builtin_calls
+            .and_then(|calls| calls.free(&id))
+            .is_some(),
         HirExprKind::Match { .. } => join,
         HirExprKind::Print { .. } => true,
         HirExprKind::StaticCall { class, method, .. } => {
@@ -287,9 +285,16 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
         });
     };
     match &mut call.kind {
-        HirExprKind::Call { args, .. } | HirExprKind::StaticCall { args, .. } => {
-            args.iter_mut().for_each(&mut parameterize)
+        HirExprKind::Call { callee, args, .. } => {
+            // A checked interpolation template is syntax, not a runtime operand.
+            // Keep its literal in the thunk; evaluate only its values in the parent.
+            let template = callee.builtin() == Some(FreeBuiltin::Format)
+                || (callee.builtin() == Some(FreeBuiltin::Panic) && args.len() > 1);
+            args.iter_mut()
+                .skip(usize::from(template))
+                .for_each(&mut parameterize);
         }
+        HirExprKind::StaticCall { args, .. } => args.iter_mut().for_each(&mut parameterize),
         HirExprKind::Print { value, .. } => parameterize(value),
         HirExprKind::MethodCall { object, args, .. } => {
             parameterize(object);
@@ -440,7 +445,12 @@ fn lower_var_expr(
         && let Some(ty @ (Type::Fn(..) | Type::Closure(..))) = checked_type
     {
         // An imported function value may be known only to the checker.
-        (HirExprKind::FnRef(name.into()), ty)
+        let target = ctx
+            .tables
+            .builtin_calls
+            .and_then(|calls| calls.free(&id))
+            .map_or_else(|| name.into(), FreeBuiltin::function_id);
+        (HirExprKind::FnRef(target), ty)
     } else {
         return Err(internal(
             span,
@@ -853,7 +863,10 @@ fn lower_call_expr(
                 )
             })?;
         (
-            c.callee.as_str().into(),
+            ctx.tables
+                .builtin_calls
+                .and_then(|calls| calls.free(&c.id))
+                .map_or_else(|| c.callee.as_str().into(), FreeBuiltin::function_id),
             HirCallBinding::Function,
             ctx.normalize(ty),
         )

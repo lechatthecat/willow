@@ -5,6 +5,7 @@ use crate::ir::lowered::{
     LirStorageKind, SuspendOp, Terminator,
 };
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
+use crate::semantic::intrinsics::FreeBuiltin;
 use crate::semantic::intrinsics::Intrinsic;
 
 /// Exercise the declaration/effect pipeline before testing the planned LIR.
@@ -435,13 +436,15 @@ impl UnitCodegenContext<'_> {
                         })
                     }
                     LirRvalue::BuiltinCall { callee, args, .. }
-                        if callee.is_free_named("sleep") =>
+                        if callee.builtin() == Some(FreeBuiltin::Sleep) =>
                     {
                         let millis =
                             operand_local(function, &mut block, args[0].clone(), Type::I64, span);
                         Some(SuspendOp::Sleep { millis })
                     }
-                    LirRvalue::BuiltinCall { callee, .. } if callee.is_free_named("yield") => {
+                    LirRvalue::BuiltinCall { callee, .. }
+                        if callee.builtin() == Some(FreeBuiltin::Yield) =>
+                    {
                         Some(SuspendOp::Yield)
                     }
                     LirRvalue::IntrinsicCall {

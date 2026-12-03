@@ -693,25 +693,17 @@ impl CaptureExpressionContext<'_> {
                 // the fatal legacy entry point. Include its payload allocation.
                 // The language wait operations lower to poll states, not the
                 // foreign/native adapters whose ABI also permits blocking.
-                if let Some(target) = calls.get(&c.id).and_then(Option::as_ref)
-                    && target.owner().is_none()
-                    && target.namespace().is_none()
-                    && matches!(target.name().as_ref(), "sleep" | "yield")
-                {
+                let builtin = calls
+                    .get(&c.id)
+                    .and_then(Option::as_ref)
+                    .and_then(|id| id.builtin());
+                if builtin.is_some_and(crate::semantic::intrinsics::FreeBuiltin::suspends) {
                     return RuntimeEffects::MAY_SUSPEND.bits();
                 }
-                let runtime = if c.callee == "panic"
-                    && calls.get(&c.id) == Some(&Some(FunctionId::free("panic")))
-                {
+                let runtime = if builtin == Some(crate::semantic::intrinsics::FreeBuiltin::Panic) {
                     Some("willow_panic_raise")
                 } else {
-                    calls
-                        .get(&c.id)
-                        .and_then(Option::as_ref)
-                        .filter(|target| target.owner().is_none() && target.namespace().is_none())
-                        .and_then(|target| {
-                            crate::semantic::intrinsics::builtin_call_runtime_name(&target.name())
-                        })
+                    builtin.and_then(crate::semantic::intrinsics::FreeBuiltin::runtime)
                 };
                 runtime
                     .and_then(willow_abi::runtime_symbol)

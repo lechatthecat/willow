@@ -1,5 +1,6 @@
 use super::*;
 use crate::ir::typed_ast::HirSignature;
+use crate::semantic::intrinsics::FreeBuiltin;
 
 #[cfg(test)]
 thread_local! {
@@ -611,7 +612,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                     && arguments_compatible(self.resolution, &signature.params, args)
                 {
                     self.schedule_direct_call(&expr.span, *callee, args, signature, spawn)
-                } else if callee.is_free_named("format") {
+                } else if callee.builtin() == Some(FreeBuiltin::Format) {
                     Some(with_format_segments(args, |template, segments| {
                         self.schedule_format(expr.span, args, template, segments)
                     }))

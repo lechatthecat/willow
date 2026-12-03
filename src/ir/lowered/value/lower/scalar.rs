@@ -2,6 +2,7 @@ use super::*;
 use crate::ir::lowered::MethodOperands;
 use crate::ir::typed_ast::HirCapture;
 use crate::semantic::intrinsics::BuiltinMethod;
+use crate::semantic::intrinsics::FreeBuiltin;
 use std::borrow::Cow;
 
 #[cfg(test)]
@@ -560,7 +561,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 params: signature.params.iter().cloned().collect(),
                 result: signature.output.clone(),
             }
-        } else if callee.is_free_named("recover") {
+        } else if callee.builtin() == Some(FreeBuiltin::Recover) {
             LirRvalue::Recover
         } else {
             LirRvalue::BuiltinCall {
@@ -873,7 +874,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 return;
             }
         }
-        if (callee.is_free_named("format") || panic)
+        if (callee.builtin() == Some(FreeBuiltin::Format) || panic)
             && !self.callables.signatures.contains_key(&callee)
         {
             let template = self
@@ -1033,7 +1034,8 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 binding,
                 args,
             } if matches!(binding, HirCallBinding::Function)
-                && (callee.is_free_named("sleep") || callee.is_free_named("yield"))
+                && (callee.builtin() == Some(FreeBuiltin::Sleep)
+                    || callee.builtin() == Some(FreeBuiltin::Yield))
                 && !self.callables.signatures.contains_key(callee) =>
             {
                 // Keep the resolved wait operation explicit for suspension planning.

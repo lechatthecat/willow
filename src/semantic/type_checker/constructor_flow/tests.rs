@@ -244,7 +244,15 @@ fn measure_with(
         .enumerate()
         .map(|(i, s)| (s.as_str(), i))
         .collect();
-    let mut graph = Graph::new(&fields, None, types, call_may_panic);
+    let mut builtins = crate::semantic::intrinsics::BuiltinCalls::default();
+    for event in crate::parser::iter::AstWalk::new(crate::parser::iter::AstEvent::Block(&body)) {
+        if let crate::parser::iter::AstEvent::Expr(Expr::Call(call)) = event
+            && call.callee == "recover"
+        {
+            builtins.record_free(call.id, crate::semantic::intrinsics::FreeBuiltin::Recover);
+        }
+    }
+    let mut graph = Graph::new(&fields, None, types, call_may_panic, &builtins);
     let entry = graph.schedule(Input::Block(&body.stmts), EXIT, Flow::ROOT);
     graph.build();
     let Solution {
@@ -738,7 +746,8 @@ fn constructor_self_use_scaling_counts() {
                 .map(|(i, s)| (s.as_str(), i))
                 .collect();
             let types = HashMap::new();
-            let mut graph = Graph::new(&fields, None, &types, &every_call_may_panic);
+            let builtins = Default::default();
+            let mut graph = Graph::new(&fields, None, &types, &every_call_may_panic, &builtins);
             let entry = graph.schedule(Input::Block(&body.stmts), EXIT, Flow::ROOT);
             graph.build();
             let solution = graph.solve(entry);

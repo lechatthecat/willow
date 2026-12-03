@@ -39,30 +39,22 @@ impl TypeChecker {
                 constructor: None,
             },
         );
-
-        self.symbols.define_func(
-            "recover".to_string(),
-            FuncInfo {
-                pure: false,
-                native: None,
-                foreign: false,
-                sending: false,
-                params: Vec::new(),
-                param_infos: Vec::new(),
-                return_type: Builtin::Option.apply(vec![Type::Named("PanicInfo".to_string())]),
-                public: true,
-                declaration_span: Span::dummy(),
-                module_path: None,
-                constant: None,
-            },
-        );
     }
 
     pub(in crate::semantic::type_checker) fn register_builtin_functions(&mut self) {
-        for name in ["pow", "powf"] {
-            let params = vec![Type::F64, Type::F64];
+        use crate::semantic::intrinsics::FreeBuiltin;
+        for &builtin in FreeBuiltin::ALL {
+            if matches!(builtin, FreeBuiltin::Format | FreeBuiltin::Join) {
+                continue;
+            }
+            let params = match builtin {
+                FreeBuiltin::Pow | FreeBuiltin::Powf => vec![Type::F64, Type::F64],
+                FreeBuiltin::Panic => vec![Type::String],
+                FreeBuiltin::Sleep => vec![Type::I64],
+                _ => Vec::new(),
+            };
             self.symbols.define_func(
-                name.to_string(),
+                builtin.name().to_string(),
                 FuncInfo {
                     pure: false,
                     native: None,
@@ -70,7 +62,7 @@ impl TypeChecker {
                     sending: false,
                     param_infos: value_param_infos(&params),
                     params,
-                    return_type: Type::F64,
+                    return_type: builtin.result(),
                     public: true,
                     declaration_span: Span::dummy(),
                     module_path: None,
@@ -78,152 +70,6 @@ impl TypeChecker {
                 },
             );
         }
-        self.symbols.define_func(
-            "gc_collect".to_string(),
-            FuncInfo {
-                pure: false,
-                native: None,
-                foreign: false,
-                sending: false,
-                param_infos: vec![],
-                params: vec![],
-                return_type: Type::Void,
-                public: true,
-                declaration_span: Span::dummy(),
-                module_path: None,
-                constant: None,
-            },
-        );
-        for name in ["gc_minor_collect", "gc_task_frame_diagnostics"] {
-            self.symbols.define_func(
-                name.to_string(),
-                FuncInfo {
-                    pure: false,
-                    native: None,
-                    foreign: false,
-                    sending: false,
-                    param_infos: vec![],
-                    params: vec![],
-                    return_type: Type::Void,
-                    public: true,
-                    declaration_span: Span::dummy(),
-                    module_path: None,
-                    constant: None,
-                },
-            );
-        }
-        for name in [
-            "sched_local_pop_hits",
-            "sched_global_pop_hits",
-            "sched_global_pop_attempts",
-            "sched_steal_attempts",
-            "sched_steal_successes",
-            "sched_steal_failures",
-            "sched_victim_locks",
-            "sched_global_pushes",
-            "sched_local_pushes",
-            "gc_allocated_bytes",
-            "gc_total_allocated_bytes",
-            "gc_tlab_fast_allocations",
-            "gc_tlab_slow_allocations",
-            "gc_tlab_refills",
-            "gc_tlab_large_allocations",
-            "gc_tlab_reserved_bytes",
-            "gc_minor_collections",
-            "gc_promoted_objects",
-            "gc_moved_objects",
-            "gc_pause_count",
-            "gc_pause_total_ns",
-            "gc_pause_max_ns",
-            "gc_survivor_copies",
-            "gc_survivor_bytes",
-            "gc_tenured_objects",
-            "gc_tenured_bytes",
-            "gc_pinned_promotions",
-            "gc_survivor_space_reserved",
-            "gc_survivor_space_live",
-            "gc_remembered_set_size",
-            "gc_dirty_card_count",
-            "gc_write_barrier_hits",
-            "gc_old_region_count",
-            "gc_old_region_reserved_bytes",
-            "gc_old_region_live_bytes",
-            "gc_old_region_fragmentation_bytes",
-            "gc_large_object_region_count",
-            "gc_pinned_region_count",
-            "gc_old_region_allocations",
-            "gc_old_region_reuses",
-            "gc_old_regions_released",
-            "gc_major_collections",
-        ] {
-            self.symbols.define_func(
-                name.to_string(),
-                FuncInfo {
-                    pure: false,
-                    native: None,
-                    foreign: false,
-                    sending: false,
-                    param_infos: vec![],
-                    params: vec![],
-                    return_type: Type::I64,
-                    public: true,
-                    declaration_span: Span::dummy(),
-                    module_path: None,
-                    constant: None,
-                },
-            );
-        }
-        // panic(message: String) — noreturn; type-checker returns Never
-        let panic_params = vec![Type::String];
-        self.symbols.define_func(
-            "panic".to_string(),
-            FuncInfo {
-                pure: false,
-                native: None,
-                foreign: false,
-                sending: false,
-                param_infos: value_param_infos(&panic_params),
-                params: panic_params,
-                return_type: Type::Never,
-                public: true,
-                declaration_span: Span::dummy(),
-                module_path: None,
-                constant: None,
-            },
-        );
-        let sleep_params = vec![Type::I64];
-        self.symbols.define_func(
-            "sleep".to_string(),
-            FuncInfo {
-                pure: false,
-                native: None,
-                foreign: false,
-                sending: false,
-                param_infos: value_param_infos(&sleep_params),
-                params: sleep_params,
-                return_type: Type::Void,
-                public: true,
-                declaration_span: Span::dummy(),
-                module_path: None,
-                constant: None,
-            },
-        );
-        self.symbols.define_func(
-            "yield".to_string(),
-            FuncInfo {
-                pure: false,
-                native: None,
-                foreign: false,
-                sending: false,
-                param_infos: vec![],
-                params: vec![],
-                return_type: Type::Void,
-                public: true,
-                declaration_span: Span::dummy(),
-                module_path: None,
-                constant: None,
-            },
-        );
     }
 
     pub(in crate::semantic::type_checker) fn register_builtin_modules(&mut self) {

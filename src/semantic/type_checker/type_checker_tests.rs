@@ -6255,14 +6255,8 @@ fn panic_surface_06_panic_info_name_is_reserved() {
 }
 
 #[test]
-fn panic_surface_07_recover_name_is_reserved() {
-    let errors = check_source("fn recover() -> i64 { return 1; } fn main() {}");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.message.contains("reserved builtin function")),
-        "{errors:?}"
-    );
+fn panic_surface_07_recover_name_can_be_shadowed() {
+    assert_typecheck_ok("fn recover() -> i64 { return 1; } fn main() { let n: i64 = recover(); }");
 }
 
 #[test]
@@ -6281,53 +6275,32 @@ fn panic_surface_09_deferred_block_can_typecheck_recover_result() {
     assert_typecheck_ok("fn main() { defer { let value: Option<PanicInfo> = recover(); } }");
 }
 
-// Review follow-ups. A bare `recover(...)` call always
-// lowers to the builtin, so any binding of that name would be silently
-// ignored at the call site: the name is reserved at every binding site,
-// not only for top-level functions.
+// Ordinary lexical bindings can shadow recovery, just like every free builtin.
 
 #[test]
-fn panic_surface_10_let_binding_named_recover_is_rejected() {
-    assert_typecheck_error_contains(
-        "fn main() { let recover = 1; }",
-        ErrorCode::E0351,
-        "reserved builtin function",
-    );
+fn panic_surface_10_let_binding_named_recover_can_shadow_builtin() {
+    assert_typecheck_ok("fn main() { let recover = 1; }");
 }
 
 #[test]
-fn panic_surface_11_parameter_named_recover_is_rejected() {
-    assert_typecheck_error_contains(
-        "fn take(recover: i64) -> i64 { return recover; } fn main() {}",
-        ErrorCode::E0351,
-        "reserved builtin function",
-    );
+fn panic_surface_11_parameter_named_recover_can_shadow_builtin() {
+    assert_typecheck_ok("fn take(recover: i64) -> i64 { return recover; } fn main() {}");
 }
 
 #[test]
-fn panic_surface_12_for_binding_named_recover_is_rejected() {
-    assert_typecheck_error_contains(
-        "fn main() { for recover in 0..3 { println(recover); } }",
-        ErrorCode::E0351,
-        "reserved builtin function",
-    );
+fn panic_surface_12_for_binding_named_recover_can_shadow_builtin() {
+    assert_typecheck_ok("fn main() { for recover in 0..3 { println(recover); } }");
 }
 
 #[test]
-fn panic_surface_13_lambda_parameter_named_recover_is_rejected() {
-    assert_typecheck_error_contains(
-        "fn main() { let f = |recover: i64| { return recover; }; println(f(1)); }",
-        ErrorCode::E0351,
-        "reserved builtin function",
-    );
+fn panic_surface_13_lambda_parameter_named_recover_can_shadow_builtin() {
+    assert_typecheck_ok("fn main() { let f = |recover: i64| { return recover; }; println(f(1)); }");
 }
 
 #[test]
-fn panic_surface_14_match_binding_named_recover_is_rejected() {
-    assert_typecheck_error_contains(
-        r#"fn main() { let value: Option<i64> = Some(1); match value { Some(recover) => println(recover), None => {} } }"#,
-        ErrorCode::E0351,
-        "reserved builtin function",
+fn panic_surface_14_match_binding_named_recover_can_shadow_builtin() {
+    assert_typecheck_ok(
+        r#"enum Choice { Yes(i64), No } fn main() { let value: Choice = Choice::Yes(1); match value { Choice::Yes(recover) => println(recover), Choice::No => {} } }"#,
     );
 }
 

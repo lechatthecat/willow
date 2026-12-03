@@ -5,6 +5,7 @@ use crate::ir::lowered::{
     match_bound_parameter,
 };
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
+use crate::semantic::intrinsics::FreeBuiltin;
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
@@ -238,50 +239,32 @@ fn builtin_call(
     result: &Type,
     check_format: impl FnOnce() -> bool,
 ) -> bool {
-    let name = callee.unqualified_name();
-    let name = name.as_deref().unwrap_or("");
-    if !callee.is_free_named(name) {
-        return false;
-    }
-    if name == "$contract_i64" {
+    if callee.is_free_named("$contract_i64") {
         return matches!(args, [op, lhs, rhs] if op.ty == Type::I64
             && lhs.ty.integer_layout().is_some() && lhs.ty == rhs.ty && lhs.ty == *result);
     }
-    if name == "$contract_check" {
+    if callee.is_free_named("$contract_check") {
         return matches!(args, [a, b] if a.ty == Type::Bool && b.ty == Type::I64)
             && *result == Type::Void;
     }
-    if name == "format" || (name == "panic" && args.len() > 1) {
-        if (name == "format" && *result != Type::String)
-            || (name == "panic" && *result != Type::Never)
+    let Some(builtin) = callee.builtin() else {
+        return false;
+    };
+    match builtin {
+        FreeBuiltin::Format | FreeBuiltin::Panic
+            if builtin == FreeBuiltin::Format || args.len() > 1 =>
         {
-            return false;
+            *result == builtin.result().into() && check_format()
         }
-        return check_format();
-    }
-    if name == "panic" {
-        return *result == Type::Never
-            && (args.is_empty() || matches!(args, [arg] if arg.ty == Type::String));
-    }
-    if name == "recover" {
-        return args.is_empty();
-    }
-    if name == "sleep" {
-        return matches!(args, [arg] if arg.ty == Type::I64) && *result == Type::Void;
-    }
-    if name == "yield" {
-        return args.is_empty() && *result == Type::Void;
-    }
-    crate::semantic::intrinsics::builtin_call_runtime_name(name).is_some()
-        && args.is_empty()
-        && if matches!(
-            name,
-            "gc_collect" | "gc_minor_collect" | "gc_task_frame_diagnostics"
-        ) {
-            *result == Type::Void
-        } else {
-            *result == Type::I64
+        FreeBuiltin::Panic => {
+            *result == Type::Never
+                && (args.is_empty() || matches!(args, [arg] if arg.ty == Type::String))
         }
+        FreeBuiltin::Recover => args.is_empty() && *result == builtin.result().into(),
+        FreeBuiltin::Sleep => matches!(args, [arg] if arg.ty == Type::I64) && *result == Type::Void,
+        FreeBuiltin::Yield => args.is_empty() && *result == Type::Void,
+        _ => builtin.runtime().is_some() && args.is_empty() && *result == builtin.result().into(),
+    }
 }
 
 fn instance_method<'e>(
@@ -549,7 +532,7 @@ fn scalar<'e>(
                         true
                     })
                 });
-                if valid && matches!(node.ty, Type::Never) && callee.is_free_named("panic") {
+                if valid && matches!(node.ty, Type::Never) && callee.builtin() == Some(FreeBuiltin::Panic) {
                     plan.builtin_panic = Some(*callee);
                 }
                 valid
@@ -693,12 +676,7 @@ pub(in crate::ir::lowered) fn lower_calls<'r>(
         else {
             continue;
         };
-        let spelling = name.unqualified_name();
-        let spelling = spelling.as_deref().unwrap_or("");
-        if name.is_free_named(spelling)
-            && (matches!(spelling, "panic" | "recover" | "format")
-                || crate::semantic::intrinsics::builtin_call_runtime_name(spelling).is_some())
-        {
+        if name.builtin().is_some_and(|builtin| !builtin.addressable()) {
             continue;
         }
         slot.insert(CallSignature {
@@ -1103,7 +1081,11 @@ mod tests {
             (Type::Array(Box::new(Type::Void)), false),
         ] {
             assert_eq!(
-                builtin_call(&FunctionId::free_from_source_name(callee), args, &result),
+                builtin_call(
+                    &FreeBuiltin::from_name(callee).unwrap().function_id(),
+                    args,
+                    &result
+                ),
                 expected,
                 "{callee}: {result:?}"
             );
@@ -1123,7 +1105,7 @@ mod tests {
             span: Span::dummy(),
         };
         check_scheduler_builtin_results("sleep", std::slice::from_ref(&duration));
-        let callee = FunctionId::free_from_source_name("sleep");
+        let callee = FreeBuiltin::Sleep.function_id();
         for result in [Type::Void, Builtin::Future.apply(vec![Type::Void])] {
             assert!(!builtin_call(&callee, &[], &result));
             assert!(!builtin_call(
@@ -1147,7 +1129,7 @@ mod tests {
         };
         for result in [Type::Void, Builtin::Future.apply(vec![Type::Void])] {
             assert!(!builtin_call(
-                &FunctionId::free_from_source_name("yield"),
+                &FreeBuiltin::Yield.function_id(),
                 std::slice::from_ref(&argument),
                 &result
             ));

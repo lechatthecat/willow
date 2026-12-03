@@ -3,6 +3,7 @@
 use super::*;
 use crate::ir::ir_variants;
 use crate::ir::lowered::LirRvalue;
+use crate::semantic::intrinsics::FreeBuiltin;
 
 #[cfg(test)]
 thread_local! {
@@ -884,11 +885,11 @@ pub(super) fn flat_rvalue_supported(
             if callee.is_free_named("$contract_i64") { return matches!(params.as_slice(), [op, lhs, rhs] if *op == Type::I64 && lhs.integer_layout().is_some() && lhs == rhs && lhs == result); }
             if callee.is_free_named("$contract_check") { return params == &[Type::Bool, Type::I64] && *result == Type::Void; }
             let void_future = *result == Type::Void || builtin_types::unary_arg(result, B::Future) == Some(&Type::Void);
-            if callee.is_free_named("sleep") { return params == &[Type::I64] && void_future; }
-            if callee.is_free_named("yield") { return params.is_empty() && void_future; }
+            if callee.builtin() == Some(FreeBuiltin::Sleep) { return params == &[Type::I64] && void_future; }
+            if callee.builtin() == Some(FreeBuiltin::Yield) { return params.is_empty() && void_future; }
             if !params.is_empty() { return false; }
-            if callee.is_free_named("gc_collect") || callee.is_free_named("gc_minor_collect") || callee.is_free_named("gc_task_frame_diagnostics") { *result == Type::Void }
-            else { callee.is_free_named(callee.unqualified_name().as_deref().unwrap_or("")) && runtime_stat_builtin_runtime_name(callee.unqualified_name().as_deref().unwrap_or("")).is_some() && *result == Type::I64 }
+            if callee.builtin() == Some(FreeBuiltin::GcCollect) || callee.builtin() == Some(FreeBuiltin::GcMinorCollect) || callee.builtin() == Some(FreeBuiltin::GcTaskFrameDiagnostics) { *result == Type::Void }
+            else { callee.builtin().is_some_and(FreeBuiltin::is_stat) && *result == Type::I64 }
         }
         V::FormatScalar { ty, format, .. } => matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String) && (format.is_none() || *ty == Type::F64),
         V::Panic { message } => ty(message) == Some(Type::String),

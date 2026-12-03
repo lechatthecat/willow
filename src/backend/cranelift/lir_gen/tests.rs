@@ -808,7 +808,7 @@ fn flat_rvalues_reject_forged_runtime_and_enum_metadata() {
     tables.with_ctx(|ctx| {
         assert!(flat_rvalue_supported(
             &V::BuiltinCall {
-                callee: FunctionId::free("gc_collect"),
+                callee: crate::semantic::intrinsics::FreeBuiltin::GcCollect.function_id(),
                 args: vec![],
                 params: vec![],
                 result: Type::Void
@@ -818,7 +818,7 @@ fn flat_rvalues_reject_forged_runtime_and_enum_metadata() {
         ));
         assert!(!flat_rvalue_supported(
             &V::BuiltinCall {
-                callee: FunctionId::free("gc_collect"),
+                callee: crate::semantic::intrinsics::FreeBuiltin::GcCollect.function_id(),
                 args: vec![],
                 params: vec![],
                 result: Type::I64
@@ -7070,7 +7070,7 @@ fn d15_a_local_named_panic_is_not_the_builtin() {
     let call = |binding| HirExpr {
         kind: HirExprKind::Call {
             binding,
-            callee: "panic".to_string().into(),
+            callee: crate::semantic::intrinsics::FreeBuiltin::Panic.function_id(),
             args: Vec::new(),
         },
         ty: Type::Never,
@@ -7351,7 +7351,7 @@ fn d26_arm_divergence_is_decided_by_the_tail_statement() {
     let never = HirExpr {
         kind: HirExprKind::Call {
             binding: HirCallBinding::Function,
-            callee: "panic".to_string().into(),
+            callee: crate::semantic::intrinsics::FreeBuiltin::Panic.function_id(),
             args: Vec::new(),
         },
         ty: Type::Never,
@@ -8188,7 +8188,7 @@ fn planned_ordinary_sleep_has_exactly_one_continuation() {
     let (before, planned) = planned_fixture("fn probe(milliseconds: i64) { sleep(milliseconds); }");
     assert_eq!(
         planned_value_count(&before, |value| matches!(
-            value, V::BuiltinCall { callee, .. } if callee.is_free_named("sleep")
+            value, V::BuiltinCall { callee, .. } if callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Sleep)
         )),
         1
     );
@@ -8569,7 +8569,7 @@ fn v3_a_lambda_body_is_not_searched() {
     let src = "fn main() -> fn(i64) -> i64 { return |x: i64| -> i64 { yield(); return x; }; }";
     let value = returned_expr_of(src, "main");
     assert!(matches!(value.kind, HirExprKind::Lambda { .. }));
-    assert!(value.walk_postorder(true).any(|node| matches!(&node.kind, HirExprKind::Call { callee, .. } if callee.is_free_named("yield"))));
+    assert!(value.walk_postorder(true).any(|node| matches!(&node.kind, HirExprKind::Call { callee, .. } if callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Yield))));
     let mut found = Vec::new();
     lir_collect_suspensions(&value, &mut found);
     assert!(found.is_empty());

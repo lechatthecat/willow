@@ -14,7 +14,10 @@ fn lir_suspends_here(expr: &HirExpr) -> bool {
             callee,
             binding: HirCallBinding::Function,
             ..
-        } => callee.is_free_named("sleep") || callee.is_free_named("yield"),
+        } => {
+            callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Sleep)
+                || callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Yield)
+        }
         HirExprKind::MethodCall {
             object,
             method,
@@ -453,7 +456,9 @@ pub(super) fn supported_panic<'e>(
     };
     // A local binding of the same name is an ordinary indirect call, not the
     // builtin, and it wins here exactly as it does in `supported_expr`.
-    if !callee.is_free_named("panic") || e.ty != Type::Never {
+    if callee.builtin() != Some(crate::semantic::intrinsics::FreeBuiltin::Panic)
+        || e.ty != Type::Never
+    {
         return false;
     }
     // The three accepted message shapes: none (emission substitutes a
@@ -1301,23 +1306,22 @@ fn supported_expr_node<'n>(
                         .all(|(p, a)| ctx.supported_type(p) && ctx.storable(p, &a.ty))
                     && args.iter().all(child_supported);
             }
-            if matches!(
-                callee.unqualified_name().as_deref().unwrap_or(""),
-                "sleep" | "yield"
-            ) {
+            if callee
+                .builtin()
+                .is_some_and(crate::semantic::intrinsics::FreeBuiltin::suspends)
+            {
                 return e.ty == Type::Void
-                    && match (
-                        callee.unqualified_name().as_deref().unwrap_or(""),
-                        args.as_slice(),
-                    ) {
-                        ("sleep", [millis]) => millis.ty == Type::I64 && child_supported(millis),
-                        ("yield", []) => true,
+                    && match (callee.builtin(), args.as_slice()) {
+                        (Some(crate::semantic::intrinsics::FreeBuiltin::Sleep), [millis]) => {
+                            millis.ty == Type::I64 && child_supported(millis)
+                        }
+                        (Some(crate::semantic::intrinsics::FreeBuiltin::Yield), []) => true,
                         _ => false,
                     };
             }
             // `format` is variadic and has no function symbol: it assembles a
             // string from a literal spec at the call site.
-            if callee.is_free_named("format") {
+            if callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Format) {
                 return e.ty == Type::String
                     && format_operands(args)
                         .is_some_and(|operands| operands.iter().all(child_supported));
@@ -1327,9 +1331,11 @@ fn supported_expr_node<'n>(
             // are zero-argument runtime calls and need no AST-only metadata.
             // `gc_minor_collect` is the MOVING one, and is what a test has to
             // reach to prove a binding survives evacuation.
-            if callee.is_free_named("gc_collect")
-                || callee.is_free_named("gc_minor_collect")
-                || callee.is_free_named("gc_task_frame_diagnostics")
+            if callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::GcCollect)
+                || callee.builtin()
+                    == Some(crate::semantic::intrinsics::FreeBuiltin::GcMinorCollect)
+                || callee.builtin()
+                    == Some(crate::semantic::intrinsics::FreeBuiltin::GcTaskFrameDiagnostics)
             {
                 return args.is_empty() && e.ty == Type::Void;
             }
@@ -1337,12 +1343,13 @@ fn supported_expr_node<'n>(
             // statistic counters. Same shape — a zero-argument runtime call
             // with no AST-only metadata — but they return the counter
             //.
-            if runtime_stat_builtin_runtime_name(callee.unqualified_name().as_deref().unwrap_or(""))
-                .is_some()
+            if callee
+                .builtin()
+                .is_some_and(crate::semantic::intrinsics::FreeBuiltin::is_stat)
             {
                 return args.is_empty() && e.ty == Type::I64;
             }
-            if callee.is_free_named("recover") {
+            if callee.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Recover) {
                 return args.is_empty()
                     && builtin_types::unary_arg(&e.ty, B::Option).is_some_and(|payload| {
                         payload == &Type::Named("PanicInfo".to_string().into())
@@ -1350,14 +1357,13 @@ fn supported_expr_node<'n>(
             }
             // These compiler-known control-flow operations require lexical
             // panic-scope handling through the dedicated paths above.
-            !matches!(
-                callee.unqualified_name().as_deref().unwrap_or(""),
-                "panic" | "recover"
-            ) && ctx.callable(
-                callee.unqualified_name().as_deref().unwrap_or(""),
-                args,
-                false,
-            ) && args.iter().all(child_supported)
+            callee.builtin().is_none()
+                && ctx.callable(
+                    callee.unqualified_name().as_deref().unwrap_or(""),
+                    args,
+                    false,
+                )
+                && args.iter().all(child_supported)
         }
         HirExprKind::Print { value, newline: _ } => {
             (scalar(&value.ty) || value.ty == Type::String) && child_supported(value)

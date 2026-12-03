@@ -21,6 +21,7 @@
 //! Every user body, including static initializers, uses this graph.
 //! Unsupported lowering is diagnosed; `--emit-lir` renders the final program.
 
+use crate::semantic::intrinsics::FreeBuiltin;
 mod expressions;
 mod statements;
 
@@ -1391,7 +1392,7 @@ pub(crate) fn defer_body_contains_recover(body: &HirDeferBody) -> bool {
 
 fn expr_has_recover(expr: &HirExpr) -> bool {
     expr.walk_postorder(false)
-        .any(|expr| matches!(&expr.kind, HirExprKind::Call { callee, binding: HirCallBinding::Function, .. } if callee.is_free_named("recover")))
+        .any(|expr| matches!(&expr.kind, HirExprKind::Call { callee, binding: HirCallBinding::Function, .. } if callee.builtin() == Some(FreeBuiltin::Recover)))
 }
 
 fn block_has_recover(stmts: &[HirStmt]) -> bool {

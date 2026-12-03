@@ -10,6 +10,9 @@
 //! candidate for an invalid call. Option and Result methods use typed IDs and retain their
 //! argument-dependent contracts.
 
+mod free_functions;
+pub use free_functions::FreeBuiltin;
+
 use crate::parser::ast::Type;
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
 use crate::semantic::ids::{FunctionId, TypeId};
@@ -196,9 +199,17 @@ pub enum IntrinsicReturn<N = String> {
 #[derive(Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BuiltinCalls(
     std::collections::HashMap<crate::parser::ast::ExprId, (BuiltinMethod, bool)>,
+    std::collections::HashMap<crate::parser::ast::ExprId, FreeBuiltin>,
 );
 
 impl BuiltinCalls {
+    pub(crate) fn record_free(&mut self, id: crate::parser::ast::ExprId, builtin: FreeBuiltin) {
+        self.1.insert(id, builtin);
+    }
+    pub(crate) fn free(&self, id: &crate::parser::ast::ExprId) -> Option<FreeBuiltin> {
+        self.1.get(id).copied()
+    }
+
     pub(crate) fn record(
         &mut self,
         id: crate::parser::ast::ExprId,
@@ -248,6 +259,7 @@ impl BuiltinCalls {
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.0.extend(other.0);
+        self.1.extend(other.1);
     }
 }
 
@@ -765,18 +777,20 @@ pub(crate) fn builtin_target_effects(target: &FunctionId) -> Option<RuntimeEffec
             }
         });
     }
-    if target.owner().is_some() || target.namespace().is_some() {
-        return None;
+    if let Some(builtin) = target.builtin() {
+        return match builtin {
+            FreeBuiltin::Panic => Some(RuntimeEffects::MAY_PANIC),
+            FreeBuiltin::Sleep | FreeBuiltin::Yield => Some(RuntimeEffects::MAY_SUSPEND),
+            FreeBuiltin::Format => {
+                Some(RuntimeEffects::MAY_PANIC.union(RuntimeEffects::MAY_ALLOCATE))
+            }
+            FreeBuiltin::Recover | FreeBuiltin::Pow | FreeBuiltin::Powf => {
+                Some(RuntimeEffects::NONE)
+            }
+            other => other.runtime().map(symbol_effects),
+        };
     }
-    match target.name().as_ref() {
-        "panic" => Some(RuntimeEffects::MAY_PANIC),
-        "sleep" | "yield" => Some(RuntimeEffects::MAY_SUSPEND),
-        // String formatting allocates the result and can panic on a failed
-        // conversion; argument evaluation is attributed at its own sites.
-        "format" => Some(RuntimeEffects::MAY_PANIC.union(RuntimeEffects::MAY_ALLOCATE)),
-        "recover" | "pow" | "powf" => Some(RuntimeEffects::NONE),
-        name => builtin_call_runtime_name(name).map(symbol_effects),
-    }
+    None
 }
 
 fn symbol_effects(name: &str) -> RuntimeEffects {
@@ -1491,77 +1505,9 @@ mod tests;
 #[cfg(test)]
 mod checker_agreement_tests;
 
-/// The zero-argument runtime statistic builtins: `() -> i64` reads of a runtime
-/// counter. Their ABI entries are all `NONE; ([] -> Some(I64))`, so LIR
-/// emission needs only the runtime call.
-///
-/// Derived from `builtin_call_runtime_name` rather than repeating its list:
-/// Collection and task-frame diagnostic calls return void, and
-/// `sleep` / `yield` are futures, not reads.
-pub(crate) fn runtime_stat_builtin_runtime_name(callee: &str) -> Option<&'static str> {
-    if matches!(
-        callee,
-        "gc_collect" | "gc_minor_collect" | "gc_task_frame_diagnostics"
-    ) {
-        return None;
-    }
-    callee
-        .strip_prefix("gc_")
-        .or_else(|| callee.strip_prefix("sched_"))?;
-    builtin_call_runtime_name(callee)
-}
-
+#[cfg(test)]
 pub(crate) fn builtin_call_runtime_name(callee: &str) -> Option<&'static str> {
-    match callee {
-        "gc_collect" => Some(rt::willow_gc_collect),
-        "gc_minor_collect" => Some(rt::willow_gc_minor_collect),
-        "sched_local_pop_hits" => Some(rt::willow_sched_local_pop_hits),
-        "sched_global_pop_hits" => Some(rt::willow_sched_global_pop_hits),
-        "sched_global_pop_attempts" => Some(rt::willow_sched_global_pop_attempts),
-        "sched_steal_attempts" => Some(rt::willow_sched_steal_attempts),
-        "sched_steal_successes" => Some(rt::willow_sched_steal_successes),
-        "sched_steal_failures" => Some(rt::willow_sched_steal_failures),
-        "sched_victim_locks" => Some(rt::willow_sched_victim_locks),
-        "sched_global_pushes" => Some(rt::willow_sched_global_pushes),
-        "sched_local_pushes" => Some(rt::willow_sched_local_pushes),
-        "gc_task_frame_diagnostics" => Some(rt::willow_gc_task_frame_diagnostics),
-        "gc_allocated_bytes" => Some(rt::willow_gc_allocated_bytes),
-        "gc_total_allocated_bytes" => Some(rt::willow_gc_total_allocated_bytes),
-        "gc_tlab_fast_allocations" => Some(rt::willow_gc_tlab_fast_allocations),
-        "gc_tlab_slow_allocations" => Some(rt::willow_gc_tlab_slow_allocations),
-        "gc_tlab_refills" => Some(rt::willow_gc_tlab_refills),
-        "gc_tlab_large_allocations" => Some(rt::willow_gc_tlab_large_allocations),
-        "gc_tlab_reserved_bytes" => Some(rt::willow_gc_tlab_reserved_bytes),
-        "gc_minor_collections" => Some(rt::willow_gc_minor_collections),
-        "gc_promoted_objects" => Some(rt::willow_gc_promoted_objects),
-        "gc_moved_objects" => Some(rt::willow_gc_moved_objects),
-        "gc_pause_count" => Some(rt::willow_gc_pause_count),
-        "gc_pause_total_ns" => Some(rt::willow_gc_pause_total_ns),
-        "gc_pause_max_ns" => Some(rt::willow_gc_pause_max_ns),
-        "gc_survivor_copies" => Some(rt::willow_gc_survivor_copies),
-        "gc_survivor_bytes" => Some(rt::willow_gc_survivor_bytes),
-        "gc_tenured_objects" => Some(rt::willow_gc_tenured_objects),
-        "gc_tenured_bytes" => Some(rt::willow_gc_tenured_bytes),
-        "gc_pinned_promotions" => Some(rt::willow_gc_pinned_promotions),
-        "gc_survivor_space_reserved" => Some(rt::willow_gc_survivor_space_reserved),
-        "gc_survivor_space_live" => Some(rt::willow_gc_survivor_space_live),
-        "gc_remembered_set_size" => Some(rt::willow_gc_remembered_set_size),
-        "gc_dirty_card_count" => Some(rt::willow_gc_dirty_card_count),
-        "gc_write_barrier_hits" => Some(rt::willow_gc_write_barrier_hits),
-        "gc_old_region_count" => Some(rt::willow_gc_old_region_count),
-        "gc_old_region_reserved_bytes" => Some(rt::willow_gc_old_region_reserved_bytes),
-        "gc_old_region_live_bytes" => Some(rt::willow_gc_old_region_live_bytes),
-        "gc_old_region_fragmentation_bytes" => Some(rt::willow_gc_old_region_fragmentation_bytes),
-        "gc_large_object_region_count" => Some(rt::willow_gc_large_object_region_count),
-        "gc_pinned_region_count" => Some(rt::willow_gc_pinned_region_count),
-        "gc_old_region_allocations" => Some(rt::willow_gc_old_region_allocations),
-        "gc_old_region_reuses" => Some(rt::willow_gc_old_region_reuses),
-        "gc_old_regions_released" => Some(rt::willow_gc_old_regions_released),
-        "gc_major_collections" => Some(rt::willow_gc_major_collections),
-        "sleep" => Some(rt::willow_task_sleep),
-        "yield" => Some(rt::willow_task_yield),
-        _ => None,
-    }
+    FreeBuiltin::from_name(callee).and_then(FreeBuiltin::runtime)
 }
 
 pub(crate) struct NamespaceBuiltin {

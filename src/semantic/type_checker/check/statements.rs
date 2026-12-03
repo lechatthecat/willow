@@ -677,6 +677,30 @@ impl TypeChecker {
             }
             DeferBody::Block(block) => self.check_block(block),
         }
+        if matches!(
+            &d.body,
+            DeferBody::Expr(Expr::Call(call)) if self.builtin_calls.free(&call.id) == Some(crate::semantic::intrinsics::FreeBuiltin::Recover)
+        ) {
+            self.push(
+                Self::error_at(
+                    ErrorCode::E0905,
+                    "`defer recover();` discards the panic metadata",
+                    d.body.span(),
+                    "handle `recover()` explicitly in a deferred block or match",
+                )
+                .with_help("use `defer match recover() { Some(info) => { ... }, None => {} }`"),
+            );
+        }
+        let recovery_capable = defer_body_contains_direct_recover(&d.body, &self.builtin_calls);
+        if recovery_capable
+            && self.local.lexical_block_depth == 1
+            && self.local.current_return_type != Type::Void
+        {
+            self.push(Self::error_at(ErrorCode::E0905, "an outermost recovery scope cannot complete a non-void function", d.body.span(), "recovery here would leave the function without a return value").with_help(
+                    "put the recovery-capable defer in a nested block and return a value after that block",
+                ));
+        }
+
         if let Some(entry) = capture_entry {
             self.local.capture_bindings = entry;
         }
@@ -711,30 +735,6 @@ impl TypeChecker {
                 "use `defer f(args);`, `defer match value { ... }`, or `defer { ... }`",
             );
         }
-        if matches!(
-            &d.body,
-            DeferBody::Expr(Expr::Call(call)) if call.callee == "recover"
-        ) {
-            self.push(
-                Self::error_at(
-                    ErrorCode::E0905,
-                    "`defer recover();` discards the panic metadata",
-                    d.body.span(),
-                    "handle `recover()` explicitly in a deferred block or match",
-                )
-                .with_help("use `defer match recover() { Some(info) => { ... }, None => {} }`"),
-            );
-        }
-        let recovery_capable = defer_body_contains_direct_recover(&d.body);
-        if recovery_capable
-            && self.local.lexical_block_depth == 1
-            && self.local.current_return_type != Type::Void
-        {
-            self.push(Self::error_at(ErrorCode::E0905, "an outermost recovery scope cannot complete a non-void function", d.body.span(), "recovery here would leave the function without a return value").with_help(
-                    "put the recovery-capable defer in a nested block and return a value after that block",
-                ));
-        }
-
         for (span, keyword) in defer_control_flow_violations(&d.body) {
             self.local.capture_flow.invalid_defers.insert(d.body.span());
             self.push_error(

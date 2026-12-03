@@ -12,6 +12,21 @@ pub(super) fn lower_resolution_partial(
     tables: &PartialCheckerTables<'_>,
 ) -> HirResolution {
     let mut out = HirResolution::default();
+    // Addressable builtins keep their own declarations even when a unit shadows them.
+    for builtin in [
+        crate::semantic::intrinsics::FreeBuiltin::Pow,
+        crate::semantic::intrinsics::FreeBuiltin::Powf,
+    ] {
+        out.functions.insert(
+            builtin.function_id(),
+            HirSignature {
+                params: vec![Type::F64, Type::F64],
+                param_modes: vec![ParamMode::Value, ParamMode::Value],
+                return_type: Type::F64,
+                is_static: true,
+            },
+        );
+    }
     lower_namespaces(program, &mut out);
     lower_source_declarations(program, tables, &mut out);
     lower_checked_declarations(tables, &mut out);

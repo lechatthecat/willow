@@ -246,6 +246,7 @@ struct SymbolTable {
     // Only synthetic Option/Result leaf targets have entries. Decode their
     // canonical symbol once, including when a persisted graph is restored.
     adt_targets: HashMap<FunctionId, crate::semantic::intrinsics::AdtMethod>,
+    builtin_targets: HashMap<FunctionId, crate::semantic::intrinsics::FreeBuiltin>,
     function_ids: HashMap<FunctionName, FunctionId>,
     names: NameMetadata,
 }
@@ -531,6 +532,13 @@ impl SymbolTable {
         {
             self.adt_targets.insert(id, method);
         }
+        if owner == Some("$builtin")
+            && module.is_none()
+            && namespace.is_none()
+            && let Some(builtin) = crate::semantic::intrinsics::FreeBuiltin::from_name(name)
+        {
+            self.builtin_targets.insert(id, builtin);
+        }
         self.functions.push(key.clone());
         self.function_ids.insert(key, id);
         id
@@ -732,6 +740,11 @@ impl FunctionId {
     fn spelling(&self) -> FunctionName {
         self.0
             .with_table(|table| table.functions[self.0.index as usize].clone())
+    }
+    /// Resolved builtin identity, decoded once when its compiler-owned symbol is interned.
+    pub(crate) fn builtin(self) -> Option<crate::semantic::intrinsics::FreeBuiltin> {
+        self.0
+            .with_table(|table| table.builtin_targets.get(&self).copied())
     }
     pub(crate) fn adt_method(self) -> Option<crate::semantic::intrinsics::AdtMethod> {
         self.0

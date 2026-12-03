@@ -144,6 +144,7 @@ pub(super) fn analyze<'a>(
     fields: impl Iterator<Item = &'a str>,
     types: &HashMap<ExprId, Type>,
     call_may_panic: CallMayPanic<'_>,
+    builtins: &crate::semantic::intrinsics::BuiltinCalls,
 ) -> ConstructorFlow<'a> {
     let fields: HashMap<_, _> = fields.enumerate().map(|(i, name)| (name, i)).collect();
     let own = fields.len();
@@ -154,7 +155,7 @@ pub(super) fn analyze<'a>(
         .iter()
         .any(|stmt| matches!(stmt, Stmt::SuperInit(_)))
         .then_some(own);
-    let mut graph = Graph::new(&fields, base, types, call_may_panic);
+    let mut graph = Graph::new(&fields, base, types, call_may_panic, builtins);
     let entry = graph.schedule(Input::Block(&body.stmts), EXIT, Flow::ROOT);
     graph.build();
     let solution = graph.solve(entry);
@@ -181,7 +182,15 @@ pub(super) fn uninitialized_fields<'a>(
     types: &HashMap<ExprId, Type>,
     call_may_panic: CallMayPanic<'_>,
 ) -> Vec<bool> {
-    analyze(body, fields, types, call_may_panic).missing
+    let mut builtins = crate::semantic::intrinsics::BuiltinCalls::default();
+    for event in crate::parser::iter::AstWalk::new(crate::parser::iter::AstEvent::Block(body)) {
+        if let crate::parser::iter::AstEvent::Expr(Expr::Call(call)) = event
+            && call.callee == "recover"
+        {
+            builtins.record_free(call.id, crate::semantic::intrinsics::FreeBuiltin::Recover);
+        }
+    }
+    analyze(body, fields, types, call_may_panic, &builtins).missing
 }
 
 /// A use of `self` checked against the state before its node.
@@ -248,6 +257,7 @@ struct Graph<'a, 'f> {
     width: usize,
     types: &'f HashMap<ExprId, Type>,
     call_may_panic: CallMayPanic<'f>,
+    builtins: &'f crate::semantic::intrinsics::BuiltinCalls,
 }
 
 impl<'a, 'f> Graph<'a, 'f> {
@@ -256,6 +266,7 @@ impl<'a, 'f> Graph<'a, 'f> {
         base: Option<usize>,
         types: &'f HashMap<ExprId, Type>,
         call_may_panic: CallMayPanic<'f>,
+        builtins: &'f crate::semantic::intrinsics::BuiltinCalls,
     ) -> Self {
         Self {
             nodes: vec![Node::default(), Node::default()],
@@ -265,6 +276,7 @@ impl<'a, 'f> Graph<'a, 'f> {
             width: fields.len() + usize::from(base.is_some()),
             types,
             call_may_panic,
+            builtins,
         }
     }
 
@@ -851,8 +863,8 @@ impl Graph<'_, '_> {
                         walk.skip_children();
                         continue;
                     }
-                    cleanup.recovers |=
-                        matches!(expr, Expr::Call(call) if call.callee == "recover");
+                    cleanup.recovers |= self.builtins.free(&expr.id())
+                        == Some(crate::semantic::intrinsics::FreeBuiltin::Recover);
                     cleanup.may_panic |=
                         self.types.get(&expr.id()) == Some(&Type::Never) || self.may_panic(expr);
                 }
