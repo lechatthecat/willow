@@ -28,6 +28,7 @@ pub struct NativeBridge {
 thread_local! {
     static CONVERSION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INTERFACE_NAME_VISITS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static ADAPTER_PARSE_COUNTS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 #[derive(Clone)]
@@ -1488,10 +1489,41 @@ impl RecordInterfaces {
                     native.adapter.insert_str(0, &self.helpers);
                     first = false;
                 }
+                // Validate the final text after helper insertion and method/close
+                // rewriting. Shared helpers are parsed only with the first adapter.
+                validate_adapter(&symbol.native.as_ref().unwrap().adapter, f.span)?;
             }
         }
         Ok(())
     }
+}
+
+fn validate_adapter(adapter: &str, source_span: Span) -> Result<(), Diagnostic> {
+    if adapter.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    ADAPTER_PARSE_COUNTS.with(|counts| {
+        let [calls, bytes] = counts.get();
+        counts.set([calls + 1, bytes + adapter.len()]);
+    });
+    syn::parse_file(adapter).map(|_| ()).map_err(|error| {
+        let location = error.span().start();
+        Diagnostic::new(
+            Severity::Error,
+            ErrorCode::E0102,
+            format!(
+                "rust_module_adapter: invalid generated Rust at {}:{}: {error}",
+                location.line,
+                location.column + 1,
+            ),
+        )
+        // Generated offsets do not refer to the user's source file.
+        .with_label(Label::primary(
+            source_span,
+            "Rust interface generating this adapter",
+        ))
+    })
 }
 
 fn record_roots(symbol: &RustBridgeSymbol) -> Vec<String> {
@@ -1568,6 +1600,9 @@ mod tests;
 
 #[cfg(test)]
 mod shadow_tests;
+
+#[cfg(test)]
+mod validation_tests;
 
 #[cfg(test)]
 mod interface_name_tests {
