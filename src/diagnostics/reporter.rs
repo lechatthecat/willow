@@ -147,15 +147,14 @@ fn render_file_labels(
             #[cfg(test)]
             LABEL_PROBES.with(|count| count.set(count.get() + 1));
             let col = label.span.col.saturating_sub(1);
-            // A declaration span can cover an entire method body. Only
-            // underline the portion on the displayed source line.
-            let remaining = map.line_text(line).len().saturating_sub(col);
-            let len = label
-                .span
-                .end
-                .saturating_sub(label.span.start)
-                .min(remaining)
-                .max(1);
+            // Spans use byte offsets; columns and marker counts use scalars.
+            // A declaration may span multiple lines: clip before counting so
+            // rendering never scans the rest of the body for each label.
+            let text = map.line_text(line);
+            let base = map.line_start(line);
+            let start = label.span.start.saturating_sub(base);
+            let end = label.span.end.saturating_sub(base).min(text.len());
+            let len = text.get(start..end).unwrap_or("").chars().count().max(1);
             let character = if label.kind == LabelKind::Primary {
                 '^'
             } else {

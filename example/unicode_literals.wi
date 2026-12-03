@@ -1,0 +1,10 @@
+// Identifiers use ASCII; Unicode text belongs in strings, chars and comments.
+// 変数 😀 é
+fn main() {
+    let text = "変数 😀 é";
+    let face: char = '😀';
+    /* 変数 /* 😀 */ é */ let answer = 42;
+    println(text);
+    println(face);
+    println(answer);
+}

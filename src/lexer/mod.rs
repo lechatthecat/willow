@@ -1,5 +1,8 @@
 pub mod token;
 
+#[cfg(test)]
+mod unicode_tests;
+
 use crate::diagnostics::{Diagnostic, ErrorCode, FileId, Label, Severity, Span};
 use crate::errors::LexError;
 use token::{Token, TokenKind};
@@ -260,25 +263,23 @@ impl<'a> Lexer<'a> {
             }
             b'0'..=b'9' => return self.lex_number().map(Some),
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(),
-            c => {
-                let err = self.err_invalid_char(c);
-                self.advance();
-                return Err(err);
-            }
+            _ => return Err(self.err_invalid_char()),
         };
         Ok(Some(kind))
     }
 
-    fn err_invalid_char(&self, c: u8) -> Diagnostic {
-        self.err_invalid_char_at(c, self.pos, self.line, self.col)
-    }
-
-    fn err_invalid_char_at(&self, c: u8, start: usize, line: usize, col: usize) -> Diagnostic {
-        let span = self.span_at(start, start + 1, line, col);
+    fn err_invalid_char(&mut self) -> Diagnostic {
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        // Token boundaries are UTF-8 boundaries. Recover by one scalar, keeping
+        // byte offsets for the span and scalar columns for the next token.
+        let ch = self.advance_char().expect("token starts at a character");
+        let span = self.span_at(start, self.pos, line, col);
         Diagnostic::new(
             Severity::Error,
             ErrorCode::E0050,
-            format!("invalid character `{}`", c as char),
+            format!("invalid character `{ch}`"),
         )
         .with_label(Label::primary(span, "invalid character"))
     }
@@ -799,7 +800,7 @@ impl<'a> Lexer<'a> {
                 && self.bytes[self.pos + 1] == b'/'
             {
                 while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
-                    self.pos += 1;
+                    self.advance_char();
                 }
             } else if self.pos + 1 < self.bytes.len()
                 && self.bytes[self.pos] == b'/'
@@ -844,7 +845,7 @@ impl<'a> Lexer<'a> {
                     return Ok(());
                 }
             } else {
-                self.advance();
+                self.advance_char();
             }
         }
         let span = self.span_at(start, start + 2, line, col);

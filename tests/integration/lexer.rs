@@ -1,6 +1,37 @@
 use super::support::*;
 
 #[test]
+fn lexer_diag_unicode_characters_e0050() {
+    let stderr = compile_error_stderr("fn main() {\n    let 変数 = 1; 😀e\u{301}$\n}\n");
+    assert_eq!(stderr.matches("error[E0050]").count(), 5, "{stderr}");
+    assert_eq!(stderr.matches("error[").count(), 5, "{stderr}");
+    for (glyph, col) in [
+        ('変', 9),
+        ('数', 10),
+        ('😀', 17),
+        ('\u{301}', 19),
+        ('$', 20),
+    ] {
+        assert!(
+            stderr.contains(&format!("invalid character `{glyph}`")),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&format!(":2:{col}\n")), "{stderr}");
+        assert!(
+            stderr.contains(&format!(" | {}^ invalid character\n", " ".repeat(col - 1))),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn lexer_unicode_literals_example_compiles_and_runs() {
+    let (output, ok) = compile_and_run(include_str!("../../example/unicode_literals.wi"));
+    assert!(ok, "Unicode literals should compile: {output}");
+    assert_eq!(output, "変数 😀 e\u{301}\n😀\n42\n");
+}
+
+#[test]
 fn lexer_diag_integer_overflow_e0052() {
     assert_compile_error_contains(
         r#"
