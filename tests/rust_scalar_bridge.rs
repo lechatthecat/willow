@@ -2547,13 +2547,14 @@ fn hold() {
     // Signal only once the cleanup is registered: a cancel requested
     // between `resource()` and the `defer` would rightly skip it.
     mark();
-    sleep(100000);
+    let gate = Channel<i64>::new(); gate.recv();
 }
 fn main() {
     let task = spawn hold();
     while !created() { yield(); }
     task.cancel();
     task.join_result();
+    println(task.is_cancelled());
     println(drops());
 }
 "#,
@@ -2570,7 +2571,7 @@ pub fn drops() -> i64 { DROPS.load(Ordering::SeqCst) }
 "#,
     );
     let output = f.successful(&["run", "--offline"]);
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\n1\n");
 }
 
 #[test]

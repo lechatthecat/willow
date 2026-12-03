@@ -982,7 +982,7 @@ fn main() {
 fn panic_recover_45_strict_cancelled_await_can_be_recovered() {
     let (out, ok) = compile_and_run(
         r#"
-fn waiting() -> i64 { sleep(10000); return 7; }
+fn waiting() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 7; }
 fn main() {
     let task = spawn waiting();
     task.cancel();
@@ -1003,7 +1003,7 @@ fn main() {
 fn panic_recover_46_task_result_cancellation_remains_an_err_not_a_panic() {
     let (out, ok) = compile_and_run(
         r#"
-fn waiting() -> i64 { sleep(10000); return 7; }
+fn waiting() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 7; }
 fn main() {
     let task = spawn waiting();
     task.cancel();
@@ -1028,7 +1028,7 @@ fn waiting(ready: Channel<i64>) {
         None => println("cancel-none")
     }
     ready.send(1);
-    sleep(10000);
+    let gate = Channel<i64>::new(); gate.recv();
 }
 fn main() {
     let ready = Channel<i64>::new();
@@ -1202,7 +1202,7 @@ fn work(ready: Channel<i64>) {
         panic("handled");
     }
     ready.send(1);
-    sleep(10000);
+    let gate = Channel<i64>::new(); gate.recv();
 }
 fn main() {
     let ready = Channel<i64>::new();

@@ -1,4 +1,4 @@
-// Finished task frames are reclaimed while a long-running `async main` is
+// Finished task frames are reclaimed while a long-running main task is
 // still running. Each phase finishes thousands of tasks; after
 // a collection the live heap stays near zero instead of growing with every
 // task the program ever completed.
@@ -12,8 +12,31 @@ fn label(i: i64) -> String {
 }
 
 fn parked() -> i64 {
-    sleep(100000);
+    let gate = Channel<i64>::new();
+    gate.recv();
     return 0;
+}
+
+fn detached(i: i64, done: AtomicI64) -> i64 {
+    done.add(1);
+    return i;
+}
+
+fn cancelled_detached(ready: Channel<i64>, done: AtomicI64) {
+    defer { done.add(1); }
+    ready.send(1);
+    let gate = Channel<i64>::new();
+    gate.recv();
+}
+
+fn wait_completed(done: AtomicI64, target: i64) {
+    let deadline = time::now_ns() + 30000000000;
+    while done.load() < target {
+        if time::now_ns() >= deadline {
+            panic("detached tasks did not finish");
+        }
+        yield();
+    }
 }
 
 fn relay(ch: Channel<i64>, i: i64) {
@@ -25,52 +48,53 @@ fn bounded() -> bool {
     return gc_allocated_bytes() < 200000;
 }
 
-// Unawaited tasks stay live until a worker runs them, which a loaded host can
-// delay arbitrarily. Poll for reclamation with a cap so a leak still fails.
+// Completion publication and collector retirement may finish after a body's
+// last signal. Observe the heap bound directly; the deadline only detects a leak.
 fn settles() -> bool {
-    let mut n = 0;
-    while n < 1000 {
-        if bounded() {
-            return true;
+    let deadline = time::now_ns() + 30000000000;
+    while !bounded() {
+        if time::now_ns() >= deadline {
+            panic("completed task frames were not reclaimed");
         }
-        sleep(10);
-        n = n + 1;
+        yield();
     }
-    return false;
+    return true;
 }
 
 fn main() {
     let rounds = 20000;
 
-    // Awaited tasks with scalar results.
+    // Joined tasks with scalar results.
     let mut sum = 0;
     let mut i = 0;
     while i < rounds {
-        sum = sum + make(i);
+        sum = sum + (spawn make(i)).join();
         i = i + 1;
     }
     println(sum);
     println(bounded());
 
-    // Awaited tasks with heap results.
+    // Joined tasks with heap results.
     let mut chars = 0;
     i = 0;
     while i < rounds {
-        chars = chars + (label(i)).len();
+        chars = chars + (spawn label(i)).join().len();
         i = i + 1;
     }
     println(chars);
     println(bounded());
 
     // Fire-and-forget tasks nobody awaits.
+    let done = AtomicI64::new(0);
     i = 0;
     while i < rounds {
-        spawn make(i);
+        spawn detached(i, done);
         if i % 1000 == 0 {
             yield();
         }
         i = i + 1;
     }
+    wait_completed(done, rounds);
     println(settles());
 
     // Cancelled tasks.
@@ -78,8 +102,26 @@ fn main() {
     while i < rounds / 10 {
         let t = spawn parked();
         t.cancel();
+        match t.join_result() {
+            Ok(_) => panic("parked task completed without cancellation"),
+            Err(Cancelled) => {}
+        }
         i = i + 1;
     }
+
+    // Also discard cancelled handles without joining. The ready signal proves
+    // cleanup registration; its counter proves all cancelled bodies ran cleanup.
+    let cancelled = AtomicI64::new(0);
+    let ready = Channel<i64>::new();
+    i = 0;
+    while i < rounds / 10 {
+        let t = spawn cancelled_detached(ready, cancelled);
+        ready.recv();
+        t.cancel();
+        if !t.is_cancelled() { panic("cancellation was not requested"); }
+        i = i + 1;
+    }
+    wait_completed(cancelled, rounds / 10);
     println(settles());
 
     // Tasks finished through a TaskScope and tasks talking over channels.

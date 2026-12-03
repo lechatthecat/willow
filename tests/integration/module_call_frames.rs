@@ -907,7 +907,7 @@ fn panic_frames_original_method_overflow_pairs_names_and_locations() {
 
 #[test]
 fn panic_frames_cancel_cleanup_explicit_panic_debug_and_release() {
-    let worker = "pub fn waiting(ready: AtomicBool) {\n    defer println(42);\n    defer panic(\"cancel-unhandled\");\n    ready.store(true);\n    sleep(10000);\n}\n";
+    let worker = "pub fn waiting(ready: AtomicBool) {\n    defer println(42);\n    defer panic(\"cancel-unhandled\");\n    ready.store(true);\n    let gate = Channel<i64>::new(); gate.recv();\n}\n";
     assert_cancel_cleanup_frames(
         worker,
         "spawn worker::waiting(ready)",
@@ -919,7 +919,7 @@ fn panic_frames_cancel_cleanup_explicit_panic_debug_and_release() {
 
 #[test]
 fn panic_frames_cancel_cleanup_method_runtime_fault_debug_and_release() {
-    let worker = "import std::collections::Array;\npub class Worker {\n    pub fn waiting(self, ready: AtomicBool) {\n        let xs: Array<i64> = [1];\n        defer {\n            println(xs[2]);\n        }\n        ready.store(true);\n        sleep(10000);\n    }\n}\n";
+    let worker = "import std::collections::Array;\npub class Worker {\n    pub fn waiting(self, ready: AtomicBool) {\n        let xs: Array<i64> = [1];\n        defer {\n            println(xs[2]);\n        }\n        ready.store(true);\n        let gate = Channel<i64>::new(); gate.recv();\n    }\n}\n";
     assert_cancel_cleanup_frames(
         worker,
         "spawn new worker::Worker().waiting(ready)",
@@ -1090,14 +1090,14 @@ fn source_runtime_names_generic_async() {
 #[test]
 fn source_runtime_names_generic_cancellation() {
     assert_cancel_cleanup_frames(
-        "pub fn waiting<T>(ready: AtomicBool) {\n    defer panic(\"cancel-named\");\n    ready.store(true);\n    sleep(10000);\n}\n",
+        "pub fn waiting<T>(ready: AtomicBool) {\n    defer panic(\"cancel-named\");\n    ready.store(true);\n    let gate = Channel<i64>::new(); gate.recv();\n}\n",
         "spawn worker::waiting<i64>(ready)",
         "waiting<i64>",
         "cancel-named",
         2,
     );
     assert_cancel_cleanup_frames(
-        "pub class Worker<T> {\n    pub fn waiting(self, ready: AtomicBool) {\n        defer panic(\"cancel-named\");\n        ready.store(true);\n        sleep(10000);\n    }\n}\n",
+        "pub class Worker<T> {\n    pub fn waiting(self, ready: AtomicBool) {\n        defer panic(\"cancel-named\");\n        ready.store(true);\n        let gate = Channel<i64>::new(); gate.recv();\n    }\n}\n",
         "spawn new worker::Worker<i64>().waiting(ready)",
         "worker::Worker<i64>::waiting",
         "cancel-named",

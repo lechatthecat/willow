@@ -2562,6 +2562,26 @@ fn test_parse_cascade_recovery_example() {
 }
 
 #[test]
+fn test_task_completion_regression_examples() {
+    for path in [
+        "tests/regressions/async_frame_reclaim.wi",
+        "tests/regressions/intrinsic_methods.wi",
+    ] {
+        let expected = runnable_example_cases()
+            .iter()
+            .find(|(entry, _)| *entry == path)
+            .unwrap()
+            .1;
+        let source = fs::read_to_string(path).unwrap();
+        for workers in ["1", "4"] {
+            let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_WORKERS", workers)]);
+            assert!(ok, "{path}, workers={workers}: {out}");
+            assert_eq!(out, expected, "{path}, workers={workers}");
+        }
+    }
+}
+
+#[test]
 fn test_interface_marker_contract_example() {
     let (out, ok) = compile_file_and_run("example/interface_marker_contract.wi");
     assert!(ok, "{out}");

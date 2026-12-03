@@ -9,18 +9,10 @@ use super::*;
 fn trap_contract_all_aborts_have_panic_messages() {
     let scenarios: &[(&str, &str)] = &[
         (
-            // The sleep must outlast ANY stall the spawner can suffer between
-            // the spawn and the `cancel()`. The task is published to the shared
-            // run queues and polled by a peer worker immediately, so with a
-            // short sleep it can reach `return 1` before `h.cancel()` lands and
-            // the await then succeeds instead of aborting — a load-sensitive
-            // flake that only showed up when the whole suite ran in parallel. An hour is not a
-            // wait: `cancel()` re-queues the
-            // task and the await aborts in milliseconds. If cancellation ever
-            // stops landing, the scenario parks instead of finishing, which is
-            // why every row below runs under a hard deadline.
+            // The child cannot finish normally before cancellation: its private
+            // channel has no sender. The row deadline only guards a broken cancel.
             "await of a cancelled task",
-            "fn t() -> i64 { sleep(3600000); return 1; } fn main() { let h = spawn t(); h.cancel(); println(h.join()); }",
+            "fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; } fn main() { let h = spawn t(); h.cancel(); println(h.join()); }",
         ),
         (
             "int division by zero",

@@ -609,7 +609,7 @@ fn main() {
 fn prr_25_cancelled_await_fault_records_a_source_location() {
     let source = r#"
 fn slow() -> i64 {
-    sleep(600000);
+    let gate = Channel<i64>::new(); gate.recv();
     return 1;
 }
 

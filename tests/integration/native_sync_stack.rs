@@ -244,7 +244,7 @@ fn prepared_method_frame_does_not_leak_from_suspended_task() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
 class Sink { pub init(self) {} pub fn waiting_method(self, value: i64) -> i64 { return value; } }
-fn slow(ready: AtomicBool) -> i64 { ready.store(true); sleep(10000); return 1; }
+fn slow(ready: AtomicBool) -> i64 { ready.store(true); let gate = Channel<i64>::new(); gate.recv(); return 1; }
 fn parked(ready: AtomicBool) { let sink = new Sink(); println(sink.waiting_method(slow(ready))); }
 fn unrelated_failure() { panic("separate-task"); }
 fn main() { let ready = AtomicBool::new(false); let _task = spawn parked(ready); while !ready.load() { yield(); } unrelated_failure(); }

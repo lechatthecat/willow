@@ -227,11 +227,12 @@ fn cleanup_cfg_async_emission_orders() {
         "fn c() { println(5); }\nfn inner() -> i64 { sleep(1); return 4; }\nfn w() -> i64 { defer c(); return inner(); }\nfn main() { println(w()); }",
         "5\n4\n",
     );
-    // adfr_05_cancel_only_registered_sites
+    // adfr_05_cancel_only_registered_sites: the gate cannot complete normally,
+    // so cancellation cannot race a timer and register the second defer.
     check_orders(
         "adfr_05_cancel_only_registered_sites",
-        "fn c(n: i64) { println(n); }\nfn w(ready: AtomicBool) { defer c(10); ready.store(true); sleep(5000); defer c(20); sleep(1); }\nfn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(0); }",
-        "10\n0\n",
+        "fn c(n: i64) { println(n); }\nfn w(ready: AtomicBool) { defer c(10); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); defer c(20); yield(); }\nfn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); println(0); }",
+        "10\ntrue\n0\n",
     );
     // adfr_06_cancel_before_registration
     check_orders(
@@ -239,11 +240,12 @@ fn cleanup_cfg_async_emission_orders() {
         "fn c() { println(99); }\nfn w(ready: AtomicBool, proceed: AtomicBool) { ready.store(true); while !proceed.load() { yield(); } defer c(); }\nfn main() { let ready = AtomicBool::new(false); let proceed = AtomicBool::new(false); let h = spawn w(ready, proceed); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(0); }",
         "0\n",
     );
-    // adfr_11_string_operand_gc_stress_cancel
+    // adfr_11_string_operand_gc_stress_cancel: explicitly observe cancellation,
+    // since normal completion would print the same captured cleanup operand.
     check_orders(
         "adfr_11_string_operand_gc_stress_cancel",
-        "fn c(s: String) { println(s); }\nfn w(ready: AtomicBool) { let name = \"a\" + \"b\"; defer c(name + \"!\"); ready.store(true); sleep(5000); }\nfn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(\"end\"); }",
-        "ab!\nend\n",
+        "fn c(s: String) { println(s); }\nfn w(ready: AtomicBool) { let name = \"a\" + \"b\"; defer c(name + \"!\"); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }\nfn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); println(\"end\"); }",
+        "ab!\ntrue\nend\n",
     );
     // adfr_30_return_unwinds_nested_scopes
     check_orders(

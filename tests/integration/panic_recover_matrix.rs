@@ -169,7 +169,7 @@ fn receive(channel: Channel<i64>) { println(channel.recv()); }
 fn waiting(ready: Channel<i64>, channel: Channel<i64>) {
     defer receive(channel);
     ready.send(1);
-    sleep(10000);
+    let gate = Channel<i64>::new(); gate.recv();
 }
 fn main() {
     let ready = Channel<i64>::new();
@@ -259,7 +259,7 @@ fn main() {
 fn prm_regression_010_cancelled_await_panic_has_source_location() {
     assert_runtime_fault_has_source_location(
         r#"
-fn waiting() -> i64 { sleep(10000); return 1; }
+fn waiting() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }
 fn main() {
     let task = spawn waiting();
     task.cancel();
@@ -622,7 +622,7 @@ fn main() {
 fn prm_matrix_141_150_strict_cancelled_await_recovery() {
     let mut source = r#"
 fn long_wait() -> i64 {
-    sleep(10000);
+    let gate = Channel<i64>::new(); gate.recv();
     return 99;
 }
 
@@ -655,7 +655,7 @@ if true {{
 fn prm_matrix_151_160_cancellation_aware_task_results() {
     let mut source = r#"
 fn long_result() -> i64 {
-    sleep(10000);
+    let gate = Channel<i64>::new(); gate.recv();
     return 99;
 }
 
@@ -754,7 +754,7 @@ fn cancel_panic(tag: i64, ready: Channel<i64>) {
     }
     defer panic("cleanup-" + tag.to_string());
     ready.send(tag);
-    sleep(10000);
+    let gate = Channel<i64>::new(); gate.recv();
 }
 
 fn run_case(tag: i64) {
@@ -762,7 +762,7 @@ fn run_case(tag: i64) {
     let task = spawn cancel_panic(tag, ready);
     ready.recv();
     task.cancel();
-    match task.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    match task.join_result() { Ok(_) => panic("cleanup task completed without cancellation"), Err(Cancelled) => {} }
 }
 
 fn main() {

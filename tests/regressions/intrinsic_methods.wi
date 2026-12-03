@@ -109,7 +109,7 @@ fn produce(ch: Channel<i64>) -> i64 {
 }
 
 fn slow() -> i64 {
-    sleep(10000);
+    let gate = Channel<i64>::new(); gate.recv();
     return 1;
 }
 
