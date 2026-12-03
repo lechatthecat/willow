@@ -4,6 +4,7 @@ use crate::diagnostics::Span;
 pub(crate) fn placeholder_expr() -> Expr {
     Expr::Integer(0, Span::dummy(), ExprId::placeholder())
 }
+#[derive(Clone, Copy)]
 pub(crate) enum NodeRef<'a> {
     Expr(&'a Expr),
     Stmt(&'a Stmt),
@@ -637,7 +638,7 @@ thread_local! {
     pub(crate) static CLONED_EXPR_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 impl Expr {
-    fn shallow_clone(&self) -> Self {
+    pub(super) fn shallow_clone(&self) -> Self {
         #[cfg(test)]
         CLONED_EXPR_NODES.with(|count| count.set(count.get() + 1));
         match self {
@@ -678,7 +679,7 @@ impl Clone for Expr {
     }
 }
 impl Stmt {
-    fn shallow_clone(&self) -> Self {
+    pub(super) fn shallow_clone(&self) -> Self {
         match self {
             Self::Let(v) => Self::Let(v.clone_shell()),
             Self::Assign(v) => Self::Assign(v.clone_shell()),

@@ -2,7 +2,7 @@
 //! Parent records precede their children; restoration consumes child records
 //! in reverse order without recursive deserialization or unbounded Rust frames.
 use super::ast::*;
-use super::ownership::{NodeMut, NodeOwned};
+use super::ownership::{NodeMut, NodeOwned, NodeRef};
 use crate::diagnostics::Span;
 use serde::{Deserialize, Serialize};
 
@@ -138,6 +138,88 @@ struct Record {
 struct FlatSyntax {
     nodes: Vec<Record>,
 }
+
+// Keep the wire schema, but borrow the breadth-first traversal instead of
+// cloning a complete tree and then detaching all of its edges. Only the current
+// non-leaf shell is copied; leaves (including strings) serialize by reference.
+#[derive(Serialize)]
+#[serde(rename = "FlatSyntax")]
+struct FlatSyntaxRef<'a> {
+    nodes: SyntaxNodes<'a>,
+}
+struct SyntaxNodes<'a>(Vec<NodeRef<'a>>);
+
+#[derive(Serialize)]
+#[serde(rename = "Shell")]
+enum ShellRef<'a> {
+    Expr(#[serde(serialize_with = "ExprWire::serialize")] &'a Expr),
+    Stmt(#[serde(serialize_with = "StmtWire::serialize")] &'a Stmt),
+}
+#[derive(Serialize)]
+#[serde(rename = "Record")]
+struct RecordRef<'a> {
+    shell: ShellRef<'a>,
+    children: &'a [usize],
+}
+
+impl<'a> FlatSyntaxRef<'a> {
+    fn new(root: NodeRef<'a>) -> Self {
+        let mut nodes = vec![root];
+        let mut index = 0;
+        while index < nodes.len() {
+            nodes[index].for_each_child(|child| nodes.push(child));
+            index += 1;
+        }
+        Self {
+            nodes: SyntaxNodes(nodes),
+        }
+    }
+}
+
+impl Serialize for SyntaxNodes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
+        let mut next_child = 1;
+        let mut children = Vec::new();
+        let mut statements = Vec::new();
+        for &node in &self.0 {
+            #[cfg(test)]
+            if matches!(node, NodeRef::Expr(_)) {
+                SERIALIZED_EXPR_NODES.with(|count| count.set(count.get() + 1));
+            }
+            children.clear();
+            statements.clear();
+            node.for_each_child(|child| {
+                match child {
+                    NodeRef::Expr(_) => children.push(next_child),
+                    NodeRef::Stmt(_) => statements.push(next_child),
+                }
+                next_child += 1;
+            });
+            children.extend_from_slice(&statements);
+            let expr_shell;
+            let stmt_shell;
+            let shell = match node {
+                NodeRef::Expr(expr) if children.is_empty() => ShellRef::Expr(expr),
+                NodeRef::Stmt(stmt) if children.is_empty() => ShellRef::Stmt(stmt),
+                NodeRef::Expr(expr) => {
+                    expr_shell = expr.shallow_clone();
+                    ShellRef::Expr(&expr_shell)
+                }
+                NodeRef::Stmt(stmt) => {
+                    stmt_shell = stmt.shallow_clone();
+                    ShellRef::Stmt(&stmt_shell)
+                }
+            };
+            sequence.serialize_element(&RecordRef {
+                shell,
+                children: &children,
+            })?;
+        }
+        sequence.end()
+    }
+}
 // The established wire order groups expression edges before statement edges,
 // even when fields interleave them (select cases and match arms).
 fn child_counts(node: NodeMut<'_>) -> (usize, usize) {
@@ -150,6 +232,7 @@ fn child_counts(node: NodeMut<'_>) -> (usize, usize) {
 }
 
 impl FlatSyntax {
+    #[cfg(test)]
     fn new(root: NodeOwned) -> Self {
         let mut pending = std::collections::VecDeque::from([root]);
         let mut nodes = Vec::new();
@@ -234,7 +317,7 @@ impl FlatSyntax {
 
 impl Serialize for Expr {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        FlatSyntax::new(NodeOwned::Expr(self.clone())).serialize(serializer)
+        FlatSyntaxRef::new(NodeRef::Expr(self)).serialize(serializer)
     }
 }
 impl<'de> Deserialize<'de> for Expr {
@@ -250,7 +333,7 @@ impl<'de> Deserialize<'de> for Expr {
 }
 impl Serialize for Stmt {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        FlatSyntax::new(NodeOwned::Stmt(Box::new(self.clone()))).serialize(serializer)
+        FlatSyntaxRef::new(NodeRef::Stmt(self)).serialize(serializer)
     }
 }
 impl<'de> Deserialize<'de> for Stmt {
@@ -264,6 +347,9 @@ impl<'de> Deserialize<'de> for Stmt {
         }
     }
 }
+
+#[cfg(test)]
+mod borrowed_tests;
 
 #[cfg(test)]
 mod tests {
