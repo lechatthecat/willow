@@ -38,6 +38,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn purity_undetermined_comes_from_selected_evidence() {
+        for (name, source, undetermined) in [
+            (
+                "known reference write",
+                "@pure fn f(x:&mut i64) { x=1; }",
+                false,
+            ),
+            (
+                "known UNKNOWN name",
+                "@pure fn UNKNOWN(x:&mut i64) { x=1; }",
+                false,
+            ),
+            (
+                "indirect",
+                "@pure fn f(g:fn()->i64)->i64 { return g(); }",
+                true,
+            ),
+            (
+                "allocation",
+                "class C {pub x:i64;} @pure fn f() { let c=new C(1); }",
+                true,
+            ),
+            ("closure", "@pure fn f(x:i64) { let g=|| x; }", true),
+            (
+                "string",
+                "@pure fn f(a:String,b:String)->String { return a+b; }",
+                true,
+            ),
+            (
+                "transitive known",
+                "class C {pub static mut x:i64=0;} @pure fn f() { g(); } fn g() { C::x=1; }",
+                false,
+            ),
+            (
+                "transitive unknown",
+                "@pure fn f(x:i64) { g(x); } fn g(x:i64) { let h=|| x; }",
+                true,
+            ),
+            (
+                "mixed known witness",
+                "@pure fn f(x:&mut i64,g:fn()->i64) { x=g(); }",
+                false,
+            ),
+            (
+                "external write",
+                "class C {pub x:i64;} @pure fn f(c:C) { c.x=1; }",
+                false,
+            ),
+        ] {
+            for source in [source.to_owned(), source.replace("@pure", "@effects(pure)")] {
+                let diagnostics = check_source(&format!("{source} fn main() {{}}"));
+                let errors: Vec<_> = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .collect();
+                assert_eq!(errors.len(), 1, "{name}: {errors:?}");
+                assert_eq!(errors[0].code, ErrorCode::E2620, "{name}: {errors:?}");
+                assert_eq!(errors[0].undetermined, undetermined, "{name}: {errors:?}");
+            }
+        }
+    }
+
+    #[test]
     fn purity_acceptance_perspectives() {
         let cases = [
             (
@@ -987,6 +1050,7 @@ impl TypeChecker {
                         ErrorCode::E2620,
                         format!("@pure cannot be proven for `{id}`: UNKNOWN body"),
                     )
+                    .with_undetermined(true)
                     .with_label(Label::primary(contract.span, "purity declared here")),
                 );
                 continue;
@@ -1005,6 +1069,7 @@ impl TypeChecker {
                     PuritySummary::BITS[i].name()
                 ),
             )
+            .with_undetermined(PuritySummary::BITS[i] == PuritySummary::UNKNOWN)
             .with_label(Label::primary(contract.span, "purity declared here"));
             let mut current = *id;
             let mut path = vec![id.to_string()];

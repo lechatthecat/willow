@@ -22,6 +22,9 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub code: ErrorCode,
     pub message: String,
+    /// The reported property could not be determined, rather than disproven.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undetermined: bool,
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
     pub helps: Vec<String>,
@@ -34,6 +37,7 @@ impl Diagnostic {
             severity,
             code,
             message: message.into(),
+            undetermined: false,
             labels: Vec::new(),
             notes: Vec::new(),
             helps: Vec::new(),
@@ -48,6 +52,11 @@ impl Diagnostic {
         let mut d = Self::new(Severity::Error, ErrorCode::E0001, msg.clone());
         d.labels.push(Label::primary(span, ""));
         d
+    }
+
+    pub fn with_undetermined(mut self, undetermined: bool) -> Self {
+        self.undetermined = undetermined;
+        self
     }
 
     pub fn with_label(mut self, label: Label) -> Self {
@@ -277,7 +286,7 @@ mod generic_diagnostic_tests {
 
     #[test]
     fn generic_diagnostic_identity_preserves_distinct_payloads() {
-        for perspective in 0..13 {
+        for perspective in 0..14 {
             let first = error();
             let mut second = first.clone();
             match perspective {
@@ -302,6 +311,7 @@ mod generic_diagnostic_tests {
                     second.labels.clear();
                 }
                 12 => second.labels[0].span = Span::dummy(),
+                13 => second.undetermined = true,
                 _ => unreachable!(),
             }
             let mut seen = SourceDiagnosticSet::default();
@@ -392,5 +402,28 @@ mod generic_diagnostic_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod undetermined_tests {
+    use super::*;
+
+    #[test]
+    fn undetermined_round_trip_and_legacy_default() {
+        let known = Diagnostic::new(Severity::Error, ErrorCode::E2620, "UNKNOWN is a name");
+        assert!(!known.undetermined);
+        let legacy = serde_json::to_value(&known).unwrap();
+        assert!(legacy.get("undetermined").is_none());
+        assert_eq!(serde_json::from_value::<Diagnostic>(legacy).unwrap(), known);
+        let unknown = known.clone().with_undetermined(true);
+        let encoded = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(encoded["undetermined"], true);
+        assert_eq!(
+            serde_json::from_value::<Diagnostic>(encoded).unwrap(),
+            unknown
+        );
+        assert!(unknown.with_source_names(&Default::default()).undetermined);
+        assert!(!unknown.with_undetermined(false).undetermined);
     }
 }

@@ -125,6 +125,16 @@ pub struct Snapshot {
     pub canonical_bytes: usize,
     data_digest: Option<String>,
 }
+// Proven contract violations are comparison evidence, not invalid input.
+fn is_input_error(diagnostic: &Diagnostic) -> bool {
+    diagnostic.severity == Severity::Error
+        && (diagnostic.code != ErrorCode::E2620 || diagnostic.undetermined)
+        && !matches!(
+            diagnostic.code,
+            ErrorCode::E2630 | ErrorCode::E2631 | ErrorCode::E2632
+        )
+}
+
 pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> Snapshot {
     let symbols = crate::semantic::ids::SymbolInterner::new();
     let _symbols = symbols.enter();
@@ -159,14 +169,7 @@ pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> S
     let mut errors: Vec<_> = checker
         .errors
         .iter()
-        .filter(|d| {
-            d.severity == Severity::Error
-                && (d.code != ErrorCode::E2620 || d.message.contains("UNKNOWN"))
-                && !matches!(
-                    d.code,
-                    ErrorCode::E2630 | ErrorCode::E2631 | ErrorCode::E2632
-                )
-        })
+        .filter(|d| is_input_error(d))
         .map(|d| d.message.clone())
         .collect();
     if program

@@ -397,6 +397,7 @@ fn semantic_verify_diagnostic_sort_and_e2604() {
     let a = synthetic(1);
     let mut b = a.clone();
     b.diagnostics.push(DiagnosticFact {
+        undetermined: false,
         code: "E2604".into(),
         severity: "error".into(),
         message: "lock".into(),

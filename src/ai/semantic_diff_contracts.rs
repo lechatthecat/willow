@@ -285,13 +285,7 @@ pub fn verify(options: &Options, policy: &Policy) -> Result<Report> {
                 == Some(hash_serialized(&without_lock(&target))?.as_str()),
         "effect and contract snapshots differ"
     );
-    let mut uncertainty = report.summary.uncertainty.clone();
-    uncertainty.retain(|reason| {
-        !(reason.starts_with("base: E2630:")
-            || reason.starts_with("target: E2630:")
-            || ((reason.starts_with("base: E2620:") || reason.starts_with("target: E2620:"))
-                && !reason.contains("UNKNOWN")))
-    });
+    let mut uncertainty = report.summary.contract_uncertainty();
     uncertainty.extend(compared.uncertainty);
     let mut approved = false;
     let mut changed = true;
@@ -372,6 +366,7 @@ pub fn verify(options: &Options, policy: &Policy) -> Result<Report> {
     summary.contract_violations = Some(violations);
     summary.policy_violations = Some(policy_violations);
     summary.uncertainty = uncertainty;
+    summary.contract_diagnostic_positions.clear();
     Ok(SemanticDiff {
         display_names: report.display_names,
         schema: "willow.semantic-diff.v4",

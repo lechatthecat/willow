@@ -2855,3 +2855,124 @@ fn function_flow_memberwise_layout_edits_match_cold_analysis() {
         assert!(!expected.changes.is_empty());
     }
 }
+
+#[test]
+fn semantic_diff_undetermined_classification_survives_rewording() {
+    let (mut a, mut b) = captures("fn main() {}", "fn main() {}");
+    for message in [
+        "UNKNOWN",
+        "proof unavailable",
+        "base: E2630: misleading prose",
+        "",
+    ] {
+        for (code, undetermined, retained) in [
+            ("E2620", false, false),
+            ("E2620", true, true),
+            ("E2630", false, false),
+            ("E2631", true, true),
+            ("E2632", true, true),
+            ("E0201", false, true),
+        ] {
+            let fact = DiagnosticFact {
+                code: code.into(),
+                severity: "error".into(),
+                message: message.into(),
+                undetermined,
+                locations: vec![],
+            };
+            a.baseline.diagnostics = vec![fact.clone()];
+            b.baseline.diagnostics = vec![fact];
+            let mut summary = ReportSummary::default();
+            // Equal prose from a non-diagnostic source must never be removed.
+            let opaque = format!("base: {code}: {message}");
+            summary.uncertainty.push(opaque.clone());
+            summary.contract_diagnostic_positions =
+                append_diagnostic_uncertainty(&mut summary.uncertainty, &a.baseline, &b.baseline);
+            summary.uncertainty.push("snapshot changed".into());
+            let filtered = summary.contract_uncertainty();
+            assert_eq!(
+                filtered.len(),
+                2 + 2 * usize::from(retained),
+                "{code}: {message}"
+            );
+            assert_eq!(filtered[0], opaque);
+            assert_eq!(filtered.last().unwrap(), "snapshot changed");
+            assert_eq!(summary.uncertainty.len(), 4);
+            assert!(
+                wire(&summary)
+                    .get("contract_diagnostic_positions")
+                    .is_none()
+            );
+        }
+    }
+    for (code, severity) in [("E2610", "error"), ("E2620", "warning")] {
+        a.baseline.diagnostics = vec![DiagnosticFact {
+            code: code.into(),
+            severity: severity.into(),
+            message: "UNKNOWN".into(),
+            undetermined: true,
+            locations: vec![],
+        }];
+        b.baseline.diagnostics.clear();
+        let mut uncertainty = vec![];
+        assert!(
+            append_diagnostic_uncertainty(&mut uncertainty, &a.baseline, &b.baseline).is_empty()
+        );
+        assert!(uncertainty.is_empty());
+    }
+}
+
+#[test]
+fn semantic_diff_undetermined_projection_and_scaling() {
+    let (mut a, mut b) = captures(
+        "@pure fn f(g:fn()->i64)->i64 {return g();} fn main() {}",
+        "@pure fn UNKNOWN(x:&mut i64) {x=1;} fn main() {}",
+    );
+    let unknown = a
+        .baseline
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E2620")
+        .unwrap()
+        .clone();
+    let known = b
+        .baseline
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E2620")
+        .unwrap()
+        .clone();
+    assert!(unknown.undetermined);
+    assert!(!known.undetermined);
+    for fact in [&known, &unknown] {
+        assert_eq!(
+            &serde_json::from_value::<DiagnosticFact>(wire(fact)).unwrap(),
+            fact
+        );
+    }
+    let mut legacy = wire(&unknown);
+    legacy.as_object_mut().unwrap().remove("undetermined");
+    assert!(
+        !serde_json::from_value::<DiagnosticFact>(legacy)
+            .unwrap()
+            .undetermined
+    );
+    for count in [1, 16, 256] {
+        a.baseline.diagnostics = vec![known.clone(); count];
+        b.baseline.diagnostics = vec![unknown.clone(); count];
+        let mut summary = ReportSummary::default();
+        summary.contract_diagnostic_positions =
+            append_diagnostic_uncertainty(&mut summary.uncertainty, &a.baseline, &b.baseline);
+        assert_eq!(summary.uncertainty.len(), count * 2);
+        assert_eq!(
+            summary.contract_diagnostic_positions,
+            (0..count).collect::<Vec<_>>()
+        );
+        assert_eq!(summary.contract_uncertainty().len(), count);
+        eprintln!(
+            "diagnostics={} classified={} retained={count}",
+            count * 2,
+            count
+        );
+    }
+}

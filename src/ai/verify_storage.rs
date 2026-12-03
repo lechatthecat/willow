@@ -495,6 +495,7 @@ mod tests {
                 vec![]
             } else {
                 vec![DiagnosticFact {
+                    undetermined: false,
                     code: "E0201".into(),
                     severity: "error".into(),
                     message: "no method `join` on type `i64`".into(),

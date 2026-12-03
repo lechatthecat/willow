@@ -694,3 +694,46 @@ fn modular_contract_constants_keep_module_identity_and_dependencies() {
         "{changed:?}"
     );
 }
+
+#[test]
+fn contract_policy_undetermined_known_name_and_unknown_call() {
+    let (dir, o, p) = fixture();
+    for (source, exit) in [
+        ("@pure fn UNKNOWN(x:&mut i64) { x=1; } fn main() {}", 1),
+        (
+            "@pure fn f(g:fn()->i64)->i64 { return g(); } fn main() {}",
+            3,
+        ),
+    ] {
+        fs::write(dir.0.join("main.wi"), source).unwrap();
+        let report = verify(&o, &p).unwrap();
+        assert_eq!(report.exit_code(), exit, "{report:?}");
+        let unknown = report
+            .summary
+            .semantic
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .target
+            .iter()
+            .find(|d| d.code == "E2620")
+            .unwrap()
+            .undetermined;
+        assert_eq!(unknown, exit == 3);
+        assert!(
+            !report
+                .summary
+                .effects
+                .as_ref()
+                .unwrap()
+                .summary
+                .uncertainty
+                .is_empty()
+        );
+        assert_eq!(
+            report.summary.semantic.uncertainty.is_empty(),
+            exit == 1,
+            "{report:?}"
+        );
+    }
+}

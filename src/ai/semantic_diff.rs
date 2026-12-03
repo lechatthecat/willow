@@ -170,6 +170,10 @@ pub struct ReportSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_violations: Option<usize>,
     pub uncertainty: Vec<String>,
+    /// Sorted positions classified from diagnostic facts before rendering.
+    /// Uncertainty is append-only until the contract policy consumes this list.
+    #[serde(skip)]
+    contract_diagnostic_positions: Vec<usize>,
 }
 pub trait SummaryCounts {
     fn contract_violations(&self) -> usize;
@@ -935,16 +939,46 @@ fn comparison_causes(
     Ok(causes)
 }
 
-fn append_diagnostic_uncertainty(uncertainty: &mut Vec<String>, old: &Baseline, new: &Baseline) {
+fn append_diagnostic_uncertainty(
+    uncertainty: &mut Vec<String>,
+    old: &Baseline,
+    new: &Baseline,
+) -> Vec<usize> {
+    let mut contract_diagnostic_positions = Vec::new();
     for (side, baseline) in [("base", old), ("target", new)] {
         for diagnostic in &baseline.diagnostics {
             if diagnostic.severity == "error" && diagnostic.code != "E2610" {
+                if diagnostic.code == "E2630"
+                    || (diagnostic.code == "E2620" && !diagnostic.undetermined)
+                {
+                    contract_diagnostic_positions.push(uncertainty.len());
+                }
                 uncertainty.push(format!(
                     "{side}: {}: {}",
                     diagnostic.code, diagnostic.message
                 ));
             }
         }
+    }
+    contract_diagnostic_positions
+}
+
+impl ReportSummary {
+    fn contract_uncertainty(&self) -> Vec<String> {
+        let mut resolved = self.contract_diagnostic_positions.iter().peekable();
+        self.uncertainty
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                if resolved.peek() == Some(&index) {
+                    resolved.next();
+                    false
+                } else {
+                    true
+                }
+            })
+            .map(|(_, reason)| reason.clone())
+            .collect()
     }
 }
 
@@ -1116,7 +1150,7 @@ fn compare_keys(
         .chain(&new.diagnostics)
         .filter(|d| d.code == "E2610")
         .count();
-    append_diagnostic_uncertainty(&mut uncertainty, old, new);
+    let contract_diagnostic_positions = append_diagnostic_uncertainty(&mut uncertainty, old, new);
     let status = if legacy.complete && uncertainty.is_empty() {
         ReportStatus::Complete
     } else {
@@ -1135,6 +1169,7 @@ fn compare_keys(
             effect_growth: Some(growth),
             impacted_callers: Some(impacted_count),
             uncertainty,
+            contract_diagnostic_positions,
             no_panic: Some(Sides {
                 base: old_panic
                     .into_iter()

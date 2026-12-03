@@ -142,6 +142,8 @@ pub struct DiagnosticFact {
     pub severity: String,
     pub message: String,
     pub locations: Vec<Site>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undetermined: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +161,7 @@ pub(crate) struct Diagnostics {
 impl DiagnosticEmitter for Diagnostics {
     fn emit(&mut self, d: &Diagnostic, sources: &dyn SourceLookup) -> std::io::Result<()> {
         self.facts.push(DiagnosticFact {
+            undetermined: d.undetermined,
             code: d.code.as_str().into(),
             severity: d.severity.as_str().into(),
             message: d.message.clone(),

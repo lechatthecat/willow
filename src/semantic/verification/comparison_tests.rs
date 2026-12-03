@@ -443,3 +443,48 @@ fn contract_comparison_opaque_helpers_share_only_unchanged_semantics() {
         assert!(caller.proof_dependencies_changed, "{report:?}");
     }
 }
+
+#[test]
+fn contract_comparison_undetermined_ignores_diagnostic_wording() {
+    for (code, undetermined, expected) in [
+        (ErrorCode::E2620, false, false),
+        (ErrorCode::E2620, true, true),
+        (ErrorCode::E2630, false, false),
+        (ErrorCode::E2631, true, false),
+        (ErrorCode::E2632, true, false),
+        (ErrorCode::E0201, false, true),
+    ] {
+        for message in ["UNKNOWN", "purity could not be established", "違反", ""] {
+            for severity in [Severity::Error, Severity::Warning] {
+                let diagnostic = Diagnostic::new(severity.clone(), code, message)
+                    .with_undetermined(undetermined);
+                assert_eq!(
+                    is_input_error(&diagnostic),
+                    expected && severity == Severity::Error,
+                    "{diagnostic:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn contract_comparison_undetermined_snapshot_regression() {
+    for name in ["f", "UNKNOWN"] {
+        let known = snapshot(&format!("@pure fn {name}(x:&mut i64) {{ x=1; }}"));
+        assert!(known.errors.is_empty(), "{:?}", known.errors);
+        assert!(known.purity_losses.contains(name));
+        let result = compare_typed(&known, &known, &options());
+        assert!(result.uncertainty.is_empty(), "{:?}", result.uncertainty);
+        assert!(result.contract_violations > 0);
+        let unknown = snapshot(&format!(
+            "@pure fn {name}(g:fn()->i64)->i64 {{return g();}}"
+        ));
+        assert!(!unknown.errors.is_empty());
+        assert!(
+            !compare_typed(&unknown, &unknown, &options())
+                .uncertainty
+                .is_empty()
+        );
+    }
+}
