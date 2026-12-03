@@ -35,7 +35,11 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
     // new extents are born zeroed. Reset pinned epoch metadata before requesting
     // a stop, so bitmap zeroing is not hidden inside initial stopped work.
     let (snapshot, locked_at) = {
-        let state = owner.gc.heap.lock().unwrap();
+        let state = owner
+            .gc
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let locked_at = crate::gc_telemetry::timestamp_ns();
         assert_eq!(owner.gc.mark_phase().load(Ordering::Acquire), 0);
         (epoch_index::RegionIndex::snapshot(&state), locked_at)
@@ -57,7 +61,11 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
                 coord.mutators.len(),
             );
             let (before, cycle, late_chunks) = {
-                let mut state = owner.gc.heap.lock().unwrap();
+                let mut state = owner
+                    .gc
+                    .heap
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 assert!(
                     state.satb.is_empty(),
                     "root handshake found undrained SATB work"
@@ -128,14 +136,25 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
                         && !reader.needs_start_publication(root as usize)
                 });
                 if let Some(first) = outside.next() {
-                    let state = owner.gc.heap.lock().unwrap();
-                    *cycle.invalid_root.lock().unwrap() = std::iter::once(first)
-                        .chain(outside)
-                        .find_map(|root| validate_payload_pointer_locked(&state, root).err());
+                    let state = owner
+                        .gc
+                        .heap
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *cycle
+                        .invalid_root
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        std::iter::once(first)
+                            .chain(outside)
+                            .find_map(|root| validate_payload_pointer_locked(&state, root).err());
                 }
             }
             {
-                let mut work = cycle.work.lock().unwrap();
+                let mut work = cycle
+                    .work
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 work.root_scan_bytes = work
                     .root_scan_bytes
                     .saturating_add(roots.len() as u64 * std::mem::size_of::<usize>() as u64);
@@ -145,7 +164,7 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
             cycle
                 .phase
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .transition(old_cycle::Phase::ConcurrentMark);
             Some((before, cycle, late_chunks))
         },
@@ -155,7 +174,11 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
         // Late extents may be arbitrarily numerous after collector descheduling.
         // Publish them after resume, before starting workers; captured roots and
         // SATB claims retain unresolved values in owned unindexed work meanwhile.
-        let state = owner.gc.heap.lock().unwrap();
+        let state = owner
+            .gc
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let late = cycle.objects.snapshot_late(&state, *late_chunks);
         drop(state);
         cycle.publish_late(late);

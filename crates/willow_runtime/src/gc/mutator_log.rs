@@ -756,7 +756,11 @@ pub(super) fn drain_stopped(owner: &crate::runtime::Runtime, coord: &GcCoord) {
     );
     let mut entries = 0u64;
     {
-        let mut state = owner.gc.heap.lock().unwrap();
+        let mut state = owner
+            .gc
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for log in logs() {
             // SAFETY: The registered mutator owns its log exclusively while running.
             // Collector-side access is restricted to stopped owners.

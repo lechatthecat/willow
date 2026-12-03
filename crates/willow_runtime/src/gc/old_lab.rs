@@ -243,7 +243,10 @@ pub(super) unsafe fn try_allocate(
 ) -> Option<HeapObject> {
     LOCAL
         .try_with(|lab| {
-            let mut inner = lab.inner.lock().unwrap();
+            let mut inner = lab
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // SAFETY: The checked span covers the header plus this payload, rounded to the
             // region granule. The caller provides the matching trace metadata.
             unsafe {
@@ -283,7 +286,10 @@ pub(super) unsafe fn try_allocate_in(
     }
     let owner = &*runtime.gc;
     with_local_in(owner, |lab| {
-        let mut inner = lab.inner.lock().unwrap();
+        let mut inner = lab
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: The checked span covers the header plus this payload, rounded to the region
         // granule. The caller provides the matching trace metadata.
         unsafe {
@@ -337,7 +343,10 @@ pub(super) unsafe fn refill_and_allocate_in(
         let (region, offset, len, reused) = carve_in(owner, state, span)?;
         let region_ref = &mut state.old_regions[region];
         region_ref.active_labs += 1;
-        let mut inner = lab.inner.lock().unwrap();
+        let mut inner = lab
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *inner = Inner {
             active: true,
             region,
@@ -429,7 +438,11 @@ pub(super) fn retire_private_current_in(owner: &crate::runtime::Runtime) {
     let Some(lab) = local else {
         return;
     };
-    let mut state = owner.gc.heap.lock().unwrap();
+    let mut state = owner
+        .gc
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(index) = state
         .old_lab_indices
         .get(&(Arc::as_ptr(&lab) as usize))
@@ -453,7 +466,11 @@ pub(crate) fn retire_served_in(previous: &crate::runtime::Runtime) {
     if Arc::strong_count(&lab) == 2 {
         return;
     }
-    let mut state = previous.gc.heap.lock().unwrap();
+    let mut state = previous
+        .gc
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(index) = state
         .old_lab_indices
         .get(&(Arc::as_ptr(&lab) as usize))
@@ -549,7 +566,11 @@ fn flush_in(owner: &GcRuntime, state: &mut GcState, index: usize, deactivate: bo
             old_region_reuses,
             ..
         } = &mut *state;
-        let mut inner = old_labs[index].lab.inner.lock().unwrap();
+        let mut inner = old_labs[index]
+            .lab
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if inner.active || inner.pending_index < inner.pending.len() {
             inner.region = old_addresses.exact(inner.base).expect("live buffer region");
         }
@@ -648,7 +669,11 @@ fn retire_bounded_with_clock(
                 old_region_reuses,
                 ..
             } = &mut *state;
-            let mut inner = old_labs[index].lab.inner.lock().unwrap();
+            let mut inner = old_labs[index]
+                .lab
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !inner.active && inner.pending_index == inner.pending.len() {
                 drop(inner);
                 state.old_lab_pending.remove(index);

@@ -159,7 +159,10 @@ impl PinLease<InteriorPointer> {
     pub(crate) fn for_address(address: *const u8) -> Option<Self> {
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
         let owner = {
-            let state = runtime().heap.lock().unwrap();
+            let state = runtime()
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             find_old_region_object(&state, address as usize, true)
                 .or_else(|| {
                     find_tlab_chunk(&state, address as usize).and_then(|chunk| {
@@ -368,7 +371,13 @@ impl GcRootArena {
 
 /// Publish an edge stored outside GC-managed storage. Does not safepoint.
 pub(crate) fn publish_native_reference(value: *mut u8) {
-    if let Some(cycle) = runtime().heap.lock().unwrap().concurrent_cycle.as_ref() {
+    if let Some(cycle) = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .concurrent_cycle
+        .as_ref()
+    {
         cycle.enqueue(value);
     }
 }

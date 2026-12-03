@@ -330,7 +330,10 @@ pub(crate) fn satb_delete_in(owner: &crate::runtime::Runtime, old: *mut u8) {
     // heap lock; they must never borrow another runtime's TLS buffer.
     let enrolled = default_owner || safepoint::current_thread_is_registered_in(gc);
     if !enrolled || !publish_marking_unlocked_in(owner, old, std::ptr::null_mut(), phase) {
-        let mut heap = gc.heap.lock().unwrap();
+        let mut heap = gc
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if default_owner {
             record_satb_locked(&mut heap, old);
         } else if let Some(cycle) = &heap.concurrent_cycle {
@@ -380,7 +383,11 @@ pub(super) fn flush_satb_current_in(owner: &crate::runtime::Runtime, retire: boo
         return;
     }
     LOCKED_SATB_PENDING.set(false);
-    let mut state = owner.gc.heap.lock().unwrap();
+    let mut state = owner
+        .gc
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let GcState {
         concurrent_cycle,
         satb,
@@ -718,7 +725,10 @@ pub(crate) unsafe fn write_barrier_in(
         &runtime_owner.telemetry.observations,
         crate::gc_telemetry::observations::Kind::BarrierSlow,
     );
-    let mut state = gc.heap.lock().unwrap();
+    let mut state = gc
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     super::mutator_log::count_shared_lock();
     if marking_active && !published {
         if serves_thread() {

@@ -394,7 +394,10 @@ fn append_inbox(state: &mut WillowChannelState, inbox: &mut Inbox) {
 /// value it held at the back of `values`.
 fn close_inbox(channel: &ChannelCore, state: &mut WillowChannelState) {
     if state.inbox_open {
-        let mut inbox = channel.inbox.lock().expect("channel inbox poisoned");
+        let mut inbox = channel
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         append_inbox(state, &mut inbox);
         inbox.open = false;
         channel
@@ -408,7 +411,11 @@ fn close_inbox(channel: &ChannelCore, state: &mut WillowChannelState) {
 /// unbounded channel.
 fn open_inbox_if_idle(channel: &ChannelCore, state: &mut WillowChannelState) {
     if !state.inbox_open && !state.closed && state.capacity.is_none() && state.waiters.is_empty() {
-        channel.inbox.lock().expect("channel inbox poisoned").open = true;
+        channel
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open = true;
         channel
             .inbox_hint
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -516,7 +523,10 @@ unsafe fn channel_try_send_value(raw: *mut c_void, value: WillowChannelValue) ->
         .inbox_hint
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        let mut inbox = channel.inbox.lock().expect("channel inbox poisoned");
+        let mut inbox = channel
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if inbox.open {
             // Open implies unbounded, unclosed and no receive waiter: there is
             // no capacity, handoff or wake decision to make.
@@ -533,7 +543,10 @@ unsafe fn channel_try_send_value(raw: *mut c_void, value: WillowChannelValue) ->
     let current = crate::scheduler::willow_sched_current_task();
     crate::task::prepare_channel_wait_links();
     let (wake_receivers, wake_senders) = {
-        let mut state = channel.state.lock().expect("channel mutex poisoned");
+        let mut state = channel
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A sender that found the inbox closed may run after it reopened:
         // queue behind the values it holds.
         absorb_inbox(channel, &mut state);
@@ -643,7 +656,10 @@ pub(crate) fn purge_task_from_tokens(
         // cleanup.
         let channel = unsafe { &*(address as *const ChannelCore) };
         {
-            let mut state = channel.state.lock().expect("channel mutex poisoned");
+            let mut state = channel
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for owner in owners {
                 remove_exact(&mut state, task_id, owner);
             }
@@ -812,7 +828,10 @@ fn reserve_waiter_batch<const N: usize>(
     candidates: &mut [WakeCandidate; N],
 ) -> (usize, bool, bool) {
     crate::observation::record(crate::observation::Event::ChannelReserveLocks, 1);
-    let mut state = channel.state.lock().expect("channel mutex poisoned");
+    let mut state = channel
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reserve_waiter_batch_locked(channel, &mut state, receive, candidates)
 }
 
@@ -891,7 +910,10 @@ fn publish_waiter_batch(
         if crate::scheduler::wake_channel_owner(*task) {
             return false;
         }
-        let mut state = channel.state.lock().expect("channel mutex poisoned");
+        let mut state = channel
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         remove_exact(&mut state, *task, *owner);
         return true;
     }
@@ -906,7 +928,10 @@ fn publish_waiter_batch(
     // Scheduler results are shard-ordered. Index failures rather than rescanning
     // candidates for each terminal task; allocate only on this uncommon path.
     let terminal: HashSet<_> = scratch.terminal.iter().copied().collect();
-    let mut state = channel.state.lock().expect("channel mutex poisoned");
+    let mut state = channel
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for &(task, owner) in candidates {
         if terminal.contains(&task) {
             remove_exact(&mut state, task, owner);
@@ -1032,7 +1057,10 @@ fn drain_waiters(
 fn wake_closed_empty(channel: &ChannelCore) {
     let mut wake = HashSet::new();
     {
-        let mut state = channel.state.lock().expect("channel mutex poisoned");
+        let mut state = channel
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.closed || !state.values.is_empty() {
             return;
         }
@@ -1149,7 +1177,10 @@ fn try_recv_or_closed(
     current: u64,
 ) -> std::task::Poll<Option<WillowChannelValue>> {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    let mut state = channel.state.lock().expect("channel mutex poisoned");
+    let mut state = channel
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     refill_from_inbox(channel, &mut state);
     if let Some(value) = take_value(raw, &mut state, current) {
         open_inbox_if_idle(channel, &mut state);

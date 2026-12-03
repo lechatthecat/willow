@@ -414,7 +414,12 @@ impl RegionIndex {
         index: &std::sync::RwLock<Self>,
         address: usize,
     ) -> raw_heap::TraceMetadata {
-        debug_assert!(index.read().unwrap().contains(address));
+        debug_assert!(
+            index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(address)
+        );
         Self::read_claimed_header(address)
     }
     fn uniform_extent(&self, base: usize, capacity: usize) -> Option<bool> {
@@ -499,13 +504,22 @@ impl EpochIndex {
         )
     }
     pub(super) fn snapshot_late(&self, state: &GcState, stopped_chunks: usize) -> LatePreparation {
-        self.0.read().unwrap().snapshot_late(state, stopped_chunks)
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot_late(state, stopped_chunks)
     }
     pub(super) fn publish_late(&self, preparation: LatePreparation) {
-        self.0.write().unwrap().publish_late(preparation);
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish_late(preparation);
     }
     pub(super) fn refresh_stopped(&self, state: &GcState) {
-        self.0.write().unwrap().refresh_stopped(state);
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refresh_stopped(state);
     }
     #[cfg(test)]
     pub(super) fn synthetic(
@@ -517,25 +531,45 @@ impl EpochIndex {
         )
     }
     pub(super) fn len(&self) -> usize {
-        self.0.read().unwrap().len()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
     pub(super) fn contains_extent(&self, base: usize) -> bool {
-        self.0.read().unwrap().contains_extent(base)
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_extent(base)
     }
     pub(super) fn contains(&self, address: usize) -> bool {
-        self.0.read().unwrap().contains(address)
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(address)
     }
     pub(super) fn claim(&self, address: usize) -> bool {
-        self.0.read().unwrap().claim(address)
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim(address)
     }
     pub(super) fn reader(&self) -> EpochReader<'_> {
         self.1.read();
-        let reader = EpochReader(self.0.read().unwrap(), self.1.borrow());
+        let reader = EpochReader(
+            self.0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            self.1.borrow(),
+        );
         self.1.acquired();
         reader
     }
     pub(super) fn is_marked(&self, address: usize) -> bool {
-        self.0.read().unwrap().is_marked(address)
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_marked(address)
     }
     /// Partition non-null `values` under one read lock: push those a claim
     /// could still turn into work onto `pending`, and count those already
@@ -547,7 +581,10 @@ impl EpochIndex {
         late_published: bool,
         pending: &mut Vec<usize>,
     ) -> (u64, u64) {
-        let index = self.0.read().unwrap();
+        let index = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut marked, mut unindexed) = (0, 0);
         for &address in values.iter().filter(|&&address| address != 0) {
             if index.is_marked(address) {
@@ -564,7 +601,10 @@ impl EpochIndex {
         (marked, unindexed)
     }
     pub(super) fn retains_allocated(&self, address: usize) -> bool {
-        self.0.read().unwrap().retains_allocated(address)
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retains_allocated(address)
     }
     /// # Safety
     /// Address must name an allocation claimed by this epoch's active drain.

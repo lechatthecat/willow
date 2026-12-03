@@ -1007,10 +1007,20 @@ impl<'a> MinorCollector<'a> {
                 retain(object.addr(), true);
                 Some(object)
             });
-            for &address in cycle.deferred.lock().unwrap().iter() {
+            for &address in cycle
+                .deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+            {
                 retain(address, true);
             }
-            for &address in cycle.unindexed.lock().unwrap().iter() {
+            for &address in cycle
+                .unindexed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+            {
                 retain(address, true);
             }
             for chunk in &self.state.tlab_chunks {
@@ -1133,9 +1143,15 @@ impl<'a> MinorCollector<'a> {
                 crate::gc_mark_queue::ObjectRef::from_addr(address)
             });
             cycle.remap_recovery_native_retries(remap);
-            let mut deferred = cycle.deferred.lock().unwrap();
+            let mut deferred = cycle
+                .deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *deferred = deferred.iter().copied().filter_map(&remap).collect();
-            let mut unindexed = cycle.unindexed.lock().unwrap();
+            let mut unindexed = cycle
+                .unindexed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *unindexed = unindexed.iter().copied().filter_map(remap).collect();
             self.already_queued = already_queued;
         }
@@ -1408,7 +1424,10 @@ impl<'a> MinorCollector<'a> {
                 let cpu = publication_cpu_start.and_then(|start| {
                     crate::gc_telemetry::workers::thread_cpu_ns()?.checked_sub(start)
                 });
-                let mut total = cycle.work.lock().unwrap();
+                let mut total = cycle
+                    .work
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 total.collector_mark_cpu_ns =
                     total.collector_mark_cpu_ns.saturating_add(cpu.unwrap_or(0));
                 if let Some(cpu) = cpu.and_then(|cpu| total.cpu_ns.checked_add(cpu)) {
@@ -1608,7 +1627,11 @@ fn minor_collect_with_roots(
     // the complete registry here would revisit every suspended task each minor.
     drop(root_scan);
     let registry = super::registry::minor_registry_snapshot_in(&owner.gc);
-    let mut state = owner.gc.heap.lock().unwrap();
+    let mut state = owner
+        .gc
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     owner.gc.runtime_roots.drain_pending(|address| {
         // A root may have been removed after transferring the owner elsewhere.
         // Pending addresses are obligations, not retention: under the heap lock
@@ -1818,7 +1841,11 @@ fn collect_stopped(
     stop_work: &mut crate::gc_telemetry::stops::StopWorkV2,
 ) -> Option<(u64, u64, crate::gc_telemetry::MarkWork)> {
     {
-        let mut state = owner.gc.heap.lock().unwrap();
+        let mut state = owner
+            .gc
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(
             state.sweeping.is_none(),
             "minor relocation must wait for old sweep finalization"
@@ -1836,7 +1863,13 @@ fn collect_stopped(
     let roots = minor_stack_roots(coord);
     drop(root_scan);
     let result = minor_collect_with_roots(owner, roots, force_pin, stop_work);
-    if let Some(cycle) = owner.gc.heap.lock().unwrap().concurrent_cycle.as_ref()
+    if let Some(cycle) = owner
+        .gc
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .concurrent_cycle
+        .as_ref()
         && !cycle
             .buffers_revoked
             .load(std::sync::atomic::Ordering::Acquire)
@@ -2074,7 +2107,14 @@ struct SurvivorAdmission<'a> {
 }
 impl<'a> SurvivorAdmission<'a> {
     fn new(owner: &'a crate::runtime::Runtime) -> Self {
-        prepare_survivor_reserve_in(owner, &mut owner.gc.heap.lock().unwrap());
+        prepare_survivor_reserve_in(
+            owner,
+            &mut owner
+                .gc
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         Self { owner: &owner.gc }
     }
 }

@@ -31,6 +31,19 @@
 //! violation. Raw-pointer ABI calls retain their valid-pointer preconditions;
 //! this policy is not a validator for arbitrary foreign pointers.
 //!
+//! # Lock poisoning
+//!
+//! Runtime lock users explicitly recover the guard with `PoisonError::into_inner`.
+//! This applies to mutexes, read/write locks and condition-variable reacquisition;
+//! nonblocking acquisitions distinguish poison from `WouldBlock`. Poison is an
+//! advisory record of unwinding, not a reason to panic again, omit GC roots or
+//! skip cleanup. Keep the poison flag for diagnostics; ordinary recovery neither
+//! clears it nor retries the acquisition. Test fixtures may assert a clean lock.
+//!
+//! Recovering a guard does not repair interrupted mutations or make arbitrary
+//! runtime panics recoverable. The FatalInvariant boundary above still terminates
+//! unexpected Rust panics; unwind cleanup must remain safe before it does so.
+//!
 //! Region and TLAB allocators align object starts for `GcHeader`. Its size
 //! is a multiple of its alignment, so the following payload is also word-aligned.
 //! A field cast additionally needs an offset aligned for that field and a live

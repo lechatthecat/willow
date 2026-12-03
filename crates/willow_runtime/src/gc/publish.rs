@@ -405,7 +405,11 @@ fn record_task_owner(owner: &crate::runtime::Runtime, task: u64) {
         }
         None => {
             let mut log = mutator_log::PublicationLog::default();
-            let mut state = owner.gc.heap.lock().unwrap();
+            let mut state = owner
+                .gc
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             log.start_chunk(current_chunk_base(&state, cursor));
             log.note_owner(cursor, task);
             log.apply(&mut state, &owner.gc.publication);
@@ -746,7 +750,7 @@ fn note_result_handed_over(owner: &crate::runtime::Runtime, task_id: u64) {
             .publication
             .handed_over_owners
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(task_owner(task_id));
     }
 }
@@ -838,7 +842,10 @@ fn publish_unregistered(
         return;
     };
     let mut counts = TraversalCounts::default();
-    let mut state = gc.heap.lock().unwrap();
+    let mut state = gc
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let card_owner = traverse(owner, object, &mut hooks, Park::Disabled, &mut counts);
     drop(hooks);
     let mut log = mutator_log::PublicationLog::default();
@@ -1189,7 +1196,7 @@ fn park(
     gc.publication
         .parked
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(me, Parked { root, pending });
     gc.publication.parks.fetch_add(1, Ordering::Relaxed);
     if let Park::WithSendOperands(operands) = mode {
@@ -1203,7 +1210,7 @@ fn park(
     gc.publication
         .parked
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&me)
         .map(|parked| parked.pending)
         .unwrap_or_default()

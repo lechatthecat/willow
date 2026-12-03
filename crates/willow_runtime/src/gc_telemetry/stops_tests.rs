@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn poisoned_stop_telemetry_still_has_a_nonblocking_diagnostic() {
+    let _runtime = crate::gc::isolated_runtime();
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _guard = default_owner().state.lock().unwrap();
+            panic!("injected stop telemetry poison");
+        })
+        .is_err()
+    );
+    assert!(diagnostic_stop().is_some());
+    let _held = default_owner()
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(diagnostic_stop().is_none());
+}
+
 fn complete(t: &mut StopTelemetry, reason: StopReason, start: u64, aborted: bool) {
     let mut e = t.request(reason, start);
     e.stopped_ns = start + 10;

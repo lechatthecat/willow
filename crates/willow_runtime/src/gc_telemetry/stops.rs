@@ -412,5 +412,10 @@ pub(super) fn reset_for_test() {
 mod tests;
 
 pub(crate) fn diagnostic_stop() -> Option<StopEventV2> {
-    Some(default_owner().state.try_lock().ok()?.stats.last_event)
+    let state = match default_owner().state.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(state.stats.last_event)
 }

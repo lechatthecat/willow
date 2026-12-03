@@ -136,11 +136,17 @@ struct WaveRecorder<'a> {
 
 impl Drop for WaveRecorder<'_> {
     fn drop(&mut self) {
-        if let Ok(mut total) = self.cycle.closure_waves.lock() {
-            total.add(self.counts);
-        }
+        self.cycle
+            .closure_waves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .add(self.counts);
     }
 }
+
+#[cfg(test)]
+#[path = "mark_closure_poison_tests.rs"]
+mod poison_tests;
 
 // Queue outstanding counts private segments and work in hand. Flushing once
 // at the seal makes hidden jobs stealable; the election does not repeatedly
@@ -239,7 +245,12 @@ fn finish_with_policy_in(
         if cycle_wait::take_recovery_request(&owner.gc) {
             return require_stopped_completion(cycle);
         }
-        if cycle.worker_failed.load(Ordering::Acquire) || !cycle.deferred.lock().unwrap().is_empty()
+        if cycle.worker_failed.load(Ordering::Acquire)
+            || !cycle
+                .deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
         {
             return None; // Explicit stopped native-hook/failure fallback.
         }
@@ -351,7 +362,7 @@ fn finish_with_policy_in(
         cycle
             .phase
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .transition(old_cycle::Phase::RemarkRequested);
         remark_rounds += 1;
         let finished = safepoint::with_stw_in(
@@ -361,11 +372,15 @@ fn finish_with_policy_in(
                 cycle
                     .phase
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .transition(old_cycle::Phase::RemarkSTW);
                 let mut budget =
                     old_cycle::RemarkBudget::configured(crate::gc_telemetry::timestamp_ns());
-                let mut state = owner.gc.heap.lock().unwrap();
+                let mut state = owner
+                    .gc
+                    .heap
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 owner.gc.mark_phase().store(2, Ordering::Release);
                 // Reseal the private buffers reopened by the previous seal and
                 // drain them (and heap-locked fallback entries) before the
@@ -396,14 +411,18 @@ fn finish_with_policy_in(
                     // Read exception state after the reader acquire. A finishing drain
                     // can merge a deferred hook just before dropping its reader count.
                     if cycle.worker_failed.load(Ordering::Acquire)
-                        || !cycle.deferred.lock().unwrap().is_empty()
+                        || !cycle
+                            .deferred
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_empty()
                     {
                         reopen(cycle);
                         owner.gc.mark_phase().store(1, Ordering::Release);
                         cycle
                             .phase
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .transition(old_cycle::Phase::ConcurrentMark);
                         return None;
                     }
@@ -415,7 +434,12 @@ fn finish_with_policy_in(
                     #[cfg(debug_assertions)]
                     {
                         let mut error = None;
-                        for &address in cycle.unindexed.lock().unwrap().iter() {
+                        for &address in cycle
+                            .unindexed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .iter()
+                        {
                             if !budget.reserve(
                                 1,
                                 std::mem::size_of::<usize>() as u64,
@@ -427,7 +451,7 @@ fn finish_with_policy_in(
                                 cycle
                                     .phase
                                     .lock()
-                                    .unwrap()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .transition(old_cycle::Phase::ConcurrentMark);
                                 return None;
                             }
@@ -449,7 +473,10 @@ fn finish_with_policy_in(
                             );
                         }
                     }
-                    let mut work = *cycle.work.lock().unwrap();
+                    let mut work = *cycle
+                        .work
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     work.mark_ns = crate::gc_telemetry::elapsed_ns(started);
                     // Rejected metadata chunks leave both barrier and allocation
                     // coloring active. Partially published sweep flags only retain
@@ -467,7 +494,7 @@ fn finish_with_policy_in(
                         cycle
                             .phase
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .transition(old_cycle::Phase::ConcurrentMark);
                         return None;
                     };
@@ -481,7 +508,7 @@ fn finish_with_policy_in(
                     cycle
                         .phase
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .transition(old_cycle::Phase::Sweep);
                     owner
                         .telemetry
@@ -495,14 +522,18 @@ fn finish_with_policy_in(
                 cycle
                     .phase
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .transition(old_cycle::Phase::ConcurrentMark);
                 None
             },
         );
         if finished.is_some()
             || cycle.worker_failed.load(Ordering::Acquire)
-            || !cycle.deferred.lock().unwrap().is_empty()
+            || !cycle
+                .deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
         {
             return finished;
         }
@@ -533,7 +564,7 @@ pub(super) fn seal_closing_sources_in(
     cycle
         .phase
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .transition(old_cycle::Phase::RemarkRequested);
     safepoint::with_stw_in(
         owner,
@@ -544,10 +575,14 @@ pub(super) fn seal_closing_sources_in(
             cycle
                 .phase
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .transition(old_cycle::Phase::RemarkSTW);
             owner.gc.mark_phase().store(2, Ordering::Release);
-            let mut state = owner.gc.heap.lock().unwrap();
+            let mut state = owner
+                .gc
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let transferred =
                 cycle
                     .satb_shards
@@ -574,7 +609,7 @@ pub(super) fn seal_closing_sources_in(
             cycle
                 .phase
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .transition(old_cycle::Phase::ConcurrentMark);
             transferred
         },
@@ -595,7 +630,10 @@ fn reopen_buffers_stopped(coord: &GcCoord, cycle: &ConcurrentCycle) {
 /// results so far. Every traced object, native or bitmap slice (including a
 /// zero-slot continuation) counts one completed item.
 fn mark_progress(cycle: &ConcurrentCycle) -> (u64, u64, u64) {
-    let work = cycle.work.lock().unwrap();
+    let work = cycle
+        .work
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     (
         work.objects,
         work.marked_bytes
@@ -675,7 +713,12 @@ fn finish_recovery_with_wait_in(
                 "concurrent GC native tracing failed; bounded recovery cannot retry a partial callback",
             );
         }
-        if !marking.deferred.lock().unwrap().is_empty() {
+        if !marking
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
             crate::failure::fatal_invariant(
                 "concurrent GC requires SliceConcurrentSafe native tracing",
             );
@@ -683,7 +726,7 @@ fn finish_recovery_with_wait_in(
         marking
             .phase
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .transition(old_cycle::Phase::RemarkRequested);
         sweep::publish_regions_concurrently_in(owner, marking);
         let plan = safepoint::with_stw_in(
@@ -693,7 +736,7 @@ fn finish_recovery_with_wait_in(
                 marking
                     .phase
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .transition(old_cycle::Phase::RemarkSTW);
                 owner.gc.mark_phase().store(2, Ordering::Release);
                 let mut budget = old_cycle::RemarkBudget::new(
@@ -702,7 +745,11 @@ fn finish_recovery_with_wait_in(
                     1_000_000,
                     crate::gc_telemetry::timestamp_ns(),
                 );
-                let mut state = owner.gc.heap.lock().unwrap();
+                let mut state = owner
+                    .gc
+                    .heap
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let sealed =
                     marking
                         .satb_shards
@@ -716,7 +763,11 @@ fn finish_recovery_with_wait_in(
                 let plan = if sealed && request_remark(marking) {
                     // Final readers publish their error before releasing ownership.
                     if marking.worker_failed.load(Ordering::Acquire)
-                        || !marking.deferred.lock().unwrap().is_empty()
+                        || !marking
+                            .deferred
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_empty()
                     {
                         crate::failure::fatal_invariant(
                             "concurrent GC requires a successful bounded native trace",
@@ -739,7 +790,7 @@ fn finish_recovery_with_wait_in(
                     marking
                         .phase
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .transition(old_cycle::Phase::Sweep);
                     owner
                         .telemetry
@@ -750,7 +801,7 @@ fn finish_recovery_with_wait_in(
                     marking
                         .phase
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .transition(old_cycle::Phase::ConcurrentMark);
                 }
                 RuntimeWaitObservation::recovery_sample(|| {
@@ -764,7 +815,10 @@ fn finish_recovery_with_wait_in(
             },
         );
         if let Some(plan) = plan {
-            let mut work = *marking.work.lock().unwrap();
+            let mut work = *marking
+                .work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             work.mark_ns = crate::gc_telemetry::elapsed_ns(started);
             return (work, Some(plan), 0);
         }
@@ -775,7 +829,11 @@ fn finish_recovery_with_wait_in(
         {
             minor::service_pending_in(owner);
             if marking.worker_failed.load(Ordering::Acquire)
-                || !marking.deferred.lock().unwrap().is_empty()
+                || !marking
+                    .deferred
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
             {
                 crate::failure::fatal_invariant(
                     "concurrent GC requires a successful bounded native trace",
@@ -826,7 +884,11 @@ pub(super) fn cancel_in(owner: &crate::runtime::Runtime, marking: &Arc<Concurren
                     1_000_000,
                     crate::gc_telemetry::timestamp_ns(),
                 );
-                let mut state = owner.gc.heap.lock().unwrap();
+                let mut state = owner
+                    .gc
+                    .heap
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if state.sweeping.is_some() {
                     crate::failure::fatal_invariant("cannot cancel a partially reclaimed GC sweep");
                 }
@@ -868,7 +930,11 @@ pub(super) fn cancel_in(owner: &crate::runtime::Runtime, marking: &Arc<Concurren
         std::thread::yield_now();
     }
     marking.queue.end_epoch();
-    let state = owner.gc.heap.lock().unwrap();
+    let state = owner
+        .gc
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Concurrent tracing never marks TLAB headers. Old allocations made after
     // partial sweep publication can have header marks; clear only those indexed
     // old objects. Generated TLABs may still be active or deliberately unindexed.
@@ -890,7 +956,7 @@ fn finish_feature_off(
     marking
         .phase
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .transition(old_cycle::Phase::RemarkRequested);
     // Legacy callbacks, worker failures and retry-cap completion are explicit
     // baseline recovery. They cannot masquerade as a bounded normal remark.
@@ -901,10 +967,14 @@ fn finish_feature_off(
             marking
                 .phase
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .transition(old_cycle::Phase::RemarkSTW);
             owner.gc.mark_phase().store(2, Ordering::Release);
-            let mut state = owner.gc.heap.lock().unwrap();
+            let mut state = owner
+                .gc
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             flush_satb_all_locked(coord, &mut state);
             tlab::retire_tlabs_with_work_in(owner, &mut state, stop_work);
             drop(state);
@@ -926,7 +996,7 @@ fn finish_feature_off(
                 || marking.stopped_completion_required.load(Ordering::Acquire)
                 // Deferred STW-only hooks can coexist with indefinitely retrying
                 // slices. Never drain concurrent hooks without a bound here.
-                || !marking.deferred.lock().unwrap().is_empty();
+                || !marking.deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty();
             marking.queue.flush_all_locals();
             if !fallback {
                 // Roots discovered at this stop may introduce legacy hooks or
@@ -934,7 +1004,11 @@ fn finish_feature_off(
                 marking.drain_checked_until_in(owner, 256, None);
                 fallback = marking.worker_failed.load(Ordering::Acquire)
                     || !marking.queue.snapshot().is_drained()
-                    || !marking.deferred.lock().unwrap().is_empty();
+                    || !marking
+                        .deferred
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty();
             }
             if fallback {
                 owner
@@ -942,13 +1016,25 @@ fn finish_feature_off(
                     .workers
                     .record_failure(crate::gc_telemetry::workers::Failure::Fallback);
             }
-            for &address in marking.unindexed.lock().unwrap().iter() {
+            for &address in marking
+                .unindexed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+            {
                 checked_payload_to_header(owner, address as *mut u8, "GC concurrent graph edge");
             }
             // This remaining remark pass also supplies fallback candidates;
             // never enumerate the entire heap a second time on failure.
             let objects = if fallback {
-                epoch_objects(&owner.gc.heap.lock().unwrap(), stop_work)
+                epoch_objects(
+                    &owner
+                        .gc
+                        .heap
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    stop_work,
+                )
             } else {
                 Vec::new()
             };
@@ -962,7 +1048,11 @@ fn finish_feature_off(
                     .filter(|&address| marking.is_marked(address))
                     .collect()
             } else {
-                marking.deferred.lock().unwrap().clone()
+                marking
+                    .deferred
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
             };
             let deferred_set: HashSet<_> = deferred.iter().copied().collect();
             {
@@ -981,7 +1071,10 @@ fn finish_feature_off(
                 deferred.into_iter().map(|value| value as *mut u8).collect(),
                 (!fallback).then_some((&marking.objects, &deferred_set)),
             );
-            let mut work = *marking.work.lock().unwrap();
+            let mut work = *marking
+                .work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Authoritative fallback retraces the entire discovered graph.
             // Keep unique live bytes, while scan/CPU work includes repeated work.
             work.marked_bytes = if fallback {
@@ -999,7 +1092,11 @@ fn finish_feature_off(
             work.collector_mark_cpu_ns = work.collector_mark_cpu_ns.saturating_add(legacy.cpu_ns);
             work.cpu_incomplete |= legacy.cpu_incomplete;
             work.mark_ns = crate::gc_telemetry::elapsed_ns(started);
-            let mut state = owner.gc.heap.lock().unwrap();
+            let mut state = owner
+                .gc
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // No buffer may allocate white between phase 0 and sweep_pending.
             old_lab::retire_all(&mut state);
             owner.gc.mark_phase().store(0, Ordering::Release);
@@ -1013,7 +1110,7 @@ fn finish_feature_off(
             marking
                 .phase
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .transition(old_cycle::Phase::Sweep);
             owner
                 .telemetry
@@ -1024,7 +1121,11 @@ fn finish_feature_off(
             // cursor outside this stop, including native destructor execution.
             let plan = sweep::prepare_in(
                 owner,
-                &mut owner.gc.heap.lock().unwrap(),
+                &mut owner
+                    .gc
+                    .heap
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 Some(marking.clone()),
             );
             (work, Some(plan), 0)

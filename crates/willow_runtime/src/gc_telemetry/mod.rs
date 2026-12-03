@@ -1224,11 +1224,34 @@ pub fn native_memory_snapshot() -> NativeMemorySnapshot {
 
 /// Bounded panic-path sample; never block while a collector owns telemetry.
 pub(crate) fn diagnostic_cycle() -> Option<WillowGcStatsV1> {
-    Some(telemetry().state.try_lock().ok()?.stats)
+    let state = match telemetry().state.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(state.stats)
 }
 
 #[cfg(test)]
 mod high_water_tests {
+    #[test]
+    fn poisoned_cycle_telemetry_still_has_a_nonblocking_diagnostic() {
+        let _runtime = crate::gc::isolated_runtime();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = super::telemetry().state.lock().unwrap();
+                panic!("injected cycle telemetry poison");
+            })
+            .is_err()
+        );
+        assert!(super::diagnostic_cycle().is_some());
+        let _held = super::telemetry()
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(super::diagnostic_cycle().is_none());
+    }
+
     #[test]
     fn high_water_status_uses_hwm_not_current_rss_or_parent_history() {
         assert_eq!(

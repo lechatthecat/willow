@@ -49,7 +49,7 @@ pub extern "C" fn willow_channel_new_bounded(is_ref: i64, capacity: i64) -> *mut
         channel
             .state
             .lock()
-            .expect("channel mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .capacity = Some(capacity as usize);
     }
     raw
@@ -121,7 +121,10 @@ pub unsafe extern "C" fn willow_channel_send_ready(raw: *mut c_void) -> i32 {
         return 1;
     };
     crate::task::prepare_channel_wait_links();
-    let mut state = channel.state.lock().expect("channel mutex poisoned");
+    let mut state = channel
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current = crate::scheduler::willow_sched_current_task();
     if state.closed || state.send_handoffs.contains_key(&current) || !state_is_full(&state) {
         return 1;
@@ -160,7 +163,10 @@ pub unsafe extern "C" fn willow_channel_recv_ready(raw: *mut c_void) -> i32 {
         return 1;
     };
     crate::task::prepare_channel_wait_links();
-    let mut state = channel.state.lock().expect("channel mutex poisoned");
+    let mut state = channel
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current = crate::scheduler::willow_sched_current_task();
     if state.recv_claims.contains_key(&current) {
         return 1;
@@ -231,7 +237,10 @@ pub unsafe extern "C" fn willow_channel_recv_take(raw: *mut c_void, out_payload:
         return 2;
     };
     crate::task::prepare_channel_wait_links();
-    let mut state = channel.state.lock().expect("channel mutex poisoned");
+    let mut state = channel
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current = crate::scheduler::willow_sched_current_task();
     if !state.recv_claims.contains_key(&current) {
         refill_from_inbox(channel, &mut state);
@@ -332,7 +341,10 @@ pub unsafe extern "C" fn willow_channel_select_cleanup(
         return;
     }
     let (wake_receivers, wake_senders) = {
-        let mut state = channel.state.lock().expect("channel mutex poisoned");
+        let mut state = channel
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if raw != winner || direction != 0 {
             clear_wait(raw, &mut state.waiters, current, ChannelRole::RecvWait);
             clear_reservation(raw, &mut state.recv_claims, current, ChannelRole::RecvClaim);
@@ -513,7 +525,10 @@ pub unsafe extern "C" fn willow_channel_close(raw: *mut c_void) {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
     let mut wake = HashSet::new();
     {
-        let mut state = channel.state.lock().expect("channel mutex poisoned");
+        let mut state = channel
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         close_inbox(channel, &mut state);
         state.closed = true;
         drain_waiters(

@@ -160,7 +160,10 @@ pub(crate) unsafe fn result_is_reference(allocation: *mut u8) -> bool {
         return unsafe { fixed_bitmap(allocation) }.1[0] & (1 << HEADER_WORDS) != 0;
     };
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    let active = state.active.lock().unwrap();
+    let active = state
+        .active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     active[0] & (1 << HEADER_WORDS) != 0
 }
 
@@ -169,7 +172,12 @@ pub(crate) unsafe fn result_is_reference(allocation: *mut u8) -> bool {
 unsafe fn trace_stopped(payload: *mut u8, slots: &mut Vec<*mut *mut u8>) {
     // SAFETY: Registered compiler-frame payload and sidecar remain live.
     let state = unsafe { trace_state(payload) };
-    let active = state.map(|state| state.active.lock().unwrap());
+    let active = state.map(|state| {
+        state
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
     let bits = match &active {
         Some(active) => active.as_slice(),
         // SAFETY: Fixed owners retain the validated descriptor throughout tracing.
@@ -200,7 +208,7 @@ unsafe fn trace_slice(
     let active = match state.map(|state| state.active.try_lock()) {
         Some(Ok(active)) => Some(active),
         Some(Err(TryLockError::WouldBlock)) => return TraceSliceProgress::Retry,
-        Some(Err(TryLockError::Poisoned(_))) => panic!("compiler frame trace bitmap poisoned"),
+        Some(Err(TryLockError::Poisoned(error))) => Some(error.into_inner()),
         None => None,
     };
     let (capacity, bits) = match (&active, state) {
@@ -267,7 +275,10 @@ unsafe fn initialize(
         .expect("compiler frame extent overflow");
     assert!(end <= state.capacity_words);
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    let mut active = state.active.lock().unwrap();
+    let mut active = state
+        .active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for index in first..end {
         assert_eq!(
             active[index / 64] & (1 << (index % 64)),
@@ -458,7 +469,10 @@ pub unsafe extern "C" fn willow_compiler_frame_retire(frame: *mut u8) {
     }
     if let Some(state) = state {
         let first = (frame as usize - allocation as usize) / WORD_BYTES;
-        let mut active = state.active.lock().unwrap();
+        let mut active = state
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for index in layout.reference_words().map(|index| first + index) {
             active[index / 64] &= !(1 << (index % 64));
         }
@@ -755,6 +769,32 @@ mod tests {
         drop(guard);
         assert!(matches!(
             // SAFETY: Releasing the explicit guard makes this bounded slice available.
+            unsafe { trace_slice(frame.load(), 0, 32, &mut children) },
+            TraceSliceProgress::Done
+        ));
+        assert_eq!(children.len(), 2);
+    }
+
+    #[test]
+    fn poisoned_compiler_frame_bitmap_preserves_both_trace_paths() {
+        let _runtime = isolated_runtime();
+        let frame = allocate(descriptor(16, 32, 1, &[3, 13]));
+        // SAFETY: The root retains this initialized frame and its sidecar.
+        let state = unsafe { trace_state(frame.load()) }.unwrap();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = state.active.lock().unwrap();
+                panic!("injected bitmap poison");
+            })
+            .is_err()
+        );
+        assert!(state.active.is_poisoned());
+        assert_eq!(slots(frame.load()), [3, 13]);
+        // SAFETY: The live frame has a reference result in its descriptor.
+        assert!(unsafe { result_is_reference(frame.load()) });
+        let mut children = Vec::new();
+        assert!(matches!(
+            // SAFETY: The root keeps the initialized allocation live during tracing.
             unsafe { trace_slice(frame.load(), 0, 32, &mut children) },
             TraceSliceProgress::Done
         ));

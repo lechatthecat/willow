@@ -256,7 +256,9 @@ fn register_mutator_in(owner: &crate::runtime::Runtime) {
     }
     let (lock, _) = &owner.gc.coord;
     {
-        let mut coord = lock.lock().unwrap();
+        let mut coord = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = std::thread::current().id();
         let record = coord.mutators.entry(id).or_default();
         let buffer = record.satb_buffer.get_or_insert_with(Default::default);
@@ -310,7 +312,9 @@ fn unregister_mutator_in(owner: &crate::runtime::Runtime) {
     crate::generated_context::revoke_barrier_buffers();
     let id = std::thread::current().id();
     let (lock, cv) = &owner.gc.coord;
-    let mut coord = lock.lock().unwrap();
+    let mut coord = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // A previously registered stack must not disappear from both registries.
     // Empty-stack shutdown remains legal during a collection. Nonempty raw
     // ownership cannot leave a running epoch's barrier/handshake protocol, so
@@ -326,7 +330,9 @@ fn unregister_mutator_in(owner: &crate::runtime::Runtime) {
             #[cfg(test)]
             crate::test_sync::reached("unregister_waiting_for_foreign_cycle");
             super::cycle_wait::wait_for_cycle_in(owner, coord, generation);
-            coord = lock.lock().unwrap();
+            coord = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         root::claim_legacy_owner_locked_in(&owner.gc, &coord, false);
     }
@@ -529,7 +535,9 @@ pub(super) fn safepoint_in(owner: &crate::runtime::Runtime) {
         crate::gc_telemetry::observations::Kind::Handshake,
     );
     let (lock, cv) = &owner.gc.coord;
-    let mut coord = lock.lock().unwrap();
+    let mut coord = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !coord.stop_requested {
         return;
     }
@@ -547,7 +555,9 @@ pub(super) fn safepoint_in(owner: &crate::runtime::Runtime) {
         cv.notify_all();
     }
     while coord.stop_requested {
-        coord = cv.wait(coord).unwrap();
+        coord = cv
+            .wait(coord)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     coord.parked.remove(&id);
 }
@@ -563,7 +573,12 @@ impl<'a> MarkerRegistration<'a> {
         crate::gc_telemetry::observations::register_for_runtime(owner);
         let id = std::thread::current().id();
         {
-            let mut coord = owner.gc.coord.0.lock().unwrap();
+            let mut coord = owner
+                .gc
+                .coord
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
                 coord
                     .mutators
@@ -589,7 +604,9 @@ impl<'a> MarkerRegistration<'a> {
         }
         crate::gc_mark_queue::assert_no_queue_lock_held("marker safepoint");
         let (lock, cv) = &self.owner.gc.coord;
-        let mut coord = lock.lock().unwrap();
+        let mut coord = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !coord.stop_requested {
             return;
         }
@@ -600,7 +617,9 @@ impl<'a> MarkerRegistration<'a> {
             cv.notify_all();
         }
         while coord.stop_requested {
-            coord = cv.wait(coord).unwrap();
+            coord = cv
+                .wait(coord)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         coord.parked.remove(&id);
     }
@@ -651,7 +670,9 @@ impl<'a> IdleMutator<'a> {
             barrier::flush_satb_current_in(owner, false);
             crate::gc_mark_queue::assert_no_queue_lock_held("idle mutator");
             let (lock, cv) = &owner.gc.coord;
-            let mut coord = lock.lock().unwrap();
+            let mut coord = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let id = std::thread::current().id();
             *coord
                 .mutators

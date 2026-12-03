@@ -477,7 +477,16 @@ pub(super) fn retire_tlabs_for_thread_in(runtime: &crate::runtime::Runtime, owne
     if std::ptr::eq(runtime, crate::runtime::current()) && !HAS_REGISTERED_TLAB.replace(false) {
         return;
     }
-    retire_owned_tlabs_locked_in(runtime, &mut runtime.gc.heap.lock().unwrap(), owner, true);
+    retire_owned_tlabs_locked_in(
+        runtime,
+        &mut runtime
+            .gc
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        owner,
+        true,
+    );
 }
 
 /// Zeroed storage and start bitmaps for one TLAB chunk, prepared before the

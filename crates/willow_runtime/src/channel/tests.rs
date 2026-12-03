@@ -461,6 +461,35 @@ fn poison_channel(channel: &WillowAbiChannel) {
 }
 
 #[test]
+fn poisoned_channel_state_and_inbox_preserve_send_receive_and_close() {
+    let _runtime = crate::gc::isolated_runtime();
+    let raw = willow_channel_new(0);
+    // SAFETY: The constructor returns initialized storage, and no collection runs here.
+    let channel = unsafe { &*raw.cast::<WillowAbiChannel>() };
+    poison_channel(channel);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = channel.inbox.lock().unwrap();
+            panic!("injected inbox poison");
+        }))
+        .is_err()
+    );
+    // SAFETY: This test owns the live scalar channel throughout these ABI calls.
+    unsafe {
+        assert_eq!(willow_channel_try_send_i64(raw, 42), 1);
+        assert_eq!(willow_channel_recv_i64(raw), 42);
+        willow_channel_close(raw);
+    }
+    assert!(
+        channel
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+    );
+}
+
+#[test]
 fn poisoned_channel_gc_hooks_visit_each_queued_reference() {
     // Channel storage is charged to the external-byte counter of the runtime
     // this thread serves, so exact accounting tests elsewhere stay unaffected.

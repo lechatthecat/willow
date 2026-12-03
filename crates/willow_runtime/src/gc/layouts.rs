@@ -137,10 +137,17 @@ fn registry() -> &'static RwLock<Registry> {
 
 pub(super) fn acquire(layout: GcLayoutDescriptor) -> usize {
     let owner = registry();
-    if let Some(address) = owner.read().unwrap().acquire_existing(&layout) {
+    if let Some(address) = owner
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .acquire_existing(&layout)
+    {
         return address;
     }
-    owner.write().unwrap().acquire(owner, layout)
+    owner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .acquire(owner, layout)
 }
 
 /// The registry that interned `address`.
@@ -150,7 +157,10 @@ fn owner_of(address: usize) -> &'static RwLock<Registry> {
 }
 
 pub(super) fn release(address: usize) {
-    owner_of(address).read().unwrap().release(address);
+    owner_of(address)
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .release(address);
 }
 
 /// Pins the interning registry during one reclamation without waiting behind
@@ -166,7 +176,7 @@ pub(super) fn try_release_guard(address: usize) -> Option<ReleaseGuard> {
     match owner_of(address).try_read() {
         Ok(guard) => Some(ReleaseGuard(guard)),
         Err(TryLockError::WouldBlock) => None,
-        Err(TryLockError::Poisoned(_)) => panic!("GC descriptor registry poisoned"),
+        Err(TryLockError::Poisoned(error)) => Some(ReleaseGuard(error.into_inner())),
     }
 }
 
@@ -189,6 +199,44 @@ pub(super) fn references(key: GcLayoutDescriptor) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poisoned_descriptor_registry_preserves_interning_and_nonblocking_release() {
+        let _runtime = crate::gc::isolated_runtime();
+        let shape = GcLayoutDescriptor {
+            type_id: 7,
+            layout_id: 1,
+            gc_ref_mask: 0,
+            size: 64,
+        };
+        let first = acquire(shape);
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = registry().write().unwrap();
+                panic!("injected descriptor registry poison");
+            })
+            .is_err()
+        );
+        assert!(registry().is_poisoned());
+        assert_eq!(acquire(shape), first);
+        let second = acquire(GcLayoutDescriptor { size: 128, ..shape });
+        assert_ne!(first, second);
+        release(first);
+        try_release_guard(first).unwrap().release(first);
+        try_release_guard(second).unwrap().release(second);
+        assert_eq!(
+            registry()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .live_entries(),
+            0
+        );
+        let held = registry()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(try_release_guard(first).is_none());
+        drop(held);
+    }
 
     #[test]
     fn descriptor_size_does_not_truncate_large_allocations() {

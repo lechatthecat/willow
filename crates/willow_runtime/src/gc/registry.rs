@@ -53,14 +53,23 @@ pub(super) fn minor_registry_snapshot() -> std::sync::Arc<MinorRegistrySnapshot>
 }
 
 pub(super) fn minor_registry_snapshot_in(gc: &GcRuntime) -> std::sync::Arc<MinorRegistrySnapshot> {
-    let mut cache = gc.minor_registry_cache.lock().unwrap();
+    let mut cache = gc
+        .minor_registry_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(snapshot) = &cache.snapshot
         && snapshot.generation == cache.generation
     {
         return std::sync::Arc::clone(snapshot);
     }
-    let trace = gc.trace_registry.lock().unwrap();
-    let drops = gc.drop_registry.lock().unwrap();
+    let trace = gc
+        .trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let drops = gc
+        .drop_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut generated_drop = false;
     let drops = drops
         .iter()
@@ -111,11 +120,26 @@ pub(super) fn trace_type_range_in(gc: &GcRuntime) -> (u32, u32) {
 }
 
 fn clear_hook_registries_in(gc: &GcRuntime) {
-    let mut cache = gc.minor_registry_cache.lock().unwrap();
-    gc.trace_registry.lock().unwrap().clear();
-    gc.concurrent_trace_registry.lock().unwrap().clear();
-    gc.concurrent_slice_registry.lock().unwrap().clear();
-    gc.drop_registry.lock().unwrap().clear();
+    let mut cache = gc
+        .minor_registry_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gc.trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    gc.concurrent_trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    gc.concurrent_slice_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    gc.drop_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     cache.changed();
     gc.minor_registry_generation.fetch_add(1, Ordering::Release);
 }
@@ -249,10 +273,22 @@ unsafe fn register_hooks_in(
     slice: Option<ConcurrentTraceSliceFn>,
 ) {
     // Common lock order also makes epoch capture and diagnostics coherent.
-    let mut cache = gc.minor_registry_cache.lock().unwrap();
-    let mut legacy = gc.trace_registry.lock().unwrap();
-    let mut traces = gc.concurrent_trace_registry.lock().unwrap();
-    let mut slices = gc.concurrent_slice_registry.lock().unwrap();
+    let mut cache = gc
+        .minor_registry_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut legacy = gc
+        .trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut traces = gc
+        .concurrent_trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slices = gc
+        .concurrent_slice_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     legacy.insert(type_id, stopped);
     widen_trace_type_range(gc, type_id);
     traces.remove(&type_id);
@@ -274,9 +310,18 @@ pub fn native_trace_modes() -> Vec<(u32, TraceMode)> {
 }
 
 fn native_trace_modes_in(gc: &GcRuntime) -> Vec<(u32, TraceMode)> {
-    let legacy = gc.trace_registry.lock().unwrap();
-    let traces = gc.concurrent_trace_registry.lock().unwrap();
-    let slices = gc.concurrent_slice_registry.lock().unwrap();
+    let legacy = gc
+        .trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let traces = gc
+        .concurrent_trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slices = gc
+        .concurrent_slice_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     legacy
         .keys()
         .map(|&id| {
@@ -292,10 +337,19 @@ pub(super) fn lookup_trace_contract_in(
     gc: &GcRuntime,
     type_id: u32,
 ) -> Option<(TraceFn, TraceMode)> {
-    let legacy = gc.trace_registry.lock().unwrap();
+    let legacy = gc
+        .trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let trace = *legacy.get(&type_id)?;
-    let traces = gc.concurrent_trace_registry.lock().unwrap();
-    let slices = gc.concurrent_slice_registry.lock().unwrap();
+    let traces = gc
+        .concurrent_trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slices = gc
+        .concurrent_slice_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Some((
         trace,
         trace_mode(traces.contains_key(&type_id), slices.contains_key(&type_id)),
@@ -318,9 +372,18 @@ pub(super) fn trace_registry_snapshot_in(
     IdMap<u32, ConcurrentTraceFn>,
     IdMap<u32, ConcurrentTraceSliceFn>,
 ) {
-    let legacy = gc.trace_registry.lock().unwrap();
-    let traces = gc.concurrent_trace_registry.lock().unwrap();
-    let slices = gc.concurrent_slice_registry.lock().unwrap();
+    let legacy = gc
+        .trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let traces = gc
+        .concurrent_trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slices = gc
+        .concurrent_slice_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     (
         legacy.keys().copied().collect(),
         traces.clone(),
@@ -379,10 +442,22 @@ pub unsafe fn willow_unregister_type(type_id: u32) {
 /// # Safety
 /// All affected objects and collector epochs must satisfy [willow_unregister_type].
 unsafe fn unregister_type_in(gc: &GcRuntime, type_id: u32) {
-    let mut cache = gc.minor_registry_cache.lock().unwrap();
-    let mut legacy = gc.trace_registry.lock().unwrap();
-    let mut traces = gc.concurrent_trace_registry.lock().unwrap();
-    let mut slices = gc.concurrent_slice_registry.lock().unwrap();
+    let mut cache = gc
+        .minor_registry_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut legacy = gc
+        .trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut traces = gc
+        .concurrent_trace_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slices = gc
+        .concurrent_slice_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     legacy.remove(&type_id);
     traces.remove(&type_id);
     slices.remove(&type_id);
@@ -601,8 +676,14 @@ pub unsafe fn willow_register_drop(type_id: u32, drop_fn: DropFn) {
 /// memory, enter the collector or safepoint. A finalizer must accept exclusive access to each
 /// dead initialized payload and release its owned resources exactly once.
 unsafe fn register_drop_in(gc: &GcRuntime, type_id: u32, drop_fn: DropFn) {
-    let mut cache = gc.minor_registry_cache.lock().unwrap();
-    gc.drop_registry.lock().unwrap().insert(type_id, drop_fn);
+    let mut cache = gc
+        .minor_registry_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gc.drop_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(type_id, drop_fn);
     cache.changed();
     gc.minor_registry_generation.fetch_add(1, Ordering::Release);
 }
@@ -612,7 +693,11 @@ pub(super) fn lookup_drop(type_id: u32) -> Option<DropFn> {
 }
 
 pub(super) fn lookup_drop_in(gc: &GcRuntime, type_id: u32) -> Option<DropFn> {
-    gc.drop_registry.lock().unwrap().get(&type_id).copied()
+    gc.drop_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&type_id)
+        .copied()
 }
 
 /// Hooks must remain leaf operations: no GC access or safepoints. A partially

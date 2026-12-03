@@ -138,11 +138,17 @@ impl WordStorage {
 
     #[cold]
     fn wait(&self) {
-        let mut waiter = self.waiters.lock().unwrap();
+        let mut waiter = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Keep state=2 when acquiring via this path, so release wakes another
         // sleeper even if a fresh fast-path caller barged between wakeups.
         while self.state.swap(2, Ordering::Acquire) != 0 {
-            waiter = self.wake.wait(waiter).unwrap();
+            waiter = self
+                .wake
+                .wait(waiter)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
@@ -150,7 +156,10 @@ impl WordStorage {
     fn wake_one(&self) {
         // Pair with the waiter's state check and atomic unlock-and-wait. This
         // prevents a release notification from racing ahead of the wait.
-        let _waiter = self.waiters.lock().unwrap();
+        let _waiter = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.wake.notify_one();
     }
 }
@@ -455,7 +464,10 @@ unsafe fn map_data<'a>(map: *mut u8) -> MapGuard<'a> {
     // SAFETY: The handle identifies a live, GC word-aligned MapStorage initialized by the
     // constructor.
     match &unsafe { storage(map) }.state {
-        MapState::Traced(data) => MapGuard::Shared(data.lock().unwrap()),
+        MapState::Traced(data) => MapGuard::Shared(
+            data.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
         MapState::Local(data) => {
             let guard = crate::preempt::NoPreemptGuard::enter();
             MapGuard::Local(data.access(), guard)
@@ -516,7 +528,7 @@ unsafe fn snapshot_map_slice(
     let mut data = match mutex.try_lock() {
         Ok(data) => data,
         Err(std::sync::TryLockError::WouldBlock) => return TraceSliceProgress::Retry,
-        Err(std::sync::TryLockError::Poisoned(_)) => panic!("map trace found poisoned storage"),
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
     };
     if !data.layout.value_is_ref {
         return TraceSliceProgress::Done;

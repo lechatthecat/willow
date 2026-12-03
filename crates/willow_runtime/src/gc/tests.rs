@@ -697,8 +697,8 @@ fn coord_a_panicking_collection_resumes_the_world() {
     reset_gc();
     // Now that every cycle stops the world, a cycle that panics has to put
     // the world back: an unwind that leaves `stop_requested` set parks every
-    // other mutator forever, and one that escapes the registry guard
-    // poisons it, so no later collection can run at all.
+    // other mutator forever. Recovering a poisoned guard alone cannot repair
+    // the stop protocol; unwind cleanup must explicitly resume the world.
     crate::gc::inject_invalid_runtime_root_for_test();
     let result = std::panic::catch_unwind(collect_internal);
     assert!(

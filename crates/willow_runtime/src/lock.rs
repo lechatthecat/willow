@@ -326,7 +326,9 @@ pub unsafe extern "C" fn willow_blocking_cell_new(value: i64, is_ref: i64) -> *m
 pub unsafe extern "C" fn willow_blocking_cell_get(raw: *mut c_void) -> i64 {
     // SAFETY: The caller keeps the matching constructor’s initialized WillowBlockingCell live.
     let m = unsafe { &*raw.cast::<WillowBlockingCell>() };
-    *m.value.lock().expect("mutex poisoned")
+    *m.value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// # Safety
@@ -338,7 +340,10 @@ pub unsafe extern "C" fn willow_blocking_cell_get(raw: *mut c_void) -> i64 {
 pub unsafe extern "C" fn willow_blocking_cell_set(raw: *mut c_void, value: i64) {
     // SAFETY: The caller keeps the matching constructor’s initialized WillowBlockingCell live.
     let m = unsafe { &*raw.cast::<WillowBlockingCell>() };
-    let mut slot = m.value.lock().expect("mutex poisoned");
+    let mut slot = m
+        .value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if m.is_ref {
         // Keep the old-value load and the store in the same critical section.
         // The barrier only publishes work; it never traces or reaches a safepoint.
@@ -386,7 +391,9 @@ pub unsafe extern "C" fn willow_blocking_rw_cell_new(value: i64, is_ref: i64) ->
 pub unsafe extern "C" fn willow_blocking_rw_cell_read(raw: *mut c_void) -> i64 {
     // SAFETY: The caller keeps the matching constructor’s initialized WillowBlockingRwCell live.
     let r = unsafe { &*raw.cast::<WillowBlockingRwCell>() };
-    *r.value.read().expect("rwlock poisoned")
+    *r.value
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// # Safety
@@ -398,7 +405,10 @@ pub unsafe extern "C" fn willow_blocking_rw_cell_read(raw: *mut c_void) -> i64 {
 pub unsafe extern "C" fn willow_blocking_rw_cell_write(raw: *mut c_void, value: i64) {
     // SAFETY: The caller keeps the matching constructor’s initialized WillowBlockingRwCell live.
     let r = unsafe { &*raw.cast::<WillowBlockingRwCell>() };
-    let mut slot = r.value.write().expect("rwlock poisoned");
+    let mut slot = r
+        .value
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if r.is_ref {
         // SAFETY: The reference cell supplies its previous word and incoming value. This
         // destination asserts no header bits.
@@ -502,6 +512,38 @@ mod tests {
             assert_eq!(willow_blocking_cell_get(m), 7);
             willow_blocking_cell_set(m, 42);
             assert_eq!(willow_blocking_cell_get(m), 42);
+        }
+    }
+
+    #[test]
+    fn poisoned_blocking_cells_preserve_abi_reads_and_writes() {
+        let _runtime = isolated_runtime();
+        // SAFETY: No collection runs between creation and the final access.
+        unsafe {
+            let mutex = willow_blocking_cell_new(7, 0);
+            let rwlock = willow_blocking_rw_cell_new(11, 0);
+            let cell = &*mutex.cast::<WillowBlockingCell>();
+            let rwcell = &*rwlock.cast::<WillowBlockingRwCell>();
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let _guard = cell.value.lock().unwrap();
+                    panic!("injected cell poison");
+                })
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let _guard = rwcell.value.write().unwrap();
+                    panic!("injected rwcell poison");
+                })
+                .is_err()
+            );
+            assert_eq!(willow_blocking_cell_get(mutex), 7);
+            assert_eq!(willow_blocking_rw_cell_read(rwlock), 11);
+            willow_blocking_cell_set(mutex, 42);
+            willow_blocking_rw_cell_write(rwlock, 43);
+            assert_eq!(willow_blocking_cell_get(mutex), 42);
+            assert_eq!(willow_blocking_rw_cell_read(rwlock), 43);
         }
     }
 

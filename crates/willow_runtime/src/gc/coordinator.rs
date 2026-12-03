@@ -140,7 +140,7 @@ pub(super) fn request_tracked() -> Option<Request> {
         .coord
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .mutators
         .contains_key(&std::thread::current().id())
     {
@@ -166,7 +166,10 @@ fn request_tracked_in(
     service_owner: Owner,
 ) -> Option<Request> {
     let owner = &runtime_owner.gc;
-    let mut coordinator = owner.coordinator.lock().unwrap();
+    let mut coordinator = owner
+        .coordinator
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if coordinator.is_none() {
         match Coordinator::new(service_owner) {
             Ok(created) => *coordinator = Some(created),
@@ -181,7 +184,9 @@ fn request_tracked_in(
     }
     let coordinator = coordinator.as_ref().unwrap();
     let (lock, cv) = &*coordinator.shared;
-    let mut state = lock.lock().unwrap();
+    let mut state = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if state.shutdown {
         return None;
     }
@@ -210,7 +215,12 @@ fn run(
         // Publish under coord so completion and stop requests share the
         // waiter's predicate lock. run_loop has released every GC owner.
         if let Some(owner) = owner.acquire() {
-            let _coord = owner.gc.coord.0.lock().unwrap();
+            let _coord = owner
+                .gc
+                .coord
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             completion.store(true, Ordering::Relaxed);
             owner.gc.budget_cv.notify_all();
         } else {
@@ -252,7 +262,8 @@ fn retry_backoff<'a>(
             || std::time::Duration::from_nanos(clock.now.load(Ordering::Acquire)),
             |state, _| {
                 clock.waits.fetch_add(1, Ordering::Release);
-                cv.wait(state).unwrap()
+                cv.wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
             },
         );
     }
@@ -260,16 +271,24 @@ fn retry_backoff<'a>(
     retry_backoff_with(
         state,
         || began.elapsed(),
-        |state, remaining| cv.wait_timeout(state, remaining).unwrap().0,
+        |state, remaining| {
+            cv.wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
+        },
     )
 }
 
 fn run_loop(service_owner: &Owner, shared: Arc<(Mutex<State>, Condvar)>) {
     let (lock, cv) = &*shared;
     loop {
-        let mut state = lock.lock().unwrap();
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !state.pending && !state.shutdown {
-            state = cv.wait(state).unwrap();
+            state = cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         if state.shutdown {
             return;
@@ -289,7 +308,9 @@ fn run_loop(service_owner: &Owner, shared: Arc<(Mutex<State>, Condvar)>) {
                 break true;
             }
             // Keep the selected requests owned until an actual collection.
-            let mut state = lock.lock().unwrap();
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.pending = true;
             if attempt == CollectionAttempt::ForeignOwner {
                 // Legacy root owners need not safepoint and have no common
@@ -300,7 +321,9 @@ fn run_loop(service_owner: &Owner, shared: Arc<(Mutex<State>, Condvar)>) {
             } else {
                 drop(state);
                 cycle_wait::wait_for_current_cycle_in(&owner);
-                state = lock.lock().unwrap();
+                state = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             if state.shutdown {
                 break false;
@@ -308,7 +331,9 @@ fn run_loop(service_owner: &Owner, shared: Arc<(Mutex<State>, Condvar)>) {
             state.pending = false;
             selected = state.requested;
         };
-        let mut state = lock.lock().unwrap();
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if succeeded {
             state.finished.store(selected, Ordering::Release);
         }
@@ -322,27 +347,49 @@ pub(super) fn shutdown() {
 }
 
 pub(super) fn shutdown_in(owner: &crate::runtime::Runtime) {
-    let Some(mut coordinator) = owner.gc.coordinator.lock().unwrap().take() else {
+    let Some(mut coordinator) = owner
+        .gc
+        .coordinator
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    else {
         return;
     };
     {
         let (lock, cv) = &*coordinator.shared;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pending = false;
         state.shutdown = true;
         cv.notify_one();
     }
     // The caller may still be a registered mutator. A blocking join would
     // deadlock a coordinator awaiting its root snapshot or fallback safepoint.
-    let mut coord = owner.gc.coord.0.lock().unwrap();
+    let mut coord = owner
+        .gc
+        .coord
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     while !coordinator.completed.load(Ordering::Relaxed) {
         if coord.stop_requested {
             drop(coord);
             safepoint::safepoint_in(owner);
-            coord = owner.gc.coord.0.lock().unwrap();
+            coord = owner
+                .gc
+                .coord
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         } else {
             RuntimeWaitObservation::coordinator_wait(|| &owner.gc.wait_observation);
-            coord = owner.gc.budget_cv.wait(coord).unwrap();
+            coord = owner
+                .gc
+                .budget_cv
+                .wait(coord)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
     drop(coord);
@@ -359,6 +406,34 @@ pub(super) fn shutdown_in(owner: &crate::runtime::Runtime) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poisoned_coordinator_condition_reacquires_and_observes_shutdown() {
+        let lock = Mutex::new(State {
+            retry_clock: Some(Arc::new(RetryClock::default())),
+            ..State::default()
+        });
+        let cv = Condvar::new();
+        let guard = lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut state = lock.lock().unwrap();
+                state.shutdown = true;
+                cv.notify_all();
+                panic!("injected coordinator poison at notification");
+            });
+            let state = retry_backoff(guard, &cv);
+            drop(state);
+            assert!(worker.join().is_err());
+        });
+        assert!(lock.is_poisoned());
+        let state = retry_backoff(
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &cv,
+        );
+        assert!(state.shutdown);
+    }
 
     #[derive(Default)]
     pub(super) struct RetryClock {

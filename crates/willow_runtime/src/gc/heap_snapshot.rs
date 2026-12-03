@@ -58,7 +58,10 @@ pub(crate) fn telemetry_heap_snapshot() -> (
 }
 
 pub(crate) fn survivor_snapshot() -> crate::gc_telemetry::GcSurvivorStats {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     sync_tlab_bytes(&mut state);
     let mut stats = state.survivor_stats;
     stats.minor_deferral_age_bytes = minor_deferral_age(&state);
@@ -176,7 +179,7 @@ pub extern "C" fn willow_gc_survivor_copies() -> i64 {
     runtime()
         .heap
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .survivor_stats
         .survivor_copies as i64
 }
@@ -184,7 +187,12 @@ pub extern "C" fn willow_gc_survivor_copies() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_survivor_bytes() -> i64 {
-    runtime().heap.lock().unwrap().survivor_stats.survivor_bytes as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .survivor_stats
+        .survivor_bytes as i64
 }
 
 #[unsafe(no_mangle)]
@@ -193,7 +201,7 @@ pub extern "C" fn willow_gc_tenured_objects() -> i64 {
     runtime()
         .heap
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .survivor_stats
         .tenured_objects as i64
 }
@@ -201,7 +209,12 @@ pub extern "C" fn willow_gc_tenured_objects() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tenured_bytes() -> i64 {
-    runtime().heap.lock().unwrap().survivor_stats.tenured_bytes as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .survivor_stats
+        .tenured_bytes as i64
 }
 
 #[unsafe(no_mangle)]
@@ -210,7 +223,7 @@ pub extern "C" fn willow_gc_pinned_promotions() -> i64 {
     runtime()
         .heap
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .survivor_stats
         .pinned_promotions as i64
 }
@@ -221,7 +234,7 @@ pub extern "C" fn willow_gc_survivor_space_reserved() -> i64 {
     runtime()
         .heap
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .survivor_stats
         .survivor_space_reserved as i64
 }
@@ -232,7 +245,7 @@ pub extern "C" fn willow_gc_survivor_space_live() -> i64 {
     runtime()
         .heap
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .survivor_stats
         .survivor_space_live as i64
 }
@@ -242,7 +255,10 @@ pub extern "C" fn willow_gc_survivor_space_live() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_total_allocated_bytes() -> i64 {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     sync_tlab_bytes(&mut state);
     state.total_allocated_bytes.min(i64::MAX as u64) as i64
 }
@@ -252,7 +268,10 @@ pub extern "C" fn willow_gc_total_allocated_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_allocated_bytes() -> i64 {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     sync_tlab_bytes(&mut state);
     state.allocated_bytes as i64
 }
@@ -260,7 +279,10 @@ pub extern "C" fn willow_gc_allocated_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_fast_allocations() -> i64 {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     sync_tlab_accounting(&mut state);
     state.tlab_fast_allocations as i64
 }
@@ -268,7 +290,10 @@ pub extern "C" fn willow_gc_tlab_fast_allocations() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_slow_allocations() -> i64 {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     old_lab::flush_all(&mut state);
     state.tlab_slow_allocations as i64
 }
@@ -276,37 +301,61 @@ pub extern "C" fn willow_gc_tlab_slow_allocations() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_refills() -> i64 {
-    runtime().heap.lock().unwrap().tlab_refills as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .tlab_refills as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_large_allocations() -> i64 {
-    runtime().heap.lock().unwrap().tlab_large_allocations as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .tlab_large_allocations as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_reserved_bytes() -> i64 {
-    runtime().heap.lock().unwrap().tlab_reserved_bytes as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .tlab_reserved_bytes as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_minor_collections() -> i64 {
-    runtime().heap.lock().unwrap().minor_collections as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .minor_collections as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_promoted_objects() -> i64 {
-    runtime().heap.lock().unwrap().promoted_objects as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .promoted_objects as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_moved_objects() -> i64 {
-    runtime().heap.lock().unwrap().moved_objects as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .moved_objects as i64
 }
 
 /// Completed global stops, including aborted ones: the world stopped either way.
@@ -339,27 +388,44 @@ fn saturating_i64(value: u64) -> i64 {
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_remembered_set_size() -> i64 {
     mutator_log::flush_current_in(crate::runtime::current());
-    runtime().heap.lock().unwrap().remembered_set.len() as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remembered_set
+        .len() as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_dirty_card_count() -> i64 {
     mutator_log::flush_current_in(crate::runtime::current());
-    runtime().heap.lock().unwrap().dirty_cards.len() as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .dirty_cards
+        .len() as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_write_barrier_hits() -> i64 {
     mutator_log::flush_current_in(crate::runtime::current());
-    runtime().heap.lock().unwrap().write_barrier_hits as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .write_barrier_hits as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_count() -> i64 {
-    let state = runtime().heap.lock().unwrap();
+    let state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let pinned = state
         .tlab_chunks
         .iter()
@@ -371,7 +437,10 @@ pub extern "C" fn willow_gc_old_region_count() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_reserved_bytes() -> i64 {
-    let state = runtime().heap.lock().unwrap();
+    let state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let regular: usize = state.old_regions.iter().map(|region| region.capacity).sum();
     let pinned: usize = state
         .tlab_chunks
@@ -385,7 +454,10 @@ pub extern "C" fn willow_gc_old_region_reserved_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_live_bytes() -> i64 {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     old_lab::flush_all(&mut state);
     let regular: usize = state
         .old_regions
@@ -404,7 +476,10 @@ pub extern "C" fn willow_gc_old_region_live_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_fragmentation_bytes() -> i64 {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     old_lab::flush_all(&mut state);
     let regular: usize = state
         .old_regions
@@ -426,7 +501,7 @@ pub extern "C" fn willow_gc_large_object_region_count() -> i64 {
     runtime()
         .heap
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .old_regions
         .iter()
         .filter(|region| region.kind == RegionKind::LargeObject)
@@ -439,7 +514,7 @@ pub extern "C" fn willow_gc_pinned_region_count() -> i64 {
     runtime()
         .heap
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .tlab_chunks
         .iter()
         .filter(|chunk| chunk.kind == RegionKind::Pinned)
@@ -449,7 +524,10 @@ pub extern "C" fn willow_gc_pinned_region_count() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_allocations() -> i64 {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     old_lab::flush_all(&mut state);
     state.old_region_allocations as i64
 }
@@ -457,7 +535,10 @@ pub extern "C" fn willow_gc_old_region_allocations() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_reuses() -> i64 {
-    let mut state = runtime().heap.lock().unwrap();
+    let mut state = runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     old_lab::flush_all(&mut state);
     state.old_region_reuses as i64
 }
@@ -465,13 +546,21 @@ pub extern "C" fn willow_gc_old_region_reuses() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_regions_released() -> i64 {
-    runtime().heap.lock().unwrap().old_regions_released as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .old_regions_released as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_major_collections() -> i64 {
-    runtime().heap.lock().unwrap().major_collections as i64
+    runtime()
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .major_collections as i64
 }
 
 /// Number of collections skipped because a foreign thread owned the root stack
@@ -496,7 +585,7 @@ pub(crate) fn pin_snapshot() -> Vec<crate::gc_telemetry::GcPinRecord> {
     runtime()
         .heap
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .pin_records
         .values()
         .cloned()
@@ -511,7 +600,11 @@ pub(crate) fn diagnostic_coordination() -> Option<(u64, u64, u64)> {
     {
         return None;
     }
-    let coord = runtime().coord.0.try_lock().ok()?;
+    let coord = match runtime().coord.0.try_lock() {
+        Ok(coord) => coord,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
     Some((
         coord.mutators.len() as u64,
         coord.parked.len() as u64,
@@ -525,7 +618,11 @@ pub(crate) fn diagnostic_survivors() -> Option<crate::gc_telemetry::GcSurvivorSt
     {
         return None;
     }
-    let state = runtime().heap.try_lock().ok()?;
+    let state = match runtime().heap.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
     let mut stats = state.survivor_stats;
     stats.minor_deferral_age_bytes = minor_deferral_age(&state);
     Some(stats)
@@ -548,4 +645,51 @@ pub fn survivor_reserve_snapshot() -> crate::gc_telemetry::SurvivorReserveStats 
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .survivor_reserve_stats
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_heap_and_coordination_keep_diagnostics_and_collection_available() {
+        let _runtime = isolated_runtime();
+        // SAFETY: This fresh isolated runtime has no live allocations or mutators.
+        unsafe { willow_gc_init() };
+        let root = GcRootHandle::new(willow_alloc(8));
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = runtime().heap.lock().unwrap();
+                panic!("injected heap poison");
+            })
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = runtime().coord.0.lock().unwrap();
+                panic!("injected coordination poison");
+            })
+            .is_err()
+        );
+        assert!(diagnostic_memory_snapshot().is_some());
+        assert!(diagnostic_coordination().is_some());
+        assert!(diagnostic_survivors().is_some());
+        let heap = runtime()
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(diagnostic_memory_snapshot().is_none());
+        assert!(diagnostic_survivors().is_none());
+        drop(heap);
+        let coord = runtime()
+            .coord
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(diagnostic_coordination().is_none());
+        drop(coord);
+        willow_gc_collect();
+        assert!(!root.load().is_null());
+        assert!(diagnostic_memory_snapshot().is_some());
+    }
 }

@@ -45,7 +45,10 @@ impl Default for Progress {
 }
 
 pub(super) fn record_skip(owner: &GcRuntime, reason: GcSkipReason) {
-    let mut progress = owner.progress.lock().unwrap();
+    let mut progress = owner
+        .progress
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     owner
         .skipped_foreign_owner_collections
         .fetch_add(1, Ordering::Relaxed);
@@ -57,7 +60,10 @@ pub(super) fn record_skip(owner: &GcRuntime, reason: GcSkipReason) {
 
 // Caller has synchronized allocation accounting under heap. No scans added.
 pub(super) fn record_success(owner: &GcRuntime, allocated: u64) {
-    let mut progress = owner.progress.lock().unwrap();
+    let mut progress = owner
+        .progress
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     progress.last_success_ns = crate::gc_telemetry::timestamp_ns();
     progress.allocated_at_success = allocated;
     progress.skip_started = None;
@@ -68,9 +74,15 @@ pub(super) fn record_success(owner: &GcRuntime, allocated: u64) {
 /// diagnostic is O(TLAB records + old allocation buffers), never on the allocation hot path.
 pub fn gc_progress() -> GcProgressV1 {
     let owner = runtime();
-    let mut heap = owner.heap.lock().unwrap();
+    let mut heap = owner
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     sync_tlab_bytes(&mut heap);
-    let progress = owner.progress.lock().unwrap();
+    let progress = owner
+        .progress
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = crate::gc_telemetry::timestamp_ns();
     GcProgressV1 {
         skipped_collections: owner
@@ -105,7 +117,10 @@ pub unsafe extern "C" fn willow_gc_progress_v1(output: *mut GcProgressV1) -> boo
 }
 
 pub(super) fn reset(owner: &GcRuntime) {
-    *owner.progress.lock().unwrap() = Progress::default();
+    *owner
+        .progress
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Progress::default();
 }
 
 #[cfg(test)]

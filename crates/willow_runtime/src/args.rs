@@ -41,7 +41,10 @@ impl Arguments {
     /// strings readable, immutable and at stable addresses through their last runtime use,
     /// including any readers still in flight after replacement.
     unsafe fn store(&self, argc: i32, argv: *mut *mut c_char) {
-        let mut args = self.state.lock().expect("runtime args mutex poisoned");
+        let mut args = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         args.argc = argc;
         args.argv = argv as usize;
         if argc > 1 && !argv.is_null() {
@@ -56,12 +59,15 @@ impl Arguments {
     fn len(&self) -> i64 {
         self.state
             .lock()
-            .expect("runtime args mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .user_argc as i64
     }
     fn arg(&self, index: i64, allocate: impl FnOnce(&str) -> *mut u8) -> *mut u8 {
         let s = {
-            let args = self.state.lock().expect("runtime args mutex poisoned");
+            let args = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if index < 0 || index >= args.user_argc as i64 || args.user_argv == 0 {
                 return std::ptr::null_mut();
             }
@@ -82,7 +88,10 @@ impl Arguments {
     }
     fn array(&self, allocate: impl Fn(&str) -> *mut u8) -> *mut u8 {
         let (user_argc, user_argv) = {
-            let args = self.state.lock().expect("runtime args mutex poisoned");
+            let args = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (args.user_argc, args.user_argv)
         };
         let len = user_argc.max(0) as i64;
@@ -123,7 +132,10 @@ impl Arguments {
     }
     fn program_name(&self, allocate: impl FnOnce(&str) -> *mut u8) -> *mut u8 {
         let s = {
-            let args = self.state.lock().expect("runtime args mutex poisoned");
+            let args = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let program = if args.argc <= 0 || args.argv == 0 {
                 std::ptr::null_mut()
             } else {

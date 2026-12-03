@@ -20,7 +20,10 @@ impl RootTlabs {
     }
 
     fn insert_view(&self, base: usize, bits: &Arc<concurrent_bitmap::ConcurrentMarkBits>) {
-        let mut pages = self.0.write().unwrap();
+        let mut pages = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for page in base / GC_TLAB_CHUNK_SIZE..=base.div_ceil(GC_TLAB_CHUNK_SIZE) {
             let candidates = pages.entry(page).or_default();
             let slot = candidates
@@ -32,7 +35,10 @@ impl RootTlabs {
     }
 
     pub(super) fn remove(&self, base: usize) {
-        let mut pages = self.0.write().unwrap();
+        let mut pages = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for page in base / GC_TLAB_CHUNK_SIZE..=base.div_ceil(GC_TLAB_CHUNK_SIZE) {
             let candidates = pages.get_mut(&page).expect("registered TLAB extent");
             let slot = candidates
@@ -47,12 +53,18 @@ impl RootTlabs {
     }
 
     pub(super) fn clear(&self) {
-        *self.0.write().unwrap() = IdMap::default();
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = IdMap::default();
     }
 
     pub(super) fn generation(&self, address: usize) -> Option<u8> {
         let header = address.checked_sub(GC_HEADER_SIZE)?;
-        let pages = self.0.read().unwrap();
+        let pages = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (base, starts) in pages.get(&(header / GC_TLAB_CHUNK_SIZE))?.iter().flatten() {
             self.1.observe(|visits| {
                 visits.fetch_add(1, Ordering::Relaxed);

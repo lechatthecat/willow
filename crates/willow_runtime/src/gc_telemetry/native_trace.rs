@@ -32,13 +32,16 @@ impl NativeTrace {
     pub(crate) fn snapshot(&self) -> Vec<NativeTraceStats> {
         self.stats
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|rows| rows.values().copied().collect())
             .unwrap_or_default()
     }
     pub(crate) fn reset(&self) {
-        let mut stats = self.stats.lock().unwrap();
+        let mut stats = self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.generation.fetch_add(1, Ordering::Relaxed);
         if let Some(rows) = stats.as_mut() {
             rows.clear();
@@ -101,7 +104,11 @@ impl Drop for Counts<'_> {
         if self.rows.is_empty() {
             return;
         }
-        let mut stats = self.owner.stats.lock().unwrap();
+        let mut stats = self
+            .owner
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.generation != self.owner.generation.load(Ordering::Relaxed) {
             return;
         }

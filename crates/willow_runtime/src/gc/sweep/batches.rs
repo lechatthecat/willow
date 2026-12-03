@@ -144,7 +144,10 @@ pub(crate) struct ActiveSweep {
 impl ActiveSweep {
     fn publish(&self, job: Option<Arc<Mutex<Cursor>>>) {
         let present = job.is_some();
-        *self.cursor.lock().unwrap() = job;
+        *self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = job;
         self.flag.store(present, Ordering::Release);
     }
 }
@@ -156,16 +159,16 @@ pub(super) fn assist_in(owner: &crate::runtime::Runtime) {
     }
     let job = match active.cursor.try_lock() {
         Ok(active) => active.clone(),
-        Err(_) => return,
+        Err(TryLockError::Poisoned(error)) => error.into_inner().clone(),
+        Err(TryLockError::WouldBlock) => return,
     };
     if let Some(job) = job {
-        match job.try_lock() {
-            Ok(mut cursor) => {
-                cursor.batch_in(owner, ALLOCATION, true);
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Poisoned(_)) => panic!("sweep cursor poisoned"),
-        }
+        let mut cursor = match job.try_lock() {
+            Ok(cursor) => cursor,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        cursor.batch_in(owner, ALLOCATION, true);
     }
 }
 
@@ -173,12 +176,25 @@ pub(super) fn execute_in(owner: &crate::runtime::Runtime, mut plan: SweepPlan) -
     let began = Instant::now();
     drop(std::mem::take(&mut plan.stale_storage));
     let job = Arc::new(Mutex::new(Cursor::new_in(owner, plan)));
-    job.lock().unwrap().report.setup_ns = began.elapsed().as_nanos() as u64;
-    assert!(owner.gc.active_sweep.cursor.lock().unwrap().is_none());
+    job.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .report
+        .setup_ns = began.elapsed().as_nanos() as u64;
+    assert!(
+        owner
+            .gc
+            .active_sweep
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    );
     owner.gc.active_sweep.publish(Some(job.clone()));
     loop {
         let (done, completed) = {
-            let mut cursor = job.lock().unwrap();
+            let mut cursor = job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let before = cursor.old;
             cursor.batch_in(owner, BACKGROUND, false);
             (cursor.done, (cursor.old > before).then(|| cursor.old - 1))
@@ -194,18 +210,23 @@ pub(super) fn execute_in(owner: &crate::runtime::Runtime, mut plan: SweepPlan) -
         }
     }
     owner.gc.active_sweep.publish(None);
-    let mut cursor = job.lock().unwrap();
+    let mut cursor = job
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cursor.report.sweep_wall_ns = began.elapsed().as_nanos() as u64;
     if let Some(marking) = &cursor.plan.marking {
         {
-            let mut work = marking.work.lock().unwrap();
+            let mut work = marking
+                .work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             work.sweep_assist_cpu_ns = cursor.report.assist_cpu_ns;
             work.sweep_cpu_incomplete = cursor.report.assist_cpu_incomplete;
         }
         marking
             .phase
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .transition(old_cycle::Phase::Idle);
     }
     owner
@@ -402,10 +423,14 @@ impl Cursor {
                 match owner.gc.heap.try_lock() {
                     Ok(state) => state,
                     Err(TryLockError::WouldBlock) => return (true, 1),
-                    Err(TryLockError::Poisoned(_)) => panic!("GC heap poisoned"),
+                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
                 }
             } else {
-                owner.gc.heap.lock().unwrap()
+                owner
+                    .gc
+                    .heap
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
             };
             let waited = elapsed_ns(wait);
             self.report.heap_wait_ns += waited;
@@ -456,10 +481,14 @@ impl Cursor {
             match owner.gc.heap.try_lock() {
                 Ok(state) => state,
                 Err(TryLockError::WouldBlock) => return (false, 1),
-                Err(TryLockError::Poisoned(_)) => panic!("GC heap poisoned"),
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
             }
         } else {
-            owner.gc.heap.lock().unwrap()
+            owner
+                .gc
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
         let waited_ns = elapsed_ns(wait);
         self.report.heap_wait_ns = self.report.heap_wait_ns.saturating_add(waited_ns);
@@ -758,7 +787,7 @@ impl Cursor {
             let hooks = match owner.gc.drop_registry.try_lock() {
                 Ok(hooks) => hooks,
                 Err(TryLockError::WouldBlock) => return Action::Yield,
-                Err(TryLockError::Poisoned(_)) => panic!("drop registry poisoned"),
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
             };
             if hooks.is_empty() {
                 let first = HeapObject::from_raw(chunk.base.cast()).unwrap();
@@ -1045,7 +1074,7 @@ fn sweep_drop(owner: &GcRuntime, type_id: u32) -> Result<Option<DropFn>, ()> {
     match owner.drop_registry.try_lock() {
         Ok(registry) => Ok(registry.get(&type_id).copied()),
         Err(TryLockError::WouldBlock) => Err(()),
-        Err(TryLockError::Poisoned(_)) => panic!("drop registry poisoned"),
+        Err(TryLockError::Poisoned(error)) => Ok(error.into_inner().get(&type_id).copied()),
     }
 }
 
@@ -1256,6 +1285,89 @@ mod tests {
         crate::gc::deterministic_remark_clock_for_test();
         let (_, plan) = mark_closure::finish(&cycle, Instant::now()).unwrap();
         Cursor::new(plan)
+    }
+
+    #[test]
+    fn poisoned_sweep_publication_allows_subsequent_collections() {
+        let _runtime = isolated_runtime();
+        let owner = crate::runtime::current();
+        let root = GcRootHandle::new(willow_alloc(8));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = owner.gc.active_sweep.cursor.lock().unwrap();
+                panic!("injected sweep publication poison before collection");
+            }))
+            .is_err()
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                try_collect_internal(),
+                CollectionAttempt::Completed
+            ));
+            assert!(!root.load().is_null());
+            assert!(owner.gc.active_sweep.cursor.is_poisoned());
+            assert!(
+                owner
+                    .gc
+                    .active_sweep
+                    .cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_none()
+            );
+            assert!(!owner.gc.active_sweep.flag.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn poisoned_sweep_locks_keep_assistance_and_drop_lookup_available() {
+        let _runtime = isolated_runtime();
+        let job = Arc::new(Mutex::new(closed_cursor()));
+        let owner = crate::runtime::current();
+        owner.gc.active_sweep.publish(Some(job.clone()));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = job.lock().unwrap();
+                panic!("injected sweep cursor poison");
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = owner.gc.active_sweep.cursor.lock().unwrap();
+                panic!("injected sweep publication poison");
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = owner.gc.drop_registry.lock().unwrap();
+                panic!("injected drop registry poison");
+            }))
+            .is_err()
+        );
+        assert!(sweep_drop(&owner.gc, u32::MAX).unwrap().is_none());
+        let held = owner
+            .gc
+            .drop_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(sweep_drop(&owner.gc, u32::MAX).is_err());
+        drop(held);
+        assist_in(owner);
+        assert!(
+            job.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .report
+                .batches
+                >= 1
+        );
+        owner.gc.active_sweep.publish(None);
+        finish(
+            &mut job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 
     #[test]

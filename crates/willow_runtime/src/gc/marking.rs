@@ -174,7 +174,11 @@ impl Drop for MarkBatch<'_> {
                 crate::gc_telemetry::workers::thread_cpu_ns()?.checked_sub(start)
             });
             assist::record_mark_cpu(cpu);
-            let mut total = self.cycle.work.lock().unwrap();
+            let mut total = self
+                .cycle
+                .work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             total.objects = total.objects.saturating_add(self.work.objects);
             total.frame_scans = total.frame_scans.saturating_add(self.work.frame_scans);
             total.marked_bytes = total.marked_bytes.saturating_add(self.work.marked_bytes);
@@ -195,18 +199,26 @@ impl Drop for MarkBatch<'_> {
             // Byte-free items (zero-slot native or Retry slices) stay out of
             // the rate sample but still count as completed, so closure sees
             // an advancing native cursor as progress.
-            let mut total = self.cycle.work.lock().unwrap();
+            let mut total = self
+                .cycle
+                .work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             total.objects = total.objects.saturating_add(self.work.objects);
         }
         if !self.deferred.is_empty() {
             self.cycle
                 .deferred
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .append(&mut self.deferred);
         }
         if !self.unindexed.is_empty() {
-            let mut unindexed = self.cycle.unindexed.lock().unwrap();
+            let mut unindexed = self
+                .cycle
+                .unindexed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let pending = std::mem::take(&mut self.unindexed);
             if self.cycle.late_published.load(Ordering::Relaxed) && !std::thread::panicking() {
                 // Late publication already took the shared set: recheck these
@@ -369,9 +381,15 @@ impl ConcurrentCycle {
             // objects that roots and SATB values name: retain those until
             // `publish_late` rechecks them.
             if self.objects.reader().needs_start_publication(address) {
-                self.unindexed.lock().unwrap().insert(address);
+                self.unindexed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(address);
             } else if !late_published {
-                let mut unindexed = self.unindexed.lock().unwrap();
+                let mut unindexed = self
+                    .unindexed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !self.late_published.load(Ordering::Relaxed) {
                     unindexed.insert(address);
                 } else {
@@ -391,7 +409,10 @@ impl ConcurrentCycle {
     pub(super) fn publish_late(&self, late: epoch_index::LatePreparation) {
         self.objects.publish_late(late);
         let pending = {
-            let mut unindexed = self.unindexed.lock().unwrap();
+            let mut unindexed = self
+                .unindexed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.late_published.store(true, Ordering::Release);
             std::mem::take(&mut *unindexed)
         };
@@ -665,7 +686,10 @@ impl ConcurrentCycle {
     /// Minor owns all readers and transports pending continuations before source
     /// reclamation. Move retry history with them: relocation is not progress.
     pub(super) fn remap_recovery_native_retries(&self, remap: impl Fn(usize) -> Option<usize>) {
-        let mut retries = self.recovery_native_retries.lock().unwrap();
+        let mut retries = self
+            .recovery_native_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *retries = std::mem::take(&mut *retries)
             .into_iter()
             .filter_map(|(address, history)| remap(address).map(|target| (target, history)))
@@ -688,7 +712,10 @@ impl ConcurrentCycle {
         let slots = children.len() - before;
         assert!(slots <= MAX_SLOTS, "native trace exceeded its slot budget");
         if self.recovering.load(Ordering::Acquire) {
-            let mut retries = self.recovery_native_retries.lock().unwrap();
+            let mut retries = self
+                .recovery_native_retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if matches!(next, TraceSliceProgress::Retry) {
                 let entry = retries.entry(value).or_insert((offset, 0));
                 assert_eq!(entry.0, offset, "retry cursor changed without progress");
@@ -1178,7 +1205,12 @@ pub(super) fn shutdown_mark_workers_in(owner: &crate::runtime::Runtime) {
     coordinator::shutdown_in(owner);
     // Called after user main returns, or by isolated runtime reset. No active
     // cycle can outlive Pool::run(), which holds this mutex until readers leave.
-    let pool = owner.gc.marker_workers.lock().unwrap().take();
+    let pool = owner
+        .gc
+        .marker_workers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     if let Some(mut pool) = pool {
         pool.stop(std::time::Duration::from_secs(2));
     }
@@ -1275,7 +1307,10 @@ pub(super) fn cached_cycle_in(owner: &GcRuntime) -> Option<(u64, Arc<ConcurrentC
         return cycle.map(|cycle| (generation, cycle));
     }
     let (generation, cycle) = {
-        let state = owner.heap.lock().unwrap();
+        let state = owner
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             owner.assist_cycle_generation.load(Ordering::Relaxed),
             state.concurrent_cycle.clone(),
@@ -1392,7 +1427,10 @@ pub(super) fn assist_concurrent_mark_in(owner: &crate::runtime::Runtime, allocat
 const STALL_RETRY_LIMIT: u64 = 16;
 
 fn completed_work(cycle: &ConcurrentCycle) -> u64 {
-    let work = cycle.work.lock().unwrap();
+    let work = cycle
+        .work
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     work.marked_bytes
         .saturating_add(work.scanned_bytes)
         .saturating_add(work.descriptor_bytes)
@@ -1450,7 +1488,10 @@ fn assist_batch(owner: &crate::runtime::Runtime, cycle: &ConcurrentCycle) -> u64
         }
     };
     let overhead = cpu.overhead();
-    let mut total = cycle.work.lock().unwrap();
+    let mut total = cycle
+        .work
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(overhead) = overhead {
         if let Some(cpu) = total.cpu_ns.checked_add(overhead) {
             total.cpu_ns = cpu;

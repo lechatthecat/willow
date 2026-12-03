@@ -457,7 +457,10 @@ impl NetpollService {
     }
 
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut RuntimeNetPoll) -> R) -> R {
-        let mut guard = self.poll.lock().expect("netpoll mutex poisoned");
+        let mut guard = self
+            .poll
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = f(&mut guard);
         self.has_waiters
             .store(guard.has_waiters(), Ordering::Release);

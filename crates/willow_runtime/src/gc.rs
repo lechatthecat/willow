@@ -753,7 +753,7 @@ fn charge_external_in(owner: &GcRuntime, bytes: usize) -> bool {
     }
     // Serialize increases with region reservations. Releases need no heap lock,
     // so finalizers also work during reset and stop-the-world collection.
-    let mut state = owner.heap.lock().unwrap();
+    let mut state = owner.heap.lock().unwrap_or_else(PoisonError::into_inner);
     // Exact inputs for the crossing checks below.
     quiesce_external_charges_in(owner);
     if !can_reserve_in(owner, &mut state, bytes) {
@@ -946,7 +946,10 @@ fn collect_for_budget() {
 }
 
 fn collect_for_budget_in(owner: &crate::runtime::Runtime) {
-    pacer::allocation_failure_in(owner, &owner.gc.heap.lock().unwrap());
+    pacer::allocation_failure_in(
+        owner,
+        &owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner),
+    );
     let _interval = crate::gc_telemetry::observations::Span::for_runtime(
         owner,
         crate::gc_telemetry::observations::Kind::AllocationStall,
@@ -1908,7 +1911,12 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(debug_assertions)]
-        if let Some(message) = marking.invalid_root.lock().unwrap().take() {
+        if let Some(message) = marking
+            .invalid_root
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             crate::gc_telemetry::failure_record::emit_in(owner, "invariant", &message);
             panic!("willow gc: invalid GC pointer in root snapshot: {message}");
         }
@@ -1920,7 +1928,11 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
             // threads. Its elected collector still drains the same bounded
             // mark work, without fabricating a static lifetime or panicking.
             let shareable = coordinator::Lease::for_runtime(owner).is_some();
-            let mut workers = owner.gc.marker_workers.lock().unwrap();
+            let mut workers = owner
+                .gc
+                .marker_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if shareable && workers.is_none() {
                 *workers = mark_workers::Pool::new_for_runtime(*owner.marker_count, owner).ok();
             }
@@ -1929,31 +1941,31 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
                 .filter(|pool| shareable && pool.count() != 0 && old_cycle::concurrent_enabled())
             {
                 pool.run(owner, &marking, budget);
-            } else {
+            } else if old_cycle::concurrent_enabled() {
                 // The elected collector is a registered, slotless queue reader.
                 // Missing background workers must not force unrestricted STW work.
-                if old_cycle::concurrent_enabled() {
-                    marking.drain_checked_until_in(
-                        owner,
-                        256,
-                        Some(std::time::Instant::now() + std::time::Duration::from_millis(1)),
-                    );
-                } else {
-                    marking.worker_failed.store(true, Ordering::Release);
-                }
+                marking.drain_checked_until_in(
+                    owner,
+                    256,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(1)),
+                );
+            } else {
+                marking.worker_failed.store(true, Ordering::Release);
             }
         }
         minor::service_pending_in(owner);
         let closed = mark_closure::finish_in(owner, &marking, started);
         let concurrent_closed = closed.is_some();
-        let result = if let Some((work, plan)) = closed {
+        let (mut work, plan, stopped_freed) = if let Some((work, plan)) = closed {
             (work, Some(plan), 0)
         } else {
             mark_closure::finish_stopped_in(owner, &marking, started)
         };
-        let (mut work, plan, stopped_freed) = result;
         if gc_log {
-            let waves = *marking.closure_waves.lock().unwrap();
+            let waves = *marking
+                .closure_waves
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             eprintln!(
                 "[gc] closure waves={} drains={} queue_pending={} active_drains={} candidate_rejected={} recheck_rejected={} stalled={} stall_escalations={} cap_exhausted={} concurrent_closed={}",
                 waves.waves,
@@ -1970,12 +1982,12 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
         }
         let freed = plan.map_or(stopped_freed, |plan| sweep::concurrent_in(owner, plan));
         {
-            let swept = marking.work.lock().unwrap();
+            let swept = marking.work.lock().unwrap_or_else(PoisonError::into_inner);
             work.sweep_assist_cpu_ns = swept.sweep_assist_cpu_ns;
             work.sweep_cpu_incomplete = swept.sweep_cpu_incomplete;
         }
         minor::service_pending_in(owner);
-        let mut state = owner.gc.heap.lock().unwrap();
+        let mut state = owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner);
         tlab::sync_tlab_bytes_in(&owner.gc, &mut state);
         let after = state.allocated_bytes as u64;
         state.last_major_live_bytes = after;
@@ -2010,7 +2022,7 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
                 owner,
                 crate::gc_telemetry::stops::StopReason::Recovery,
                 |coord, stop_work| {
-                    let mut state = owner.gc.heap.lock().unwrap();
+                    let mut state = owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner);
                     flush_satb_all_locked(coord, &mut state);
                     old_lab::retire_all_in(&owner.gc, &mut state);
                     owner.gc.mark_phase().store(0, Ordering::Release);
@@ -2031,7 +2043,7 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
     // finish_concurrent may emit telemetry: never call it with the heap locked.
     // Collector serialization remains held until all next-cycle policy is ready.
     {
-        let mut state = owner.gc.heap.lock().unwrap();
+        let mut state = owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner);
         tlab::sync_tlab_bytes_in(&owner.gc, &mut state);
         let previous_goal = state.threshold_bytes as u64;
         let bytes = policy_allocated_total_in(&owner.gc, &state);
@@ -2065,7 +2077,7 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
     }
 
     if gc_log {
-        let state = owner.gc.heap.lock().unwrap();
+        let state = owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner);
         eprintln!(
             "gc: heap_before={}B freed={}B heap_after={}B total_allocs={} total_frees={}",
             heap_before, freed, state.allocated_bytes, state.total_allocs, state.total_frees,
@@ -2108,7 +2120,10 @@ fn checked_payload_to_header(
     payload: *mut u8,
     context: &str,
 ) -> *mut GcHeader {
-    let result = validate_payload_pointer_locked(&owner.gc.heap.lock().unwrap(), payload);
+    let result = validate_payload_pointer_locked(
+        &owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner),
+        payload,
+    );
     result.unwrap_or_else(|message| {
         crate::gc_telemetry::failure_record::emit_in(owner, "invariant", &message);
         panic!("willow gc: invalid GC pointer in {context}: {message}");
@@ -2126,7 +2141,13 @@ fn checked_payload_to_header(
 
 #[cfg(all(debug_assertions, test))]
 fn validate_payload_pointer(payload: *mut u8, _context: &str) -> Result<*mut GcHeader, String> {
-    validate_payload_pointer_locked(&runtime().heap.lock().unwrap(), payload)
+    validate_payload_pointer_locked(
+        &runtime()
+            .heap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        payload,
+    )
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -2177,7 +2198,13 @@ fn validate_payload_pointer_locked(
 
 /// Give a cold collector bounded runway when scheduler execution begins.
 pub(crate) fn scheduler_start(workers: usize) {
-    nursery::scheduler_start(&mut runtime().heap.lock().unwrap(), workers);
+    nursery::scheduler_start(
+        &mut runtime()
+            .heap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        workers,
+    );
 }
 
 /// Lock a runtime mutex for `reset_internal`, recovering and clearing poison.
@@ -2626,7 +2653,10 @@ pub fn acceptance_collect_scoped() -> u64 {
     let mut armed = false;
     cycle_wait::collect_explicit_after(|| {
         let clean = {
-            let heap = runtime().heap.lock().unwrap();
+            let heap = runtime()
+                .heap
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             crate::gc_telemetry::footprint::window_begin(
                 (heap.old_reserved_bytes as u64).saturating_add(heap.tlab_reserved_bytes as u64),
             )
@@ -2700,7 +2730,10 @@ pub fn acceptance_inject(kind: &str) {
             owner.join().unwrap();
         }
         "lock_stall" => {
-            let heap = runtime().heap.lock().unwrap();
+            let heap = runtime()
+                .heap
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let worker = std::thread::spawn(crate::runtime::serving(|| {
                 let _registration = MutatorRegistration::new();
                 std::hint::black_box(willow_alloc(64));

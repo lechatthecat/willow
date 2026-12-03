@@ -133,14 +133,22 @@ impl Pool {
         for index in 0..count {
             let shared = pool.shared.clone();
             let measurements = measurements.clone();
-            shared.0.lock().unwrap().remaining_workers += 1;
+            shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remaining_workers += 1;
             match crate::runtime::spawn_serving(
                 std::thread::Builder::new().name(format!("willow-gc-mark-{index}")),
                 move || worker_main_indexed(shared, index, measurements, profile_enabled),
             ) {
                 Ok(thread) => pool.threads.push(thread),
                 Err(error) => {
-                    pool.shared.0.lock().unwrap().remaining_workers -= 1;
+                    pool.shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remaining_workers -= 1;
                     telemetry.record_failure(Failure::Spawn);
                     pool.stop(std::time::Duration::from_secs(2));
                     return Err(error);
@@ -166,11 +174,19 @@ impl Pool {
         // yet awake. Completion is published only after all readers unregister.
         let runtime = super::coordinator::Lease::for_runtime(owner)
             .expect("background marking requires a shared runtime owner");
-        let pacing = owner.gc.heap.lock().unwrap().pacer.enabled();
+        let pacing = owner
+            .gc
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pacer
+            .enabled();
         let _job_owner = cycle.termination.enter();
         let (lock, cv) = &*self.shared;
         {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(state.remaining, 0);
             assert!(!state.shutdown);
             state.generation = state
@@ -217,7 +233,9 @@ impl Pool {
             return;
         }
         let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Production shutdown occurs after run() has quiesced all readers.
         assert_eq!(state.remaining, 0, "cannot shut down active heap readers");
         state.shutdown = true;
@@ -237,7 +255,10 @@ impl Pool {
                 }
                 break;
             }
-            state = cv.wait_timeout(state, remaining).unwrap().0;
+            state = cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
         drop(state);
         for thread in self.threads.drain(..) {
@@ -277,7 +298,10 @@ fn worker_main_indexed(
         worker_loop(shared.clone(), index, profile_enabled);
         drop(_lifetime);
         // worker_loop has dropped its scratch storage and all epoch owners.
-        let mut state = shared.0.lock().unwrap();
+        let mut state = shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.remaining_workers -= 1;
         state.observation.completed();
         if state.remaining_workers == 0 {
@@ -294,9 +318,13 @@ fn worker_loop(shared: Arc<(Mutex<State>, Condvar)>, index: usize, profile_enabl
     let mut children = Vec::new();
     loop {
         let idle_start = profile_enabled.then(std::time::Instant::now);
-        let mut state = lock.lock().unwrap();
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !state.shutdown && state.generation == generation {
-            state = cv.wait(state).unwrap();
+            state = cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         if state.shutdown {
             return;
@@ -381,7 +409,9 @@ fn worker_loop(shared: Arc<(Mutex<State>, Condvar)>, index: usize, profile_enabl
         drop(measurement);
         drop(profile);
         drop(job);
-        let mut state = lock.lock().unwrap();
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.remaining -= 1;
         cv.notify_all();
     }
@@ -631,10 +661,9 @@ mod termination_tests {
         if std::env::var_os(GC_FATAL_CASE).is_some() {
             let pool = Pool::new(0).unwrap();
             let shared = pool.shared.clone();
-            let _ = std::panic::catch_unwind(|| {
-                let _state = shared.0.lock().unwrap();
-                panic!("poison worker state");
-            });
+            // A published generation must have a job. Poison alone is advisory
+            // and must no longer be used to manufacture an infrastructure panic.
+            shared.0.lock().unwrap().generation = 1;
             worker_main(shared);
             return;
         }
@@ -642,6 +671,31 @@ mod termination_tests {
             "gc::mark_workers::termination_tests::shutdown_notification_worker_infrastructure_panic_remains_fatal",
             "marker shutdown panic",
             "runtime fatal: Rust panic in GC marker worker",
+        );
+    }
+
+    #[test]
+    fn poisoned_marker_state_allows_shutdown_without_a_second_panic() {
+        let pool = Pool::new(0).unwrap();
+        let shared = pool.shared.clone();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut state = shared.0.lock().unwrap();
+                // This test supplies the one worker synchronously after unwinding.
+                state.remaining_workers = 1;
+                state.shutdown = true;
+                panic!("injected marker state poison");
+            })
+            .is_err()
+        );
+        worker_main(shared.clone());
+        assert_eq!(
+            shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remaining_workers,
+            0
         );
     }
 

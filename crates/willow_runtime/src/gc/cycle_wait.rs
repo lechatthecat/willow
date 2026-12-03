@@ -163,7 +163,13 @@ pub(super) fn wait_for_sweep_budget_in(owner: &crate::runtime::Runtime) -> bool 
     }
     let coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
     if coord.cycle_collector.is_none()
-        || !sweep::allocation_budget_exhausted(&owner.gc.heap.lock().unwrap())
+        || !sweep::allocation_budget_exhausted(
+            &owner
+                .gc
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     {
         return false;
     }
@@ -260,7 +266,12 @@ pub(super) fn wait_for_cycle_in<'a>(
         }
         RuntimeWaitObservation::sleeping(|| {
             let gc = &owner.gc;
-            let sweeping = gc.heap.lock().unwrap().sweeping.is_some();
+            let sweeping = gc
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sweeping
+                .is_some();
             (&gc.wait_observation, sweeping)
         });
         coord = owner

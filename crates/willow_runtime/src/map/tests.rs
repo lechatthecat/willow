@@ -1,5 +1,76 @@
 use super::*;
 
+#[test]
+fn poisoned_map_storage_keeps_access_and_gc_edges_available() {
+    let _runtime = crate::gc::isolated_runtime();
+    let map = crate::gc::GcRootHandle::new(willow_map_new(0, 0, 1));
+    let child = crate::gc::GcRootHandle::new(crate::gc::willow_alloc(8));
+    // SAFETY: Both rooted objects are live; the map stores reference values.
+    unsafe { willow_map_insert(map.load(), 7, 0, child.load() as i64, 1) };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: The map root retains this initialized storage.
+            let _guard = unsafe { map_data(map.load()) };
+            panic!("injected map poison");
+        }))
+        .is_err()
+    );
+    let mut children = Vec::new();
+    assert!(matches!(
+        // SAFETY: The live map is retained throughout the snapshot.
+        unsafe { snapshot_map_slice(map.load(), 0, 16, &mut children) },
+        crate::gc::TraceSliceProgress::Done
+    ));
+    assert_eq!(children, [child.load()]);
+    children.clear();
+    let mut slots = Vec::new();
+    // SAFETY: The isolated runtime has no concurrent mutation of these roots.
+    unsafe {
+        snapshot_map(map.load(), &mut children);
+        trace_map(map.load(), &mut slots);
+        assert_eq!(willow_map_len(map.load()), 1);
+        assert_eq!(willow_map_contains(map.load(), 7, 0), 1);
+        willow_map_insert(map.load(), 8, 0, child.load() as i64, 1);
+        assert_eq!(willow_map_len(map.load()), 2);
+    }
+    assert_eq!(children, [child.load()]);
+    assert_eq!(slots.len(), 1);
+    crate::gc::willow_gc_collect();
+    // SAFETY: Root handles track any movement during collection.
+    assert_eq!(unsafe { willow_map_len(map.load()) }, 2);
+}
+
+#[test]
+fn poisoned_map_waiter_recovers_after_contended_release() {
+    let _runtime = crate::gc::isolated_runtime();
+    let storage = WordStorage::default();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = storage.waiters.lock().unwrap();
+            panic!("injected map waiter poison");
+        }))
+        .is_err()
+    );
+    let mut held = storage.lock();
+    held.entries.insert(7, 42);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(crate::runtime::serving(|| {
+            assert_eq!(storage.lock().entries.get(&7), Some(&42));
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while storage.state.load(Ordering::Acquire) != 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "contender never registered"
+            );
+            std::thread::yield_now();
+        }
+        drop(held);
+        worker.join().unwrap();
+    });
+    assert_eq!(storage.state.load(Ordering::Acquire), 0);
+}
+
 /// Expected O(1) per operation: key equality checks per lookup, measured
 /// on the exact table types and hashers the maps use (`WordHasher` for
 /// scalar keys, the default hashbrown builder for string keys). Hits must
