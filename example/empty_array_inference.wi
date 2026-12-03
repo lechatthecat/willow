@@ -1,0 +1,26 @@
+import std::collections::Array;
+
+class Item { pub value: i64; }
+fn worker() -> i64 { return 7; }
+fn count(values: Array<String>) -> i64 { return values.len(); }
+
+fn main() {
+    let tasks = [];
+    tasks.push(spawn worker());
+    for task in tasks { println(task.join()); }
+
+    let items = [];
+    println(items.len());
+    items.push(new Item(9));
+    gc_minor_collect();
+    println(items[0].value);
+
+    let mut numbers = [];
+    numbers = [42];
+    println(numbers[0]);
+
+    let words = [];
+    println(count(words));
+    words.push("hello");
+    println(words[0]);
+}

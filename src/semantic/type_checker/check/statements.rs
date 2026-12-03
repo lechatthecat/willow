@@ -17,6 +17,7 @@ impl TypeChecker {
         for stmt in &block.stmts {
             self.check_stmt(stmt);
         }
+        self.finish_empty_array_bindings(block);
         for stmt in &block.stmts {
             if let Stmt::Let(binding) = stmt
                 && let Some(uses) = self.local.inferred_maps.remove(&binding.span)
@@ -141,6 +142,7 @@ impl TypeChecker {
         }
         self.local.lexical_block_depth -= 1;
         self.local.lock_depth -= 1;
+        self.finish_empty_array_bindings(&s.body);
         self.symbols.pop_scope();
 
         // Direct waits were recorded while checking the body. They are
@@ -287,25 +289,7 @@ impl TypeChecker {
             {
                 self.push(diag);
             }
-            if matches!(&inferred, Type::Array(element) if **element == Type::Void) {
-                self.push(
-                    Self::error_at(
-                        ErrorCode::E1801,
-                        "cannot infer array element type; annotate the binding",
-                        s.span,
-                        "element type annotation required",
-                    )
-                    .with_help(format!(
-                        "add an element type, e.g. `let {}: Array<i64> = [];`",
-                        s.name
-                    )),
-                );
-                // Poison the binding so push, iteration and await do not
-                // turn an unresolved element into secondary diagnostics.
-                Self::error_type()
-            } else {
-                inferred
-            }
+            inferred
         };
         if annotation.is_none()
             && builtin_types::binary_args(&ty, B::Map)
@@ -313,6 +297,7 @@ impl TypeChecker {
         {
             self.local.inferred_maps.insert(s.span, vec![s.init.id()]);
         }
+        self.register_empty_array_binding(s, &ty, annotation.is_none());
         // `_` is a wildcard: evaluate the initializer for side effects but do
         // not bind a variable (allows multiple `let _ = expr;` in the same scope).
         if s.name == "_" {
@@ -389,7 +374,7 @@ impl TypeChecker {
 
     pub(super) fn check_index_assign(&mut self, s: &IndexAssignStmt) {
         let reference_start = self.analysis_symbols.references.len();
-        let arr_ty = self.check_expr(&s.array);
+        let mut arr_ty = self.check_expr(&s.array);
         self.record_element_write(&s.array, reference_start, false);
         let idx_ty = self.check_expr(&s.index);
         if !matches!(idx_ty, Type::I64) && !Self::contains_error_type(&idx_ty) {
@@ -403,9 +388,38 @@ impl TypeChecker {
                 "index is not an `i64`",
             );
         }
+        // Checking the index can itself constrain this array through a typed call.
+        arr_ty = self
+            .expr_types
+            .get(&s.array.id())
+            .cloned()
+            .unwrap_or(arr_ty);
+        let inferred_value = if self.pending_empty_array(&s.array) {
+            let value = self.check_expr(&s.value);
+            if !self.require_array_value(&s.value, &value) {
+                return;
+            }
+            let ty = Type::Array(Box::new(Self::array_element_storage_type(value.clone())));
+            self.resolve_empty_array_expressions(&[&s.array], &ty);
+            arr_ty = self.expr_types[&s.array.id()].clone();
+            if !self.require_array_element(&s.array) {
+                return;
+            }
+            Some(value)
+        } else {
+            None
+        };
         match &arr_ty {
             Type::Array(elem) | Type::FixedArray(elem, _) => {
-                let val_ty = self.check_expr_expecting(&s.value, elem);
+                let val_ty = match &inferred_value {
+                    Some(value) => value.clone(),
+                    None => self.check_expr_expecting(&s.value, elem),
+                };
+                if !self.require_array_value(&s.value, &val_ty)
+                    || !self.require_array_element(&s.array)
+                {
+                    return;
+                }
                 if !self.types_compatible(elem, &val_ty) {
                     let element = self.diagnostic_type_name(elem);
                     self.push(self.with_callable_kind_help(
@@ -493,7 +507,7 @@ impl TypeChecker {
                 s.span,
                 "not found in this scope",
             ),
-            Some(info) => {
+            Some(mut info) => {
                 // A write to a capture was already reported against the
                 // capture; reporting the enclosing
                 // local's mutability on top of it would point at a fix
@@ -501,7 +515,27 @@ impl TypeChecker {
                 if !info.mutable && !self.local.capture_writes.contains(&s.span) {
                     self.push_immutable_assignment(s, &info);
                 }
-                let got = self.check_expr_expecting(&s.value, &info.ty);
+                let got = if self
+                    .local
+                    .inferred_arrays
+                    .contains_key(&info.declaration_span)
+                {
+                    let got = self.check_expr(&s.value);
+                    self.resolve_empty_array_binding(&s.name, &got);
+                    // A call inside the RHS may already have resolved the target.
+                    info.ty = self.symbols.lookup_var(&s.name).unwrap().ty.clone();
+                    if self
+                        .local
+                        .inferred_arrays
+                        .contains_key(&info.declaration_span)
+                        && got == info.ty
+                    {
+                        self.record_empty_array_value(info.declaration_span, &s.value);
+                    }
+                    got
+                } else {
+                    self.check_expr_expecting(&s.value, &info.ty)
+                };
                 self.copy_capture_cause(s.value.span(), s.span);
                 self.bind_capture_cause(s.value.span(), info.declaration_span, &info.ty);
                 if !self.types_compatible(&info.ty, &got) {
@@ -578,7 +612,12 @@ impl TypeChecker {
     }
 
     pub(super) fn check_for_stmt(&mut self, s: &ForStmt) {
-        let iterable_ty = self.check_expr(&s.iterable);
+        let checked = self.check_expr(&s.iterable);
+        let iterable_ty = if self.require_array_element(&s.iterable) {
+            checked
+        } else {
+            Self::error_type()
+        };
         let elem_ty = match &iterable_ty {
             ty if Self::contains_error_type(ty) => Self::error_type(),
             Type::Array(elem) | Type::FixedArray(elem, _) => (**elem).clone(),
@@ -660,6 +699,7 @@ impl TypeChecker {
         }
         self.local.lexical_block_depth -= 1;
         self.local.loop_depth -= 1;
+        self.finish_empty_array_bindings(&s.body);
         self.symbols.pop_scope();
         self.end_capture_scope(&s.body);
     }

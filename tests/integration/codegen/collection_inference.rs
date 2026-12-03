@@ -358,3 +358,501 @@ fn enum_array_payload_deep_scaling() {
         println!("enum depth={depth} array allocations={allocations}");
     }
 }
+
+#[test]
+fn empty_arrays_later_use_native() {
+    let source = include_str!("../../../example/empty_array_inference.wi");
+    for run in [compile_and_run, compile_and_run_release] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "7\n0\n9\n42\n0\nhello\n");
+    }
+}
+
+#[test]
+fn empty_arrays_later_use_allocation_scaling() {
+    let mut shared_sites = None;
+    for n in [1, 8, 32, 128] {
+        let mut source = String::from("import std::collections::Array; fn main() {");
+        for i in 0..n {
+            source.push_str(&format!(
+                "let xs{i} = []; xs{i}.push(1); println(xs{i}[0]);"
+            ));
+        }
+        source.push('}');
+        let names = compile_and_collect_relocation_targets_all(&source, &[]);
+        let allocations = names
+            .iter()
+            .filter(|name| *name == "willow_array_new_literal")
+            .count();
+        let shared = *shared_sites.get_or_insert(allocations - n);
+        assert_eq!(allocations, n + shared);
+        eprintln!("inferred empty arrays={n} literal_allocations={allocations}");
+    }
+}
+
+#[test]
+fn empty_arrays_later_use_aliases_and_value_branches() {
+    let source = r#"
+import std::collections::Array;
+fn take<T>(xs: Array<T>, value: T) -> i64 { return xs.len(); }
+fn set(xs: &mut Array<i64>) { xs = [17]; }
+fn main() {
+    let xs = [];
+    let ys = xs;
+    let zs = ys;
+    println(zs.len());
+    if true { let xs = [true]; ys.push(4); println(xs[0]); }
+    println(xs[0]);
+    let mut a = true ? [] : [];
+    a = [];
+    a.push("text");
+    println(a[0]);
+    let mut b = [];
+    let c = match true { true => [], false => [] };
+    b = c;
+    c.push(9);
+    println(b[0]);
+    let read = || xs[0];
+    println(read());
+    let generic = [];
+    println(take(generic, 1));
+    let mut referenced = [];
+    set(&referenced);
+    println(referenced[0]);
+    let mut branches = [];
+    branches = true ? [] : [1];
+    println(branches.len());
+}
+"#;
+    for run in [compile_and_run, compile_and_run_release] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "0\ntrue\n4\ntext\n9\n4\n0\n17\n0\n");
+    }
+}
+
+#[test]
+fn empty_arrays_resolution_native() {
+    let source = r#"
+import std::collections::Array;
+fn value(xs: Array<i64>) -> i64 { xs.push(7); return 9; }
+fn index(xs: Array<i64>) -> i64 { xs.push(11); return 0; }
+fn items(xs: Array<i64>) -> Array<i64> { return [13]; }
+fn replace(xs: Array<i64>) -> Array<i64> { xs.push(2); return [3]; }
+fn main() {
+    let pushed = [];
+    pushed.push(value(pushed));
+    println(pushed[0]); println(pushed[1]);
+    let indexed = [];
+    println(indexed[index(indexed)]);
+    let assigned = [];
+    assigned[0] = value(assigned);
+    println(assigned[0]);
+    let mut replaced = [];
+    replaced = replace(replaced);
+    println(replaced[0]);
+    let branch = [];
+    let chosen = true ? branch : items(branch);
+    println(chosen.len());
+    let matched = [];
+    let chosen_match = match true { true => matched, false => items(matched) };
+    println(chosen_match.len());
+    let nested = [];
+    let groups = [nested, items(nested)];
+    nested.push(5);
+    gc_minor_collect();
+    println(groups[0][0]); println(groups[1][0]);
+    let annotated = [];
+    let known: Array<Array<i64>> = [annotated];
+    annotated.push(17);
+    println(known[0][0]);
+}
+"#;
+    for run in [compile_and_run, compile_and_run_release] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "7\n9\n11\n9\n3\n0\n0\n5\n13\n17\n");
+    }
+}
+
+#[test]
+fn empty_arrays_resolution_conflicts_are_source_errors() {
+    for body in [
+        "let mut xs = []; xs = value(xs);",
+        "let xs = []; let ys = true ? xs : value(xs);",
+        "let xs = []; let ys = true ? value(xs) : xs;",
+        "let xs = []; let ys = match true { true => xs, false => value(xs) };",
+        "let xs = []; let ys = match true { true => value(xs), false => xs };",
+        "let xs = []; let ys = [xs, value(xs)];",
+        "let xs = []; let ys = [value(xs), xs];",
+        "let xs = []; let ys = true ? (true ? xs : []) : value(xs);",
+        "let xs = []; xs.push(scalar(xs));",
+        "let xs = []; xs[0] = scalar(xs);",
+    ] {
+        let source = format!(
+            "import std::collections::Array; fn value(xs: Array<i64>) -> Array<bool> {{ return [true]; }} fn scalar(xs: Array<i64>) -> bool {{ return true; }} fn main() {{ {body} }}"
+        );
+        let error = compile_error_stderr(&source);
+        assert!(
+            error.contains("error[E0201]")
+                || error.contains("error[E0902]")
+                || error.contains("error[E1201]"),
+            "{body}: {error}"
+        );
+        assert!(
+            !error.contains("E0800") && !error.contains("panicked"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn empty_arrays_resolution_nested_ambiguity_is_a_source_error() {
+    for body in [
+        "let xs = []; let ys = [xs]; xs.push(7);",
+        "let xs = []; let ys = [[xs]]; xs.push(7);",
+        "let ys = [[]];",
+    ] {
+        let error = compile_error_stderr(&format!(
+            "import std::collections::Array; fn main() {{ {body} }}"
+        ));
+        assert!(
+            error.contains("E1801") && error.contains("nested array element type"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("E0800") && !error.contains("panicked"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn empty_arrays_boundaries_source_diagnostics() {
+    let mut bodies = Vec::new();
+    for receiver in [
+        "(true ? xs : xs)",
+        "(match true { true => xs, false => xs })",
+    ] {
+        bodies.push(format!("let y = {receiver}[0];"));
+        bodies.push(format!("for y in {receiver} {{}}"));
+    }
+    for value in [
+        "Option::Some(xs)",
+        "Wrap::Value(xs)",
+        "Option::Some(Option::Some(xs))",
+    ] {
+        bodies.push(format!("let y = {value};"));
+    }
+    for body in bodies {
+        let source = format!(
+            "import std::collections::Array; import std::option::Option; enum Wrap<T> {{ Value(T) }} fn main() {{ let xs = []; {body} xs.push(1); }}"
+        );
+        let error = compile_error_stderr(&source);
+        assert!(error.contains("E1801"), "{body}: {error}");
+        assert!(error.contains("annotate"), "{body}: {error}");
+        assert!(
+            !error.contains("E0800") && !error.contains("panicked"),
+            "{body}: {error}"
+        );
+    }
+}
+
+#[test]
+fn empty_arrays_boundaries_generic_native() {
+    let source = r#"
+import std::collections::Array;
+import std::option::Option;
+fn val(xs: Array<i64>) -> i64 { xs.push(7); return 1; }
+fn take<T>(xs: Array<T>, x: T) { xs.push(x); }
+fn reverse<T>(x: T, xs: Array<T>) { xs.push(x); }
+fn shared<T>(xs: &Array<T>, x: T) { xs.push(x); }
+fn shared_reverse<T>(x: T, xs: &Array<T>) { xs.push(x); }
+fn mutable<T>(xs: &mut Array<T>, x: T) { xs.push(x); }
+fn mutable_reverse<T>(x: T, xs: &mut Array<T>) { xs.push(x); }
+fn main() {
+    let a = []; take(a, val(a)); println(a[1]);
+    let b = []; reverse(val(b), b); println(b[1]);
+    let c = []; shared(&c, val(c)); println(c[1]);
+    let d = []; shared_reverse(val(d), &d); println(d[1]);
+    let mut e = []; mutable(&e, val(e)); println(e[1]);
+    let mut f = []; mutable_reverse(val(f), &f); println(f[1]);
+    println((true ? a : a)[0]);
+    println((match true { true => a, false => a })[0]);
+    for x in (true ? a : a) { println(x); }
+    for x in (match true { true => a, false => a }) { println(x); }
+    let xs = [];
+    let y: Option<Array<i64>> = Option::Some(xs);
+    xs.push(9);
+    match y { Option::Some(values) => println(values[0]), Option::None => println(0) }
+}
+"#;
+    for run in [compile_and_run, compile_and_run_release] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "1\n1\n1\n1\n1\n1\n7\n7\n7\n1\n7\n1\n9\n");
+    }
+}
+
+#[test]
+fn empty_arrays_boundaries_generic_conflicts() {
+    for mode in ["", "&", "&mut "] {
+        for reverse in [false, true] {
+            let formal = format!("xs: {mode}Array<T>");
+            let params = if reverse {
+                format!("x: T, {formal}")
+            } else {
+                format!("{formal}, x: T")
+            };
+            let arg = if mode.is_empty() { "xs" } else { "&xs" };
+            let args = if reverse {
+                format!("val(xs), {arg}")
+            } else {
+                format!("{arg}, val(xs)")
+            };
+            let source = format!(
+                "import std::collections::Array; fn take<T>({params}) {{}} fn val(xs: Array<i64>) -> bool {{ return true; }} fn main() {{ let mut xs = []; take({args}); }}"
+            );
+            let error = compile_error_stderr(&source);
+            assert!(error.contains("E0201"), "{error}");
+            assert!(
+                !error.contains("E0800") && !error.contains("panicked"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_arrays_dependencies_native() {
+    let source = r#"
+import std::collections::Array;
+fn val(xs: Array<i64>) -> i64 { xs.push(7); return 0; }
+fn take<T>(xs: Array<T>, x: T) { xs.push(x); }
+fn reverse<T>(x: T, xs: Array<T>) { xs.push(x); }
+fn main() {
+    let len_values = [];
+    println(((true ? len_values : len_values).len() == 0 ? len_values : len_values).len());
+    (match true { true => len_values, false => len_values }).push(8);
+    println(len_values[0]);
+    let xs = [];
+    true ? xs : xs;
+    match true { true => xs, false => xs };
+    xs.push(1);
+    println(xs[0]);
+    let indexed = [];
+    println((true ? indexed : indexed)[val(indexed)]);
+    let matched = [];
+    println((match true { true => matched, false => matched })[val(matched)]);
+    let assigned = [];
+    (true ? assigned : assigned)[val(assigned)] = 2;
+    println(assigned[0]);
+    let stored = [];
+    (match true { true => stored, false => stored })[0] = val(stored);
+    println(stored[0]);
+    let a = []; take(true ? a : a, 3); println(a[0]);
+    let b = []; reverse(4, match true { true => b, false => b }); println(b[0]);
+    let c = []; take(match true { true => c, false => c }, val(c)); println(c[1]);
+    let d = []; reverse(val(d), true ? d : d); println(d[1]);
+    let left = []; let right = [];
+    true ? left : right;
+    left.push(5); right.push(6);
+    println(right[0]);
+}
+"#;
+    for run in [compile_and_run, compile_and_run_release] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "0\n8\n1\n7\n7\n2\n0\n3\n4\n0\n0\n6\n");
+    }
+}
+
+#[test]
+fn empty_arrays_dependencies_source_errors() {
+    for expr in [
+        "[]",
+        "[].len()",
+        "(true ? [] : []).len()",
+        "true ? [] : []",
+        "match true { true => [], false => [] }",
+        "true ? (true ? [] : []) : []",
+    ] {
+        let error = compile_error_stderr(&format!("fn main() {{ {expr}; }}"));
+        assert!(
+            error.contains("E1801") && error.contains("annotate"),
+            "{expr}: {error}"
+        );
+        assert!(
+            !error.contains("E0800") && !error.contains("panicked"),
+            "{error}"
+        );
+    }
+    for expr in ["true ? xs : xs", "match true { true => xs, false => xs }"] {
+        for reversed in [false, true] {
+            let params = if reversed {
+                "x: T, xs: Array<T>"
+            } else {
+                "xs: Array<T>, x: T"
+            };
+            let args = if reversed {
+                format!("val(xs), {expr}")
+            } else {
+                format!("{expr}, val(xs)")
+            };
+            let error = compile_error_stderr(&format!(
+                "import std::collections::Array; fn take<T>({params}) {{}} fn val(xs: Array<i64>) -> bool {{ return true; }} fn main() {{ let xs = []; take({args}); }}"
+            ));
+            assert!(error.contains("E0201"), "{error}");
+            assert!(
+                !error.contains("E0800") && !error.contains("panicked"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_arrays_provenance_source_errors() {
+    let error = compile_error_stderr(
+        "import std::collections::Array; fn make() -> Array<void> { return []; } fn main() { let xs = make(); xs.push(1); }",
+    );
+    assert!(
+        error.contains("E1801") && error.contains("annotate"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("E0800") && !error.contains("panicked"),
+        "{error}"
+    );
+    for body in [
+        "defer match true { true => [], false => [] };",
+        "defer match true { true => (true ? [] : []), false => [] };",
+        "let xs: Array<void> = [];",
+        "let xs: Array<void> = []; xs[0] = println(1);",
+    ] {
+        let error = compile_error_stderr(&format!(
+            "import std::collections::Array; fn main() {{ {body} }}"
+        ));
+        assert!(
+            error.contains("E1801") && error.contains("annotate"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("E0800") && !error.contains("panicked"),
+            "{error}"
+        );
+    }
+    for body in [
+        "let xs = []; xs[0] = println(1); xs.push(1);",
+        "[][0] = println(1);",
+        "let xs = []; (true ? xs : [])[0] = noop(); xs.push(1);",
+        "let xs = []; (match true { true => xs, false => [] })[0] = noop(); xs.push(1);",
+        "let xs = [println(1)]; xs.push(1);",
+        "let xs = true ? [noop()] : []; xs.push(1);",
+        "let xs = match true { true => [], false => [noop()] }; xs.push(1);",
+        "let xs = [1, noop()];",
+        "let xs = [noop(), 1];",
+        "let xs = [[noop()]];",
+        "let xs: Array<i64> = [noop()];",
+    ] {
+        let error = compile_error_stderr(&format!(
+            "import std::collections::Array; fn noop() {{}} fn main() {{ {body} }}"
+        ));
+        assert!(
+            error.contains("E0201") && error.contains("void"),
+            "{body}: {error}"
+        );
+        assert!(
+            !error.contains("E0800") && !error.contains("panicked"),
+            "{body}: {error}"
+        );
+    }
+}
+
+#[test]
+fn empty_arrays_provenance_deferred_native() {
+    let source = r#"
+import std::collections::Array;
+fn noop() {}
+fn main() {
+    let xs = [];
+    defer match true { true => xs, false => [] };
+    defer match false { true => (true ? xs : []), false => xs };
+    xs.push(7);
+    println(xs[0]);
+    let functions = [noop];
+    functions.push(|| {});
+    let f = functions[0];
+    f();
+    println(functions.len());
+}
+"#;
+    for run in [compile_and_run, compile_and_run_release] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "7\n2\n");
+    }
+}
+
+#[test]
+fn empty_arrays_origins_source_errors() {
+    for value in [
+        "make()",
+        "true ? [] : make()",
+        "true ? make() : []",
+        "match true { true => [], false => make() }",
+        "match true { true => make(), false => [] }",
+        "true ? [1] : make()",
+    ] {
+        for body in [
+            format!("let xs = {value}; xs.push(1);"),
+            format!("let mut xs = []; xs = {value}; xs.push(1);"),
+            format!("take({value});"),
+            format!("generic({value}, 1);"),
+        ] {
+            let error = compile_error_stderr(&format!(
+                "import std::collections::Array; fn make() -> Array<void> {{ return []; }} fn take(xs: Array<i64>) {{}} fn generic<T>(xs: Array<T>, x: T) {{}} fn main() {{ {body} }}"
+            ));
+            assert!(
+                error.contains("E1801") && error.contains("annotate"),
+                "{body}: {error}"
+            );
+            assert!(
+                !error.contains("E0800") && !error.contains("panicked"),
+                "{body}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_arrays_origins_callable_native() {
+    let source = r#"
+import std::collections::Array;
+fn work() -> i64 { return 1; }
+fn take(xs: Array<fn() -> i64>) { println(xs.len()); }
+fn main() {
+    let xs = [];
+    if false { xs[0] = work; }
+    take(xs);
+    xs.push(work);
+    let n = 7;
+    xs.push(|| n);
+    xs[0] = work;
+    take(xs);
+    let first = xs[0]; let second = xs[1];
+    println(first()); println(second());
+    let ys = [];
+    if false { (true ? ys : ys)[0] = work; }
+    take(ys);
+    let typed: Array<i64> = Array::new();
+    typed.push(9); println(typed[0]);
+}
+"#;
+    for run in [compile_and_run, compile_and_run_release] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "0\n2\n1\n7\n0\n9\n");
+    }
+}

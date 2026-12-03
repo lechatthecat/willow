@@ -24,6 +24,9 @@ mod check;
 mod check_calls;
 mod check_collections;
 mod check_concurrency;
+mod empty_arrays;
+#[cfg(test)]
+mod empty_arrays_tests;
 use builtin_methods::{ArityText, BuiltinArgument, BuiltinArity, constructor_arity};
 mod callable_capture;
 mod capture_flow;
@@ -1404,6 +1407,9 @@ impl TypeChecker {
             return Some(merged);
         }
         match (then_ty, else_ty) {
+            _ if check_lambda_match::array_placeholder_matches(then_ty, else_ty) => {
+                Some(else_ty.clone())
+            }
             _ if self.types_compatible(then_ty, else_ty) => Some(then_ty.clone()),
             _ if self.types_compatible(else_ty, then_ty) => Some(else_ty.clone()),
             _ => None,

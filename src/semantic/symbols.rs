@@ -673,6 +673,24 @@ impl SymbolTable {
         self.scopes.get_mut(name)
     }
 
+    pub(crate) fn local_scope_depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    pub(crate) fn refine_local_type(
+        &mut self,
+        depth: usize,
+        name: &str,
+        declaration: Span,
+        ty: &Type,
+    ) {
+        if let Some(info) = self.scopes.get_at_mut(depth, name)
+            && info.declaration_span == declaration
+        {
+            info.ty = ty.clone();
+        }
+    }
+
     pub fn define_func(&mut self, name: String, info: FuncInfo) {
         let read = SymbolRead::Function(name.clone());
         self.precheck_symbol_write(read.clone());

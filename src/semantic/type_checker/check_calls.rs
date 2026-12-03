@@ -345,6 +345,7 @@ impl TypeChecker {
     }
 
     fn record_contextual_type(&mut self, expr: &Expr, ty: Type, generation: usize) -> Type {
+        let ty = self.reject_noninferable_array_value(expr, ty);
         self.record_callable_join(expr, &ty);
         if self.error_generation != 0 {
             self.record_check_failure(
@@ -355,10 +356,19 @@ impl TypeChecker {
         self.finalize_builtin_static_call(expr, &ty);
         self.record_static_target(expr);
         self.expr_types.insert(expr.id(), ty.clone());
+        self.register_empty_array_value(expr, &ty);
         ty
     }
 
     fn check_expr_expecting_inner(&mut self, expr: &Expr, expected: &Type, checked: bool) -> Type {
+        self.resolve_empty_array_value(expr.id(), expected);
+        if let Expr::Var(name, ..) = expr
+            && self.resolve_empty_array_binding(name, expected)
+        {
+            // Reference-place checking can cache this use without going
+            // through the ordinary variable-read path.
+            self.expr_types.insert(expr.id(), expected.clone());
+        }
         if let Some(layout) = expected.integer_layout() {
             if let Expr::Integer(value, span, _) = expr {
                 if !layout.contains(*value) {
@@ -566,11 +576,9 @@ impl TypeChecker {
         } else {
             self.check_expr(expr)
         };
-        if let Expr::StaticCall(call) = expr
-            && call.type_args.is_empty()
-            && call.method == "new"
-            && matches!(&actual, Type::Array(element) if **element == Type::Void)
+        if matches!(&actual, Type::Array(element) if **element == Type::Void)
             && matches!(expected, Type::Array(_))
+            && self.is_contextual_empty_array_constructor(expr)
         {
             return expected.clone();
         }
@@ -1273,6 +1281,14 @@ impl TypeChecker {
         require_mutable: bool,
         place: ReferencePlaceInfo,
     ) {
+        let mut place = place;
+        if let Expr::Var(name, ..) = &arg.expr {
+            self.resolve_empty_array_binding(name, &param.ty);
+            if let Some(info) = self.symbols.lookup_var(name) {
+                place.ty = info.ty.clone();
+                self.expr_types.insert(arg.expr.id(), place.ty.clone());
+            }
+        }
         if matches!(arg.expr, Expr::Var(..)) && matches!(place.ty, Type::Fn(..) | Type::Closure(..))
         {
             self.local

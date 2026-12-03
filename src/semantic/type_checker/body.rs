@@ -62,6 +62,13 @@ pub(super) struct BodyState {
     /// [`Self::validate_type`] accepts it; every other position sees an empty
     /// list and reports the name as unknown.
     pub(super) declared_type_params: DeclaredTypeParams,
+    /// Empty array bindings awaiting a concrete same-body use.
+    pub(super) inferred_arrays: HashMap<Span, super::empty_arrays::PendingArray>,
+    pub(super) inferred_array_values: HashMap<ExprId, super::empty_arrays::PendingArrayValue>,
+    /// Push calls whose argument was already checked to infer the receiver.
+    pub(super) inferred_array_calls: HashSet<ExprId>,
+    /// Element-independent calls awaiting their concrete source specialization.
+    pub(super) pending_array_methods: HashSet<ExprId>,
     /// Unannotated map constructors and uses awaiting their first insertion.
     pub(super) inferred_maps: HashMap<Span, Vec<ExprId>>,
     /// Every use recorded in `inferred_maps`, for the lambda boundary: a use
@@ -133,6 +140,10 @@ impl Default for BodyState {
             sending_body: None,
             exhaustive_matches: std::collections::HashSet::new(),
             declared_type_params: Default::default(),
+            inferred_arrays: HashMap::new(),
+            inferred_array_values: HashMap::new(),
+            inferred_array_calls: HashSet::new(),
+            pending_array_methods: HashSet::new(),
             inferred_maps: HashMap::new(),
             pending_map_uses: HashSet::new(),
             capture_writes: HashSet::new(),

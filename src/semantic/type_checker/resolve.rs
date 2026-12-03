@@ -813,7 +813,8 @@ impl TypeChecker {
                 {
                     self.push(arity);
                 }
-                self.check_call_args_against_param_infos(&mi.param_infos, args, false);
+                let checked = self.local.inferred_array_calls.remove(&call.id);
+                self.check_call_args_against_param_infos(&mi.param_infos, args, checked);
                 self.check_spawn_captures(call.id, &mi.param_infos, args);
                 method_call_return_type(&mi)
             }

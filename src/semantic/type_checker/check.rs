@@ -752,6 +752,8 @@ impl TypeChecker {
 
     pub(super) fn record_checked_expr(&mut self, expr: &Expr, ty: Type, generation: usize) -> Type {
         let ty = self.finish_spawn_site(expr, ty, generation);
+        let ty = self.reject_unresolved_array_storage(ty, expr.span());
+        let ty = self.reject_noninferable_array_value(expr, ty);
         self.record_callable_join(expr, &ty);
         if self.error_generation != 0 {
             self.record_check_failure(
@@ -770,6 +772,7 @@ impl TypeChecker {
         // or duplicates syntax cannot inherit another node's entry the way two
         // nodes sharing a span could.
         self.expr_types.insert(expr.id(), ty.clone());
+        self.register_empty_array_value(expr, &ty);
         self.record_resolved_call(expr);
         self.record_symbol_use(expr);
         ty
@@ -791,7 +794,10 @@ impl TypeChecker {
 
     /// Record resolution at the checked expression, while lexical bindings and
     /// receiver types are still available. Unknown is explicit for panic safety.
-    fn record_resolved_call(&mut self, expr: &Expr) {
+    pub(super) fn record_resolved_call(&mut self, expr: &Expr) {
+        if self.local.pending_array_methods.contains(&expr.id()) {
+            return;
+        }
         use crate::semantic::intrinsics::BuiltinMethod;
         let mut inline_callback = false;
         let resolved = self
@@ -1884,6 +1890,9 @@ impl TypeChecker {
             Some(ty) => self.check_argument_expecting(&t.else_expr, ty, checked),
             None => self.check_branch_value(&t.else_expr),
         };
+        // Later child checks may refine the first branch's recorded type.
+        let then_ty = self.refreshed_array_type(&t.then_expr, then_ty);
+        let else_ty = self.refreshed_array_type(&t.else_expr, else_ty);
         let unified = if expected.is_some_and(crate::semantic::generic_inference::has_enum_hole) {
             match (&then_ty, &else_ty) {
                 (Type::Never, _) => Some(else_ty.clone()),
@@ -1897,6 +1906,7 @@ impl TypeChecker {
         if let Some(unified_ty) = unified {
             if expected.is_none() {
                 self.resolve_generic_values([&t.then_expr, &t.else_expr], &unified_ty);
+                self.resolve_empty_array_expressions(&[&t.then_expr, &t.else_expr], &unified_ty);
             }
             self.validate_type(&unified_ty, t.span);
             unified_ty
@@ -2036,13 +2046,16 @@ impl TypeChecker {
         {
             return self.check_super_method_call(m, *super_span);
         }
-        let obj_ty = match expected_receiver {
+        let mut obj_ty = match expected_receiver {
             Some(expected) => self.check_argument_expecting(&m.object, expected, checked),
             // A method can resolve an omitted enum parameter (for example
             // `Result::Ok(1).and_then(f)`). Nested argument expressions still
             // use the ordinary inference boundary.
             None => self.check_branch_value(&m.object),
         };
+        if let Some(result) = self.infer_empty_array_method(m, &mut obj_ty) {
+            return result;
+        }
         if Self::contains_error_type(&obj_ty) {
             for arg in &m.args {
                 self.check_expr(&arg.expr);

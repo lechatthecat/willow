@@ -535,7 +535,7 @@ fn freeze_inference_deep_type_storage_is_explicit() {
 }
 
 #[test]
-fn empty_array_binding_annotation_diagnostic() {
+fn empty_array_binding_annotation_and_later_push() {
     for (element, value, setup, usage) in [
         ("String", "\"hello\"", "", "println(t);"),
         ("A", "new A()", "", "t.value();"),
@@ -564,13 +564,7 @@ fn empty_array_binding_annotation_diagnostic() {
                 .iter()
                 .filter(|d| d.severity == Severity::Error)
                 .collect();
-            if annotated {
-                assert!(errors.is_empty(), "{element}: {errors:?}");
-            } else {
-                assert_eq!(errors.len(), 1, "{element}: {errors:?}");
-                assert!(errors[0].message.contains("annotate the binding"));
-                assert!(!errors[0].message.contains("void"));
-            }
+            assert!(errors.is_empty(), "{element}: {errors:?}");
         }
     }
 }
@@ -579,7 +573,7 @@ fn empty_array_binding_annotation_diagnostic() {
 fn empty_array_binding_diagnostics_scale_per_binding() {
     for count in [1, 8, 64, 256] {
         let bindings = (0..count)
-            .map(|i| format!("let xs{i} = []; xs{i}.push(1); for x in xs{i} {{ let y = x; }}"))
+            .map(|i| format!("let xs{i} = []; println(xs{i}.len());"))
             .collect::<String>();
         let source = format!("import std::collections::Array; fn f() {{ {bindings} }}");
         let (program, parse) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();

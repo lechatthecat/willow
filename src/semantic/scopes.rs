@@ -103,6 +103,11 @@ impl<T> Scopes<T> {
         self.frames[owner].get_mut(name)
     }
 
+    /// Address a previously recorded lexical slot without scanning shadowed frames.
+    pub(crate) fn get_at_mut(&mut self, depth: usize, name: &str) -> Option<&mut T> {
+        self.frames.get_mut(depth)?.get_mut(name)
+    }
+
     pub(crate) fn current(&self, name: &str) -> Option<&T> {
         self.frames.last()?.get(name)
     }

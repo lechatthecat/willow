@@ -134,7 +134,19 @@ impl TypeChecker {
             }
             let ty = Type::FixedArray(Box::new(actual), elements.len() as u64);
             self.expr_types.insert(expr.id(), ty.clone());
+            self.register_empty_array_value(expr, &ty);
             return ty;
+        }
+        // An array's unresolved element is an array constraint, not an enum
+        // hole. Let concrete siblings/arguments supply its element type.
+        if crate::semantic::builtin_types::unary_arg(
+            expected,
+            crate::semantic::builtin_types::BuiltinTypeId::Array,
+        )
+        .is_some()
+            && matches!(expr, Expr::Ternary(_) | Expr::Match(_))
+        {
+            return self.check_or_reuse_expr(expr, checked);
         }
         if matches!(expected, Type::Generic(..) | Type::FixedArray(..))
             && matches!(expr, Expr::Ternary(_) | Expr::Match(_))
@@ -150,6 +162,7 @@ impl TypeChecker {
                 _ => unreachable!(),
             };
             self.expr_types.insert(expr.id(), ty.clone());
+            self.register_empty_array_value(expr, &ty);
             return ty;
         }
         let Type::Generic(enum_name, expected_args) = expected else {
@@ -258,6 +271,7 @@ impl TypeChecker {
                 crate::semantic::ids::TypeId::from_source_name(enum_name),
             );
         }
+        let result = self.reject_unresolved_array_storage(result, expr.span());
         self.expr_types.insert(expr.id(), result.clone());
         result
     }
@@ -455,13 +469,19 @@ impl TypeChecker {
             .map(|((actual, arg), formal)| {
                 let expected = formal.substitute_names(|name| bindings.get(name).cloned());
                 let expected = self.normalize_type(&expected, arg.span);
-                if self.is_inferred_enum_constructor(&arg.expr)
+                if matches!((&actual, &expected), (Type::Array(_), Type::Array(_))) {
+                    self.resolve_empty_array_expressions(&[&arg.expr], &expected);
+                    self.expr_types
+                        .get(&arg.expr.id())
+                        .cloned()
+                        .unwrap_or(actual)
+                } else if self.is_inferred_enum_constructor(&arg.expr)
                     || matches!(arg.expr, Expr::Ternary(_) | Expr::Match(_))
                 {
                     self.resolve_generic_argument(&arg.expr, &expected);
                     expected
-                } else if is_empty_array_literal(&arg.expr) {
-                    self.check_argument_expecting(&arg.expr, &expected, false)
+                } else if is_empty_array_literal(&arg.expr) || self.pending_empty_array(&arg.expr) {
+                    self.check_argument_expecting(&arg.expr, &expected, true)
                 } else {
                     actual
                 }
@@ -739,9 +759,26 @@ impl TypeChecker {
             explicit,
             contextual_params,
             deferred,
-            reference_places,
+            mut reference_places,
             mut actual,
         } = arguments;
+        // Later arguments can resolve an earlier empty-array binding, even
+        // when that earlier use was checked as a reference place.
+        for ((arg, actual), place) in call_args.iter().zip(&mut actual).zip(&mut reference_places) {
+            if let Some(ty) = actual
+                && super::super::check_lambda_match::has_array_placeholder(ty)
+            {
+                #[cfg(test)]
+                super::super::empty_arrays::REFRESHED_GENERIC_ARGUMENTS
+                    .with(|count| count.set(count.get() + 1));
+                *ty = self.refreshed_array_type(&arg.expr, std::mem::replace(ty, Type::Void));
+                self.expr_types.insert(arg.expr.id(), ty.clone());
+                if let Some(place) = place {
+                    place.ty = ty.clone();
+                }
+                *ty = ty.substitute_names(|name| self.generics.logical_types.get(name).cloned());
+            }
+        }
         let mut spellings = HashMap::new();
         let inferred_explicit: Vec<_> = explicit
             .iter()
@@ -784,7 +821,8 @@ impl TypeChecker {
             let Some(ty) = ty else { continue };
             // `[]` says nothing about its element type: the other arguments
             // bind it, and the literal is typed against the result afterwards.
-            if is_empty_array_literal(&call_args[i].expr)
+            if (is_empty_array_literal(&call_args[i].expr)
+                || self.pending_empty_array(&call_args[i].expr))
                 && matches!(contextual_params.get(i), Some(None))
                 && untyped_array(ty)
             {

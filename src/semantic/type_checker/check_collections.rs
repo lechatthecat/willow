@@ -34,8 +34,13 @@ impl TypeChecker {
         #[cfg(test)]
         ARRAY_ELEMENT_CHECKS.with(|count| count.set(count.get() + elements.len()));
         if let Some(expected) = expected_elem {
+            let mut valid = true;
             for el in elements {
                 let ty = self.check_argument_expecting(el, expected, checked);
+                if !self.require_array_value(el, &ty) {
+                    valid = false;
+                    continue;
+                }
                 if !self.types_compatible(expected, &ty) {
                     self.push(
                         self.with_callable_kind_help(
@@ -55,7 +60,11 @@ impl TypeChecker {
                     );
                 }
             }
-            return Type::Array(Box::new(expected.clone()));
+            return if valid {
+                Type::Array(Box::new(expected.clone()))
+            } else {
+                Self::error_type()
+            };
         }
 
         if elements.is_empty() {
@@ -67,15 +76,37 @@ impl TypeChecker {
         // The shareable kind would make the array invariant at a type no
         // annotation spells, so neither a capturing lambda pushed later nor
         // a `fn(...)` parameter could accept it.
-        let mut first_ty = self.check_expr(&elements[0]);
-        if let Type::Fn(params, result) = &mut first_ty {
-            first_ty = Type::Closure(
-                std::mem::take(params),
-                std::mem::replace(result, Box::new(Type::Void)),
-            );
+        // Check children once before reconciling their types: a later child
+        // may constrain any earlier empty-array variable.
+        let mut valid = true;
+        for element in elements {
+            let ty = self.check_expr(element);
+            valid &= self.require_array_value(element, &ty);
         }
-        for el in elements.iter().skip(1) {
-            let ty = self.check_expr(el);
+        if !valid {
+            return Self::error_type();
+        }
+        let mut first_ty = self.expr_types[&elements[0].id()].clone();
+        if super::check_lambda_match::has_array_placeholder(&first_ty)
+            && let Some(concrete) = elements.iter().find_map(|element| {
+                let ty = &self.expr_types[&element.id()];
+                (!super::check_lambda_match::has_array_placeholder(ty)).then(|| ty.clone())
+            })
+        {
+            first_ty = concrete;
+        }
+        if super::check_lambda_match::has_array_placeholder(&first_ty) {
+            self.push(Self::error_at(ErrorCode::E1801,
+                "cannot infer nested array element type; annotate the containing array",
+                elements[0].span(), "nested element type is still ambiguous")
+                .with_help("give the containing array a concrete type or constrain its elements before storing them"));
+            return Self::error_type();
+        }
+        first_ty = Self::array_element_storage_type(first_ty);
+        for el in elements {
+            #[cfg(test)]
+            super::empty_arrays::RECONCILED_VALUES.with(|count| count.set(count.get() + 1));
+            let ty = self.expr_types[&el.id()].clone();
             if !self.types_compatible(&first_ty, &ty) {
                 self.push(
                     Diagnostic::new(
@@ -90,9 +121,44 @@ impl TypeChecker {
                     .with_label(Label::primary(el.span(), "mismatched element type"))
                     .with_help("if the elements implement a common interface, annotate the array as `Array<InterfaceName>`"),
                 );
+            } else if super::check_lambda_match::has_array_placeholder(&ty) {
+                self.resolve_empty_array_expressions(&[el], &first_ty);
             }
         }
         Type::Array(Box::new(first_ty))
+    }
+
+    /// Mutable array storage must accept both shareable and local callables.
+    /// Move the existing signature; normalizing it does not copy parameter types.
+    pub(super) fn array_element_storage_type(mut ty: Type) -> Type {
+        if let Type::Fn(params, result) = &mut ty {
+            return Type::Closure(
+                std::mem::take(params),
+                std::mem::replace(result, Box::new(Type::Void)),
+            );
+        }
+        ty
+    }
+
+    /// Actual void results are not element values. This is independent of
+    /// the Array<void> placeholder produced by a genuine empty literal.
+    pub(super) fn require_array_value(&mut self, value: &Expr, ty: &Type) -> bool {
+        if Self::contains_error_type(ty) {
+            return false;
+        }
+        if *ty == Type::Void {
+            self.push(
+                Self::error_at(
+                    ErrorCode::E0201,
+                    "array elements must be values; this expression returns `void`",
+                    value.span(),
+                    "not an element value",
+                )
+                .with_help("perform the operation as a statement, then store a value in the array"),
+            );
+            return false;
+        }
+        true
     }
 
     /// Type-check an index expression `arr[index]`. `arr` must be `Array<T>` and
@@ -113,7 +179,8 @@ impl TypeChecker {
                 .with_label(Label::primary(index.span(), "index is not an `i64`")),
             );
         }
-        if Self::contains_error_type(&arr_ty) {
+        let arr_ty = self.refreshed_array_type(arr, arr_ty);
+        if !self.require_array_element(arr) || Self::contains_error_type(&arr_ty) {
             return Self::error_type();
         }
         match &arr_ty {

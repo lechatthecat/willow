@@ -226,6 +226,24 @@ impl TypeChecker {
             let Some(info) = self.symbols.lookup_var(&name).cloned() else {
                 continue;
             };
+            if let Some(pending) = self.local.inferred_arrays.get_mut(&info.declaration_span) {
+                pending.reported = true;
+                self.push(
+                    Self::error_at(
+                        ErrorCode::E1801,
+                        "cannot capture an array before its element type is known",
+                        l.span,
+                        "array element type is still ambiguous",
+                    )
+                    .with_label(Label::secondary(
+                        info.declaration_span,
+                        "unresolved array declared here",
+                    ))
+                    .with_help(
+                        "annotate the array or supply a typed use before creating the lambda",
+                    ),
+                );
+            }
             captures.push(LambdaCapture {
                 mutable: written && info.mutable && !info.is_param,
                 name,
@@ -511,6 +529,7 @@ impl TypeChecker {
                     for stmt in &b.stmts {
                         self.check_stmt(stmt);
                     }
+                    self.finish_empty_array_bindings(b);
                     // A block-bodied lambda returns only through `return`, so
                     // one that owes a value has the same obligation a named
                     // function has.
@@ -529,6 +548,7 @@ impl TypeChecker {
                         self.check_stmt(stmt);
                     }
 
+                    self.finish_empty_array_bindings(b);
                     let inferred = self
                         .local
                         .lambda_return_stack
@@ -946,6 +966,7 @@ impl TypeChecker {
         }
 
         let mut result_type: Option<Type> = None;
+        let mut pending_array_arms = Vec::new();
         let mut invalid_patterns = false;
 
         for (index, arm) in m.arms.iter().enumerate() {
@@ -981,6 +1002,10 @@ impl TypeChecker {
             {
                 continue;
             }
+            if has_array_placeholder(&arm_ty) {
+                pending_array_arms.push(index);
+                continue;
+            }
             self.merge_match_arm_type(
                 arm,
                 arm_ty,
@@ -988,6 +1013,23 @@ impl TypeChecker {
                 expected,
                 partial_enum_context,
             );
+        }
+
+        // Reconcile each unresolved arm once, after all sibling constraints.
+        for index in pending_array_arms {
+            #[cfg(test)]
+            super::empty_arrays::RECONCILED_VALUES.with(|count| count.set(count.get() + 1));
+            let arm = &m.arms[index];
+            if let MatchBody::Expr(expr) = &arm.body {
+                let ty = self.expr_types[&expr.id()].clone();
+                self.merge_match_arm_type(
+                    arm,
+                    ty,
+                    &mut result_type,
+                    expected,
+                    partial_enum_context,
+                );
+            }
         }
 
         // Reachability and exhaustiveness need every pattern well typed.
@@ -1946,28 +1988,41 @@ impl TypeChecker {
     /// duplicating diagnostics. Only value-producing branches are visited, and
     /// only once a concrete sibling has supplied an element type.
     fn resolve_empty_array_values(&mut self, arms: &[MatchArm], expected: &Type) {
+        let values: Vec<_> = arms
+            .iter()
+            .filter_map(|arm| match &arm.body {
+                MatchBody::Expr(expr) => Some(expr.as_ref()),
+                _ => None,
+            })
+            .collect();
+        self.resolve_empty_array_expressions(&values, expected);
+    }
+
+    pub(super) fn resolve_empty_array_expressions(&mut self, values: &[&Expr], expected: &Type) {
         if !matches!(expected, Type::Array(_)) || has_array_placeholder(expected) {
             return;
         }
-        let mut pending = Vec::new();
-        for arm in arms {
-            if let MatchBody::Expr(expr) = &arm.body
-                && self
-                    .expr_types
-                    .get(&expr.id())
-                    .is_some_and(|actual| array_placeholder_matches(actual, expected))
-            {
-                pending.push((expr.as_ref(), expected));
-            }
-        }
+        let mut pending: Vec<_> = values.iter().map(|expr| (*expr, expected)).collect();
         while let Some((expr, expected)) = pending.pop() {
             let Some(actual) = self.expr_types.get(&expr.id()) else {
                 continue;
             };
+            // A nested branch may have resolved since its parent's join.
+            if !self.types_compatible(expected, actual) {
+                let actual = actual.clone();
+                self.push_value_type_mismatch(expected, &actual, expr.span(), expr);
+                continue;
+            }
             if !array_placeholder_matches(actual, expected) {
                 continue;
             }
+            if self.resolve_empty_array_value(expr.id(), expected) {
+                continue;
+            }
             match expr {
+                Expr::Var(name, ..) if self.pending_empty_array(expr) => {
+                    self.resolve_empty_array_binding(name, expected);
+                }
                 Expr::ArrayLiteral(elements, _, _) => {
                     let Type::Array(element) = expected else {
                         continue;
@@ -2168,7 +2223,7 @@ thread_local! {
     pub(super) static EMPTY_ARRAY_REFINEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn array_placeholder_matches(mut actual: &Type, mut expected: &Type) -> bool {
+pub(super) fn array_placeholder_matches(mut actual: &Type, mut expected: &Type) -> bool {
     while let (Type::Array(a), Type::Array(b)) = (actual, expected) {
         if **a == Type::Void && **b != Type::Void {
             return true;
@@ -2179,7 +2234,7 @@ fn array_placeholder_matches(mut actual: &Type, mut expected: &Type) -> bool {
     false
 }
 
-fn has_array_placeholder(mut ty: &Type) -> bool {
+pub(super) fn has_array_placeholder(mut ty: &Type) -> bool {
     while let Type::Array(element) = ty {
         if **element == Type::Void {
             return true;
