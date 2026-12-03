@@ -632,9 +632,10 @@ impl TypeChecker {
     /// The receiver's static type only bounds the dynamic type from above, so a
     /// class receiver resolves to the shared dispatch union: every body an
     /// instance of that class or any subclass would select. Resolving only the
-    /// declaring class upward misses an override that waits, which is the
-    /// virtual-dispatch effect analysis defect in the backend's copy of this rule.
-    ///
+    /// declaring class upward misses an override that waits. Session queries
+    /// and the local hierarchy both use
+    /// [`crate::semantic::call_graph::resolve_dispatch_targets`]; backend effect
+    /// analysis consumes the resulting checked call graph.
     ///
     /// Interface receivers resolve to the single synthetic union node connected
     /// to every known implementation by `connect_interface_lock_effects`.

@@ -1810,23 +1810,21 @@ impl VarStorage {
     }
 }
 
-/// Async-frame layout constants — must match `crates/willow_runtime/src/async_frame.rs`
-/// (`willow_async_frame_alloc` lays out
-/// `[state(word0) | slot_count(word1) | status(word2) | data slot 0..]`).
-/// Byte offset of data slot `n` from the async frame base.
 /// Async-task frame slot indices used with [`async_frame_slot_offset`].
-/// Every async/task frame begins with these fixed slots after its header:
+/// The header layout is shared with the runtime through [`willow_abi::async_frame`].
+/// Every async/task frame begins with these fixed data slots after its header:
 /// slot 0 holds the task's RESULT value, slot 1 holds its scheduler TASK ID.
 const FRAME_SLOT_RESULT: usize = 0;
 const FRAME_SLOT_TASK_ID: usize = 1;
 
-/// Frame-header status word bits — must match the `WILLOW_FRAME_STATUS_*`
-/// constants in `crates/willow_runtime/src/async_frame.rs`.
+/// Frame-header status bits and terminal codes come from [`willow_abi::frame_status`]
+/// and [`willow_abi::FrameTerminalStatus`], shared with the runtime.
 /// Bits 0..2 are the terminal code (0 pending, 1 completed, 2 cancelled,
 /// 3 panicked); higher bits carry sticky flags such as cancel-requested.
 const WILLOW_FRAME_STATUS_TERMINAL_MASK: i64 = willow_abi::frame_status::TERMINAL_MASK;
 const WILLOW_FRAME_STATUS_CANCELLED: i64 = willow_abi::FrameTerminalStatus::Cancelled as i64;
 
+/// Byte offset of data slot `n` from the frame base, using the shared ABI layout.
 fn async_frame_slot_offset(n: usize, pointer_bytes: u32) -> i32 {
     willow_abi::async_frame::data_slot_offset(n as u32, pointer_bytes) as i32
 }
