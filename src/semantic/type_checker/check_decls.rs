@@ -1905,7 +1905,12 @@ impl TypeChecker {
             );
         }
 
+        let recursion_errors = self.error_generation;
         self.check_block(&m.body);
+        // An open receiver can dispatch to a subclass outside this module.
+        if self.error_generation == recursion_errors && !m.is_open() {
+            self.warn_unconditional_recursion(&m.body, m.span);
+        }
         self.warn_unused_spawned_tasks(&m.body);
         self.check_all_paths_return(
             &m.body,
@@ -1975,7 +1980,11 @@ impl TypeChecker {
                 sending_params,
             )),
         );
+        let recursion_errors = self.error_generation;
         self.check_block(&f.body);
+        if self.error_generation == recursion_errors {
+            self.warn_unconditional_recursion(&f.body, f.span);
+        }
         self.warn_unused_spawned_tasks(&f.body);
         self.local.sending_body = previous_sending;
         // Entry-point status comes from WHICH PROGRAM this is, never from the

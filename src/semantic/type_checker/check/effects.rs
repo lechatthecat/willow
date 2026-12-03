@@ -674,6 +674,16 @@ impl TypeChecker {
         let Some(info) = self.symbols.lookup_class(class) else {
             return Vec::new();
         };
+        // Abstract generic classes have registered declarations but no concrete
+        // dispatch-graph entries. A declared non-open method cannot dispatch to
+        // an override, so its declaration already proves the unique target.
+        // Keep open/inherited dispatch on the existing conservative path.
+        if self.generics.abstract_check && info.methods.get(method).is_some_and(|m| !m.is_open) {
+            return vec![FunctionId::method(
+                TypeId::from_source_name(&info.name),
+                method,
+            )];
+        }
         if let (Some(queries), Some(body)) = (&self.body_queries, self.local.current_body) {
             return queries.dispatch_targets(body, TypeId::from_source_name(&info.name), method);
         }

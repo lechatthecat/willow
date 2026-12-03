@@ -103,6 +103,8 @@ pub(super) struct BodyState {
     /// The statically resolved targets of each call in this body, for the
     /// ownership walk's argument-retention facts. Empty when unknown.
     pub(super) call_targets: IdMap<ExprId, Vec<FunctionId>>,
+    /// Unique, synchronous calls back to the current callable.
+    pub(super) recursive_calls: IdSet<ExprId>,
     /// Set while checking a `static fn` body — `self` is unavailable there
     /// (static member support §9.2 → E0831).
     pub(super) in_static_method: bool,
@@ -157,6 +159,7 @@ impl Default for BodyState {
             spawned_calls: Default::default(),
             checked_spawn_captures: Default::default(),
             call_targets: Default::default(),
+            recursive_calls: Default::default(),
             in_static_method: false,
             in_static_initializer: false,
             in_constructor: false,

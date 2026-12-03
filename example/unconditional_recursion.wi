@@ -1,0 +1,41 @@
+// Checking this file warns about four source bodies without base cases.
+// main only calls terminating bodies, so the example is safe to run.
+fn tail_loop() -> i64 {
+    return tail_loop();
+}
+
+fn nested_recursion() -> i64 {
+    return 1 + nested_recursion();
+}
+
+fn both_branches(flag: bool) -> i64 {
+    if flag {
+        return both_branches(false);
+    } else {
+        return both_branches(true);
+    }
+}
+
+fn countdown(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    return countdown(n - 1);
+}
+
+// Both concrete types share one warning on the generic source method.
+class RecursiveCell<T> {
+    pub fn recurse(self) -> i64 {
+        return self.recurse();
+    }
+
+    pub fn zero(self) -> i64 {
+        return 0;
+    }
+}
+
+fn main() {
+    let integers = new RecursiveCell<i64>();
+    let booleans = new RecursiveCell<bool>();
+    println(countdown(5) + integers.zero() + booleans.zero());
+}

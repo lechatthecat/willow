@@ -923,6 +923,7 @@ impl TypeChecker {
             )],
             _ => return,
         };
+        self.record_recursive_call(expr, &targets);
         self.record_indirect_uses(expr, &targets);
         if self.enforce_send_sync
             && matches!(

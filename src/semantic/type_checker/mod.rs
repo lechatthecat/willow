@@ -2998,3 +2998,5 @@ mod output;
 
 mod construction;
 use construction::Construction;
+
+mod unconditional_recursion;

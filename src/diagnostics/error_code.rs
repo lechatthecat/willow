@@ -53,6 +53,7 @@ error_codes! {
     E0203,
     E0204, // negative exponent literal in an integer `**`
     E0205, // control reaches the end of a body that owes its caller a value
+    W0206, // every control-flow path calls the same function again
     // Mutability E030x
     E0301,
     E0302,
