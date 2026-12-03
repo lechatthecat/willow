@@ -801,8 +801,11 @@ fn with_ir_frontend(
     let _query_stats = query_stats::Session::enter();
     let _node_ids = parser::ast::NodeIdSession::enter();
     let src_path = PathBuf::from(src);
-    let source = std::fs::read_to_string(&src_path)
-        .with_context(|| format!("cannot read {}", src_path.display()))?;
+    let source = diagnostics::source_encoding::report_read(
+        diagnostics::source_encoding::read(&src_path),
+        src,
+        &mut diagnostics::HumanEmitter,
+    )?;
     let root = src_path
         .parent()
         .map(|p| p.to_path_buf())

@@ -1,0 +1,5 @@
+// Source files are UTF-8. Valid multibyte text keeps its original byte positions.
+// Invalid encodings are rejected before parsing with diagnostic E0056.
+fn main() {
+    println("UTF-8: café 日本 🙂");
+}

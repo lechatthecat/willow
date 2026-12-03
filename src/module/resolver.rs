@@ -672,11 +672,21 @@ fn load_module_program(
             graph.rust_source_loads += 1;
         }
     }
+    let mut encoding_diagnostic = None;
     let source = if let Some((module, None)) = std_registry::source_std_module(path) {
         module.source.to_owned()
     } else {
         match crate::compiler_db::captured::FileInput::read(module_path.clone()) {
             Ok(input) => input.source,
+            Err(e) if crate::diagnostics::source_encoding::invalid_utf8(&e).is_some() => {
+                let id = graph.reserve_source_key(key.clone(), &module_path);
+                let (diagnostic, display) = crate::diagnostics::source_encoding::diagnostic(
+                    crate::diagnostics::source_encoding::invalid_utf8(&e).unwrap(),
+                    id.file_id(),
+                );
+                encoding_diagnostic = Some(diagnostic);
+                display
+            }
             Err(e) => {
                 errors.push(
                     Diagnostic::new(
@@ -696,6 +706,7 @@ fn load_module_program(
     let tracked = graph
         .artifacts
         .as_ref()
+        .filter(|_| encoding_diagnostic.is_none())
         .and_then(|a| a.syntax_queries.as_ref())
         .map(|queries| {
             queries
@@ -714,7 +725,7 @@ fn load_module_program(
             return None;
         }
     };
-    let cached = if tracked.is_some() {
+    let cached = if tracked.is_some() || encoding_diagnostic.is_some() {
         None
     } else {
         match graph
@@ -735,7 +746,19 @@ fn load_module_program(
             }
         }
     };
-    let (mut program, parse_errs) = if let Some((program, diagnostics, _lexer_failed)) = tracked {
+    let (mut program, parse_errs) = if let Some(diagnostic) = encoding_diagnostic {
+        // Keep the file addressable, but never parse/cache the display-only text.
+        (
+            Program {
+                instantiation_types: Vec::new(),
+                type_uses: Vec::new(),
+                module: None,
+                imports: Vec::new(),
+                items: Vec::new(),
+            },
+            vec![diagnostic],
+        )
+    } else if let Some((program, diagnostics, _lexer_failed)) = tracked {
         // Both lexer and parser failures preserve a diagnostic-addressable
         // recovery unit below; neither reaches semantic checking.
         (program, diagnostics)

@@ -704,3 +704,172 @@ fn independent_cross_file_type_errors_remain_roots_with_recovered_imports() {
         "{diagnostics:?}"
     );
 }
+
+fn assert_invalid_utf8(
+    output: &Output,
+    format: &str,
+    path: &std::path::Path,
+    offset: usize,
+    width: usize,
+) {
+    assert_eq!(output.status.code(), Some(1));
+    let message = format!("source contains invalid UTF-8 at byte offset {offset}");
+    if format == "human" {
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        assert!(
+            stderr.contains(&format!("error[E0056]: {message}")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("--> {}:", path.display())),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("stream did not contain"), "{stderr}");
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("E0056") && !stderr.contains("Error:"),
+            "{stderr}"
+        );
+        let values = events(output, 1, "WT2001");
+        let diagnostics: Vec<_> = values
+            .iter()
+            .filter(|event| event["event"] == "diagnostic")
+            .collect();
+        assert_eq!(diagnostics.len(), 1, "{values:?}");
+        let diagnostic = diagnostics[0];
+        assert_eq!(diagnostic["code"], "E0056");
+        assert_eq!(diagnostic["data"]["message"], message);
+        assert_eq!(diagnostic["data"]["cascade"], false);
+        let labels = diagnostic["data"]["labels"].as_array().unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(
+            std::path::Path::new(labels[0]["path"].as_str().unwrap()),
+            path
+        );
+        assert_eq!(labels[0]["span"]["start"], offset);
+        assert_eq!(labels[0]["span"]["end"], offset + width);
+    }
+}
+
+#[test]
+fn invalid_utf8_entry_diagnostics_preserve_first_byte_in_both_formats() {
+    // Valid syntax before an encoding failure must never reach parsing/codegen.
+    let f = Fixture::new("");
+    for (prefix, invalid, width) in [
+        ("", &b"\xff"[..], 1),
+        ("fn main() {}", &b"\x80"[..], 1),
+        ("// é日本🙂\n", &b"\xfe\xff"[..], 1),
+        ("// crlf\r\n// second ", &b"\xc0\xaf"[..], 1),
+        ("// ", &b"\xe0\x80\x80"[..], 1),
+        ("// ", &b"\xed\xa0\x80"[..], 1),
+        ("// ", &b"\xf4\x90\x80\x80"[..], 1),
+        ("// ", &b"\xf5\x80\x80\x80"[..], 1),
+        ("// ", &b"\xc2"[..], 1),
+        ("// ", &b"\xe2\x82"[..], 2),
+        ("// ", &b"\xf0\x9f\x99"[..], 3),
+        ("// ", &b"\xe2\x82A\xff"[..], 2),
+    ] {
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.extend_from_slice(invalid);
+        fs::write(f.0.join("main.wi"), bytes).unwrap();
+        for command in ["check", "build"] {
+            for format in ["human", "ndjson"] {
+                let output = f.run(
+                    env!("CARGO_BIN_EXE_willow"),
+                    &[command, "main.wi", "--format", format],
+                );
+                assert_invalid_utf8(&output, format, "main.wi".as_ref(), prefix.len(), width);
+            }
+        }
+    }
+    let absolute = f.0.join("main.wi");
+    let output = f.run(
+        env!("CARGO_BIN_EXE_willow"),
+        &["check", absolute.to_str().unwrap(), "--format=ndjson"],
+    );
+    assert_invalid_utf8(&output, "ndjson", &absolute, 3, 2);
+    // Both IR paths use the same human diagnostic, before lowering.
+    for flag in ["--emit-hir", "--emit-lir"] {
+        let output = f.run(env!("CARGO_BIN_EXE_willow"), &["build", "main.wi", flag]);
+        assert_invalid_utf8(&output, "human", "main.wi".as_ref(), 3, 2);
+    }
+}
+
+#[test]
+fn invalid_utf8_project_entry_import_and_discovery_locations() {
+    let f = Fixture::new("");
+    fs::create_dir_all(f.0.join("src/nested")).unwrap();
+    fs::write(
+        f.0.join("project.toml"),
+        "[project]\nname='encoding'\nversion='0.1.0'\nentry='src/main.wi'\n",
+    )
+    .unwrap();
+    let bad = b"// prefix\n\xf0\x9f";
+    for kind in [
+        "entry",
+        "import",
+        "discovery",
+        "transitive",
+        "repeated-import",
+        "cached-import",
+    ] {
+        let entry: &[u8] = if kind == "entry" {
+            &bad[..]
+        } else if kind == "discovery" {
+            b"fn main() {}"
+        } else if kind == "transitive" {
+            b"import middle; fn main() {}"
+        } else if kind == "repeated-import" {
+            b"import helper; import middle; fn main() {}"
+        } else {
+            b"import helper; fn main() {}"
+        };
+        fs::write(f.0.join("src/main.wi"), entry).unwrap();
+        fs::write(
+            f.0.join("src/middle.wi"),
+            "import helper; pub fn middle() {}",
+        )
+        .unwrap();
+        fs::write(f.0.join("src/helper.wi"), "pub fn helper() {}").unwrap();
+        if kind == "cached-import" {
+            let output = f.run(
+                env!("CARGO_BIN_EXE_willow"),
+                &["check", ".", "--format=ndjson"],
+            );
+            events(&output, 0, "WT0000");
+        }
+        if kind != "entry" {
+            fs::write(f.0.join("src/helper.wi"), bad).unwrap();
+        }
+        let expected = std::path::Path::new("src").join(if kind == "entry" {
+            "main.wi"
+        } else {
+            "helper.wi"
+        });
+        for command in ["check", "build"] {
+            if kind == "discovery" && command == "build" {
+                continue;
+            }
+            for format in ["human", "ndjson"] {
+                let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+                    .current_dir(f.0.join("src/nested"))
+                    .args([command, ".", "--format", format])
+                    .output()
+                    .unwrap();
+                assert_invalid_utf8(&output, format, &expected, 10, 2);
+            }
+        }
+    }
+    // A failed source must not poison later reuse or compile placeholders.
+    fs::write(f.0.join("src/helper.wi"), "pub fn helper() {}").unwrap();
+    events(
+        &f.run(
+            env!("CARGO_BIN_EXE_willow"),
+            &["check", ".", "--format=ndjson"],
+        ),
+        0,
+        "WT0000",
+    );
+}

@@ -136,7 +136,11 @@ impl<'a> CompilerSession<'a> {
         let _query_stats = query_stats::Session::enter();
         let _node_ids = parser::ast::NodeIdSession::enter();
         let path = std::fs::canonicalize(self.src)?;
-        let source = compiler_db::captured::FileInput::read(path.clone())?.source;
+        let source = diagnostics::source_encoding::report_read(
+            compiler_db::captured::FileInput::read(path.clone()).map(|input| input.source),
+            self.src,
+            emitter,
+        )?;
         let root = path.parent().context("source has no parent")?;
         let mut context =
             ai::edit::AnalysisInputs::capture(&path, self.project_root.as_deref(), &self.opts)?;
@@ -206,8 +210,11 @@ impl<'a> CompilerSession<'a> {
         // keys, so relative CLI checks populate the same persistent cache.
         let src_path =
             std::fs::canonicalize(self.src).with_context(|| format!("cannot read {}", self.src))?;
-        let source = std::fs::read_to_string(&src_path)
-            .with_context(|| format!("cannot read {}", src_path.display()))?;
+        let source = diagnostics::source_encoding::report_read(
+            diagnostics::source_encoding::read(&src_path),
+            self.src,
+            emitter,
+        )?;
 
         // Import resolution root: the directory containing the source file.
         let root = src_path

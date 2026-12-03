@@ -96,7 +96,7 @@ impl FileInput {
         })?;
         let source = match overlaid {
             Some(source) => source,
-            None => std::fs::read_to_string(&path)?,
+            None => crate::diagnostics::source_encoding::read(&path)?,
         };
         Ok(Self { path, source })
     }

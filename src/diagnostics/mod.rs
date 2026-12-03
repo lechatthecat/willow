@@ -2,6 +2,7 @@ pub mod diagnostic;
 pub mod error_code;
 pub mod label;
 pub mod reporter;
+pub(crate) mod source_encoding;
 pub mod source_map;
 pub mod span;
 

@@ -35,6 +35,7 @@ error_codes! {
     E0053, // unterminated block comment
     E0054, // malformed numeric literal (bad digit, prefix, `_` or exponent)
     E0055, // float literal out of range for f64
+    E0056, // source contains invalid UTF-8
     // Parser E010x
     E0101,
     E0102,
