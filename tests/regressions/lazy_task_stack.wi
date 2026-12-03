@@ -4,11 +4,11 @@ fn sum(n: i64) -> i64 {
     if n == 0 { return 0; }
     return n + sum(n - 1);
 }
-async fn worker() -> i64 {
-    await yield();
+fn worker() -> i64 {
+    yield();
     defer { println("cleanup"); }
     return sum(20);
 }
-async fn main() {
-    println(await worker());
+fn main() {
+    println(worker());
 }

@@ -732,23 +732,9 @@ fn module_typecheck_25_imported_typed_receiver_reports_e0810() {
         ),
         (
             "a.wi",
-            "import b;
-
-pub async fn run() {
-    let w: b::Work = new b::Work();
-    w.heavy();
-}
-",
+            "import b;\n\npub fn run() {\n    let w: b::Work = new b::Work();\n    w.heavy();\n}\n",
         ),
-        (
-            "app.wi",
-            "import a;
-
-async fn main() {
-    await a::run();
-}
-",
-        ),
+        ("app.wi", "import a;\n\nfn main() {\n    a::run();\n}\n"),
     ]);
     assert!(
         stderr.contains("error[E0810]")

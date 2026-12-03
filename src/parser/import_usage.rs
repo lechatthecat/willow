@@ -198,7 +198,7 @@ mod tests {
             ),
             (
                 "",
-                "select { let read = await task => { println(read); } }",
+                "select { let read = task.join() => { println(read); } }",
                 false,
             ),
             ("", "defer { read(); }", true),

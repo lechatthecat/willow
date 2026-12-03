@@ -1,5 +1,5 @@
 // A non-Sync value can be lent to a task and used again after the task is
-// awaited. The loan may start inside a branch or a loop body when the `await`
+// joined. The loan may start inside a branch or a loop body when the join
 // runs unconditionally in the same block. Inside a loop, lend only values
 // created in the current iteration; `@sending` marks a call result the caller
 // owns, so it can be lent like a literal.
@@ -11,24 +11,24 @@ import std::collections::Array;
     return xs;
 }
 
-async fn sum(xs: Array<i64>) -> i64 {
+fn sum(xs: Array<i64>) -> i64 {
     let mut total = 0;
     for x in xs { total += x; }
     xs.push(total);
     return total;
 }
 
-async fn main() {
+fn main() {
     for round in 1..4 {
         let row = batch(round + 1);
         let task = spawn sum(row);
-        println(await task);
+        println(task.join());
         println(row.len());
     }
 
     let scores: Array<i64> = [3, 4];
     if scores.len() > 1 {
-        println(await sum(scores));
+        println(sum(scores));
     }
     println(scores[2]);
 }

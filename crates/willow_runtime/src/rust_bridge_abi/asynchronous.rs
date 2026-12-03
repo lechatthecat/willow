@@ -159,3 +159,26 @@ pub unsafe extern "C" fn willow_rust_bridge_async_spawn(
         spawn::<ValueFrame>(operation, start)
     }
 }
+
+/// Join a foreign operation owned by this call. Cancellation must destroy the
+/// Rust future before the caller can release its inputs or publish completion.
+///
+/// # Safety
+/// The frame and ID must designate the live operation returned by async_spawn.
+/// The compiler roots the nonmoving frame for the whole call.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_rust_bridge_async_join(frame: *mut c_void, id: u64) -> i32 {
+    // SAFETY: forwarded compiler contract.
+    if unsafe { crate::scheduler::willow_task_join(frame, id) } != 0 {
+        return 1;
+    }
+    crate::preempt::willow_sync_cleanup_enter();
+    crate::scheduler::willow_sched_cancel(id);
+    // Destruction may run asynchronously on the foreign executor. Cleanup
+    // suppresses this task's sticky cancellation while waiting for that signal.
+    // SAFETY: the compiler root remains live across both waits.
+    unsafe { crate::scheduler::willow_task_join(frame, id) };
+    crate::preempt::willow_sync_cleanup_leave();
+    0
+}

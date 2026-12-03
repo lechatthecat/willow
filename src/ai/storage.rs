@@ -191,6 +191,14 @@ impl Snapshot {
                         && self.sources.contains_key(&call.location.path),
                     "invalid unresolved-call location"
                 );
+                ensure!(
+                    call.target.as_ref().is_none_or(|target| !target.is_empty()),
+                    "invalid unresolved-call target"
+                );
+                ensure!(
+                    valid_task_site(call.task_site.as_ref(), &call.location),
+                    "invalid unresolved-call task location"
+                );
             }
         }
         ensure!(
@@ -209,6 +217,10 @@ impl Snapshot {
                         && self.sources.contains_key(&site.location.path),
                     "invalid effect-call location"
                 );
+                ensure!(
+                    valid_task_site(site.task_site.as_ref(), &site.location),
+                    "invalid effect-call task location"
+                );
             }
         }
         ensure!(
@@ -217,6 +229,12 @@ impl Snapshot {
         );
         Ok(())
     }
+}
+
+fn valid_task_site(task_site: Option<&Location>, call: &Location) -> bool {
+    task_site.is_none_or(|task| {
+        task.path == call.path && task.start <= call.start && call.end <= task.end
+    })
 }
 
 /// Marker for files whose workspace-rooted paths start with [`PLACEHOLDER`].
@@ -507,6 +525,84 @@ pub(crate) fn check_size(snapshot: &Snapshot) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_validates_resolved_and_unresolved_spawn_boundaries() {
+        let mut s = snapshot("/w", "/");
+        s.compiler = compiler_stamp();
+        let location = Location {
+            display: None,
+            path: "/w/src/main.wi".into(),
+            start: 6,
+            end: 20,
+        };
+        let task = Location {
+            start: 0,
+            ..location.clone()
+        };
+        s.functions.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"f", "module":"m", "name":"f", "locations":[location],
+                "synthetic":false, "fingerprint":"", "body_fingerprint":"",
+                "callees":[], "runtime_effects":0, "unknown":false, "unresolved":[]
+            }))
+            .unwrap(),
+        );
+        s.semantic.effect_calls.insert(
+            "f".into(),
+            vec![semantic::EffectCall {
+                target: "f".into(),
+                indirect: None,
+                fallback: vec![],
+                location: location.clone(),
+                task_site: Some(task.clone()),
+            }],
+        );
+        s.semantic.unresolved_calls.insert(
+            "f".into(),
+            vec![semantic::UnresolvedCall {
+                operation: "missing".into(),
+                target: Some("missing".into()),
+                location: location.clone(),
+                task_site: Some(task.clone()),
+            }],
+        );
+        s.revision = s.digest().unwrap();
+        s.validate().unwrap();
+        for invalid in [
+            Location {
+                path: "/elsewhere/y.wi".into(),
+                ..task.clone()
+            },
+            Location {
+                start: 7,
+                ..task.clone()
+            },
+            Location {
+                end: 19,
+                ..task.clone()
+            },
+        ] {
+            for unresolved in [false, true] {
+                let mut changed = s.clone();
+                if unresolved {
+                    changed.semantic.unresolved_calls.get_mut("f").unwrap()[0].task_site =
+                        Some(invalid.clone());
+                } else {
+                    changed.semantic.effect_calls.get_mut("f").unwrap()[0].task_site =
+                        Some(invalid.clone());
+                }
+                changed.revision = changed.digest().unwrap();
+                assert!(
+                    changed
+                        .validate()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("task location")
+                );
+            }
+        }
+    }
 
     #[test]
     fn output_path_rewrite_visits_each_repeated_location_once() {

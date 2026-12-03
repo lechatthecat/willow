@@ -19,7 +19,7 @@ impl TypeChecker {
         }
         for stmt in &block.stmts {
             if let Stmt::Let(binding) = stmt
-                && let Some((uses, _)) = self.local.inferred_maps.remove(&binding.span)
+                && let Some(uses) = self.local.inferred_maps.remove(&binding.span)
             {
                 for id in uses {
                     self.local.pending_map_uses.remove(&id);
@@ -94,45 +94,10 @@ impl TypeChecker {
                 self.lock_target_type(member.mode, &member.target, &ty)
                     .unwrap_or(Type::Never)
             };
-            if self.local.current_async_context {
-                self.record_async_local(
-                    value_ty.clone(),
-                    &member.binding,
-                    member.binding_span,
-                    super::async_retention::Key::binding(&member.binding),
-                );
-                self.record_async_local(
-                    ty,
-                    "lock handle",
-                    member.target_span,
-                    super::async_retention::Key::Value(member.target.id()),
-                );
-            }
             additional_types.push(value_ty);
         }
 
         let binding_ty = protected.unwrap_or(Type::Never);
-        // An async fn resumes into the critical section after a contended
-        // acquisition, so the binding lives in the async frame,
-        // and so do the three pieces of compiler-owned state the resumed poll
-        // and the cancel entry need: the evaluated lock handle, this
-        // acquisition's registration token, and its phase.
-        if self.local.current_async_context {
-            self.record_async_local(
-                binding_ty.clone(),
-                &s.binding,
-                s.span,
-                super::async_retention::Key::binding(&s.binding),
-            );
-            self.record_async_local(
-                target_ty.clone(),
-                "lock handle",
-                s.target.span(),
-                super::async_retention::Key::Value(s.target.id()),
-            );
-            self.local.async_local_types.push(Type::I64);
-            self.local.async_local_types.push(Type::I64);
-        }
 
         self.symbols.push_scope();
         self.define_var(
@@ -346,28 +311,7 @@ impl TypeChecker {
             && builtin_types::binary_args(&ty, B::Map)
                 .is_some_and(|(key, value)| *key == Type::Void && *value == Type::Void)
         {
-            self.local.inferred_maps.insert(
-                s.span,
-                (
-                    vec![s.init.id()],
-                    self.local
-                        .current_async_context
-                        .then_some(self.local.async_local_types.len()),
-                ),
-            );
-        }
-        // Record the resolved type of locals inside async fns so the
-        // backend can frame-back unannotated live-across-await locals.
-        if self.local.current_async_context {
-            self.local.async_local_bindings.insert(
-                self.local.async_local_types.len(),
-                (
-                    s.name.clone(),
-                    s.span,
-                    super::async_retention::Key::binding(&s.name),
-                ),
-            );
-            self.local.async_local_types.push(ty.clone());
+            self.local.inferred_maps.insert(s.span, vec![s.init.id()]);
         }
         // `_` is a wildcard: evaluate the initializer for side effects but do
         // not bind a variable (allows multiple `let _ = expr;` in the same scope).
@@ -406,7 +350,7 @@ impl TypeChecker {
         let code = self.type_mismatch_error_code(ann, inferred);
         if code != ErrorCode::E0704 {
             let diagnostic = self.type_mismatch_diagnostic(code, ann, inferred, s.span);
-            self.push(self.with_task_await_help(diagnostic, ann, inferred, &s.init));
+            self.push(self.with_task_join_help(diagnostic, ann, inferred, &s.init));
             return;
         }
         let expected = self.diagnostic_type_name(ann);
@@ -683,29 +627,6 @@ impl TypeChecker {
             }
         };
 
-        if self.local.current_async_context {
-            let iter_slot_ty = if is_i64_range_type(&iterable_ty) {
-                Type::I64
-            } else {
-                iterable_ty.clone()
-            };
-            self.record_async_local(
-                iter_slot_ty,
-                "for iterator",
-                s.iterable.span(),
-                super::async_retention::Key::Value(s.iterable.id()),
-            );
-            self.local.async_local_types.push(Type::I64);
-            if s.name != "_" {
-                self.record_async_local(
-                    elem_ty.clone(),
-                    &s.name,
-                    s.name_span,
-                    super::async_retention::Key::binding(&s.name),
-                );
-            }
-        }
-
         self.symbols.push_scope();
         if s.name != "_" {
             self.define_var(
@@ -751,14 +672,6 @@ impl TypeChecker {
         )
         .then(|| self.local.capture_bindings.clone());
         match &d.body {
-            // The deferred `await` itself is the reported mistake; checking it
-            // would add an unrelated "await outside async" error.
-            DeferBody::Expr(Expr::Await(awaited)) => {
-                // Still an awaited operand: no "neither spawned nor awaited".
-                let outer = self.local.awaited_operand.replace(awaited.expr.id());
-                self.check_expr(&awaited.expr);
-                self.local.awaited_operand = outer;
-            }
             DeferBody::Expr(expr) => {
                 self.check_expr(expr);
             }
@@ -767,69 +680,19 @@ impl TypeChecker {
         if let Some(entry) = capture_entry {
             self.local.capture_bindings = entry;
         }
-        if let Some((span, operation)) = defer_scheduler_drive_span(&d.body, &self.builtin_calls) {
-            self.push(
-                Self::error_at(
-                    ErrorCode::E0905,
-                    "scheduler-driving operations are not allowed inside a `defer`",
-                    span,
-                    format!("`{operation}` could run or suspend another task during cleanup"),
-                )
-                .with_help("perform the operation explicitly before leaving the scope"),
-            );
-        }
-        if self.local.current_async_context {
-            self.record_defer_async_operands(d);
-        }
-        // An ASYNC callee would only SPAWN a task at scope exit — the
-        // cleanup body would never be driven to completion. Reject
-        // until async defer (Phase 3) defines this (review fix).
-        if let DeferBody::Expr(Expr::Await(awaited)) = &d.body {
-            // One mistake, one error: the shape and suspension checks skip a
-            // directly deferred `await`, which is reported here instead.
-            let message = if matches!(
-                awaited.expr,
-                Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)
-            ) {
-                "cannot `defer` an async call"
-            } else {
-                "cannot `defer` an `await`"
-            };
-            self.push(
-                Self::error_at(
-                    ErrorCode::E0905,
-                    message,
-                    awaited.span,
-                    "deferred cleanup runs synchronously and cannot wait for a task",
-                )
-                .with_help(DEFER_ASYNC_HELP),
-            );
-        } else if let Some(span) = defer_async_call_span(&d.body, &self.expr_types) {
-            self.push(
-                Self::error_at(
-                    ErrorCode::E0905,
-                    "cannot `defer` an async call",
-                    span,
-                    "this would only spawn a task at scope exit, not run it to completion",
-                )
-                .with_help(DEFER_ASYNC_HELP),
-            );
-        }
     }
 
     /// Syntactic `defer` restrictions that need no types: the accepted
-    /// body forms, recovery placement, control flow, suspension and
+    /// body forms, recovery placement, control flow and
     /// reference arguments.
     pub(super) fn check_defer_body_shape(&mut self, d: &DeferStmt) {
         // A direct call keeps the original defer contract: receiver
         // and arguments are evaluated at registration. A match/block
         // is evaluated at scope exit, allowing explicit Result
         // handling without changing the parent's result/control flow.
-        // A directly deferred `await` is reported once, after typing, and a
-        // directly deferred `select` by the suspension check below.
-        let direct_await = matches!(&d.body, DeferBody::Expr(Expr::Await(_)));
-        let supported = direct_await
-            || matches!(&d.body, DeferBody::Expr(Expr::Select(_)))
+        // A select evaluates at cleanup, like a block or match. Normal
+        // cleanup may wait through the native continuation adapter.
+        let supported = matches!(&d.body, DeferBody::Expr(Expr::Select(_)))
             || matches!(
                 &d.body,
                 DeferBody::Expr(
@@ -882,20 +745,6 @@ impl TypeChecker {
             );
         }
 
-        if !direct_await && defer_body_contains_suspend(&d.body) {
-            // The registration happens at the defer statement; an
-            // async operation inside the deferred body has no suspension point
-            // to resume from at flush/cancel time.
-            self.push(
-                Self::error_at(
-                    ErrorCode::E0905,
-                    "`await` and `select` are not allowed inside a `defer`",
-                    d.body.span(),
-                    "deferred bodies run synchronously",
-                )
-                .with_help(DEFER_ASYNC_HELP),
-            );
-        }
         // Reference arguments would act on a hidden COPY of the value
         // (operands are stashed at registration), silently missing the
         // caller's variable — reject them in v1 (review fix).
@@ -926,45 +775,6 @@ impl TypeChecker {
                     "the deferred call would mutate a hidden copy, not this variable",
                 )
                 .with_help("wrap the mutation in a class method and defer that instead"),
-            );
-        }
-    }
-
-    /// Async defer: operands are stashed into the task frame at
-    /// registration, so record their types (keyed by operand) for codegen
-    /// to lay out and GC-mask the slots, plus a deferred local callee.
-    pub(super) fn record_defer_async_operands(&mut self, d: &DeferStmt) {
-        let mut record = |expr: &Expr| {
-            let ty = self
-                .expr_types
-                .get(&expr.id())
-                .cloned()
-                .unwrap_or(Type::I64);
-            self.record_async_local(
-                ty,
-                "deferred operand",
-                expr.span(),
-                super::async_retention::Key::Value(expr.id()),
-            );
-        };
-        match &d.body {
-            DeferBody::Expr(Expr::Call(c)) => c.args.iter().for_each(|a| record(&a.expr)),
-            DeferBody::Expr(Expr::StaticCall(c)) => c.args.iter().for_each(|a| record(&a.expr)),
-            DeferBody::Expr(Expr::MethodCall(m)) => {
-                record(&m.object);
-                m.args.iter().for_each(|a| record(&a.expr));
-            }
-            DeferBody::Expr(Expr::Print(arg, ..)) => record(arg),
-            _ => {}
-        }
-        if let DeferBody::Expr(Expr::Call(c)) = &d.body
-            && let Some(info) = self.symbols.lookup_var(&c.callee)
-        {
-            self.record_async_local(
-                info.ty.clone(),
-                "deferred callee",
-                c.span,
-                super::async_retention::Key::DeferredCallee(c.id),
             );
         }
     }
@@ -1062,10 +872,10 @@ impl TypeChecker {
                 Diagnostic::new(
                     Severity::Warning,
                     ErrorCode::W0802,
-                    "task or future value discarded without awaiting",
+                    "task value discarded without joining",
                 )
-                .with_label(Label::primary(s.expr.span(), "unused awaitable value"))
-                .with_help("use `await ...` to wait for completion, or explicitly bind the value with `let task = ...;` (or `let _ = ...;`) to discard it intentionally"),
+                .with_label(Label::primary(s.expr.span(), "unused task value"))
+                .with_help("use `.join()` to wait for completion, or explicitly bind the value with `let task = ...;` (or `let _ = ...;`) to discard it intentionally"),
             );
         }
     }

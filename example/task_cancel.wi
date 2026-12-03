@@ -1,24 +1,24 @@
 // Cooperative task cancellation: t.cancel() requests
 // cancellation; the scheduler finalizes the task (never polls it again) at
-// the next claim. is_cancelled() observes the request/state; `await` on a
-// cancelled task is a runtime panic, so check first — or use
-// `await t.result()` to get `Err(Cancelled)` as an ordinary value.
+// next cancellation boundary. is_cancelled() observes the request/state;
+// joining a cancelled task fails. Use t.join_result() to observe Err(Cancelled).
+// A cancellation request is not evidence that cleanup has finished.
 
-async fn worker(n: i64) -> i64 {
-    await sleep(20);
+fn worker(n: i64) -> i64 {
+    sleep(20);
     return n * 10;
 }
 
-async fn main() {
+fn main() {
     let a = spawn worker(1);
     let b = spawn worker(2);
 
     b.cancel();
 
-    println(await a);
+    println(a.join());
     println(b.is_cancelled());
 
     if !b.is_cancelled() {
-        println(await b);
+        println(b.join());
     }
 }

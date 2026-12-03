@@ -23,7 +23,7 @@
 //
 // Runs use at least five workers; WILLOW_WORKERS=N can request more.
 
-async fn add_n(m: Mutex<i64>, n: i64) -> i64 {
+fn add_n(m: Mutex<i64>, n: i64) -> i64 {
     let mut i = 0;
     while i < n {
         // Read and write inside ONE critical section: no other task can
@@ -31,18 +31,18 @@ async fn add_n(m: Mutex<i64>, n: i64) -> i64 {
         lock m as mut value {
             value = value + 1;
         }
-        await sleep(1);
+        sleep(1);
         i = i + 1;
     }
     return n;
 }
 
-async fn main() {
+fn main() {
     let counter = Mutex::new(0);
     let a = spawn add_n(counter, 2);
     let b = spawn add_n(counter, 3);
-    await a;
-    await b;
+    a.join();
+    b.join();
     lock counter as value {
         println(value);   // 5, with the two tasks running concurrently
     }
@@ -55,7 +55,7 @@ async fn main() {
     println(config.read());   // prod
 
     // BlockingCell is the plain native-blocking cell: usable from a synchronous
-    // function, unlike `lock`, which needs an async frame to park into.
+    // function. A contended `lock` instead parks the current task.
     let flag = BlockingCell::new(false);
     println(flag.get());      // false
     flag.set(true);

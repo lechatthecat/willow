@@ -31,7 +31,6 @@ fn walk_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a MethodCallExpr>) {
             }
             out.push(m);
         }
-        Expr::Await(a) => walk_expr(&a.expr, out),
         Expr::Print(inner, _, _, _) => walk_expr(inner, out),
         Expr::Binary(b) => {
             walk_expr(&b.lhs, out);
@@ -285,7 +284,7 @@ fn f() {
 "#;
 
 const CHANNELS: &str = r#"
-async fn f() {
+fn f() {
     let ch = Channel<i64>::new();
     ch.send(7);
     let value = ch.recv();
@@ -295,27 +294,27 @@ async fn f() {
 "#;
 
 const TASKS: &str = r#"
-async fn work() -> i64 {
-    await sleep(1);
+fn work() -> i64 {
+    sleep(1);
     return 10;
 }
 
-async fn f() {
+fn f() {
     let running = spawn work();
     let stopped = running.is_cancelled();
-    let outcome = await running.result();
+    let outcome = running.join_result();
     let other = spawn work();
     other.cancel();
 }
 "#;
 
 const TOKENS: &str = r#"
-async fn work() -> i64 {
-    await sleep(1);
+fn work() -> i64 {
+    sleep(1);
     return 10;
 }
 
-async fn f() {
+fn f() {
     let token = CancellationToken::new();
     let idle = token.is_cancelled();
     let nested = token.child();
@@ -325,17 +324,17 @@ async fn f() {
 "#;
 
 const SCOPES: &str = r#"
-async fn work() -> i64 {
-    await sleep(1);
+fn work() -> i64 {
+    sleep(1);
     return 10;
 }
 
-async fn f() {
+fn f() {
     let scope = TaskScope::new();
     let idle = scope.is_cancelled();
     let nested = scope.child();
     let owned = scope.add(spawn work());
-    let done = await scope.finish();
+    let done = scope.finish().join();
     scope.cancel();
 }
 "#;
@@ -394,9 +393,8 @@ fn p42_channels_agree() {
     assert_agrees(CHANNELS, 4);
 }
 
-/// Perspective 43: `Task<T>`. `result` yields `TaskResult<T>`, which the
-/// structural walk previously defaulted to `i64` — an `await` on it would
-/// have been typed as an integer.
+/// Perspective 43: `Task<T>`. Cancellation-aware completion returns
+/// `Result<T, Cancelled>`; structural resolution must retain the payload.
 #[test]
 fn p43_tasks_agree() {
     assert_agrees(TASKS, 3);
@@ -413,7 +411,7 @@ fn p44_tokens_agree() {
 /// `finish` (a fixed `Task<Result<void, Cancelled>>`).
 #[test]
 fn p45_scopes_agree() {
-    assert_agrees(SCOPES, 5);
+    assert_agrees(SCOPES, 6);
 }
 
 /// Perspective 46: a user class method that spells a builtin name is not
@@ -541,7 +539,7 @@ fn p51_every_intrinsic_is_cross_checked() {
         (CHANNELS, 4),
         (TASKS, 3),
         (TOKENS, 4),
-        (SCOPES, 5),
+        (SCOPES, 6),
     ] {
         reached.extend(assert_agrees(src, expected));
     }
@@ -570,11 +568,10 @@ fn f() {
     );
 }
 
-/// Perspective 52: the two suspension-point intrinsics are exactly the two
-/// the checker treats as async-only. Getting this set wrong would either
-/// drop a frame-narrowing hoist or add a spurious one.
+/// Perspective 52: channel readiness and task completion are inferred
+/// suspension points. Pure task queries must not become waits.
 #[test]
-fn p52_suspension_points_are_the_channel_pair() {
+fn p52_suspension_points_are_channel_and_task_completion() {
     let suspending: Vec<Intrinsic> = Intrinsic::ALL
         .iter()
         .copied()
@@ -583,6 +580,8 @@ fn p52_suspension_points_are_the_channel_pair() {
     assert_eq!(
         suspending,
         vec![
+            Intrinsic::TaskJoin,
+            Intrinsic::TaskJoinResult,
             Intrinsic::ChannelSend,
             Intrinsic::ChannelRecv,
             Intrinsic::ChannelRecvOpt

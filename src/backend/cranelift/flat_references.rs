@@ -85,8 +85,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     // Root the frame owner when borrowing an ordinary local slot.
                     VarStorage::Frame { offset, .. } => {
                         let frame = self.suspension.async_frame.expect("frame place");
-                        let offset = self.builder.ins().iconst(ptr, i64::from(offset));
-                        (Some(frame), offset)
+                        let owner = self.compiler_frame_owner(frame);
+                        let relative = self.builder.ins().isub(frame, owner);
+                        let offset = self.builder.ins().iadd_imm_s(relative, i64::from(offset));
+                        (Some(owner), offset)
                     }
                     VarStorage::Value { .. } => {
                         panic!("reference local was not prebound to addressable storage")

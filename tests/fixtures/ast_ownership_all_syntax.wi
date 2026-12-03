@@ -1,5 +1,5 @@
 // Parser-only coverage fixture: intentionally includes semantically unrelated forms.
-async fn main() {
+fn main() {
     let mut a: i64 = 7;
     a = 8;
     obj.field = 9;
@@ -21,18 +21,22 @@ async fn main() {
     24 + 25;
     -26;
     f(27, &a);
+    spawn f(27, &a);
     obj.field;
     obj.method(28, 29);
+    spawn obj.method(28, 29);
     C<i64>::method(30);
+    spawn C<i64>::method(30);
     C::field;
     new C<i64>(31);
     C { first: 32, second: 33 };
-    await task;
+    task.join();
     select {
         let value = ch.recv() => { 34; }
         ch.send(35) => { 36; }
         sleep(37) => { 38; }
-        let joined = await task => { 39; }
+        let joined = task.join() => { 39; }
+        let outcome = task.join_result() => { 39; }
         default => { 40; }
     }
     print(41);

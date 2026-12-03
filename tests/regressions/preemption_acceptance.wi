@@ -3,20 +3,20 @@ fn helper(started: AtomicBool, done: AtomicBool) {
     started.store(true);
     while !done.load() {}
 }
-async fn blocked(started: AtomicBool, done: AtomicBool) {
+fn blocked(started: AtomicBool, done: AtomicBool) {
     helper(started, done);
 }
-async fn peer(started: AtomicBool, done: AtomicBool) {
-    while !started.load() { await yield(); }
+fn peer(started: AtomicBool, done: AtomicBool) {
+    while !started.load() { yield(); }
     done.store(true);
 }
-async fn main() {
+fn main() {
     let started = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     let waiting = spawn blocked(started, done);
     let waking = spawn peer(started, done);
-    await waiting;
-    await waking;
+    waiting.join();
+    waking.join();
     println(started.load());
     println(done.load());
 }

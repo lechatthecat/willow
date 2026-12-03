@@ -79,7 +79,6 @@ thread_local! {
 fn witness_paths(
     graph: &CallGraph,
     facts: &EffectFacts<EffectWitness>,
-    asynchronous: &HashMap<FunctionId, bool>,
     bit: RuntimeEffects,
 ) -> HashMap<FunctionId, (FunctionId, Option<Span>)> {
     let mut owners = HashMap::new();
@@ -113,8 +112,7 @@ fn witness_paths(
         for callee in &sites.targets {
             #[cfg(test)]
             PATH_WORK.with(|n| n.set(n.get() + 1));
-            if (!bit.intersects(RuntimeEffects::MAY_BLOCK.union(RuntimeEffects::MAY_SUSPEND))
-                || asynchronous.get(callee) != Some(&true))
+            if sites.transmission_mask(callee).intersects(bit)
                 && owners.contains_key(caller)
                 && owners.get(caller) == owners.get(callee)
             {
@@ -497,7 +495,8 @@ impl TypeChecker {
                     continue;
                 };
                 let enum_type = self.expr_types.get(&expr.id());
-                let allocates = match expr {
+                // Starting a task allocates its stack and handle.
+                let allocates = expr.spawn_keyword().is_some() || match expr {
                     Expr::String(..)
                     | Expr::ArrayLiteral(..)
                     | Expr::ObjectLiteral(_)
@@ -625,6 +624,7 @@ impl TypeChecker {
                     call.caller,
                     CallSites {
                         has_unknown: true,
+                        unknown_span: Some(call.span),
                         ..Default::default()
                     },
                 );
@@ -800,8 +800,9 @@ impl TypeChecker {
                 for bit in CONTRACT_BITS {
                     if summary.intersects(bit) {
                         let witness = summary.witness(bit).cloned().filter(|w| {
-                            contract_cause(w).is_some()
-                                && w.lock().is_none_or(|c| c.operation != "extern rust")
+                            !local
+                                || (contract_cause(w).is_some()
+                                    && w.lock().is_none_or(|c| c.operation != "extern rust"))
                         });
                         // A solved runtime bound may include unavailable imported
                         // evidence. Re-resolve those edges against current proofs;
@@ -830,21 +831,17 @@ impl TypeChecker {
             }
             // Interface union nodes with no implementation do not prove a
             // signature merely because an empty runtime fact was allocated.
-            if let Some(owner) = id.owner()
+            if let Some(owner) = id.owner_type().map(|owner| owner.to_string())
                 && self.symbols.lookup_interface(&owner).is_some()
                 && id.synthetic_kind() != crate::qualified_name::SyntheticKind::InterfaceDefault
-                && graph.get(&id).is_none_or(|sites| sites.targets.is_empty())
+                && graph.get(&id).is_none_or(|sites| {
+                    sites.targets.iter().all(|callee| {
+                        callee.synthetic_kind()
+                            == crate::qualified_name::SyntheticKind::InterfaceDefault
+                    })
+                })
             {
                 problem = problem.seed(id, CONTRACT_EFFECTS, None);
-            }
-            if self.lock_callee_is_async(&id) == Some(true) {
-                problem = problem.transmit(
-                    id,
-                    RuntimeEffects::MAY_IO
-                        .union(RuntimeEffects::MAY_PANIC)
-                        .union(RuntimeEffects::MAY_CHECKED_PANIC)
-                        .union(RuntimeEffects::MAY_ALLOCATE),
-                );
             }
         }
         (problem, abi_effects)
@@ -859,25 +856,37 @@ impl TypeChecker {
         // ABI effects are proved at each actual source call, not at a shared
         // synthetic leaf whose representative span might belong to another caller.
         for (&caller, sites) in normalized.iter() {
-            // Calling an async callable creates its task/future at the call
-            // site, whether the target is bound directly or by dispatch.
-            // Pick the earliest site so the witness is independent of map order.
-            if let Some(span) = sites
-                .call_spans
-                .iter()
-                .chain(&sites.virtual_spans)
-                .filter(|(target, _)| self.lock_callee_is_async(target) == Some(true))
-                .map(|(_, span)| span)
-                .min_by_key(|span| (span.file_id.0, span.start, span.end))
-            {
-                problem = problem.seed(
-                    caller,
-                    RuntimeEffects::MAY_ALLOCATE,
-                    Some(EffectWitness::Allocation {
-                        owner: caller,
-                        source: (span.file_id.0, span.start, span.end),
-                    }),
-                );
+            let unknown = sites.unknown_span.filter(|_| sites.has_unknown).or_else(|| {
+                sites.virtual_spans.iter().filter_map(|(target, span)| {
+                    let owner = target.owner_type()?.to_string();
+                    (self.symbols.lookup_interface(&owner).is_some()
+                        && normalized.get(target).is_none_or(|body| body.targets.iter().all(|callee| callee.synthetic_kind() == crate::qualified_name::SyntheticKind::InterfaceDefault)))
+                        .then_some(*span)
+                }).min_by_key(|span| (span.file_id.0, span.start))
+            });
+            if let Some(span) = unknown {
+                for (bit, kind) in [
+                    (RuntimeEffects::MAY_BLOCK, LockEffectKind::Block),
+                    (RuntimeEffects::MAY_SUSPEND, LockEffectKind::Suspend),
+                    (RuntimeEffects::MAY_IO, LockEffectKind::Io),
+                ] {
+                    problem = problem.seed(
+                        caller,
+                        bit,
+                        Some(EffectWitness::Lock(
+                            crate::compiler_db::effects::LockEffectWitness {
+                                owner: caller,
+                                cause: LockEffectCause {
+                                    is_conservative: true,
+                                    span,
+                                    operation: "unresolved call target".into(),
+                                    kind,
+                                    lock: None,
+                                },
+                            },
+                        )),
+                    );
+                }
             }
             for (target, span) in &sites.call_spans {
                 let Some(effects) = abi_effects
@@ -895,7 +904,8 @@ impl TypeChecker {
                     RuntimeEffects::MAY_CHECKED_PANIC,
                     RuntimeEffects::MAY_ALLOCATE,
                 ] {
-                    if !effects.intersects(bit) {
+                    if !effects.intersects(bit) || !sites.transmission_mask(target).intersects(bit)
+                    {
                         continue;
                     }
                     // Only wait/IO bits carry a lock-style cause; panic and
@@ -1263,7 +1273,7 @@ impl TypeChecker {
             .collect();
         let paths: Vec<_> = bits
             .iter()
-            .map(|&bit| witness_paths(graph, facts, &self.effect_index.callables, bit))
+            .map(|&bit| witness_paths(graph, facts, bit))
             .collect();
         let mut span_index = None;
         for (id, contract) in declarations {
@@ -1321,10 +1331,12 @@ impl TypeChecker {
                     conversion_span = span;
                 } else {
                     if let Some(span) = conversion_span.take().or(span) {
-                        diagnostic = diagnostic.with_label(Label::secondary(
-                            span,
-                            format!("`{}` calls `{callee}`", chain.last().unwrap()),
-                        ));
+                        let message = format!("`{}` calls `{callee}`", chain.last().unwrap());
+                        diagnostic = diagnostic.with_label(if !proven && chain.len() == 1 {
+                            Label::primary(span, message)
+                        } else {
+                            Label::secondary(span, message)
+                        });
                     }
                     chain.push(callee.to_string());
                 }
@@ -1381,7 +1393,12 @@ impl TypeChecker {
                 contract.kind,
                 EffectContractKind::NoWait | EffectContractKind::NoSuspend
             ) {
-                diagnostic = diagnostic.with_help("unreviewed Rust calls wait on the blocking pool; a current reviewed nonblocking declaration is required where waiting is forbidden");
+                diagnostic = diagnostic.with_help(if summary.witness(bit).and_then(EffectWitness::lock)
+                    .is_some_and(|cause| cause.operation == "unresolved call target") {
+                    "a no-wait contract needs a proven nonwaiting target; unconstrained function values and open dispatch may suspend"
+                } else {
+                    "unreviewed Rust calls wait on the blocking pool; a current reviewed nonblocking declaration is required where waiting is forbidden"
+                });
             }
             if contract.kind == EffectContractKind::NoPanic {
                 diagnostic = diagnostic.with_help("checked arithmetic, FrozenArray indexing and contract guards can be discharged by @pure @verified with sufficient requires; explicit panic and unsupported operations remain violations");
@@ -1473,9 +1490,9 @@ mod tests {
         for (receiver, open) in [("Base", true), ("D", true), ("Base", false)] {
             let modifier = if open { "open" } else { "" };
             let source = format!(
-                "open class Base {{ pub {modifier} async fn run(self) -> i64 {{ return 1; }} }} class D extends Base {{ {} }} @effects(no_alloc) fn f(x: {receiver}) {{ let _ = spawn x.run(); }} fn main() {{}}",
+                "open class Base {{ pub {modifier} fn run(self) -> i64 {{ return 1; }} }} class D extends Base {{ {} }} @effects(no_alloc) fn f(x: {receiver}) {{ let _ = spawn x.run(); }} fn main() {{}}",
                 if open {
-                    "pub override async fn run(self) -> i64 { return 2; }"
+                    "pub override fn run(self) -> i64 { return 2; }"
                 } else {
                     ""
                 }
@@ -1623,12 +1640,12 @@ mod tests {
             ),
             ("fn f(a:Map<i64,I>,v:I) { a.insert(0,v); }", true),
             ("fn f(a:Map<i64,i64>,v:i64) { a.contains(v); }", true),
-            ("async fn f(c:Channel<I>,v:I) { c.send(v); }", true),
-            ("async fn f(c:Mutex<I>) { lock c as v {} }", true),
-            ("async fn f(c:RwLock<I>) { lock read c as v {} }", false),
-            ("async fn f(c:Mutex<i64>) { lock c as v {} }", false),
+            ("fn f(c:Channel<I>,v:I) { c.send(v); }", true),
+            ("fn f(c:Mutex<I>) { lock c as v {} }", true),
+            ("fn f(c:RwLock<I>) { lock read c as v {} }", false),
+            ("fn f(c:Mutex<i64>) { lock c as v {} }", false),
             (
-                "async fn f(c:Channel<I>,v:I) { select { c.send(v) => {} } }",
+                "fn f(c:Channel<I>,v:I) { select { c.send(v) => {} } }",
                 true,
             ),
         ] {
@@ -1975,7 +1992,7 @@ mod tests {
             ),
             (
                 "task allocation",
-                "async fn child() {} @effects(no_alloc) fn f() { spawn child(); }",
+                "fn child() {} @effects(no_alloc) fn f() { spawn child(); }",
                 Some(ErrorCode::E2610),
             ),
             (
@@ -2217,12 +2234,12 @@ mod tests {
             ),
             (
                 "async body",
-                "@effects(no_io) async fn f() { println(1); }",
+                "@effects(no_io) fn f() { println(1); }",
                 Some(ErrorCode::E2610),
             ),
             (
                 "async callee",
-                "async fn leaf() { println(1); } @effects(no_io) async fn f() { await leaf(); }",
+                "fn leaf() { println(1); } @effects(no_io) fn f() { leaf(); }",
                 Some(ErrorCode::E2610),
             ),
         ];
@@ -2268,9 +2285,8 @@ mod tests {
             !errors.iter().any(|d| d.code == ErrorCode::E2612),
             "{errors:?}"
         );
-        let errors = check_source(
-            "async fn guard() { let m = Mutex::new(0); lock m as value { println(1); } }",
-        );
+        let errors =
+            check_source("fn guard() { let m = Mutex::new(0); lock m as value { println(1); } }");
         assert!(
             errors.iter().all(|d| d.severity != Severity::Error),
             "{errors:?}"
@@ -2477,7 +2493,7 @@ mod tests {
             ),
             (
                 "async creation",
-                "async fn wait() { await sleep(1); } @effects(no_wait) fn guard() { spawn wait(); }",
+                "fn wait() { sleep(1); } @effects(no_wait) fn guard() { spawn wait(); }",
                 None,
             ),
             (
@@ -2605,14 +2621,14 @@ mod tests {
     #[test]
     fn effect_contract_mixed_direct_and_transitive_wait_bits() {
         for reverse in [false, true] {
-            for (contract, root) in [("no_suspend", "await"), ("no_block", "BlockingCell.get")] {
+            for (contract, root) in [("no_suspend", "sleep"), ("no_block", "BlockingCell.get")] {
                 let body = if reverse {
-                    "await sleep(1); c.get();"
+                    "sleep(1); c.get();"
                 } else {
-                    "c.get(); await sleep(1);"
+                    "c.get(); sleep(1);"
                 };
                 let source =
-                    format!("@effects({contract}) async fn f(c: BlockingCell<i64>) {{ {body} }}");
+                    format!("@effects({contract}) fn f(c: BlockingCell<i64>) {{ {body} }}");
                 let errors = check_source(&source);
                 let error = errors
                     .iter()
@@ -2681,12 +2697,12 @@ mod tests {
             ),
             (
                 "async method body",
-                "class C { @effects(no_wait) pub async fn f(self) { await sleep(1); } }",
+                "class C { @effects(no_wait) pub fn f(self) { sleep(1); } }",
                 true,
             ),
             (
                 "async method creation",
-                "class C { pub async fn f(self) { await sleep(1); } } @effects(no_wait) fn task(c: C) { spawn c.f(); }",
+                "class C { pub fn f(self) { sleep(1); } } @effects(no_wait) fn task(c: C) { spawn c.f(); }",
                 false,
             ),
             (
@@ -2709,19 +2725,11 @@ mod tests {
                 "@effects(no_wait) fn f() { let a = [1, 2]; }",
                 false,
             ),
-            (
-                "await",
-                "@effects(no_wait) async fn f() { await sleep(1); }",
-                true,
-            ),
-            (
-                "suspend",
-                "@effects(no_suspend) async fn f() { await sleep(1); }",
-                true,
-            ),
+            ("await", "@effects(no_wait) fn f() { sleep(1); }", true),
+            ("suspend", "@effects(no_suspend) fn f() { sleep(1); }", true),
             (
                 "block allows await",
-                "@effects(no_block) async fn f() { await sleep(1); }",
+                "@effects(no_block) fn f() { sleep(1); }",
                 false,
             ),
             (
@@ -2751,12 +2759,12 @@ mod tests {
             ),
             (
                 "task creation",
-                "async fn child() { await sleep(1); } @effects(no_wait) fn f() { spawn child(); }",
+                "fn child() { sleep(1); } @effects(no_wait) fn f() { spawn child(); }",
                 false,
             ),
             (
                 "async body",
-                "@effects(no_wait) async fn child() { await sleep(1); } fn f() { spawn child(); }",
+                "@effects(no_wait) fn child() { sleep(1); } fn f() { spawn child(); }",
                 true,
             ),
             (
@@ -2945,8 +2953,7 @@ mod tests {
                 }
                 let facts = problem.solve(&graph);
                 PATH_WORK.with(|count| count.set(0));
-                let paths =
-                    witness_paths(&graph, &facts, &HashMap::new(), RuntimeEffects::MAY_BLOCK);
+                let paths = witness_paths(&graph, &facts, RuntimeEffects::MAY_BLOCK);
                 let work = PATH_WORK.with(|count| count.get());
                 let edges = graph.iter().map(|(_, s)| s.targets.len()).sum::<usize>();
                 assert!(work <= 2 * n + 2 * edges, "{shape}: {n} {edges} {work}");

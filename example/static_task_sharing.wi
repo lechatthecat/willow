@@ -6,15 +6,15 @@ class Shared {
     pub static limit: RwLock<i64> = RwLock::new(2);
     pub static increments: FrozenArray<i64> = [1, 2].freeze();
 }
-async fn work() {
+fn work() {
     lock Shared::counter as mut counter { counter.n += 1; }
     Shared::total.add(Shared::increments[0]);
 }
-async fn main() {
+fn main() {
     let a = spawn work();
     let b = spawn work();
-    await a;
-    await b;
+    a.join();
+    b.join();
     lock Shared::counter as counter { println(counter.n); }
     println(Shared::total.load());
     lock read Shared::limit as limit { println(limit); }

@@ -45,8 +45,8 @@ fn math_helpers_recovery_and_call_paths() {
     let source = r#"
 fn next(x: i64) -> i64 { println(x); return x; }
 fn bad_abs() -> i64 { return i64::abs(-9223372036854775807 - 1); }
-async fn later() -> f64 { return f64::round(f64::sqrt(8.0)); }
-async fn main() {
+fn later() -> f64 { return f64::round(f64::sqrt(8.0)); }
+fn main() {
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} }
         println(bad_abs());
@@ -73,7 +73,7 @@ async fn main() {
     for i in 0..5 { total = total + clamp(i); }
     println(i64::clamp(next(1), next(0), next(2)));
     println(total);
-    println(await later());
+    println(later());
 }
 "#;
     for run in [compile_and_run, compile_and_run_release] {

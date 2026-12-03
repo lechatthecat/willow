@@ -349,6 +349,10 @@ impl UnsupportedInitialization {
 pub struct CallSites {
     /// Statically resolved targets, including the unit-local virtual-dispatch union.
     pub targets: BTreeSet<FunctionId>,
+    /// Targets reached exclusively through `spawn`. A direct call to the same
+    /// target removes it from this set, regardless of observation order.
+    #[serde(default)]
+    pub spawned_only: BTreeSet<FunctionId>,
     /// Receiver type and method before unit-local virtual expansion.
     pub virtual_calls: BTreeSet<FunctionId>,
     /// Source evidence keyed by the receiver/method dispatch obligation.
@@ -369,6 +373,53 @@ pub struct CallSites {
     pub has_unknown: bool,
 }
 
+impl CallSites {
+    /// Record one call without losing a direct edge when another occurrence
+    /// starts the same callable as a separate task.
+    pub fn record_target(&mut self, target: FunctionId, spawned: bool) {
+        let new = self.targets.insert(target);
+        if !spawned {
+            self.spawned_only.remove(&target);
+        } else if new {
+            self.spawned_only.insert(target);
+        }
+    }
+
+    /// Union body observations. A target inserted without execution metadata
+    /// is an ordinary call, including targets restored from older artifacts.
+    pub fn merge(&mut self, sites: Self) {
+        for (target, span) in sites.call_spans {
+            if !sites.spawned_only.contains(&target) || self.spawned_only.contains(&target) {
+                self.call_spans.insert(target, span);
+            } else {
+                self.call_spans.entry(target).or_insert(span);
+            }
+        }
+        for target in sites.targets {
+            self.record_target(target, sites.spawned_only.contains(&target));
+        }
+        self.unknown_span = self.unknown_span.or(sites.unknown_span);
+        self.indirect_spans.extend(sites.indirect_spans);
+        self.virtual_spans.extend(sites.virtual_spans);
+        self.virtual_calls.extend(sites.virtual_calls);
+        self.unsupported_initialization
+            .extend(sites.unsupported_initialization);
+        self.has_unknown |= sites.has_unknown;
+    }
+
+    /// Only suspension belongs exclusively to the spawned task. Preserve the
+    /// compiler's checked-panic bit, which is not part of runtime `ALL`.
+    pub fn transmission_mask(&self, target: &FunctionId) -> willow_abi::RuntimeEffects {
+        use willow_abi::RuntimeEffects;
+        let all = RuntimeEffects::ALL.union(RuntimeEffects::MAY_CHECKED_PANIC);
+        if self.spawned_only.contains(target) {
+            all.difference(RuntimeEffects::MAY_SUSPEND)
+        } else {
+            all
+        }
+    }
+}
+
 /// The call graph of one compilation unit, keyed by [`FunctionId`].
 #[derive(Debug, Default, Clone)]
 pub struct CallGraph {
@@ -383,16 +434,7 @@ impl CallGraph {
     /// id — multiple constructors currently do — and the union keeps an earlier
     /// hazard from being erased by a later declaration.
     pub fn merge(&mut self, id: FunctionId, sites: CallSites) {
-        let node = self.nodes.entry(id).or_default();
-        node.unknown_span = node.unknown_span.or(sites.unknown_span);
-        node.indirect_spans.extend(sites.indirect_spans);
-        node.call_spans.extend(sites.call_spans);
-        node.targets.extend(sites.targets);
-        node.virtual_spans.extend(sites.virtual_spans);
-        node.virtual_calls.extend(sites.virtual_calls);
-        node.unsupported_initialization
-            .extend(sites.unsupported_initialization);
-        node.has_unknown |= sites.has_unknown;
+        self.nodes.entry(id).or_default().merge(sites);
     }
 
     pub fn get(&self, id: &FunctionId) -> Option<&CallSites> {
@@ -486,6 +528,66 @@ mod tests {
             .get(&FunctionId::free(name))
             .expect("node")
             .has_unknown
+    }
+
+    #[test]
+    fn spawned_edges_preserve_mixed_calls_in_either_order() {
+        use willow_abi::RuntimeEffects;
+        let target = FunctionId::free("callee");
+        for modes in [[true, false], [false, true], [false, false]] {
+            let mut sites = CallSites::default();
+            for spawned in modes {
+                sites.record_target(target, spawned);
+            }
+            assert_eq!(sites.targets.len(), 1);
+            assert!(sites.spawned_only.is_empty());
+            assert!(
+                sites
+                    .transmission_mask(&target)
+                    .contains(RuntimeEffects::MAY_SUSPEND)
+            );
+        }
+        let mut sites = CallSites::default();
+        for _ in 0..64 {
+            sites.record_target(target, true);
+        }
+        assert_eq!(sites.targets.len(), 1);
+        assert_eq!(sites.spawned_only, [target].into());
+        let mask = sites.transmission_mask(&target);
+        assert!(!mask.contains(RuntimeEffects::MAY_SUSPEND));
+        assert!(mask.contains(RuntimeEffects::MAY_CHECKED_PANIC));
+        assert!(mask.contains(RuntimeEffects::MAY_BLOCK));
+    }
+
+    #[test]
+    fn spawned_edge_merge_is_order_independent_and_legacy_targets_are_direct() {
+        for count in [1, 32, 128] {
+            let mut spawned = CallSites::default();
+            let mut direct = CallSites::default();
+            for i in 0..count {
+                let target = FunctionId::free(format!("callee{i}"));
+                spawned.record_target(target, true);
+                if i % 2 == 0 {
+                    // Generic graph producers and older serialized artifacts
+                    // have targets but no explicit execution metadata.
+                    direct.targets.insert(target);
+                }
+            }
+            let mut first = spawned.clone();
+            first.merge(direct.clone());
+            let mut second = direct;
+            second.merge(spawned);
+            assert_eq!(first, second);
+            assert_eq!(first.targets.len(), count);
+            assert_eq!(first.spawned_only.len(), count / 2);
+            let bytes = serde_json::to_vec(&first).unwrap();
+            assert_eq!(serde_json::from_slice::<CallSites>(&bytes).unwrap(), first);
+            let mut legacy = serde_json::to_value(&first).unwrap();
+            legacy.as_object_mut().unwrap().remove("spawned_only");
+            let legacy: CallSites = serde_json::from_value(legacy).unwrap();
+            first.merge(legacy);
+            assert!(first.spawned_only.is_empty());
+        }
     }
 
     #[test]
@@ -884,6 +986,7 @@ mod tests {
                 virtual_spans: Default::default(),
                 virtual_calls: Default::default(),
                 targets: [FunctionId::free("first")].into_iter().collect(),
+                spawned_only: Default::default(),
                 has_unknown: false,
             },
         );
@@ -897,6 +1000,7 @@ mod tests {
                 virtual_spans: Default::default(),
                 virtual_calls: Default::default(),
                 targets: [FunctionId::free("second")].into_iter().collect(),
+                spawned_only: Default::default(),
                 has_unknown: true,
             },
         );

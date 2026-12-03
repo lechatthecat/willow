@@ -106,7 +106,7 @@ fn bcgc_09_array_of_cells_traces_every_cell() {
 #[test]
 fn bcgc_10_cell_across_task_boundary_stays_alive() {
     let (out, ok) = compile_and_run_gc_stress(
-        "async fn fill(c: BlockingCell<String>) { await sleep(5); c.set(c.get() + \"-done\"); }\nasync fn main() { let c = BlockingCell::new(\"job\"); let t = spawn fill(c); gc_collect(); await t; gc_collect(); println(c.get()); }",
+        "fn fill(c: BlockingCell<String>) { sleep(5); c.set(c.get() + \"-done\"); }\nfn main() { let c = BlockingCell::new(\"job\"); let t = spawn fill(c); gc_collect(); t.join(); gc_collect(); println(c.get()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "job-done\n");

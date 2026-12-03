@@ -14,16 +14,16 @@ fn bsys_01_slow_blocking_io_keeps_scheduler_alive() {
     assert!(status.success(), "mkfifo failed");
     let source = format!(
         r#"
-async fn main() {{
+fn main() {{
     test_observe_next_task();
     let t = fs::read_to_string_async("{fifo}");
     let reader = test_observed_task();
     if reader <= 0 {{ panic("missing FIFO reader task"); }}
-    while !test_task_blocked_syscall(reader) {{ await yield(); }}
+    while !test_task_blocked_syscall(reader) {{ yield(); }}
     match fs::write_string("{marker}", "blocked-syscall") {{
         Ok(_) => {{}}, Err(_) => {{ panic("cannot publish blocked reader"); }},
     }}
-    match await t {{ Ok(text) => println(text), Err(e) => println("err"), }}
+    match t.join() {{ Ok(text) => println(text), Err(e) => println("err"), }}
 }}
 "#
     );

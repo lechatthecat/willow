@@ -112,12 +112,12 @@ fn if_expression_example() {
 #[test]
 fn if_expression_await_short_circuits() {
     let source = r#"
-async fn flag(n: i64) -> bool { println(n); return n > 0; }
-async fn value(n: i64) -> String { println(n); return "value"; }
-async fn main() {
-    let x = if await flag(1) { await value(2) } else { await value(3) };
+fn flag(n: i64) -> bool { println(n); return n > 0; }
+fn value(n: i64) -> String { println(n); return "value"; }
+fn main() {
+    let x = if flag(1) { value(2) } else { value(3) };
     println(x);
-    let y = if await flag(0) { await value(4) } else if await flag(5) { await value(6) } else { await value(7) };
+    let y = if flag(0) { value(4) } else if flag(5) { value(6) } else { value(7) };
     println(y);
 }
 "#;

@@ -70,7 +70,7 @@ class Worker {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let worker = new Worker();
@@ -99,7 +99,7 @@ class Derived extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Derived();
@@ -127,7 +127,7 @@ class Derived extends Base {
     pub override fn run(self) -> i64 { return 2; }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let base: Base = new Derived();
     lock m as value {
@@ -158,7 +158,7 @@ class Child extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Child();
@@ -190,7 +190,7 @@ class C extends B {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let a: A = new C();
@@ -223,7 +223,7 @@ class Loud extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Quiet();
@@ -256,7 +256,7 @@ class Loud extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let quiet = new Quiet();
@@ -282,7 +282,7 @@ open class Base {
 
 class Derived extends Base {}
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let derived = new Derived();
@@ -309,7 +309,7 @@ class Worker {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let worker = new Worker();
     lock m as value {
@@ -331,7 +331,7 @@ class Worker {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     lock m as value {
@@ -356,7 +356,7 @@ class Worker {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     lock m as value {
@@ -385,7 +385,7 @@ class Impl implements Receiver {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let receiver: Receiver = new Impl();
@@ -426,7 +426,7 @@ class Three extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new One();
@@ -460,7 +460,7 @@ class Stranger {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Derived();
@@ -489,7 +489,7 @@ class Impl implements Receiver<i64> {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let receiver: Receiver<i64> = new Impl();
@@ -517,7 +517,7 @@ class Worker {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let worker = new Worker();
@@ -530,23 +530,23 @@ async fn main() {
     );
 }
 
-/// d17: calling an `async` override creates a Task and returns; only a
-/// surrounding `await` suspends. The widened union must keep that rule.
+/// d17: spawning an override creates a Task without waiting for its body.
+/// The virtual-dispatch union must preserve that task boundary.
 #[test]
-fn d17_async_override_does_not_propagate() {
+fn d17_spawned_override_wait_does_not_propagate() {
     assert_no_lock_effect(
         r#"
 open class Base {
-    pub open async fn run(self, ch: Channel<i64>) {}
+    pub open fn run(self, ch: Channel<i64>) {}
 }
 
 class Derived extends Base {
-    pub override async fn run(self, ch: Channel<i64>) {
+    pub override fn run(self, ch: Channel<i64>) {
         let value = ch.recv();
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Derived();
@@ -571,7 +571,7 @@ open class Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base = new Base();
@@ -600,7 +600,7 @@ class Derived extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Derived();
@@ -633,7 +633,7 @@ class Derived extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Derived();
@@ -662,7 +662,7 @@ class Derived extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Derived();
@@ -694,7 +694,7 @@ class Beta extends Base {
     pub override fn run(self, ch: Channel<i64>) {}
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Beta();
@@ -720,7 +720,7 @@ class Alpha extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Beta();
@@ -763,7 +763,7 @@ class Hub {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let flag = BlockingCell::new(false);

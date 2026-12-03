@@ -138,19 +138,19 @@ perspective!(
 
 perspective!(
     iface_pair_19_async_parameter,
-    r#"async fn read(v: Value, tail: i64) -> i64 { await sleep(0); gc_collect(); return v.get() + tail; } async fn main() { let v: Value = new Number(89); println(await read(v, 2)); }"#,
+    r#"fn read(v: Value, tail: i64) -> i64 { sleep(0); gc_collect(); return v.get() + tail; } fn main() { let v: Value = new Number(89); println(read(v, 2)); }"#,
     "91\n"
 );
 
 perspective!(
     iface_pair_20_async_local,
-    r#"async fn main() { let v: Value = new Number(97); await sleep(0); gc_collect(); println(v.get()); }"#,
+    r#"fn main() { let v: Value = new Number(97); sleep(0); gc_collect(); println(v.get()); }"#,
     "97\n"
 );
 
 perspective!(
     iface_pair_21_async_result,
-    r#"async fn make() -> Value { await sleep(0); return new Number(101); } async fn main() { let v = await make(); gc_collect(); println(v.get()); }"#,
+    r#"fn make() -> Value { sleep(0); return new Number(101); } fn main() { let v = make(); gc_collect(); println(v.get()); }"#,
     "101\n"
 );
 
@@ -162,7 +162,7 @@ perspective!(
 
 perspective!(
     iface_pair_23_async_channel_blocked_send,
-    r#"async fn send(ch: Channel<Value>) { let v: Value = new Number(109); ch.send(v); } async fn main() { let ch: Channel<Value> = Channel::with_capacity(1); let first: Value = new Number(107); ch.send(first); let task = spawn send(ch); await sleep(1); gc_collect(); println(ch.recv().get()); await task; println(ch.recv().get()); }"#,
+    r#"fn send(ch: Channel<Value>) { let v: Value = new Number(109); ch.send(v); } fn main() { let ch: Channel<Value> = Channel::with_capacity(1); let first: Value = new Number(107); ch.send(first); let task = spawn send(ch); sleep(1); gc_collect(); println(ch.recv().get()); task.join(); println(ch.recv().get()); }"#,
     "107\n109\n"
 );
 
@@ -227,14 +227,14 @@ fn iface_pair_28_runnable_example() {
 
 perspective!(
     iface_pair_29_mutex_return_cleanup,
-    r#"async fn replace(m: Mutex<Value>) -> i64 {
+    r#"fn replace(m: Mutex<Value>) -> i64 {
         lock m as mut v { v = new Number(149); gc_collect(); return v.get(); }
         return 0;
     }
-    async fn main() {
+    fn main() {
         let initial: Value = new Number(1);
         let m: Mutex<Value> = Mutex::new(initial);
-        println(await replace(m));
+        println(replace(m));
         lock m as v { gc_minor_collect(); println(v.get()); }
     }"#,
     "149\n149\n"
@@ -242,7 +242,7 @@ perspective!(
 
 perspective!(
     iface_pair_30_rwlock_write_read_cleanup,
-    r#"async fn main() {
+    r#"fn main() {
         let initial: Value = new Number(1);
         let m: RwLock<Value> = RwLock::new(initial);
         lock write m as mut v { v = new Number(151); gc_collect(); }

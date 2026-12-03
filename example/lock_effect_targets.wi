@@ -7,24 +7,24 @@ class Board {
     pub scores: RwLock<i64>;
     pub init(self, scores: RwLock<i64>) { self.scores = scores; }
 }
-async fn tally(seen: Mutex<i64>) -> i64 {
+fn tally(seen: Mutex<i64>) -> i64 {
     lock seen as mut count { count = count + 1; }
     let mut out = 0;
     lock seen as count { out = count; }
     return out;
 }
-async fn peek(board: Board) -> i64 {
+fn peek(board: Board) -> i64 {
     let mut out = 0;
     lock read board
         .scores as value { out = value; }
     return out;
 }
-async fn bump(board: Board) {
+fn bump(board: Board) {
     lock write board.scores as mut value { value = value + 10; }
 }
-async fn main() {
-    println(await tally(Mutex::new(1))); // 2
+fn main() {
+    println(tally(Mutex::new(1))); // 2
     let board = new Board(RwLock::new(5));
-    await bump(board);
-    println(await peek(board)); // 15
+    bump(board);
+    println(peek(board)); // 15
 }

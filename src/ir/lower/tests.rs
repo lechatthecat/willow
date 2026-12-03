@@ -1104,8 +1104,7 @@ fn p57_range_for_binds_i64() {
 // 58. calling an async fn yields Task<T> at the call site
 #[test]
 fn p58_async_call_yields_task() {
-    let (hir, diags) =
-        lower_src("async fn g() -> i64 { return 1; } fn f() { let _t = spawn g(); }");
+    let (hir, diags) = lower_src("fn g() -> i64 { return 1; } fn f() { let _t = spawn g(); }");
     assert!(diags.is_empty(), "{diags:?}");
     let f = hir
         .functions
@@ -1124,7 +1123,7 @@ fn p58_async_call_yields_task() {
 // 59. awaiting a Task<T> yields T
 #[test]
 fn p59_await_task_unwraps() {
-    let src = "async fn g() -> i64 { return 1; } async fn f() -> i64 { return await g(); }";
+    let src = "fn g() -> i64 { return 1; } fn f() -> i64 { return g(); }";
     let (hir, diags) = lower_src(src);
     assert!(diags.is_empty(), "{diags:?}");
     let f = hir
@@ -1138,7 +1137,7 @@ fn p59_await_task_unwraps() {
 // 60. awaiting the builtin sleep (Future<void>) lowers cleanly
 #[test]
 fn p60_await_builtin_sleep() {
-    let (_, diags) = lower_src("async fn f() { await sleep(1); }");
+    let (_, diags) = lower_src("fn f() { sleep(1); }");
     assert!(diags.is_empty(), "{diags:?}");
 }
 
@@ -1318,7 +1317,7 @@ fn p75_map_task_lock_builtin_methods() {
     }
     assert_eq!(
         return_ty(
-            "async fn g() -> i64 { return 1; } async fn f() -> i64 { let t = spawn g(); return await t; }"
+            "fn g() -> i64 { return 1; } fn f() -> i64 { let t = spawn g(); return t.join(); }"
         ),
         Type::I64
     );

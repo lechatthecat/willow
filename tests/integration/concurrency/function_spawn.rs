@@ -34,19 +34,15 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_await_on_non_awaitable_local_reports_e0803() {
+fn test_await_on_non_awaitable_local_reports_unknown_method() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let value = 1;
-    await value;
+    value.join();
 }
 "#,
-        &[
-            "error[E0803]",
-            "cannot await value of type `i64`",
-            "expected an awaitable",
-        ],
+        &["error[E0201]", "no method `join` on type `i64`"],
     );
 }
 
@@ -149,18 +145,18 @@ fn main() {
 fn test_channel_target_producer_spawn_example_compiles_and_runs() {
     let (out, ok) = compile_and_run(
         r#"
-async fn producer(ch: Channel<i64>) {
+fn producer(ch: Channel<i64>) {
     ch.send(10);
     ch.send(20);
     ch.close();
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let h = spawn producer(ch);
     println(ch.recv());
     println(ch.recv());
-    await h;
+    h.join();
 }
 "#,
     );

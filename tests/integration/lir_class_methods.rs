@@ -562,18 +562,7 @@ fn main() {
 // prints nothing at all, because the "receiver" is then the integer 5.
 #[test]
 fn lir_method_22_async_method_reads_its_receiver() {
-    let src = "class Box {
-    pub v: i64;
-    pub async fn get(self, extra: i64) -> i64 {
-        await sleep(1);
-        return self.v + extra;
-    }
-}
-
-async fn main() {
-    let b = new Box(6);
-    println(await b.get(5));
-}";
+    let src = "class Box {\n    pub v: i64;\n    pub fn get(self, extra: i64) -> i64 {\n        sleep(1);\n        return self.v + extra;\n    }\n}\n\nfn main() {\n    let b = new Box(6);\n    println(b.get(5));\n}";
     assert_project_output(src, "11\n");
 }
 
@@ -581,18 +570,7 @@ async fn main() {
 // a number, just the wrong one, so the values are chosen to disagree.
 #[test]
 fn lir_method_23_async_method_parameter_order_survives_a_park() {
-    let src = "class Joiner {
-    pub head: String;
-    pub async fn join(self, a: i64, b: String, c: bool) -> String {
-        await sleep(1);
-        return self.head + a.to_string() + b + c.to_string();
-    }
-}
-
-async fn main() {
-    let j = new Joiner(\"h:\");
-    println(await j.join(1, \"x\", false));
-}";
+    let src = "class Joiner {\n    pub head: String;\n    pub fn join(self, a: i64, b: String, c: bool) -> String {\n        sleep(1);\n        return self.head + a.to_string() + b + c.to_string();\n    }\n}\n\nfn main() {\n    let j = new Joiner(\"h:\");\n    println(j.join(1, \"x\", false));\n}";
     assert_project_output(src, "h:1xfalse\n");
 }
 
@@ -601,15 +579,7 @@ async fn main() {
 // method, and both have to be right at once.
 #[test]
 fn lir_method_24_async_static_method_has_no_receiver_slot() {
-    let src = "class Timer {
-    pub n: i64;
-    pub static async fn after(a: i64, b: i64) -> i64 {
-        await sleep(1);
-        return a * 100 + b;
-    }
-}
-
-async fn main() { println(await Timer::after(3, 4)); }";
+    let src = "class Timer {\n    pub n: i64;\n    pub static fn after(a: i64, b: i64) -> i64 {\n        sleep(1);\n        return a * 100 + b;\n    }\n}\n\nfn main() { println(Timer::after(3, 4)); }";
     assert_project_output(src, "304\n");
 }
 
@@ -617,21 +587,7 @@ async fn main() { println(await Timer::after(3, 4)); }";
 // read back out of the frame after each resume, not just once.
 #[test]
 fn lir_method_25_async_method_loops_across_a_park() {
-    let src = "class Ticker {
-    pub step: i64;
-    pub async fn run(self, times: i64) -> i64 {
-        let mut t = 0;
-        let mut i = 0;
-        while i < times {
-            await sleep(1);
-            t = t + self.step;
-            i = i + 1;
-        }
-        return t;
-    }
-}
-
-async fn main() { println(await new Ticker(3).run(4)); }";
+    let src = "class Ticker {\n    pub step: i64;\n    pub fn run(self, times: i64) -> i64 {\n        let mut t = 0;\n        let mut i = 0;\n        while i < times {\n            sleep(1);\n            t = t + self.step;\n            i = i + 1;\n        }\n        return t;\n    }\n}\n\nfn main() { println(new Ticker(3).run(4)); }";
     assert_project_output(src, "12\n");
 }
 

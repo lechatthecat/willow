@@ -36,14 +36,14 @@ class Tag {
 }
 
 // The reported shape: a read-only section copies the protected value out.
-async fn peek(m: Mutex<i64>) -> i64 {
+fn peek(m: Mutex<i64>) -> i64 {
     let mut got = 0;
     lock m as value { got = value; }
     return got;
 }
 
 // Allocation inside the section, a collection after it, then the read.
-async fn locked(m: Mutex<i64>, rounds: i64) -> i64 {
+fn locked(m: Mutex<i64>, rounds: i64) -> i64 {
     let mut i = 0;
     while i < rounds {
         lock m as mut value {
@@ -59,7 +59,7 @@ async fn locked(m: Mutex<i64>, rounds: i64) -> i64 {
 }
 
 // Two sections, one local each: both bodies precede both `let`s.
-async fn both(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
+fn both(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
     let mut first = 0;
     let mut second = 0;
     lock a as value { first = value; }
@@ -68,7 +68,7 @@ async fn both(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
 }
 
 // An accumulator read back by the next round of the loop.
-async fn total(m: Mutex<i64>, rounds: i64) -> i64 {
+fn total(m: Mutex<i64>, rounds: i64) -> i64 {
     let mut sum = 0;
     let mut i = 0;
     while i < rounds {
@@ -82,21 +82,21 @@ async fn total(m: Mutex<i64>, rounds: i64) -> i64 {
 }
 
 // A GC-managed local: its entry storage is a rooted slot.
-async fn label(m: Mutex<String>) -> String {
+fn label(m: Mutex<String>) -> String {
     let mut got = "none";
     lock m as value { got = value; }
     return got;
 }
 
 // An object comes out and is called on after the release.
-async fn unwrap(m: Mutex<Tag>) -> String {
+fn unwrap(m: Mutex<Tag>) -> String {
     let mut got = new Tag("empty");
     lock m as value { got = value; }
     return got.text();
 }
 
 // `RwLock`'s shared and exclusive sections, feeding one another.
-async fn touch(l: RwLock<i64>) -> i64 {
+fn touch(l: RwLock<i64>) -> i64 {
     let mut before = 0;
     lock read l as value { before = value; }
     let mut after = 0;
@@ -109,7 +109,7 @@ async fn touch(l: RwLock<i64>) -> i64 {
 
 // A `match` inside the body writes the outer local; its arm bindings are
 // merge locals, bound by the same entry pass.
-async fn classify(m: Mutex<i64>) -> String {
+fn classify(m: Mutex<i64>) -> String {
     let mut name = "?";
     lock m as value {
         match value {
@@ -127,7 +127,7 @@ fn twice(n: &mut i64) {
 
 // The local's address is taken, so its entry storage is a stack slot and the
 // section's write has to land in the slot the reference reads through.
-async fn doubled(m: Mutex<i64>) -> i64 {
+fn doubled(m: Mutex<i64>) -> i64 {
     let mut got = 0;
     lock m as value { got = value; }
     twice(&got);
@@ -135,7 +135,7 @@ async fn doubled(m: Mutex<i64>) -> i64 {
 }
 
 // A section that never runs leaves the seed the entry storage was given.
-async fn maybe(m: Mutex<i64>, take: bool) -> i64 {
+fn maybe(m: Mutex<i64>, take: bool) -> i64 {
     let mut got = -1;
     if take {
         lock m as value { got = value; }
@@ -143,17 +143,17 @@ async fn maybe(m: Mutex<i64>, take: bool) -> i64 {
     return got;
 }
 
-async fn main() {
-    println(await peek(Mutex::new(41))); // 41
-    println(await locked(Mutex::new(0), 5)); // 10
-    println(await both(Mutex::new(3), Mutex::new(7))); // 307
-    println(await total(Mutex::new(0), 4)); // 10
-    println(await label(Mutex::new("held"))); // held
-    println(await unwrap(Mutex::new(new Tag("boxed")))); // boxed
-    println(await touch(RwLock::new(21))); // 42
-    println(await classify(Mutex::new(9))); // many
-    println(await doubled(Mutex::new(8))); // 16
+fn main() {
+    println(peek(Mutex::new(41))); // 41
+    println(locked(Mutex::new(0), 5)); // 10
+    println(both(Mutex::new(3), Mutex::new(7))); // 307
+    println(total(Mutex::new(0), 4)); // 10
+    println(label(Mutex::new("held"))); // held
+    println(unwrap(Mutex::new(new Tag("boxed")))); // boxed
+    println(touch(RwLock::new(21))); // 42
+    println(classify(Mutex::new(9))); // many
+    println(doubled(Mutex::new(8))); // 16
     let m = Mutex::new(5);
-    println(await maybe(m, true)); // 5
-    println(await maybe(m, false)); // -1
+    println(maybe(m, true)); // 5
+    println(maybe(m, false)); // -1
 }

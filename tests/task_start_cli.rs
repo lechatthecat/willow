@@ -1,4 +1,4 @@
-//! Explicit task start through the CLI: `spawn f(args)` and `await f(args)`
+//! Explicit task start through the CLI: ordinary calls and `spawn f(args)`
 //! across modules, machine fixes, effects, rename and runtime behavior.
 
 use serde_json::Value;
@@ -25,10 +25,10 @@ impl Fixture {
         .unwrap();
         fs::write(
             root.join("src/jobs.wi"),
-            "module jobs;\nimport std::collections::Array;\npub async fn work(n: i64) -> i64 { return n * 2; }\npub async fn tagged<T>(n: i64) -> i64 { return n + 100; }\n\
+            "module jobs;\nimport std::collections::Array;\npub fn work(n: i64) -> i64 { return n * 2; }\npub fn tagged<T>(n: i64) -> i64 { return n + 100; }\n\
              pub class Inner { pub inboxes: Array<Channel<i64>>; }\n\
              pub class Bank { pub inner: Inner; }\n\
-             pub async fn consume(bank: Bank) {}\n\
+             pub fn consume(bank: Bank) {}\n\
              pub fn sync_fn(n: i64) -> i64 { return n; }\n\
              pub class Svc { pub static fn count() -> i64 { return 3; } }\n",
         )
@@ -76,40 +76,55 @@ fn text(out: &Output) -> String {
     )
 }
 
-const BARE: &str = "import jobs;\n\
-    async fn work(n: i64) -> i64 { return n + 1; }\n\
-    async fn start() -> i64 {\n    let a = jobs::work(2);\n    let b = work(3);\n    return await a + await b;\n}\n\
-    async fn main() { println(await start()); }\n";
+// Keep removed syntax here: this is the input to the migration diagnostic test.
+const LEGACY: &str = "import jobs;\nasync fn work(n: i64) -> i64 { return n + 1; }\nasync fn start() -> i64 {\n    let a = await jobs::work(2);\n    let b = await work(3);\n    return a + b;\n}\nasync fn main() { println(await start()); }\n";
 
-// Imported (qualified) and local bare calls each get one E0814 whose
-// machine fix inserts `spawn ` before the whole callee path; applying every
-// fix gives a program that checks clean and runs.
+// Removed modifiers and waits retain exact, non-overlapping machine edits.
+// Qualified/imported and local ordinary calls both run to completion afterward.
 #[test]
 fn task_start_cli_fixes_qualified_and_local_calls_then_runs() {
-    let f = Fixture::new(BARE);
+    let f = Fixture::new(LEGACY);
     let found = f.diagnostics();
-    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found.len(), 6, "{found:?}");
+    assert_eq!(found.iter().filter(|(code, _)| code == "E0816").count(), 3);
+    assert_eq!(found.iter().filter(|(code, _)| code == "E0817").count(), 3);
     let source = f.main();
-    let mut inserts = Vec::new();
+    let mut edits = Vec::new();
+    let mut awaited_calls = Vec::new();
     for (code, data) in &found {
-        assert_eq!(code, "E0814", "{data}");
         let fixes = data["fix_suggestions"].as_array().unwrap();
         assert_eq!(fixes.len(), 1, "{data}");
-        assert_eq!(fixes[0]["replacement"], "spawn ");
+        assert_eq!(fixes[0]["replacement"], "");
         assert_eq!(fixes[0]["path"], "src/main.wi");
-        inserts.push(fixes[0]["span"]["start"].as_u64().unwrap() as usize);
+        let start = fixes[0]["span"]["start"].as_u64().unwrap() as usize;
+        let end = fixes[0]["span"]["end"].as_u64().unwrap() as usize;
+        if code == "E0816" {
+            assert_eq!(data["message"], "`async fn` has been removed");
+            assert_eq!(&source[start..end], "async ");
+            assert!(source[end..].starts_with("fn "));
+        } else {
+            assert_eq!(code, "E0817");
+            assert_eq!(data["message"], "`await` has been removed");
+            assert_eq!(&source[start..end], "await ");
+            awaited_calls.push(end);
+        }
+        edits.push((start, end));
     }
-    assert!(
-        source[inserts[0]..].starts_with("jobs::work(2)"),
-        "{source}"
-    );
-    assert!(source[inserts[1]..].starts_with("work(3)"), "{source}");
+    awaited_calls.sort_unstable();
+    for (at, call) in awaited_calls
+        .iter()
+        .zip(["jobs::work(2)", "work(3)", "start()"])
+    {
+        assert!(source[*at..].starts_with(call), "{source}");
+    }
     let mut repaired = source.clone();
-    inserts.sort_unstable();
-    for at in inserts.into_iter().rev() {
-        repaired.insert_str(at, "spawn ");
+    edits.sort_unstable();
+    assert!(edits.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+    for (start, end) in edits.into_iter().rev() {
+        repaired.replace_range(start..end, "");
     }
-    assert!(repaired.contains("let a = spawn jobs::work(2);"));
+    assert_eq!(repaired, LEGACY.replace("async ", "").replace("await ", ""));
+    assert!(repaired.contains("let a = jobs::work(2);"));
     fs::write(f.0.join("src/main.wi"), &repaired).unwrap();
     assert!(f.diagnostics().is_empty(), "{repaired}");
     let out = f.run(&["run", "."]);
@@ -117,37 +132,49 @@ fn task_start_cli_fixes_qualified_and_local_calls_then_runs() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), "8");
 }
 
-// Spawning a non-async imported function or imported static method is E0815
-// with a fix that removes `spawn ` and leaves a program that checks clean.
+// Native imported functions and static methods support ordinary and spawned
+// entries. Legacy call-site async is diagnosed without choosing either behavior.
 #[test]
-fn task_start_cli_rejects_spawn_of_sync_imported_call() {
-    for (call, callee) in [
-        ("jobs::sync_fn(1)", "sync_fn"),
-        ("jobs::Svc::count()", "count"),
-    ] {
-        let f = Fixture::new(&format!(
-            "import jobs;\nasync fn main() {{ let x = spawn {call}; println(x); }}\n"
-        ));
+fn task_start_cli_migrates_call_async_for_native_imported_calls() {
+    for (call, expected) in [("jobs::sync_fn(1)", "1"), ("jobs::Svc::count()", "3")] {
+        let source = format!("import jobs;\nfn main() {{ let x = async {call}; println(x); }}\n");
+        let f = Fixture::new(&source);
         let found = f.diagnostics();
         assert_eq!(found.len(), 1, "{call}: {found:?}");
-        assert_eq!(found[0].0, "E0815", "{call}");
+        assert_eq!(found[0].0, "E0816", "{call}");
+        let data = &found[0].1;
+        assert_eq!(data["message"], "`async` has been removed");
         assert!(
-            found[0].1["message"].as_str().unwrap().contains(callee),
-            "{}",
-            found[0].1
+            data["fix_suggestions"].as_array().is_none_or(Vec::is_empty),
+            "{data}"
         );
-        let fix = &found[0].1["fix_suggestions"][0];
-        assert_eq!(fix["replacement"], "");
-        let source = f.main();
-        let (start, end) = (
-            fix["span"]["start"].as_u64().unwrap() as usize,
-            fix["span"]["end"].as_u64().unwrap() as usize,
+        assert!(
+            data["helps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|help| help.as_str().is_some_and(
+                    |help| help.contains("current task") && help.contains("spawn f(args)")
+                )),
+            "{data}"
         );
-        assert_eq!(&source[start..end], "spawn ", "{call}");
-        let mut repaired = source.clone();
-        repaired.replace_range(start..end, "");
-        fs::write(f.0.join("src/main.wi"), &repaired).unwrap();
-        assert!(f.diagnostics().is_empty(), "{repaired}");
+        // Both explicit interpretations are executable; no call color gate remains.
+        for repaired in [
+            source.replace("async ", ""),
+            source
+                .replace("async ", "spawn ")
+                .replace("println(x)", "println(x.join())"),
+        ] {
+            fs::write(f.0.join("src/main.wi"), &repaired).unwrap();
+            assert!(
+                f.diagnostics().is_empty(),
+                "{repaired}: {:?}",
+                f.diagnostics()
+            );
+            let out = f.run(&["run", "."]);
+            assert!(out.status.success(), "{}", text(&out));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected);
+        }
     }
 }
 
@@ -156,7 +183,7 @@ fn task_start_cli_rejects_spawn_of_sync_imported_call() {
 #[test]
 fn task_start_cli_rejects_non_sync_argument_to_spawn() {
     let f = Fixture::new(
-        "import jobs;\nasync fn call(bank: jobs::Bank) { spawn jobs::consume(bank); }\nfn main() {}\n",
+        "import jobs;\nfn call(bank: jobs::Bank) { spawn jobs::consume(bank); }\nfn main() {}\n",
     );
     let out = f.run(&["check", "."]);
     assert!(!out.status.success());
@@ -168,19 +195,23 @@ fn task_start_cli_rejects_non_sync_argument_to_spawn() {
 // front of the renamed callee.
 #[test]
 fn task_start_cli_effects_and_rename_keep_the_spawn_site() {
-    let source = "async fn notify(c: Channel<i64>) { c.send(1); }\n\
-        async fn start(c: Channel<i64>) { let t = spawn notify(c); await t; }\n\
-        async fn main() { let c = Channel<i64>::new(); spawn start(c); println(c.recv()); }\n";
+    // Join already witnesses allocation/panic locally. Give the child a
+    // distinct IO effect so its spawn provenance must appear regardless of
+    // which equivalent local allocation witness the explainer prefers.
+    let source = "fn notify(c: Channel<i64>) { println(1); c.send(1); }\n\
+        fn start(c: Channel<i64>) { let t = spawn notify(c); t.join(); }\n\
+        fn main() { let c = Channel<i64>::new(); spawn start(c); println(c.recv()); }\n";
     let f = Fixture::new(source);
     let out = f.run(&["effects", "main::start", "--explain"]);
     assert!(out.status.success(), "{}", text(&out));
     let effects = String::from_utf8_lossy(&out.stdout);
+    assert!(effects.contains("may-io: may"), "{effects}");
     assert!(effects.contains("task=spawn"), "{effects}");
-    // Column 43 is the `spawn` keyword of `let t = spawn notify(c);`.
+    // Column 37 is the `spawn` keyword of `let t = spawn notify(c);`.
     let column = source.lines().nth(1).unwrap().find("spawn notify").unwrap() + 1;
-    assert_eq!(column, 43);
+    assert_eq!(column, 37);
     assert!(
-        effects.contains("task=spawn; task-site=src/main.wi:2:43 "),
+        effects.contains("task=spawn; task-site=src/main.wi:2:37 "),
         "{effects}"
     );
 
@@ -215,21 +246,21 @@ fn task_start_cli_effects_and_rename_keep_the_spawn_site() {
     assert!(f.diagnostics().is_empty());
 }
 
-// Detached, spawned and directly awaited tasks all run to completion,
+// Detached tasks, joined handles and ordinary calls all run to completion,
 // including imported generic calls with explicit type arguments.
 #[test]
-fn task_start_cli_detach_spawn_and_direct_await_run() {
+fn task_start_cli_detach_spawn_and_ordinary_calls_run() {
     let f = Fixture::new(
         "import jobs;\n\
-         async fn report(done: Channel<i64>) { done.send(7); }\n\
-         async fn main() {\n\
+         fn report(done: Channel<i64>) { done.send(7); }\n\
+         fn main() {\n\
              let done = Channel<i64>::new();\n\
              spawn report(done);\n\
              let t = spawn jobs::work(5);\n\
-             println(await jobs::work(1));\n\
+             println(jobs::work(1));\n\
              let g = spawn jobs::tagged<String>(1);\n\
-             println(await t);\n\
-             println(await g + await jobs::tagged<i64>(2));\n\
+             println(t.join());\n\
+             println(g.join() + jobs::tagged<i64>(2));\n\
              println(done.recv());\n\
          }\n",
     );
@@ -237,4 +268,129 @@ fn task_start_cli_detach_spawn_and_direct_await_run() {
     let out = f.run(&["run", "."]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n10\n203\n7\n");
+}
+
+#[test]
+fn task_start_cli_task_completion_fixes_preserve_handle_and_spawn_grouping() {
+    let source = "fn work() -> i64 { yield(); return 7; } fn main() { let task = spawn work(); println(await task); match await task.result() { Ok(value) => println(value), Err(_) => println(0) }; println(await spawn work()); }";
+    let fixture = Fixture::new(source);
+    let diagnostics = fixture.diagnostics();
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    let mut edits = Vec::new();
+    for (code, data) in diagnostics {
+        assert_eq!(code, "E0817", "{data}");
+        let fixes = data["fix_suggestions"].as_array().unwrap();
+        assert_eq!(fixes.len(), 2, "{data}");
+        for fix in fixes {
+            assert_eq!(fix["path"], "src/main.wi");
+            edits.push((
+                fix["span"]["start"].as_u64().unwrap() as usize,
+                fix["span"]["end"].as_u64().unwrap() as usize,
+                fix["replacement"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
+    assert!(edits.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+    assert_eq!(
+        edits
+            .iter()
+            .filter(|(_, _, replacement)| replacement == "join_result")
+            .count(),
+        1
+    );
+    assert_eq!(
+        edits
+            .iter()
+            .filter(|(_, _, replacement)| replacement == ").join()")
+            .count(),
+        1
+    );
+    let mut repaired = source.to_owned();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        repaired.replace_range(start..end, &replacement);
+    }
+    assert!(repaired.contains("println(task.join())"), "{repaired}");
+    assert!(repaired.contains("match task.join_result()"), "{repaired}");
+    assert!(
+        repaired.contains("println((spawn work()).join())"),
+        "{repaired}"
+    );
+    fs::write(fixture.0.join("src/main.wi"), repaired).unwrap();
+    assert!(fixture.diagnostics().is_empty());
+    let out = fixture.run(&["run", "."]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n7\n7\n");
+}
+
+#[test]
+fn task_start_cli_imported_effect_and_entry_changes_invalidate_cached_results() {
+    let source = "import jobs; @effects(no_suspend) fn caller() { jobs::work(1); } fn main() { let task = spawn jobs::work(3); println(task.join()); }";
+    let fixture = Fixture::new(source);
+    let jobs_path = fixture.0.join("src/jobs.wi");
+    let native = fs::read_to_string(&jobs_path).unwrap();
+    for _ in 0..2 {
+        assert!(fixture.diagnostics().is_empty());
+        let out = fixture.run(&["run", "."]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "6\n");
+    }
+    let waiting = native.replacen("return n * 2;", "yield(); return n * 2;", 1);
+    assert_ne!(waiting, native);
+    fs::write(&jobs_path, waiting).unwrap();
+    let errors = fixture.diagnostics();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "E2610", "{errors:?}");
+    // Child suspension no longer propagates after changing the edge to spawn.
+    fs::write(
+        fixture.0.join("src/main.wi"),
+        source.replace("jobs::work(1);", "spawn jobs::work(1);"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert!(fixture.diagnostics().is_empty());
+        let out = fixture.run(&["run", "."]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "6\n");
+    }
+    fs::write(
+        &jobs_path,
+        native.replacen("return n * 2;", "return n * 3;", 1),
+    )
+    .unwrap();
+    assert!(fixture.diagnostics().is_empty());
+    let out = fixture.run(&["run", "."]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n");
+}
+
+#[test]
+fn task_start_cli_generated_builtin_entries_survive_repeated_and_shifted_cache_reads() {
+    let fixture = Fixture::new("fn main() { let task = spawn yield(); task.join(); println(1); }");
+    for (source, expected) in [
+        (
+            "fn main() { let task = spawn yield(); task.join(); println(1); }",
+            "1\n",
+        ),
+        (
+            "// shifted coordinates\nfn helper() -> i64 { return 2; }\nfn main() { let task = spawn sleep(0); task.join(); println(helper()); }",
+            "2\n",
+        ),
+        (
+            "fn main() { let task = spawn \"cached\".len(); println(task.join()); }",
+            "6\n",
+        ),
+    ] {
+        fs::write(fixture.0.join("src/main.wi"), source).unwrap();
+        for _ in 0..2 {
+            assert!(
+                fixture.diagnostics().is_empty(),
+                "{:?}",
+                fixture.diagnostics()
+            );
+            let out = fixture.run(&["run", "."]);
+            assert!(out.status.success(), "{}", text(&out));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+    }
 }

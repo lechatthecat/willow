@@ -52,10 +52,10 @@ fn array_fast_paths_frame_and_allocating_reference_coercion() {
 import std::collections::Array;
 interface Value extends Send { fn get() -> i64; }
 class Box implements Value { pub n: i64; pub fn get() -> i64 { return self.n; } }
-async fn main() {
+fn main() {
     let xs = [1, 2];
     let refs: Array<Value> = [new Box(3)];
-    await sleep(1);
+    sleep(1);
     xs[0] = 40;
     refs[0] = new Box(7);
     gc_minor_collect();
@@ -65,7 +65,7 @@ async fn main() {
     gc_collect();
     println(nested[1][0]);
     let frozen = xs.freeze();
-    await sleep(1);
+    sleep(1);
     println(frozen.len());
     println(frozen[0]);
 }
@@ -93,13 +93,13 @@ fn spin(ready: Channel<i64>) {
     ready.send(1);
     while true { xs[0] = xs[0] + xs.len(); }
 }
-async fn worker(ready: Channel<i64>) { spin(ready); }
-async fn main() {
+fn worker(ready: Channel<i64>) { spin(ready); }
+fn main() {
     let ready = Channel<i64>::new();
     let task = spawn worker(ready);
     ready.recv();
     task.cancel();
-    await task.result();
+    task.join_result();
     println("done");
 }
 "#,
@@ -188,22 +188,22 @@ fn array_runtime_marker_runtime_only_loop_remains_cancellable() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
 import std::collections::Array;
-fn spin() {
+fn spin(ready: AtomicBool) {
     let xs = [0];
+    xs[0] = 1;
+    ready.store(true);
     while true { xs[0] = 1; }
 }
-async fn worker(ready: Channel<i64>) {
+fn worker(ready: AtomicBool) {
     defer println("cleanup");
-    ready.send(1);
-    spin();
+    spin(ready);
 }
-async fn main() {
-    let ready = Channel<i64>::new();
+fn main() {
+    let ready = AtomicBool::new(false);
     let task = spawn worker(ready);
-    ready.recv();
-    await sleep(10);
+    while !ready.load() { yield(); }
     task.cancel();
-    await task.result();
+    task.join_result();
     println("done");
 }
 "#,

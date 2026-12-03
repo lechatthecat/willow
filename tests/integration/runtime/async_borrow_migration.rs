@@ -60,7 +60,7 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
     // forwarded, deferred access, and scope-owned task. Every marked task
     // must park, resume on a distinct OS thread and retain a heap-owned slot.
     let mut source = String::new();
-    let mut main = String::from("async fn main() {");
+    let mut main = String::from("fn main() {");
     let mut expected = String::new();
     for (ty, initial, updated) in [
         ("i64", "41", "42"),
@@ -77,15 +77,15 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
                     "println(x);".into()
                 };
                 let body = if shape == 2 {
-                    format!("defer {{ {access} }} await sleep(10);")
+                    format!("defer {{ {access} }} sleep(10);")
                 } else {
-                    format!("await sleep(10); {access}")
+                    format!("sleep(10); {access}")
                 };
                 source.push_str(&format!(
-                    "async fn {name}(marker: i64, x: {mode} {ty}) {{ {body} }}"
+                    "fn {name}(marker: i64, x: {mode} {ty}) {{ {body} }}"
                 ));
                 let call = if shape == 1 {
-                    source.push_str(&format!("async fn forward_{name}(marker: i64, x: {mode} {ty}) {{ await sleep(10); let t = spawn {name}(marker, &x); await t; }}"));
+                    source.push_str(&format!("fn forward_{name}(marker: i64, x: {mode} {ty}) {{ sleep(10); let t = spawn {name}(marker, &x); t.join(); }}"));
                     format!("forward_{name}")
                 } else {
                     name.clone()
@@ -93,10 +93,10 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
                 main.push_str(&format!("if true {{ let mut x = {initial};"));
                 if shape == 3 {
                     main.push_str(&format!(
-                        "let s = TaskScope::new(); s.add(spawn {call}(731207731, &x)); await s.finish();"
+                        "let s = TaskScope::new(); s.add(spawn {call}(731207731, &x)); s.finish().join();"
                     ));
                 } else {
-                    main.push_str(&format!("let t = spawn {call}(731207731, &x); await t;"));
+                    main.push_str(&format!("let t = spawn {call}(731207731, &x); t.join();"));
                 }
                 main.push_str("println(x); }");
                 if !mutable {
@@ -127,7 +127,7 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
     for count in [1, 8, 32] {
         for fanout in [false, true] {
             let mut source = String::from(
-                "async fn update(marker: i64, x: &mut i64) { await sleep(10); x = x + 1; } async fn main() {",
+                "fn update(marker: i64, x: &mut i64) { sleep(10); x = x + 1; } fn main() {",
             );
             let expected = if fanout {
                 source.push_str("let s = TaskScope::new();");
@@ -136,7 +136,7 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
                         "let mut x{i} = {i}; s.add(spawn update(731207731, &x{i}));"
                     ));
                 }
-                source.push_str("await s.finish();");
+                source.push_str("s.finish().join();");
                 for i in 0..count {
                     source.push_str(&format!("println(x{i});"));
                 }
@@ -144,7 +144,7 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
             } else {
                 source.push_str("let mut x = 0;");
                 for _ in 0..count {
-                    source.push_str("if true { let t = spawn update(731207731, &x); await t; }");
+                    source.push_str("if true { let t = spawn update(731207731, &x); t.join(); }");
                 }
                 source.push_str("println(x);");
                 format!("{count}\n")
@@ -160,13 +160,12 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
             run_two_workers(&project, &expected, "");
         }
 
-        let mut source =
-            String::from("async fn f0(marker: i64, x: &mut i64) { await sleep(10); x = x + 1; }");
+        let mut source = String::from("fn f0(marker: i64, x: &mut i64) { sleep(10); x = x + 1; }");
         for depth in 1..count {
-            source.push_str(&format!("async fn f{depth}(marker: i64, x: &mut i64) {{ await sleep(10); let t = spawn f{}(marker, &x); await t; x = x + 1; }}", depth - 1));
+            source.push_str(&format!("fn f{depth}(marker: i64, x: &mut i64) {{ sleep(10); let t = spawn f{}(marker, &x); t.join(); x = x + 1; }}", depth - 1));
         }
         source.push_str(&format!(
-            "async fn main() {{ let mut x = 0; let t = spawn f{}(731207731, &x); await t; println(x); }}",
+            "fn main() {{ let mut x = 0; let t = spawn f{}(731207731, &x); t.join(); println(x); }}",
             count - 1
         ));
         let project = TestProject::new("borrow_migration_chain", &[("main.wi", &source)]);
@@ -188,10 +187,7 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
 
 #[test]
 fn mut_borrow_survives_sync_preemption_on_two_workers() {
-    let source =
-        "fn heavy(x: &mut i64) { let mut i = 0; while i < 10000 { x = x + 1; i = i + 1; } }
-        async fn work(marker: i64, x: &mut i64) { heavy(&x); await sleep(10); heavy(&x); }
-        async fn main() { let mut x = 0; let t = spawn work(731207731, &x); await t; println(x); }";
+    let source = "fn heavy(x: &mut i64) { let mut i = 0; while i < 10000 { x = x + 1; i = i + 1; } }\n        fn work(marker: i64, x: &mut i64) { heavy(&x); sleep(10); heavy(&x); }\n        fn main() { let mut x = 0; let t = spawn work(731207731, &x); t.join(); println(x); }";
     let project = TestProject::new("mut_sync_migrate", &[("main.wi", source)]);
     for release in [false, true] {
         let args: &[&str] = if release { &["--release"] } else { &[] };

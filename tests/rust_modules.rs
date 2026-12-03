@@ -303,34 +303,34 @@ const ASYNC_MAIN: &str = r#"
 import native;
 import native::Leaf;
 import native::TextRecord;
-async fn main() {
-    println(await native::async_text("async") == "async");
-    println(await native::async_borrowed("borrowed") == "borrowed");
-    let bytes = await native::async_bytes([0,128,255]);
+fn main() {
+    println(native::async_text("async") == "async");
+    println(native::async_borrowed("borrowed") == "borrowed");
+    let bytes = native::async_bytes([0,128,255]);
     println(bytes[2] == 255);
-    let owned_bytes = await native::async_owned_bytes([128,255]);
+    let owned_bytes = native::async_owned_bytes([128,255]);
     println(owned_bytes[0] == 128);
-    let strings = await native::async_strings(["a","b"]);
+    let strings = native::async_strings(["a","b"]);
     println(strings[1] == "b");
-    let borrowed_strings = await native::async_borrowed_strings(["borrowed","text"]);
+    let borrowed_strings = native::async_borrowed_strings(["borrowed","text"]);
     println(borrowed_strings[1] == "text");
-    println((await native::async_optional(Some("ok"))).unwrap() == "ok");
-    println((await native::async_optional(None)).is_none());
-    println((await native::async_result(Ok(42))).unwrap() == 42);
-    println((await native::async_result(Err("error"))).unwrap_err() == "error");
-    let handle = await native::async_make();
-    println(await native::async_read(handle) == 42);
-    println(await native::async_optional_handle(Some(handle)) == 42);
-    println(await native::async_optional_handle(None) == 0);
-    println(await native::async_either(Ok("abc")) == 3);
-    println(await native::async_either(Err(handle)) == 42);
-    let a = await native::async_packet(new Leaf(42));
+    println((native::async_optional(Some("ok"))).unwrap() == "ok");
+    println((native::async_optional(None)).is_none());
+    println((native::async_result(Ok(42))).unwrap() == 42);
+    println((native::async_result(Err("error"))).unwrap_err() == "error");
+    let handle = native::async_make();
+    println(native::async_read(handle) == 42);
+    println(native::async_optional_handle(Some(handle)) == 42);
+    println(native::async_optional_handle(None) == 0);
+    println(native::async_either(Ok("abc")) == 3);
+    println(native::async_either(Err(handle)) == 42);
+    let a = native::async_packet(new Leaf(42));
     println(a.value == 42);
-    let nested = await native::async_record(new TextRecord(new Leaf(9), "nested"));
+    let nested = native::async_record(new TextRecord(new Leaf(9), "nested"));
     println(nested.leaf.value == 9 && nested.label == "nested");
-    let produced = await native::async_make_packet();
+    let produced = native::async_make_packet();
     println(produced.leaf.value == 77 && produced.label == "async record" && produced.data[0] == 255);
-    await native::async_unit();
+    native::async_unit();
 }
 "#;
 
@@ -609,7 +609,7 @@ import native;
     native::Handle_close(handle);
     return value;
 }
-async fn main() {
+fn main() {
     println(exercise());
     let m = Mutex::new(0);
     lock m as value { println(exercise()); }
@@ -744,11 +744,9 @@ fn native_assume_unreviewed_contexts_keep_diagnostics() {
                 .replace("    #[willow::assume(no_block)]\n", "");
             f.write("src/native.rs", &source);
             let body = match context {
-                "task" => format!("async fn main() {{ {call} }}"),
+                "task" => format!("fn main() {{ {call} }}"),
                 "no_wait" => format!("@effects(no_wait) fn test() {{ {call} }} fn main() {{}}"),
-                _ => format!(
-                    "async fn main() {{ let m = Mutex::new(0); lock m as value {{ {call} }} }}"
-                ),
+                _ => format!("fn main() {{ let m = Mutex::new(0); lock m as value {{ {call} }} }}"),
             };
             f.write("src/main.wi", &format!("import native; {body}"));
             // Review the remaining constructor claim so only context errors remain.
@@ -1727,9 +1725,9 @@ fn native_ownership_await_and_runtime_alias() {
         "src/main.wi",
         r#"
 import native;
-async fn tick() -> i64 { return 7; }
-async fn worker() { use h = native::Handle::new(42); println(await tick()); println(h.read()); }
-async fn main() { await worker(); println(native::drops()); }
+fn tick() -> i64 { return 7; }
+fn worker() { use h = native::Handle::new(42); println(tick()); println(h.read()); }
+fn main() { worker(); println(native::drops()); }
 "#,
     );
     f.approve_native();
@@ -1772,9 +1770,9 @@ impl Handle {{
     f.write("src/main.wi", "import native; fn main() {}");
     f.approve_native();
     for expression in [
-        "await native::Handle::later(1)",
-        "await native::Handle::later_boxed(1)",
-        "(await native::Handle::later_result(1))?",
+        "native::Handle::later(1)",
+        "native::Handle::later_boxed(1)",
+        "native::Handle::later_result(1)?",
     ] {
         // Each case checks a direct owned result, never alias provenance.
         for (body, warnings, returns_handle) in [
@@ -1806,7 +1804,7 @@ impl Handle {{
             } else {
                 ("void", "return Result::Ok();")
             };
-            f.write("src/main.wi", &format!("import native; async fn work()->Result<{output},String> {{ {body} {tail} }} async fn main() {{ await work(); }}"));
+            f.write("src/main.wi", &format!("import native; fn work()->Result<{output},String> {{ {body} {tail} }} fn main() {{ work(); }}"));
             let out = f.success(&["check", ".", "--offline"]);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(
@@ -1817,7 +1815,7 @@ impl Handle {{
         }
     }
     // Await unwraps direct syntax only; a stored future is not traced to its origin.
-    f.write("src/main.wi", "import native; async fn main() { let pending=spawn native::Handle::later(1); let h=await pending; println(h.read()); }");
+    f.write("src/main.wi", "import native; fn main() { let pending=spawn native::Handle::later(1); let h=pending.join(); println(h.read()); }");
     let out = f.success(&["check", ".", "--offline"]);
     assert!(!String::from_utf8_lossy(&out.stderr).contains("W0906"));
 }
@@ -1833,9 +1831,9 @@ fn native_ownership_effect_parity() {
     f.write("src/main.wi", "import native; fn main() {}");
     f.approve_native();
     for context in [
-        "async fn work() { BODY } async fn main() { await work(); }",
+        "fn work() { BODY } fn main() { work(); }",
         "no_wait fn work() { BODY } fn main() { work(); }",
-        "async fn main() { let lock_value = Mutex::new(0); lock lock_value as value { BODY } }",
+        "fn main() { let lock_value = Mutex::new(0); lock lock_value as value { BODY } }",
     ] {
         let mut codes = Vec::new();
         for body in [
@@ -1848,7 +1846,7 @@ fn native_ownership_effect_parity() {
             );
             let out = f.command(&["check", ".", "--offline"]).output().unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let allowed = context.starts_with("async fn work");
+            let allowed = context.starts_with("fn work");
             assert_eq!(out.status.success(), allowed, "{context}: {body}: {stderr}");
             let errors: Vec<_> = stderr
                 .lines()
@@ -2079,7 +2077,7 @@ fn native_ownership_custom_consuming_close_matches_scope_cleanup() {
         assert_eq!(String::from_utf8_lossy(&result.stdout), "202\n");
     }
     // Reviewed custom close is usable on both explicit and implicit task paths.
-    f.write("src/main.wi", "import native; async fn work() { use a = native::Handle::new(1); let b = native::Handle::new(2); b.close(); } async fn main() { await work(); println(native::drops()); }");
+    f.write("src/main.wi", "import native; fn work() { use a = native::Handle::new(1); let b = native::Handle::new(2); b.close(); } fn main() { work(); println(native::drops()); }");
     let result = f.success(&["run", ".", "--offline"]);
     assert_eq!(String::from_utf8_lossy(&result.stdout), "202\n");
 }
@@ -2198,7 +2196,7 @@ fn native_ownership_abandoned_reference_break_and_continue_drop_once() {
                 println!(
                     "abandoned native preparation async={asynchronous} jump={jump} outer={outer}"
                 );
-                let suspend = if asynchronous { "await tick();" } else { "" };
+                let suspend = if asynchronous { "tick();" } else { "" };
                 let body = format!(
                     "let mut i=0; while i<2 {{ use h=native::Handle::new(i); {suspend} i=i+1; consume(&total, match i {{ 1 => {{ {jump}; }}, _ => {{}} }}); }}"
                 );
@@ -2207,14 +2205,8 @@ fn native_ownership_abandoned_reference_break_and_continue_drop_once() {
                 } else {
                     body
                 };
-                let async_kw = if asynchronous { "async " } else { "" };
-                let awaited = if asynchronous { "await " } else { "" };
-                let suspend = if asynchronous {
-                    "println(await tick());"
-                } else {
-                    ""
-                };
-                f.write("src/main.wi", &format!("import native; fn consume(total:&mut i64,n:void) {{ total=total+1; }} async fn tick()->i64 {{ return 9; }} {async_kw}fn worker() {{ let mut total=0; let mut retained=0; {suspend} {body} println(total); println(retained); }} {async_kw}fn main() {{ {awaited}worker(); println(native::drops()); }}"));
+                let suspend = if asynchronous { "println(tick());" } else { "" };
+                f.write("src/main.wi", &format!("import native; fn consume(total:&mut i64,n:void) {{ total=total+1; }} fn tick()->i64 {{ yield(); return 9; }} fn worker() {{ let mut total=0; let mut retained=0; {suspend} {body} println(total); println(retained); }} fn main() {{ worker(); println(native::drops()); }}"));
                 let out = f
                     .command(&["run", ".", "--offline"])
                     .env("RUST_BACKTRACE", "1")
@@ -2366,8 +2358,8 @@ fn native_ownership_main_error_reports_and_keeps_status() {
     f.write("src/main.wi", "import native; fn main() {}");
     f.approve_native();
     for asynchronous in [false, true] {
-        let prefix = if asynchronous { "async " } else { "" };
-        f.write("src/main.wi", &format!("import native; {prefix}fn main() -> Result<void,String> {{ let h=native::Handle::new(1); let alias=h; use closed=native::Handle::new(2); return Err(\"expected failure\"); }}"));
+        let prelude = if asynchronous { "yield();" } else { "" };
+        f.write("src/main.wi", &format!("import native; fn main() -> Result<void,String> {{ {prelude} let h=native::Handle::new(1); let alias=h; use closed=native::Handle::new(2); return Err(\"expected failure\"); }}"));
         let run = f.command(&["run", ".", "--offline"]).output().unwrap();
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert_eq!(run.status.code(), Some(1), "{stderr}");
@@ -2408,7 +2400,7 @@ impl Handle {{ pub async fn async_finish(self) -> i64 {{ self.0 }} }}
     );
     let source = r#"import native; import native::optional;
 import helper;
-async fn main() {
+fn main() {
     let a = native::Handle::new(1); let copy_a = a;
     let b = native::Handle::result(2); let copy_b = b;
     let c = native::optional(true); let copy_c = c;
@@ -2416,13 +2408,13 @@ async fn main() {
     let e = native::error_handle(); let copy_e = e;
     let f = native::many(); let copy_f = f;
     let g = native::pooled(); let copy_g = g;
-    let h = await native::later(); let copy_h = h;
+    let h = native::later(); let copy_h = h;
     let i = helper::create(); let copy_i = i;
     let make = optional;
     let j = make(true); let copy_j = j;
     let empty = native::optional(false);
     let consumed = native::Handle::new(12);
-    println(await consumed.async_finish());
+    println(consumed.async_finish());
 }
 
 "#;

@@ -114,32 +114,32 @@ class Meter {
     pub reading: Mutex<i64>;
 
     // A waiting body. `recv` blocks until a value arrives.
-    pub async fn slow_reading(self, ch: Channel<i64>) -> i64 {
+    pub fn slow_reading(self, ch: Channel<i64>) -> i64 {
         return ch.recv();
     }
 
     // The critical section calls only bodies the fixpoint proved wait-free, so
     // it is accepted. Writing `await self.slow_reading(ch)` between the braces
     // would be E2604 instead.
-    pub async fn record(self, ch: Channel<i64>) {
+    pub fn record(self, ch: Channel<i64>) {
         let pending = spawn self.slow_reading(ch);
         lock self.reading as mut value {
             value = value + quadruple(1);
         }
-        let measured = await pending;
+        let measured = pending.join();
         lock self.reading as mut value {
             value = value + measured;
         }
     }
 
-    pub async fn read(self) -> i64 {
+    pub fn read(self) -> i64 {
         lock self.reading as value {
             return value;
         }
     }
 }
 
-async fn main() {
+fn main() {
     println(quadruple(5));           // 20
 
     guarded_average(10, 2);          // 5 / no panic
@@ -153,6 +153,6 @@ async fn main() {
     let ch: Channel<i64> = Channel::new();
     ch.send(7);
     let meter = new Meter(Mutex::new(100));
-    await meter.record(ch);
-    println(await meter.read());     // 111
+    meter.record(ch);
+    println(meter.read());     // 111
 }

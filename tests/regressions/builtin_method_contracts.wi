@@ -1,11 +1,11 @@
 // Builtin method contracts: contextual closures, collections and concurrency.
 import std::collections::{Array, Map};
 
-async fn value() -> i64 {
+fn value() -> i64 {
     return 7;
 }
 
-async fn main() {
+fn main() {
     let some: Option<i64> = Some(4);
     let none: Option<i64> = None;
     println(some.is_some());
@@ -46,12 +46,12 @@ async fn main() {
     println(channel.recv_opt().is_none());
     let token = CancellationToken::new();
     let task = token.attach(spawn value());
-    println((await task.result()).unwrap());
+    println((task.join_result()).unwrap());
     token.cancel();
     println(token.is_cancelled());
     let scope = TaskScope::new();
     let scoped = scope.add(spawn value());
-    println(await scoped);
-    let finished = await scope.finish();
+    println(scoped.join());
+    let finished = scope.finish().join();
     println(finished.is_ok());
 }

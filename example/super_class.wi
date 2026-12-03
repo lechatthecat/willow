@@ -15,7 +15,7 @@ class Cat extends Animal {
     }
 }
 
-async fn main() {
+fn main() {
     let ann = new Cat("ann");
     let john = new Cat("john");
     let ben = new Cat("ben");
@@ -24,7 +24,7 @@ async fn main() {
     println(format("{} cats:", cats.len()));
 
     for cat in cats {
-        await sleep(1000);
+        sleep(1000);
         println(cat.name);
     }
 

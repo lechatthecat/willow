@@ -215,8 +215,9 @@ pub enum Type<Name = String> {
     /// value may cross task boundaries. Named functions are this kind.
     ///
     /// Both callable kinds print as `fn(...) -> R` and share ONE runtime
-    /// representation: a GC object whose word 0 is the code pointer (bit 0
-    /// tags a no-panic target) and whose remaining words are the captures.
+    /// representation: a GC object with native, init, spawn and capability
+    /// words, followed by captures. Bit 0 of the native entry tags a no-panic
+    /// target; the capability selects native or resumable indirect dispatch.
     /// The code takes the object as a hidden TRAILING argument, which a named
     /// function simply never reads, so a named function needs no wrapper.
     /// The kinds differ only in what the checker knows about the environment:
@@ -226,8 +227,7 @@ pub enum Type<Name = String> {
     /// `fn(T1, T2) -> R`, task-local kind: the captured environment may hold
     /// mutable or non-Send state, so the value is neither Send nor Sync.
     /// Written `fn(...)` annotations default to this kind outside the
-    /// Send-required positions (async signatures, [`SEND_ONLY_BUILTINS`]
-    /// arguments).
+    /// Send-required positions ([`SEND_ONLY_BUILTINS`] arguments).
     Closure(Vec<Type<Name>>, Box<Type<Name>>),
     /// Bottom type — coerces to any type (used for panic/return arms in match)
     Never,
@@ -544,7 +544,6 @@ declaration! {
         modifiers {
             public => PUBLIC,
             protected => PROTECTED,
-            is_async => ASYNC,
             is_open => OPEN,
             is_override => OVERRIDE,
             is_static => STATIC,
@@ -583,7 +582,7 @@ declaration! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub rust_bridge: Option<Box<crate::rust_bridge_ir::RustBridgeSymbol>>,
         pub name: String,
-        modifiers { public => PUBLIC, is_async => ASYNC }
+        modifiers { public => PUBLIC }
         pub params: Vec<Param>,
         pub return_type: Type,
         /// Source range of the explicit return annotation, absent for synthetic functions.
@@ -782,8 +781,8 @@ impl LockMode {
 /// acquisition and release the compiler owns end to end.
 ///
 /// `target` is evaluated exactly once, never re-evaluated when a contended
-/// acquisition resumes. The statement is allowed only inside an `async fn`,
-/// `body` cannot `await`, and nested `lock`s must be provably ordered.
+/// acquisition resumes. The body cannot perform a forbidden waiting
+/// operation, and nested locks must be provably ordered.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LockTarget {
     pub mode: LockMode,
@@ -1046,8 +1045,6 @@ pub enum Expr {
     New(Box<NewExpr>),
     /// `ClassName { field: value, ... }`
     ObjectLiteral(Box<ObjectLiteralExpr>),
-    /// `await expr`
-    Await(Box<AwaitExpr>),
     /// `select { ... }` placeholder for future async select lowering
     Select(SelectExpr),
     Print(Box<Expr>, bool, Span, ExprId), // bool = newline
@@ -1152,7 +1149,6 @@ impl Expr {
             Self::StaticField(e) => e.id,
             Self::New(e) => e.id,
             Self::ObjectLiteral(e) => e.id,
-            Self::Await(e) => e.id,
             Self::Select(e) => e.id,
             Self::Ternary(e) => e.id,
             Self::Range(e) => e.id,
@@ -1189,7 +1185,6 @@ impl Expr {
             Expr::StaticField(s) => s.span,
             Expr::New(n) => n.span,
             Expr::ObjectLiteral(o) => o.span,
-            Expr::Await(a) => a.span,
             Expr::Select(s) => s.span,
             Expr::Ternary(t) => t.span,
             Expr::Range(r) => r.span,
@@ -1227,7 +1222,7 @@ pub struct CallExpr {
     pub callee: String,
     pub args: Vec<CallArg>,
     pub span: Span,
-    /// Span of a leading `spawn` keyword: the call starts its async callee
+    /// Span of a leading `spawn` keyword: the call starts its callee
     /// as a task (`spawn f(args)`). `None` for an ordinary call.
     #[serde(default)]
     pub spawn: Option<Span>,
@@ -1313,7 +1308,7 @@ pub struct MethodCallExpr {
     pub method: MethodSpelling,
     pub args: Vec<CallArg>,
     pub span: Span,
-    /// Span of a leading `spawn` keyword: the call starts its async callee
+    /// Span of a leading `spawn` keyword: the call starts its callee
     /// as a task (`spawn f(args)`). `None` for an ordinary call.
     #[serde(default)]
     pub spawn: Option<Span>,
@@ -1334,7 +1329,7 @@ pub struct StaticCallExpr {
     pub span: Span,
     /// Exact member token, even when qualifier or arguments use the same name.
     pub method_span: Span,
-    /// Span of a leading `spawn` keyword: the call starts its async callee
+    /// Span of a leading `spawn` keyword: the call starts its callee
     /// as a task (`spawn f(args)`). `None` for an ordinary call.
     #[serde(default)]
     pub spawn: Option<Span>,
@@ -1364,13 +1359,6 @@ pub struct ObjectLiteralExpr {
 pub struct ObjectLiteralField {
     pub name: String,
     pub value: Expr,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct AwaitExpr {
-    pub id: ExprId,
-    pub expr: Expr,
     pub span: Span,
 }
 
@@ -1405,13 +1393,16 @@ pub enum SelectCaseKind {
     /// `sleep(ms) => { ... }` — ready once `ms` milliseconds have elapsed
     /// since select entry (deadline fixed at entry; select deadline handling).
     Timeout { millis: Expr },
-    /// `let v = await t => { ... }` — ready when the task reaches a terminal
-    /// state; the binding takes the task result.
-    ///
-    /// The awaited expression is retained intact. Whether cancellation becomes
-    /// a panic or `Err(Cancelled)` is determined from its type (`Task<T>` or
-    /// `TaskResult<T>`), exactly as for an `await` outside `select`.
-    Join { binding: String, task: Expr },
+    /// `let v = t.join() => { ... }` — ready when the task reaches a terminal
+    /// state; the binding takes the task result. `cancel_aware` is the
+    /// `t.join_result()` form, which binds `Result<T, Cancelled>` instead of
+    /// panicking on cancellation, exactly as outside `select`.
+    Join {
+        binding: String,
+        task: Expr,
+        #[serde(default)]
+        cancel_aware: bool,
+    },
     /// `default => { ... }` — runs when no other case is ready (non-blocking).
     Default,
 }

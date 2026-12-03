@@ -1624,13 +1624,17 @@ fn semantic_slack(semantic: &SemanticFacts) -> usize {
         .effect_calls
         .values()
         .flatten()
-        .map(|call| location_slack(&call.location))
+        .map(|call| {
+            location_slack(&call.location) + call.task_site.as_ref().map_or(0, location_slack)
+        })
         .sum::<usize>();
     slack += semantic
         .unresolved_calls
         .values()
         .flatten()
-        .map(|call| location_slack(&call.location))
+        .map(|call| {
+            location_slack(&call.location) + call.task_site.as_ref().map_or(0, location_slack)
+        })
         .sum::<usize>();
     for bridge in &semantic.interop.bridges {
         slack += bridge.declaration.iter().map(location_slack).sum::<usize>();
@@ -1723,12 +1727,18 @@ fn relocate_projection(record: &mut Projection, maps: &RelocationBatch) {
     }
     for cs in record.semantic.effect_calls.values_mut() {
         for c in cs {
-            maps.location(&mut c.location)
+            maps.location(&mut c.location);
+            if let Some(site) = &mut c.task_site {
+                maps.location(site);
+            }
         }
     }
     for cs in record.semantic.unresolved_calls.values_mut() {
         for c in cs {
-            maps.location(&mut c.location)
+            maps.location(&mut c.location);
+            if let Some(site) = &mut c.task_site {
+                maps.location(site);
+            }
         }
     }
 }

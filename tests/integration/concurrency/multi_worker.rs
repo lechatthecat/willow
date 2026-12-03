@@ -57,10 +57,7 @@ fn test_dgwo9_async_task_frame_must_be_send_under_workers() {
         compile_with_compiler_env(NONSEND_ASYNC_FRAME_SRC, &[("WILLOW_WORKERS", "4")]);
     assert!(!ok, "non-Send async frame should be rejected");
     assert!(stderr.contains("error[E2402]"), "{stderr}");
-    assert!(
-        stderr.contains("async task frame is not `Send`"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("task-local"), "{stderr}");
     assert!(stderr.contains("fn(i64) -> i64"), "{stderr}");
 }
 
@@ -71,18 +68,12 @@ fn test_dgwo9_async_task_frame_must_be_send_under_explicit_check() {
         !ok,
         "explicit data-race check should reject non-Send frames"
     );
-    assert!(
-        stderr.contains("async task frame is not `Send`"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("task-local"), "{stderr}");
 }
 
 #[test]
 fn test_dgwo9_async_task_frame_rejected_by_default() {
     let (ok, stderr) = compile_with_compiler_env(NONSEND_ASYNC_FRAME_SRC, &[]);
     assert!(!ok);
-    assert!(
-        stderr.contains("async task frame is not `Send`"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("task-local"), "{stderr}");
 }

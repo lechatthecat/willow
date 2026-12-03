@@ -531,15 +531,7 @@ fn lir_main_result_22_zero_arg_ok_has_no_hir_gap() {
 //     is published through the cooperative frame before the driver exits.
 #[test]
 fn lir_main_result_23_async_result_main_matches_the_ast() {
-    let source = "async fn work(n: i64) -> i64 {
-    await yield();
-    return n * 2;
-}
-async fn main() -> Result<void, String> {
-    println(await work(21));
-    return Result::Ok();
-}
-";
+    let source = "fn work(n: i64) -> i64 {\n    yield();\n    return n * 2;\n}\nfn main() -> Result<void, String> {\n    println(work(21));\n    return Result::Ok();\n}\n";
     assert_main(source, "42\n", true);
     assert_walker_compiled(source, &["work", "main"]);
 }
@@ -550,11 +542,7 @@ async fn main() -> Result<void, String> {
 #[test]
 fn lir_main_result_24_async_err_reports_and_fails() {
     assert_main(
-        "async fn main() -> Result<void, String> {
-    await yield();
-    return Result::Err(\"async main failed\");
-}
-",
+        "fn main() -> Result<void, String> {\n    yield();\n    return Result::Err(\"async main failed\");\n}\n",
         "Error: async main failed\n",
         false,
     );
@@ -567,9 +555,9 @@ fn lir_main_result_24_async_err_reports_and_fails() {
 fn lir_main_result_25_async_failing_try_reports_and_fails() {
     assert_main(
         &format!(
-            "{PARSE}async fn main() -> Result<void, String> {{
+            "{PARSE}fn main() -> Result<void, String> {{
     defer println(\"cleanup\");
-    await yield();
+    yield();
     let level = parse_level(-1)?;
     println(level);
     return Result::Ok();

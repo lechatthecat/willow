@@ -48,7 +48,7 @@ fn fill_with_defer(xs: Array<i64>) {
     }
 }
 
-async fn task_fill(n: i64) -> i64 {
+fn task_fill(n: i64) -> i64 {
     let xs: Array<i64> = [];
     let mut i: i64 = 0;
     while i < n { xs.push(0); i = i + 1; }
@@ -209,9 +209,9 @@ fn sync_cases() {
 
 }
 
-async fn main() {
+fn main() {
     sync_cases();
     // 21. A store loop on a task.
     let task = spawn task_fill(3);
-    println(await task);
+    println(task.join());
 }

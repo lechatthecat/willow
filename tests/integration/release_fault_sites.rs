@@ -177,11 +177,11 @@ fn rfs_05_debug_sync_code_still_publishes_its_leaf() {
 fn rfs_06_release_task_bodies_publish_no_site() {
     let source = r#"
 import std::collections::Array;
-async fn work(i: i64) -> i64 {
+fn work(i: i64) -> i64 {
     let values: Array<i64> = [1, 2];
     return values[i];
 }
-async fn main() { println(await work(1)); }
+fn main() { println(work(1)); }
 "#;
     assert_eq!(trace_site_calls(source, true), 0);
     assert!(trace_site_calls(source, false) > 0);
@@ -207,11 +207,11 @@ fn rfs_08_release_awaited_direct_fault_is_location_free() {
     let out = assert_location_free(
         r#"
 import std::collections::Array;
-async fn work() -> i64 {
+fn work() -> i64 {
     let values: Array<i64> = [1, 2];
     return values[5];
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         "index out of bounds",
     );
@@ -223,12 +223,12 @@ fn rfs_09_release_task_row_carries_no_stale_site() {
     let out = assert_location_free(
         r#"
 fn boom(ch: Channel<i64>) -> i64 { return ch.recv(); }
-async fn work() -> i64 {
+fn work() -> i64 {
     let ch = Channel<i64>::new();
     ch.close();
     return boom(ch);
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         "recv on closed empty channel",
     );
@@ -242,12 +242,12 @@ fn rfs_10_release_async_function_value_call_fault_is_location_free() {
         r#"
 import std::collections::Array;
 fn get(values: Array<i64>, i: i64) -> i64 { return values[i]; }
-async fn work() -> i64 {
+fn work() -> i64 {
     let values: Array<i64> = [1, 2];
     let f: fn(Array<i64>, i64) -> i64 = get;
     return f(values, 9);
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         "index out of bounds",
     );
@@ -262,11 +262,11 @@ class Box {
     pub values: Array<i64>;
     pub fn read(self, i: i64) -> i64 { return self.values[i]; }
 }
-async fn work() -> i64 {
+fn work() -> i64 {
     let b = new Box([1, 2]);
     return b.read(4);
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         "index out of bounds",
     );
@@ -283,10 +283,10 @@ class Box implements Reader {
     pub fn read(self, i: i64) -> i64 { return self.values[i]; }
 }
 fn make() -> Reader { return new Box([1, 2]); }
-async fn work() -> i64 {
+fn work() -> i64 {
     return make().read(4);
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         "index out of bounds",
     );
@@ -298,12 +298,12 @@ fn rfs_13_release_sync_fault_after_an_await_is_location_free() {
         r#"
 import std::collections::Array;
 fn boom(values: Array<i64>) -> i64 { return values[3]; }
-async fn work() -> i64 {
+fn work() -> i64 {
     let values: Array<i64> = [1, 2];
     return values[1];
 }
-async fn main() {
-    println(await work());
+fn main() {
+    println(work());
     let values: Array<i64> = [1, 2];
     println(boom(values));
 }
@@ -319,11 +319,11 @@ fn rfs_14_release_nested_sync_callees_stay_location_free() {
 import std::collections::Array;
 fn inner(values: Array<i64>, i: i64) -> i64 { return values[i]; }
 fn outer(values: Array<i64>) -> i64 { return inner(values, 1) + inner(values, 8); }
-async fn work() -> i64 {
+fn work() -> i64 {
     let values: Array<i64> = [1, 2];
     return outer(values);
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         "index out of bounds",
     );
@@ -339,9 +339,9 @@ fn bad(n: i64) -> i64 {
     let values: Array<i64> = [1, 2];
     return values[n];
 }
-async fn main() {
+fn main() {
     let xs: Array<i64> = [0, 1, 7];
-    let out = await parallel::map(xs.freeze(), bad);
+    let out = parallel::map(xs.freeze(), bad).join();
     println(out[0]);
 }
 "#,
@@ -355,12 +355,12 @@ fn rfs_16_release_fault_after_a_sync_call_is_location_free() {
         r#"
 import std::collections::Array;
 fn helper(values: Array<i64>) -> i64 { return values[0]; }
-async fn work() -> i64 {
+fn work() -> i64 {
     let values: Array<i64> = [1, 2];
     let first = helper(values);
     return first + values[6];
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         "index out of bounds",
     );
@@ -375,11 +375,11 @@ import std::collections::Array;
 fn boom(values: Array<i64>) -> i64 {
     return values[3];
 }
-async fn work() -> i64 {
+fn work() -> i64 {
     let values: Array<i64> = [1, 2];
     return boom(values);
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         false,
         "index out of bounds",
@@ -416,7 +416,7 @@ fn rfs_20_release_sync_main_after_spawned_tasks_is_location_free() {
     assert_location_free(
         r#"
 import std::collections::Array;
-async fn work(i: i64) -> i64 {
+fn work(i: i64) -> i64 {
     let values: Array<i64> = [1, 2, 3];
     return values[i];
 }
@@ -425,10 +425,10 @@ fn boom() -> i64 {
     ch.close();
     return ch.recv();
 }
-async fn main() {
+fn main() {
     let a = spawn work(0);
     let b = spawn work(2);
-    println(await a + await b);
+    println(a.join() + b.join());
     println(boom());
 }
 "#,
@@ -464,9 +464,9 @@ class Checker {
     pub fn check_logs(self) -> i64 { return self.logs[7]; }
 }
 fn helper(c: Checker) -> i64 { return c.check_logs(); }
-async fn step() -> i64 { let c = new Checker([3]); return helper(c) + 1; }
-async fn main() {
-    println(await step());
+fn step() -> i64 { let c = new Checker([3]); return helper(c) + 1; }
+fn main() {
+    println(step());
 }
 "#;
 
@@ -547,8 +547,8 @@ fn rfs_23_debug_info_async_fault_inside_a_sync_helper_is_located() {
         [
             "0: Checker::check_logs :5:54",
             "1: helper :7:41",
-            "2: step :8:59",
-            "3: main :10:19"
+            "2: step :8:53",
+            "3: main :10:13"
         ],
         "{out}"
     );
@@ -579,10 +579,10 @@ fn rfs_25_release_task_fault_below_calls_points_at_debug_info() {
 fn rfs_26_release_explicit_panic_in_an_awaited_body_keeps_its_location() {
     let (header, out) = fault(
         r#"
-async fn work() -> i64 {
+fn work() -> i64 {
     panic("stop");
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         &["--release"],
         "stop",
@@ -598,12 +598,12 @@ fn rfs_27_debug_info_fault_after_the_call_returns_is_located() {
         r#"
 import std::collections::Array;
 fn helper(values: Array<i64>) -> i64 { return values[0]; }
-async fn work() -> i64 {
+fn work() -> i64 {
     let values: Array<i64> = [1, 2];
     let first = helper(values);
     return first + values[6];
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         DEBUG_INFO,
         "index out of bounds",
@@ -634,13 +634,7 @@ fn rfs_28_every_call_shape_is_location_free_in_release_and_located_with_debug_in
         ("condition", "if helper(values) > 0 { return 1; } return 0;"),
     ] {
         let source = format!(
-            "import std::collections::Array;
-interface Reader {{ fn read(self) -> i64; }}
-class Box implements Reader {{ pub values: Array<i64>; pub fn read(self) -> i64 {{ return helper(self.values); }} }}
-fn helper(values: Array<i64>) -> i64 {{ return values[9]; }}
-async fn work() -> i64 {{ let values: Array<i64> = [1]; {body} }}
-async fn main() {{ println(await work()); }}
-"
+            "import std::collections::Array;\ninterface Reader {{ fn read(self) -> i64; }}\nclass Box implements Reader {{ pub values: Array<i64>; pub fn read(self) -> i64 {{ return helper(self.values); }} }}\nfn helper(values: Array<i64>) -> i64 {{ return values[9]; }}\nfn work() -> i64 {{ let values: Array<i64> = [1]; {body} }}\nfn main() {{ println(work()); }}\n"
         );
         let (header, out) = fault(&source, &["--release"], "index out of bounds");
         assert!(!header.contains(" at "), "{name}: {out}");
@@ -709,9 +703,9 @@ fn bad(n: i64) -> i64 {
     let values: Array<i64> = [1, 2];
     return values[n];
 }
-async fn main() {
+fn main() {
     let xs: Array<i64> = [0, 1, 7];
-    let out = await parallel::map(xs.freeze(), bad);
+    let out = parallel::map(xs.freeze(), bad).join();
     println(out[0]);
 }
 "#,

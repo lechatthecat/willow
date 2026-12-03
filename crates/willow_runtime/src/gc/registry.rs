@@ -481,9 +481,10 @@ pub enum NativeGcRegistration {
     AsyncRwLock,
     Cancellation,
     Network,
+    CompilerFrame,
 }
 
-const NATIVE_REGISTRATION_COUNT: usize = NativeGcRegistration::Network as usize + 1;
+const NATIVE_REGISTRATION_COUNT: usize = NativeGcRegistration::CompilerFrame as usize + 1;
 
 pub(super) struct NativeGcRegistrations {
     states: [NativeGcRegistrationState; NATIVE_REGISTRATION_COUNT],

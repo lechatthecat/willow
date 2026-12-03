@@ -1,17 +1,17 @@
 // Scalar maps use compact storage; freeze creates an independent snapshot.
 import std::collections::Map;
 
-async fn read_snapshot(values: FrozenMap<i64, i64>) -> i64 {
+fn read_snapshot(values: FrozenMap<i64, i64>) -> i64 {
     return values.get(7).unwrap();
 }
 
-async fn main() {
+fn main() {
     let values: Map<i64, i64> = Map::new();
     values.insert(7, -9);
     values.insert(0, 0);
     let snapshot = values.freeze();
     values.insert(7, 42);
-    println(await read_snapshot(snapshot)); // -9
+    println(read_snapshot(snapshot)); // -9
     println(values.get(7).unwrap()); // 42
     println(values.get(0).unwrap()); // 0
     println(match values.get(99) { Some(value) => value, None => -1 }); // -1

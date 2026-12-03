@@ -336,12 +336,12 @@ fn lir_atomics_15_a_cell_stays_live_across_a_suspension() {
     // is what has to keep it alive across the park.
     assert_atomics(
         r#"
-async fn main() {
+fn main() {
     let c = AtomicI64::new(1);
     c.add(1);
-    await sleep(1);
+    sleep(1);
     c.add(1);
-    await sleep(1);
+    sleep(1);
     println(c.load());
 }
 "#,
@@ -356,21 +356,21 @@ fn lir_atomics_16_two_tasks_share_one_counter() {
     // no matter how the two tasks interleave.
     assert_atomics(
         r#"
-async fn bump(c: AtomicI64, times: i64) -> i64 {
+fn bump(c: AtomicI64, times: i64) -> i64 {
     let mut i = 0;
     while i < times {
         c.add(1);
-        await yield();
+        yield();
         i = i + 1;
     }
     return times;
 }
-async fn main() {
+fn main() {
     let c = AtomicI64::new(0);
     let a = spawn bump(c, 20);
     let b = spawn bump(c, 30);
-    await a;
-    await b;
+    a.join();
+    b.join();
     println(c.load());
 }
 "#,
@@ -386,16 +386,16 @@ fn lir_atomics_17_a_bool_cell_signals_completion_between_tasks() {
     // run the whole body between the spawn and the read.
     assert_atomics(
         r#"
-async fn worker(done: AtomicBool) -> i64 {
-    await sleep(1);
+fn worker(done: AtomicBool) -> i64 {
+    sleep(1);
     done.store(true);
     return 1;
 }
-async fn main() {
+fn main() {
     let done = AtomicBool::new(false);
     println(done.load());
     let t = spawn worker(done);
-    await t;
+    t.join();
     println(done.load());
 }
 "#,
@@ -434,23 +434,23 @@ fn lir_atomics_19_a_cell_is_correct_under_scheduler_pressure() {
     // between its own read and write as often as the scheduler allows.
     assert_atomics(
         r#"
-async fn tick(c: AtomicI64) -> i64 {
+fn tick(c: AtomicI64) -> i64 {
     let mut i = 0;
     while i < 10 {
         c.add(1);
-        await yield();
+        yield();
         i = i + 1;
     }
     return 0;
 }
-async fn main() {
+fn main() {
     let c = AtomicI64::new(0);
     let a = spawn tick(c);
     let b = spawn tick(c);
     let d = spawn tick(c);
-    await a;
-    await b;
-    await d;
+    a.join();
+    b.join();
+    d.join();
     println(c.load());
 }
 "#,

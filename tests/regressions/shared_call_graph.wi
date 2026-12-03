@@ -72,13 +72,13 @@ class Ledger {
 
     // Legal: every body reachable from `step.amount()` is pure, so nothing in
     // the dispatch union waits and the section stays short.
-    pub async fn add(self, step: Step) {
+    pub fn add(self, step: Step) {
         lock self.balance as mut value {
             value = step.apply(value);
         }
     }
 
-    pub async fn read(self) -> i64 {
+    pub fn read(self) -> i64 {
         lock self.balance as value {
             return value;
         }
@@ -101,7 +101,7 @@ fn recovered_step() {
     println("after the recover");
 }
 
-async fn main() {
+fn main() {
     // Dispatch through the base type picks each subclass body at run time.
     let plain: Step = new Step();
     let doubled: Step = new DoubleStep();
@@ -113,9 +113,9 @@ async fn main() {
     // A virtual call inside a critical section is judged by the whole union.
     // Both of these are pure everywhere they can land, so both are accepted.
     let ledger = new Ledger(Mutex::new(100));
-    await ledger.add(plain);
-    await ledger.add(doubled);
-    println(await ledger.read());  // 103
+    ledger.add(plain);
+    ledger.add(doubled);
+    println(ledger.read());  // 103
 
     // The waiting override. `ready` is taken BEFORE the section and the result
     // is carried in; writing `source.ready()` between the braces is E2604,
@@ -129,7 +129,7 @@ async fn main() {
     lock ledger.balance as mut value {
         value = value + ready;
     }
-    println(await ledger.read());  // 108
+    println(ledger.read());  // 108
 
     // A pure sibling narrows the union back down: naming `Step` reaches every
     // subclass, naming `DoubleStep` reaches only its own body.
@@ -137,5 +137,5 @@ async fn main() {
     lock ledger.balance as mut value {
         value = narrowed.apply(value);
     }
-    println(await ledger.read());  // 110
+    println(ledger.read());  // 110
 }

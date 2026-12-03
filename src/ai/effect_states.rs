@@ -25,17 +25,174 @@ const REASONS: [UnknownReasonCode; 12] = [
     UnknownReasonCode::FunctionFlowUnresolvedSource,
 ];
 
-/// The call site in `sites` (sorted by start) that contains `location`.
-fn containing<'a>(
-    sites: &[&'a super::semantic::EffectCall],
-    location: &Location,
-) -> Option<&'a super::semantic::EffectCall> {
-    let after = sites.partition_point(|site| site.location.start <= location.start);
-    sites[..after]
-        .iter()
-        .rev()
-        .copied()
-        .find(|site| site.location.path == location.path && location.end <= site.location.end)
+/// Per-body boundary indexes avoid rescanning all sites for each unresolved
+/// target or fallback reason. Ordinary occurrences win each union.
+struct BoundaryMasks<'a> {
+    targets: HashMap<&'a str, u8>,
+    target_locations: HashMap<&'a str, &'a Location>,
+    fallbacks: HashMap<&'a str, u8>,
+    locations: HashMap<(&'a str, usize, usize), u8>,
+    unknown: Option<u8>,
+}
+impl<'a> BoundaryMasks<'a> {
+    fn new(snapshot: &'a Snapshot, index: &graph::Index<'_>, i: usize) -> Self {
+        let mut result = Self {
+            targets: HashMap::new(),
+            target_locations: HashMap::new(),
+            fallbacks: HashMap::new(),
+            locations: HashMap::new(),
+            unknown: None,
+        };
+        let function = &snapshot.functions[i];
+        for site in snapshot
+            .semantic
+            .effect_calls
+            .get(&function.id)
+            .into_iter()
+            .flatten()
+        {
+            let mask = if site.task_site.is_some() {
+                RuntimeEffects::ALL
+                    .difference(RuntimeEffects::MAY_SUSPEND)
+                    .bits()
+            } else {
+                RuntimeEffects::ALL.bits()
+            };
+            *result.targets.entry(&site.target).or_default() |= mask;
+            result
+                .target_locations
+                .entry(&site.target)
+                .or_insert(&site.location);
+            *result
+                .locations
+                .entry((&site.location.path, site.location.start, site.location.end))
+                .or_default() |= mask;
+            for reason in &site.fallback {
+                *result.fallbacks.entry(reason).or_default() |= mask;
+            }
+            if index
+                .by_id
+                .get(site.target.as_str())
+                .is_none_or(|&target| snapshot.functions[target].unknown)
+            {
+                *result.unknown.get_or_insert(0) |= mask;
+            }
+        }
+        for site in snapshot
+            .semantic
+            .unresolved_calls
+            .get(&function.id)
+            .into_iter()
+            .flatten()
+        {
+            let mask = if site.task_site.is_some() {
+                RuntimeEffects::ALL
+                    .difference(RuntimeEffects::MAY_SUSPEND)
+                    .bits()
+            } else {
+                RuntimeEffects::ALL.bits()
+            };
+            *result
+                .locations
+                .entry((&site.location.path, site.location.start, site.location.end))
+                .or_default() |= mask;
+            if let Some(target) = &site.target {
+                *result.targets.entry(target).or_default() |= mask;
+                result
+                    .target_locations
+                    .entry(target)
+                    .or_insert(&site.location);
+            }
+            *result.unknown.get_or_insert(0) |= mask;
+        }
+        result
+    }
+
+    fn location(&self, location: &Location) -> u8 {
+        self.locations
+            .get(&(location.path.as_str(), location.start, location.end))
+            .copied()
+            .unwrap_or(RuntimeEffects::ALL.bits())
+    }
+
+    fn reason(&self, reason: &str) -> u8 {
+        let mask = if reason == "indirect-or-unresolved" {
+            self.unknown
+        } else {
+            self.targets
+                .get(reason)
+                .or_else(|| self.fallbacks.get(reason))
+                .copied()
+        };
+        mask.unwrap_or(RuntimeEffects::ALL.bits())
+    }
+}
+
+/// A rightmost enclosing call lookup. The range maximum avoids a backwards
+/// scan per witness on nested calls or many preceding non-enclosing sites.
+struct CallSiteIndex<'a> {
+    sites: Vec<&'a super::semantic::EffectCall>,
+    max_end: Vec<usize>,
+    #[cfg(test)]
+    visits: std::cell::Cell<usize>,
+}
+impl<'a> CallSiteIndex<'a> {
+    fn new(mut sites: Vec<&'a super::semantic::EffectCall>) -> Self {
+        sites.sort_unstable_by_key(|site| {
+            (
+                &site.location.path,
+                site.location.start,
+                std::cmp::Reverse(site.location.end),
+            )
+        });
+        let leaves = sites.len().next_power_of_two();
+        let mut max_end = vec![0; 2 * leaves];
+        for (i, site) in sites.iter().enumerate() {
+            max_end[leaves + i] = site.location.end;
+        }
+        for i in (1..leaves).rev() {
+            max_end[i] = max_end[2 * i].max(max_end[2 * i + 1]);
+        }
+        Self {
+            sites,
+            max_end,
+            #[cfg(test)]
+            visits: std::cell::Cell::new(0),
+        }
+    }
+
+    fn containing(&self, location: &Location) -> Option<&'a super::semantic::EffectCall> {
+        #[cfg(test)]
+        self.visits.set(0);
+        let first = self
+            .sites
+            .partition_point(|site| site.location.path < location.path);
+        let after = self.sites.partition_point(|site| {
+            (&site.location.path, site.location.start) <= (&location.path, location.start)
+        });
+        self.search(1, 0..self.max_end.len() / 2, first..after, location.end)
+            .map(|i| self.sites[i])
+    }
+
+    fn search(
+        &self,
+        node: usize,
+        span: std::ops::Range<usize>,
+        query: std::ops::Range<usize>,
+        end: usize,
+    ) -> Option<usize> {
+        #[cfg(test)]
+        self.visits.set(self.visits.get() + 1);
+        if query.end <= span.start || span.end <= query.start || self.max_end[node] < end {
+            return None;
+        }
+        if span.end - span.start == 1 {
+            return Some(span.start);
+        }
+        let middle = span.start + (span.end - span.start) / 2;
+        self.search(2 * node + 1, middle..span.end, query.clone(), end)
+            .or_else(|| self.search(2 * node, span.start..middle, query, end))
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -136,6 +293,7 @@ pub(super) struct Analysis {
     assumptions: super::assumptions::Analysis,
     witnesses: Vec<WitnessEvidence>,
     reasons: Vec<UnknownReason>,
+    spawn_only_edges: std::collections::HashSet<(usize, usize)>,
     pub edge_visits: usize,
 }
 impl Analysis {
@@ -148,6 +306,7 @@ impl Analysis {
                 .collect(),
             witnesses: Vec::new(),
             reasons: Vec::new(),
+            spawn_only_edges: super::semantic::spawn_only_edges(snapshot),
             edge_visits: 0,
         };
         let mut declared_absent = vec![RuntimeEffects::NONE; snapshot.functions.len()];
@@ -176,6 +335,7 @@ impl Analysis {
             }
         }
         for (i, f) in snapshot.functions.iter().enumerate() {
+            let boundary_masks = BoundaryMasks::new(snapshot, &index, i);
             for unresolved in &f.unresolved {
                 let slot = match unresolved.as_str() {
                     "function-flow-external-escape" => Some(7),
@@ -186,7 +346,12 @@ impl Analysis {
                     _ => None,
                 };
                 if let Some(slot) = slot {
-                    result.reason(i, RuntimeEffects::ALL.bits(), slot, f.locations.first());
+                    result.reason(
+                        i,
+                        boundary_masks.reason(unresolved),
+                        slot,
+                        f.locations.first(),
+                    );
                 }
             }
             if !bodies[i] && !f.synthetic {
@@ -199,30 +364,48 @@ impl Analysis {
             ) {
                 result.reason(i, f.runtime_effects, 0, None);
             }
-            result.call_reasons(snapshot, &index, i);
+            result.call_reasons(snapshot, &index, &boundary_masks, i);
             let ranges = super::semantic::local_ranges(&f.locations);
-            // Function-value calls whose precise flow fell back to a
-            // candidate bucket, sorted by start for one lookup per witness.
-            let mut fallbacks: Vec<_> = snapshot
-                .semantic
-                .effect_calls
-                .get(&f.id)
-                .into_iter()
-                .flatten()
-                .filter(|site| site.indirect.is_some() && !site.fallback.is_empty())
-                .collect();
-            fallbacks.sort_unstable_by_key(|site| site.location.start);
+            // Index function-value call sites for both boundary masks and
+            // fallback provenance, with one lookup per indirect witness.
+            let indirect_sites = CallSiteIndex::new(
+                snapshot
+                    .semantic
+                    .effect_calls
+                    .get(&f.id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|site| site.indirect.is_some())
+                    .collect(),
+            );
             if let Some(facts) = snapshot.semantic.witnesses.get(&f.id) {
                 for fact in facts {
                     let w = &fact.witness;
                     // A resolved pure value has no panic obligation. Keep the
                     // source-bearing indirect witness for foreign provenance,
                     // but do not turn an absent capability into uncertainty.
-                    let bits = if w.operation() == Some(&CapabilityOperation::IndirectCall) {
-                        fact.effect & f.runtime_effects
+                    let indirect_site = (w.operation() == Some(&CapabilityOperation::IndirectCall))
+                        .then(|| {
+                            w.location()
+                                .and_then(|location| indirect_sites.containing(location))
+                        })
+                        .flatten();
+                    let mut bits = if w.operation() == Some(&CapabilityOperation::IndirectCall) {
+                        let mask = if indirect_site.is_some_and(|site| site.task_site.is_some()) {
+                            !RuntimeEffects::MAY_SUSPEND.bits()
+                        } else {
+                            RuntimeEffects::ALL.bits()
+                        };
+                        fact.effect & f.runtime_effects & mask
                     } else {
                         fact.effect
                     };
+                    // A spawned builtin has a local source witness but runs
+                    // in the child. Argument waits have independent witnesses
+                    // and still contribute suspension to the calling task.
+                    if w.spawned == Some(true) {
+                        bits &= !RuntimeEffects::MAY_SUSPEND.bits();
+                    }
                     let location = w.location().cloned();
                     let reason = if w.kind == WitnessKind::ExternalBoundary
                         || w.operation() == Some(&CapabilityOperation::ExternRust)
@@ -241,9 +424,7 @@ impl Analysis {
                         let id = result.named_reason(i, bits, reason, location.as_ref(), None);
                         if reason == 0
                             && let Some(id) = id
-                            && let Some(site) = location
-                                .as_ref()
-                                .and_then(|location| containing(&fallbacks, location))
+                            && let Some(site) = indirect_site
                         {
                             result.reasons[id].fallback.clone_from(&site.fallback);
                         }
@@ -283,9 +464,9 @@ impl Analysis {
                     }
                 }
             }
-            let child_bits = index.callees[i]
-                .iter()
-                .fold(0, |bits, &j| bits | snapshot.functions[j].runtime_effects);
+            let child_bits = index.callees[i].iter().fold(0, |bits, &j| {
+                bits | (snapshot.functions[j].runtime_effects & result.edge_mask(i, j))
+            });
             for bit in 0..COUNT {
                 let mask = 1 << bit;
                 if f.runtime_effects & mask != 0
@@ -297,6 +478,7 @@ impl Analysis {
                 }
             }
         }
+        result.seed_terminal_unknowns(snapshot, &index);
         let mut queue = VecDeque::new();
         for (i, facts) in result.facts.iter().enumerate() {
             for (bit, fact) in facts.iter().enumerate() {
@@ -313,10 +495,6 @@ impl Analysis {
         // bound as uncertainty; never infer absence from missing evidence.
         for (i, f) in snapshot.functions.iter().enumerate() {
             for bit in 0..COUNT {
-                if f.unknown && result.facts[i][bit].reasons.iter().all(Option::is_none) {
-                    result.named_reason(i, 1 << bit, 1, f.locations.first(), Some(&f.name));
-                    missing.push_back((i, bit, 2));
-                }
                 if f.runtime_effects & (1 << bit) != 0
                     && result.facts[i][bit].witness.is_none()
                     && result.facts[i][bit].reasons.iter().all(Option::is_none)
@@ -331,9 +509,64 @@ impl Analysis {
         result.propagate(snapshot, &index, missing);
         result
     }
+    fn seed_terminal_unknowns(&mut self, snapshot: &Snapshot, index: &graph::Index<'_>) {
+        // The aggregate unknown flag records reachability, not a new local
+        // all-effects boundary at every caller. Seed unexplained uncertainty
+        // at terminal unknown components, then use the same masked edges.
+        // A source-less cycle stays fail-closed without tainting its spawner.
+        if snapshot.functions.iter().any(|function| function.unknown) {
+            let unknown_edges: Vec<Vec<_>> = snapshot
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(i, function)| {
+                    if function.unknown {
+                        index.callees[i]
+                            .iter()
+                            .copied()
+                            .filter(|&callee| snapshot.functions[callee].unknown)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            let components =
+                crate::semantic::effects::strongly_connected_components(&unknown_edges);
+            let mut terminal = vec![true; snapshot.functions.len()];
+            let mut explicit_source = vec![false; snapshot.functions.len()];
+            for (i, function) in snapshot.functions.iter().enumerate() {
+                explicit_source[components[i]] |= !function.unresolved.is_empty();
+                if unknown_edges[i]
+                    .iter()
+                    .any(|&callee| components[i] != components[callee])
+                {
+                    terminal[components[i]] = false;
+                }
+            }
+            for (i, function) in snapshot.functions.iter().enumerate() {
+                if function.unknown && terminal[components[i]] && !explicit_source[components[i]] {
+                    self.named_reason(
+                        i,
+                        RuntimeEffects::ALL.bits(),
+                        1,
+                        function.locations.first(),
+                        Some(&function.name),
+                    );
+                }
+            }
+        }
+    }
+
     /// Seed source-bearing call reasons before graph propagation. Candidate
     /// buckets supply bounds; only unresolved direct targets use callee errors.
-    fn call_reasons(&mut self, snapshot: &Snapshot, index: &graph::Index<'_>, i: usize) {
+    fn call_reasons(
+        &mut self,
+        snapshot: &Snapshot,
+        index: &graph::Index<'_>,
+        masks: &BoundaryMasks<'_>,
+        i: usize,
+    ) {
         let f = &snapshot.functions[i];
         if let Some(sites) = snapshot.semantic.effect_calls.get(&f.id) {
             // Prefer the genuinely incomplete call when a body also has a
@@ -349,8 +582,11 @@ impl Analysis {
                         if target.is_none_or(|target| target.unknown) != unknown {
                             continue;
                         }
-                        let bits = target
+                        let mut bits = target
                             .map_or(RuntimeEffects::ALL.bits(), |target| target.runtime_effects);
+                        if site.task_site.is_some() {
+                            bits &= !RuntimeEffects::MAY_SUSPEND.bits();
+                        }
                         if let Some(id) =
                             self.named_reason(i, bits, 0, Some(&site.location), Some(callee))
                         {
@@ -364,7 +600,7 @@ impl Analysis {
             for site in sites {
                 self.named_reason(
                     i,
-                    RuntimeEffects::ALL.bits(),
+                    masks.location(&site.location),
                     if matches!(site.operation, super::operation::Operation::IndirectCall) {
                         0
                     } else {
@@ -386,34 +622,49 @@ impl Analysis {
             .effect_calls
             .get(&f.id)
             .is_some_and(|sites| sites.iter().any(|site| site.indirect.is_some()));
-        let unresolved = f.unresolved.iter().find(|reason| {
-            !(reason.starts_with("function-flow-")
-                || named_indirect && reason.as_str() == "indirect-or-unresolved")
-        });
-        if !indirect
-            && (unresolved.is_some() || (f.synthetic && f.unknown && index.callees[i].is_empty()))
-        {
-            self.named_reason(
-                i,
-                RuntimeEffects::ALL.bits(),
-                1,
-                f.locations.first(),
-                Some(unresolved.unwrap_or(&f.name)),
-            );
+        let mut unresolved = f
+            .unresolved
+            .iter()
+            .filter(|reason| {
+                !(reason.starts_with("function-flow-")
+                    || named_indirect && reason.as_str() == "indirect-or-unresolved")
+            })
+            .peekable();
+        if !indirect {
+            if unresolved.peek().is_none()
+                && f.synthetic
+                && f.unknown
+                && index.callees[i].is_empty()
+            {
+                self.named_reason(
+                    i,
+                    RuntimeEffects::ALL.bits(),
+                    1,
+                    f.locations.first(),
+                    Some(&f.name),
+                );
+            }
+            for reason in unresolved {
+                self.named_reason(
+                    i,
+                    masks.reason(reason),
+                    1,
+                    f.locations.first(),
+                    Some(reason),
+                );
+            }
         }
-        if let Some(callee) = f
+        for callee in f
             .callees
             .iter()
-            .find(|id| !index.by_id.contains_key(id.as_str()))
+            .filter(|id| !index.by_id.contains_key(id.as_str()))
         {
-            let location = snapshot
-                .semantic
-                .effect_calls
-                .get(&f.id)
-                .and_then(|sites| sites.iter().find(|site| &site.target == callee))
-                .map(|site| &site.location)
+            let location = masks
+                .target_locations
+                .get(callee.as_str())
+                .copied()
                 .or_else(|| f.locations.first());
-            self.named_reason(i, RuntimeEffects::ALL.bits(), 1, location, Some(callee));
+            self.named_reason(i, masks.reason(callee), 1, location, Some(callee));
         }
     }
     fn propagate(
@@ -428,6 +679,9 @@ impl Analysis {
             let source = self.facts[i][bit].get(slot);
             for &caller in &index.callers[i] {
                 self.edge_visits += 1;
+                if self.edge_mask(caller, i) & (1 << bit) == 0 {
+                    continue;
+                }
                 if slot == 0
                     && matches!(
                         snapshot.functions[caller].synthetic_kind,
@@ -442,6 +696,15 @@ impl Analysis {
                     queue.push_back((caller, bit, slot));
                 }
             }
+        }
+    }
+    fn edge_mask(&self, caller: usize, callee: usize) -> u8 {
+        if self.spawn_only_edges.contains(&(caller, callee)) {
+            RuntimeEffects::ALL
+                .difference(RuntimeEffects::MAY_SUSPEND)
+                .bits()
+        } else {
+            RuntimeEffects::ALL.bits()
         }
     }
     fn reason(&mut self, function: usize, bits: u8, reason: usize, location: Option<&Location>) {
@@ -562,6 +825,55 @@ impl Analysis {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indirect_witness_lookup_scales_for_nested_and_fragmented_sites() {
+        for n in [16usize, 64, 256, 1024] {
+            for nested in [false, true] {
+                let sites: Vec<_> = (0..n)
+                    .map(|i| semantic::EffectCall {
+                        target: format!("f{i}"),
+                        indirect: Some("callback".into()),
+                        fallback: vec![],
+                        location: Location {
+                            display: None,
+                            path: "calls.wi".into(),
+                            start: i,
+                            end: if nested { 2 * n - i } else { i + 1 },
+                        },
+                        task_site: None,
+                    })
+                    .collect();
+                let index = CallSiteIndex::new(sites.iter().collect());
+                assert!(index.max_end.len() <= 4 * n);
+                for start in 0..n {
+                    let location = Location {
+                        display: None,
+                        path: "calls.wi".into(),
+                        start,
+                        end: if nested { 2 * n } else { n + 1 },
+                    };
+                    let found = index.containing(&location);
+                    assert_eq!(
+                        found.map(|site| site.target.as_str()),
+                        nested.then_some("f0")
+                    );
+                    assert!(
+                        index.visits.get() <= 8 * (n.ilog2() as usize + 1),
+                        "n={n} nested={nested} visits={}",
+                        index.visits.get()
+                    );
+                }
+                let foreign = Location {
+                    display: None,
+                    path: "foreign.wi".into(),
+                    start: 0,
+                    end: 1,
+                };
+                assert!(index.containing(&foreign).is_none());
+            }
+        }
+    }
+
     fn fixture(n: usize) -> Snapshot {
         let mut semantic = SemanticFacts::default();
         let functions = (0..n)
@@ -622,6 +934,312 @@ mod tests {
     fn link(s: &mut Snapshot, caller: usize, callee: usize) {
         let id = s.functions[callee].id.clone();
         s.functions[caller].callees.push(id);
+    }
+    fn call_site(s: &mut Snapshot, caller: usize, callee: usize, spawned: bool) {
+        let location = s.functions[caller].locations[0].clone();
+        s.semantic
+            .effect_calls
+            .entry(format!("f{caller}"))
+            .or_default()
+            .push(semantic::EffectCall {
+                target: format!("f{callee}"),
+                indirect: None,
+                fallback: vec![],
+                task_site: spawned.then(|| location.clone()),
+                location,
+            });
+    }
+    #[test]
+    fn spawn_edges_mask_suspension_evidence_and_preserve_other_effects() {
+        let mut s = fixture(3);
+        link(&mut s, 0, 1);
+        link(&mut s, 1, 2);
+        call_site(&mut s, 0, 1, true);
+        call_site(&mut s, 1, 2, false);
+        witness(
+            &mut s,
+            2,
+            RuntimeEffects::MAY_SUSPEND.bits(),
+            "runtime-capability",
+            "yield",
+        );
+        witness(
+            &mut s,
+            2,
+            RuntimeEffects::MAY_ALLOCATE.bits(),
+            "runtime-capability",
+            "array-allocation",
+        );
+        let states = Analysis::new(&s);
+        let state = |function, effect| {
+            states
+                .typed_output(function)
+                .into_iter()
+                .find(|s| s.effect == effect)
+                .unwrap()
+                .state
+        };
+        assert_eq!(state(0, RuntimeEffects::MAY_SUSPEND.bits()), State::None);
+        assert_eq!(state(1, RuntimeEffects::MAY_SUSPEND.bits()), State::May);
+        assert_eq!(state(0, RuntimeEffects::MAY_ALLOCATE.bits()), State::May);
+    }
+    #[test]
+    fn ordinary_mixed_edge_preserves_suspension_in_both_source_orders() {
+        for modes in [[true, false], [false, true]] {
+            let mut s = fixture(2);
+            link(&mut s, 0, 1);
+            for spawned in modes {
+                call_site(&mut s, 0, 1, spawned);
+            }
+            witness(
+                &mut s,
+                1,
+                RuntimeEffects::MAY_SUSPEND.bits(),
+                "runtime-capability",
+                "yield",
+            );
+            let state = Analysis::new(&s)
+                .typed_output(0)
+                .into_iter()
+                .find(|s| s.effect == RuntimeEffects::MAY_SUSPEND.bits())
+                .unwrap();
+            assert_eq!(state.state, State::May);
+            assert!(state.witness.is_some());
+        }
+    }
+    #[test]
+    fn spawned_builtin_witness_masks_only_child_suspension() {
+        for operation in ["await", "channel-recv"] {
+            let mut s = fixture(1);
+            witness(
+                &mut s,
+                0,
+                RuntimeEffects::MAY_SUSPEND
+                    .union(RuntimeEffects::MAY_ALLOCATE)
+                    .bits(),
+                "runtime-capability",
+                operation,
+            );
+            s.semantic.witnesses.get_mut("f0").unwrap()[0]
+                .witness
+                .spawned = Some(true);
+            s.functions[0].runtime_effects &= !RuntimeEffects::MAY_SUSPEND.bits();
+            for ordinary in [false, true] {
+                if ordinary {
+                    witness(
+                        &mut s,
+                        0,
+                        RuntimeEffects::MAY_SUSPEND.bits(),
+                        "runtime-capability",
+                        "await",
+                    );
+                }
+                let states = Analysis::new(&s).typed_output(0);
+                let suspended = states
+                    .iter()
+                    .find(|s| s.effect == RuntimeEffects::MAY_SUSPEND.bits())
+                    .unwrap();
+                assert_eq!(
+                    suspended.state,
+                    if ordinary { State::May } else { State::None }
+                );
+                assert_eq!(suspended.witness.is_some(), ordinary);
+                assert!(suspended.unknown_reasons.is_empty());
+                let allocated = states
+                    .iter()
+                    .find(|s| s.effect == RuntimeEffects::MAY_ALLOCATE.bits())
+                    .unwrap();
+                assert_eq!(allocated.state, State::May);
+            }
+        }
+    }
+    #[test]
+    fn spawned_indirect_unknown_does_not_seed_parent_suspension() {
+        let mut s = fixture(2);
+        link(&mut s, 0, 1);
+        call_site(&mut s, 0, 1, true);
+        s.semantic.effect_calls.get_mut("f0").unwrap()[0].indirect = Some("callback".into());
+        s.functions[1].runtime_effects = RuntimeEffects::ALL.bits();
+        s.functions[1].unknown = true;
+        let states = Analysis::new(&s).typed_output(0);
+        let suspended = states
+            .iter()
+            .find(|s| s.effect == RuntimeEffects::MAY_SUSPEND.bits())
+            .unwrap();
+        assert_eq!(suspended.state, State::None);
+        let allocated = states
+            .iter()
+            .find(|s| s.effect == RuntimeEffects::MAY_ALLOCATE.bits())
+            .unwrap();
+        assert_eq!(allocated.state, State::Unknown);
+    }
+    #[test]
+    fn spawned_indirect_witness_does_not_taint_an_ordinary_wait() {
+        let mut s = fixture(2);
+        link(&mut s, 0, 1);
+        call_site(&mut s, 0, 1, true);
+        s.semantic.effect_calls.get_mut("f0").unwrap()[0].indirect = Some("callback".into());
+        s.functions[1].runtime_effects = RuntimeEffects::ALL.bits();
+        witness(
+            &mut s,
+            0,
+            RuntimeEffects::MAY_SUSPEND.bits(),
+            "runtime-capability",
+            "indirect-call",
+        );
+        witness(
+            &mut s,
+            0,
+            RuntimeEffects::MAY_SUSPEND.bits(),
+            "runtime-capability",
+            "yield",
+        );
+        let suspended = Analysis::new(&s)
+            .typed_output(0)
+            .into_iter()
+            .find(|s| s.effect == RuntimeEffects::MAY_SUSPEND.bits())
+            .unwrap();
+        assert_eq!(suspended.state, State::May);
+        assert!(suspended.unknown_reasons.is_empty());
+    }
+    #[test]
+    fn inherited_unknown_flag_keeps_spawn_boundary_mask() {
+        let mut s = fixture(3);
+        link(&mut s, 0, 1);
+        link(&mut s, 1, 2);
+        call_site(&mut s, 0, 1, true);
+        call_site(&mut s, 1, 2, false);
+        for function in &mut s.functions {
+            function.unknown = true;
+            function.runtime_effects = RuntimeEffects::ALL.bits();
+        }
+        s.functions[0].runtime_effects &= !RuntimeEffects::MAY_SUSPEND.bits();
+        let analysis = Analysis::new(&s);
+        let root = analysis.typed_output(0);
+        assert_eq!(
+            root.iter()
+                .find(|state| state.effect == RuntimeEffects::MAY_SUSPEND.bits())
+                .unwrap()
+                .state,
+            State::None
+        );
+        assert!(
+            root.iter()
+                .filter(|state| state.effect != RuntimeEffects::MAY_SUSPEND.bits())
+                .all(|state| state.state == State::Unknown)
+        );
+        assert!(
+            analysis
+                .typed_output(1)
+                .iter()
+                .all(|state| state.state == State::Unknown)
+        );
+    }
+    #[test]
+    fn unknown_cycle_without_source_provenance_stays_fail_closed() {
+        let mut s = fixture(3);
+        link(&mut s, 0, 1);
+        link(&mut s, 1, 2);
+        link(&mut s, 2, 1);
+        call_site(&mut s, 0, 1, true);
+        for function in &mut s.functions {
+            function.unknown = true;
+        }
+        let analysis = Analysis::new(&s);
+        for function in 1..3 {
+            assert!(
+                analysis
+                    .typed_output(function)
+                    .iter()
+                    .all(|state| state.state == State::Unknown)
+            );
+        }
+        assert_eq!(
+            analysis
+                .typed_output(0)
+                .into_iter()
+                .find(|state| state.effect == RuntimeEffects::MAY_SUSPEND.bits())
+                .unwrap()
+                .state,
+            State::None
+        );
+    }
+    #[test]
+    fn unresolved_spawn_sites_mask_only_their_own_unknown_effects() {
+        for ordinary in [false, true] {
+            let mut s = fixture(1);
+            s.functions[0].unknown = true;
+            s.functions[0].runtime_effects = RuntimeEffects::ALL
+                .difference(RuntimeEffects::MAY_SUSPEND)
+                .bits();
+            for (target, spawned) in [("missing_spawned", true), ("missing_other", !ordinary)] {
+                let location = s.functions[0].locations[0].clone();
+                s.functions[0].unresolved.push(target.into());
+                s.semantic
+                    .unresolved_calls
+                    .entry("f0".into())
+                    .or_default()
+                    .push(semantic::UnresolvedCall {
+                        operation: target.into(),
+                        target: Some(target.into()),
+                        task_site: spawned.then(|| location.clone()),
+                        location,
+                    });
+            }
+            let states = Analysis::new(&s).typed_output(0);
+            assert_eq!(
+                states
+                    .iter()
+                    .find(|state| state.effect == RuntimeEffects::MAY_SUSPEND.bits())
+                    .unwrap()
+                    .state,
+                if ordinary {
+                    State::Unknown
+                } else {
+                    State::None
+                }
+            );
+            assert!(
+                states
+                    .iter()
+                    .filter(|state| state.effect != RuntimeEffects::MAY_SUSPEND.bits())
+                    .all(|state| state.state == State::Unknown)
+            );
+        }
+    }
+    #[test]
+    fn spawned_function_flow_fallback_does_not_reseed_suspension() {
+        let mut s = fixture(2);
+        link(&mut s, 0, 1);
+        call_site(&mut s, 0, 1, true);
+        let reason = "function-flow-unknown-storage";
+        let site = &mut s.semantic.effect_calls.get_mut("f0").unwrap()[0];
+        site.indirect = Some("callback".into());
+        site.fallback.push(reason.into());
+        s.functions[0].unresolved.push(reason.into());
+        for function in &mut s.functions {
+            function.unknown = true;
+            function.runtime_effects = RuntimeEffects::ALL.bits();
+        }
+        s.functions[0].runtime_effects &= !RuntimeEffects::MAY_SUSPEND.bits();
+        let states = Analysis::new(&s).typed_output(0);
+        assert_eq!(
+            states
+                .iter()
+                .find(|state| state.effect == RuntimeEffects::MAY_SUSPEND.bits())
+                .unwrap()
+                .state,
+            State::None
+        );
+        assert!(
+            states
+                .iter()
+                .find(|state| state.effect == RuntimeEffects::MAY_ALLOCATE.bits())
+                .unwrap()
+                .unknown_reasons
+                .iter()
+                .any(|reason| reason.code == UnknownReasonCode::FunctionFlowUnknownStorage)
+        );
     }
     fn output(s: &Snapshot, i: usize) -> Value {
         Analysis::new(s).output(i)
@@ -690,6 +1308,8 @@ mod tests {
             "f0".into(),
             vec![semantic::UnresolvedCall {
                 operation: "callee".into(),
+                target: None,
+                task_site: None,
                 location: Location {
                     display: None,
                     path: "test.wi".into(),
@@ -973,6 +1593,8 @@ mod tests {
                 (0..n)
                     .map(|i| semantic::UnresolvedCall {
                         operation: "receiver.work".into(),
+                        target: None,
+                        task_site: None,
                         location: Location {
                             display: None,
                             path: "test.wi".into(),

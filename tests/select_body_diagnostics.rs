@@ -12,7 +12,7 @@ fn select_non_block_bodies_explain_required_syntax() {
         "ch.send(1)",
         "sleep(10)",
         "default",
-        "let v = await task",
+        "let v = task.join()",
     ] {
         for body in [
             "println(v)",
@@ -21,7 +21,7 @@ fn select_non_block_bodies_explain_required_syntax() {
             "return",
             "x = v",
         ] {
-            let source = format!("async fn main() {{ select {{ {arm} => {body}, }} }}");
+            let source = format!("fn main() {{ select {{ {arm} => {body}, }} }}");
             let (_, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
             let diagnostic = errors.first().expect("non-block body must fail");
             assert_eq!(diagnostic.code, ErrorCode::E0102, "{source}");
@@ -48,7 +48,7 @@ fn select_non_block_bodies_explain_required_syntax() {
                 "{source}: {errors:?}"
             );
 
-            let fixed = format!("async fn main() {{ select {{ {arm} => {{ {body}; }} }} }}");
+            let fixed = format!("fn main() {{ select {{ {arm} => {{ {body}; }} }} }}");
             let (_, errors) = Parser::new(Lexer::new(&fixed).tokenize().unwrap()).parse();
             assert!(errors.is_empty(), "{fixed}: {errors:?}");
         }
@@ -59,11 +59,11 @@ fn select_non_block_bodies_explain_required_syntax() {
 fn select_block_diagnostic_preserves_neighboring_errors() {
     for (source, expected) in [
         (
-            "async fn main() { select { default println(1) } }",
+            "fn main() { select { default println(1) } }",
             "unexpected token",
         ),
         (
-            "async fn main() { select { default => {",
+            "fn main() { select { default => {",
             "expected `}` to close block",
         ),
         ("fn while() {}", "reserved keyword"),
@@ -84,7 +84,7 @@ fn select_block_diagnostic_preserves_neighboring_errors() {
 #[test]
 fn select_block_diagnostic_handles_missing_and_later_bodies() {
     for tail in ["", "}", ",", ";", "// body follows\n println(1)"] {
-        let source = format!("async fn main() {{ select {{ default => {tail}");
+        let source = format!("fn main() {{ select {{ default => {tail}");
         let (_, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
         assert!(
             errors
@@ -97,8 +97,7 @@ fn select_block_diagnostic_handles_missing_and_later_bodies() {
     for count in [1, 16, 64, 256] {
         let prefix = "sleep(1) => {} ".repeat(count);
         let tail = "+ 1".repeat(count);
-        let source =
-            format!("async fn main() {{ select {{ {prefix}default => consume(0 {tail}); }} }}");
+        let source = format!("fn main() {{ select {{ {prefix}default => consume(0 {tail}); }} }}");
         let (_, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
         assert_eq!(errors.len(), 1, "count={count}: {errors:?}");
         assert_eq!(errors[0].message, "select arm body must be a block");

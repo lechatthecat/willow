@@ -113,12 +113,12 @@ fn enum_reduction_depth_sync_and_async_same_eight_mib_stack() {
     let plain_depth = if cfg!(windows) { 250000 } else { 500000 };
     // Checked arithmetic keeps every recursive frame for its fault, so the
     // frame-saving rewrites apply only with overflow checks off.
-    for entry in ["fn", "async fn"] {
+    for entry in ["", "yield();"] {
         let source = format!(
             r#"
 import std::collections::Array;
 {DECLARATIONS}
-{entry} main(args: Array<String>) {{
+fn main(args: Array<String>) {{ {entry}
     let n = args.len() == 0 ? 0 : 500000;
     let mut c = Chain::End;
     for i in 0..n {{ c = Chain::Link(1, c); }}
@@ -183,7 +183,7 @@ fn main() {{
     // A task-stack poll can collect or migrate while the next managed
     // parameter is live. Use explicit scheduler stress and a one-step budget.
     let (path, binary) = compile_fixture(
-        &source.replace("fn main()", "async fn main()"),
+        &source.replace("fn main() {", "fn main() { yield();"),
         UNCHECKED_RELEASE,
     );
     let output = run_fixture(
@@ -274,16 +274,16 @@ fn run(ready: Channel<i64>) {
     ready.send(1);
     println(forever(Chain::Link(1, Chain::End)));
 }
-async fn worker(ready: Channel<i64>) {
+fn worker(ready: Channel<i64>) {
     defer println("async cleanup");
     run(ready);
 }
-async fn main() {
+fn main() {
     let ready = Channel<i64>::new();
     let task = spawn worker(ready);
     ready.recv();
     task.cancel();
-    await task.result();
+    task.join_result();
     gc_minor_collect();
     println("done");
 }

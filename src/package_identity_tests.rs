@@ -113,18 +113,18 @@ fn package_identity_helper_effects_follow_module_and_item_aliases() {
         for (imports, call) in [
             (
                 format!("import {package}::util as jobs;"),
-                "jobs::heavy();".to_string(),
+                "(spawn jobs::heavy()).join();".to_string(),
             ),
             (
                 format!("import {package}::util::heavy as run;"),
-                "run();".to_string(),
+                "(spawn run()).join();".to_string(),
             ),
             (
                 format!("import {package}::util::Work as Job;"),
-                "let w: Job = new Job(); w.heavy();".to_string(),
+                "let w: Job = new Job(); (spawn w.heavy()).join();".to_string(),
             ),
         ] {
-            let source = format!("{imports} async fn main() {{ {call} }}");
+            let source = format!("{imports} fn main() {{ {call} }}");
             fixture.file("src/main.wi", &source);
             let root = fixture.0.join("src");
             let mut inputs =

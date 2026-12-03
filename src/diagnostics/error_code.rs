@@ -114,10 +114,9 @@ error_codes! {
     E0809, // async fn return type must be the awaited value, not a task handle
     E0810,
     E0811, // looping synchronous helper is not preemptible in task context
-    E0812, // `Task.join()` has been removed — use `await task`
-    E0813, // `Task.try_join()` has been removed — use `await`
-    E0814, // async call neither started with `spawn` nor directly awaited
-    E0815, // `spawn` applied to something other than an async call
+    E0816, // removed `async` syntax (function modifier or call-site prefix)
+    E0817, // removed `await` syntax
+    E0818, // `spawn` applied to something other than a call
     W0801, // async frame exceeds the large-frame warning threshold
     W0802, // discarded task/future expression statement
     W0803, // spawned task bound to a local that is never used
@@ -245,7 +244,7 @@ error_codes! {
     E2601, // malformed `lock` statement (e.g. a `mut` binding on `lock read`)
     E2602, // `lock` target is not the lock type the statement's mode requires
     E2603, // reserved: `lock` is allowed in every function since tasks park
-    E2604, // cannot suspend (`await`/`select`) while holding a Willow lock
+    E2604, // cannot suspend (waiting call/select) while holding a Willow lock
     E2607, // statically certain permanent channel/Task wait
     E2605, // cyclic lock order, same-lock reacquisition, or nesting of unknown identity
     E2610, // declared effect contract violated

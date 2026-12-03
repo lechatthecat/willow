@@ -145,7 +145,7 @@ import std::collections::Array;
 class Store {
     pub static mut values: Array<i64> = [];
 }
-async fn grow() {
+fn grow() {
     let mut k: i64 = 0;
     while k < 100 {
         Store::values.push(0);
@@ -160,12 +160,12 @@ fn fill() -> i64 {
     }
     return i;
 }
-async fn main() {
+fn main() {
     let mut k: i64 = 0;
     while k < 1000 { Store::values.push(0); k = k + 1; }
     let task = spawn grow();
     let n = fill();
-    await task;
+    task.join();
     let mut sum: i64 = 0;
     k = 0;
     while k < Store::values.len() { sum = sum + Store::values[k]; k = k + 1; }
@@ -205,13 +205,13 @@ fn spin(ready: Channel<i64>) -> i64 {
     }
     return xs[0];
 }
-async fn worker(ready: Channel<i64>) { spin(ready); }
-async fn main() {
+fn worker(ready: Channel<i64>) { spin(ready); }
+fn main() {
     let ready = Channel<i64>::new();
     let task = spawn worker(ready);
     ready.recv();
     task.cancel();
-    await task.result();
+    task.join_result();
     println("done");
 }
 "#,

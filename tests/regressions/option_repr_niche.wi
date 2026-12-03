@@ -20,12 +20,12 @@ fn length(value: Option<String>) -> Option<i64> {
     return Some(4);
 }
 
-async fn delayed() -> Option<String> {
-    await sleep(1);
+fn delayed() -> Option<String> {
+    sleep(1);
     return Some("async");
 }
 
-async fn main() {
+fn main() {
     println(describe(Some("text")));
     println(describe(None));
 
@@ -48,5 +48,5 @@ async fn main() {
     println(names.get(2).is_none());
 
     // Async-frame storage is still one pointer-sized word.
-    println((await delayed()).unwrap());
+    println((delayed()).unwrap());
 }

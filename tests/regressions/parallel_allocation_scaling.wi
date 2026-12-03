@@ -19,11 +19,11 @@ fn allocate(count: i64) -> i64 {
     return sum;
 }
 
-async fn worker(count: i64) -> i64 {
+fn worker(count: i64) -> i64 {
     return allocate(count);
 }
 
-async fn main() {
+fn main() {
     let count = i64::parse(env::arg(0).unwrap_or("2")).unwrap();
     let iterations = i64::parse(env::arg(1).unwrap_or("10000")).unwrap();
     let tasks: Array<Task<i64>> = [];
@@ -35,7 +35,7 @@ async fn main() {
     }
     let mut sum = 0;
     for task in tasks {
-        sum += await task;
+        sum += task.join();
     }
     if env::arg(1).is_some() {
         println("tasks=" + count.to_string() + " ns=" + (time::now_ns() - start).to_string()

@@ -12,11 +12,9 @@ pub(super) struct FlatClassCall<'a> {
     pub args: &'a [Value],
     pub ret_ty: &'a Type,
     pub span: crate::diagnostics::Span,
-    /// `await` without `spawn`: `ret_ty` is the task output. A declared-async
-    /// slot (`is_async`) enters its target's synchronous body; any other
-    /// target's returned task is joined.
-    pub direct: bool,
-    pub is_async: bool,
+    /// A frame-producing call enters initialization in the continuation plan,
+    /// or publication for an explicit spawn.
+    pub frame_entry: bool,
 }
 
 impl<'a, 'b> FuncGen<'a, 'b> {
@@ -83,8 +81,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             args,
             ret_ty,
             span,
-            direct,
-            is_async,
+            frame_entry,
         } = call;
         let self_ptr = receiver;
         // `super.method()` names its implementation statically: a direct call
@@ -124,10 +121,20 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         };
         // Descriptor and vtable slots are immutable. Resolve them without an
         // intervening allocation after the prepared arguments are available.
-        let fnptr = virtual_slot.map(|slot| self.emit_vtable_slot_load(self_ptr, slot));
-        let direct_ptr = virtual_slot
-            .filter(|_| direct && is_async)
-            .map(|slot| self.emit_class_direct_slot_load(self_ptr, slot));
+        let entry = self.callable_entry(frame_entry);
+        let fnptr = virtual_slot.map(|slot| {
+            let pointer = reference_type(self.module.target_config());
+            let descriptor = self
+                .builder
+                .ins()
+                .load(pointer, MemFlagsData::new(), self_ptr, 0);
+            let offset =
+                willow_abi::dispatch_layout::class_slot_offset(slot as u32, pointer.bytes())
+                    + entry * pointer.bytes();
+            self.builder
+                .ins()
+                .load(pointer, MemFlagsData::new(), descriptor, offset as i32)
+        });
         let params = self.method_param_types(mangled);
         let modes = self.func_param_modes.get(mangled).cloned();
         let has_reference_args = modes.as_ref().is_some_and(|modes| {
@@ -143,114 +150,49 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let arg_vals = args.to_vec();
         let mut call_args = vec![self_ptr];
         call_args.extend(arg_vals);
-        // `pending` is a task still to join: always for a direct await of a
-        // non-async target, null-checked when the descriptor chose the path.
-        let mut pending = None;
         let call = match fnptr {
             None => {
-                let fid = self.func_ids[mangled];
-                let body = (direct && is_async)
-                    .then(|| self.task_body_of(fid))
-                    .flatten();
-                if direct && body.is_none() {
-                    pending = Some(false);
+                let native = self.func_ids[mangled];
+                let may_embed = super_class.is_some()
+                    || class_name_for_object_type(receiver_ty).is_some_and(|class| {
+                        self.classes
+                            .slots(&class.to_string())
+                            .is_none_or(|slots| slots.slot_of(method).is_none())
+                    });
+                let nested = may_embed.then(|| self.nested_initializer(native)).flatten();
+                let fid = nested.unwrap_or_else(|| self.callable_func(native, entry));
+                if nested.is_some() {
+                    call_args.push(self.suspension.async_frame.expect("nested method frame"));
                 }
-                let fref = self
-                    .module
-                    .declare_func_in_func(body.unwrap_or(fid), self.builder.func);
-                Some(self.builder.ins().call(fref, &call_args))
+                let fref = self.module.declare_func_in_func(fid, self.builder.func);
+                self.builder.ins().call(fref, &call_args)
             }
             Some(fnptr) => {
-                // Every implementation in the hierarchy shares one signature —
-                // an `override` may not change it — so the resolved method's
-                // ABI describes them all, `&`/`&mut` slots included: those take
-                // the pointer ABI their declaration gave them.
-                let ret_type = self
-                    .func_return_types
-                    .get(mangled)
-                    .cloned()
-                    .unwrap_or(Type::Void);
                 let mut sig = self.module.make_signature();
-                sig.params
-                    .push(AbiParam::new(reference_type(self.module.target_config())));
-                let ptr_ty = reference_type(self.module.target_config());
+                let pointer = reference_type(self.module.target_config());
+                sig.params.push(AbiParam::new(pointer));
                 for (idx, pt) in params.iter().flat_map(|p| p.iter()).enumerate() {
                     let abi = match modes.as_ref().and_then(|all| all.get(idx)) {
-                        Some(ParamMode::Reference { .. }) => ptr_ty,
+                        Some(ParamMode::Reference { .. }) => pointer,
                         _ => self.clif_type(pt),
                     };
                     sig.params.push(AbiParam::new(abi));
                 }
-                if ret_type != Type::Void {
-                    sig.returns.push(AbiParam::new(self.clif_type(&ret_type)));
+                if frame_entry {
+                    sig.returns.push(AbiParam::new(pointer));
+                } else if *ret_ty != Type::Void {
+                    sig.returns.push(AbiParam::new(self.clif_type(ret_ty)));
                 }
-                if let Some(direct_ptr) = direct_ptr {
-                    let output = (*ret_ty != Type::Void).then(|| self.clif_type(ret_ty));
-                    let mut body_sig = sig.clone();
-                    body_sig.returns = output.into_iter().map(AbiParam::new).collect();
-                    let start_ref = self.builder.import_signature(sig);
-                    let body_ref = self.builder.import_signature(body_sig);
-                    let body_block = self.builder.create_block();
-                    let start_block = self.builder.create_block();
-                    let merge = self.builder.create_block();
-                    if let Some(output) = output {
-                        self.builder.append_block_param(merge, output);
-                    }
-                    self.builder.append_block_param(merge, ptr_ty);
-                    self.builder
-                        .ins()
-                        .brif(direct_ptr, body_block, &[], start_block, &[]);
-                    self.builder.switch_to_block(body_block);
-                    self.builder.seal_block(body_block);
-                    let call = self
-                        .builder
-                        .ins()
-                        .call_indirect(body_ref, direct_ptr, &call_args);
-                    let mut values: Vec<_> = self.builder.inst_results(call).to_vec();
-                    values.push(self.builder.ins().iconst(ptr_ty, 0));
-                    let values: Vec<_> = values.into_iter().map(Into::into).collect();
-                    self.builder.ins().jump(merge, &values);
-                    // A synchronous Task-returning override: start, then join.
-                    self.builder.switch_to_block(start_block);
-                    self.builder.seal_block(start_block);
-                    let call = self
-                        .builder
-                        .ins()
-                        .call_indirect(start_ref, fnptr, &call_args);
-                    let task = self.builder.inst_results(call)[0];
-                    let mut values = Vec::new();
-                    if let Some(output) = output {
-                        values.push(self.emit_zero(output).into());
-                    }
-                    values.push(task.into());
-                    self.builder.ins().jump(merge, &values);
-                    self.builder.switch_to_block(merge);
-                    self.builder.seal_block(merge);
-                    pending = Some(true);
-                    None
-                } else {
-                    if direct {
-                        pending = Some(false);
-                    }
-                    let sig_ref = self.builder.import_signature(sig);
-                    Some(self.builder.ins().call_indirect(sig_ref, fnptr, &call_args))
-                }
+                let sig = self.builder.import_signature(sig);
+                self.builder.ins().call_indirect(sig, fnptr, &call_args)
             }
         };
-        let call_values = match call {
-            Some(call) => self.builder.inst_results(call).to_vec(),
-            None => {
-                let merge = self.builder.current_block().expect("dispatch merge block");
-                self.builder.block_params(merge).to_vec()
-            }
-        };
-        let result = call_values.first().copied().unwrap_or_else(|| {
-            self.builder.ins().iconst(
-                self.classes
-                    .clif_type(reference_type(self.module.target_config()), ret_ty),
-                0,
-            )
-        });
+        let result = self
+            .builder
+            .inst_results(call)
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.builder.ins().iconst(types::I8, 0));
         if has_reference_args {
             self.emit_flat_reference_call_end();
         }
@@ -260,35 +202,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.emit_pop_roots_n(arg_roots + receiver_roots);
         self.roots.gc_root_count -= arg_roots + receiver_roots;
         self.emit_post_willow_call_panic_check(panic_depth);
-        match pending {
-            None => result,
-            Some(false) => self.emit_task_join(result, ret_ty, false),
-            Some(true) => {
-                let task = *call_values.last().expect("dispatch merge task");
-                let value = (*ret_ty != Type::Void).then_some(result);
-                self.emit_join_if_started(task, value, ret_ty)
-            }
-        }
-    }
-
-    /// Join `task` when the dispatch started one; otherwise keep `value`, the
-    /// synchronous body's result.
-    fn emit_join_if_started(&mut self, task: Value, value: Option<Value>, ret_ty: &Type) -> Value {
-        let join_block = self.builder.create_block();
-        let done = self.builder.create_block();
-        let value_ty = value.map_or(types::I8, |value| self.builder.func.dfg.value_type(value));
-        self.builder.append_block_param(done, value_ty);
-        let ready = value.unwrap_or_else(|| self.builder.ins().iconst(types::I8, 0));
-        self.builder
-            .ins()
-            .brif(task, join_block, &[], done, &[ready.into()]);
-        self.builder.switch_to_block(join_block);
-        self.builder.seal_block(join_block);
-        let joined = self.emit_task_join(task, ret_ty, false);
-        self.builder.ins().jump(done, &[joined.into()]);
-        self.builder.switch_to_block(done);
-        self.builder.seal_block(done);
-        self.builder.block_params(done)[0]
+        result
     }
 
     /// `iface.method(args)` on an interface-typed receiver: an indirect call
@@ -310,8 +224,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         method: &str,
         args: &[Value],
         span: crate::diagnostics::Span,
-        receiver_prepared: bool,
-        frame_prepared: bool,
+        (receiver_prepared, frame_prepared): (bool, bool),
+        frame_entry: bool,
     ) -> cranelift_codegen::ir::Value {
         let iface_name = match receiver_ty {
             Type::Named(name) | Type::Generic(name, _) => *name,
@@ -346,8 +260,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .iter()
             .map(|p| p.mode.clone())
             .collect();
-        let ret_type =
-            crate::semantic::symbols::substitute_type(&sig_info.return_type, &substitutions);
+        let ret_type = if frame_entry {
+            Type::I64
+        } else {
+            crate::semantic::symbols::substitute_type(&sig_info.return_type, &substitutions)
+        };
 
         let (obj, vtable) = self.builder.ins().isplit(receiver);
         if !receiver_prepared {
@@ -418,7 +335,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // Promote a small polymorphic set without multiplying argument evaluation,
         // roots, panic handling or cleanup. Each guard compares the actual slot
         // address; unknown slots and ABI mismatches always retain the fallback.
-        let direct_targets = if self.diagnostics.build_mode == BuildMode::Release {
+        let direct_targets = if !frame_entry && self.diagnostics.build_mode == BuildMode::Release {
             slots.direct_targets
         } else {
             [None; 4]
@@ -447,12 +364,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 .collect::<Vec<_>>();
             self.builder.ins().jump(merge, &values);
         } else {
+            let entry = self.callable_entry(frame_entry);
             let fnptr = self.builder.ins().load(
                 reference_type(self.module.target_config()),
                 MemFlagsData::new(),
                 vtable,
-                willow_abi::dispatch_layout::table_slot_offset(
+                willow_abi::dispatch_layout::method_entry_offset(
                     slot as u32,
+                    entry,
                     reference_type(self.module.target_config()).bytes(),
                 ) as i32,
             );

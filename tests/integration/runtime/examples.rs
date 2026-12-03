@@ -15,6 +15,8 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         ("example/channel_wait_protocol.wi", "42\ntrue\n"),
         ("example/concurrency_core.wi", "42\n"),
+        ("example/continuation_calls.wi", "12\n42\n"),
+        ("example/continuation_combinators.wi", "42\n42\n42\n"),
         ("example/select_sync_handoff.wi", "42\n"),
         ("example/semantic_default_effects.wi", "true\ntrue\nfalse\n"),
         ("example/shareable_captures.wi", "20\n20\n14\n17\n"),

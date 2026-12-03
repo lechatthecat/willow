@@ -8,10 +8,9 @@
 //! stores into it:
 //!
 //! * a slot is shareable unless some store may put a task-local value into
-//!   it. Named functions, `await`ed async results, async parameters and
+//!   it. Named functions, joined explicit-spawn results, proven function results and
 //!   lambdas whose every capture is an immutable scalar, `String` or
-//!   shareable function value are shareable; other values (calls returning a
-//!   function, task-local parameters, lambdas capturing mutable or unknown
+//!   shareable function value are shareable; other values (unknown calls, task-local parameters, lambdas capturing mutable or unknown
 //!   state, array elements, ...) are task-local. Values copied from another
 //!   slot (`c.f`, a constructor parameter) inherit that slot's kind;
 //! * a class that implements `Send`/`Sync`, an interface extending one of
@@ -44,10 +43,10 @@ pub(crate) struct StoreContext<'a> {
     /// The class of a method, constructor or field initializer.
     pub(crate) class: Option<&'a str>,
     pub(crate) constructor: bool,
-    /// Async signatures carry shareable function parameters.
-    pub(crate) is_async: bool,
     /// An instance-field initializer stores into this field.
     pub(crate) field: Option<Span>,
+    /// The declared callable result of this body, excluding nested lambdas.
+    pub(crate) result: Option<Span>,
 }
 
 /// The slot (or slots) a store writes.
@@ -60,6 +59,7 @@ pub(crate) enum StoreTarget {
     },
     /// An instance-field initializer.
     Declared(Span),
+    Result(Span),
     /// `new class(…)` argument `index` of `arity`.
     New {
         class: String,
@@ -74,7 +74,10 @@ pub(crate) enum StoreTarget {
     },
     /// Payload `index` of a call that may name an enum variant (`V(…)` or
     /// `E::V(…)`), unless a function declaration shadows its spelling.
-    Variant { name: String, index: usize },
+    Variant {
+        name: String,
+        index: usize,
+    },
 }
 
 /// A stored value that is not known to be shareable.
@@ -83,6 +86,11 @@ pub(crate) enum StoredValue {
     TaskLocal,
     /// A free name: shareable iff it resolves to a top-level function.
     Function(String),
+    /// A resolved function or final method result; unknown dispatch fails closed.
+    CallResult {
+        class: Option<String>,
+        name: String,
+    },
     /// A field read: the field's slot kind.
     Field {
         class: Option<String>,
@@ -108,6 +116,8 @@ struct Binding {
     values: Vec<StoredValue>,
     /// Capturing it keeps a lambda shareable.
     capture_ok: bool,
+    /// Immutable provenance from an explicit spawn, not a method-name guess.
+    task: bool,
     class: Option<String>,
     /// Lambda nesting depth of the binding.
     depth: usize,
@@ -118,6 +128,7 @@ impl Binding {
         Self {
             values: vec![StoredValue::TaskLocal],
             capture_ok: false,
+            task: false,
             class: None,
             depth,
         }
@@ -154,6 +165,7 @@ struct PendingLet<'a> {
     init: &'a Expr,
     values: Vec<StoredValue>,
     literal_ok: bool,
+    task: bool,
     class: Option<String>,
 }
 
@@ -200,8 +212,6 @@ impl<'a> BodyRef<'a> {
             let callable = is_callable(&param.ty);
             let (values, capture_ok) = if !callable {
                 (Vec::new(), is_scalar(&param.ty))
-            } else if context.is_async {
-                (Vec::new(), true)
             } else if context.constructor {
                 (vec![StoredValue::Param(param.span)], false)
             } else {
@@ -213,6 +223,7 @@ impl<'a> BodyRef<'a> {
                 Binding {
                     values,
                     capture_ok,
+                    task: false,
                     class,
                     depth: 0,
                 },
@@ -254,6 +265,16 @@ impl<'a> Collector<'a> {
         }
     }
 
+    fn task_value(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call(call) => call.spawn.is_some(),
+            Expr::MethodCall(call) => call.spawn.is_some(),
+            Expr::StaticCall(call) => call.spawn.is_some(),
+            Expr::Var(name, ..) => self.bindings.get(name).is_some_and(|b| b.task),
+            _ => false,
+        }
+    }
+
     /// Values `expr` may evaluate to that are not known to be shareable.
     /// Non-function expressions yield nothing.
     fn values(&self, expr: &Expr) -> Vec<StoredValue> {
@@ -275,12 +296,35 @@ impl<'a> Collector<'a> {
                     class: self.receiver(object),
                     field: field.clone(),
                 }),
-                // Async signatures return the shareable kind.
-                Expr::Await(inner)
-                    if matches!(
-                        inner.expr,
-                        Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)
-                    ) => {}
+                Expr::MethodCall(call)
+                    if call.spawn.is_none()
+                        && call.method.kind() == crate::semantic::intrinsics::MethodName::Join
+                        && call.args.is_empty()
+                        && self.task_value(&call.object) => {}
+                Expr::Call(call)
+                    if call.spawn.is_none() && self.bindings.get(&call.callee).is_none() =>
+                {
+                    out.push(StoredValue::CallResult {
+                        class: None,
+                        name: call.callee.clone(),
+                    });
+                }
+                Expr::StaticCall(call) if call.spawn.is_none() => {
+                    out.push(StoredValue::CallResult {
+                        class: None,
+                        name: QualifiedName::join(&call.class, &call.method),
+                    });
+                }
+                Expr::MethodCall(call) if call.spawn.is_none() => {
+                    if let Some(class) = self.receiver(&call.object) {
+                        out.push(StoredValue::CallResult {
+                            class: Some(class),
+                            name: call.method.to_string(),
+                        });
+                    } else {
+                        out.push(StoredValue::TaskLocal);
+                    }
+                }
                 Expr::Ternary(ternary) => {
                     work.push(&ternary.then_expr);
                     work.push(&ternary.else_expr);
@@ -364,6 +408,9 @@ impl<'a> Collector<'a> {
                     self.bindings.insert(name.to_owned(), binding);
                 }
                 AstEvent::Expr(Expr::Var(name, ..)) => self.reference(name),
+                // A named local invocation stores its callee outside Expr::Var.
+                // It captures the binding just like an explicit value read.
+                AstEvent::Expr(Expr::Call(call)) => self.reference(&call.callee),
                 AstEvent::Stmt(Stmt::Assign(assign)) => self.reference(&assign.name),
                 AstEvent::Stmt(Stmt::Let(binding)) => {
                     // Bindings visible to the initializer are the same before
@@ -388,6 +435,7 @@ impl<'a> Collector<'a> {
                         init: &binding.init,
                         values: vec![StoredValue::TaskLocal],
                         literal_ok,
+                        task: false,
                         class,
                     });
                 }
@@ -396,8 +444,10 @@ impl<'a> Collector<'a> {
                         && std::ptr::eq(pending.init, expr)
                     {
                         let values = self.values(expr);
+                        let task = self.task_value(expr);
                         let pending = self.lets.last_mut().expect("let entered");
                         pending.values = values;
+                        pending.task = task;
                         // A shareable lambda or an alias of a capturable
                         // immutable binding is itself capturable.
                         pending.literal_ok |= match expr {
@@ -415,6 +465,7 @@ impl<'a> Collector<'a> {
                 AstEvent::ExitStmt(Stmt::Let(binding)) => {
                     let pending = self.lets.pop().expect("let entered");
                     let depth = self.lambdas.len();
+                    let task = pending.task;
                     let entry = if binding.mutable {
                         Binding {
                             class: pending.class,
@@ -424,12 +475,18 @@ impl<'a> Collector<'a> {
                         Binding {
                             values: pending.values,
                             capture_ok: pending.literal_ok,
+                            task,
                             class: pending.class,
                             depth,
                         }
                     };
                     // Replaces the opaque binding the walker just made.
                     self.bindings.insert(binding.name.clone(), entry);
+                }
+                AstEvent::ExitStmt(Stmt::Return(ret)) if self.lambdas.is_empty() => {
+                    if let (Some(span), Some(value)) = (self.context.result, &ret.value) {
+                        self.record(StoreTarget::Result(span), value);
+                    }
                 }
                 AstEvent::ExitStmt(Stmt::FieldAssign(assign)) => {
                     let class = self.receiver(&assign.object);
@@ -528,7 +585,8 @@ pub(crate) fn for_each_body<'a>(
             Item::Function(function) => f(
                 BodyRef::Block(&function.body),
                 StoreContext {
-                    is_async: function.is_async(),
+                    result: (is_callable(&function.return_type) && function.rust_bridge.is_none())
+                        .then_some(function.span),
                     ..StoreContext::default()
                 },
                 &function.params,
@@ -541,7 +599,10 @@ pub(crate) fn for_each_body<'a>(
                 };
                 for method in &class.methods {
                     let context = StoreContext {
-                        is_async: method.is_async(),
+                        result: (is_callable(&method.return_type)
+                            && !method.is_open()
+                            && !method.is_interface_default)
+                            .then_some(method.span),
                         ..class_context
                     };
                     f(
@@ -595,6 +656,7 @@ pub(crate) fn for_each_body<'a>(
 enum SlotKey {
     /// A field or constructor parameter, by its declaration span.
     Decl(Span),
+    Result(Span),
     /// Payload `index` of the variant declared at the span.
     Payload(Span, usize),
 }
@@ -655,6 +717,8 @@ struct Index<'a> {
     interfaces: Vec<&'a InterfaceDecl>,
     interface_names: DeclNames<'a>,
     function_names: DeclNames<'a>,
+    function_results: Vec<Option<Span>>,
+    method_results: HashMap<(usize, String), Span>,
     enum_names: DeclNames<'a>,
     enums: Vec<&'a EnumDecl>,
     enum_variants: Vec<HashMap<&'a str, Span>>,
@@ -771,6 +835,13 @@ impl<'a> Index<'a> {
             interfaces: interfaces.iter().map(|(_, i)| *i).collect(),
             interface_names: names(programs, dependencies, &interface_decls),
             function_names: names(programs, dependencies, &function_decls),
+            function_results: functions
+                .iter()
+                .map(|(_, f)| {
+                    (is_callable(&f.return_type) && f.rust_bridge.is_none()).then_some(f.span)
+                })
+                .collect(),
+            method_results: HashMap::new(),
             enum_names: names(programs, dependencies, &enum_decls),
             enums: enums.iter().map(|(_, e)| *e).collect(),
             enum_variants: enums
@@ -811,6 +882,22 @@ impl<'a> Index<'a> {
                 stats: SlotStats::default(),
             },
         };
+        for span in index.function_results.clone().into_iter().flatten() {
+            index.slot(SlotKey::Result(span), false);
+        }
+        for (id, (_, class)) in classes.iter().enumerate() {
+            for method in &class.methods {
+                if is_callable(&method.return_type)
+                    && !method.is_open()
+                    && !method.is_interface_default
+                {
+                    index.slot(SlotKey::Result(method.span), false);
+                    index
+                        .method_results
+                        .insert((id, method.name.clone()), method.span);
+                }
+            }
+        }
         let promised = index.promised();
         for (id, &class_promised) in promised.iter().enumerate() {
             let (class, _) = index.classes[id];
@@ -1116,6 +1203,7 @@ impl<'a> Index<'a> {
                 FieldNode::None => None,
             },
             StoreTarget::Declared(span) => self.slots.get(&SlotKey::Decl(*span)).copied(),
+            StoreTarget::Result(span) => self.slots.get(&SlotKey::Result(*span)).copied(),
             StoreTarget::New {
                 class,
                 arity,
@@ -1173,6 +1261,22 @@ impl<'a> Index<'a> {
                 Some(_) => Ok(None),
                 None => Err(()),
             },
+            StoredValue::CallResult { class, name } => {
+                let span = if let Some(class) = class {
+                    self.class(file, class)
+                        .and_then(|id| self.method_results.get(&(id, name.clone())).copied())
+                } else if let Some(id) = self.function_names.lookup(file, name) {
+                    self.function_results[id]
+                } else if let Some((class, method)) = QualifiedName::new(name).split_last() {
+                    self.class(file, class)
+                        .and_then(|id| self.method_results.get(&(id, method.to_owned())).copied())
+                } else {
+                    None
+                };
+                span.and_then(|span| self.slots.get(&SlotKey::Result(span)).copied())
+                    .map(Some)
+                    .ok_or(())
+            }
             StoredValue::Field { class, field } => match self.field_node(file, class, field) {
                 FieldNode::Slot(node) => Ok(Some(node)),
                 FieldNode::ByName => Ok(Some(self.by_name_source(field))),
@@ -1246,7 +1350,26 @@ impl Decisions {
         let shareable = |key| !self.task_local.contains(&key);
         for item in &mut program.items {
             match item {
+                Item::Function(function)
+                    if is_callable(&function.return_type) && function.rust_bridge.is_none() =>
+                {
+                    function.return_type = set_top_kind(
+                        &function.return_type,
+                        shareable(SlotKey::Result(function.span)),
+                    );
+                }
                 Item::Class(class) => {
+                    for method in &mut class.methods {
+                        if is_callable(&method.return_type)
+                            && !method.is_open()
+                            && !method.is_interface_default
+                        {
+                            method.return_type = set_top_kind(
+                                &method.return_type,
+                                shareable(SlotKey::Result(method.span)),
+                            );
+                        }
+                    }
                     let promised = self.promised.contains(&class.span);
                     let kind = |ty: &Type, span: Span| {
                         if promised {

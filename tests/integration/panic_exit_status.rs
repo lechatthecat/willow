@@ -75,19 +75,19 @@ fn unhandled_panics_exit_with_the_panic_status() {
         ),
         (
             "awaited task",
-            "async fn work() -> i64 { panic(\"task boom\"); return 1; }\nasync fn main() { println(\"started\"); println(await work()); }",
+            "fn work() -> i64 { panic(\"task boom\"); return 1; }\nfn main() { println(\"started\"); println(work()); }",
             "started\n",
             "runtime panic: task boom",
         ),
         (
             "spawned task awaited later",
-            "async fn work(n: i64) -> i64 { if n == 2 { panic(\"late\"); } return n; }\nasync fn main() { let t = spawn work(2); println(\"spawned\"); println(await t); }",
+            "fn work(n: i64) -> i64 { if n == 2 { panic(\"late\"); } return n; }\nfn main() { let t = spawn work(2); println(\"spawned\"); println(t.join()); }",
             "spawned\n",
             "runtime panic: late",
         ),
         (
             "parallel mapper",
-            "import std::collections::Array;\nimport std::parallel;\nfn checked(v: i64) -> i64 { if v == 2 { panic(\"mapper\"); } return v; }\nasync fn main() { let xs: Array<i64> = [1, 2, 3]; println((await parallel::map(xs.freeze(), checked)).to_string()); }",
+            "import std::collections::Array;\nimport std::parallel;\nfn checked(v: i64) -> i64 { if v == 2 { panic(\"mapper\"); } return v; }\nfn main() { let xs: Array<i64> = [1, 2, 3]; println((parallel::map(xs.freeze(), checked).join()).to_string()); }",
             "",
             "runtime panic: mapper",
         ),

@@ -65,6 +65,7 @@ mod ast_passes;
 mod async_codegen;
 mod block_layout;
 mod class_view;
+mod suspension_plan;
 use class_view::ClassView;
 mod compile;
 pub(crate) use compile::UnitBody;
@@ -83,10 +84,12 @@ mod flat_calls;
 mod flat_control;
 mod flat_objects;
 mod flat_references;
+mod frame_plan;
 mod gc_codegen;
 mod indirect_leaf;
 mod lir_gen;
 mod local_maps;
+mod native_dispatch;
 mod nonnegative;
 mod option_repr;
 mod panic_effect;
@@ -115,6 +118,8 @@ const OBJECT_FIELD_MASK_CAPACITY: usize = GC_REF_MASK_BITS - 1;
 const ASYNC_FRAME_HEADER_WORDS: usize = willow_abi::async_frame::HEADER_WORDS as usize;
 const ASYNC_FRAME_GC_SLOT_CAPACITY: usize = GC_REF_MASK_BITS - ASYNC_FRAME_HEADER_WORDS;
 const ASYNC_FRAME_LARGE_WARNING_BYTES: usize = 8 * 1024;
+const COOP_POLL_PREEMPTED: i64 = willow_abi::RuntimePollResult::Preempted as i64;
+const COOP_POLL_PANICKED: i64 = willow_abi::RuntimePollResult::Panicked as i64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsyncFrameSizeWarning {
@@ -171,6 +176,8 @@ pub struct BuildCodegenDb {
 
 /// Mutable object output, independent of unit resolution and frozen metadata.
 struct EmissionState {
+    continuation_metadata: String,
+    frame_plans: indexmap::IndexMap<FuncId, frame_plan::FramePlan>,
     runtime_names: HashMap<String, String>,
     rust_bridge_symbols: HashMap<(u32, String), String>,
     handle_debug_outputs: HashMap<Type, Option<DataId>>,
@@ -236,6 +243,8 @@ pub struct UnitCodegenContext<'a> {
     visible_modules: HashSet<String>,
     builtin_module_aliases: HashMap<String, String>,
     lambda_names: HashMap<ExprId, FunctionId>,
+    generated_lambda_names: HashMap<BodyId, Vec<(ExprId, FunctionId)>>,
+    generated_lir: HashMap<FunctionId, (crate::module::UnitId, BodyId, ExprId)>,
     /// The lambda expressions among `lambda_names` whose lifted body is a
     /// safepoint-free leaf, so it can neither raise nor reach a GC point. Their closures tag
     /// the code word.
@@ -442,6 +451,8 @@ impl Codegen {
                 module_init_plan: ModuleInitPlan::default(),
             },
             output: EmissionState {
+                continuation_metadata: String::new(),
+                frame_plans: indexmap::IndexMap::new(),
                 runtime_names: HashMap::new(),
                 rust_bridge_symbols: HashMap::new(),
                 handle_debug_outputs: HashMap::new(),
@@ -489,13 +500,16 @@ impl Codegen {
         let mut data = DataDescription::new();
         let mut bytes = b"willow_runtime_metadata_v1\n".to_vec();
         bytes.extend_from_slice(metadata.as_bytes());
+        bytes.extend_from_slice(self.output.continuation_metadata.as_bytes());
         bytes.push(0);
         data.define(bytes.into_boxed_slice());
         self.output.module.define_data(data_id, &data)?;
         Ok(())
     }
 
-    pub fn finish(self) -> Result<Vec<u8>> {
+    pub fn finish(mut self) -> Result<Vec<u8>> {
+        self.finish_frame_plans()?;
+        self.output.module.finish_optional_functions()?;
         let obj = self.output.module.finish();
         Ok(obj.emit()?)
     }
@@ -747,6 +761,9 @@ impl UnitCodegenContext<'_> {
             // ExprIds identify source syntax; copied defaults have distinct
             // BodyIds. Expose only this body's direct lambda constructions.
             self.lambda_names.clear();
+            if let Some(generated) = self.generated_lambda_names.get(&body) {
+                self.lambda_names.extend(generated.iter().copied());
+            }
             self.leaf_lambdas.clear();
             let lir_queries = self
                 .lir_queries
@@ -770,6 +787,15 @@ impl UnitCodegenContext<'_> {
                 }
             }
             let mut function = lir_queries.body(body)?;
+            function.name = name;
+            return Ok(function);
+        }
+        if let Some((unit, parent, id)) = self.generated_lir.get(&name).copied() {
+            let mut function = self
+                .lir_queries
+                .as_ref()
+                .expect("generated callable query session")
+                .generated_body(unit, parent, id)?;
             function.name = name;
             return Ok(function);
         }
@@ -1228,13 +1254,18 @@ impl UnitCodegenContext<'_> {
 /// A fully lowered cleanup region and its lexical capture identities.
 pub(super) type DeferredAction = crate::ir::lowered::LirDeferBody;
 
-/// One queued defer: the deferred action, its registration-flag stack slot,
-/// and the bindings visible where it was registered.
+/// One queued defer: the deferred action, the async
+/// registration-flag offset (None for sync), and the hidden frame bindings to
+/// re-insert at flush time — coop loop bodies restore `vars`, so the names
+/// must be rebound before the flush emits (async only; sync uses stack slots
+/// still in scope).
 #[derive(Clone)]
 pub(super) struct DeferEntry {
     id: usize,
     action: std::rc::Rc<DeferredAction>,
-    sync_flag_slot: cranelift_codegen::ir::StackSlot,
+    flag_offset: Option<i32>,
+    sync_flag_slot: Option<cranelift_codegen::ir::StackSlot>,
+    bindings: std::rc::Rc<Vec<(String, VarStorage)>>,
     vars_at_registration: std::rc::Rc<im::HashMap<String, VarStorage>>,
     /// The deferred body contains a direct call to the compiler-known
     /// `recover()` builtin. Calls hidden behind another function/lambda do not
@@ -1301,6 +1332,12 @@ struct SyncCancelCleanupKey {
     native_active: bool,
 }
 
+#[derive(Clone, Copy)]
+enum RootDepth {
+    Value(cranelift_codegen::ir::Value),
+    Variable(cranelift_frontend::Variable),
+}
+
 #[derive(Clone)]
 pub(super) struct PanicScope {
     /// Preparations live before this lexical scope must be replayed on recovery.
@@ -1308,9 +1345,12 @@ pub(super) struct PanicScope {
     reference_scopes_at_entry: im::Vector<im::Vector<FlatReferenceDebug>>,
     cleanup: cranelift_codegen::ir::Block,
     resume: cranelift_codegen::ir::Block,
-    root_depth_at_entry: cranelift_frontend::Variable,
+    root_depth_at_entry: RootDepth,
     defer_depth: usize,
     vars_before: std::rc::Rc<im::HashMap<String, VarStorage>>,
+    /// Native-stack root depth at cooperative scope entry. `None` for an
+    /// ordinary synchronous function.
+    coop_root_depth_at_entry: Option<usize>,
     program: std::rc::Rc<crate::ir::lowered::cleanup::PanicProgram>,
     entries: std::rc::Rc<HashMap<crate::ir::lowered::LirDeferId, std::rc::Rc<DeferEntry>>>,
     parent_cleanup: Option<cranelift_codegen::ir::Block>,
@@ -1355,6 +1395,46 @@ pub(super) struct CoopLockScope {
     defer_depth: usize,
 }
 
+/// A `lock` site a suspending function's cancel entry has to clean up:
+/// enough to drop a pending wait, commit a value the cancelled task had
+/// already loaded, and release a lock it still owns.
+///
+/// It carries the same phase / value / ordering information as
+/// [`CoopLockScope`] because the cancel entry has to reproduce the clean-exit
+/// contract — commit through the write barrier, then release, then drop the
+/// frame root — at the right point in the defer sequence, and the frame is all
+/// it has to work from.
+#[derive(Clone)]
+pub(super) struct AsyncLockSite {
+    members: Vec<LockGroupMember>,
+    mode: LockMode,
+    handle_offset: i32,
+    token_offset: i32,
+    phase_offset: i32,
+    value_offset: i32,
+    value_ty: Type,
+    /// Position in the function's cleanup sequence, shared with
+    /// [`AsyncDeferSite::order`]: assigned where the critical section OPENS, so
+    /// reverse order runs the section's own defers first, then this release,
+    /// then the defers registered around it.
+    order: usize,
+}
+
+/// One `defer` site inside a suspending function: the deferred action,
+/// the frame offset of its registration flag, and any hidden frame-backed
+/// operand bindings the action references.
+#[derive(Clone)]
+pub(super) struct AsyncDeferSite {
+    action: std::rc::Rc<DeferredAction>,
+    flag_offset: i32,
+    bindings: std::rc::Rc<Vec<(String, VarStorage)>>,
+    recovery_capable: bool,
+    /// Position in the function's cleanup sequence, shared with
+    /// [`AsyncLockSite::order`] so the cancel entry can interleave the two
+    /// kinds of cleanup instead of running all defers and then all releases.
+    order: usize,
+}
+
 /// Instantiated physical payload layout, reused by every store of a variant.
 struct EnumPayloadLayout {
     tag: i64,
@@ -1369,6 +1449,7 @@ struct EnumPayloadLayout {
 struct RootReservation {
     count: cranelift_codegen::ir::Inst,
     check: cranelift_codegen::ir::Inst,
+    cold_call: cranelift_codegen::ir::Inst,
     base: usize,
 }
 
@@ -1382,9 +1463,6 @@ struct FuncGen<'a, 'b> {
     gc_bitmap_descriptors: &'a mut HashMap<Vec<u64>, (DataId, u64)>,
     gc_layout_descriptors: &'a mut HashMap<willow_abi::GcLayoutDescriptor, DataId>,
     func_ids: &'a FunctionMap<'a, FuncId>,
-    /// Functions declared `async`: each has a task constructor plus a
-    /// synchronous `$body` that a same-task direct call targets.
-    task_entries: &'a HashSet<FunctionId>,
     func_return_types: &'a FunctionMap<'a, Type>,
     fn_types: &'a FunctionMap<'a, Type>,
     func_param_modes: &'a FunctionMap<'a, Vec<ParamMode>>,
@@ -1400,6 +1478,7 @@ struct FuncGen<'a, 'b> {
     builtin_module_aliases: &'a HashMap<String, String>,
     lambda_names: &'a HashMap<ExprId, FunctionId>,
     leaf_lambdas: &'a HashSet<ExprId>,
+    cooperative_leaves: &'a HashSet<FunctionId>,
     indirect_leaves: &'a indirect_leaf::Candidates,
     string_literals: &'a HashMap<String, StringLiteralData>,
     function_value_slots: &'a mut HashMap<FuncId, DataId>,
@@ -1494,9 +1573,19 @@ struct CleanupState {
     /// task stacks) known to dominate the current LIR block.
     sync_native_active: Option<cranelift_codegen::ir::Value>,
     lir_cleanup_exit: Option<(cranelift_codegen::ir::Block, usize, bool)>,
+    /// Async defer sites recorded while emitting a poll fn — consumed by the
+    /// generated cancel entry.
+    collected_defer_sites: Vec<AsyncDeferSite>,
     /// `lock` critical sections enclosing the code currently being emitted,
     /// outermost first.
     lock_scopes: Chain<CoopLockScope>,
+    /// Every `lock` site seen while emitting a poll fn — consumed by the
+    /// generated cancel entry, which has no lexical context of its own.
+    collected_lock_sites: Vec<AsyncLockSite>,
+    /// Monotonic sequence shared by `collected_defer_sites` and
+    /// `collected_lock_sites`, so the cancel entry can merge them back into one
+    /// reverse-lexical cleanup order.
+    collected_cleanup_order: usize,
 }
 
 #[derive(Default)]
@@ -1550,16 +1639,32 @@ struct FunctionDiagnostics<'a> {
 
 #[derive(Default)]
 struct SuspensionState {
+    /// When emitting a cooperative poll fn: the async frame pointer, so a
+    /// `return` inside nested statement control flow (e.g. a statement-position
+    /// match arm) stores the result and returns the Ready status
+    /// instead of a future pointer.
+    coop_frame: Option<cranelift_codegen::ir::Value>,
+    coop_suspend_points: Option<CoopSuspendPoints>,
+    /// Byte offset of the poll frame's `__result` slot, when it has one.
+    coop_result_offset: Option<i32>,
     /// Base pointer of this function's heap async frame, if one was allocated
-    /// (async fns with values that must survive `await`).
+    /// (functions with values that must survive suspension).
     async_frame: Option<cranelift_codegen::ir::Value>,
-    /// For an async fn with a frame: maps each GC-managed frame-backed name
+    /// For a suspending function with a frame: maps each GC-managed frame-backed name
     /// (param or annotated local) to its byte offset in the frame.
     async_frame_offsets: HashMap<crate::diagnostics::Span, i32>,
     /// LIR-owned async frame slots. This is the identity map used by the LIR
     /// poll emitter; source spans remain available only for diagnostics.
     lir_frame_offsets: HashMap<crate::ir::lowered::LirLocalId, i32>,
     lir_confined_maps: bool,
+    cleanup_selector_offset: Option<i32>,
+    lir_defer_offsets: HashMap<crate::ir::lowered::LirDeferId, i32>,
+    lir_send_offsets: HashMap<crate::ir::lowered::LirLocalId, i32>,
+    /// Frame locals filled by an ordinary suspending call.
+    direct_await_tasks: std::rc::Rc<std::collections::HashSet<crate::ir::lowered::LirLocalId>>,
+    /// Set while initializing an explicit same-task callee frame instead of
+    /// publishing a spawned task.
+    initializing_callee: bool,
 }
 
 #[derive(Default)]
@@ -1570,6 +1675,7 @@ struct FunctionLocals<'a> {
     // Cleanup snapshots share unchanged bindings; replay only copies HAMT paths.
     vars: im::HashMap<String, VarStorage>,
     current_class: Option<&'a str>,
+    is_async: bool,
     terminated: bool,
     /// Locals of this function whose address is taken by some `&place`
     /// argument. They are bound to a stack slot at their declaration instead of
@@ -1586,6 +1692,58 @@ struct FunctionRoots {
     root_peak_count: usize,
     /// Temporary roots indexed by live root depth and spill width.
     temporary_root_slots: HashMap<(usize, u32), cranelift_codegen::ir::StackSlot>,
+    /// Cooperative poll functions may keep a GC local in a native stack slot
+    /// when liveness proves that its value does not cross a suspension. Track
+    /// those binding roots separately so every poll return can pop them and a
+    /// resumed poll can register the fresh invocation's corresponding slots.
+    /// `None` outside a cooperative poll function.
+    coop_shadow_roots: Option<CoopShadowRoots>,
+}
+
+#[derive(Default)]
+struct CoopShadowRoots {
+    /// Stable native-stack countdown shared with synchronous callees.
+    poll_counter: Option<cranelift_codegen::ir::Value>,
+    /// Binding-root slots active at the current source position, in shadow-stack
+    /// order. Temporary expression roots are deliberately excluded: reaching a
+    /// suspension while one is active is a codegen invariant violation.
+    active: im::Vector<cranelift_codegen::ir::StackSlot>,
+    /// Every binding-root slot allocated in the poll function. Dispatch clears
+    /// these slots before examining the saved state, so resume-time tracing sees
+    /// null rather than stale bytes from the new native stack frame.
+    all: Vec<cranelift_codegen::ir::StackSlot>,
+}
+
+impl CoopShadowRoots {
+    fn push_binding(&mut self, slot: cranelift_codegen::ir::StackSlot) {
+        assert!(
+            self.all
+                .last()
+                .is_none_or(|last| last.as_u32() < slot.as_u32()),
+            "binding root slots must be allocated and tracked once"
+        );
+        self.active.push_back(slot);
+        self.all.push(slot);
+    }
+}
+
+#[derive(Clone, Default)]
+struct CoopSuspendPoints(std::rc::Rc<std::cell::RefCell<Vec<CoopSuspendPoint>>>);
+
+impl CoopSuspendPoints {
+    fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+    fn push(&self, point: CoopSuspendPoint) {
+        self.0.borrow_mut().push(point);
+    }
+}
+
+struct CoopSuspendPoint {
+    resume: cranelift_codegen::ir::Block,
+    roots: im::Vector<cranelift_codegen::ir::StackSlot>,
+    call_frames: im::Vector<(String, crate::diagnostics::Span)>,
+    reference_restore: Option<cranelift_codegen::ir::Block>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1641,7 +1799,11 @@ impl VarStorage {
         } else {
             Self::Frame {
                 offset,
-                ty: local.ty.clone(),
+                ty: if local.storage_kind == crate::ir::lowered::LirStorageKind::Continuation {
+                    Type::I64
+                } else {
+                    local.ty.clone()
+                },
             }
         }
     }
@@ -1681,7 +1843,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             gc_bitmap_descriptors: &mut unit.output.gc_bitmap_descriptors,
             gc_layout_descriptors: &mut unit.output.gc_layout_descriptors,
             func_ids: &unit.func_ids,
-            task_entries: &unit.cooperative_leaves,
             func_return_types: &unit.func_return_types,
             fn_types: &unit.fn_types,
             func_param_modes: &unit.func_param_modes,
@@ -1692,6 +1853,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             builtin_module_aliases: &unit.builtin_module_aliases,
             lambda_names: &unit.lambda_names,
             leaf_lambdas: &unit.leaf_lambdas,
+            cooperative_leaves: &unit.cooperative_leaves,
             indirect_leaves: &unit.indirect_leaves,
             string_literals: &unit.output.string_literals,
             function_value_slots: &mut unit.output.function_value_slots,
@@ -2231,25 +2393,11 @@ fn lookup_static_storage_in(
 }
 
 fn function_call_return_type(f: &FunctionDecl) -> Type {
-    if f.is_async() {
-        Type::Generic(
-            "Task".to_string().into(),
-            vec![f.return_type.clone().into()],
-        )
-    } else {
-        f.return_type.clone().into()
-    }
+    f.return_type.clone().into()
 }
 
 fn method_call_return_type(m: &MethodDecl) -> Type {
-    if m.is_async() {
-        Type::Generic(
-            "Task".to_string().into(),
-            vec![m.return_type.clone().into()],
-        )
-    } else {
-        m.return_type.clone().into()
-    }
+    m.return_type.clone().into()
 }
 
 fn param_debug_from_params(params: &[Param]) -> Vec<ParamDebug> {
@@ -2360,7 +2508,7 @@ fn gc_ref_mask_for_layout(layout: &[(String, Type)], enum_infos: &TypeMap<EnumIn
 
 // ─── Async frame GC metadata ─────────────────────────────────────────────────
 //
-// An `async fn` whose locals are live across an `await` spills them into a
+// A suspending function whose locals are live across a poll return spills them into a
 // heap-allocated frame. The runtime allocator
 // `willow_async_frame_alloc(slot_count, gc_slot_mask)`
 // (crates/willow_runtime/src/async_frame.rs) lays out
@@ -2370,7 +2518,7 @@ fn gc_ref_mask_for_layout(layout: &[(String, Type)], enum_infos: &TypeMap<EnumIn
 // emitter and the GC reference mask the runtime needs to trace only the
 // heap-reference slots.
 
-/// One data slot of an async fn's heap frame (excludes the fixed
+/// One data slot of a suspending function's heap frame (excludes the fixed
 /// `state`/`slot_count`/`status` header words, which are never GC references).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AsyncFrameSlot {
@@ -2382,7 +2530,7 @@ pub struct AsyncFrameSlot {
     pub ty: Type,
 }
 
-/// GC trace metadata for an async fn frame: the data-slot layout plus the GC
+/// GC trace metadata for a suspending function frame: the data-slot layout plus the GC
 /// reference mask consumed by `willow_async_frame_alloc`. Bit K of
 /// `gc_slot_mask` is set iff data slot K holds a GC-managed heap reference.
 #[derive(Debug, Clone, PartialEq)]
@@ -2419,11 +2567,13 @@ impl AsyncFrameLayout {
         let mut gc_payload_bitmap =
             vec![0u64; (slots.len() + ASYNC_FRAME_HEADER_WORDS).div_ceil(64)];
         for (k, slot) in slots.iter().enumerate() {
-            if matches!(
-                slot.storage_kind,
-                crate::ir::lowered::LirStorageKind::GcOwner
-                    | crate::ir::lowered::LirStorageKind::ReferenceCell
-            ) || (!option_repr::is_scalar_pair(&slot.ty) && is_gc_managed(&slot.ty, enum_infos))
+            if slot.storage_kind != crate::ir::lowered::LirStorageKind::Continuation
+                && (matches!(
+                    slot.storage_kind,
+                    crate::ir::lowered::LirStorageKind::GcOwner
+                        | crate::ir::lowered::LirStorageKind::ReferenceCell
+                ) || (!option_repr::is_scalar_pair(&slot.ty)
+                    && is_gc_managed(&slot.ty, enum_infos)))
             {
                 let word = k + ASYNC_FRAME_HEADER_WORDS;
                 gc_payload_bitmap[word / 64] |= 1 << (word % 64);
@@ -2434,12 +2584,13 @@ impl AsyncFrameLayout {
             .take(ASYNC_FRAME_GC_SLOT_CAPACITY)
             .enumerate()
             .fold(0u64, |mask, (k, slot)| {
-                if matches!(
-                    slot.storage_kind,
-                    crate::ir::lowered::LirStorageKind::GcOwner
-                        | crate::ir::lowered::LirStorageKind::ReferenceCell
-                ) || (!option_repr::is_scalar_pair(&slot.ty)
-                    && is_gc_managed(&slot.ty, enum_infos))
+                if slot.storage_kind != crate::ir::lowered::LirStorageKind::Continuation
+                    && (matches!(
+                        slot.storage_kind,
+                        crate::ir::lowered::LirStorageKind::GcOwner
+                            | crate::ir::lowered::LirStorageKind::ReferenceCell
+                    ) || (!option_repr::is_scalar_pair(&slot.ty)
+                        && is_gc_managed(&slot.ty, enum_infos)))
                 {
                     mask | (1u64 << k)
                 } else {

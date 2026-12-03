@@ -59,11 +59,48 @@ pub struct EffectCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_site: Option<Location>,
 }
+
+/// Resolved edges that only start child tasks. A target also called ordinarily
+/// remains in the current task, regardless of source order. Missing source
+/// evidence never proves that suspension can be masked.
+pub(super) fn spawn_only_edges(snapshot: &Snapshot) -> std::collections::HashSet<(usize, usize)> {
+    let indices: HashMap<_, _> = snapshot
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(index, function)| (function.id.as_str(), index))
+        .collect();
+    let mut modes = HashMap::new();
+    for (caller, sites) in &snapshot.semantic.effect_calls {
+        let Some(&caller) = indices.get(caller.as_str()) else {
+            continue;
+        };
+        for site in sites {
+            let Some(&target) = indices.get(site.target.as_str()) else {
+                continue;
+            };
+            let spawned = site.task_site.is_some();
+            modes
+                .entry((caller, target))
+                .and_modify(|only_spawned| *only_spawned &= spawned)
+                .or_insert(spawned);
+        }
+    }
+    modes
+        .into_iter()
+        .filter_map(|(edge, spawned)| spawned.then_some(edge))
+        .collect()
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnresolvedCall {
     pub operation: Operation,
     pub location: Location,
+    /// Resolved identity without an available body or effect summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_site: Option<Location>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -190,10 +227,17 @@ impl Captured {
             }),
         });
     }
-    pub fn channel_site(&mut self, function: FunctionId, span: Span, operation: &str) {
+    pub fn channel_site(
+        &mut self,
+        function: FunctionId,
+        span: Span,
+        operation: &str,
+        spawned: bool,
+    ) {
         let mut witness = Witness::new(WitnessKind::RuntimeCapability);
         witness.certainty = Some(Certainty::ConservativeBound);
         witness.cause = Some(Cause::captured(span, operation.into()));
+        witness.spawned = spawned.then_some(true);
         witness.reason = Some("May park the task when the channel cannot proceed; this is not evidence of blocking an OS thread.".into());
         self.suspension_sites
             .entry(function)
@@ -257,15 +301,15 @@ impl Captured {
         }
         witnesses.sort_by_key(|w| w.effect);
     }
-    /// Attach the awaited operand type and explain the await's bound. `parks`
-    /// is true when the async lowering is known to suspend the task instead of
-    /// blocking an OS thread.
+    /// Attach the checked wait operand and retain its source occurrence.
+    /// `parks` distinguishes language suspension from native blocking bounds.
     pub fn await_type(
         &mut self,
         function: FunctionId,
         span: Span,
         operand: Option<&Type>,
         parks: bool,
+        spawned: bool,
     ) {
         let awaited = AwaitType {
             operand: operand.cloned(),
@@ -277,6 +321,7 @@ impl Captured {
         witness.certainty = Some(Certainty::ConservativeBound);
         witness.cause = Some(Cause::captured(span, CapabilityOperation::Await));
         witness.awaited = Some(awaited.clone());
+        witness.spawned = spawned.then_some(true);
         self.suspension_sites
             .entry(function)
             .or_default()
@@ -293,6 +338,7 @@ impl Captured {
                     if (site.file_id, site.start, site.end) == (span.file_id, span.start, span.end))
                 }) {
                     witness.awaited = Some(awaited.clone());
+                    witness.spawned = spawned.then_some(true);
                 }
             }
         }
@@ -386,7 +432,7 @@ pub(super) fn finish(
     };
     let mut units: Vec<_> = captures.keys().copied().collect();
     units.sort();
-    for unit in units {
+    for &unit in &units {
         let spawn_sites = &captures[&unit].semantic.spawn_sites;
         for (caller, span, target, operation) in &captures[&unit].semantic.call_sites {
             let task_site = spawn_sites
@@ -454,7 +500,7 @@ pub(super) fn finish(
                         fallback: Vec::new(),
                         target: dispatch.clone(),
                         location: site,
-                        task_site,
+                        task_site: task_site.clone(),
                     });
             }
             if resolved_dispatch
@@ -465,6 +511,12 @@ pub(super) fn finish(
                 continue;
             }
             if let Some(caller) = functions.get(&resolve(unit, *caller)) {
+                // Retain execution provenance even when no callable body is
+                // available. Unknown effects still cross only this boundary.
+                let target = effect_target.map(|target| {
+                    let (unit, target) = resolve(unit, *target);
+                    format!("{}#{target}", paths[&unit])
+                });
                 result
                     .unresolved_calls
                     .entry(caller.id.clone())
@@ -472,6 +524,8 @@ pub(super) fn finish(
                     .push(UnresolvedCall {
                         operation: operation.clone().into(),
                         location: location(*span)?,
+                        target,
+                        task_site,
                     });
             }
         }
@@ -606,6 +660,64 @@ pub(super) fn finish(
             }
         }
     }
+    // The compiler graph expands virtual calls into concrete body edges as
+    // well as the shared dispatch node. Preserve their checked spawn boundary;
+    // otherwise an unlabelled bypass edge would reintroduce child suspension
+    // into the parent and outrun the source-bearing evidence walk.
+    let mut recorded: std::collections::HashSet<_> = result
+        .effect_calls
+        .iter()
+        .flat_map(|(caller, sites)| {
+            sites
+                .iter()
+                .map(move |site| (caller.clone(), site.target.clone()))
+        })
+        .collect();
+    for unit in units {
+        let capture = &captures[&unit];
+        for (&caller, sites) in capture.graph.iter() {
+            let Some(caller) = functions.get(&resolve(unit, caller)) else {
+                continue;
+            };
+            for (target, span) in &sites.call_spans {
+                if sites
+                    .transmission_mask(target)
+                    .contains(RuntimeEffects::MAY_SUSPEND)
+                {
+                    // Ordinary edges need no extra boundary record. Their
+                    // source-bearing dispatch path already owns the evidence.
+                    continue;
+                }
+                let Some(target_function) = functions.get(&resolve(unit, *target)) else {
+                    continue;
+                };
+                if !recorded.insert((caller.id.clone(), target_function.id.clone())) {
+                    continue;
+                }
+                let keyword = capture
+                    .semantic
+                    .spawn_sites
+                    .get(span)
+                    .copied()
+                    .unwrap_or(*span);
+                let task_site = Some(location(Span {
+                    start: keyword.start,
+                    ..*span
+                })?);
+                result
+                    .effect_calls
+                    .entry(caller.id.clone())
+                    .or_default()
+                    .push(EffectCall {
+                        target: target_function.id.clone(),
+                        indirect: None,
+                        fallback: Vec::new(),
+                        location: location(*span)?,
+                        task_site,
+                    });
+            }
+        }
+    }
     for facts in result.witnesses.values_mut() {
         deduplicate_evidence(facts);
     }
@@ -674,8 +786,12 @@ fn deduplicate_evidence<T: EvidenceSite>(facts: &mut Vec<T>) {
             if fact
                 .witness()
                 .and_then(Witness::operation)
-                .is_some_and(CapabilityOperation::channel)
+                .is_some_and(|operation| {
+                    operation.channel() || *operation == CapabilityOperation::Await
+                })
             {
+                // Site-specific waits carry checked operand and spawn metadata;
+                // a bit-summary witness at the same location is less precise.
                 unique[index] = fact;
             }
         } else {
@@ -753,7 +869,7 @@ pub struct QuerySession {
     /// sorted by `(start, end)`; values index `semantic.references`.
     typed_calls: HashMap<String, Vec<(usize, usize, usize)>>,
     callees: Vec<Vec<usize>>,
-    async_functions: std::collections::HashSet<usize>,
+    spawn_only_edges: std::collections::HashSet<(usize, usize)>,
     dispatch_callers: Vec<Vec<usize>>,
     indirect_references: HashMap<Type, Vec<usize>>,
     pub queries: usize,
@@ -970,12 +1086,7 @@ impl QuerySession {
             calls.sort_unstable();
         }
         let names = display::TypeNames::new(&snapshot);
-        let async_functions = snapshot
-            .semantic
-            .async_functions
-            .iter()
-            .filter_map(|id| functions.get(id).copied())
-            .collect();
+        let spawn_only_edges = spawn_only_edges(&snapshot);
         Ok(Self {
             effect_states: None,
             packages,
@@ -989,7 +1100,7 @@ impl QuerySession {
             positions,
             typed_calls,
             callees,
-            async_functions,
+            spawn_only_edges,
             dispatch_callers,
             indirect_references,
             queries: 0,
@@ -1551,6 +1662,7 @@ impl QuerySession {
             evidence,
             unknown_causes,
             suspension_sites,
+            child_suspension_sites,
             builtin_sites,
             edge_visits,
             ..
@@ -1559,6 +1671,7 @@ impl QuerySession {
         let f = &self.snapshot.functions[i];
         let mut evidence: Vec<_> = evidence.into_values().collect();
         evidence.extend(suspension_sites);
+        evidence.extend(child_suspension_sites);
         evidence.extend(builtin_sites);
         deduplicate_evidence(&mut evidence);
         self.present_lock_types(&mut evidence);
@@ -1668,9 +1781,16 @@ impl QuerySession {
             let mut explained = ExplainedEffect::new(fact.effect, w.clone(), String::new());
             explained.via_function = None;
             explained.paths = fact.paths.clone();
-            if w.operation() == Some(&CapabilityOperation::Await) || w.awaited_type.is_some() {
+            if w.operation() == Some(&CapabilityOperation::Await)
+                || w.awaited_type.is_some()
+                || w.spawned == Some(true)
+            {
                 explained.task_relationship = Some(TaskRelationship {
-                    kind: TaskKind::Await,
+                    kind: if w.spawned == Some(true) {
+                        TaskKind::Spawn
+                    } else {
+                        TaskKind::Await
+                    },
                     function: f.id.clone(),
                     location: w.location().cloned(),
                     target: None,
@@ -1733,9 +1853,6 @@ struct EffectWalk<'a> {
     origins: HashMap<usize, usize>,
     call_sites: HashMap<usize, Option<Witness>>,
     task_routes: HashMap<usize, TaskRelationship>,
-    // Shared dispatch nodes carry a call site, not a task boundary. Only an
-    // async executable candidate starts one.
-    dispatch_sites: HashMap<usize, TaskRelationship>,
     // Prefer a synchronous path when a body is reachable both in this task
     // and in a spawned task. Each body still runs through the evidence walk
     // only once.
@@ -1747,6 +1864,9 @@ struct EffectWalk<'a> {
     evidence: BTreeMap<u8, ExplainedEffect>,
     unknown_causes: Vec<UnknownCause>,
     suspension_sites: Vec<ExplainedEffect>,
+    // Child waits remain useful source evidence but do not establish a wait
+    // capability (or fill a missing wait witness) for the querying task.
+    child_suspension_sites: Vec<ExplainedEffect>,
     builtin_sites: Vec<ExplainedEffect>,
     edge_visits: usize,
 }
@@ -1763,7 +1883,6 @@ impl<'a> EffectWalk<'a> {
             origins: HashMap::new(),
             call_sites: HashMap::new(),
             task_routes: HashMap::new(),
-            dispatch_sites: HashMap::new(),
             tasks: Default::default(),
             unlocated_tasks: Default::default(),
             witness: vec![Traversal {
@@ -1776,6 +1895,7 @@ impl<'a> EffectWalk<'a> {
             evidence: BTreeMap::new(),
             unknown_causes: Vec::new(),
             suspension_sites: Vec::new(),
+            child_suspension_sites: Vec::new(),
             builtin_sites: Vec::new(),
             edge_visits: 0,
         }
@@ -1802,20 +1922,13 @@ impl<'a> EffectWalk<'a> {
         }
     }
 
-    /// Next body to visit: direct callees first, then spawned tasks, then
-    /// foreign function values, then tasks without a source call site.
+    /// Visit ordinary paths, including foreign function values, before tasks.
+    /// A body reached in both tasks must keep its ordinary suspension evidence.
     fn next(&mut self) -> Option<(usize, Option<usize>)> {
         let session = self.session;
         loop {
             if let Some(next) = self.queue.pop_front() {
                 return Some(next);
-            } else if let Some((k, j, route)) = self.tasks.pop_front() {
-                if !self.seen.insert(k) {
-                    continue;
-                }
-                self.task_routes.insert(k, route);
-                self.witness.push(self.reached(k, j));
-                return Some((k, Some(j)));
             } else if let Some((k, j, origin, call)) = self
                 .foreign
                 .pop_front()
@@ -1826,24 +1939,22 @@ impl<'a> EffectWalk<'a> {
                 }
                 self.origins.insert(k, origin);
                 if let Some(route) = self.task_routes.get(&j) {
-                    self.task_routes.insert(k, route.clone());
-                } else if session.async_functions.contains(&k) {
-                    let mut route = call.unwrap_or_else(|| TaskRelationship {
-                        kind: TaskKind::Spawn,
-                        function: session.snapshot.functions[j].id.clone(),
-                        location: None,
-                        target: None,
-                        reason: Some(
-                            "No source call site is available for this async graph edge.".into(),
-                        ),
-                    });
+                    let mut route = route.clone();
+                    if session.snapshot.functions[j].synthetic {
+                        route.target = Some(session.snapshot.functions[k].id.clone());
+                    }
+                    self.task_routes.insert(k, route);
+                } else if let Some(mut route) = call {
                     route.target = Some(session.snapshot.functions[k].id.clone());
                     self.task_routes.insert(k, route);
-                } else if session.snapshot.functions[k].synthetic
-                    && let Some(call) = call
-                {
-                    self.dispatch_sites.insert(k, call);
                 }
+                self.witness.push(self.reached(k, j));
+                return Some((k, Some(j)));
+            } else if let Some((k, j, route)) = self.tasks.pop_front() {
+                if !self.seen.insert(k) {
+                    continue;
+                }
+                self.task_routes.insert(k, route);
                 self.witness.push(self.reached(k, j));
                 return Some((k, Some(j)));
             } else if let Some((k, j)) = self.unlocated_tasks.pop_front() {
@@ -1858,7 +1969,7 @@ impl<'a> EffectWalk<'a> {
                         target: Some(session.snapshot.functions[k].id.clone()),
                         location: None,
                         reason: Some(
-                            "No source call site is available for this async graph edge.".into(),
+                            "No source call site is available for this spawn graph edge.".into(),
                         ),
                     },
                 );
@@ -1903,6 +2014,8 @@ impl<'a> EffectWalk<'a> {
                         Some(UnresolvedCall {
                             operation: callee.clone().into(),
                             location: site.location.clone(),
+                            target: Some(site.target.clone()),
+                            task_site: site.task_site.clone(),
                         })
                     }),
             );
@@ -1972,10 +2085,14 @@ impl<'a> EffectWalk<'a> {
                     }
                 }
             };
-            if f.runtime_effects & effect == 0 || witness.kind == WitnessKind::Unavailable {
+            let suspension = effect == RuntimeEffects::MAY_SUSPEND.bits();
+            let child_suspension =
+                suspension && (witness.spawned == Some(true) || self.task_routes.contains_key(&j));
+            if (f.runtime_effects & effect == 0 && !child_suspension)
+                || witness.kind == WitnessKind::Unavailable
+            {
                 continue;
             }
-            let suspension = effect == RuntimeEffects::MAY_SUSPEND.bits();
             if !suspension
                 && self.evidence.get(&effect).is_some_and(|entry| {
                     entry
@@ -1995,16 +2112,23 @@ impl<'a> EffectWalk<'a> {
                 explained.task_relationship = Some(route.clone());
             } else if witness.operation() == Some(&CapabilityOperation::Await)
                 || witness.awaited_type.is_some()
+                || witness.spawned == Some(true)
             {
                 explained.task_relationship = Some(TaskRelationship {
-                    kind: TaskKind::Await,
+                    kind: if witness.spawned == Some(true) {
+                        TaskKind::Spawn
+                    } else {
+                        TaskKind::Await
+                    },
                     function: session.snapshot.functions[via_function].id.clone(),
                     location: witness.location().cloned(),
                     target: None,
                     reason: None,
                 });
             }
-            if suspension {
+            if child_suspension {
+                self.child_suspension_sites.push(explained);
+            } else if suspension {
                 self.suspension_sites.push(explained);
             } else {
                 self.evidence.insert(effect, explained);
@@ -2035,6 +2159,7 @@ impl<'a> EffectWalk<'a> {
             .get(&cause.id)
             .into_iter()
             .flatten()
+            .filter(|site| site.task_site.is_some())
             .map(|site| (site.target.as_str(), site))
             .collect();
         let bucket = matches!(
@@ -2048,30 +2173,27 @@ impl<'a> EffectWalk<'a> {
                 continue;
             }
             let target = &session.snapshot.functions[k];
-            let asynchronous = session.async_functions.contains(&k);
-            let call = if asynchronous || target.synthetic {
-                sites
-                    .get(target.id.as_str())
-                    .map(|site| TaskRelationship {
-                        kind: TaskKind::Spawn,
-                        function: cause.id.clone(),
-                        target: Some(target.id.clone()),
-                        location: Some(site.task_site.as_ref().unwrap_or(&site.location).clone()),
-                        reason: None,
-                    })
-                    .or_else(|| self.dispatch_sites.get(&j).cloned())
+            let spawned = session.spawn_only_edges.contains(&(j, k));
+            let call = if spawned {
+                sites.get(target.id.as_str()).map(|site| TaskRelationship {
+                    kind: TaskKind::Spawn,
+                    function: cause.id.clone(),
+                    target: Some(target.id.clone()),
+                    location: Some(site.task_site.as_ref().unwrap_or(&site.location).clone()),
+                    reason: None,
+                })
             } else {
                 None
             };
             if let Some(origin) = origin {
                 let pending = (k, j, origin, call);
-                if asynchronous && pending.3.is_none() && !self.task_routes.contains_key(&j) {
+                if spawned && pending.3.is_none() && !self.task_routes.contains_key(&j) {
                     self.unlocated_foreign.push_back(pending);
                 } else {
                     self.foreign.push_back(pending);
                 }
             } else {
-                if asynchronous {
+                if spawned {
                     if let Some(mut route) = self.task_routes.get(&j).cloned().or(call) {
                         if !self.task_routes.contains_key(&j) {
                             route.target = Some(target.id.clone());
@@ -2081,14 +2203,14 @@ impl<'a> EffectWalk<'a> {
                         self.unlocated_tasks.push_back((k, j));
                     }
                     continue;
-                } else if target.synthetic
-                    && let Some(call) = call
-                {
-                    self.dispatch_sites.insert(k, call);
                 }
                 self.seen.insert(k);
                 if let Some(route) = self.task_routes.get(&j) {
-                    self.task_routes.insert(k, route.clone());
+                    let mut route = route.clone();
+                    if cause.synthetic {
+                        route.target = Some(target.id.clone());
+                    }
+                    self.task_routes.insert(k, route);
                 }
                 self.queue.push_back((k, Some(j)));
                 self.witness.push(self.reached(k, j));
@@ -2522,3 +2644,131 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod spawn_effect_tests {
+    use super::*;
+
+    fn session(name: &str, body: &str) -> (QuerySession, usize) {
+        let directory = std::env::temp_dir().join(format!(
+            "willow-spawn-evidence-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("main.wi");
+        std::fs::write(&path, format!(
+            "fn worker() {{ let xs = [1, 2]; sleep(1); }} fn caller() {{ {body} }} fn main() {{}}"
+        )).unwrap();
+        let snapshot = crate::CompilerSession::new(
+            path.to_str().unwrap(),
+            "",
+            &crate::CompilerOptions::debug(),
+            None,
+        )
+        .analysis_with_emitter(&mut crate::diagnostics::HumanEmitter)
+        .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        let root = snapshot
+            .functions
+            .iter()
+            .position(|f| f.name == "caller")
+            .unwrap();
+        (QuerySession::new(snapshot).unwrap(), root)
+    }
+
+    #[test]
+    fn explicit_spawn_marks_child_evidence_without_child_suspension() {
+        let (session, root) = session("explicit", "let t = spawn worker(); yield();");
+        assert!(session.snapshot.semantic.async_functions.is_empty());
+        let mut walk = EffectWalk::new(&session, root);
+        walk.run();
+        let allocation = &walk.evidence[&RuntimeEffects::MAY_ALLOCATE.bits()];
+        let route = allocation.task_relationship.as_ref().unwrap();
+        assert!(matches!(route.kind, TaskKind::Spawn));
+        assert!(route.location.is_some());
+        assert!(!walk.suspension_sites.is_empty());
+        assert_eq!(walk.child_suspension_sites.len(), 1);
+        assert!(walk.child_suspension_sites[0].task_relationship.is_some());
+        assert!(walk.suspension_sites.iter().all(|site| {
+            site.task_relationship.as_ref().is_some_and(|route| {
+                matches!(route.kind, TaskKind::Await) && route.target.is_none()
+            })
+        }));
+    }
+
+    #[test]
+    fn child_wait_evidence_survives_without_parent_wait_capability() {
+        let (mut session, root) = session("child-only", "let t = spawn worker();");
+        let function = session.snapshot.functions[root].id.clone();
+        assert_eq!(
+            session.snapshot.functions[root].runtime_effects & RuntimeEffects::MAY_SUSPEND.bits(),
+            0
+        );
+        let mut walk = EffectWalk::new(&session, root);
+        walk.run();
+        assert!(walk.suspension_sites.is_empty());
+        assert_eq!(walk.child_suspension_sites.len(), 1);
+        assert!(!walk.complete_missing_witnesses());
+        let result = session.effects(&function);
+        let QueryData::Effects(effects) = result.data else {
+            panic!("effects result");
+        };
+        assert_eq!(
+            effects.bounds.unwrap().runtime & RuntimeEffects::MAY_SUSPEND.bits(),
+            0
+        );
+        let child: Vec<_> = effects
+            .effect_evidence
+            .unwrap()
+            .into_iter()
+            .filter(|fact| fact.effect == RuntimeEffects::MAY_SUSPEND.bits())
+            .collect();
+        assert_eq!(child.len(), 1);
+        assert!(matches!(
+            child[0].task_relationship.as_ref().unwrap().kind,
+            TaskKind::Spawn
+        ));
+
+        // A conservative parent wait bound still needs a parent witness;
+        // child evidence cannot accidentally satisfy that obligation.
+        session.snapshot.functions[root].runtime_effects |= RuntimeEffects::MAY_SUSPEND.bits();
+        let mut walk = EffectWalk::new(&session, root);
+        walk.run();
+        assert!(walk.complete_missing_witnesses());
+        assert_eq!(
+            walk.evidence[&RuntimeEffects::MAY_SUSPEND.bits()].status,
+            Some(EvidenceStatus::MissingWitness)
+        );
+    }
+
+    #[test]
+    fn mixed_spawn_and_ordinary_sites_keep_ordinary_evidence() {
+        for (name, body) in [
+            ("ordinary-first", "worker(); let t = spawn worker();"),
+            ("spawn-first", "let t = spawn worker(); worker();"),
+            (
+                "indirect-ordinary",
+                "let f = worker; let t = spawn worker(); f();",
+            ),
+        ] {
+            let (session, root) = session(name, body);
+            let mut walk = EffectWalk::new(&session, root);
+            walk.run();
+            assert!(!walk.suspension_sites.is_empty(), "{name}");
+            assert!(
+                walk.suspension_sites
+                    .iter()
+                    .all(|site| if name == "indirect-ordinary" {
+                        // Caller-supplied code cites the indirect site rather
+                        // than attributing its internal wait to this task.
+                        site.task_relationship.is_none()
+                    } else {
+                        site.task_relationship.as_ref().is_some_and(|route| {
+                            matches!(route.kind, TaskKind::Await) && route.target.is_none()
+                        })
+                    }),
+                "{name}"
+            );
+        }
+    }
+}

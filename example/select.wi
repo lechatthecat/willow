@@ -9,13 +9,13 @@
 // use `let v = ch.recv_opt() =>`: `v` is `Option<T>`, `None` once the
 // channel is closed and empty (see channel_close_drain.wi).
 
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn producer(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(42);
     return 0;
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
 
     // Nothing queued yet → `default` runs (non-blocking).
@@ -30,7 +30,7 @@ async fn main() {
     select {
         let v = ch.recv() => { println(v); }
     }
-    await p;
+    p.join();
 
     // A send case is always ready for an unbounded channel.
     let out = Channel<i64>::new();

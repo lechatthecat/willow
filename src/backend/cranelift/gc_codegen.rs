@@ -242,6 +242,17 @@ pub(super) fn emit_gc_heap_store_raw(
             builder.ins().store(flags, vtable, owner, offset + 8);
             return;
         }
+        let owner_type = builder.func.dfg.value_type(owner);
+        let allocation = if destination == GcStoreDestination::AsyncFrameSlot {
+            builder.ins().load(
+                owner_type,
+                flags,
+                owner,
+                super::async_frame_slot_offset(willow_abi::continuation_frame::OWNER_SLOT, 8),
+            )
+        } else {
+            owner
+        };
         let destination = builder.ins().iconst(types::I64, destination as i64);
         let slot = if offset == 0 {
             owner
@@ -252,7 +263,7 @@ pub(super) fn emit_gc_heap_store_raw(
         let old = builder.ins().atomic_load(value_type, flags, slot);
         builder
             .ins()
-            .call(barrier, &[owner, old, value, destination]);
+            .call(barrier, &[allocation, old, value, destination]);
         // Capture and publish the old reference before mutation, even when the
         // replacement is null. Atomic accesses also protect concurrent tracing.
         builder.ins().atomic_store(flags, value, slot);
@@ -608,6 +619,29 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         value_ty: &Type,
         destination: GcStoreDestination,
     ) {
+        if self.is_inline_pair(value_ty)
+            && destination == GcStoreDestination::AsyncFrameSlot
+            && self.suspension.coop_result_offset == Some(offset)
+        {
+            // The runtime task-id word remains at data slot 1. Pair results
+            // reserve data slot 2 for their payload, leaving this shared ABI intact.
+            let (first, payload) = self.builder.ins().isplit(value);
+            self.emit_gc_heap_store_classified(
+                owner,
+                offset,
+                first,
+                self.is_interface_pair(value_ty),
+                destination,
+            );
+            let payload_offset = super::async_frame_slot_offset(
+                2,
+                reference_type(self.module.target_config()).bytes(),
+            );
+            self.builder
+                .ins()
+                .store(MemFlagsData::new(), payload, owner, payload_offset);
+            return;
+        }
         let is_reference = is_gc_managed(value_ty, self.enum_infos);
         let value_has_header = self.is_header_pointer(value_ty)
             || option_repr::option_inner(value_ty).is_some_and(|inner| {
@@ -689,7 +723,19 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             } else {
                 BarrierRefinement::None
             };
-            self.emit_filtered_reference_store(owner, slot, word, destination, refinement, flags);
+            let allocation = if destination == GcStoreDestination::AsyncFrameSlot {
+                self.compiler_frame_owner(owner)
+            } else {
+                owner
+            };
+            self.emit_filtered_reference_store(
+                allocation,
+                slot,
+                word,
+                destination,
+                refinement,
+                flags,
+            );
             if let Some(vtable) = vtable {
                 self.builder.ins().store(flags, vtable, owner, offset + 8);
             }

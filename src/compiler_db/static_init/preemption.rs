@@ -34,7 +34,7 @@ impl StaticInitQueries {
                     // foreign pool/executor; reviewed calls promise bounded work.
                     leaves.insert(FunctionId::free_from_source_name(&f.name));
                 }
-                Item::Function(f) if f.is_async() => {
+                Item::Function(f) if spawns(&f.body) => {
                     tasks.push((FunctionId::free_from_source_name(&f.name), f.span));
                 }
                 Item::Class(c) => {
@@ -43,7 +43,7 @@ impl StaticInitQueries {
                         leaves.insert(FunctionId::method(owner, "init"));
                     }
                     for m in &c.methods {
-                        if m.is_async() {
+                        if spawns(&m.body) {
                             tasks.push((FunctionId::method(owner, &m.name), m.span));
                         }
                     }
@@ -54,6 +54,18 @@ impl StaticInitQueries {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Main runs as a task too once the program starts any other task.
+        if !tasks.is_empty()
+            && let Some(main) = program.items.iter().find_map(|item| match item {
+                Item::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+        {
+            let id = FunctionId::free_from_source_name("main");
+            if !tasks.iter().any(|(task, _)| *task == id) {
+                tasks.push((id, main.span));
             }
         }
         let std_aliases = program
@@ -519,6 +531,13 @@ fn propagate(edges: &[Vec<usize>], mut marked: Vec<bool>) -> (Vec<bool>, Vec<usi
     (marked, origins, visits)
 }
 
+/// Whether a body starts a task: one syntax walk per declaration.
+fn spawns(body: &crate::parser::ast::Block) -> bool {
+    use crate::parser::iter::{AstEvent, AstWalk};
+    AstWalk::new(AstEvent::Block(body))
+        .any(|event| matches!(event, AstEvent::Expr(expr) if expr.spawn_keyword().is_some()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,7 +639,7 @@ mod tests {
 
     #[test]
     fn preemption_indirect_span_uses_only_failed_arity_obligations() {
-        let source = "fn safe()->i64{return 1;}\nasync fn run(f:fn(i64)->i64) {\nlet g=safe; println(g());\nprintln(f(1));\n} fn main(){}";
+        let source = "fn safe()->i64{return 1;}\nfn run(f:fn(i64)->i64) { spawn child();\nlet g=safe; println(g());\nprintln(f(1));\n} fn child() {} fn main(){}";
         for native in [false, true] {
             let diagnostics = errors(source, native);
             let error = diagnostics
@@ -629,7 +648,7 @@ mod tests {
                 .unwrap();
             assert_eq!(error.labels[0].span.line, 4, "{diagnostics:?}");
         }
-        let source = "fn safe()->i64{return 1;} fn looped(x:i64)->i64{let mut n=0;while n<x{n=n+1;}return n;}\nasync fn main(){\nlet g=safe; println(g());\nlet f=looped; println(f(1));\n}";
+        let source = "fn safe()->i64{return 1;} fn looped(x:i64)->i64{let mut n=0;while n<x{n=n+1;}return n;}\nfn child() {} fn main(){spawn child();\nlet g=safe; println(g());\nlet f=looped; println(f(1));\n}";
         assert!(errors(source, true).is_empty());
         let diagnostics = errors(source, false);
         let error = diagnostics
@@ -643,8 +662,8 @@ mod tests {
     fn preemption_unknown_interface_and_callback_fail_closed_on_both_targets() {
         for native in [false, true] {
             for source in [
-                "interface I { fn get(self)->i64; } async fn run(i:I)->i64{return i.get();} fn main(){}",
-                "async fn run(f:fn(i64)->i64)->i64{return f(1);} fn main(){}",
+                "interface I { fn get(self)->i64; } fn run(i:I)->i64{spawn child();return i.get();} fn child() {} fn main(){}",
+                "fn run(f:fn(i64)->i64)->i64{spawn child();return f(1);} fn child() {} fn main(){}",
             ] {
                 let errors = errors(source, native);
                 assert!(
@@ -658,7 +677,7 @@ mod tests {
     #[test]
     fn a9_diagnostic_remedies_match_the_remaining_obligation() {
         // Indirect dispatch reaches the build-wide proof on both capabilities.
-        let source = "fn looped(x:i64)->i64 {let mut n=0;while n<x{n=n+1;}return n;} fn apply(f:fn(i64)->i64)->i64{return f(42);} async fn main(){println(apply(looped));}";
+        let source = "fn looped(x:i64)->i64 {let mut n=0;while n<x{n=n+1;}return n;} fn apply(f:fn(i64)->i64)->i64{return f(42);} fn child() {} fn main(){spawn child();println(apply(looped));}";
         assert!(errors(source, true).is_empty());
         let diagnostics = errors(source, false);
         let diagnostic = diagnostics
@@ -681,7 +700,7 @@ mod tests {
         );
         for native in [false, true] {
             let diagnostics = errors(
-                "async fn run(f:fn(i64)->i64)->i64{return f(1);} fn main(){}",
+                "fn run(f:fn(i64)->i64)->i64{spawn child();return f(1);} fn child() {} fn main(){}",
                 native,
             );
             let diagnostic = diagnostics
@@ -699,7 +718,7 @@ mod tests {
 
     #[test]
     fn preemption_indirect_loop_uses_target_capability() {
-        let source = "fn looped(x:i64)->i64 { let mut n=0; while n<x {n=n+1;} return n; } fn apply(f:fn(i64)->i64)->i64{return f(42);} async fn main(){println(apply(looped));}";
+        let source = "fn looped(x:i64)->i64 { let mut n=0; while n<x {n=n+1;} return n; } fn apply(f:fn(i64)->i64)->i64{return f(42);} fn child() {} fn main(){spawn child();println(apply(looped));}";
         assert!(errors(source, true).is_empty());
         assert!(
             errors(source, false)
@@ -710,8 +729,7 @@ mod tests {
 
     #[test]
     fn preemption_sync_defer_loop_requires_native_stack() {
-        let source =
-            "fn work() { defer { let mut n=0; while n<42 {n=n+1;} } } async fn main(){work();}";
+        let source = "fn work() { defer { let mut n=0; while n<42 {n=n+1;} } } fn child() {} fn main(){spawn child();work();}";
         assert!(errors(source, true).is_empty());
         assert!(
             errors(source, false)
@@ -722,26 +740,26 @@ mod tests {
 
     #[test]
     fn preemption_startup_work_is_not_task_work() {
-        let source = "fn seed()->i64 {let mut n=0;while n<42 {n=n+1;}return n;} class C {pub static x:i64=seed();} async fn main(){println(C::x);}";
+        let source = "fn seed()->i64 {let mut n=0;while n<42 {n=n+1;}return n;} class C {pub static x:i64=seed();} fn main(){println(C::x);}";
         let errors = errors(source, false);
         assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
     fn preemption_matching_foreign_value_uses_bounded_dispatch() {
-        let source = "pub fn foreign(x:i64)->i64 {return x;} fn apply(f:fn(i64)->i64)->i64{return f(41);} async fn main(){println(apply(foreign));}";
+        let source = "pub fn foreign(x:i64)->i64 {return x;} fn apply(f:fn(i64)->i64)->i64{return f(41);} fn child() {} fn main(){spawn child();println(apply(foreign));}";
         assert!(errors(source, true).is_empty());
     }
 
     #[test]
     fn preemption_arity_partitions_unrelated_foreign_values() {
-        let source = "pub fn foreign(x:i64,y:i64)->i64 {return x+y;} fn keep()->fn(i64,i64)->i64{return foreign;} fn add(x:i64)->i64{return x+1;} fn apply(f:fn(i64)->i64)->i64{return f(41);} async fn main(){println(apply(add));}";
+        let source = "pub fn foreign(x:i64,y:i64)->i64 {return x+y;} fn keep()->fn(i64,i64)->i64{return foreign;} fn add(x:i64)->i64{return x+1;} fn apply(f:fn(i64)->i64)->i64{return f(41);} fn child() {} fn main(){spawn child();println(apply(add));}";
         let errors = errors(source, true);
         assert!(errors.is_empty(), "{errors:?}");
     }
     #[test]
     fn function_flow_untyped_empty_candidates_fail_preemption() {
-        let source = "async fn run(f:fn(i64)->i64)->i64 { return f(1); } fn main() {}";
+        let source = "fn run(f:fn(i64)->i64)->i64 { spawn child(); return f(1); } fn child() {} fn main() {}";
         for native in [false, true] {
             let errors = errors_with_keys(source, native, true);
             assert!(

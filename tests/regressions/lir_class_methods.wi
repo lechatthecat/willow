@@ -139,13 +139,13 @@ class Counter {
 
     // An async method. Its parameters live in the heap frame the poll function
     // resumes from, with the receiver in the slot ahead of them.
-    pub async fn delayed(self, extra: i64) -> i64 {
-        await sleep(1);
+    pub fn delayed(self, extra: i64) -> i64 {
+        sleep(1);
         return self.value + extra;
     }
 }
 
-async fn main() {
+fn main() {
     let ledger = new Ledger("ops");
     ledger.add_all([3, 4, 5].freeze());
     println(ledger.total);              // 12
@@ -180,5 +180,5 @@ async fn main() {
     println(counter.scaled(&factor));   // 24
 
     // An async method: the receiver and the parameter both survive the park.
-    println(await counter.delayed(5));  // 11
+    println(counter.delayed(5));  // 11
 }

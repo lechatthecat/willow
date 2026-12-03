@@ -219,11 +219,7 @@ fn task_metadata_bytes(task: &RuntimeTask) -> usize {
     let entry = id + std::mem::size_of::<u64>();
     // The lazy wait/debug boxes themselves: a task that never
     // waits and is never tagged pays for neither.
-    let wait_box = if task.owns_wait_links() {
-        std::mem::size_of::<crate::task::TaskWaitLinks>()
-    } else {
-        0
-    };
+    let wait_box = task.wait_metadata_bytes();
     let debug_box = if task.owns_debug_info() {
         std::mem::size_of::<crate::task::TaskDebugInfo>()
     } else {
@@ -234,8 +230,23 @@ fn task_metadata_bytes(task: &RuntimeTask) -> usize {
     let channels = std::mem::size_of_val(task.wait_channels());
     let preempt = std::mem::size_of::<std::sync::atomic::AtomicBool>();
     let name = task.name().map(|name| name.len()).unwrap_or(0);
-    let spawn_site = task.spawn_site().map(|(file, _)| file.len()).unwrap_or(0);
-    wait_box + debug_box + waiters + awaiting + channels + preempt + name + spawn_site
+    let spawn_site = task
+        .spawn_site()
+        .map(|(file, _)| std::mem::size_of::<(String, u32)>() + file.len())
+        .unwrap_or(0);
+    let execution_site = task
+        .execution_site()
+        .map(std::mem::size_of_val)
+        .unwrap_or(0);
+    wait_box
+        + debug_box
+        + waiters
+        + awaiting
+        + channels
+        + preempt
+        + name
+        + spawn_site
+        + execution_site
 }
 
 fn average_task_bytes(scheduler: &RuntimeScheduler) -> usize {
@@ -496,7 +507,7 @@ fn scaling_05_active_task_footprint_by_workload() {
         );
 
         // Debug-generated: name and spawn site are populated, as they are for
-        // async fns compiled in debug mode.
+        // suspending functions compiled in debug mode.
         let mut scheduler = RuntimeScheduler::with_worker_count(1);
         let start = std::time::Instant::now();
         for index in 0..tasks {

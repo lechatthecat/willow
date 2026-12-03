@@ -70,7 +70,7 @@ class Wide {
     pub field_68: String;
     pub field_69: String;
 }
-async fn main() {
+fn main() {
     let wide = new Wide("x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x");
     let local_0: String = "x" + "";
     let local_1: String = "x" + "";
@@ -142,7 +142,7 @@ async fn main() {
     let local_67: String = "x" + "";
     let local_68: String = "x" + "";
     let local_69: String = "x" + "";
-    await sleep(0);
+    sleep(0);
     gc_minor_collect();
     gc_collect();
     println(wide.field_69);

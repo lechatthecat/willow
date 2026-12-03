@@ -384,7 +384,7 @@ fn return_annotation_diagnostic_spans() {
         for declaration in [
             format!("pub fn all() -> {annotation} {{ return [1]; }}"),
             format!("fn all() -> {annotation} {{ return [1]; }}"),
-            format!("async fn all() -> {annotation} {{ return [1]; }}"),
+            format!("fn all() -> {annotation} {{ return [1]; }}"),
             format!("fn all(x: i64) -> {annotation} {{ return [x]; }}"),
             format!("fn all() ->\n /* before */ {annotation} /* after */ {{ return [1]; }}"),
         ] {

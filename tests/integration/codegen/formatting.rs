@@ -101,7 +101,7 @@ fn interp_11_formatted_panic_in_method() {
 #[test]
 fn interp_12_formatted_panic_in_async_fn() {
     let (out, ok) = compile_and_run_check_exit(
-        "async fn f(n: i64) -> i64 { panic(\"async {}\", n); }\nasync fn main() { println(await f(9)); }",
+        "fn f(n: i64) -> i64 { panic(\"async {}\", n); }\nfn main() { println(f(9)); }",
     );
     assert!(!ok);
     assert!(out.contains("async 9"), "{out}");

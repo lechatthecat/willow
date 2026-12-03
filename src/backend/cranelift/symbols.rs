@@ -166,6 +166,7 @@ pub(crate) fn class_descriptor_symbol(class_name: &str) -> String {
 }
 
 /// `{symbol}$body` — the synchronous body behind task constructor `symbol`.
+#[cfg(test)]
 pub(crate) fn task_body_symbol(symbol: &str) -> String {
     with_role(symbol, "body")
 }
@@ -174,6 +175,23 @@ pub(crate) fn task_body_symbol(symbol: &str) -> String {
 /// constructor `symbol`'s body.
 pub(crate) fn task_run_symbol(symbol: &str) -> String {
     with_role(symbol, "run")
+}
+
+/// `{fn}$poll` — the state-machine body of `async fn main`.
+pub(crate) fn poll_symbol(function_symbol: &str) -> String {
+    with_role(function_symbol, "poll")
+}
+
+/// `{fn}$coop_poll` — the state-machine body of a cooperative async function
+/// or method.
+pub(crate) fn coop_poll_symbol(function_symbol: &str) -> String {
+    with_role(function_symbol, "coop_poll")
+}
+
+/// `{fn}$coop_cancel` — the cancellation entry point paired with a
+/// `$coop_poll` body.
+pub(crate) fn coop_cancel_symbol(function_symbol: &str) -> String {
+    with_role(function_symbol, "coop_cancel")
 }
 
 /// `$lambda.{n}` — the lifted top-level function for the `n`th lambda.

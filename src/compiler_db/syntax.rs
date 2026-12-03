@@ -86,7 +86,10 @@ pub(crate) fn without_spans(value: &Value) -> Value {
 
 fn canonical(value: &Value, keep_spans: bool, keep_ids: bool) -> Value {
     if !keep_spans && span(value).is_some() {
-        return Value::Null;
+        // Optional syntax markers (notably `spawn`) carry their meaning in
+        // presence, independently of their presentation coordinates. Keep
+        // Some(span) distinct from None while erasing its location.
+        return Value::Bool(true);
     }
     match value {
         Value::Object(values) => Value::Object(
@@ -213,11 +216,21 @@ fn reconcile(old: &Value, new: &mut Value, result: &mut Correspondence) {
                                 serde_json::from_value(previous.clone()).expect("initializer");
                             result.unchanged_initializers.insert(expr.id());
                         }
-                    } else if let (Some(old), Some(new)) = (previous.get("id"), value.get_mut("id"))
-                    {
-                        // The semantic owner survives a body edit; descendants
-                        // of changed syntax keep their fresh identities.
-                        *new = old.clone();
+                    } else {
+                        // Changed bodies still have unchanged token prefixes and
+                        // suffixes. Relocate their evidence without reusing the
+                        // changed body's semantic identities or check results.
+                        if let (Some(a), Some(b)) = (
+                            previous.get("span").and_then(span),
+                            value.get("span").and_then(span),
+                        ) {
+                            result.token_ranges.push((a, b));
+                        }
+                        if let (Some(old), Some(new)) = (previous.get("id"), value.get_mut("id")) {
+                            // The semantic owner survives a body edit; descendants
+                            // of changed syntax keep their fresh identities.
+                            *new = old.clone();
+                        }
                     }
                 } else {
                     reconcile(previous, value, result);
@@ -270,18 +283,32 @@ impl Correspondence {
             let next_to = new.partition_point(|(_, span)| span.start < b.end);
             let previous = &old[from..to];
             let current = &new[next_from..next_to];
-            if previous.len() == current.len()
-                && previous.iter().zip(current).all(|(a, b)| a.0 == b.0)
-            {
-                for ((_, a), (_, b)) in previous.iter().zip(current) {
-                    self.spans.insert(*a, *b);
-                    self.token_boundaries
-                        .ends
-                        .insert((a.file_id, a.end), (b.end, b.line, b.col));
-                    self.token_boundaries
-                        .starts
-                        .insert((a.file_id, a.start), (b.start, b.line, b.col));
-                }
+            let prefix = previous
+                .iter()
+                .zip(current)
+                .take_while(|(a, b)| a.0 == b.0)
+                .count();
+            // Compare disjoint tails, so identical ranges are visited only once.
+            // No edit-distance table or search across repeated tokens is needed.
+            let suffix = previous[prefix..]
+                .iter()
+                .rev()
+                .zip(current[prefix..].iter().rev())
+                .take_while(|(a, b)| a.0 == b.0)
+                .count();
+            let matched = previous[..prefix].iter().zip(&current[..prefix]).chain(
+                previous[previous.len() - suffix..]
+                    .iter()
+                    .zip(&current[current.len() - suffix..]),
+            );
+            for ((_, a), (_, b)) in matched {
+                self.spans.insert(*a, *b);
+                self.token_boundaries
+                    .ends
+                    .insert((a.file_id, a.end), (b.end, b.line, b.col));
+                self.token_boundaries
+                    .starts
+                    .insert((a.file_id, a.start), (b.start, b.line, b.col));
             }
         }
     }
@@ -448,6 +475,61 @@ mod tests {
     }
 
     #[test]
+    fn changed_token_ranges_relocate_only_matching_ends_with_linear_storage() {
+        for count in [1, 8, 64, 512] {
+            for (removed, inserted) in [(1, 1), (1, 3), (3, 1), (0, 1), (1, 0)] {
+                // Repeated tokens must not trigger a search across the changed
+                // middle. Both tails have stable, disjoint correspondences.
+                let tokens = |middle: usize, offset: usize, line: usize, label: &str| {
+                    (0..count * 2 + middle)
+                        .map(|index| {
+                            let value = if index < count {
+                                "prefix"
+                            } else if index < count + middle {
+                                label
+                            } else {
+                                "suffix"
+                            };
+                            (
+                                value.to_owned(),
+                                Span::new(
+                                    offset + index * 2,
+                                    offset + index * 2 + 1,
+                                    line,
+                                    index * 2 + 1,
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let old = tokens(removed, 0, 1, "old");
+                let new = tokens(inserted, 10000, 2, "new");
+                let mut correspondence = Correspondence {
+                    token_ranges: vec![(
+                        Span::new(0, old.len() * 2, 1, 1),
+                        Span::new(10000, 10000 + new.len() * 2, 2, 1),
+                    )],
+                    ..Default::default()
+                };
+                correspondence.map_tokens(&old, &new);
+                assert_eq!(correspondence.spans.len(), count * 2);
+                assert_eq!(correspondence.token_boundaries.starts.len(), count * 2);
+                assert_eq!(correspondence.token_boundaries.ends.len(), count * 2);
+                for index in 0..count {
+                    assert_eq!(correspondence.span(old[index].1), Some(new[index].1));
+                    assert_eq!(
+                        correspondence.span(old[count + removed + index].1),
+                        Some(new[count + inserted + index].1)
+                    );
+                }
+                for (_, span) in &old[count..count + removed] {
+                    assert_eq!(correspondence.span(*span), None);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn span_probe_matches_exact_serde_schema() {
         let base = serde_json::json!({"file_id": 7, "start": 1, "end": 9, "line": 2, "col": 3});
         let mut cases = vec![base.clone(), Value::Null, serde_json::json!([])];
@@ -506,6 +588,30 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn spawn_presence_invalidates_bodies_but_relocation_does_not() {
+        for call in ["f()", "value.read()", "Library::read()"] {
+            for (before, after, unchanged) in [
+                (call.to_owned(), format!("spawn {call}"), false),
+                (format!("spawn {call}"), call.to_owned(), false),
+                (format!("spawn {call}"), format!("spawn  {call}"), true),
+            ] {
+                let old = parse(&format!("fn main() {{ let task = {before}; }}"));
+                let mut new = parse(&format!("\nfn main() {{ let task = {after}; }}"));
+                let mut correspondence = Correspondence::default();
+                correspondence.reconcile(&old, &mut new).unwrap();
+                let Item::Function(f) = &new.items[0] else {
+                    panic!()
+                };
+                assert_eq!(
+                    correspondence.unchanged.contains(&f.body.id),
+                    unchanged,
+                    "{before} -> {after}"
+                );
+            }
+        }
     }
 
     #[test]

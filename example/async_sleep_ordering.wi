@@ -12,34 +12,34 @@
 
 import std::collections::Array;
 
-async fn worker(id: i64, millis: i64) -> i64 {
-    await sleep(millis);
+fn worker(id: i64, millis: i64) -> i64 {
+    sleep(millis);
     println(id);
     return id;
 }
 
 // Sleeps without printing, so the "many timers at once" phase stays quiet.
-async fn tick(n: i64) -> i64 {
-    await sleep(1);
+fn tick(n: i64) -> i64 {
+    sleep(1);
     return n;
 }
 
-async fn main() {
+fn main() {
     // Started longest-sleep first: spawn order is the REVERSE of wake order.
     let slow = spawn worker(3, 90);
     let medium = spawn worker(2, 60);
     let fast = spawn worker(1, 30);
 
-    let a = await fast;
-    let b = await medium;
-    let c = await slow;
+    let a = fast.join();
+    let b = medium.join();
+    let c = slow.join();
     println(a + b + c);
 
     // A sleeper that is cancelled after it has already registered its
     // wake-deadline: the pending timer is dropped, so the program does NOT sit
     // out the five-second sleep, and the task is never polled again.
     let abandoned = spawn worker(4, 5000);
-    await sleep(5);           // let it run far enough to register its timer
+    sleep(5);           // let it run far enough to register its timer
     abandoned.cancel();
     println(abandoned.is_cancelled());
 
@@ -55,7 +55,7 @@ async fn main() {
     let mut total = 0;
     let mut k = 0;
     while k < ticks.len() {
-        total = total + await ticks[k];
+        total = total + ticks[k].join();
         k = k + 1;
     }
     println(total);

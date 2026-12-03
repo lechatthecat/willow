@@ -2,12 +2,12 @@
 import native::Source;
 import native::respond;
 
-async fn main() {
-    use events = await Source::new();
+fn main() {
+    use events = Source::new();
     let mut running = true;
     while running {
-        match await events.next_request() {
-            Some(request) => { println(await respond(request)); }
+        match events.next_request() {
+            Some(request) => { println(respond(request)); }
             None => { running = false; }
         }
     }

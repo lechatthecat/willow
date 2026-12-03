@@ -284,8 +284,8 @@ pub fn deferred(n: i64, total: &mut i64) -> i64 {
 }
 
 // A lambda passed as a temporary in an ASYNC module body.
-pub async fn slow(n: i64) -> i64 {
-    await yield();
+pub fn slow(n: i64) -> i64 {
+    yield();
     return apply_twice(|x| x + 1, n);
 }
 "#;
@@ -523,8 +523,8 @@ fn a_lambda_inside_an_async_module_body_is_lifted() {
     let entry = r#"
 import calc;
 
-async fn main() {
-    println(await calc::slow(4));
+fn main() {
+    println(calc::slow(4));
 }
 "#;
     assert_project_output(&calc_project(entry), "main.wi", "6\n");

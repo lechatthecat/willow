@@ -7,7 +7,7 @@ import native;
     return value;
 }
 
-async fn main() {
+fn main() {
     println(read_and_close());
     let mutex = Mutex::new(0);
     lock mutex as value { println(read_and_close()); }

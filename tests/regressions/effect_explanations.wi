@@ -3,7 +3,7 @@
 import std::collections::{Array, Map};
 fn apply(f: fn(i64) -> i64, value: i64) -> i64 { return f(value); }
 fn relay(f: fn(i64) -> i64, value: i64) -> i64 { return apply(f, value); }
-async fn worker(value: i64) -> i64 { return relay(increment, value); }
+fn worker(value: i64) -> i64 { return relay(increment, value); }
 fn increment(value: i64) -> i64 { return value + 1; }
 fn array_len(xs: Array<i64>) -> i64 { return xs.len(); }
 fn frozen_len(xs: FrozenArray<i64>) -> i64 { return xs.len(); }

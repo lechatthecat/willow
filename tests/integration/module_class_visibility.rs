@@ -76,9 +76,9 @@ pub fn column_sum(n: i64) -> i64 {
     return column[0].sum() + column[1].sum();
 }
 
-pub async fn slow_sum(x: i64, y: i64) -> i64 {
+pub fn slow_sum(x: i64, y: i64) -> i64 {
     let p = new Point(x, y);
-    await yield();
+    yield();
     return p.sum();
 }
 "#;
@@ -495,8 +495,8 @@ fn an_async_module_body_resolves_its_own_class() {
 import shapes;
 import report;
 
-async fn main() {
-    println(await shapes::slow_sum(3, 4));
+fn main() {
+    println(shapes::slow_sum(3, 4));
     println(report::cell_row(8, 0));
 }
 "#;

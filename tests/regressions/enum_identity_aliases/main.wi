@@ -57,12 +57,12 @@ fn bumped(r: Rank) -> i64 {
     return f(r);
 }
 
-async fn measured(r: Rank) -> i64 {
-    await sleep(1);
+fn measured(r: Rank) -> i64 {
+    sleep(1);
     return score(r) * 100;
 }
 
-async fn main() {
+fn main() {
     // Written one way, matched another.
     println(score(Rank::High));
     println(tag(Rank::Low));
@@ -100,5 +100,5 @@ async fn main() {
     println(Rank::High != signal::Level::Low);
 
     // Async body, same alias.
-    println(await measured(Rank::Mid));
+    println(measured(Rank::Mid));
 }

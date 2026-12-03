@@ -1,0 +1,18 @@
+fn increment(value: i64) -> i64 {
+    yield();
+    return value + 1;
+}
+
+fn fallback() -> Option<i64> {
+    sleep(1);
+    return Some(42);
+}
+
+fn main() {
+    let present: Option<i64> = Some(41);
+    let absent: Option<i64> = None;
+    println(present.map(increment).unwrap());
+    println(absent.or_else(fallback).unwrap());
+    let task = spawn increment(41);
+    println(task.join());
+}

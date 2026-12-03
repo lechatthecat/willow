@@ -408,15 +408,7 @@ fn main() {
 //     counter is not a suspension, so it must not become one.
 #[test]
 fn gcstat_18_read_inside_an_async_function() {
-    let source = "async fn probe() -> bool {
-    let before: i64 = gc_allocated_bytes();
-    await yield();
-    return gc_allocated_bytes() >= 0 && before >= 0;
-}
-async fn main() {
-    println(await probe());
-}
-";
+    let source = "fn probe() -> bool {\n    let before: i64 = gc_allocated_bytes();\n    yield();\n    return gc_allocated_bytes() >= 0 && before >= 0;\n}\nfn main() {\n    println(probe());\n}\n";
     assert_project_output(source, "true\n");
 }
 

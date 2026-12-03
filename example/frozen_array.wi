@@ -2,21 +2,21 @@
 //
 // `arr.freeze()` returns a FrozenArray<T>: an independent immutable copy with no
 // mutation API (reads via for-in, `[i]`, and `.len()`). Because it can never change, a
-// FrozenArray<T> is Sync when T is Sync, so it may be shared across async tasks
+// FrozenArray<T> is Sync when T is Sync, so it may be shared across spawned tasks
 // (a plain mutable `Array<T>` is not Sync and would be rejected, E2402).
 
 import std::collections::Array;
 
-async fn total(fa: FrozenArray<i64>) -> i64 {
+fn total(fa: FrozenArray<i64>) -> i64 {
     let mut sum = 0;
     for value in fa {
-        await sleep(1);
+        sleep(1);
         sum = sum + value;
     }
     return sum;
 }
 
-async fn main() {
+fn main() {
     let xs: Array<i64> = [1, 2, 3, 4];
     let snapshot = xs.freeze();   // immutable copy
 
@@ -24,6 +24,6 @@ async fn main() {
     println(xs.len());            // 5
     println(snapshot.len());      // 4
 
-    // The frozen snapshot is Sync, so it can be handed to an async task.
-    println(await total(snapshot));   // 1 + 2 + 3 + 4 = 10
+    // The frozen snapshot is Sync, so it can be handed to a spawned task.
+    println(total(snapshot));   // 1 + 2 + 3 + 4 = 10
 }

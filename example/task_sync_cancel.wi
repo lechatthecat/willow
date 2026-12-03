@@ -5,7 +5,7 @@ fn parked(ready: AtomicBool) {
     ready.store(true);
     while true {}
 }
-async fn worker(ready: AtomicBool, mutex: Mutex<i64>) {
+fn worker(ready: AtomicBool, mutex: Mutex<i64>) {
     defer { println("async outer"); }
     lock mutex as mut value {
         value = 42;
@@ -14,13 +14,13 @@ async fn worker(ready: AtomicBool, mutex: Mutex<i64>) {
         println("unreachable");
     }
 }
-async fn main() {
+fn main() {
     let ready = AtomicBool::new(false);
     let mutex = Mutex::new(0);
     let scope = TaskScope::new();
     scope.add(spawn worker(ready, mutex));
-    while !ready.load() { await yield(); }
+    while !ready.load() { yield(); }
     scope.cancel();
-    await scope.finish();
+    scope.finish().join();
     lock mutex as value { println(value); }
 }

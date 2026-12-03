@@ -414,19 +414,11 @@ fn item_import_12_the_import_is_visible_in_an_async_function() {
             ("leaf.wi", "pub fn value() -> i64 { return 40; }\n"),
             (
                 "lib.wi",
-                "import leaf::value;
-
-pub async fn calc() -> i64 { return value() + 2; }
-",
+                "import leaf::value;\n\npub fn calc() -> i64 { return value() + 2; }\n",
             ),
             (
                 "app.wi",
-                "import lib;
-
-async fn main() {
-    println(await lib::calc());
-}
-",
+                "import lib;\n\nfn main() {\n    println(lib::calc());\n}\n",
             ),
         ],
         "42\n",

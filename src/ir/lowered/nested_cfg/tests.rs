@@ -28,7 +28,7 @@ fn inherited_calls_resolve_once_before_their_operands() {
             panic!("expected return");
         };
         let resolution = LoweringDeclarations::new(&hir.resolution);
-        let mut builder = Builder::new(&f.params, false, &resolution);
+        let mut builder = Builder::new(&f.params, &resolution);
         DECLARED_METHOD_LOOKUPS.set(0);
         lower(&mut builder, root).expect("nested calls");
         assert_eq!(DECLARED_METHOD_LOOKUPS.get(), 2 * count);
@@ -93,7 +93,7 @@ fn wide_enum_stores_borrow_metadata_before_a_propagating_payload() {
                 panic!("expected enum initializer");
             };
             let resolution = LoweringDeclarations::new(&hir.resolution);
-            let mut builder = Builder::new(&f.params, false, &resolution);
+            let mut builder = Builder::new(&f.params, &resolution);
             builder.return_type = f.return_type.clone();
             let mut ctx = NestedCfg::new(&mut builder, root);
             REBUILT_TYPE_NODES.set(0);
@@ -182,7 +182,7 @@ fn pending_calls_only_copy_the_required_callee_snapshots() {
                 ));
                 let (f, root) = returning_probe(&hir.functions);
                 let resolution = LoweringDeclarations::new(&hir.resolution);
-                let mut builder = Builder::new(&f.params, false, &resolution);
+                let mut builder = Builder::new(&f.params, &resolution);
                 let mut ctx = NestedCfg::new(&mut builder, root);
                 let initial_locals = ctx.builder.locals.len();
 
@@ -265,7 +265,7 @@ fn interface_argument_validation_skips_the_declared_result() {
         ));
         let (f, root) = returning_probe(&hir.functions);
         let resolution = LoweringDeclarations::new(&hir.resolution);
-        let mut builder = Builder::new(&f.params, false, &resolution);
+        let mut builder = Builder::new(&f.params, &resolution);
         let mut ctx = NestedCfg::new(&mut builder, root);
         REBUILT_TYPE_NODES.set(0);
         let work = ctx.pending.pop().unwrap();
@@ -299,7 +299,7 @@ fn queued_argument_coercions_use_the_validated_parameter() {
             panic!("expected named call");
         };
         let resolution = LoweringDeclarations::new(&hir.resolution);
-        let mut builder = Builder::new(&f.params, false, &resolution);
+        let mut builder = Builder::new(&f.params, &resolution);
         let mut ctx = NestedCfg::new(&mut builder, root);
         // Compatibility checks can visit base classes. Charge that work separately.
         let params = &resolution.functions[callee].params;
@@ -364,7 +364,7 @@ fn wide_format_pushes_borrowed_segments_in_evaluation_order() {
                 panic!("expected format call")
             };
             let resolution = LoweringDeclarations::new(&hir.resolution);
-            let mut builder = Builder::new(&f.params, false, &resolution);
+            let mut builder = Builder::new(&f.params, &resolution);
             let mut ctx = NestedCfg::new(&mut builder, root);
             SPEC_PARSES.set(0);
             DECODED_LITERAL_BYTES.set(0);
@@ -484,7 +484,7 @@ fn method_receiver_chains_materialize_conversions_only_at_emission() {
                     panic!("expected receiver chain")
                 };
                 let resolution = LoweringDeclarations::new(&hir.resolution);
-                let mut builder = Builder::new(&f.params, false, &resolution);
+                let mut builder = Builder::new(&f.params, &resolution);
                 builder.return_type = f.return_type.clone();
                 let mut ctx = NestedCfg::new(&mut builder, root);
                 DECLARED_METHOD_LOOKUPS.set(0);
@@ -665,7 +665,7 @@ fn converted_self_parameters_borrow_the_whole_receiver() {
             ));
             assert_eq!(REBUILT_TYPE_NODES.get(), 0);
             assert_eq!(crate::parser::ast::HASHED_TYPE_NODES.get(), 0);
-            let mut builder = Builder::new(&[], false, &declarations);
+            let mut builder = Builder::new(&[], &declarations);
             let ctx = NestedCfg::new(&mut builder, &args[0]);
             assert!(ctx.method_conversions(&sig, &args).is_none());
             assert_eq!(REBUILT_TYPE_NODES.get(), 0);
@@ -722,7 +722,7 @@ fn sequential_and_overlapping_calls_keep_only_borrowed_conversions() {
                     panic!("expected return")
                 };
                 let resolution = LoweringDeclarations::new(&hir.resolution);
-                let mut builder = Builder::new(&f.params, false, &resolution);
+                let mut builder = Builder::new(&f.params, &resolution);
                 let mut ctx = NestedCfg::new(&mut builder, root);
                 crate::ir::typed_ast::BINDING_INDEX_ENTRIES.set(0);
                 let mut peak_consumers = 0;
@@ -849,18 +849,18 @@ fn borrowed_conversion_checks_callable_storage_and_nominal_ancestors() {
 #[test]
 fn construction_lookups_nested_dispatch_empty_and_missing_variants() {
     super::super::tests::check_empty_and_missing_variants(|resolution, expr| {
-        let mut builder = Builder::new(&[], false, resolution);
+        let mut builder = Builder::new(&[], resolution);
         let mut ctx = NestedCfg::new(&mut builder, expr);
-        ctx.schedule(expr).expect("static call dispatch")
+        ctx.schedule(expr, false).expect("static call dispatch")
     });
 }
 
 #[test]
 fn inherited_method_cache_nested_misses() {
     super::super::tests::check_inherited_method_misses(|resolution, expr| {
-        let mut builder = Builder::new(&[], false, resolution);
+        let mut builder = Builder::new(&[], resolution);
         NestedCfg::new(&mut builder, expr)
-            .schedule(expr)
+            .schedule(expr, false)
             .expect("method dispatch")
     });
 }

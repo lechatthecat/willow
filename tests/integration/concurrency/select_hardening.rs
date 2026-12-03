@@ -34,7 +34,7 @@ use super::*;
 fn sel_arg_01_join_with_argument_is_rejected() {
     assert_compile_error_contains(
         r#"
-async fn work() -> i64 {
+fn work() -> i64 {
     return 1;
 }
 
@@ -59,7 +59,7 @@ fn main() {
 fn sel_arg_02_let_join_with_argument_is_rejected() {
     assert_compile_error_contains(
         r#"
-async fn work() -> i64 {
+fn work() -> i64 {
     return 1;
 }
 
@@ -111,11 +111,11 @@ fn main() {
 fn sel_arg_05_argument_free_forms_still_parse() {
     let (out, ok) = compile_and_run(
         r#"
-async fn work() -> i64 {
+fn work() -> i64 {
     return 11;
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.send(5);
     select {
@@ -124,7 +124,7 @@ async fn main() {
     }
     let t = spawn work();
     select {
-        let v = await t => { println(v); }
+        let v = t.join() => { println(v); }
         sleep(60000) => { println(0); }
     }
 }
@@ -140,19 +140,19 @@ fn sel_to_01_near_timeout_beats_far_off_task() {
     // the timer wins also proves the test did not let the task finish early.
     let (out, ok) = compile_and_run(
         r#"
-async fn slow() -> i64 {
+fn slow() -> i64 {
     let gate = Channel<i64>::new(); gate.recv();
     return 1;
 }
 
-async fn main() {
+fn main() {
     let t = spawn slow();
     select {
-        let v = await t => { println(v); }
+        let v = t.join() => { println(v); }
         sleep(30) => { println("timeout"); }
     }
     t.cancel();
-    await t.result();
+    t.join_result();
 }
 "#,
     );
@@ -164,15 +164,15 @@ async fn main() {
 fn sel_to_02_task_that_finishes_first_beats_the_timeout() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn quick(owner: i64) -> i64 {
-    while !test_task_parked(owner) { await yield(); }
+fn quick(owner: i64) -> i64 {
+    while !test_task_parked(owner) { yield(); }
     return 42;
 }
 
-async fn main() {
+fn main() {
     let t = spawn quick(test_current_task());
     select {
-        let v = await t => { println(v); }
+        let v = t.join() => { println(v); }
         sleep(60000) => { println("timeout"); }
     }
 }
@@ -187,24 +187,24 @@ async fn main() {
 fn sel_to_03_nearest_of_several_timeouts_fires() {
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-async fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }
-async fn advance(owner: i64) {
-    while !test_task_parked(owner) { await yield(); }
+fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }
+fn advance(owner: i64) {
+    while !test_task_parked(owner) { yield(); }
     test_set_time(30);
     test_wake_task(owner);
 }
-async fn main() {
+fn main() {
     test_set_time(0);
     let t = spawn slow();
     let driver = spawn advance(test_current_task());
     select {
-        let v = await t => { println(v); }
+        let v = t.join() => { println(v); }
         sleep(3000) => { println("late"); }
         sleep(30) => { println("early"); }
     }
     t.cancel();
-    await t.result();
-    await driver;
+    t.join_result();
+    driver.join();
 }
 "#,
         &[],
@@ -256,21 +256,21 @@ fn sel_to_06_timeout_fires_while_other_tasks_keep_progressing() {
     // Its lifetime is independent of how quickly the host runs a fixed loop.
     let (out, ok) = compile_and_run(
         r#"
-async fn chatty(stop: AtomicBool, ticks: AtomicI64) -> i64 {
-    while !stop.load() { ticks.add(1); await yield(); }
+fn chatty(stop: AtomicBool, ticks: AtomicI64) -> i64 {
+    while !stop.load() { ticks.add(1); yield(); }
     return ticks.load();
 }
-async fn main() {
+fn main() {
     let stop = AtomicBool::new(false);
     let ticks = AtomicI64::new(0);
     let t = spawn chatty(stop, ticks);
-    while ticks.load() < 1 { await yield(); }
+    while ticks.load() < 1 { yield(); }
     select {
-        let v = await t => { println(v); }
+        let v = t.join() => { println(v); }
         sleep(40) => { println("timeout"); }
     }
     stop.store(true);
-    if await t < 1 { panic("worker made no progress"); }
+    if t.join() < 1 { panic("worker made no progress"); }
 }
 "#,
     );
@@ -284,14 +284,14 @@ fn sel_gc_01_send_value_survives_collection_during_the_probe_loop() {
     // every probe iteration — including the scheduler drives that collect.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn drainer(ch: Channel<String>, owner: i64) -> String {
-    while !test_task_parked(owner) { await yield(); }
+fn drainer(ch: Channel<String>, owner: i64) -> String {
+    while !test_task_parked(owner) { yield(); }
     gc_collect();
     return ch.recv();
 }
 
 fn value(calls: AtomicI64) -> String { calls.add(1); return "second" + "!"; }
-async fn main() {
+fn main() {
     let calls = AtomicI64::new(0);
     let ch = Channel<String>::with_capacity(1);
     ch.send("first");
@@ -300,7 +300,7 @@ async fn main() {
         ch.send(value(calls)) => { println("sent"); }
     }
     if calls.load() != 1 { panic("send operand evaluated again"); }
-    println(await d);
+    println(d.join());
     println(ch.recv());
 }
 "#,
@@ -337,14 +337,14 @@ fn main() {
 fn sel_gc_03_task_await_binding_survives_collection_in_the_body() {
     let (out, ok) = compile_and_run(
         r#"
-async fn work() -> String {
+fn work() -> String {
     return "res" + "ult";
 }
 
-async fn main() {
+fn main() {
     let t = spawn work();
     select {
-        let v = await t => {
+        let v = t.join() => {
             gc_collect();
             println(v);
         }
@@ -363,15 +363,15 @@ fn sel_gc_04_temporary_task_handle_stays_alive_across_the_probe_loop() {
     // only thing keeping the async frame (and its result) reachable.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn slow(owner: i64) -> String {
-    while !test_task_parked(owner) { await yield(); }
+fn slow(owner: i64) -> String {
+    while !test_task_parked(owner) { yield(); }
     gc_collect();
     return "late" + "-value";
 }
 
-async fn main() {
+fn main() {
     select {
-        let v = await spawn slow(test_current_task()) => { println(v); }
+        let v = (spawn slow(test_current_task())).join() => { println(v); }
         sleep(60000) => { println("timeout"); }
     }
 }
@@ -389,15 +389,15 @@ fn sel_gc_05_cooperative_await_binding_survives_allocation_pressure() {
     // collection reclaims the result before it is printed.
     let (out, ok) = compile_and_run_gc_stress_all(
         r#"
-async fn work() -> String {
-    await yield();
+fn work() -> String {
+    yield();
     return "awaited" + "-ok";
 }
 
-async fn main() {
+fn main() {
     let t = spawn work();
     select {
-        let v = await t => {
+        let v = t.join() => {
             let mut i = 0;
             while i < 200 {
                 let junk = "x" + "y";
@@ -419,20 +419,20 @@ async fn main() {
 fn sel_gc_06_reference_bindings_round_trip_under_gc_stress() {
     let (out, ok) = compile_and_run_gc_stress_all(
         r#"
-async fn producer(ch: Channel<String>) -> String {
-    await yield();
+fn producer(ch: Channel<String>) -> String {
+    yield();
     ch.send("payload" + "-1");
     return "produced";
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<String>::with_capacity(2);
     let p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
         sleep(60000) => { println("timeout"); }
     }
-    println(await p);
+    println(p.join());
 }
 "#,
     );
@@ -446,29 +446,29 @@ fn sel_cancel_01_cancelled_task_waiter_does_not_strand_the_awaitee() {
     // gated until cancellation cleanup finishes, then still delivers its value.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn target(ch: Channel<i64>, gate: Channel<i64>) -> i64 {
+fn target(ch: Channel<i64>, gate: Channel<i64>) -> i64 {
     gate.recv();
     ch.send(7);
     return 7;
 }
-async fn watcher(ch: Channel<i64>, gate: Channel<i64>) -> i64 {
+fn watcher(ch: Channel<i64>, gate: Channel<i64>) -> i64 {
     let t = spawn target(ch, gate);
     select {
-        let v = await t => { return v; }
+        let v = t.join() => { return v; }
         sleep(60000) => { panic("select waiter timed out"); }
     }
     return -1;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let gate = Channel<i64>::new();
     test_observe_next_task();
     let w = spawn watcher(ch, gate);
     let id = test_observed_task();
     if id <= 0 { panic("watcher did not spawn"); }
-    while !test_task_parked(id) { await yield(); }
+    while !test_task_parked(id) { yield(); }
     w.cancel();
-    await w.result();
+    w.join_result();
     gate.send(1);
     println(ch.recv());
 }
@@ -688,8 +688,8 @@ fn selroot_02_temporary_channel_still_delivers_its_value() {
     // the select must probe the SAME object it stashed for the value to arrive.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn feed(ch: Channel<String>) -> i64 {
-    while test_channel_waits() < 1 { await yield(); }
+fn feed(ch: Channel<String>) -> i64 {
+    while test_channel_waits() < 1 { yield(); }
     gc_collect();
     ch.send("fed" + "-value");
     return 0;
@@ -707,7 +707,7 @@ fn exercise() {
         sleep(60000) => { println("timeout"); }
     }
 }
-async fn main() { test_observe_next_task(); exercise(); }
+fn main() { test_observe_next_task(); exercise(); }
 "#,
         &[("WILLOW_GC_STRESS", "all")],
     );
@@ -870,13 +870,13 @@ fn chroot_01_sync_send_of_a_computed_string_into_a_full_bounded_channel() {
     // the runtime call.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-async fn drain(ch: Channel<String>, done: Channel<i64>) -> i64 {
+fn drain(ch: Channel<String>, done: Channel<i64>) -> i64 {
     let mut n = 0;
     while n < 3 {
         if n < 2 {
-            while test_sync_send_waits() < n + 1 { await yield(); }
+            while test_sync_send_waits() < n + 1 { yield(); }
         } else {
-            while test_sync_recv_waits() < 1 { await yield(); }
+            while test_sync_recv_waits() < 1 { yield(); }
         }
         gc_collect();
         println(ch.recv());
@@ -926,8 +926,8 @@ fn main() {
 fn chroot_03_sync_recv_that_blocks_keeps_a_temporary_channel_alive() {
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-async fn feed(ch: Channel<String>) -> i64 {
-    while test_sync_recv_waits() < 1 { await yield(); }
+fn feed(ch: Channel<String>) -> i64 {
+    while test_sync_recv_waits() < 1 { yield(); }
     gc_collect();
     ch.send("late" + "-payload");
     return 0;
@@ -955,14 +955,14 @@ fn chroot_04_i64_elements_round_trip_through_the_same_blocking_path() {
     // an unbalanced pop here would corrupt the shadow stack.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-async fn drain(ch: Channel<i64>, done: Channel<i64>) -> i64 {
+fn drain(ch: Channel<i64>, done: Channel<i64>) -> i64 {
     let mut total = 0;
     let mut n = 0;
     while n < 4 {
         if n < 3 {
-            while test_sync_send_waits() < n + 1 { await yield(); }
+            while test_sync_send_waits() < n + 1 { yield(); }
         } else {
-            while test_sync_recv_waits() < 1 { await yield(); }
+            while test_sync_recv_waits() < 1 { yield(); }
         }
         gc_collect();
         total = total + ch.recv();
@@ -1005,13 +1005,13 @@ class Item {
     }
 }
 
-async fn drain(ch: Channel<Item>, done: Channel<i64>) -> i64 {
+fn drain(ch: Channel<Item>, done: Channel<i64>) -> i64 {
     let mut n = 0;
     while n < 2 {
         if n < 1 {
-            while test_sync_send_waits() < n + 1 { await yield(); }
+            while test_sync_send_waits() < n + 1 { yield(); }
         } else {
-            while test_sync_recv_waits() < 1 { await yield(); }
+            while test_sync_recv_waits() < 1 { yield(); }
         }
         gc_collect();
         let item = ch.recv();

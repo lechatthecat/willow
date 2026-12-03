@@ -9,38 +9,38 @@
 
 // Dead before the await: `scratch` is consumed by the println above it and never
 // read again.
-async fn dead_before_await(n: i64) -> i64 {
+fn dead_before_await(n: i64) -> i64 {
     let scratch = n * 2;
     println(scratch);
-    await sleep(1);
+    sleep(1);
     return n;
 }
 
 // Live across the suspension: `kept` is written before the await and read after
 // it, so its stack slot has to survive the park.
-async fn live_across_await(n: i64) -> i64 {
+fn live_across_await(n: i64) -> i64 {
     let kept = n + 100;
-    await sleep(1);
+    sleep(1);
     return kept;
 }
 
 // `carried` is read textually before the await, but the back edge means that
 // read executes after the await on every iteration but the first.
-async fn loop_carried(n: i64) -> i64 {
+fn loop_carried(n: i64) -> i64 {
     let mut carried = n;
     let mut i = 0;
     while i < 3 {
         carried = carried + i;
-        await sleep(1);
+        sleep(1);
         i = i + 1;
     }
     return carried;
 }
 
 // Only one branch reads it after the await.
-async fn branch_union(n: i64) -> i64 {
+fn branch_union(n: i64) -> i64 {
     let maybe = n + 7;
-    await sleep(1);
+    sleep(1);
     if n > 0 {
         return maybe;
     }
@@ -49,48 +49,48 @@ async fn branch_union(n: i64) -> i64 {
 
 // Shadowing. The inner `value` is a different binding from the outer one; the
 // inner one crosses the await, the outer one is dead by then.
-async fn shadowed(n: i64) -> i64 {
+fn shadowed(n: i64) -> i64 {
     let value = n;
     println(value);
     if n > 0 {
         let value = n * 10;
-        await sleep(1);
+        sleep(1);
         return value;
     }
     return 0;
 }
 
 // A GC-managed local read before the suspension and dead after it.
-async fn gc_local_dead_at_suspend(n: i64) -> i64 {
+fn gc_local_dead_at_suspend(n: i64) -> i64 {
     let label = "task";
     println(label);
-    await sleep(1);
+    sleep(1);
     return n;
 }
 
 // A GC-managed local that is never read. Its stack root must stay balanced
 // across the park.
-async fn unread_gc_local(n: i64) -> i64 {
+fn unread_gc_local(n: i64) -> i64 {
     let unused = "task";
-    await sleep(1);
+    sleep(1);
     return n;
 }
 
 // A GC-managed local that really does cross the suspension.
-async fn gc_local_across_await(n: i64) -> i64 {
+fn gc_local_across_await(n: i64) -> i64 {
     let greeting = "hello";
-    await sleep(1);
+    sleep(1);
     println(greeting);
     return n;
 }
 
-async fn main() {
-    println(await dead_before_await(1));
-    println(await live_across_await(2));
-    println(await loop_carried(10));
-    println(await branch_union(5));
-    println(await shadowed(3));
-    println(await gc_local_dead_at_suspend(4));
-    println(await unread_gc_local(7));
-    println(await gc_local_across_await(6));
+fn main() {
+    println(dead_before_await(1));
+    println(live_across_await(2));
+    println(loop_carried(10));
+    println(branch_union(5));
+    println(shadowed(3));
+    println(gc_local_dead_at_suspend(4));
+    println(unread_gc_local(7));
+    println(gc_local_across_await(6));
 }

@@ -38,7 +38,6 @@ mod signature;
 pub use check_lambda_match::LambdaCapture;
 #[cfg(test)]
 mod api_naming_tests;
-mod async_retention;
 #[cfg(test)]
 mod builtin_contract_tests;
 #[cfg(test)]
@@ -287,6 +286,8 @@ pub struct TypeChecker {
     /// reported once by the final checking phase.
     pub(crate) template_precheck: bool,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
+    /// Per-callable argument retention, for loans to spawned calls.
+    loan_retention: HashMap<FunctionId, crate::compiler_db::effects::LoanRetention>,
     effect_inputs: crate::compiler_db::effects::EffectInputs,
     /// Function values and indirect calls for E2604.
     indirect_lock: crate::semantic::indirect_lock::IndirectInputs,
@@ -480,6 +481,7 @@ impl TypeChecker {
             source_imports_checked: false,
             template_precheck: false,
             task_method_calls: Vec::new(),
+            loan_retention: HashMap::new(),
             effect_inputs: Default::default(),
             indirect_lock: Default::default(),
             effect_graph_only: None,
@@ -1024,7 +1026,6 @@ impl TypeChecker {
                     params,
 
                     is_static: method.is_static(),
-                    is_async: method.is_async(),
                     return_type: self.normalize_decl_type(
                         &method.return_type,
                         method.span,
@@ -1937,12 +1938,23 @@ impl TypeChecker {
     /// representation, and a callee that assumes less is sound.
     fn same_param_contract(&self, expected: &Type, actual: &Type) -> bool {
         match (expected, actual) {
-            (Type::Fn(ep, er), Type::Closure(ap, ar)) => self.same_type_identity(
-                &Type::Closure(ep.clone(), er.clone()),
-                &Type::Closure(ap.clone(), ar.clone()),
-            ),
+            (Type::Fn(ep, er), Type::Closure(ap, ar)) => {
+                ep.len() == ap.len()
+                    && ep
+                        .iter()
+                        .zip(ap)
+                        .all(|(e, a)| self.same_type_identity(e, a))
+                    && self.same_type_identity(er, ar)
+            }
             _ => self.same_type_identity(expected, actual),
         }
+    }
+
+    /// Returning a stronger callable guarantee is sound; requiring a stronger
+    /// parameter guarantee is not. Reverse only the callable-kind direction,
+    /// while keeping all parameter/result component identities exact.
+    fn same_return_contract(&self, expected: &Type, actual: &Type) -> bool {
+        self.same_param_contract(actual, expected)
     }
 
     fn same_type_identity(&self, mut expected: &Type, mut actual: &Type) -> bool {
@@ -2330,7 +2342,7 @@ impl TypeChecker {
     }
 
     /// [`Self::push_type_mismatch`] for a mismatch caused by `value`: a task
-    /// whose result would fit gets the `await` hint.
+    /// whose result would fit gets the `join` hint.
     fn push_value_type_mismatch(
         &mut self,
         expected: &Type,
@@ -2340,20 +2352,19 @@ impl TypeChecker {
     ) {
         let code = self.type_mismatch_error_code(expected, found);
         let diagnostic = self.type_mismatch_diagnostic(code, expected, found, span);
-        self.push(self.with_task_await_help(diagnostic, expected, found, value));
+        self.push(self.with_task_join_help(diagnostic, expected, found, value));
     }
 
-    /// When `value` is a task (or other awaitable) whose result fits
-    /// `expected`, say so: in an async body suggest `await value`, elsewhere
-    /// explain that only an async function can wait for it.
-    fn with_task_await_help(
+    /// When `value` is a task whose result fits `expected`, say how to get
+    /// the result: call a spawned callee directly, or join the handle.
+    fn with_task_join_help(
         &self,
         diagnostic: Diagnostic,
         expected: &Type,
         found: &Type,
         value: &Expr,
     ) -> Diagnostic {
-        let Some(output) = await_output_type(found) else {
+        let Some(output) = types::join_handle_result_type(found) else {
             return diagnostic;
         };
         if Self::contains_error_type(&output) || !self.types_compatible(expected, &output) {
@@ -2361,32 +2372,20 @@ impl TypeChecker {
         }
         let output = self.diagnostic_type_name(&output);
         let found = self.diagnostic_type_name(found);
-        let text = expr_text::simple_expr_text(value);
-        let is_call = matches!(
-            value,
-            Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)
-        );
-        let subject = match (&text, is_call) {
-            (Some(text), true) => format!("`{text}` is an async call that gives `{found}`"),
-            (Some(text), false) => format!("`{text}` is a `{found}`"),
-            (None, true) => format!("this is an async call that gives `{found}`"),
-            (None, false) => format!("this value is a `{found}`"),
+        let help = match expr_text::simple_expr_text(value) {
+            Some(text) => match text.strip_prefix("spawn ") {
+                Some(call) => format!(
+                    "`{text}` starts a task and gives `{found}`; call `{call}` directly for its `{output}` result, or join the task with `.join()`"
+                ),
+                None => format!(
+                    "`{text}` is a `{found}`; write `{text}.join()` to wait for its `{output}` result"
+                ),
+            },
+            None => format!(
+                "this value is a `{found}`; call `.join()` on it to wait for its `{output}` result"
+            ),
         };
-        let awaited = text.map_or_else(
-            || "`await` it".to_string(),
-            // `spawn` is only ever the outermost prefix; the direct await of
-            // the same call waits for the result without a separate task.
-            |t| format!("write `await {}`", t.strip_prefix("spawn ").unwrap_or(&t)),
-        );
-        if self.local.current_async_context {
-            diagnostic.with_help(format!(
-                "{subject}; {awaited} to wait for its `{output}` result"
-            ))
-        } else {
-            diagnostic.with_help(format!(
-                "{subject}, not its `{output}` result; only an `async` function can wait for it, so mark this function `async` and {awaited}"
-            ))
-        }
+        diagnostic.with_help(help)
     }
 
     /// [`Self::push_type_mismatch_with_code`] with the code chosen by
@@ -2549,7 +2548,6 @@ fn imported_class_info_from_decl(
                 params,
 
                 is_static: method.is_static(),
-                is_async: method.is_async(),
                 return_type: qualify(&method.return_type),
                 public: method.public(),
                 protected: method.protected(),

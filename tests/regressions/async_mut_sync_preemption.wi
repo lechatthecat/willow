@@ -6,14 +6,14 @@ fn heavy(x: &mut i64) {
         i = i + 1;
     }
 }
-async fn work(x: &mut i64) -> i64 {
+fn work(x: &mut i64) -> i64 {
     heavy(&x);
-    await yield();
+    yield();
     return x;
 }
-async fn main() {
+fn main() {
     let mut x = 0;
-    let result = await work(&x);
+    let result = work(&x);
     println(result);
     println(x);
 }

@@ -23,7 +23,7 @@ fn cancel_01_request_visible_immediately() {
     // An unsent channel prevents completion before cancel even if another
     // worker runs the entire body before main resumes.
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); println(h.is_cancelled()); }",
+        "fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); println(h.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\n");
@@ -34,20 +34,20 @@ fn cancel_02_while_parked_on_timer() {
     // The virtual clock stays at zero; only cancellation can release this timer.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-async fn t(ready: Channel<i64>) -> i64 {
+fn t(ready: Channel<i64>) -> i64 {
     ready.send(test_current_task());
-    await sleep(30);
+    sleep(30);
     return 1;
 }
-async fn main() {
+fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
     let h = spawn t(ready);
     let id = ready.recv();
-    while !test_task_parked(id) { await yield(); }
+    while !test_task_parked(id) { yield(); }
     h.cancel();
     println(h.is_cancelled());
-    match await h.result() {
+    match h.join_result() {
         Ok(value) => println("unexpected completion"),
         Err(Cancelled) => {},
     }
@@ -62,7 +62,7 @@ async fn main() {
 #[test]
 fn cancel_03_is_cancelled_after_request() {
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); println(h.is_cancelled()); }",
+        "fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); println(h.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\n");
@@ -71,7 +71,7 @@ fn cancel_03_is_cancelled_after_request() {
 #[test]
 fn cancel_04_untouched_task_not_cancelled() {
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { return 1; }\nasync fn main() { let h = spawn t(); println(h.is_cancelled()); println(await h); }",
+        "fn t() -> i64 { return 1; }\nfn main() { let h = spawn t(); println(h.is_cancelled()); println(h.join()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "false\n1\n");
@@ -80,7 +80,7 @@ fn cancel_04_untouched_task_not_cancelled() {
 #[test]
 fn cancel_05_idempotent() {
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); h.cancel(); h.cancel(); println(h.is_cancelled()); }",
+        "fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); h.cancel(); h.cancel(); println(h.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\n");
@@ -89,7 +89,7 @@ fn cancel_05_idempotent() {
 #[test]
 fn cancel_06_after_completion_noop() {
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { return 42; }\nasync fn main() { let h = spawn t(); let v = await h; h.cancel(); println(v); println(h.is_cancelled()); }",
+        "fn t() -> i64 { return 42; }\nfn main() { let h = spawn t(); let v = h.join(); h.cancel(); println(v); println(h.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "42\nfalse\n");
@@ -98,7 +98,7 @@ fn cancel_06_after_completion_noop() {
 #[test]
 fn cancel_07_await_cancelled_panics_with_id() {
     let (out, ok) = compile_and_run_check_exit(
-        "async fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nasync fn main() { let h = spawn t(); h.cancel(); println(await h); }",
+        "fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); println(h.join()); }",
     );
     assert!(!ok);
     assert!(out.contains("awaited a cancelled task (task"), "{out}");
@@ -107,7 +107,7 @@ fn cancel_07_await_cancelled_panics_with_id() {
 #[test]
 fn cancel_08_await_cancelled_aborts() {
     let (_, ok) = compile_and_run_check_exit(
-        "async fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nasync fn main() { let h = spawn t(); h.cancel(); await h; }",
+        "fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); h.join(); }",
     );
     assert!(!ok);
 }
@@ -115,7 +115,7 @@ fn cancel_08_await_cancelled_aborts() {
 #[test]
 fn cancel_09_other_tasks_unaffected() {
     let (out, ok) = compile_and_run(
-        "async fn t(n: i64) -> i64 { if n == 2 { let gate = Channel<i64>::new(); gate.recv(); } await yield(); return n * 10; }\nasync fn main() { let a = spawn t(1); let b = spawn t(2); let c = spawn t(3); b.cancel(); println(await a); println(await c); }",
+        "fn t(n: i64) -> i64 { if n == 2 { let gate = Channel<i64>::new(); gate.recv(); } yield(); return n * 10; }\nfn main() { let a = spawn t(1); let b = spawn t(2); let c = spawn t(3); b.cancel(); println(a.join()); println(c.join()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "10\n30\n");
@@ -125,7 +125,7 @@ fn cancel_09_other_tasks_unaffected() {
 fn cancel_10_post_await_side_effects_never_run() {
     // Cancellation completes before checking that the gated side effect never ran.
     let (out, ok) = compile_and_run(
-        "async fn noisy(ready: AtomicBool) -> i64 { await yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); println(999); return 1; }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn noisy(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn noisy(ready: AtomicBool) -> i64 { yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); println(999); return 1; }\nfn main() { let ready = AtomicBool::new(false); let h = spawn noisy(ready); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(0); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "0\n");
@@ -134,7 +134,7 @@ fn cancel_10_post_await_side_effects_never_run() {
 #[test]
 fn cancel_11_fan_out_with_one_cancelled() {
     let (out, ok) = compile_and_run(
-        "async fn t(n: i64) -> i64 { if n == 3 { let gate = Channel<i64>::new(); gate.recv(); } await yield(); return n; }\nasync fn main() { let a = spawn t(1); let b = spawn t(2); let c = spawn t(3); let d = spawn t(4); c.cancel(); println(await a + await b + await d); }",
+        "fn t(n: i64) -> i64 { if n == 3 { let gate = Channel<i64>::new(); gate.recv(); } yield(); return n; }\nfn main() { let a = spawn t(1); let b = spawn t(2); let c = spawn t(3); let d = spawn t(4); c.cancel(); println(a.join() + b.join() + d.join()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "7\n");
@@ -143,7 +143,7 @@ fn cancel_11_fan_out_with_one_cancelled() {
 #[test]
 fn cancel_12_loop_over_handles() {
     let (out, ok) = compile_and_run(
-        "async fn t(n: i64) -> i64 { let gate = Channel<i64>::new(); gate.recv(); return n; }\nfn main() { let a = spawn t(1); let b = spawn t(2); a.cancel(); b.cancel(); println(a.is_cancelled()); println(b.is_cancelled()); }",
+        "fn t(n: i64) -> i64 { let gate = Channel<i64>::new(); gate.recv(); return n; }\nfn main() { let a = spawn t(1); let b = spawn t(2); a.cancel(); b.cancel(); println(a.is_cancelled()); println(b.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\ntrue\n");
@@ -152,7 +152,7 @@ fn cancel_12_loop_over_handles() {
 #[test]
 fn cancel_13_program_exits_with_unawaited_cancelled() {
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); println(7); }",
+        "fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); println(7); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "7\n");
@@ -161,7 +161,7 @@ fn cancel_13_program_exits_with_unawaited_cancelled() {
 #[test]
 fn cancel_14_stays_cancelled_after_finalization() {
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nasync fn main() { let h = spawn t(); h.cancel(); await h.result(); println(h.is_cancelled()); }",
+        "fn t() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }\nfn main() { let h = spawn t(); h.cancel(); h.join_result(); println(h.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\n");
@@ -173,19 +173,19 @@ fn cancel_15_long_sleeper_finishes_fast() {
     // cancelling. Virtual time stays frozen, so completion must come from cancel.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-async fn t(ready: Channel<i64>) -> i64 {
+fn t(ready: Channel<i64>) -> i64 {
     ready.send(test_current_task());
-    await sleep(30);
+    sleep(30);
     return 1;
 }
-async fn main() {
+fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
     let h = spawn t(ready);
     let id = ready.recv();
-    while !test_task_parked(id) { await yield(); }
+    while !test_task_parked(id) { yield(); }
     h.cancel();
-    match await h.result() {
+    match h.join_result() {
         Ok(value) => println("unexpected completion"),
         Err(Cancelled) => println(h.is_cancelled()),
     }
@@ -204,19 +204,19 @@ fn cancel_16_gc_stress() {
     for started in [false, true] {
         let source = format!(
             r#"
-async fn t(ready: AtomicBool, gate: Channel<i64>) -> String {{
-    await yield();
+fn t(ready: AtomicBool, gate: Channel<i64>) -> String {{
+    yield();
     ready.store(true);
     gate.recv();
     return "kept";
 }}
-async fn main() {{
+fn main() {{
     let gate = Channel<i64>::new();
     let ready = AtomicBool::new(false);
     let h = spawn t(ready, gate);
-    if {started} {{ while !ready.load() {{ await yield(); }} }}
+    if {started} {{ while !ready.load() {{ yield(); }} }}
     h.cancel();
-    await h.result();
+    h.join_result();
     gc_collect();
     println(h.is_cancelled());
 }}
@@ -231,7 +231,7 @@ async fn main() {{
 #[test]
 fn cancel_17_void_task() {
     let (out, ok) = compile_and_run(
-        "async fn t() { let gate = Channel<i64>::new(); gate.recv(); }\nfn main() { let h = spawn t(); h.cancel(); println(h.is_cancelled()); }",
+        "fn t() { let gate = Channel<i64>::new(); gate.recv(); }\nfn main() { let h = spawn t(); h.cancel(); println(h.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\n");
@@ -240,7 +240,7 @@ fn cancel_17_void_task() {
 #[test]
 fn cancel_18_completed_then_request_reports_false() {
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { return 1; }\nasync fn main() { let h = spawn t(); await h; h.cancel(); println(h.is_cancelled()); }",
+        "fn t() -> i64 { return 1; }\nfn main() { let h = spawn t(); h.join(); h.cancel(); println(h.is_cancelled()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "false\n");
@@ -249,7 +249,7 @@ fn cancel_18_completed_then_request_reports_false() {
 #[test]
 fn cancel_19_arguments_rejected() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn t() -> i64 { return 1; }\nfn main() { let h = spawn t(); h.cancel(1); }",
+        "fn t() -> i64 { return 1; }\nfn main() { let h = spawn t(); h.cancel(1); }",
         &[],
     );
     assert!(!ok);

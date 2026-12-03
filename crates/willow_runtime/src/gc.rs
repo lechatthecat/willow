@@ -1740,7 +1740,7 @@ fn bitmap_reference_slots(
     let descriptor = metadata.gc_ref_mask as *const u64;
     // SAFETY: only bitmap objects interpret the mask as an immutable,
     // process-lifetime compiler descriptor. Other types have no extra words.
-    let count = if metadata.type_id == willow_abi::GC_BITMAP_TYPE_ID {
+    let count = if willow_abi::is_bitmap_type(metadata.type_id) {
         // SAFETY: The bitmap ABI supplies an immutable u64-aligned descriptor beginning with its
         // word count.
         unsafe { *descriptor as usize }

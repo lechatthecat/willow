@@ -576,7 +576,7 @@ fn sentinel_diagnostics_exact_builtin_contracts() {
 #[test]
 fn sentinel_diagnostics_lock_target_work() {
     for uses in [1, 16, 64, 256] {
-        let mut source = "async fn main() { let bad = absent; let poison = [bad];".to_owned();
+        let mut source = "fn main() { let bad = absent; let poison = [bad];".to_owned();
         for _ in 0..uses {
             source.push_str("lock poison as value {}");
         }

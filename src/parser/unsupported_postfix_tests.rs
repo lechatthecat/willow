@@ -126,19 +126,44 @@ fn generic_functions_accept_parameters_and_recover_malformed_lists() {
     for modifiers in ["", "pub ", "async ", "pub async "] {
         for parameters in ["T", "T, U", "Element", "T: Bound", ""] {
             let source = format!(
-                "{modifiers}fn take3<{parameters}>(x: i64) {{ println(x); }} async fn main() {{}}"
+                "{modifiers}fn take3<{parameters}>(x: i64) {{ println(x); }} fn main() {{}}"
             );
             let (program, diagnostics) =
                 Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+            let migrations = usize::from(modifiers.contains("async"));
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|error| error.code == ErrorCode::E0816)
+                    .count(),
+                migrations,
+                "{source}: {diagnostics:?}"
+            );
+            for migration in diagnostics
+                .iter()
+                .filter(|error| error.code == ErrorCode::E0816)
+            {
+                assert_eq!(migration.message, "`async fn` has been removed");
+                let span = migration.labels[0].span;
+                assert_eq!(&source[span.start..span.end], "async");
+            }
             if parameters == "T: Bound" {
                 // The bound is reported and skipped; the function still parses.
-                assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+                assert_eq!(
+                    diagnostics.len(),
+                    1 + migrations,
+                    "{source}: {diagnostics:?}"
+                );
                 assert_eq!(program.items.len(), 2, "{source}");
             } else if parameters.is_empty() {
-                assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+                assert_eq!(
+                    diagnostics.len(),
+                    1 + migrations,
+                    "{source}: {diagnostics:?}"
+                );
                 assert_eq!(program.items.len(), 1, "{source}");
             } else {
-                assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+                assert_eq!(diagnostics.len(), migrations, "{source}: {diagnostics:?}");
                 assert_eq!(program.items.len(), 2);
                 let Item::Function(function) = &program.items[0] else {
                     panic!("expected generic function: {source}");
@@ -148,12 +173,12 @@ fn generic_functions_accept_parameters_and_recover_malformed_lists() {
                     parameters.split(", ").collect::<Vec<_>>()
                 );
                 assert_eq!(function.public(), modifiers.contains("pub"));
-                assert_eq!(function.is_async(), modifiers.contains("async"));
             }
             assert!(
-                program.items.iter().any(
-                    |item| matches!(item, Item::Function(f) if f.name == "main" && f.is_async())
-                )
+                program
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Function(f) if f.name == "main"))
             );
         }
     }
@@ -327,12 +352,19 @@ fn following_item_boundaries() {
     ] {
         let tokens = Lexer::new(following).tokenize().unwrap();
         let (expected, errors) = Parser::new(tokens).parse();
-        assert!(errors.is_empty());
+        let migrations = usize::from(following.starts_with("async"));
+        assert_eq!(errors.len(), migrations, "{errors:?}");
+        assert!(errors.iter().all(|error| error.code == ErrorCode::E0816
+            && error.message == "`async fn` has been removed"));
         for malformed in [false, true] {
             let header = if malformed { "<>" } else { "<T>" };
             let source = format!("class Box{header} {{}} {following}");
             let (actual, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
-            assert_eq!(errors.len(), usize::from(malformed), "{source}: {errors:?}");
+            assert_eq!(
+                errors.len(),
+                usize::from(malformed) + migrations,
+                "{source}: {errors:?}"
+            );
             let offset = usize::from(!malformed);
             assert_eq!(actual.items.len(), expected.items.len() + offset);
             match (&actual.items[offset], &expected.items[0]) {
@@ -341,7 +373,7 @@ fn following_item_boundaries() {
                     assert_eq!(class.public(), expected.public());
                 }
                 (Item::Function(function), Item::Function(expected)) => {
-                    assert_eq!(function.is_async(), expected.is_async());
+                    assert_eq!(function.name, expected.name);
                     assert_eq!(function.public(), expected.public());
                 }
                 _ => {}
@@ -417,5 +449,57 @@ fn closure_field_postfix_linear_ast_counts() {
         println!(
             "closure-field suffixes={size} calls={calls} arguments={arguments} receiver_leaves=1"
         );
+    }
+}
+
+#[test]
+fn spawn_computed_callable_keeps_parent_evaluation_and_marks_only_call() {
+    for callee in ["object.callback", "choose() ? first : second"] {
+        let source = format!("fn main() {{ let task = spawn ({callee})(argument()); }}");
+        let (program, diagnostics) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        let Item::Function(function) = &program.items[0] else {
+            panic!("expected function")
+        };
+        let Stmt::Let(binding) = &function.body.stmts[0] else {
+            panic!("expected let")
+        };
+        let Expr::Match(capture) = &binding.init else {
+            panic!("callee must be evaluated exactly once before spawning")
+        };
+        assert_eq!(capture.arms.len(), 1);
+        assert!(capture.arms[0].guard.is_empty());
+        let Pattern::Binding { name, .. } = &capture.arms[0].pattern else {
+            panic!("expected one callee binding")
+        };
+        let MatchBody::Expr(body) = &capture.arms[0].body else {
+            panic!("expected call body")
+        };
+        let Expr::Call(call) = body.as_ref() else {
+            panic!("expected indirect call")
+        };
+        assert_eq!(&call.callee, name);
+        let spawn = call
+            .spawn
+            .expect("only the bound indirect call starts the task");
+        assert_eq!(&source[spawn.start..spawn.end], "spawn");
+        assert_eq!(call.args.len(), 1);
+        assert!(
+            matches!(&call.args[0].expr, Expr::Call(argument) if argument.callee == "argument" && argument.spawn.is_none())
+        );
+        match capture.scrutinee.as_ref() {
+            Expr::FieldAccess(object, field, ..) => {
+                assert!(matches!(object.as_ref(), Expr::Var(name, ..) if name == "object"));
+                assert_eq!(field, "callback");
+            }
+            Expr::Ternary(selection) => {
+                assert!(
+                    matches!(&selection.condition, Expr::Call(condition) if condition.callee == "choose" && condition.spawn.is_none())
+                );
+                assert!(matches!(&selection.then_expr, Expr::Var(name, ..) if name == "first"));
+                assert!(matches!(&selection.else_expr, Expr::Var(name, ..) if name == "second"));
+            }
+            other => panic!("unexpected callee selection: {other:?}"),
+        }
     }
 }

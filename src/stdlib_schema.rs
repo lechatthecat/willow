@@ -851,7 +851,6 @@ pub(crate) fn attach_array_storage(program: &mut crate::parser::ast::Program) {
         ))));
         for method in &mut class.methods {
             let append = !method.is_static()
-                && !method.is_async()
                 && method.constraint.is_none()
                 && method.return_type == Type::Void
                 && method.params.len() == 1
@@ -875,7 +874,6 @@ pub(crate) fn attach_array_storage(program: &mut crate::parser::ast::Program) {
                         && matches!(&store.index, Expr::Var(name, _, _) if name == &index.name)
                         && matches!(&store.value, Expr::Var(name, _, _) if name == &method.params[0].name));
             let length = !method.is_static()
-                && !method.is_async()
                 && method.params.is_empty()
                 && method.return_type == Type::I64
                 && matches!(method.body.stmts.as_slice(), [Stmt::Return(statement)]
@@ -909,7 +907,10 @@ mod source_forwarding_tests {
                 format!("pub fn push(value: T) {{ println(1); {body} }}"),
                 false,
             ),
-            (format!("pub async fn push(value: T) {{ {body} }}"), false),
+            (
+                format!("pub fn push(value: T) {{ yield(); {body} }}"),
+                false,
+            ),
             (format!("pub fn push(value: i64) {{ {body} }}"), false),
             (
                 format!(
@@ -945,7 +946,7 @@ class Array<T> {
     pub fn len() -> i64 { return 7; }
     pub fn effect() -> i64 { println(1); return self.__abi_len(); }
     pub fn argument(x: i64) -> i64 { return self.__abi_len(); }
-    pub async fn suspended() -> i64 { return self.__abi_len(); }
+    pub fn suspended() -> i64 { yield(); return self.__abi_len(); }
 }
 "#;
         let (mut program, errors) =

@@ -344,17 +344,17 @@ fn main() {
 fn pow_int_23_await_binds_tighter_than_the_power_operator() {
     let (out, ok) = compile_and_run(
         r#"
-async fn base(x: i64) -> i64 {
+fn base(x: i64) -> i64 {
     return x;
 }
 
-async fn main() {
+fn main() {
     let t = spawn base(3);
-    println(await t ** 2);
+    println(t.join() ** 2);
 
     let u = spawn base(2);
     let e = spawn base(5);
-    println(await u ** await e);
+    println(u.join() ** e.join());
 }
 "#,
     );

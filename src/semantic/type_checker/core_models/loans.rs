@@ -6,8 +6,8 @@ use std::collections::HashSet;
 const ALL: u8 = 0b111;
 const NAMES: [&str; 3] = ["a", "b", "c"];
 const PRELUDE: &str = "import std::collections::Array;
-    async fn edit(x: Array<i64>) { x[0] = 2; }
-    async fn editn(x: Array<Array<i64>>) { x[0][0] = 2; }
+    fn edit(x: Array<i64>) { x[0] = 2; }
+    fn editn(x: Array<Array<i64>>) { x[0][0] = 2; }
     fn consume(@sending x: Array<i64>) { x[0] = 2; }
     fn consumen(@sending x: Array<Array<i64>>) { x[0][0] = 2; }";
 
@@ -255,7 +255,7 @@ fn trace(alias_b: bool, shape_c: usize, tasks: [Task; 2], accesses: &[(usize, bo
     let footprints = heap.footprints();
     let mut state = Permissions::allocated();
     let mut conflict = false;
-    let mut source = format!("{PRELUDE} async fn main() {{ {bindings}");
+    let mut source = format!("{PRELUDE} fn main() {{ {bindings}");
     for point in 0..=accesses.len() {
         // Tie order is explicit: task 0 start/join, task 1 start/join, access.
         for (t, task) in tasks.iter().enumerate() {
@@ -268,7 +268,7 @@ fn trace(alias_b: bool, shape_c: usize, tasks: [Task; 2], accesses: &[(usize, bo
                 conflict |= !state.lend(t, footprints[task.variable]);
             }
             if point == task.join {
-                source.push_str(&format!("await t{t};"));
+                source.push_str(&format!("t{t}.join();"));
                 state.join(t);
             }
         }
@@ -393,12 +393,12 @@ fn core_model_loan_branch_rebinding_soundness() {
                                 }
                                 let conflict = !state.parent_access(footprints[used]);
                                 let source = format!(
-                                    "{PRELUDE} async fn main() {{ let cond = {condition}; let a = [1]; let mut b = {}; let c = [3]; {assignment} let t = {}; {} {} {} }}",
+                                    "{PRELUDE} fn main() {{ let cond = {condition}; let a = [1]; let mut b = {}; let c = [3]; {assignment} let t = {}; {} {} {} }}",
                                     if alias_b { "a" } else { "[2]" },
                                     call(lent, false, false),
-                                    if joined { "await t;" } else { "" },
+                                    if joined { "t.join();" } else { "" },
                                     access(used, false, false),
-                                    if joined { "" } else { "await t;" }
+                                    if joined { "" } else { "t.join();" }
                                 );
                                 conservative(&source, conflict, &mut counts);
                             }
@@ -438,13 +438,13 @@ fn core_model_loan_loop_soundness() {
                                 }
                             }
                             let source = format!(
-                                "{PRELUDE} async fn main() {{ {} for i in 0..2 {{ {} let t = {}; {} {} {} }} }}",
+                                "{PRELUDE} fn main() {{ {} for i in 0..2 {{ {} let t = {}; {} {} {} }} }}",
                                 if outer { &bindings } else { "" },
                                 if outer { "" } else { &bindings },
                                 call(lent, nested_c, false),
-                                if joined { "await t;" } else { "" },
+                                if joined { "t.join();" } else { "" },
                                 access(used, nested_c, false),
-                                if joined { "" } else { "await t;" }
+                                if joined { "" } else { "t.join();" }
                             );
                             let bad = conservative(&source, conflict, &mut counts);
                             // Pin the language's iteration-origin restriction,
@@ -486,12 +486,12 @@ fn core_model_loan_sending_soundness() {
                             }
                             let transfer = format!("{};", call(sent, nested_c, true));
                             let usage = if use_as_loan {
-                                format!("await {};", call(used, nested_c, false))
+                                format!("({}).join();", call(used, nested_c, false))
                             } else {
                                 access(used, nested_c, false)
                             };
                             let source = format!(
-                                "{PRELUDE} async fn main() {{ {bindings} {} {usage} {} }}",
+                                "{PRELUDE} fn main() {{ {bindings} {} {usage} {} }}",
                                 if before { "" } else { &transfer },
                                 if before { &transfer } else { "" }
                             );
@@ -514,7 +514,7 @@ fn core_model_exclusive_loan_trace_differential() {
     for start in 0..=4 {
         for join in start..=4 {
             for aliases in 0..16 {
-                let mut source = "import std::collections::Array; async fn edit(a: Array<i64>) { a[0] = 2; } async fn main() { let a = [1]; let b = a;".to_owned();
+                let mut source = "import std::collections::Array; fn edit(a: Array<i64>) { a[0] = 2; } fn main() { let a = [1]; let b = a;".to_owned();
                 let mut child_owns = false;
                 let mut conflict = false;
                 for point in 0..=4 {
@@ -523,7 +523,7 @@ fn core_model_exclusive_loan_trace_differential() {
                         child_owns = true;
                     }
                     if point == join {
-                        source.push_str("await t;");
+                        source.push_str("t.join();");
                         child_owns = false;
                     }
                     if point < 4 {

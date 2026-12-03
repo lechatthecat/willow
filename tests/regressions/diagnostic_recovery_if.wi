@@ -11,7 +11,7 @@ fn propagate() -> Option<i64> {
     let value = Option::Some(7)?;
     return Some(value);
 }
-async fn main() {
+fn main() {
     let mutex = Mutex::new(0);
     lock mutex as mut protected { protected = protected + 1; }
     let value = Gen<i64>::make(7);

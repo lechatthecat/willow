@@ -203,20 +203,19 @@ fn dfr_21_reference_arg_rejected() {
 }
 
 #[test]
-fn dfr_22_async_callee_rejected() {
-    let (ok, stderr) = compile_with_compiler_env(
-        "async fn cleanup() { println(9); }\nfn main() { defer spawn cleanup(); println(1); }",
-        &[],
+fn dfr_22_spawn_cleanup_runs_at_scope_exit() {
+    assert_dfr_runs(
+        "fn cleanup(done: Channel<i64>) { done.send(9); } fn main() { let done = Channel<i64>::new(); if true { defer spawn cleanup(done); println(1); } println(done.recv()); }",
+        "1\n9\n",
     );
-    assert!(!ok);
-    assert!(stderr.contains("async call"), "{stderr}");
 }
 
 #[test]
-fn dfr_23_future_callee_rejected() {
-    let (ok, stderr) = compile_with_compiler_env("fn main() { defer sleep(5); }", &[]);
-    assert!(!ok);
-    assert!(stderr.contains("async call"), "{stderr}");
+fn dfr_23_sleep_cleanup_completes_before_outer_scope() {
+    assert_dfr_runs(
+        "fn main() { if true { defer { sleep(1); println(2); } println(1); } println(3); }",
+        "1\n2\n3\n",
+    );
 }
 
 #[test]
@@ -969,18 +968,18 @@ fn defer_result_17_continue_is_e0905_inside_outer_loop() {
 }
 
 #[test]
-fn defer_result_18_await_is_e0905() {
-    assert_dfr_compile_error(
-        "async fn value() -> i64 { return 1; }\nasync fn main() { defer { let n = await value(); println(n); } }",
-        "E0905",
+fn defer_result_18_waiting_call_is_allowed_during_normal_cleanup() {
+    assert_dfr_runs(
+        "fn value() -> i64 { yield(); return 1; } fn main() { defer { let n = value(); println(n); } }",
+        "1\n",
     );
 }
 
 #[test]
-fn defer_result_19_nested_async_cleanup_call_is_e0905() {
-    assert_dfr_compile_error(
-        "async fn cleanup() {}\nfn main() { defer { spawn cleanup(); } }",
-        "E0905",
+fn defer_result_19_nested_spawn_cleanup_completes_before_join() {
+    assert_dfr_runs(
+        "fn cleanup() { yield(); println(7); } fn main() { if true { defer { let task = spawn cleanup(); task.join(); } } println(8); }",
+        "7\n8\n",
     );
 }
 
@@ -988,7 +987,7 @@ fn defer_result_19_nested_async_cleanup_call_is_e0905() {
 fn defer_result_20_async_normal_exit_and_cancel_run_once() {
     assert_dfr_runs(
         &format!(
-            "{DEFER_RESULT_HELPER}\nasync fn normal() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"normal cleanup\"), }} }} }}\nasync fn waiting() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"cancel cleanup\"), }} }} await sleep(5000); }}\nasync fn main() {{ await normal(); let task = spawn waiting(); await sleep(20); task.cancel(); await sleep(50); println(task.is_cancelled()); }}"
+            "{DEFER_RESULT_HELPER}\nfn normal() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"normal cleanup\"), }} }} }}\nfn waiting(ready: Channel<i64>, gate: Channel<i64>) {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"cancel cleanup\"), }} }} ready.send(1); gate.recv(); }}\nfn main() {{ normal(); let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let task = spawn waiting(ready, gate); ready.recv(); task.cancel(); task.join_result(); println(task.is_cancelled()); }}"
         ),
         "normal cleanup\ncancel cleanup\ntrue\n",
     );
@@ -997,7 +996,7 @@ fn defer_result_20_async_normal_exit_and_cancel_run_once() {
 #[test]
 fn defer_result_21_async_cancel_body_reads_lexical_value() {
     assert_dfr_runs(
-        "async fn waiting() { let label = \"cleanup\" + \" value\"; defer { println(label); } await sleep(5000); }\nasync fn main() { let task = spawn waiting(); await sleep(20); task.cancel(); await sleep(50); println(task.is_cancelled()); }",
+        "fn waiting(ready: Channel<i64>, gate: Channel<i64>) { let label = \"cleanup\" + \" value\"; defer { println(label); } ready.send(1); gate.recv(); }\nfn main() { let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let task = spawn waiting(ready, gate); ready.recv(); task.cancel(); task.join_result(); println(task.is_cancelled()); }",
         "cleanup value\ntrue\n",
     );
 }

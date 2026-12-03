@@ -173,12 +173,12 @@ fn lambda_shadow_19_async_frame_accepts_environment_free_function_value() {
     let (out, ok) = compile_and_run(
         r#"
 fn f(x: i64) -> i64 { return x + 1; }
-async fn worker() -> i64 {
-    await sleep(0);
+fn worker() -> i64 {
+    sleep(0);
     let f = |x: i64| -> i64 { return x + 200; };
     return f(1);
 }
-async fn main() { println(await worker()); }
+fn main() { println(worker()); }
 "#,
     );
     assert!(ok, "{out}");

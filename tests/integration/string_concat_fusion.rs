@@ -166,14 +166,14 @@ fn concat_fusion_runs_in_release_builds() {
 #[test]
 fn concat_fusion_across_an_await() {
     let src = r#"
-async fn later(v: i64) -> String {
-    await sleep(1);
+fn later(v: i64) -> String {
+    sleep(1);
     return "<" + v.to_string() + ">";
 }
-async fn main() {
+fn main() {
     let name = "wí";
     let n = 41;
-    let s = name + "=" + n.to_string() + await later(n + 1) + "/" + name;
+    let s = name + "=" + n.to_string() + later(n + 1) + "/" + name;
     println(s);
 }
 "#;
@@ -399,7 +399,7 @@ fn concat_fusion_with_many_parts_in_one_expression() {
 #[test]
 fn concat_fusion_parts_from_concurrent_tasks() {
     let src = r#"
-async fn label(id: i64) -> String {
+fn label(id: i64) -> String {
     let mut acc = "";
     let mut i = 0;
     while i < 50 {
@@ -408,11 +408,11 @@ async fn label(id: i64) -> String {
     }
     return acc;
 }
-async fn main() {
+fn main() {
     let a = spawn label(1);
     let b = spawn label(2);
-    let ra = await a;
-    let rb = await b;
+    let ra = a.join();
+    let rb = b.join();
     println(ra.len() + rb.len());
     println(ra.substring(0, 12) + "|" + rb.substring(0, 12));
 }

@@ -191,6 +191,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     ) -> cranelift_codegen::ir::Value {
         use Intrinsic::*;
         match intrinsic {
+            TaskJoin | TaskJoinResult => {
+                let output = builtin_types::unary_arg(receiver_ty, B::Task)
+                    .expect("validated task completion receiver");
+                self.emit_task_join(receiver, output, intrinsic == TaskJoinResult)
+            }
             IntegerConvert
             | IntegerWrappingConvert
             | IntegerCheckedConvert
@@ -198,7 +203,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             | ScalarParse
             | I64ToString
             | StringToString
-            | TaskResult
             | I64WrappingAdd
             | I64WrappingSub
             | I64WrappingMul
@@ -489,7 +493,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let receiver = self.widen_integer(receiver, receiver_ty);
                 self.emit_value_runtime_call(rt::willow_i64_to_string, &[receiver])
             }
-            StringToString | TaskResult => receiver,
+            StringToString => receiver,
             // Explicit overflow behavior ignores the build mode.
             I64WrappingAdd => self.builder.ins().iadd(receiver, args[0]),
             I64WrappingSub => self.builder.ins().isub(receiver, args[0]),

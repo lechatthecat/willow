@@ -2,21 +2,18 @@ use crate::compiler_db::checks::{CheckInput, CheckKind, CheckRecord, CheckValue}
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
-use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 use crate::semantic::ids::{FunctionId, TypeId};
 use crate::semantic::intrinsics::{BuiltinCalls, Intrinsic, MethodName};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConcurrencyReport {
-    pub async_functions: usize,
-    pub await_expressions: usize,
-    pub await_outside_async: usize,
+    /// Calls written with `spawn`.
+    pub spawn_sites: usize,
+    /// `t.join()` / `t.join_result()` calls and select join cases.
+    pub join_operations: usize,
     pub select_expressions: usize,
     pub channel_operations: usize,
-    /// Cancellation-aware await adapters (`task.result()`). Task waiting is
-    /// counted by `await_expressions`.
-    pub task_result_queries: usize,
 }
 
 /// Why a synchronous helper cannot yield to the scheduler when it is called
@@ -24,7 +21,7 @@ pub struct ConcurrencyReport {
 ///
 /// The two reasons are reported differently because claiming a source loop
 /// exists where there is only recursion sends the programmer looking for a
-/// `while` that is not there (§2.3 of the async completion spec).
+/// `while` that is not there.
 ///
 /// The declaration order is load-bearing: this is the witness type carried
 /// through [`crate::semantic::effects`], whose witnesses join by `min`, so
@@ -76,8 +73,7 @@ impl NonpreemptibleReason {
 }
 
 /// Help for known loops/recursion on targets without native sync stacks.
-pub(crate) const NONPREEMPTIBLE_HELP: &str =
-    "make the helper async, or use a target with task-aware sync-stack preemption";
+pub(crate) const NONPREEMPTIBLE_HELP: &str = "use a target with task-aware sync-stack preemption, or make the spawned helper perform bounded work";
 
 /// Target limitation, not a general prohibition on synchronous task helpers.
 pub(crate) const NONPREEMPTIBLE_NOTE: &str = "this target lacks task-aware synchronous-stack preemption; supported targets allow analyzed synchronous loops and recursion";
@@ -108,7 +104,6 @@ pub struct ConcurrencyAnalyzer {
     cache_checks: bool,
     pub errors: Vec<Diagnostic>,
     pub report: ConcurrencyReport,
-    current_async_context: bool,
     sync_stack_preemption: bool,
     current_class: Option<TypeId>,
     reference_classes: HashSet<String>,
@@ -128,7 +123,6 @@ impl Default for ConcurrencyAnalyzer {
             cache_checks: false,
             errors: Vec::new(),
             report: ConcurrencyReport::default(),
-            current_async_context: false,
             sync_stack_preemption: crate::compiler_db::inputs::TargetCapabilities::native()
                 .sync_stack_preemption,
             current_class: None,
@@ -157,8 +151,8 @@ impl ConcurrencyAnalyzer {
     /// Seed the nonpreemptible-helper index with the non-preemptible sync
     /// helpers of an imported module, keyed by their module-qualified names
     /// (`module::fn`, `module::Class::method`). This lets the entry program's
-    /// task-aware check flag a direct cross-module call such as `await`-free
-    /// `worker::heavy()` from an async fn. Call before
+    /// task-aware check flag a spawned cross-module call such as
+    /// `spawn worker::heavy()`. Call before
     /// `check_program`.
     pub fn with_module_helpers(self, module_name: &str, program: &Program) -> Self {
         self.with_module_helper_index(module_name, &compute_nonpreemptible_helpers(program))
@@ -293,21 +287,13 @@ impl ConcurrencyAnalyzer {
         self
     }
 
-    fn helper_exists(&self, id: &FunctionId) -> bool {
-        if !self.sync_stack_preemption && self.current_async_context && self.cache_checks {
+    fn helper_exists(&self, id: &FunctionId, spawned: bool) -> bool {
+        if !self.sync_stack_preemption && spawned && self.cache_checks {
             self.check_reads
                 .borrow_mut()
                 .insert(CheckInput::Helper(*id));
         }
         self.nonpreemptible_sync_helpers.contains_key(id)
-    }
-    fn reference_class(&self, name: &str) -> bool {
-        if self.cache_checks {
-            self.check_reads
-                .borrow_mut()
-                .insert(CheckInput::Class(name.to_owned()));
-        }
-        self.reference_classes.contains(name)
     }
     fn check_input(&self, input: &CheckInput, calls: &BuiltinCalls) -> serde_json::Value {
         match input {
@@ -371,12 +357,10 @@ impl ConcurrencyAnalyzer {
                 },
             );
         }
-        self.report.async_functions += prior.async_functions;
-        self.report.await_expressions += prior.await_expressions;
-        self.report.await_outside_async += prior.await_outside_async;
+        self.report.spawn_sites += prior.spawn_sites;
+        self.report.join_operations += prior.join_operations;
         self.report.select_expressions += prior.select_expressions;
         self.report.channel_operations += prior.channel_operations;
-        self.report.task_result_queries += prior.task_result_queries;
     }
 
     fn index_nonpreemptible_sync_helpers(&mut self, helpers: &crate::compiler_db::HelperSummary) {
@@ -395,43 +379,43 @@ impl ConcurrencyAnalyzer {
     }
 
     fn check_function(&mut self, function: &FunctionDecl, calls: &BuiltinCalls) {
-        if function.is_async() {
-            self.report.async_functions += 1;
-            self.check_async_reference_params("async function", function.span, &function.params);
-        }
-        let previous_async_context = self.current_async_context;
-        self.current_async_context = function.is_async();
         self.check_block(&function.body, calls);
-        self.current_async_context = previous_async_context;
     }
 
     fn check_method(&mut self, class_name: &str, method: &MethodDecl, calls: &BuiltinCalls) {
-        if method.is_async() {
-            self.report.async_functions += 1;
-            self.check_async_reference_params("async method", method.span, &method.params);
-        }
-        let previous_async_context = self.current_async_context;
         let previous_class = self
             .current_class
             .replace(TypeId::from_source_name(class_name));
-        self.current_async_context = method.is_async();
         self.check_block(&method.body, calls);
-        self.current_async_context = previous_async_context;
         self.current_class = previous_class;
     }
 
     fn check_block(&mut self, block: &Block, calls: &BuiltinCalls) {
-        let mut lambda_contexts = Vec::new();
         for event in AstWalk::new(AstEvent::Block(block)) {
             match event {
                 AstEvent::Expr(Expr::Call(call)) => {
-                    self.check_task_sync_helper_call(
-                        &FunctionId::free_from_source_name(&call.callee),
-                        call.span,
-                    );
+                    self.count_spawn(call.spawn);
+                    if call.callee == "join" {
+                        if self.cache_checks {
+                            self.check_reads
+                                .get_mut()
+                                .insert(CheckInput::Method(call.id));
+                        }
+                        if calls.get(&call.id) == Some(&Intrinsic::TaskJoin) {
+                            self.report.join_operations += 1;
+                        }
+                    }
+                    if call.spawn.is_some() {
+                        self.check_task_sync_helper_call(
+                            &FunctionId::free_from_source_name(&call.callee),
+                            call.span,
+                        );
+                    }
                 }
                 AstEvent::Expr(Expr::MethodCall(method)) => {
-                    if matches!(&method.object, Expr::Var(name, _, _) if name == "self")
+                    self.count_spawn(method.spawn);
+                    if method.spawn.is_some()
+                        && matches!(&method.object, Expr::Var(name, _, _) if name == "self")
                         && let Some(class_name) = &self.current_class
                     {
                         self.check_task_sync_helper_call(
@@ -444,7 +428,9 @@ impl ConcurrencyAnalyzer {
                 // original recursive traversal, and precedes its arguments.
                 AstEvent::CallArguments(Expr::MethodCall(method)) => {
                     let name = method.method.kind();
-                    if name != MethodName::Result && name.channel().is_none() {
+                    if !matches!(name, MethodName::Join | MethodName::JoinResult)
+                        && name.channel().is_none()
+                    {
                         continue;
                     }
                     // A candidate on a user receiver is a negative dependency: its
@@ -455,7 +441,9 @@ impl ConcurrencyAnalyzer {
                             .insert(CheckInput::Method(method.id));
                     }
                     match calls.get(&method.id) {
-                        Some(Intrinsic::TaskResult) => self.report.task_result_queries += 1,
+                        Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult) => {
+                            self.report.join_operations += 1
+                        }
                         Some(
                             Intrinsic::ChannelSend
                             | Intrinsic::ChannelRecv
@@ -466,6 +454,10 @@ impl ConcurrencyAnalyzer {
                     }
                 }
                 AstEvent::Expr(Expr::StaticCall(static_call)) => {
+                    self.count_spawn(static_call.spawn);
+                    if static_call.spawn.is_none() {
+                        continue;
+                    }
                     let callee = if static_call.class == "Self" {
                         FunctionId::method(
                             self.current_class.unwrap_or_else(|| TypeId::local("Self")),
@@ -477,7 +469,7 @@ impl ConcurrencyAnalyzer {
                         // otherwise retain the owner type explicitly.
                         let module_function = FunctionId::free(static_call.method.as_str())
                             .in_namespace(static_call.class.as_str());
-                        if self.helper_exists(&module_function) {
+                        if self.helper_exists(&module_function, true) {
                             module_function
                         } else {
                             FunctionId::method(
@@ -488,12 +480,6 @@ impl ConcurrencyAnalyzer {
                     };
                     self.check_task_sync_helper_call(&callee, static_call.span);
                 }
-                AstEvent::Expr(Expr::Await(_)) => {
-                    self.report.await_expressions += 1;
-                    if !self.current_async_context {
-                        self.report.await_outside_async += 1;
-                    }
-                }
                 AstEvent::Expr(Expr::Select(select)) => {
                     self.report.select_expressions += 1;
                     // Join counters commute with visiting case operands; all
@@ -503,68 +489,21 @@ impl ConcurrencyAnalyzer {
                         .iter()
                         .filter(|case| matches!(case.kind, SelectCaseKind::Join { .. }))
                         .count();
-                    self.report.await_expressions += joins;
-                    if !self.current_async_context {
-                        self.report.await_outside_async += joins;
-                    }
-                }
-                AstEvent::Expr(Expr::Lambda(_)) => {
-                    // A lambda has no async form and is a separate callable.
-                    lambda_contexts.push(std::mem::replace(&mut self.current_async_context, false));
-                }
-                AstEvent::ExitExpr(Expr::Lambda(_)) => {
-                    self.current_async_context = lambda_contexts.pop().expect("lambda context");
+                    self.report.join_operations += joins;
                 }
                 _ => {}
             }
         }
-        debug_assert!(lambda_contexts.is_empty());
     }
 
-    fn check_async_reference_params(&mut self, context: &str, owner_span: Span, params: &[Param]) {
-        for param in params {
-            if let ParamMode::Reference { mutable, .. } = &param.mode {
-                if matches!(
-                    param.ty,
-                    Type::I64
-                        | Type::F64
-                        | Type::Bool
-                        | Type::String
-                        | Type::Array(_)
-                        | Type::FixedArray(..)
-                ) || matches!(&param.ty, Type::Named(name) if self.reference_class(name))
-                    || matches!(&param.ty, Type::Generic(name, _) if Builtin::from_name(name) == Some(Builtin::Array) || self.reference_class(name))
-                {
-                    continue;
-                }
-                let mode = if *mutable { "&mut" } else { "&" };
-                self.errors.push(
-                    Diagnostic::new(
-                        Severity::Error,
-                        ErrorCode::E1707,
-                        format!(
-                            "reference parameter `{}` has an unsupported type for {context}",
-                            param.name
-                        ),
-                    )
-                    .with_label(Label::primary(
-                        param.span,
-                        format!("`{mode}` parameter type has no supported async borrow representation"),
-                    ))
-                    .with_label(Label::secondary(
-                        owner_span,
-                        format!("{context} parsed here"),
-                    ))
-                    .with_help(
-                        "async borrows support i64, f64, bool, String, array slots, and class slots; the caller must keep storage alive until task discharge, and Send/Sync checks still apply; pass other types by value",
-                    ),
-                );
-            }
-        }
+    fn count_spawn(&mut self, spawn: Option<Span>) {
+        self.report.spawn_sites += usize::from(spawn.is_some());
     }
 
+    /// E0810: a spawned call whose callee can monopolize a worker on a target
+    /// without synchronous stack preemption.
     fn check_task_sync_helper_call(&mut self, callee: &FunctionId, call_span: Span) {
-        if self.sync_stack_preemption || !self.current_async_context {
+        if self.sync_stack_preemption {
             return;
         }
         if self.cache_checks {
@@ -613,7 +552,7 @@ fn helpers_from_graph(
         graph,
         &HashMap::<ExprId, Type>::new(),
         None,
-        &HashMap::new(),
+        &HashSet::new(),
         &HashMap::new(),
         |_| crate::semantic::effects::RuntimeEffects::MAY_PANIC,
     );
@@ -672,11 +611,26 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(1024 * 1024)
             .spawn(|| {
-                let mut program = parse("async fn wrapper() { await task(); }");
+                let mut program = parse("fn wrapper() { (spawn task()).join(); }");
                 let Item::Function(function) = &mut program.items[0] else {
                     unreachable!()
                 };
-                function.body.stmts.clear();
+                let Stmt::Expr(statement) = &mut function.body.stmts[0] else {
+                    unreachable!()
+                };
+                let span = statement.span;
+                let mut expr = statement.expr.take();
+                for _ in 0..50_000 {
+                    expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
+                }
+                statement.expr = expr;
+                let analyzer = ConcurrencyAnalyzer::new().check_program_with_helpers(
+                    &program,
+                    &Default::default(),
+                    &BuiltinCalls::default(),
+                );
+                assert_eq!(analyzer.report.spawn_sites, 1);
+                assert!(analyzer.errors.is_empty(), "{:?}", analyzer.errors);
             })
             .unwrap()
             .join()
@@ -691,11 +645,11 @@ mod tests {
     }
 
     #[test]
-    fn cached_concurrency_tracks_negative_helper_reads_classes_and_target() {
+    fn cached_concurrency_tracks_helpers_and_target_but_not_unread_classes() {
         use crate::compiler_db::{body::BodyQueries, ids::BodyIndex};
         use crate::module::artifacts::UnitArtifacts;
         use std::rc::Rc;
-        let program = parse("async fn run(x: &Thing) { helper(); } fn untouched() {}");
+        let program = parse("fn run(x: &Thing) { spawn helper(); } fn untouched() {}");
         let artifacts = UnitArtifacts::new().unwrap();
         let queries = BodyQueries::new(Rc::clone(&artifacts.store), Rc::new(BodyIndex::default()));
         let span = match &program.items[0] {
@@ -706,9 +660,9 @@ mod tests {
             (false, false, false, 2),
             (false, false, false, 2),
             (true, false, false, 3),
-            (true, true, false, 4),
-            (true, true, true, 6),
-            (false, true, true, 6),
+            (true, true, false, 3),
+            (true, true, true, 5),
+            (false, true, true, 5),
         ] {
             let helpers = if helper {
                 crate::compiler_db::HelperSummary::from(vec![(
@@ -758,7 +712,7 @@ mod tests {
                     "class C {{ pub fn tick(self) {{}} pub fn recv(self) {{}} pub fn len(self) -> i64 {{ return 0; }} }}
                      fn probe(c: C, ch: Channel<i64>, t: Task<i64>) {{ {} {} }}",
                     r#"c.tick(); c.len(); "s".len();"#.repeat(ordinary),
-                    "c.recv(); ch.send(1); ch.recv(); ch.recv_opt(); ch.close(); t.result();"
+                    "c.recv(); ch.send(1); ch.recv(); ch.recv_opt(); ch.close(); t.join_result();"
                         .repeat(groups)
                 ));
                 let calls = builtin_calls(&program);
@@ -772,7 +726,7 @@ mod tests {
                     Some(&queries),
                 );
                 assert_eq!(analyzer.report.channel_operations, 4 * groups);
-                assert_eq!(analyzer.report.task_result_queries, groups);
+                assert_eq!(analyzer.report.join_operations, groups);
                 let Item::Function(probe) = program.items.last().unwrap() else {
                     unreachable!()
                 };
@@ -834,9 +788,41 @@ mod tests {
     }
 
     #[test]
+    fn cached_free_join_tracks_resolved_identity_and_ordinary_task_operands() {
+        use crate::compiler_db::{body::BodyQueries, ids::BodyIndex};
+        use crate::module::artifacts::UnitArtifacts;
+        use std::rc::Rc;
+        let program =
+            parse("fn read(a: Task<i64>, b: Task<i64>) { join(a, b); } fn unchanged() {}");
+        let artifacts = UnitArtifacts::new().unwrap();
+        let queries = BodyQueries::new(Rc::clone(&artifacts.store), Rc::new(BodyIndex::default()));
+        let resolved = builtin_calls(&program);
+        let declared = BuiltinCalls::default();
+        for (calls, joins, checks) in [
+            (&declared, 0, 2),
+            (&resolved, 1, 3),
+            (&resolved, 1, 3),
+            (&declared, 0, 4),
+        ] {
+            let analyzer = ConcurrencyAnalyzer::new().check_program_cached(
+                &program,
+                &Default::default(),
+                calls,
+                Some(&queries),
+            );
+            assert_eq!(analyzer.report.join_operations, joins);
+            assert_eq!(analyzer.report.spawn_sites, 0);
+            assert_eq!(queries.concurrency_checks.get(), checks);
+            assert!(analyzer.errors.is_empty(), "{:?}", analyzer.errors);
+        }
+        let user = analyze("fn join(a: i64) -> i64 { return a; } fn run() { join(1); }");
+        assert_eq!(user.report.join_operations, 0);
+    }
+
+    #[test]
     fn native_stack_capability_accepts_task_calls_to_recursive_and_looping_helpers() {
         let program = parse(
-            "fn recurse(n: i64) -> i64 { if n == 0 { return 0; } return recurse(n - 1); } fn spin() { while true {} } async fn task() { recurse(10); spin(); }",
+            "fn recurse(n: i64) -> i64 { if n == 0 { return 0; } return recurse(n - 1); } fn spin() { while true {} } fn task() { (spawn recurse(10)).join(); (spawn spin()).join(); }",
         );
         let supported = ConcurrencyAnalyzer::new()
             .with_sync_stack_preemption(true)
@@ -899,166 +885,185 @@ mod tests {
     fn report_counts_concurrency_constructs() {
         let analyzer = analyze(
             r#"
-async fn run(f: Future<i64>, h: JoinHandle<i64>, ch: Channel<i64>) {
-    let value = await f;
-    let task_result = await h.result();
+fn work() -> i64 { return 1; }
+fn run(h: Task<i64>, ch: Channel<i64>) {
+    let f = spawn work();
+    let value = f.join();
+    let task_result = h.join_result();
     ch.close();
     select {};
 }
-
-fn main() {
-    println(1);
-}
+fn main() { println(1); }
 "#,
         );
-        assert_eq!(analyzer.report.async_functions, 1);
-        assert_eq!(analyzer.report.await_expressions, 2);
-        assert_eq!(analyzer.report.task_result_queries, 1);
+        assert_eq!(analyzer.report.spawn_sites, 1);
+        assert_eq!(analyzer.report.join_operations, 2);
         assert_eq!(analyzer.report.channel_operations, 1);
         assert_eq!(analyzer.report.select_expressions, 1);
     }
 
-    /// A select task case is an `await` and must be reported as one; an inline
-    /// `.result()` in a case is also reported as a task-result query.
-    ///
     #[test]
-    fn report_counts_select_task_cases_as_awaits() {
+    fn report_counts_select_task_cases_as_joins() {
         let analyzer = analyze(
             r#"
-async fn work() -> i64 { return 1; }
-
-async fn run() {
+fn work() -> i64 { return 1; }
+fn run() {
     let plain = spawn work();
     let cancel_aware = spawn work();
     select {
-        let a = await plain => { println(a); }
-        let b = await cancel_aware.result() => { println(1); }
+        let a = plain.join() => { println(a); }
+        let b = cancel_aware.join_result() => { println(1); }
         default => { println(0); }
     }
 }
 "#,
         );
-        // Two task cases; `default` and the task expressions are not awaits.
-        assert_eq!(analyzer.report.await_expressions, 2);
-        // Only the `.result()` case is cancellation-aware.
-        assert_eq!(analyzer.report.task_result_queries, 1);
-        assert_eq!(analyzer.report.await_outside_async, 0);
+        assert_eq!(analyzer.report.spawn_sites, 2);
+        assert_eq!(analyzer.report.join_operations, 2);
+        assert_eq!(analyzer.report.select_expressions, 1);
+        assert!(analyzer.errors.is_empty(), "{:?}", analyzer.errors);
     }
 
-    /// The `await` inside a sync select's task case is still an await, so it is
-    /// counted AND flagged as occurring outside an async fn.
     #[test]
-    fn report_flags_select_task_case_await_outside_async() {
+    fn allows_select_task_join_in_an_ordinary_function() {
         let analyzer = analyze(
             r#"
-async fn work() -> i64 { return 1; }
-
 fn run(t: Task<i64>) {
     select {
-        let a = await t => { println(a); }
+        let a = t.join() => { println(a); }
         default => { println(0); }
     }
 }
 "#,
         );
-        assert_eq!(analyzer.report.await_expressions, 1);
-        assert_eq!(analyzer.report.await_outside_async, 1);
+        assert_eq!(analyzer.report.spawn_sites, 0);
+        assert_eq!(analyzer.report.join_operations, 1);
+        assert!(analyzer.errors.is_empty(), "{:?}", analyzer.errors);
+    }
+
+    fn checked_borrow_errors(source: &str) -> Vec<Diagnostic> {
+        let source = if source.contains("Array<") {
+            format!("import std::collections::Array; {source}")
+        } else {
+            source.to_owned()
+        };
+        let program = parse(&source);
+        let mut checker = crate::semantic::TypeChecker::new();
+        checker.set_enforce_send_sync(true);
+        checker.check_module_program(&program);
+        let mut errors: Vec<_> = checker
+            .errors
+            .into_iter()
+            .filter(|error| error.severity == Severity::Error)
+            .collect();
+        errors.extend(crate::semantic::async_borrows::check(
+            &program,
+            &checker.expr_types,
+            &checker.reference_arg_modes,
+            &checker.builtin_calls,
+        ));
+        errors
     }
 
     #[test]
-    fn allows_mutable_scalar_reference_parameters_in_async_functions_and_methods() {
+    fn allows_mutable_scalar_references_across_ordinary_waits() {
         for ty in ["i64", "f64", "bool"] {
-            for source in [
-                format!("async fn update(x: &mut {ty}) {{ await sleep(1); }}"),
-                format!(
-                    "class Box {{ async fn update(self, x: &mut {ty}) {{ await sleep(1); }} }}"
-                ),
+            for declaration in [
+                format!("fn update(x: &mut {ty}) {{ sleep(1); }}"),
+                format!("class Box {{ fn update(self, x: &mut {ty}) {{ sleep(1); }} }}"),
             ] {
-                let analyzer = analyze(&source);
-                assert!(
-                    analyzer.errors.is_empty(),
-                    "{source}: {:?}",
-                    analyzer.errors
-                );
+                let errors = checked_borrow_errors(&declaration);
+                assert!(errors.is_empty(), "{declaration}: {errors:?}");
             }
         }
     }
 
     #[test]
-    fn allows_gc_slot_reference_parameters_in_async_functions_and_methods() {
+    fn allows_gc_slot_references_across_ordinary_waits() {
         for ty in ["String", "Array<String>", "Box", "GenericBox<String>"] {
             for mode in ["&", "&mut"] {
                 let source = format!(
-                    "class Box {{}} class GenericBox<T> {{}} async fn read(x: {mode} {ty}) {{ await sleep(1); }} class Reader {{ async fn read(self, x: {mode} {ty}) {{ await sleep(1); }} }}"
+                    "class Box {{}} class GenericBox<T> {{}} fn read(x: {mode} {ty}) {{ sleep(1); }} class Reader {{ fn read(self, x: {mode} {ty}) {{ sleep(1); }} }}"
                 );
-                let analyzer = analyze(&source);
-                assert!(
-                    analyzer.errors.is_empty(),
-                    "{source}: {:?}",
-                    analyzer.errors
-                );
+                let errors = checked_borrow_errors(&source);
+                assert!(errors.is_empty(), "{source}: {errors:?}");
             }
         }
     }
 
     #[test]
-    fn gc_slot_support_keeps_other_async_reference_types_gated() {
+    fn aggregate_and_callable_references_are_not_rejected_for_ordinary_waits() {
         for ty in ["Choice", "Readable", "Option<String>", "fn(i64) -> i64"] {
             let source = format!(
-                "enum Choice {{ A, B }} interface Readable {{ fn read(self); }} async fn read(x: &mut {ty}) {{ await sleep(1); }}"
+                "enum Choice {{ A, B }} interface Readable {{ fn read(self); }} fn read(x: &mut {ty}) {{ sleep(1); }}"
             );
-            let analyzer = analyze(&source);
-            assert!(
-                analyzer
-                    .errors
-                    .iter()
-                    .any(|error| error.code == ErrorCode::E1707),
-                "{source}: {:?}",
-                analyzer.errors
-            );
+            let errors = checked_borrow_errors(&source);
+            assert!(errors.is_empty(), "{source}: {errors:?}");
         }
     }
 
     #[test]
-    fn async_reference_gate_matrix_and_diagnostic_counts() {
-        // Each parameter is visited once; rejected parameters emit one diagnostic.
+    fn reference_declaration_matrix_and_spawn_escape_diagnostic_counts() {
+        // Waiting is legal for every reference representation. Retention is
+        // checked at a spawn, with one escape diagnostic per unjoined task.
         for count in [1, 16, 64] {
             for mode in ["&", "&mut"] {
-                for (ty, supported) in [
-                    ("i64", true),
-                    ("f64", true),
-                    ("bool", true),
-                    ("String", true),
-                    ("Array<String>", true),
-                    ("Box", true),
-                    ("GenericBox<String>", true),
-                    ("Choice", false),
-                    ("Readable", false),
-                    ("Option<String>", false),
-                    ("fn(i64) -> i64", false),
+                for ty in [
+                    "i64",
+                    "f64",
+                    "bool",
+                    "String",
+                    "Array<String>",
+                    "Box",
+                    "GenericBox<String>",
+                    "Choice",
+                    "Readable",
+                    "Option<String>",
+                    "fn(i64) -> i64",
                 ] {
                     let params = (0..count)
                         .map(|i| format!("x{i}: {mode} {ty}"))
                         .collect::<Vec<_>>()
                         .join(", ");
                     for declaration in [
-                        format!("async fn read({params}) {{}}"),
-                        format!("class Reader {{ async fn read(self, {params}) {{}} }}"),
+                        format!("fn read({params}) {{ sleep(1); }}"),
+                        format!("class Reader {{ fn read(self, {params}) {{ sleep(1); }} }}"),
                     ] {
                         let source = format!(
                             "class Box {{}} class GenericBox<T> {{}} enum Choice {{ A, B }} interface Readable {{ fn read(self); }} {declaration}"
                         );
-                        let analyzer = analyze(&source);
-                        assert_eq!(
-                            analyzer.errors.len(),
-                            if supported { 0 } else { count },
-                            "{source}: {:?}",
-                            analyzer.errors
+                        let errors = checked_borrow_errors(&source);
+                        assert!(errors.is_empty(), "{source}: {errors:?}");
+                    }
+                }
+                for method in [false, true] {
+                    for joined in [false, true] {
+                        let callee = if method { "reader.read" } else { "read" };
+                        let body = (0..count)
+                            .map(|i| {
+                                format!(
+                                    "let mut x{i} = {i}; let t{i} = spawn {callee}(&x{i}); {}",
+                                    if joined {
+                                        format!("t{i}.join();")
+                                    } else {
+                                        String::new()
+                                    }
+                                )
+                            })
+                            .collect::<String>();
+                        let source = format!(
+                            "fn read(x: {mode} i64) {{ yield(); }} class Reader {{ pub fn read(self, x: {mode} i64) {{ yield(); }} }} fn run() {{ let reader = new Reader(); {body} }}"
                         );
-                        for error in &analyzer.errors {
-                            assert_eq!(error.code, ErrorCode::E1707);
-                            assert!(error.message.contains("unsupported type"));
-                        }
+                        let errors = checked_borrow_errors(&source);
+                        assert_eq!(
+                            errors.len(),
+                            if joined { 0 } else { count },
+                            "{source}: {errors:?}"
+                        );
+                        assert!(
+                            errors.iter().all(|error| error.code == ErrorCode::E1708),
+                            "{source}: {errors:?}"
+                        );
                     }
                 }
             }
@@ -1066,36 +1071,28 @@ fn run(t: Task<i64>) {
     }
 
     #[test]
-    fn rejects_function_pointer_reference_parameter_in_async_function() {
-        assert_error_contains(
-            r#"
-async fn read(x: & fn(i64) -> i64) {
-}
-"#,
-            ErrorCode::E1707,
-            "reference parameter `x` has an unsupported type for async function",
-        );
+    fn function_pointer_reference_keeps_spawn_capture_obligations() {
+        let source = "fn read(x: &fn(i64) -> i64) { yield(); } fn run(f: fn(i64) -> i64) { let t = spawn read(&f); t.join(); }";
+        let errors = checked_borrow_errors(source);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors[0].code, ErrorCode::E2402);
+        assert_eq!(errors[1].code, ErrorCode::E1707);
     }
 
     #[test]
-    fn rejects_function_pointer_reference_parameter_in_async_method() {
-        assert_error_contains(
-            r#"
-class Box {
-    async fn update(self, x: &mut fn(i64) -> i64) {
-    }
-}
-"#,
-            ErrorCode::E1707,
-            "reference parameter `x` has an unsupported type for async method",
-        );
+    fn method_function_pointer_reference_keeps_spawn_capture_obligations() {
+        let source = "class Reader { pub fn read(self, x: &mut fn(i64) -> i64) { yield(); } } fn run(f: fn(i64) -> i64) { let mut value = f; let reader = new Reader(); let t = spawn reader.read(&value); t.join(); }";
+        let errors = checked_borrow_errors(source);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors[0].code, ErrorCode::E2402);
+        assert_eq!(errors[1].code, ErrorCode::E1707);
     }
 
     #[test]
-    fn allows_async_while_true_without_await() {
+    fn allows_ordinary_loop_without_a_spawn_boundary() {
         let analyzer = analyze(
             r#"
-async fn spin() {
+fn spin() {
     while true {
     }
 }
@@ -1103,18 +1100,18 @@ async fn spin() {
         );
         assert!(
             analyzer.errors.is_empty(),
-            "async loop backedges are preemptible: {:#?}",
+            "ordinary function declarations do not create task boundaries: {:#?}",
             analyzer.errors
         );
     }
 
     #[test]
-    fn allows_async_while_true_with_await() {
+    fn allows_ordinary_loop_with_waiting() {
         let analyzer = analyze(
             r#"
-async fn tick() {
+fn tick() {
     while true {
-        await sleep(1);
+        sleep(1);
     }
 }
 "#,
@@ -1130,10 +1127,10 @@ async fn tick() {
     }
 
     #[test]
-    fn allows_async_while_true_that_returns() {
+    fn allows_ordinary_loop_that_returns() {
         let analyzer = analyze(
             r#"
-async fn once() {
+fn once() {
     while true {
         return;
     }
@@ -1151,7 +1148,7 @@ async fn once() {
     }
 
     #[test]
-    fn rejects_looping_sync_helper_called_from_async_function() {
+    fn rejects_looping_sync_helper_called_from_spawn() {
         assert_error_contains(
             r#"
 fn heavy(n: i64) -> i64 {
@@ -1162,8 +1159,8 @@ fn heavy(n: i64) -> i64 {
     return i;
 }
 
-async fn run() -> i64 {
-    return heavy(10);
+fn run() -> i64 {
+    return (spawn heavy(10)).join();
 }
 "#,
             ErrorCode::E0810,
@@ -1172,7 +1169,7 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn rejects_transitive_looping_sync_helper_called_from_async_function() {
+    fn rejects_transitive_looping_sync_helper_called_from_spawn() {
         assert_error_contains(
             r#"
 fn heavy(n: i64) -> i64 {
@@ -1187,8 +1184,8 @@ fn wrapper(n: i64) -> i64 {
     return heavy(n);
 }
 
-async fn run() -> i64 {
-    return wrapper(10);
+fn run() -> i64 {
+    return (spawn wrapper(10)).join();
 }
 "#,
             ErrorCode::E0810,
@@ -1197,7 +1194,7 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn rejects_looping_static_helper_called_from_async_function() {
+    fn rejects_looping_static_helper_called_from_spawn() {
         assert_error_contains(
             r#"
 class Work {
@@ -1214,8 +1211,8 @@ class Work {
     }
 }
 
-async fn run() -> i64 {
-    return Work::wrapper(10);
+fn run() -> i64 {
+    return (spawn Work::wrapper(10)).join();
 }
 "#,
             ErrorCode::E0810,
@@ -1224,7 +1221,7 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn rejects_looping_self_helper_called_from_async_method() {
+    fn rejects_looping_self_helper_called_from_spawned_method() {
         assert_error_contains(
             r#"
 class Work {
@@ -1236,8 +1233,8 @@ class Work {
         return i;
     }
 
-    async fn run(self) -> i64 {
-        return self.heavy(10);
+    fn run(self) -> i64 {
+        return (spawn self.heavy(10)).join();
     }
 }
 "#,
@@ -1247,15 +1244,15 @@ class Work {
     }
 
     #[test]
-    fn allows_loop_free_sync_helper_called_from_async_function() {
+    fn allows_loop_free_sync_helper_called_from_spawn() {
         let analyzer = analyze(
             r#"
 fn add_one(n: i64) -> i64 {
     return n + 1;
 }
 
-async fn run() -> i64 {
-    return add_one(10);
+fn run() -> i64 {
+    return (spawn add_one(10)).join();
 }
 "#,
         );
@@ -1281,7 +1278,7 @@ fn wrapper() -> i64 {
     return heavy(1);
 }
 
-async fn run() { println(wrapper()); }
+fn run() { println((spawn wrapper()).join()); }
 fn main() {}
 "#,
         );
@@ -1304,9 +1301,9 @@ fn heavy(n: i64) -> i64 {
     return i;
 }
 
-async fn run(ch: Channel<i64>) {
+fn run(ch: Channel<i64>) {
     select {
-        default => { heavy(10); }
+        default => { (spawn heavy(10)).join(); }
     }
 }
 "#,
@@ -1327,9 +1324,9 @@ fn heavy(n: i64) -> i64 {
     return i;
 }
 
-async fn run(ch: Channel<i64>) {
+fn run(ch: Channel<i64>) {
     select {
-        let v = ch.recv() => { heavy(v); }
+        let v = ch.recv() => { (spawn heavy(v)).join(); }
     }
 }
 "#,
@@ -1339,16 +1336,16 @@ async fn run(ch: Channel<i64>) {
     }
 
     #[test]
-    fn allows_loop_free_select_case_in_async_function() {
+    fn allows_loop_free_select_case_in_ordinary_function() {
         let analyzer = analyze(
             r#"
 fn add_one(n: i64) -> i64 {
     return n + 1;
 }
 
-async fn run(ch: Channel<i64>) {
+fn run(ch: Channel<i64>) {
     select {
-        let v = ch.recv() => { println(add_one(v)); }
+        let v = ch.recv() => { println((spawn add_one(v)).join()); }
         default => { println(0); }
     }
 }
@@ -1361,7 +1358,7 @@ async fn run(ch: Channel<i64>) {
         );
     }
 
-    // --- Cross-module call reachability (entry async fn -> module::helper) ---
+    // --- Cross-module call reachability (spawn entry -> module::helper) ---
 
     const LOOPING_MODULE: &str = r#"
 fn heavy(n: i64) -> i64 {
@@ -1410,11 +1407,11 @@ fn add_one(n: i64) -> i64 {
     }
 
     #[test]
-    fn rejects_cross_module_looping_free_fn_from_async() {
+    fn rejects_cross_module_looping_free_fn_from_spawn() {
         let analyzer = analyze_with_module(
             r#"
-async fn run() -> i64 {
-    return worker::heavy(10);
+fn run() -> i64 {
+    return (spawn worker::heavy(10)).join();
 }
 "#,
             "worker",
@@ -1424,11 +1421,11 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn rejects_cross_module_transitive_helper_from_async() {
+    fn rejects_cross_module_transitive_helper_from_spawn() {
         let analyzer = analyze_with_module(
             r#"
-async fn run() -> i64 {
-    return worker::wrapper(10);
+fn run() -> i64 {
+    return (spawn worker::wrapper(10)).join();
 }
 "#,
             "worker",
@@ -1438,11 +1435,11 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn rejects_cross_module_static_method_from_async() {
+    fn rejects_cross_module_static_method_from_spawn() {
         let analyzer = analyze_with_module(
             r#"
-async fn run() -> i64 {
-    return worker::Work::heavy(10);
+fn run() -> i64 {
+    return (spawn worker::Work::heavy(10)).join();
 }
 "#,
             "worker",
@@ -1452,11 +1449,11 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn allows_cross_module_loop_free_helper_from_async() {
+    fn allows_cross_module_loop_free_helper_from_spawn() {
         let analyzer = analyze_with_module(
             r#"
-async fn run() -> i64 {
-    return worker::add_one(41);
+fn run() -> i64 {
+    return (spawn worker::add_one(41)).join();
 }
 "#,
             "worker",
@@ -1494,8 +1491,8 @@ fn run() -> i64 {
         // Modules imported under an alias are accessed (and seeded) by the alias.
         let analyzer = analyze_with_module(
             r#"
-async fn run() -> i64 {
-    return w::heavy(10);
+fn run() -> i64 {
+    return (spawn w::heavy(10)).join();
 }
 "#,
             "w",
@@ -1523,11 +1520,11 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn rejects_item_imported_looping_free_fn_from_async() {
+    fn rejects_item_imported_looping_free_fn_from_spawn() {
         let analyzer = analyze_with_item(
             r#"
-async fn run() -> i64 {
-    return heavy(10);
+fn run() -> i64 {
+    return (spawn heavy(10)).join();
 }
 "#,
             "heavy",
@@ -1543,8 +1540,8 @@ async fn run() -> i64 {
         // `import worker::heavy as h;` — called by the local alias `h`.
         let analyzer = analyze_with_item(
             r#"
-async fn run() -> i64 {
-    return h(10);
+fn run() -> i64 {
+    return (spawn h(10)).join();
 }
 "#,
             "h",
@@ -1556,13 +1553,13 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn rejects_item_imported_class_static_method_from_async() {
+    fn rejects_item_imported_class_static_method_from_spawn() {
         // `import worker::Work;` — the class's looping static method is reachable
         // through the bare local class name (`Work::heavy()`).
         let analyzer = analyze_with_item(
             r#"
-async fn run() -> i64 {
-    return Work::heavy(10);
+fn run() -> i64 {
+    return (spawn Work::heavy(10)).join();
 }
 "#,
             "Work",
@@ -1574,11 +1571,11 @@ async fn run() -> i64 {
     }
 
     #[test]
-    fn allows_item_imported_loop_free_helper_from_async() {
+    fn allows_item_imported_loop_free_helper_from_spawn() {
         let analyzer = analyze_with_item(
             r#"
-async fn run() -> i64 {
-    return add_one(41);
+fn run() -> i64 {
+    return (spawn add_one(41)).join();
 }
 "#,
             "add_one",
@@ -1614,8 +1611,8 @@ async fn run() -> i64 {
     //  9. reaching both a looping and a recursive helper reports the loop
     // 10. recursion called from sync context is accepted
     // 11. a straight-line helper is still accepted (no false positive)
-    // 12. a self-recursive *async* fn is not a sync cycle
-    // 13. a sync helper calling an async fn is not a cycle through the task
+    // 12. recursion through explicit spawn is not an ordinary call cycle
+    // 13. a helper spawning a task is not a cycle through that task
     // 14. `self.`-call instance-method recursion is rejected
     // 15. `Self::`-call static-method recursion is rejected
     // 16. mutual recursion across two classes' static methods
@@ -1656,12 +1653,12 @@ fn fib(n: i64) -> i64 {
 
     /// Perspective 1: Direct self recursion, with no loop anywhere, is unbounded work.
     #[test]
-    fn rejects_self_recursive_sync_helper_called_from_async_function() {
+    fn rejects_self_recursive_sync_helper_called_from_spawn() {
         assert_recursion_rejected(
             &format!(
                 "{RECURSIVE_FIB}
-async fn run() -> i64 {{
-    return fib(30);
+fn run() -> i64 {{
+    return (spawn fib(30)).join();
 }}
 "
             ),
@@ -1675,8 +1672,8 @@ async fn run() -> i64 {{
     fn recursion_diagnostic_does_not_claim_a_loop() {
         let analyzer = analyze(&format!(
             "{RECURSIVE_FIB}
-async fn run() -> i64 {{
-    return fib(30);
+fn run() -> i64 {{
+    return (spawn fib(30)).join();
 }}
 "
         ));
@@ -1694,7 +1691,7 @@ async fn run() -> i64 {{
 
     /// Perspective 3: Mutual recursion is a cycle: the entered side is rejected.
     #[test]
-    fn rejects_mutually_recursive_sync_helper_from_async_function() {
+    fn rejects_mutually_recursive_sync_helper_from_spawn() {
         assert_recursion_rejected(
             r#"
 fn is_even(n: i64) -> bool {
@@ -1711,8 +1708,8 @@ fn is_odd(n: i64) -> bool {
     return is_even(n - 1);
 }
 
-async fn run() -> bool {
-    return is_even(30);
+fn run() -> bool {
+    return (spawn is_even(30)).join();
 }
 "#,
             "is_even",
@@ -1739,8 +1736,8 @@ fn is_odd(n: i64) -> bool {
     return is_even(n - 1);
 }
 
-async fn run() -> bool {
-    return is_odd(30);
+fn run() -> bool {
+    return (spawn is_odd(30)).join();
 }
 "#,
             "is_odd",
@@ -1768,8 +1765,8 @@ fn c(n: i64) -> i64 {
     return a(n);
 }
 
-async fn run() -> i64 {
-    return a(30);
+fn run() -> i64 {
+    return (spawn a(30)).join();
 }
 "#,
             "a",
@@ -1787,8 +1784,8 @@ fn wrapper(n: i64) -> i64 {{
     return fib(n) + 1;
 }}
 
-async fn run() -> i64 {{
-    return wrapper(30);
+fn run() -> i64 {{
+    return (spawn wrapper(30)).join();
 }}
 "
             ),
@@ -1811,8 +1808,8 @@ fn outer(n: i64) -> i64 {{
     return inner(n);
 }}
 
-async fn run() -> i64 {{
-    return outer(30);
+fn run() -> i64 {{
+    return (spawn outer(30)).join();
 }}
 "
             ),
@@ -1838,8 +1835,8 @@ fn both(n: i64) -> i64 {
     return both(n - 1);
 }
 
-async fn run() -> i64 {
-    return both(10);
+fn run() -> i64 {
+    return (spawn both(10)).join();
 }
 "#,
             ErrorCode::E0810,
@@ -1866,8 +1863,8 @@ fn wrapper(n: i64) -> i64 {{
     return fib(n) + spin(n);
 }}
 
-async fn run() -> i64 {{
-    return wrapper(10);
+fn run() -> i64 {{
+    return (spawn wrapper(10)).join();
 }}
 "
             ),
@@ -1896,7 +1893,7 @@ fn main() {{
     /// Perspective 11: The SCC seeding must not flag acyclic graphs. A helper calling
     /// another helper is not a cycle, however many of them there are.
     #[test]
-    fn allows_acyclic_sync_helper_chain_from_async_function() {
+    fn allows_acyclic_sync_helper_chain_from_spawn() {
         assert_accepted(
             r#"
 fn leaf(n: i64) -> i64 {
@@ -1911,43 +1908,42 @@ fn top(n: i64) -> i64 {
     return middle(n);
 }
 
-async fn run() -> i64 {
-    return top(10);
+fn run() -> i64 {
+    return (spawn top(10)).join();
 }
 "#,
             "an acyclic loop-free chain must remain callable",
         );
     }
 
-    /// Perspective 12: A recursive *async* fn is not a sync helper: each recursive call
-    /// spawns a task and the awaits are safepoints, so the worker is released.
+    /// Perspective 12: Explicitly spawned recursive calls do not form an
+    /// ordinary call cycle; each child is joined at a suspension boundary.
     #[test]
-    fn allows_self_recursive_async_function() {
+    fn allows_recursion_through_explicit_spawn() {
         assert_accepted(
             r#"
-async fn count(n: i64) -> i64 {
+fn count(n: i64) -> i64 {
     if n <= 0 {
         return 0;
     }
-    return 1 + await count(n - 1);
+    return 1 + (spawn count(n - 1)).join();
 }
 
-async fn run() -> i64 {
-    return await count(10);
+fn run() -> i64 {
+    return (spawn count(10)).join();
 }
 "#,
-            "async recursion is preemptible and must not be flagged",
+            "spawned recursion must not form an ordinary call cycle",
         );
     }
 
-    /// Perspective 13: A sync helper that calls an async fn only creates a task; the async
-    /// callee is not a node in the sync call graph, so no cycle is formed
-    /// through it.
+    /// Perspective 13: A helper that explicitly spawns another function creates
+    /// a task; the spawn edge cannot close an ordinary call cycle.
     #[test]
-    fn sync_helper_calling_async_fn_is_not_a_cycle() {
+    fn helper_spawning_another_function_is_not_a_cycle() {
         assert_accepted(
             r#"
-async fn work(n: i64) -> i64 {
+fn work(n: i64) -> i64 {
     return n + 1;
 }
 
@@ -1955,18 +1951,18 @@ fn spawn_work(n: i64) -> Task<i64> {
     return spawn work(n);
 }
 
-async fn run() -> i64 {
-    return await spawn_work(10);
+fn run() -> i64 {
+    return spawn_work(10).join();
 }
 "#,
-            "an async callee must not make its sync caller a cycle",
+            "a spawned callee must not make its ordinary caller a cycle",
         );
     }
 
     /// Perspective 14: Instance-method recursion through `self.` is a cycle. The call is
     /// recorded under the qualified method id, so the self-edge is visible.
     #[test]
-    fn rejects_self_recursive_instance_method_from_async_method() {
+    fn rejects_self_recursive_instance_method_from_spawned_method() {
         assert_recursion_rejected(
             r#"
 class Work {
@@ -1977,8 +1973,8 @@ class Work {
         return self.down(n - 1);
     }
 
-    async fn run(self) -> i64 {
-        return self.down(30);
+    fn run(self) -> i64 {
+        return (spawn self.down(30)).join();
     }
 }
 "#,
@@ -1988,7 +1984,7 @@ class Work {
 
     /// Perspective 15: The same for a static method recursing through `Self::`.
     #[test]
-    fn rejects_self_recursive_static_method_from_async_function() {
+    fn rejects_self_recursive_static_method_from_spawn() {
         assert_recursion_rejected(
             r#"
 class Work {
@@ -2000,8 +1996,8 @@ class Work {
     }
 }
 
-async fn run() -> i64 {
-    return Work::down(30);
+fn run() -> i64 {
+    return (spawn Work::down(30)).join();
 }
 "#,
             "Work::down",
@@ -2031,8 +2027,8 @@ class Odd {
     }
 }
 
-async fn run() -> bool {
-    return Even::check(30);
+fn run() -> bool {
+    return (spawn Even::check(30)).join();
 }
 "#,
             "Even::check",
@@ -2046,9 +2042,9 @@ async fn run() -> bool {
         assert_recursion_rejected(
             &format!(
                 "{RECURSIVE_FIB}
-async fn run(ch: Channel<i64>) {{
+fn run(ch: Channel<i64>) {{
     select {{
-        default => {{ println(fib(30)); }}
+        default => {{ println((spawn fib(30)).join()); }}
     }}
 }}
 "
@@ -2063,9 +2059,9 @@ async fn run(ch: Channel<i64>) {{
         assert_recursion_rejected(
             &format!(
                 "{RECURSIVE_FIB}
-async fn run(ch: Channel<i64>) {{
+fn run(ch: Channel<i64>) {{
     select {{
-        let v = ch.recv() => {{ println(fib(v)); }}
+        let v = ch.recv() => {{ println((spawn fib(v)).join()); }}
     }}
 }}
 "
@@ -2077,11 +2073,11 @@ async fn run(ch: Channel<i64>) {{
     /// Perspective 19: Imported modules are seeded through the same computation, so a
     /// recursive helper in another file is caught with the module note.
     #[test]
-    fn rejects_cross_module_recursive_helper_from_async() {
+    fn rejects_cross_module_recursive_helper_from_spawn() {
         let analyzer = analyze_with_module(
             r#"
-async fn run() -> i64 {
-    return worker::fib(30);
+fn run() -> i64 {
+    return (spawn worker::fib(30)).join();
 }
 "#,
             "worker",
@@ -2104,8 +2100,8 @@ async fn run() -> i64 {
     fn rejects_cross_module_helper_reaching_recursion() {
         let analyzer = analyze_with_module(
             r#"
-async fn run() -> i64 {
-    return worker::wrapper(30);
+fn run() -> i64 {
+    return (spawn worker::wrapper(30)).join();
 }
 "#,
             "worker",
@@ -2117,11 +2113,11 @@ async fn run() -> i64 {
     /// Perspective 21: Single-item imports call the helper by a bare local name; the
     /// recursion verdict must follow the item, not the spelling.
     #[test]
-    fn rejects_item_imported_recursive_helper_from_async() {
+    fn rejects_item_imported_recursive_helper_from_spawn() {
         let analyzer = analyze_with_item(
             r#"
-async fn run() -> i64 {
-    return fib(30);
+fn run() -> i64 {
+    return (spawn fib(30)).join();
 }
 "#,
             "fib",
@@ -2137,8 +2133,8 @@ async fn run() -> i64 {
     fn respects_item_import_alias_for_recursive_helpers() {
         let analyzer = analyze_with_item(
             r#"
-async fn run() -> i64 {
-    return f(30);
+fn run() -> i64 {
+    return (spawn f(30)).join();
 }
 "#,
             "f",
@@ -2149,15 +2145,15 @@ async fn run() -> i64 {
         assert_e0810_with_module_note(&analyzer, "f", "worker");
     }
 
-    /// Perspective 23: the diagnostic names the target limitation and both
+    /// Perspective 23: the diagnostic names the target limitation and valid
     /// remedies, and the secondary label must describe the
     /// cycle rather than a loop.
     #[test]
     fn recursion_diagnostic_carries_note_help_and_cycle_label() {
         let analyzer = analyze(&format!(
             "{RECURSIVE_FIB}
-async fn run() -> i64 {{
-    return fib(30);
+fn run() -> i64 {{
+    return (spawn fib(30)).join();
 }}
 "
         ));
@@ -2172,7 +2168,7 @@ async fn run() -> i64 {{
         );
         assert!(
             error.helps.iter().any(|h| h == NONPREEMPTIBLE_HELP),
-            "help must name both remedies: {error:#?}"
+            "help must name current remedies: {error:#?}"
         );
         assert!(
             error.labels.iter().any(|l| l.kind == LabelKind::Secondary
@@ -2210,8 +2206,8 @@ fn plain(n: i64) -> i64 {
     return n + 1;
 }
 
-async fn run() -> i64 {
-    return a(10) + b(10) + plain(10);
+fn run() -> i64 {
+    return (spawn a(10)).join() + (spawn b(10)).join() + (spawn plain(10)).join();
 }
 "#;
         let first = analyze(source);
@@ -2232,7 +2228,7 @@ async fn run() -> i64 {
         }
     }
 
-    /// Perspective 25: the §2.3 probe verbatim. Exactly one call crosses from
+    /// Perspective 25: Exactly one call crosses from
     /// task context into the recursive SCC, so exactly one diagnostic is
     /// reported and its primary label sits on that call — not on `fib`'s
     /// definition, and not on the recursive calls inside `fib` itself, which
@@ -2241,8 +2237,8 @@ async fn run() -> i64 {
     fn recursion_diagnostic_points_at_the_sole_task_context_entry() {
         let source = format!(
             "{RECURSIVE_FIB}
-async fn fib_task() -> i64 {{
-    return fib(40);
+fn fib_task() -> i64 {{
+    return (spawn fib(40)).join();
 }}
 "
         );
@@ -2275,7 +2271,7 @@ async fn fib_task() -> i64 {{
         );
         // And that call is inside `fib_task`, past every recursive call in
         // `fib`'s own body.
-        let fib_task_start = source.find("async fn fib_task").expect("fib_task");
+        let fib_task_start = source.find("fn fib_task").expect("fib_task");
         assert!(
             primary.span.start > fib_task_start,
             "the label must point into `fib_task`, not into `fib`"
@@ -2313,7 +2309,7 @@ fn add_one(n: i64) -> i64 {
     /// calls it directly. The walk must find the loop wherever it is.
     fn assert_loop_is_reached(body: &str) {
         let source = format!(
-            "fn heavy(n: i64) -> i64 {{\n{body}\n}}\n\nasync fn run() -> i64 {{\n    return heavy(10);\n}}\n"
+            "fn heavy(n: i64) -> i64 {{\n{body}\n}}\n\nfn run() -> i64 {{\n    return (spawn heavy(10)).join();\n}}\n"
         );
         assert_error_contains(
             &source,
@@ -2326,7 +2322,7 @@ fn add_one(n: i64) -> i64 {
     /// may call it.
     fn assert_no_loop_is_attributed(body: &str) {
         let source = format!(
-            "fn heavy(n: i64) -> i64 {{\n{body}\n}}\n\nasync fn run() -> i64 {{\n    return heavy(10);\n}}\n"
+            "fn heavy(n: i64) -> i64 {{\n{body}\n}}\n\nfn run() -> i64 {{\n    return (spawn heavy(10)).join();\n}}\n"
         );
         let analyzer = analyze(&source);
         assert!(
@@ -2340,7 +2336,7 @@ fn add_one(n: i64) -> i64 {
     /// a task context calls `wrapper`. The walk must find the call edge.
     fn assert_call_edge_is_reached(wrapper: &str) {
         let source = format!(
-            "fn heavy(n: i64) -> i64 {{\n    let mut i = 0;\n    while i < n {{\n        i = i + 1;\n    }}\n    return i;\n}}\n\n{wrapper}\n\nasync fn run() -> i64 {{\n    return wrapper(10);\n}}\n"
+            "fn heavy(n: i64) -> i64 {{\n    let mut i = 0;\n    while i < n {{\n        i = i + 1;\n    }}\n    return i;\n}}\n\n{wrapper}\n\nfn run() -> i64 {{\n    return (spawn wrapper(10)).join();\n}}\n"
         );
         assert_error_contains(
             &source,
@@ -2584,8 +2580,8 @@ fn wrapper(ch: Channel<i64>) -> i64 {
     return 0;
 }
 
-async fn run(ch: Channel<i64>) -> i64 {
-    return wrapper(ch);
+fn run(ch: Channel<i64>) -> i64 {
+    return (spawn wrapper(ch)).join();
 }
 "#,
             ErrorCode::E0810,
@@ -2639,9 +2635,9 @@ fn wrapper(heavy: fn(i64) -> i64) -> i64 {
     return heavy(1);
 }
 
-async fn run() -> i64 {
+fn run() -> i64 {
     let op: fn(i64) -> i64 = |x: i64| -> i64 { return x + 1; };
-    return wrapper(op);
+    return (spawn wrapper(op)).join();
 }
 "#,
         );

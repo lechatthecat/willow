@@ -1,9 +1,9 @@
 import native;
-async fn call(value:i64)->i64 { return native::meet(value); }
-async fn main() {
+fn call(value:i64)->i64 { return native::meet(value); }
+fn main() {
     let a = spawn call(20);
     let b = spawn call(22);
-    println(await a + await b);
+    println(a.join() + b.join());
     let resource = native::resource();
     defer native::Resource_close(resource);
     println(native::value(resource));

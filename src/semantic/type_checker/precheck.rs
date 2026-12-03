@@ -166,7 +166,6 @@ fn class_registration_syntax(class: &ClassDecl, isolation: &ClassIsolation) -> V
                     "name": name,
                     "public": m.public(),
                     "protected": m.protected(),
-                    "is_async": m.is_async(),
                     "is_open": m.is_open(),
                     "is_override": m.is_override(),
                     "is_static": m.is_static(),
@@ -195,7 +194,7 @@ fn class_header_syntax(class: &ClassDecl, constructors: &[Rc<SuperInitPlacement>
             let signature =
                 (class.base_class.is_some() && m.is_override() && !m.is_static()).then(|| {
                     let params: Vec<_> = m.params.iter().map(|p| (&p.ty, p.type_span)).collect();
-                    (params, &m.return_type, m.is_async())
+                    (params, &m.return_type)
                 });
             (&m.name, m.is_static(), m.is_override(), signature, m.span)
         })
@@ -245,7 +244,6 @@ pub(crate) struct Record {
     input_spans: Vec<Span>,
     context: Value,
     reads: Vec<(Key, Value)>,
-    dispatch: Vec<journal::DispatchEvent>,
     writes: Vec<(Key, Value)>,
     body: Value,
     result: Value,
@@ -422,19 +420,6 @@ impl Cache {
             scratch.absorb_body(body, None)?;
             for (key, _) in &record.reads {
                 scratch.validate_precheck_key(key)?;
-            }
-            for event in &record.dispatch {
-                let read: crate::semantic::symbols::SymbolRead =
-                    serde_json::from_value(event.read.clone())?;
-                anyhow::ensure!(
-                    matches!(read, crate::semantic::symbols::SymbolRead::TaskDispatch(..)),
-                    "invalid dispatch read"
-                );
-                for (key, value) in &event.writes {
-                    anyhow::ensure!(key.field == "symbols", "invalid dispatch write");
-                    scratch.validate_precheck_key(key)?;
-                    scratch.precheck_apply(key, value.clone())?;
-                }
             }
             for (key, value) in &record.writes {
                 scratch.validate_precheck_key(key)?;
@@ -779,27 +764,6 @@ impl TypeChecker {
         {
             return false;
         }
-        // Replay the operation's own declaration deltas at each recorded read.
-        // One fork and one ordered log avoid cumulative declaration snapshots.
-        if !record.dispatch.is_empty() {
-            let mut symbols = self.symbols.fork_body_scope();
-            for event in &record.dispatch {
-                for (key, value) in &event.writes {
-                    symbols
-                        .restore_precheck(
-                            serde_json::from_value(key.key.clone().unwrap())
-                                .expect("validated symbol key"),
-                            value.clone(),
-                        )
-                        .expect("validated symbol output");
-                }
-                let read =
-                    serde_json::from_value(event.read.clone()).expect("validated dispatch read");
-                if symbols.symbol_value(&read) != Value::Bool(event.result) {
-                    return false;
-                }
-            }
-        }
         true
     }
     pub(super) fn precheck_operation<T: Serialize + DeserializeOwned>(
@@ -909,7 +873,6 @@ impl TypeChecker {
             input_spans,
             context,
             reads: journal.reads.into_iter().collect(),
-            dispatch: journal.dispatch,
             writes,
             body: serde_json::to_value(&body).expect("precheck outputs"),
             result: serde_json::to_value(&result).expect("precheck result"),
@@ -1227,11 +1190,6 @@ impl TypeChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn restore_records(cache: &Cache) -> Cache {
-        let bytes = serde_json::to_vec(&cache.active_records()).unwrap();
-        Cache::restore(serde_json::from_slice(&bytes).unwrap()).unwrap()
-    }
 
     #[test]
     fn validation_builds_syntax_only_for_an_active_cache_lookup() {
@@ -1619,146 +1577,5 @@ mod tests {
         class.methods[0].return_type = Type::Bool;
         let (_, result) = run(&item, Some(&cache), &[ctor, method]);
         assert_eq!(result, (true, 1, 0));
-    }
-
-    #[test]
-    fn precheck_own_async_dispatch_replays_without_semantic_work() {
-        let tokens =
-            crate::lexer::Lexer::new("class Local { pub async fn go(self) -> i64 { return 1; } }")
-                .tokenize()
-                .unwrap();
-        let (program, errors) = crate::parser::Parser::new(tokens).parse();
-        assert!(errors.is_empty(), "{errors:?}");
-        let Item::Class(class) = &program.items[0] else {
-            panic!("expected class")
-        };
-        let body = class.methods[0].body.id;
-        let syntax = serde_json::to_value(class).unwrap();
-        let execute = |cache: Rc<Cache>| {
-            let mut checker = TypeChecker::new();
-            checker.prechecks = Some(Rc::clone(&cache));
-            let result = checker.precheck_operation(
-                "own_async_dispatch".into(),
-                body,
-                syntax.clone(),
-                |checker| {
-                    cache.bodies.set(cache.bodies.get() + 1);
-                    checker.register_class(class, None);
-                    checker.symbols.dispatch_may_start_task("Local", "go")
-                },
-            );
-            let facts = json!([
-                result,
-                checker.errors,
-                checker
-                    .symbols
-                    .symbol_value(&crate::semantic::symbols::SymbolRead::Class("Local".into())),
-            ]);
-            (cache, facts)
-        };
-        let (initial, clean) = execute(Rc::new(Cache::default()));
-        assert_eq!(clean[0], Value::Bool(true));
-        assert_eq!(initial.bodies.get(), 1);
-        assert!(
-            initial
-                .records
-                .borrow()
-                .values()
-                .any(|record| !record.dispatch.is_empty())
-        );
-        // Exercise retained records and the persisted decoder independently.
-        for disk in [false, true] {
-            let mut prior = if disk {
-                Rc::new(restore_records(&initial))
-            } else {
-                Rc::clone(&initial)
-            };
-            for _ in 0..3 {
-                let next = Rc::new(Cache::revision(
-                    Some(&prior),
-                    &crate::compiler_db::syntax::Correspondence::default(),
-                ));
-                let (next, warm) = execute(next);
-                assert_eq!(warm, clean, "disk={disk}");
-                assert_eq!(next.bodies.get(), 0, "disk={disk}");
-                prior = next;
-            }
-        }
-    }
-    #[test]
-    fn precheck_dispatch_overlay_uses_state_at_read_before_later_descendants() {
-        let tokens = crate::lexer::Lexer::new(
-            "class Root { pub fn go(self) -> i64 { return 0; } }
-             class External extends Root { pub async fn go(self) -> i64 { return 1; } }
-             class Marker {}
-             class Late extends Root { pub async fn go(self) -> i64 { return 2; } }",
-        )
-        .tokenize()
-        .unwrap();
-        let (program, errors) = crate::parser::Parser::new(tokens).parse();
-        assert!(errors.is_empty(), "{errors:?}");
-        let classes: Vec<_> = program
-            .items
-            .iter()
-            .map(|item| {
-                let Item::Class(class) = item else {
-                    panic!("expected class")
-                };
-                class
-            })
-            .collect();
-        let body = BodyId::fresh();
-        let execute = |cache: Rc<Cache>, external_async: bool| {
-            let mut checker = TypeChecker::new();
-            checker.register_class(classes[0], None);
-            checker.register_class(classes[1], None);
-            let mut external = checker.symbols.lookup_class("External").unwrap().clone();
-            external.methods.get_mut("go").unwrap().is_async = external_async;
-            checker.symbols.define_class("External".into(), external);
-            checker.prechecks = Some(Rc::clone(&cache));
-            let result = checker.precheck_operation(
-                "dispatch_before_later_descendant".into(),
-                body,
-                json!([classes[2], classes[3]]),
-                |checker| {
-                    cache.bodies.set(cache.bodies.get() + 1);
-                    checker.register_class(classes[2], None);
-                    let result = checker.symbols.dispatch_may_start_task("Root", "go");
-                    checker.register_class(classes[3], None);
-                    result
-                },
-            );
-            let final_dispatch = checker.symbols.dispatch_may_start_task("Root", "go");
-            assert!(
-                final_dispatch,
-                "Late always starts a task in the final graph"
-            );
-            (cache, json!([result, checker.errors, final_dispatch]))
-        };
-        let (initial, before) = execute(Rc::new(Cache::default()), true);
-        assert_eq!(before[0], Value::Bool(true));
-        let (_, clean) = execute(Rc::new(Cache::default()), false);
-        assert_eq!(clean[0], Value::Bool(false));
-        for disk in [false, true] {
-            let mut prior = if disk {
-                Rc::new(restore_records(&initial))
-            } else {
-                Rc::clone(&initial)
-            };
-            for iteration in 0..3 {
-                let next = Rc::new(Cache::revision(
-                    Some(&prior),
-                    &crate::compiler_db::syntax::Correspondence::default(),
-                ));
-                let (next, actual) = execute(next, false);
-                assert_eq!(actual, clean, "disk={disk}, iteration={iteration}");
-                assert_eq!(
-                    next.bodies.get(),
-                    usize::from(iteration == 0),
-                    "disk={disk}, iteration={iteration}"
-                );
-                prior = next;
-            }
-        }
     }
 }

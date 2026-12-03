@@ -17,9 +17,9 @@ class Inputs {
 fn add_offset(value: i64) -> i64 {
     return value + Inputs::offset;
 }
-async fn main() {
+fn main() {
     let values: Array<i64> = [Answer::value - Inputs::offset];
-    let mapped = await par::map(values.freeze(), add_offset);
+    let mapped = par::map(values.freeze(), add_offset).join();
     println(mapped[0]); // 42: callback work begins after static initialization.
 }
 

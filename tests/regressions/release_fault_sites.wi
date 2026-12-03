@@ -42,13 +42,13 @@ fn array_sum(n: i64) -> i64 {
     return sum;
 }
 
-async fn work(n: i64) -> i64 {
-    await sleep(1);
+fn work(n: i64) -> i64 {
+    sleep(1);
     return table_sum(n) + array_sum(n);
 }
 
-async fn main() {
+fn main() {
     println(table_sum(1000));
     println(array_sum(1000));
-    println(await work(100));
+    println(work(100));
 }

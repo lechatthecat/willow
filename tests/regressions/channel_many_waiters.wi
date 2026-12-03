@@ -11,7 +11,7 @@
 // The output is deterministic: whichever consumer wins a value, every value is
 // taken exactly once, so the totals always add up to the same number.
 
-async fn consume(work: Channel<i64>, done: Channel<i64>) {
+fn consume(work: Channel<i64>, done: Channel<i64>) {
     // Park on the shared channel until a value arrives. The producer sends one
     // explicit 0 stop value per consumer before closing the channel.
     let mut total = 0;
@@ -23,7 +23,7 @@ async fn consume(work: Channel<i64>, done: Channel<i64>) {
     done.send(total);
 }
 
-async fn produce(work: Channel<i64>, count: i64, consumers: i64) {
+fn produce(work: Channel<i64>, count: i64, consumers: i64) {
     let mut i = 1;
     while i <= count {
         work.send(i);
@@ -38,7 +38,7 @@ async fn produce(work: Channel<i64>, count: i64, consumers: i64) {
     work.close();
 }
 
-async fn main() {
+fn main() {
     let consumers = 64;
     let values = 1000;
 
@@ -63,7 +63,7 @@ async fn main() {
         collected = collected + 1;
     }
 
-    await producer;
+    producer.join();
 
     println(total);            // 1 + 2 + ... + 1000
     println(total == 500500);  // true

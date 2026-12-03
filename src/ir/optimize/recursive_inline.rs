@@ -201,8 +201,7 @@ fn scalar_recursion_depth(function: &SourceFunction, overflow_checks: OverflowCh
     const MAX_DEPTH: u32 = 3;
     const MAX_INSTRUCTIONS: usize = 256;
     const MAX_BLOCKS: usize = 64;
-    if function.is_async
-        || !function.captures.is_empty()
+    if !function.captures.is_empty()
         || !super::inline_scalar_type(&function.return_type)
         || function.params.iter().any(|p| p.by_reference)
         || function.locals.len() > 32

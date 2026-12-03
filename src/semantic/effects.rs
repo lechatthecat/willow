@@ -28,8 +28,8 @@
 //!
 //! Collapsing each strongly connected component to one summary would be wrong
 //! here: transmission masks are per-edge, so two mutually recursive bodies
-//! joined by a masked edge must not share a summary. `async` is exactly that
-//! case — calling an `async fn` creates a Task without suspending the caller, so
+//! joined by a masked edge must not share a summary. `spawn` is exactly that
+//! case — spawning a function creates a Task without suspending the caller, so
 //! the edge drops [`RuntimeEffects::MAY_SUSPEND`] in one direction only. The
 //! worklist below keeps each edge's mask. [`cycle_members`] still exposes the
 //! SCC pass on its own, because "is in a call cycle" is a seed for E0810.
@@ -253,9 +253,9 @@ impl<W: Clone + Ord> EffectProblem<W> {
     /// Restrict what an edge *into* `callee` carries back to its callers.
     ///
     /// The masked effects still belong to the callee's own summary; they just do
-    /// not reach the caller through this call. Calling an `async fn` is the
-    /// motivating case: it allocates a Task in the caller, but the callee's
-    /// suspension happens on the Task, not on the caller's stack.
+    /// not reach the caller through this call. Each call site's execution mask
+    /// further restricts this policy: a spawned callee does not suspend its
+    /// caller, while an ordinary call to the same callee still can.
     pub fn transmit(mut self, callee: FunctionId, mask: RuntimeEffects) -> Self {
         self.transmit.insert(callee, mask);
         self
@@ -330,7 +330,8 @@ impl<W: Clone + Ord> EffectProblem<W> {
                     .transmit
                     .get(target)
                     .copied()
-                    .unwrap_or(self.default_transmit);
+                    .unwrap_or(self.default_transmit)
+                    .intersection(sites.transmission_mask(target));
                 if let Some(&callee) = index.get(target) {
                     callers[callee].push((i, mask));
                 } else {
@@ -425,7 +426,8 @@ impl<W: Clone + Ord> EffectProblem<W> {
                             .transmit
                             .get(target)
                             .copied()
-                            .unwrap_or(self.default_transmit);
+                            .unwrap_or(self.default_transmit)
+                            .intersection(sites.transmission_mask(target));
                         if known.contains(target) {
                             edges.push((*target, mask));
                         } else {
@@ -1086,6 +1088,7 @@ mod tests {
                 virtual_spans: Default::default(),
                 virtual_calls: Default::default(),
                 targets: targets.iter().map(|name| id(name)).collect(),
+                spawned_only: Default::default(),
                 has_unknown: false,
             },
         );
@@ -1102,6 +1105,7 @@ mod tests {
                 virtual_spans: Default::default(),
                 virtual_calls: Default::default(),
                 targets: BTreeSet::new(),
+                spawned_only: Default::default(),
                 has_unknown: true,
             },
         );
@@ -1120,6 +1124,98 @@ mod tests {
             .get(&id(name))
             .map(EffectSummary::effects)
             .unwrap_or(NONE)
+    }
+
+    #[test]
+    fn spawned_call_masks_are_per_caller_and_preserve_other_effects() {
+        let mut graph = CallGraph::default();
+        calls(&mut graph, "direct", &["leaf"]);
+        calls(&mut graph, "leaf", &[]);
+        let mut spawned = CallSites::default();
+        spawned.record_target(id("leaf"), true);
+        graph.merge(id("spawned"), spawned.clone());
+        graph.merge(id("mixed"), spawned);
+        calls(&mut graph, "mixed", &["leaf"]);
+        let all = RuntimeEffects::ALL.union(RuntimeEffects::MAY_CHECKED_PANIC);
+        let problem = permissive()
+            .default_transmit(all)
+            .seed(id("leaf"), all, Some(1u8));
+        let cold = problem.clone().solve(&graph);
+        let reachable = problem.solve_reachable(&graph);
+        assert_eq!(cold.summaries, reachable.summaries);
+        assert_eq!(effects_of(&cold, "spawned"), all.difference(SUSPEND));
+        for name in ["leaf", "direct", "mixed"] {
+            assert_eq!(effects_of(&cold, name), all);
+        }
+    }
+
+    #[test]
+    fn spawned_edges_break_suspension_cycles_without_losing_parent_waits() {
+        for depth in [2, 16, 128] {
+            let names: Vec<_> = (0..depth).map(|i| format!("node{i}")).collect();
+            let mut graph = CallGraph::default();
+            for i in 0..depth {
+                let mut sites = CallSites::default();
+                sites.record_target(id(&names[(i + 1) % depth]), i == 0);
+                graph.merge(id(&names[i]), sites);
+            }
+            let make = || permissive().seed(id(&names[depth - 1]), SUSPEND.union(ALLOC), Some(1u8));
+            let cold = make().solve(&graph);
+            assert_eq!(cold.summaries, make().solve_reachable(&graph).summaries);
+            assert_eq!(effects_of(&cold, &names[0]), ALLOC);
+            for name in &names[1..] {
+                assert!(effects_of(&cold, name).contains(SUSPEND));
+            }
+            let parent_wait = make().seed(id(&names[0]), SUSPEND, Some(2));
+            assert!(effects_of(&parent_wait.solve(&graph), &names[0]).contains(SUSPEND));
+        }
+    }
+
+    #[test]
+    fn spawned_edge_mode_changes_recompute_incremental_suspension() {
+        let make_graph = |spawned: bool| {
+            let mut graph = CallGraph::default();
+            let mut sites = CallSites::default();
+            sites.record_target(id("leaf"), spawned);
+            graph.merge(id("caller"), sites);
+            calls(&mut graph, "parent", &["caller"]);
+            calls(&mut graph, "leaf", &[]);
+            graph
+        };
+        let make = || permissive().seed(id("leaf"), SUSPEND.union(ALLOC), Some(1u8));
+        let mut warm = None;
+        for spawned in [true, false, true, false] {
+            let graph = make_graph(spawned);
+            let next = make().solve_incremental(&graph, warm.as_ref());
+            let cold = make().solve(&graph);
+            assert_eq!(next.facts.summaries, cold.summaries);
+            assert_eq!(cold.summaries, make().solve_reachable(&graph).summaries);
+            for name in ["caller", "parent"] {
+                assert_eq!(effects_of(&cold, name).contains(SUSPEND), !spawned);
+                assert!(effects_of(&cold, name).contains(ALLOC));
+            }
+            warm = Some(next);
+        }
+    }
+
+    #[test]
+    fn spawned_external_masks_intersect_policy_and_keep_unknown_fail_closed() {
+        let mut graph = CallGraph::default();
+        let mut sites = CallSites::default();
+        sites.record_target(id("external"), true);
+        graph.merge(id("caller"), sites);
+        let make = || EffectProblem::<u8>::new().transmit(id("external"), SUSPEND.union(ALLOC));
+        assert_eq!(effects_of(&make().solve(&graph), "caller"), ALLOC);
+        assert_eq!(effects_of(&make().solve_reachable(&graph), "caller"), ALLOC);
+        unresolved(&mut graph, "caller");
+        assert_eq!(
+            effects_of(&make().solve(&graph), "caller"),
+            RuntimeEffects::ALL
+        );
+        assert_eq!(
+            effects_of(&make().solve_reachable(&graph), "caller"),
+            RuntimeEffects::ALL
+        );
     }
 
     #[test]
@@ -1526,9 +1622,8 @@ mod tests {
 
     #[test]
     fn e14_a_mask_passes_allocation_while_blocking_suspension() {
-        // The eager-async rule: calling an `async fn` allocates a Task in the
-        // caller, but the callee suspends on the Task rather than on the
-        // caller's stack.
+        // Explicit spawn allocates a Task in the caller, but suspension
+        // inside the spawned body does not suspend the caller.
         let mut graph = CallGraph::default();
         calls(&mut graph, "caller", &["spawned"]);
         calls(&mut graph, "spawned", &[]);

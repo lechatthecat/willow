@@ -1523,6 +1523,128 @@ fn task_frame(result: *mut u8) -> *mut u8 {
     frame
 }
 
+/// Frame payload words 3 (result), 4, 64 and 128 exercise three bitmap words.
+fn bitmap_task_frame(reference_result: bool) -> *mut u8 {
+    static REFERENCES: [u64; 4] = [3, (1 << 3) | (1 << 4), 1, 1];
+    static SCALAR_RESULT: [u64; 4] = [3, 1 << 4, 1, 1];
+    let bitmap = if reference_result {
+        &REFERENCES
+    } else {
+        &SCALAR_RESULT
+    };
+    let bytes = 129 * 8;
+    let fingerprint = willow_abi::gc_bitmap_layout_id(
+        bytes,
+        i64::from(willow_abi::GC_BITMAP_FRAME_TYPE_ID),
+        willow_abi::gc_bitmap_fingerprint(&bitmap[1..]),
+    );
+    // SAFETY: immutable static bitmap covers all 129 payload words, excludes
+    // the frame header, and remains live through collection and reclamation.
+    unsafe {
+        crate::async_frame::willow_async_frame_alloc_bitmap(
+            fingerprint as i64,
+            bytes,
+            bitmap.as_ptr(),
+        )
+    }
+}
+
+#[test]
+fn bitmap_frame_active_handle_publication_keeps_locals_private() {
+    let fixture = Fixture::new();
+    let frame = bitmap_task_frame(true);
+    let result = young(0, 1);
+    let local = young(0, 1);
+    set(frame, 3, result);
+    set(frame, 128, local);
+    let holder = young(1, 1);
+    set(holder, 0, frame);
+    assert!(publish::is_frame(object(frame)));
+    publish_in(fixture.owner, holder, PublicationPoint::ChannelSend, false);
+    assert!(shared(holder));
+    assert!(!shared(frame) && !shared(result) && !shared(local));
+    // SAFETY: this live fixture frame has its initialized ABI header; the
+    // preceding nonparking publication cannot collect it.
+    let status = unsafe { crate::async_frame::frame_status(frame.cast()) };
+    assert_ne!(status & willow_abi::frame_status::RESULT_ESCAPED, 0);
+    finish_task_result_in(fixture.owner, TASK_A, frame);
+    assert!(shared(result));
+    assert!(!shared(frame) && !shared(local));
+}
+
+#[test]
+fn bitmap_frame_finished_handle_publishes_only_reference_result() {
+    let fixture = Fixture::new();
+    let frame = bitmap_task_frame(true);
+    let (result, child) = young_pair();
+    let local = young(0, 1);
+    set(frame, 3, result);
+    set(frame, 64, local);
+    finish_task_result_in(fixture.owner, TASK_A, frame);
+    assert!(!shared(result));
+    publish_in(fixture.owner, frame, PublicationPoint::Global, false);
+    assert!(shared(result) && shared(child));
+    assert!(!shared(frame) && !shared(local));
+    let marked = fixture.stats().marked_objects;
+    publish_in(fixture.owner, frame, PublicationPoint::Global, false);
+    assert_eq!(fixture.stats().marked_objects, marked);
+}
+
+#[test]
+fn bitmap_frame_scalar_result_does_not_publish_pointer_shaped_bits() {
+    for escape_first in [false, true] {
+        let fixture = Fixture::new();
+        let frame = bitmap_task_frame(false);
+        let scalar_bits = young(0, 1);
+        let local = young(0, 1);
+        // A valid pointer represented as untraced scalar bits makes an
+        // accidental result traversal observable without dereferencing garbage.
+        set(frame, 3, scalar_bits);
+        set(frame, 128, local);
+        if escape_first {
+            publish_in(fixture.owner, frame, PublicationPoint::Global, false);
+        }
+        finish_task_result_in(fixture.owner, TASK_A, frame);
+        publish_in(fixture.owner, frame, PublicationPoint::Global, false);
+        assert!(!shared(scalar_bits) && !shared(local) && !shared(frame));
+    }
+}
+
+#[test]
+fn bitmap_frame_spawn_publishes_slots_beyond_first_bitmap_word() {
+    let fixture = Fixture::new();
+    let frame = bitmap_task_frame(true);
+    let values = [young(0, 1), young(0, 1), young(0, 1), young(0, 1)];
+    for (index, value) in [3, 4, 64, 128].into_iter().zip(values) {
+        set(frame, index, value);
+    }
+    publish_frame_slots_in(fixture.owner, frame, None, PublicationPoint::Spawn, false);
+    assert!(values.into_iter().all(shared));
+    assert!(!shared(frame));
+}
+
+#[test]
+fn bitmap_frame_initial_root_scan_retains_high_word_references() {
+    let fixture = Fixture::new();
+    let frame = bitmap_task_frame(true);
+    for index in [3, 4, 64, 128] {
+        let child = young(0, 1);
+        // SAFETY: the leaf fixture owns one untraced, aligned payload word.
+        unsafe { child.cast::<u64>().write(index as u64 + 1000) };
+        set(frame, index, child);
+    }
+    root::add_task_frame_root_in(fixture.owner, frame);
+    willow_gc_minor_collect();
+    for index in [3, 4, 64, 128] {
+        let child = get(frame, index);
+        assert!(!child.is_null());
+        // SAFETY: the rooted frame retains this leaf and collection updates
+        // its reference slot when the young leaf moves.
+        assert_eq!(unsafe { child.cast::<u64>().read() }, index as u64 + 1000);
+    }
+    root::remove_runtime_root_in(fixture.owner, frame);
+}
+
 /// A young two-node graph built by the running task.
 fn young_pair() -> (*mut u8, *mut u8) {
     let child = young(0, 1);

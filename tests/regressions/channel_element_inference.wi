@@ -162,7 +162,7 @@ fn buffered_strings_bounded(count: i64) -> String {
 // An annotated channel crossing a task boundary. `Channel<String>` is `Sync`
 // only because its element is, which is another thing the resolved element
 // decides.
-async fn consume(ch: Channel<String>, count: i64) -> String {
+fn consume(ch: Channel<String>, count: i64) -> String {
     let mut seen = "";
     let mut i = 0;
     while i < count {
@@ -172,7 +172,7 @@ async fn consume(ch: Channel<String>, count: i64) -> String {
     return seen;
 }
 
-async fn main() {
+fn main() {
     println(buffered_strings(4));
     println(buffered_notes(4));
     println((buffered_numbers(5)).to_string());
@@ -183,5 +183,5 @@ async fn main() {
     ch.send("a");
     ch.send("b");
     let task = spawn consume(ch, 2);
-    println(await task);
+    println(task.join());
 }

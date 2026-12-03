@@ -1,6 +1,7 @@
 use super::*;
 
 #[willow_continuations::methods(
+    lower_adt_callback,
     lower_assign_operands,
     lower_condition,
     lower_conditional_suspend,
@@ -129,7 +130,7 @@ impl<'r> Builder<'r> {
         // The fallthrough close. If the scope ended in a `return`, this lands
         // in the dead block `terminate` switched to and is pruned.
         self.push(SourceInst::LeaveDeferScope { sites });
-        if self.is_async || recovers {
+        if recovers {
             // Recovery must branch to a real LIR continuation, not a backend-
             // invented block after the whole poll body has been emitted.
             let resume = self.new_block();
@@ -615,11 +616,7 @@ impl<'r> Builder<'r> {
                     return;
                 }
                 let body_block = self.new_block();
-                let backedge = if self.is_async {
-                    self.new_block()
-                } else {
-                    header
-                };
+                let backedge = header;
                 let exit = self.new_block();
                 let cond = self.lower_condition(cond);
                 self.terminate(SourceTerminator::Branch {
@@ -639,14 +636,6 @@ impl<'r> Builder<'r> {
                 self.lower_scope(body);
                 self.loop_stack.pop();
                 self.terminate(SourceTerminator::Jump(backedge));
-
-                if self.is_async {
-                    self.switch_to(backedge);
-                    self.terminate(SourceTerminator::Suspend {
-                        operation: SuspendOp::Preempt,
-                        resume: header,
-                    });
-                }
 
                 self.switch_to(exit);
             }
@@ -949,7 +938,7 @@ impl<'r> Builder<'r> {
                 HirExprKind;
                 Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
                 Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
-                StaticCall, ReferenceArg, Await, TryPropagate, Lambda, Match, Select
+                StaticCall, ReferenceArg, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
         };
         match (literal_bounds, &iterable.ty) {
@@ -1117,14 +1106,7 @@ impl<'r> Builder<'r> {
             name: i_name.clone(),
             value: plus_one(i64_var(&i_name)),
         });
-        if self.is_async {
-            self.terminate(SourceTerminator::Suspend {
-                operation: SuspendOp::Preempt,
-                resume: header,
-            });
-        } else {
-            self.terminate(SourceTerminator::Jump(header));
-        }
+        self.terminate(SourceTerminator::Jump(header));
 
         self.switch_to(exit);
         // Both ways out of the loop land here — fallthrough from the header and

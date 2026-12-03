@@ -155,7 +155,7 @@ fn afor_15_two_sequential_loops() {
 #[test]
 fn afor_16_inside_async_fn() {
     let (out, ok) = compile_and_run(
-        "import std::collections::Array;\nasync fn work() -> i64 { let xs: Array<i64> = [1, 2, 3]; let mut s = 0; for x in xs { s = s + x; } return s; }\nasync fn main() { println(await work()); }",
+        "import std::collections::Array;\nfn work() -> i64 { let xs: Array<i64> = [1, 2, 3]; let mut s = 0; for x in xs { s = s + x; } return s; }\nfn main() { println(work()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "6\n");

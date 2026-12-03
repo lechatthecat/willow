@@ -173,11 +173,9 @@ pub struct DebugMethod {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugFunction {
     pub name: String,
-    pub is_async: bool,
     pub line: usize,
     pub col: usize,
     pub params: Vec<DebugParam>,
-    pub await_points: Vec<DebugAwaitPoint>,
     pub reference_calls: Vec<DebugReferenceCall>,
     pub statements: Vec<DebugStatement>,
 }
@@ -187,12 +185,6 @@ pub struct DebugParam {
     pub name: String,
     pub ty: String,
     pub mode: String,
-    pub line: usize,
-    pub col: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DebugAwaitPoint {
     pub line: usize,
     pub col: usize,
 }
@@ -289,20 +281,10 @@ impl DebugSourceMap {
                 "function name={} line={} col={}\n",
                 function.name, function.line, function.col
             ));
-            if function.is_async {
-                out.push_str("  async=true\n");
-                out.push_str(&format!("  async_stack_frame name={}\n", function.name));
-            }
             for param in &function.params {
                 out.push_str(&format!(
                     "  param name={} mode={} type={} line={} col={}\n",
                     param.name, param.mode, param.ty, param.line, param.col
-                ));
-            }
-            for await_point in &function.await_points {
-                out.push_str(&format!(
-                    "  await line={} col={}\n",
-                    await_point.line, await_point.col
                 ));
             }
             for reference_call in &function.reference_calls {
@@ -365,11 +347,9 @@ impl DebugFunction {
     ) -> DebugFunction {
         DebugFunction {
             name: function.name.clone(),
-            is_async: function.is_async(),
             line: function.span.line,
             col: function.span.col,
             params: function.params.iter().map(DebugParam::from_param).collect(),
-            await_points: collect_debug_await_points(&function.body),
             reference_calls: collect_debug_reference_calls(&function.body, reference_signatures),
             statements: collect_debug_statements(&function.body),
         }
@@ -382,11 +362,9 @@ impl DebugFunction {
     ) -> DebugFunction {
         DebugFunction {
             name: QualifiedName::join(class_name, &method.name),
-            is_async: method.is_async(),
             line: method.span.line,
             col: method.span.col,
             params: method.params.iter().map(DebugParam::from_param).collect(),
-            await_points: collect_debug_await_points(&method.body),
             reference_calls: collect_debug_reference_calls(&method.body, reference_signatures),
             statements: collect_debug_statements(&method.body),
         }
@@ -461,12 +439,6 @@ fn param_signatures(params: &[Param]) -> Vec<ReferenceParamSignature> {
         .collect()
 }
 
-fn collect_debug_await_points(block: &Block) -> Vec<DebugAwaitPoint> {
-    let mut collector = AwaitPointCollector::default();
-    collector.visit_block(block);
-    collector.await_points
-}
-
 fn collect_debug_reference_calls(
     block: &Block,
     reference_signatures: &ReferenceSignatureMap,
@@ -479,45 +451,9 @@ fn collect_debug_reference_calls(
     collector.reference_calls
 }
 
-/// Records every `await` in a function body, in source order, on the shared
-/// structural walk.
-///
-/// Two skips are carried over from the hand-written traversal this replaced:
-/// a `defer` body belongs to the deferred callable, and a `select` case's
-/// suspension is scheduled by the `select` itself rather than by an await
-/// point in the enclosing body.
-#[derive(Default)]
-struct AwaitPointCollector {
-    await_points: Vec<DebugAwaitPoint>,
-}
-
-impl AwaitPointCollector {
-    fn visit_block(&mut self, block: &Block) {
-        let mut walk = AstWalk::new(AstEvent::Block(block));
-        while let Some(event) = walk.next() {
-            match event {
-                AstEvent::Stmt(Stmt::Defer(_)) | AstEvent::Expr(Expr::Select(_)) => {
-                    walk.skip_children();
-                }
-                AstEvent::Expr(expr) => self.visit_expr(expr),
-                _ => {}
-            }
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let Expr::Await(await_expr) = expr {
-            self.await_points.push(DebugAwaitPoint {
-                line: await_expr.span.line,
-                col: await_expr.span.col,
-            });
-        }
-    }
-}
-
 /// Records every by-reference argument in a function body on the shared
-/// structural walk, with the same `defer` and `select` skips as
-/// [`AwaitPointCollector`].
+/// structural walk. A `defer` body belongs to the deferred callable and a
+/// `select` case is scheduled by the `select` itself, so both are skipped.
 ///
 /// Calls are recorded before their own arguments are walked, so a nested call
 /// in an argument or a receiver follows the call that encloses it.
@@ -768,7 +704,7 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(1024 * 1024)
             .spawn(|| {
-                let tokens = crate::lexer::Lexer::new("async fn f() { await sleep(1); }")
+                let tokens = crate::lexer::Lexer::new("fn f() { sleep(1); }")
                     .tokenize()
                     .unwrap();
                 let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
@@ -792,7 +728,6 @@ mod tests {
                     .body
                     .stmts
                     .push(Stmt::Expr(crate::parser::ast::ExprStmt { expr, span }));
-                assert_eq!(collect_debug_await_points(&function.body).len(), 1);
                 assert!(collect_debug_reference_calls(&function.body, &HashMap::new()).is_empty());
                 assert_eq!(collect_debug_statements(&function.body).len(), 1);
                 let Stmt::Expr(expr) = &mut function.body.stmts.remove(0) else {
@@ -823,14 +758,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no debug function `{name}`"))
     }
 
-    fn await_lines(source: &str, name: &str) -> Vec<usize> {
-        function(&debug_map(source), name)
-            .await_points
-            .iter()
-            .map(|point| point.line)
-            .collect()
-    }
-
     fn reference_callees(source: &str, name: &str) -> Vec<String> {
         function(&debug_map(source), name)
             .reference_calls
@@ -841,102 +768,10 @@ mod tests {
 
     // --- Shared structural AST walk ---
     //
-    // Await points and by-reference call sites are collected on the shared
-    // walk in `parser::iter`. A slot the walk misses drops a suspension point
-    // or a reference call site from the debug map, which the debugger then
-    // cannot show, so each container gets its own program.
-
-    /// An `await` nested inside a call argument, three expression levels from
-    /// the statement, is still a suspension point of this function.
-    #[test]
-    fn await_point_in_a_nested_call_argument_is_recorded() {
-        let source = r#"
-async fn work() -> i64 { return 1; }
-fn twice(n: i64) -> i64 { return n + n; }
-
-async fn run(f: Future<i64>) -> i64 {
-    return twice(await f);
-}
-"#;
-        assert_eq!(await_lines(source, "run"), vec![6]);
-    }
-
-    #[test]
-    fn await_points_in_ternary_branches_are_recorded_in_source_order() {
-        let source = r#"
-async fn run(flag: bool, a: Future<i64>, b: Future<i64>) -> i64 {
-    return flag
-        ? await a
-        : await b;
-}
-"#;
-        assert_eq!(await_lines(source, "run"), vec![4, 5]);
-    }
-
-    #[test]
-    fn await_point_in_a_match_arm_body_is_recorded() {
-        let source = r#"
-async fn run(n: i64, f: Future<i64>) -> i64 {
-    return match n {
-        1 => await f,
-        _ => 0
-    };
-}
-"#;
-        assert_eq!(await_lines(source, "run"), vec![4]);
-    }
-
-    #[test]
-    fn await_point_in_a_loop_body_is_recorded() {
-        let source = r#"
-async fn run(n: i64) -> i64 {
-    let mut i = 0;
-    while i < n {
-        await sleep(1);
-        i = i + 1;
-    }
-    return i;
-}
-"#;
-        assert_eq!(await_lines(source, "run"), vec![5]);
-    }
-
-    /// A `defer` body runs at scope exit and is attributed to the deferred
-    /// callable. The hand-written traversal this replaced skipped it, and the
-    /// skip is preserved deliberately.
-    #[test]
-    fn await_point_in_a_defer_body_is_not_attributed_to_the_enclosing_function() {
-        let source = r#"
-async fn run(f: Future<i64>) -> i64 {
-    defer {
-        println(1);
-    }
-    return await f;
-}
-"#;
-        assert_eq!(await_lines(source, "run"), vec![6]);
-    }
-
-    /// A select case's suspension is scheduled by the `select` itself, so it
-    /// is not an await point of the enclosing body — also preserved.
-    #[test]
-    fn await_point_in_a_select_case_is_not_recorded() {
-        let source = r#"
-async fn work() -> i64 { return 1; }
-
-async fn run(f: Future<i64>) -> i64 {
-    let t = spawn work();
-    select {
-        let a = await t => { println(a); }
-        default => { println(0); }
-    }
-    return await f;
-}
-"#;
-        // Only the `return await f;` on line 10 — the case await on line 7 is
-        // the select's own.
-        assert_eq!(await_lines(source, "run"), vec![10]);
-    }
+    // By-reference call sites are collected on the shared walk in
+    // `parser::iter`. A slot the walk misses drops a reference call site from
+    // the debug map, which the debugger then cannot show, so each container
+    // gets its own program.
 
     #[test]
     fn reference_call_in_a_nested_argument_is_recorded() {

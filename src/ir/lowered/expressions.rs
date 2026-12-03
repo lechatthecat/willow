@@ -1,6 +1,7 @@
 use super::*;
 
 #[willow_continuations::methods(
+    lower_adt_callback,
     lower_assign_operands,
     lower_condition,
     lower_conditional_suspend,
@@ -49,132 +50,310 @@ impl<'r> Builder<'r> {
             }
             return Some(None);
         }
-        if !self.is_async {
+        None
+    }
+
+    /// Expose lazy Option/Result callbacks as ordinary CFG calls. The callback
+    /// value is evaluated once after the receiver, but invoked only on its arm;
+    /// suspension splitting and frame liveness then see the real indirect call.
+    pub(super) fn lower_adt_callback(
+        &mut self,
+        value: &HirExpr,
+        destination: Option<LirLocalId>,
+    ) -> Option<Option<HirExpr>> {
+        let method = callback_adt_method(value)?;
+        let HirExprKind::MethodCall { object, args, .. } = &value.kind else {
+            unreachable!()
+        };
+        let [callback] = args.as_slice() else {
+            return None;
+        };
+        let resolved = builtin_types::resolve(&object.ty)?;
+        let is_option = resolved.id == B::Option;
+        if !matches!(resolved.id, B::Option | B::Result) {
             return None;
         }
-        let operation = match &value.kind {
-            // Awaiting a `Future<T>` VALUE is a BLOCKING runtime call
-            // (`willow_future_await_*`), not a scheduler suspension: there is
-            // no async frame behind that pointer to park on. Splitting it into
-            // a `Suspend` would hand `SuspendOp::AwaitTask` a raw future
-            // pointer to read frame slots out of, so this refuses the SPLIT and
-            // leaves the await as an ordinary expression for the walker to emit
-            // as that call — the function itself still compiles
-            // from LIR. `await sleep(..)` / `await yield()` are not this case:
-            // their type is `Future<void>` too, but they are recognised by
-            // their CALL shape below and become real suspensions.
-            HirExprKind::Await { inner, .. }
-                if awaitable_task_type(&inner.ty).is_none()
-                    && builtin_types::unary_arg(&inner.ty, B::Future).is_some()
-                    && !matches!(&inner.kind, HirExprKind::Call { callee, binding: HirCallBinding::Function, args }
-                        if (callee.is_free_named("sleep") && args.len() == 1)
-                            || (callee.is_free_named("yield") && args.is_empty())) =>
-            {
-                return None;
-            }
-            HirExprKind::Await { inner, direct } => {
-                // Only the runtime builtins return `Future<void>`; a user async
-                // fn named `sleep`/`yield` returns a `Task` and is awaited as one.
-                let builtin = builtin_types::unary_arg(&inner.ty, B::Future).is_some();
-                if let HirExprKind::Call {
-                    callee,
-                    binding: HirCallBinding::Function,
-                    args,
-                } = &inner.kind
-                {
-                    match (callee.name().as_ref(), args.as_slice()) {
-                        ("sleep", [millis]) if builtin && value.ty == Type::Void => {
-                            let millis = self.lower_operand_before_suspend(millis)?;
-                            let name = self.synthetic_name("sleep_millis");
-                            let millis = self.push_synth_let(&name, false, millis);
-                            SuspendOp::Sleep { millis }
-                        }
-                        ("yield", []) if builtin && value.ty == Type::Void => SuspendOp::Yield,
-                        // Other calls produce a task that must be evaluated before parking.
-                        _ => {
-                            let awaited = self.lower_operand_before_suspend(inner)?;
-                            let name = self.synthetic_name("task");
-                            let task = self.push_synth_let(&name, false, awaited);
-                            let (result_ty, cancel_aware) = awaitable_task_type(&inner.ty)
-                                .unwrap_or_else(|| (value.ty.clone(), false));
-                            let drive = self.direct_await_drive(*direct, inner);
-                            SuspendOp::AwaitTask {
-                                task,
-                                result: destination,
-                                result_ty,
-                                cancel_aware,
-                                drive,
-                            }
-                        }
-                    }
-                } else {
-                    let awaited = self.lower_operand_before_suspend(inner)?;
-                    let name = self.synthetic_name("task");
-                    let task = self.push_synth_let(&name, false, awaited);
-                    let (result_ty, cancel_aware) =
-                        awaitable_task_type(&inner.ty).unwrap_or_else(|| (value.ty.clone(), false));
-                    let drive = self.direct_await_drive(*direct, inner);
-                    SuspendOp::AwaitTask {
-                        task,
-                        result: destination,
-                        result_ty,
-                        cancel_aware,
-                        drive,
-                    }
-                }
-            }
-            HirExprKind::MethodCall {
-                object,
-                builtin: Some(BuiltinMethod::Intrinsic(id)),
-                args,
-                ..
-            } if id.is_suspension_point() => {
-                let receiver = self.lower_operand_before_suspend(object)?;
-                let channel_name = self.synthetic_name("channel");
-                let channel = self.push_synth_let(&channel_name, false, receiver);
-                match (id, args.as_slice()) {
-                    (Intrinsic::ChannelRecv | Intrinsic::ChannelRecvOpt, []) => {
-                        SuspendOp::ChannelRecv {
-                            channel,
-                            result: destination,
-                            elem_ty: builtin_types::unary_arg(&object.ty, B::Channel)
-                                .expect("channel receiver has an element type")
-                                .clone(),
-                            closed_aware: *id == Intrinsic::ChannelRecvOpt,
-                        }
-                    }
-                    (Intrinsic::ChannelSend, [sent]) => {
-                        let Type::Generic(_, type_args) = &object.ty else {
-                            unreachable!("channel method receiver has a generic channel type");
-                        };
-                        let elem_ty = type_args
-                            .first()
-                            .expect("Channel has an element type")
-                            .clone();
-                        let sent = self.lower_operand_before_suspend(sent)?;
-                        let value_name = self.synthetic_name("send_value");
-                        let sent = self.push_synth_let(&value_name, false, sent);
-                        SuspendOp::ChannelSend {
-                            channel,
-                            value: sent,
-                            elem_ty,
-                        }
-                    }
-                    // Only these channel method and arity pairs park a task.
-                    _ => return None,
-                }
-            }
-            ir_variants!(
-                HirExprKind;
-                Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
-                Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
-                StaticCall, ReferenceArg, Range, TryPropagate, Lambda, Match, Select
-            ) => return None,
+        let (Type::Fn(params, result) | Type::Closure(params, result)) = &callback.ty else {
+            return None;
         };
-        let resume = self.new_block();
-        self.terminate(SourceTerminator::Suspend { operation, resume });
-        self.switch_to(resume);
+        let params = params.clone();
+        let result = result.as_ref().clone();
+        let name = self.synthetic_name("adt_receiver");
+        let receiver = self.declare_local(
+            name,
+            object.ty.clone(),
+            None,
+            LocalOptions {
+                synthetic: true,
+                parameter: false,
+            },
+        );
+        self.lower_value_into(receiver, object);
+        let name = self.synthetic_name("adt_callback");
+        let callable = self.declare_local(
+            name,
+            callback.ty.clone(),
+            None,
+            LocalOptions {
+                synthetic: true,
+                parameter: false,
+            },
+        );
+        self.lower_value_into(callable, callback);
+        let condition = self.push_compute(
+            LirRvalue::EnumMethod {
+                receiver: LirOperand::Local(receiver),
+                receiver_ty: object.ty.clone(),
+                method: if is_option {
+                    AdtMethod::IsSome
+                } else {
+                    AdtMethod::IsOk
+                },
+                args: Vec::new(),
+                arg_types: Vec::new(),
+                result: Type::Bool,
+            },
+            Type::Bool,
+            value.span,
+            "adt_tag",
+        );
+        let call_on_success = matches!(method, AdtMethod::Map | AdtMethod::AndThen);
+        let called = self.new_block();
+        let passed = self.new_block();
+        let merge = self.new_block();
+        self.terminate(SourceTerminator::Branch {
+            cond: self.local_expr(condition, value.span),
+            then_block: if call_on_success { called } else { passed },
+            else_block: if call_on_success { passed } else { called },
+        });
+        self.switch_to(called);
+        let arguments = if is_option && method == AdtMethod::OrElse {
+            Vec::new()
+        } else {
+            let payload_ty = resolved.args[usize::from(!call_on_success)].clone();
+            let payload = self.push_compute(
+                LirRvalue::EnumMethod {
+                    receiver: LirOperand::Local(receiver),
+                    receiver_ty: object.ty.clone(),
+                    method: if call_on_success {
+                        AdtMethod::Unwrap
+                    } else {
+                        AdtMethod::UnwrapErr
+                    },
+                    args: Vec::new(),
+                    arg_types: Vec::new(),
+                    result: payload_ty.clone(),
+                },
+                payload_ty,
+                value.span,
+                "adt_payload",
+            );
+            vec![LirOperand::Local(payload)]
+        };
+        let called_result = self.push_compute(
+            LirRvalue::IndirectCall {
+                callee: LirOperand::Local(callable),
+                name: FunctionId::free(&self.locals[callable.0 as usize].name),
+                spawn: false,
+                args: arguments,
+                params,
+                result: result.clone(),
+            },
+            result.clone(),
+            value.span,
+            "adt_called",
+        );
+        let output = if result == Type::Never {
+            // The call can only unwind. Do not build or assign a placeholder
+            // result: recovery must leave an older assignment value intact.
+            None
+        } else if matches!(method, AdtMethod::Map | AdtMethod::MapErr) {
+            let variant = if is_option {
+                "Some"
+            } else if call_on_success {
+                "Ok"
+            } else {
+                "Err"
+            };
+            Some(self.pack_adt_value(
+                &value.ty,
+                variant,
+                Some((called_result, result)),
+                value.span,
+            ))
+        } else {
+            Some(called_result)
+        };
+        if let (Some(local), Some(output)) = (destination, output) {
+            self.copy_adt_result(local, output, value.span);
+        }
+        self.terminate(SourceTerminator::Jump(merge));
+        self.switch_to(passed);
+        let output = if is_option {
+            if call_on_success {
+                self.pack_adt_value(&value.ty, "None", None, value.span)
+            } else {
+                receiver
+            }
+        } else {
+            let payload_ty = resolved.args[usize::from(call_on_success)].clone();
+            // An unconstrained inactive Result arm uses void (for example,
+            // Result::Ok(1).and_then(f)). It has no payload to read or root.
+            // In particular, do not fabricate an invalid unwrap_err<void>.
+            let payload = (payload_ty != Type::Void).then(|| {
+                self.push_compute(
+                    LirRvalue::EnumMethod {
+                        receiver: LirOperand::Local(receiver),
+                        receiver_ty: object.ty.clone(),
+                        method: if call_on_success {
+                            AdtMethod::UnwrapErr
+                        } else {
+                            AdtMethod::Unwrap
+                        },
+                        args: Vec::new(),
+                        arg_types: Vec::new(),
+                        result: payload_ty.clone(),
+                    },
+                    payload_ty.clone(),
+                    value.span,
+                    "adt_passed_payload",
+                )
+            });
+            self.pack_adt_value(
+                &value.ty,
+                if call_on_success { "Err" } else { "Ok" },
+                payload.map(|payload| (payload, payload_ty)),
+                value.span,
+            )
+        };
+        if let Some(local) = destination {
+            self.copy_adt_result(local, output, value.span);
+        }
+        self.terminate(SourceTerminator::Jump(merge));
+        self.switch_to(merge);
         Some(destination.map(|local| self.local_expr(local, value.span)))
+    }
+
+    fn copy_adt_result(&mut self, local: LirLocalId, output: LirLocalId, span: Span) {
+        let source = self.locals[output.0 as usize].ty.clone();
+        let target = self.locals[local.0 as usize].ty.clone();
+        if source == target {
+            self.push(SourceInst::Compute {
+                local,
+                value: LirRvalue::Use(LirOperand::Local(output)),
+                span,
+            });
+            return;
+        }
+        // A callback may infer Result<T, void>, while and_then retains the
+        // receiver's error type. Repack by the actual tag: generic arguments
+        // can change the representation, so a raw copy/coercion is unsound.
+        let resolved = builtin_types::resolve(&source).expect("checked callback ADT result");
+        let option = resolved.id == B::Option;
+        let payloads = resolved.args.to_vec();
+        let condition = self.push_compute(
+            LirRvalue::EnumMethod {
+                receiver: LirOperand::Local(output),
+                receiver_ty: source.clone(),
+                method: if option {
+                    AdtMethod::IsSome
+                } else {
+                    AdtMethod::IsOk
+                },
+                args: Vec::new(),
+                arg_types: Vec::new(),
+                result: Type::Bool,
+            },
+            Type::Bool,
+            span,
+            "adt_result_tag",
+        );
+        let present = self.new_block();
+        let absent = self.new_block();
+        let merge = self.new_block();
+        self.terminate(SourceTerminator::Branch {
+            cond: self.local_expr(condition, span),
+            then_block: present,
+            else_block: absent,
+        });
+        for (index, block, variant) in [
+            (0, present, if option { "Some" } else { "Ok" }),
+            (1, absent, if option { "None" } else { "Err" }),
+        ] {
+            self.switch_to(block);
+            let payload = payloads
+                .get(index)
+                .filter(|ty| **ty != Type::Void)
+                .map(|ty| {
+                    let value = self.push_compute(
+                        LirRvalue::EnumMethod {
+                            receiver: LirOperand::Local(output),
+                            receiver_ty: source.clone(),
+                            method: if index == 0 {
+                                AdtMethod::Unwrap
+                            } else {
+                                AdtMethod::UnwrapErr
+                            },
+                            args: Vec::new(),
+                            arg_types: Vec::new(),
+                            result: ty.clone(),
+                        },
+                        ty.clone(),
+                        span,
+                        "adt_result_payload",
+                    );
+                    (value, ty.clone())
+                });
+            let packed = self.pack_adt_value(&target, variant, payload, span);
+            self.push(SourceInst::Compute {
+                local,
+                value: LirRvalue::Use(LirOperand::Local(packed)),
+                span,
+            });
+            self.terminate(SourceTerminator::Jump(merge));
+        }
+        self.switch_to(merge);
+    }
+
+    fn pack_adt_value(
+        &mut self,
+        ty: &Type,
+        variant: &str,
+        payload: Option<(LirLocalId, Type)>,
+        span: Span,
+    ) -> LirLocalId {
+        let class = TypeId::local(
+            builtin_types::resolve(ty)
+                .expect("checked ADT")
+                .id
+                .source_name(),
+        );
+        let local = self.push_compute(
+            LirRvalue::EnumAlloc {
+                class,
+                variant: variant.into(),
+                enum_ty: ty.clone(),
+            },
+            ty.clone(),
+            span,
+            "adt_wrapped",
+        );
+        if let Some((value, source)) = payload {
+            self.push(SourceInst::Compute {
+                local,
+                value: LirRvalue::EnumPayloadStore {
+                    object: LirOperand::Local(local),
+                    class,
+                    variant: variant.into(),
+                    index: 0,
+                    value: LirOperand::Local(value),
+                    source,
+                    enum_ty: ty.clone(),
+                },
+                span,
+            });
+        }
+        local
     }
 
     /// Split every root `match` into a dispatch chain with scoped arm bodies.
@@ -675,10 +854,7 @@ impl<'r> Builder<'r> {
         if expression_needs_cfg(operand) {
             return self.lower_nested_cfg(operand);
         }
-        if !suspends_anywhere(operand) {
-            return Some(operand.clone());
-        }
-        self.lower_suspending_operand(operand)
+        Some(operand.clone())
     }
 
     /// Split a suspension out of an assignment's operands.
@@ -698,9 +874,9 @@ impl<'r> Builder<'r> {
     /// `lir_async_rejection_reason`; `compile_function_named` reports invalid lowered
     /// IR as a compile error. There is no alternative function-body emitter.
     pub(super) fn lower_assign_operands(&mut self, operands: &[&HirExpr]) -> Option<Vec<HirExpr>> {
-        let last = operands.iter().rposition(|operand| {
-            expression_needs_cfg(operand) || (self.is_async && suspends_anywhere(operand))
-        })?;
+        let last = operands
+            .iter()
+            .rposition(|operand| expression_needs_cfg(operand))?;
         let mut out = Vec::with_capacity(operands.len());
         for (index, operand) in operands.iter().enumerate() {
             let lowered = if index <= last
@@ -781,142 +957,10 @@ impl<'r> Builder<'r> {
     }
 
     pub(super) fn lower_nested_suspend(&mut self, value: &HirExpr) -> Option<HirExpr> {
-        if expression_needs_cfg(value)
-            || (self.is_async && suspends_anywhere(value) && !expr_suspends_here(value))
-        {
+        if expression_needs_cfg(value) {
             return self.lower_nested_cfg(value);
         }
-        if !self.is_async || expr_suspends_here(value) {
-            return None;
-        }
-        if let Some(value) = self.lower_conditional_suspend(value) {
-            return Some(value);
-        }
-        let mut lowered = value.clone();
-        let mut changed = false;
-        loop {
-            let mut suspensions = Vec::new();
-            collect_suspensions(&lowered, &mut suspensions);
-            let Some(target) = suspensions.first() else {
-                return changed.then_some(lowered);
-            };
-            if target.ty == Type::Void {
-                return None;
-            }
-            let mut seen = false;
-            let initially_hoistable = hoistable_around(&lowered, target, &mut seen);
-            let target = (*target).clone();
-            if !initially_hoistable {
-                lowered = self.freeze_binary_prefix(&lowered, target.span)?;
-                let mut prepared_suspensions = Vec::new();
-                collect_suspensions(&lowered, &mut prepared_suspensions);
-                let prepared_target = prepared_suspensions.first()?;
-                let mut seen = false;
-                if !hoistable_around(&lowered, prepared_target, &mut seen) {
-                    return None;
-                }
-            }
-            let name = self.synthetic_name("result");
-            let result = self.declare_local(
-                name,
-                target.ty.clone(),
-                None,
-                LocalOptions {
-                    synthetic: true,
-                    parameter: false,
-                },
-            );
-            self.lower_root_suspend(&target, Some(result))?;
-            let replacement = self.local_expr(result, target.span);
-            lowered = replace_suspension(&lowered, target.span, &replacement);
-            changed = true;
-        }
-    }
-
-    /// Preserve a non-repeatable left operand before parking on a suspension
-    /// in the right operand. This is the minimal ANF step needed for expressions
-    /// such as `count() + await task`: `count()` runs once, before the park.
-    pub(super) fn freeze_binary_prefix(
-        &mut self,
-        value: &HirExpr,
-        target_span: Span,
-    ) -> Option<HirExpr> {
-        let target = value
-            .walk_postorder(true)
-            .find(|node| node.span == target_span && expr_suspends_here(node))?;
-        let ancestors: std::collections::HashSet<*const HirExpr> = value
-            .path_to(target)?
-            .into_iter()
-            .map(std::ptr::from_ref)
-            .collect();
-        let mut out = value.clone();
-        let mut source = value;
-        let mut current = &mut out;
-        let mut can_fall_back = false;
-        loop {
-            match &source.kind {
-                HirExprKind::Print { value: child, .. } => {
-                    let HirExprKind::Print { value, .. } = &mut current.kind else {
-                        unreachable!()
-                    };
-                    source = child;
-                    current = value;
-                }
-                HirExprKind::Binary { lhs, rhs, .. } => {
-                    let HirExprKind::Binary {
-                        lhs: target_lhs,
-                        rhs: target_rhs,
-                        ..
-                    } = &mut current.kind
-                    else {
-                        unreachable!()
-                    };
-                    if ancestors.contains(&std::ptr::from_ref(&**lhs)) {
-                        source = lhs;
-                        current = target_lhs;
-                        continue;
-                    }
-                    if !ancestors.contains(&std::ptr::from_ref(&**rhs)) {
-                        if can_fall_back {
-                            break;
-                        } else {
-                            return None;
-                        }
-                    }
-                    if !rematerializable(lhs) {
-                        let name = self.synthetic_name("prefix");
-                        let old = std::mem::replace(
-                            &mut **target_lhs,
-                            HirExpr {
-                                kind: HirExprKind::Int(0),
-                                ty: Type::Void,
-                                span: lhs.span,
-                            },
-                        );
-                        let local = self.push_synth_let(&name, false, old);
-                        **target_lhs = self.local_expr(local, lhs.span);
-                    }
-                    can_fall_back = true;
-                    if rhs.span == target_span && expr_suspends_here(rhs) {
-                        break;
-                    }
-                    source = rhs;
-                    current = target_rhs;
-                }
-                ir_variants!(
-                    HirExprKind;
-                    Int, Float, Bool, Str, Var, FnRef, Unary, Call, Invoke, Array, Index, Ternary,
-                    New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
-                    ReferenceArg, Range, Await, TryPropagate, Lambda, Match, Select
-                ) => {
-                    if can_fall_back {
-                        break;
-                    }
-                    return None;
-                }
-            }
-        }
-        Some(out)
+        None
     }
 
     pub(super) fn lower_conditional_suspend(&mut self, value: &HirExpr) -> Option<HirExpr> {
@@ -1060,7 +1104,7 @@ impl<'r> Builder<'r> {
                 HirExprKind;
                 Int, Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
                 New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
-                Await, TryPropagate, Lambda, Match, Select
+                Spawn, TryPropagate, Lambda, Match, Select
             ) => return None,
         };
         let argument = LirOperand::Reference {
@@ -1113,7 +1157,7 @@ impl<'r> Builder<'r> {
                     HirExprKind;
                     Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
                     Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
-                    StaticCall, ReferenceArg, Range, Await, TryPropagate, Lambda, Match, Select
+                    StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ),
                 _,
             ) => unreachable!(),
@@ -1333,9 +1377,7 @@ impl<'r> Builder<'r> {
                     let elem_ty = builtin_types::unary_arg(&channel.ty, B::Channel)
                         .expect("select send channel was type checked")
                         .clone();
-                    let value_local = if self.is_async {
-                        value_local
-                    } else {
+                    let value_local = {
                         let name = self.synthetic_name("select_stored_value");
                         let stored = self.declare_local(
                             name,
@@ -1381,17 +1423,32 @@ impl<'r> Builder<'r> {
                         deadline,
                     }
                 }
-                HirSelectCaseKind::Join { binding, task } => {
+                HirSelectCaseKind::Join {
+                    binding,
+                    task,
+                    cancel_aware,
+                } => {
                     let task_name = self.synthetic_name("select_task");
                     let task_local = self.push_synth_let(&task_name, false, task.clone());
                     // `result_ty` is the PAYLOAD the backend loads out of the
                     // terminal frame; the `Result<T, Cancelled>` wrapper that
-                    // `await t.result()` binds is built by the emitter from it,
+                    // `t.join_result()` binds is built by the emitter from it,
                     // so only the BINDING carries the wrapped type.
-                    let (result_ty, cancel_aware) = awaitable_task_type(&task.ty)
-                        .expect("checked select join must have a task type");
-                    let binding_ty = await_output_type(&task.ty)
-                        .expect("checked select join must have an output type");
+                    let cancel_aware = *cancel_aware;
+                    let result_ty = builtin_types::unary_arg(
+                        &task.ty,
+                        crate::semantic::builtin_types::BuiltinTypeId::Task,
+                    )
+                    .cloned()
+                    .expect("checked select join must have a task type");
+                    let binding_ty = if cancel_aware {
+                        crate::semantic::builtin_types::BuiltinTypeId::Result.apply(vec![
+                            result_ty.clone(),
+                            crate::semantic::builtin_types::BuiltinTypeId::Cancelled.apply(vec![]),
+                        ])
+                    } else {
+                        result_ty.clone()
+                    };
                     let binding = (binding != "_").then(|| {
                         self.declare_local(
                             binding.clone(),
@@ -1412,7 +1469,7 @@ impl<'r> Builder<'r> {
                 }
                 HirSelectCaseKind::Default => LirSelectOp::Default,
             };
-            if !self.is_async && matches!(operation, LirSelectOp::Timeout { .. }) {
+            if matches!(operation, LirSelectOp::Timeout { .. }) {
                 self.push(SourceInst::SelectInit {
                     operations: vec![operation.clone()],
                 });
@@ -1420,17 +1477,11 @@ impl<'r> Builder<'r> {
             operations.push(operation);
         }
 
-        if self.is_async {
-            self.push(SourceInst::SelectInit {
-                operations: operations.clone(),
-            });
-        }
         // A slow-path quiescence observation must precede the final probe.
         // A peer can publish a ready case while the local drive completes zero tasks.
-        let quiescent = if !self.is_async
-            && !operations
-                .iter()
-                .any(|op| matches!(op, LirSelectOp::Default))
+        let quiescent = if !operations
+            .iter()
+            .any(|op| matches!(op, LirSelectOp::Default))
         {
             let name = self.synthetic_name("select_quiescent");
             Some(self.push_synth_let(
@@ -1481,6 +1532,7 @@ impl<'r> Builder<'r> {
             },
         );
         self.push(SourceInst::SelectProbe {
+            span,
             operations: operations.clone(),
             ready: ready.clone(),
         });
@@ -1510,13 +1562,6 @@ impl<'r> Builder<'r> {
             .position(|operation| matches!(operation, LirSelectOp::Default));
         if default.is_some() {
             self.terminate(SourceTerminator::Jump(dispatch));
-        } else if self.is_async {
-            self.terminate(SourceTerminator::Suspend {
-                operation: SuspendOp::SelectWait {
-                    operations: operations.iter().filter_map(LirSelectOp::wait_op).collect(),
-                },
-                resume: probe,
-            });
         } else {
             let local = quiescent.expect("synchronous blocking select has a phase local");
             let deadlines = operations

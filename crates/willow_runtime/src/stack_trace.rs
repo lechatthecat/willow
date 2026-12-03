@@ -57,7 +57,7 @@ impl TraceSite {
         self.col
     }
 
-    fn function_name(&self) -> std::borrow::Cow<'static, str> {
+    pub(crate) fn function_name(&self) -> std::borrow::Cow<'static, str> {
         String::from_utf8_lossy(self.function)
     }
 
@@ -73,7 +73,7 @@ pub(crate) enum ExecutionSite {
     /// the task registers as an awaiter).
     Published(TraceSite),
     /// An explicit panic location that superseded the published site.
-    Panic(RuntimeFrame),
+    Panic(Box<RuntimeFrame>),
 }
 
 impl ExecutionSite {
@@ -130,6 +130,12 @@ pub(crate) struct AsyncTaskTrace {
     /// `site` is a release call into another Willow function, which publishes
     /// no site of its own, so a fault reported here may lie inside that call.
     calling: bool,
+}
+
+impl AsyncTaskTrace {
+    pub(crate) fn site(self) -> Option<TraceSite> {
+        self.site
+    }
 }
 
 thread_local! {
@@ -441,6 +447,15 @@ pub fn print_current_call_stack() {
     if !text.is_empty() {
         eprintln!("{text}");
     }
+}
+
+/// Capture the current same-task diagnostic before entering a child frame.
+pub(crate) fn async_trace_snapshot() -> Option<AsyncTaskTrace> {
+    ASYNC_TRACE.with(Cell::get)
+}
+/// Restore the parent's diagnostic when a child completes.
+pub(crate) fn restore_async_trace(trace: Option<AsyncTaskTrace>) {
+    ASYNC_TRACE.with(|slot| slot.set(trace));
 }
 
 #[cfg(test)]

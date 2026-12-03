@@ -203,11 +203,11 @@ fn f<T>(x:i64, value:T)->i64 requires x < LIMIT ensures result == x {
  defer println("cleanup"); return x;
 }
 fn empty() ensures false {}
-async fn asynchronous(x:i64)->i64 requires x > 0 ensures result > x { return x + 1; }
-async fn main() {
+fn asynchronous(x:i64)->i64 requires x > 0 ensures result > x { return x + 1; }
+fn main() {
  println(f(3, true));
  if true { defer match recover() { Some(info) => println(info.message), None => {} } empty(); }
- println(await asynchronous(4));
+ println(asynchronous(4));
 }
 "#;
     for release in [false, true] {
@@ -343,18 +343,15 @@ fn contracts_async_failure_matches_ordinary_task_panic() {
     // A direct await runs the callee in the awaiting task, so its failure
     // propagates like a plain call's and the caller's recover catches it.
     let direct = r#"
-async fn f()->i64 ensures false { await yield(); return 1; }
-async fn main() {
- if true { defer match recover() { Some(info) => println(info.message), None => {} } println(await f()); }
+fn f()->i64 ensures false { yield(); return 1; }
+fn main() {
+ if true { defer match recover() { Some(info) => println(info.message), None => {} } println(f()); }
  println("after");
 }
 "#;
     // A spawned task is a separate task: its failure is not recovered by the
     // awaiting task and ends the program.
-    let spawned = direct.replace(
-        "println(await f());",
-        "let t = spawn f(); println(await t);",
-    );
+    let spawned = direct.replace("println(f());", "let t = spawn f(); println(t.join());");
     let ordinary = |source: &str| {
         source
             .replace("ensures false", "")

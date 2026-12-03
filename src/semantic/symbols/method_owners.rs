@@ -143,7 +143,6 @@ mod tests {
                             params: vec![],
                             param_infos: vec![],
                             is_static: false,
-                            is_async: false,
                             return_type: Type::I64,
                             public: true,
                             protected: false,

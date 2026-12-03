@@ -490,11 +490,11 @@ fn closure_effects_foreign_candidates_visit_each_edge_once() {
 }
 
 #[test]
-fn closure_effects_foreign_sync_wrapper_tracks_async_transition() {
+fn closure_effects_foreign_sync_wrapper_tracks_spawn_transition() {
     for (asynchronous, depth) in [(false, 1), (true, 1), (true, 8), (true, 32), (true, 128)] {
         let mut source = format!(
-            "fn apply(f: fn(Channel<i64>) -> i64, ch: Channel<i64>) -> i64 {{ return f(ch); }}\n{}fn worker(ch: Channel<i64>) {{ ch.send(1); }}\nfn wrapper(ch: Channel<i64>) -> i64 {{ worker(ch); return 1; }}\nfn main() {{ apply(relay_0, Channel<i64>::with_capacity(1)); }}",
-            if asynchronous { "async " } else { "" }
+            "fn apply(f: fn(Channel<i64>) -> i64, ch: Channel<i64>) -> i64 {{ return f(ch); }}\nfn worker(ch: Channel<i64>) {{ ch.send(1); }}\nfn wrapper(ch: Channel<i64>) -> i64 {{ {}worker(ch); return 1; }}\nfn main() {{ apply(relay_0, Channel<i64>::with_capacity(1)); }}",
+            if asynchronous { "spawn " } else { "" }
         );
         for i in 0..depth {
             let next = if i + 1 == depth {
@@ -558,7 +558,7 @@ fn closure_effects_foreign_sync_wrapper_tracks_async_transition() {
             );
             assert_eq!(
                 suspension["task_relationship"]["location"]["start"],
-                source.rfind("worker(ch)").unwrap(),
+                source.rfind("spawn worker(ch)").unwrap(),
                 "{result}"
             );
         } else {

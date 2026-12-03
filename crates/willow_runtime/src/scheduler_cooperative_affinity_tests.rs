@@ -10,7 +10,7 @@ fn cooperative_preemption_reroutes_thieves_and_releases_at_source_wait() {
     let task = {
         let target = owner.scheduler().components().spawn_target();
         let id = target.reserve_task_id();
-        target.publish(id, ready, std::ptr::null_mut(), None, true);
+        target.publish(id, ready, std::ptr::null_mut(), None, true, true);
         id
     };
     let previous_worker = CURRENT_WORKER.with(|slot| slot.replace(1));
@@ -68,7 +68,7 @@ fn cooperative_affinity_release_covers_yield_completion_and_cancellation() {
             let task = {
                 let target = owner.scheduler().components().spawn_target();
                 let id = target.reserve_task_id();
-                target.publish(id, ready, std::ptr::null_mut(), None, true);
+                target.publish(id, ready, std::ptr::null_mut(), None, true, true);
                 id
             };
             let previous_worker = CURRENT_WORKER.with(|slot| slot.replace(1));

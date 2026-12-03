@@ -137,7 +137,7 @@ pub(crate) fn fold_expr(expr: &mut HirExpr) {
                 HirExprKind;
                 Int, Float, Str, Var, FnRef, Call, Invoke, Print, Array, Index, Ternary, New,
                 FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg,
-                Range, Await, TryPropagate, Lambda, Match, Select
+                Range, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
         };
         let value = value.filter(|value| match value {
@@ -246,7 +246,7 @@ pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
                                 Int, Float, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print,
                                 Array, Index, Ternary, New, FieldAccess, MethodCall,
                                 ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
-                                Await, TryPropagate, Lambda, Match, Select
+                                Spawn, TryPropagate, Lambda, Match, Select
                             ) => None,
                         };
                         if let Some(constant) = constant {
@@ -466,8 +466,7 @@ pub(crate) fn simplify_cfg(blocks: &mut [SourceBlock]) {
 pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunction) {
     use super::lowered::{BlockId, LirLocal, LirLocalId, LirOperand, LirRvalue, LirStorageKind};
     let scalar = |ty: &Type| ty.scalar_layout().is_some() || matches!(ty, Type::F64 | Type::Bool);
-    if function.is_async
-        || !function.captures.is_empty()
+    if !function.captures.is_empty()
         || !scalar(&function.return_type)
         || function
             .params
@@ -870,8 +869,7 @@ pub(crate) fn inline_scalar_leaves(
         function: &super::lowered::SourceFunction,
         overflow_checks: OverflowChecks,
     ) -> Option<Leaf> {
-        if function.is_async
-            || function.blocks.len() != 1
+        if function.blocks.len() != 1
             || !function.captures.is_empty()
             || function.params.iter().any(|param| param.by_reference)
             || !inline_scalar_type(&function.return_type)
@@ -2079,108 +2077,144 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
         let callable = Type::Fn(vec![Type::I64], Box::new(Type::I64));
         let mut function = lowered("fn main() {}").functions.remove(0);
         for width in [8u32, 64, 512, 2048] {
-            let result = LirLocalId(width + 1);
-            function.locals = (0..=result.0)
-                .map(|i| LirLocal {
-                    id: LirLocalId(i),
-                    name: format!("f{i}"),
-                    ty: if i == result.0 {
-                        Type::I64
-                    } else {
-                        callable.clone()
-                    },
-                    storage_kind: LirStorageKind::Value,
-                    synthetic: i == 0 || i == result.0,
-                    parameter: false,
-                    source_span: None,
-                })
-                .collect();
-            let mut definitions = vec![SourceInst::Compute {
-                local: LirLocalId(0),
-                value: LirRvalue::FunctionRef {
-                    function: target,
-                    ty: callable.clone(),
-                },
-                span: Span::dummy(),
-            }];
-            for i in 1..=width {
-                definitions.push(SourceInst::Let {
-                    local: LirLocalId(i),
-                    name: format!("f{i}"),
-                    mutable: false,
-                    ty: callable.clone(),
-                    span: Span::dummy(),
-                    value: HirExpr {
-                        kind: if i % 2 == 0 {
-                            HirExprKind::Var("f0".into())
+            for spawn in [false, true] {
+                let result = LirLocalId(width + 1);
+                function.locals = (0..=result.0)
+                    .map(|i| LirLocal {
+                        id: LirLocalId(i),
+                        name: format!("f{i}"),
+                        ty: if i == result.0 {
+                            if spawn {
+                                crate::semantic::builtin_types::BuiltinTypeId::Task
+                                    .apply(vec![Type::I64])
+                            } else {
+                                Type::I64
+                            }
                         } else {
-                            HirExprKind::FnRef(target)
+                            callable.clone()
                         },
+                        storage_kind: LirStorageKind::Value,
+                        synthetic: i == 0 || i == result.0,
+                        parameter: false,
+                        source_span: None,
+                    })
+                    .collect();
+                let mut definitions = vec![SourceInst::Compute {
+                    local: LirLocalId(0),
+                    value: LirRvalue::FunctionRef {
+                        function: target,
                         ty: callable.clone(),
-                        span: Span::dummy(),
                     },
-                });
-            }
-            let mut order: Vec<_> = (1..=width).collect();
-            let mut seed = 37u32;
-            for i in (1..order.len()).rev() {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                order.swap(i, seed as usize % (i + 1));
-            }
-            let calls = order
-                .iter()
-                .map(|&i| SourceInst::Compute {
-                    local: result,
                     span: Span::dummy(),
-                    value: LirRvalue::IndirectCall {
-                        callee: LirOperand::Local(LirLocalId(i)),
-                        name: FunctionId::free(format!("f{i}")),
-                        args: vec![LirOperand::Int(i64::from(i))],
-                        params: vec![Type::I64],
-                        result: Type::I64,
-                    },
-                })
-                .collect();
-            function.return_type = callable.clone();
-            function.blocks = vec![
-                SourceBlock {
-                    id: BlockId(0),
-                    instrs: definitions,
-                    terminator: SourceTerminator::Jump(BlockId(1)),
-                    recovery: vec![],
-                },
-                SourceBlock {
-                    id: BlockId(1),
-                    instrs: calls,
-                    terminator: SourceTerminator::Return(Some(HirExpr {
-                        kind: HirExprKind::Var("f1".into()),
+                }];
+                for i in 1..=width {
+                    definitions.push(SourceInst::Let {
+                        local: LirLocalId(i),
+                        name: format!("f{i}"),
+                        mutable: false,
                         ty: callable.clone(),
                         span: Span::dummy(),
-                    })),
-                    recovery: vec![],
-                },
-            ];
-            devirtualize::REMOVAL_VISITS.set((0, 0));
-            devirtualize_function_values(&mut function, &HashMap::from([(target, 0)]));
-            // f1 is returned. Every other binding, including the shared f0,
-            // dies. The block of calls never enters the removal pass.
-            assert_eq!(
-                devirtualize::REMOVAL_VISITS.get(),
-                (width as usize, width as usize + 1)
-            );
-            assert!(matches!(
-                &function.blocks[0].instrs[..],
-                [SourceInst::Let {
-                    local: LirLocalId(1),
-                    ..
-                }]
-            ));
-            assert_eq!(function.blocks[1].instrs.len(), order.len());
-            for (inst, i) in function.blocks[1].instrs.iter().zip(order) {
-                assert!(
-                    matches!(inst, SourceInst::Compute { value: LirRvalue::DirectCall { callee, args, .. }, .. }
-                    if *callee == target && args == &[LirOperand::Int(i64::from(i))])
+                        value: HirExpr {
+                            kind: if i % 2 == 0 {
+                                HirExprKind::Var("f0".into())
+                            } else {
+                                HirExprKind::FnRef(target)
+                            },
+                            ty: callable.clone(),
+                            span: Span::dummy(),
+                        },
+                    });
+                }
+                let mut order: Vec<_> = (1..=width).collect();
+                let mut seed = 37u32;
+                for i in (1..order.len()).rev() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    order.swap(i, seed as usize % (i + 1));
+                }
+                let calls = order
+                    .iter()
+                    .map(|&i| SourceInst::Compute {
+                        local: result,
+                        span: Span::dummy(),
+                        value: LirRvalue::IndirectCall {
+                            callee: LirOperand::Local(LirLocalId(i)),
+                            name: FunctionId::free(format!("f{i}")),
+                            spawn,
+                            args: vec![LirOperand::Int(i64::from(i))],
+                            params: vec![Type::I64],
+                            result: Type::I64,
+                        },
+                    })
+                    .collect();
+                function.return_type = callable.clone();
+                function.blocks = vec![
+                    SourceBlock {
+                        id: BlockId(0),
+                        instrs: definitions,
+                        terminator: SourceTerminator::Jump(BlockId(1)),
+                        recovery: vec![],
+                    },
+                    SourceBlock {
+                        id: BlockId(1),
+                        instrs: calls,
+                        terminator: SourceTerminator::Return(Some(HirExpr {
+                            kind: HirExprKind::Var("f1".into()),
+                            ty: callable.clone(),
+                            span: Span::dummy(),
+                        })),
+                        recovery: vec![],
+                    },
+                ];
+                devirtualize::REMOVAL_VISITS.set((0, 0));
+                devirtualize_function_values(&mut function, &HashMap::from([(target, 0)]));
+                // f1 is returned. Every other binding, including the shared f0,
+                // dies. The block of calls never enters the removal pass.
+                assert_eq!(
+                    devirtualize::REMOVAL_VISITS.get(),
+                    (width as usize, width as usize + 1)
                 );
+                assert!(matches!(
+                    &function.blocks[0].instrs[..],
+                    [SourceInst::Let {
+                        local: LirLocalId(1),
+                        ..
+                    }]
+                ));
+                assert_eq!(function.blocks[1].instrs.len(), order.len());
+                for (inst, i) in function.blocks[1].instrs.iter().zip(order) {
+                    let SourceInst::Compute { local, value, .. } = inst else {
+                        panic!("call must remain a compute")
+                    };
+                    assert_eq!(*local, result);
+                    match value {
+                        LirRvalue::DirectCall {
+                            callee,
+                            args,
+                            params,
+                            result,
+                        } if !spawn => {
+                            assert_eq!(*callee, target);
+                            assert_eq!(args, &[LirOperand::Int(i64::from(i))]);
+                            assert_eq!(params, &[Type::I64]);
+                            assert_eq!(*result, Type::I64);
+                        }
+                        LirRvalue::StartTask {
+                            callee,
+                            args,
+                            params,
+                            output,
+                        } if spawn => {
+                            assert_eq!(*callee, target);
+                            assert_eq!(args, &[LirOperand::Int(i64::from(i))]);
+                            assert_eq!(params, &[Type::I64]);
+                            assert_eq!(*output, Type::I64);
+                        }
+                        other => panic!(
+                            "devirtualization changed task-creation semantics: spawn={spawn}, {other:?}"
+                        ),
+                    }
+                    assert!(value.is_well_typed(&function.locals, *local));
+                }
             }
         }
     }

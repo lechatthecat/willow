@@ -1,5 +1,5 @@
 import sheet::{Sheet, Derived, Value};
-async fn main() {
+fn main() {
     let doc = Mutex::new(new Sheet(0));
     let view: Value = new Derived(6);
     lock doc as s {

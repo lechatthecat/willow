@@ -38,7 +38,7 @@ pub unsafe extern "C" fn willow_nil_deref(
 }
 
 /// Print the active async chain if a task is currently running, so
-/// panics inside async fns show the suspended future chain, not just the OS call
+/// panics inside suspending functions show the suspended future chain, not just the OS call
 /// stack (which the cooperative scheduler flattens).
 fn print_async_chain() {
     let text = crate::scheduler::async_chain_text();

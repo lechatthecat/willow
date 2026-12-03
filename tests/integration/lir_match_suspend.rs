@@ -44,7 +44,7 @@ const BUDGET: [(&str, &str); 1] = [("WILLOW_TASK_BUDGET", "1")];
 const STRESS: [(&str, &str); 1] = [("WILLOW_GC_STRESS", "alloc")];
 
 const SHAPE: &str = "enum Shape { Circle(i64), Rect(i64, i64), Empty }\n";
-const SCALED: &str = "async fn scaled(n: i64) -> i64 { await yield(); return n * 3; }\n";
+const SCALED: &str = "fn scaled(n: i64) -> i64 { yield(); return n * 3; }\n";
 
 /// `expected` must come out of all four configurations, and each of `functions`
 /// must be named in the walker's selection log.
@@ -99,20 +99,7 @@ fn assert_walker_compiled(source: &str, functions: &[&str]) {
 fn lir_suspend_01_arm_awaits_and_returns() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn route(which: i64) -> i64 {{
-    match which {{
-        1 => {{ return await scaled(10); }}
-        2 => {{ return await scaled(20); }}
-        _ => {{ return 0; }}
-    }}
-}}
-async fn main() {{
-    println(await route(1));
-    println(await route(2));
-    println(await route(9));
-}}
-"
+            "{SCALED}\nfn route(which: i64) -> i64 {{\n    match which {{\n        1 => {{ return scaled(10); }}\n        2 => {{ return scaled(20); }}\n        _ => {{ return 0; }}\n    }}\n}}\nfn main() {{\n    println(route(1));\n    println(route(2));\n    println(route(9));\n}}\n"
         ),
         "30\n60\n0\n",
         &["route", "main"],
@@ -126,22 +113,7 @@ async fn main() {{
 fn lir_suspend_02_one_arm_of_three_suspends() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn pick(which: i64) -> i64 {{
-    let mut out = 0;
-    match which {{
-        1 => {{ out = 1; }}
-        2 => {{ out = await scaled(5); }}
-        _ => {{ out = 3; }}
-    }}
-    return out;
-}}
-async fn main() {{
-    println(await pick(1));
-    println(await pick(2));
-    println(await pick(7));
-}}
-"
+            "{SCALED}\nfn pick(which: i64) -> i64 {{\n    let mut out = 0;\n    match which {{\n        1 => {{ out = 1; }}\n        2 => {{ out = scaled(5); }}\n        _ => {{ out = 3; }}\n    }}\n    return out;\n}}\nfn main() {{\n    println(pick(1));\n    println(pick(2));\n    println(pick(7));\n}}\n"
         ),
         "1\n15\n3\n",
         &["pick", "main"],
@@ -154,19 +126,7 @@ async fn main() {{
 fn lir_suspend_03_first_matching_arm_wins() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn first(n: i64) -> i64 {{
-    match n {{
-        1 => {{ return await scaled(1); }}
-        1 => {{ return await scaled(99); }}
-        _ => {{ return await scaled(2); }}
-    }}
-}}
-async fn main() {{
-    println(await first(1));
-    println(await first(4));
-}}
-"
+            "{SCALED}\nfn first(n: i64) -> i64 {{\n    match n {{\n        1 => {{ return scaled(1); }}\n        1 => {{ return scaled(99); }}\n        _ => {{ return scaled(2); }}\n    }}\n}}\nfn main() {{\n    println(first(1));\n    println(first(4));\n}}\n"
         ),
         "3\n6\n",
         &["first", "main"],
@@ -180,18 +140,7 @@ async fn main() {{
 fn lir_suspend_04_wildcard_arm_suspends() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn fallback(n: i64) -> i64 {{
-    match n {{
-        1 => {{ return 100; }}
-        _ => {{ return await scaled(n); }}
-    }}
-}}
-async fn main() {{
-    println(await fallback(1));
-    println(await fallback(4));
-}}
-"
+            "{SCALED}\nfn fallback(n: i64) -> i64 {{\n    match n {{\n        1 => {{ return 100; }}\n        _ => {{ return scaled(n); }}\n    }}\n}}\nfn main() {{\n    println(fallback(1));\n    println(fallback(4));\n}}\n"
         ),
         "100\n12\n",
         &["fallback", "main"],
@@ -205,20 +154,7 @@ async fn main() {{
 fn lir_suspend_05_catch_all_binding_arm_suspends() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn passthrough(n: i64) -> i64 {{
-    match n {{
-        bound => {{
-            let result = await scaled(bound);
-            return result + bound;
-        }}
-    }}
-}}
-async fn main() {{
-    println(await passthrough(5));
-    println(await passthrough(0));
-}}
-"
+            "{SCALED}\nfn passthrough(n: i64) -> i64 {{\n    match n {{\n        bound => {{\n            let result = scaled(bound);\n            return result + bound;\n        }}\n    }}\n}}\nfn main() {{\n    println(passthrough(5));\n    println(passthrough(0));\n}}\n"
         ),
         "20\n0\n",
         &["passthrough", "main"],
@@ -231,20 +167,7 @@ async fn main() {{
 fn lir_suspend_06_payload_binding_feeds_the_await() {
     assert_suspends(
         &format!(
-            "{SHAPE}{SCALED}
-async fn area(shape: Shape) -> i64 {{
-    match shape {{
-        Shape::Circle(r) => {{ return await scaled(r); }}
-        Shape::Rect(w, h) => {{ return await scaled(w + h); }}
-        Shape::Empty => {{ return 0; }}
-    }}
-}}
-async fn main() {{
-    println(await area(Shape::Circle(4)));
-    println(await area(Shape::Rect(2, 5)));
-    println(await area(Shape::Empty));
-}}
-"
+            "{SHAPE}{SCALED}\nfn area(shape: Shape) -> i64 {{\n    match shape {{\n        Shape::Circle(r) => {{ return scaled(r); }}\n        Shape::Rect(w, h) => {{ return scaled(w + h); }}\n        Shape::Empty => {{ return 0; }}\n    }}\n}}\nfn main() {{\n    println(area(Shape::Circle(4)));\n    println(area(Shape::Rect(2, 5)));\n    println(area(Shape::Empty));\n}}\n"
         ),
         "12\n21\n0\n",
         &["area", "main"],
@@ -259,22 +182,7 @@ async fn main() {{
 fn lir_suspend_07_binding_live_across_a_suspension() {
     assert_suspends(
         &format!(
-            "{SHAPE}{SCALED}
-async fn area(shape: Shape) -> i64 {{
-    match shape {{
-        Shape::Rect(w, h) => {{
-            let a = await scaled(w);
-            let b = await scaled(h);
-            return a + b;
-        }}
-        _ => {{ return 0; }}
-    }}
-}}
-async fn main() {{
-    println(await area(Shape::Rect(2, 5)));
-    println(await area(Shape::Circle(1)));
-}}
-"
+            "{SHAPE}{SCALED}\nfn area(shape: Shape) -> i64 {{\n    match shape {{\n        Shape::Rect(w, h) => {{\n            let a = scaled(w);\n            let b = scaled(h);\n            return a + b;\n        }}\n        _ => {{ return 0; }}\n    }}\n}}\nfn main() {{\n    println(area(Shape::Rect(2, 5)));\n    println(area(Shape::Circle(1)));\n}}\n"
         ),
         "21\n0\n",
         &["area", "main"],
@@ -288,18 +196,7 @@ async fn main() {{
 fn lir_suspend_08_option_niche_payload() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn doubled_or(value: Option<i64>) -> i64 {{
-    match value {{
-        Some(v) => {{ return await scaled(v); }}
-        None => {{ return -1; }}
-    }}
-}}
-async fn main() {{
-    println(await doubled_or(Some(7)));
-    println(await doubled_or(None));
-}}
-"
+            "{SCALED}\nfn doubled_or(value: Option<i64>) -> i64 {{\n    match value {{\n        Some(v) => {{ return scaled(v); }}\n        None => {{ return -1; }}\n    }}\n}}\nfn main() {{\n    println(doubled_or(Some(7)));\n    println(doubled_or(None));\n}}\n"
         ),
         "21\n-1\n",
         &["doubled_or", "main"],
@@ -312,20 +209,7 @@ async fn main() {{
 #[test]
 fn lir_suspend_09_gc_binding_read_after_the_park() {
     assert_suspends(
-        "async fn greet(name: Option<String>) -> String {
-    match name {
-        Some(text) => {
-            await yield();
-            return \"hello, \" + text;
-        }
-        None => { return \"hello, stranger\"; }
-    }
-}
-async fn main() {
-    println(await greet(Some(\"willow\")));
-    println(await greet(None));
-}
-",
+        "fn greet(name: Option<String>) -> String {\n    match name {\n        Some(text) => {\n            yield();\n            return \"hello, \" + text;\n        }\n        None => { return \"hello, stranger\"; }\n    }\n}\nfn main() {\n    println(greet(Some(\"willow\")));\n    println(greet(None));\n}\n",
         "hello, willow\nhello, stranger\n",
         &["greet", "main"],
     );
@@ -337,21 +221,7 @@ async fn main() {
 #[test]
 fn lir_suspend_10_gc_value_allocated_in_the_arm() {
     assert_suspends(
-        "async fn label(n: i64) -> String {
-    match n {
-        1 => {
-            let tag = \"tag-\" + n.to_string();
-            await yield();
-            return tag + \"!\";
-        }
-        _ => { return \"none\"; }
-    }
-}
-async fn main() {
-    println(await label(1));
-    println(await label(2));
-}
-",
+        "fn label(n: i64) -> String {\n    match n {\n        1 => {\n            let tag = \"tag-\" + n.to_string();\n            yield();\n            return tag + \"!\";\n        }\n        _ => { return \"none\"; }\n    }\n}\nfn main() {\n    println(label(1));\n    println(label(2));\n}\n",
         "tag-1!\nnone\n",
         &["label", "main"],
     );
@@ -364,22 +234,7 @@ async fn main() {
 fn lir_suspend_11_void_statement_position_match() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn report(n: i64) {{
-    match n {{
-        1 => {{
-            let doubled = await scaled(2);
-            println(doubled);
-        }}
-        _ => {{ println(0); }}
-    }}
-    println(\"done\");
-}}
-async fn main() {{
-    await report(1);
-    await report(5);
-}}
-"
+            "{SCALED}\nfn report(n: i64) {{\n    match n {{\n        1 => {{\n            let doubled = scaled(2);\n            println(doubled);\n        }}\n        _ => {{ println(0); }}\n    }}\n    println(\"done\");\n}}\nfn main() {{\n    report(1);\n    report(5);\n}}\n"
         ),
         "6\ndone\n0\ndone\n",
         &["report", "main"],
@@ -392,24 +247,7 @@ async fn main() {{
 fn lir_suspend_12_nested_match_inside_an_arm() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn nested(outer: i64, inner: i64) -> i64 {{
-    match outer {{
-        1 => {{
-            match inner {{
-                2 => {{ return await scaled(7); }}
-                _ => {{ return -2; }}
-            }}
-        }}
-        _ => {{ return -1; }}
-    }}
-}}
-async fn main() {{
-    println(await nested(1, 2));
-    println(await nested(1, 3));
-    println(await nested(9, 9));
-}}
-"
+            "{SCALED}\nfn nested(outer: i64, inner: i64) -> i64 {{\n    match outer {{\n        1 => {{\n            match inner {{\n                2 => {{ return scaled(7); }}\n                _ => {{ return -2; }}\n            }}\n        }}\n        _ => {{ return -1; }}\n    }}\n}}\nfn main() {{\n    println(nested(1, 2));\n    println(nested(1, 3));\n    println(nested(9, 9));\n}}\n"
         ),
         "21\n-2\n-1\n",
         &["nested", "main"],
@@ -421,22 +259,7 @@ async fn main() {{
 #[test]
 fn lir_suspend_13_channel_ops_inside_an_arm() {
     assert_suspends(
-        "async fn through(n: i64) -> i64 {
-    let channel = Channel<i64>::with_capacity(1);
-    match n {
-        1 => {
-            channel.send(41);
-            let received = channel.recv();
-            return received + 1;
-        }
-        _ => { return 0; }
-    }
-}
-async fn main() {
-    println(await through(1));
-    println(await through(2));
-}
-",
+        "fn through(n: i64) -> i64 {\n    let channel = Channel<i64>::with_capacity(1);\n    match n {\n        1 => {\n            channel.send(41);\n            let received = channel.recv();\n            return received + 1;\n        }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    println(through(1));\n    println(through(2));\n}\n",
         "42\n0\n",
         &["through", "main"],
     );
@@ -449,23 +272,7 @@ async fn main() {
 fn lir_suspend_14_suspending_scrutinee_and_arm() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn maybe(n: i64) -> Option<i64> {{
-    await yield();
-    if n > 0 {{ return Some(n); }}
-    return None;
-}}
-async fn both_sides(n: i64) -> i64 {{
-    match await maybe(n) {{
-        Some(v) => {{ return await scaled(v); }}
-        None => {{ return -1; }}
-    }}
-}}
-async fn main() {{
-    println(await both_sides(5));
-    println(await both_sides(-3));
-}}
-"
+            "{SCALED}\nfn maybe(n: i64) -> Option<i64> {{\n    yield();\n    if n > 0 {{ return Some(n); }}\n    return None;\n}}\nfn both_sides(n: i64) -> i64 {{\n    match maybe(n) {{\n        Some(v) => {{ return scaled(v); }}\n        None => {{ return -1; }}\n    }}\n}}\nfn main() {{\n    println(both_sides(5));\n    println(both_sides(-3));\n}}\n"
         ),
         "15\n-1\n",
         &["both_sides", "main"],
@@ -479,22 +286,7 @@ async fn main() {{
 fn lir_suspend_15_defer_inside_a_suspending_arm() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn with_cleanup(n: i64) -> i64 {{
-    match n {{
-        1 => {{
-            defer println(\"cleanup\");
-            let value = await scaled(4);
-            return value;
-        }}
-        _ => {{ return 0; }}
-    }}
-}}
-async fn main() {{
-    println(await with_cleanup(1));
-    println(await with_cleanup(2));
-}}
-"
+            "{SCALED}\nfn with_cleanup(n: i64) -> i64 {{\n    match n {{\n        1 => {{\n            defer println(\"cleanup\");\n            let value = scaled(4);\n            return value;\n        }}\n        _ => {{ return 0; }}\n    }}\n}}\nfn main() {{\n    println(with_cleanup(1));\n    println(with_cleanup(2));\n}}\n"
         ),
         "cleanup\n12\n0\n",
         &["with_cleanup", "main"],
@@ -507,27 +299,7 @@ async fn main() {{
 fn lir_suspend_16_match_with_await_inside_a_loop() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn accumulate(rounds: i64) -> i64 {{
-    let mut total = 0;
-    let mut i = 0;
-    while i < rounds {{
-        match i {{
-            0 => {{
-                let value = await scaled(1);
-                total = total + value;
-            }}
-            _ => {{
-                let value = await scaled(i);
-                total = total + value * 2;
-            }}
-        }}
-        i = i + 1;
-    }}
-    return total;
-}}
-async fn main() {{ println(await accumulate(3)); }}
-"
+            "{SCALED}\nfn accumulate(rounds: i64) -> i64 {{\n    let mut total = 0;\n    let mut i = 0;\n    while i < rounds {{\n        match i {{\n            0 => {{\n                let value = scaled(1);\n                total = total + value;\n            }}\n            _ => {{\n                let value = scaled(i);\n                total = total + value * 2;\n            }}\n        }}\n        i = i + 1;\n    }}\n    return total;\n}}\nfn main() {{ println(accumulate(3)); }}\n"
         ),
         "21\n",
         &["accumulate", "main"],
@@ -540,19 +312,7 @@ async fn main() {{ println(await accumulate(3)); }}
 fn lir_suspend_17_sibling_arms_reuse_a_name() {
     assert_suspends(
         &format!(
-            "{SHAPE}{SCALED}
-async fn measure(shape: Shape) -> i64 {{
-    match shape {{
-        Shape::Circle(v) => {{ return await scaled(v); }}
-        Shape::Rect(v, other) => {{ return (await scaled(v)) + other; }}
-        Shape::Empty => {{ return 0; }}
-    }}
-}}
-async fn main() {{
-    println(await measure(Shape::Circle(2)));
-    println(await measure(Shape::Rect(3, 1)));
-}}
-"
+            "{SHAPE}{SCALED}\nfn measure(shape: Shape) -> i64 {{\n    match shape {{\n        Shape::Circle(v) => {{ return scaled(v); }}\n        Shape::Rect(v, other) => {{ return (scaled(v)) + other; }}\n        Shape::Empty => {{ return 0; }}\n    }}\n}}\nfn main() {{\n    println(measure(Shape::Circle(2)));\n    println(measure(Shape::Rect(3, 1)));\n}}\n"
         ),
         "6\n10\n",
         &["measure", "main"],
@@ -566,24 +326,7 @@ async fn main() {{
 fn lir_suspend_18_arm_local_shadows_an_outer_name() {
     assert_suspends(
         &format!(
-            "{SCALED}
-async fn shadowed(n: i64) -> i64 {{
-    let value = 100;
-    let mut out = 0;
-    match n {{
-        1 => {{
-            let value = await scaled(2);
-            out = value;
-        }}
-        _ => {{ out = -1; }}
-    }}
-    return out + value;
-}}
-async fn main() {{
-    println(await shadowed(1));
-    println(await shadowed(2));
-}}
-"
+            "{SCALED}\nfn shadowed(n: i64) -> i64 {{\n    let value = 100;\n    let mut out = 0;\n    match n {{\n        1 => {{\n            let value = scaled(2);\n            out = value;\n        }}\n        _ => {{ out = -1; }}\n    }}\n    return out + value;\n}}\nfn main() {{\n    println(shadowed(1));\n    println(shadowed(2));\n}}\n"
         ),
         "106\n99\n",
         &["shadowed", "main"],
@@ -596,32 +339,7 @@ async fn main() {{
 #[test]
 fn lir_suspend_19_class_downcast_arm_suspends() {
     assert_suspends(
-        "interface Animal extends Sync { fn name(self) -> String; }
-class Dog implements Animal {
-    pub fn name(self) -> String { return \"rex\"; }
-    pub fn bark(self) -> String { return \"woof\"; }
-}
-class Cat implements Animal {
-    pub fn name(self) -> String { return \"mia\"; }
-    pub fn meow(self) -> String { return \"meow\"; }
-}
-class Fish implements Animal { pub fn name(self) -> String { return \"nemo\"; } }
-async fn speak(animal: Animal) -> String {
-    match animal {
-        Dog(d) => {
-            await yield();
-            return d.name() + \" says \" + d.bark();
-        }
-        Cat(c) => { return c.name() + \" says \" + c.meow(); }
-        _ => { return animal.name() + \" is quiet\"; }
-    }
-}
-async fn main() {
-    println(await speak(new Dog()));
-    println(await speak(new Cat()));
-    println(await speak(new Fish()));
-}
-",
+        "interface Animal extends Sync { fn name(self) -> String; }\nclass Dog implements Animal {\n    pub fn name(self) -> String { return \"rex\"; }\n    pub fn bark(self) -> String { return \"woof\"; }\n}\nclass Cat implements Animal {\n    pub fn name(self) -> String { return \"mia\"; }\n    pub fn meow(self) -> String { return \"meow\"; }\n}\nclass Fish implements Animal { pub fn name(self) -> String { return \"nemo\"; } }\nfn speak(animal: Animal) -> String {\n    match animal {\n        Dog(d) => {\n            yield();\n            return d.name() + \" says \" + d.bark();\n        }\n        Cat(c) => { return c.name() + \" says \" + c.meow(); }\n        _ => { return animal.name() + \" is quiet\"; }\n    }\n}\nfn main() {\n    println(speak(new Dog()));\n    println(speak(new Cat()));\n    println(speak(new Fish()));\n}\n",
         "rex says woof\nmia says meow\nnemo is quiet\n",
         &["speak", "main"],
     );
@@ -634,23 +352,7 @@ async fn main() {
 fn lir_suspend_20_non_suspending_match_unchanged() {
     assert_suspends(
         &format!(
-            "{SHAPE}
-async fn weigh(shape: Shape) -> i64 {{
-    let mut out = 0;
-    match shape {{
-        Shape::Circle(r) => {{ out = r; }}
-        Shape::Rect(w, h) => {{ out = w * h; }}
-        Shape::Empty => {{ out = 0; }}
-    }}
-    await yield();
-    return out;
-}}
-async fn main() {{
-    println(await weigh(Shape::Circle(4)));
-    println(await weigh(Shape::Rect(2, 5)));
-    println(await weigh(Shape::Empty));
-}}
-"
+            "{SHAPE}\nfn weigh(shape: Shape) -> i64 {{\n    let mut out = 0;\n    match shape {{\n        Shape::Circle(r) => {{ out = r; }}\n        Shape::Rect(w, h) => {{ out = w * h; }}\n        Shape::Empty => {{ out = 0; }}\n    }}\n    yield();\n    return out;\n}}\nfn main() {{\n    println(weigh(Shape::Circle(4)));\n    println(weigh(Shape::Rect(2, 5)));\n    println(weigh(Shape::Empty));\n}}\n"
         ),
         "4\n10\n0\n",
         &["weigh", "main"],
@@ -690,32 +392,7 @@ fn main() {{
 #[test]
 fn lir_suspend_22_the_arm_really_parks() {
     assert_suspends(
-        "async fn produce(channel: Channel<i64>, n: i64) {
-    match n {
-        1 => {
-            channel.send(7);
-            println(\"sent\");
-        }
-        _ => { println(\"skipped\"); }
-    }
-}
-async fn consume(channel: Channel<i64>, n: i64) -> i64 {
-    match n {
-        1 => {
-            let value = channel.recv();
-            return value;
-        }
-        _ => { return 0; }
-    }
-}
-async fn main() {
-    let channel = Channel<i64>::new();
-    let producer = spawn produce(channel, 1);
-    let consumer = spawn consume(channel, 1);
-    await producer;
-    println(await consumer);
-}
-",
+        "fn produce(channel: Channel<i64>, n: i64) {\n    match n {\n        1 => {\n            channel.send(7);\n            println(\"sent\");\n        }\n        _ => { println(\"skipped\"); }\n    }\n}\nfn consume(channel: Channel<i64>, n: i64) -> i64 {\n    match n {\n        1 => {\n            let value = channel.recv();\n            return value;\n        }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    let channel = Channel<i64>::new();\n    let producer = spawn produce(channel, 1);\n    let consumer = spawn consume(channel, 1);\n    producer.join();\n    println(consumer.join());\n}\n",
         "sent\n7\n",
         &["produce", "consume", "main"],
     );
@@ -725,25 +402,10 @@ async fn main() {
 //     both use the same explicit arm CFG and frame-backed suspension edges.
 #[test]
 fn lir_suspend_23_arm_expression_and_lock_resume() {
-    let await_in_arm_expression = "async fn leaf(n: i64) -> i64 { return n; }
-async fn pick(n: i64) -> i64 {
-    return match n {
-        1 => await leaf(10),
-        _ => 0,
-    };
-}
-async fn main() { println(await pick(1)); }
-";
+    let await_in_arm_expression = "fn leaf(n: i64) -> i64 { return n; }\nfn pick(n: i64) -> i64 {\n    return match n {\n        1 => leaf(10),\n        _ => 0,\n    };\n}\nfn main() { println(pick(1)); }\n";
     assert_lir_suspends(await_in_arm_expression, "10\n", &["pick", "main"]);
 
-    let lock_in_arm = "async fn apply(account: Mutex<i64>, n: i64) -> i64 {
-    match n {
-        1 => { lock account as mut balance { balance = balance + 1; } return 1; }
-        _ => { return 0; }
-    }
-}
-async fn main() { println(await apply(Mutex::new(0), 1)); }
-";
+    let lock_in_arm = "fn apply(account: Mutex<i64>, n: i64) -> i64 {\n    match n {\n        1 => { lock account as mut balance { balance = balance + 1; } return 1; }\n        _ => { return 0; }\n    }\n}\nfn main() { println(apply(Mutex::new(0), 1)); }\n";
     assert_lir_suspends(lock_in_arm, "1\n", &["apply", "main"]);
 }
 
@@ -755,16 +417,7 @@ async fn main() { println(await apply(Mutex::new(0), 1)); }
 #[test]
 fn lir_suspend_24_suspending_ternary_condition() {
     assert_suspends(
-        "async fn flag(n: i64) -> bool { await yield(); return n > 0; }
-async fn pick(n: i64) -> i64 {
-    let value: i64 = (await flag(n)) ? 11 : 22;
-    return value;
-}
-async fn main() {
-    println(await pick(1));
-    println(await pick(-1));
-}
-",
+        "fn flag(n: i64) -> bool { yield(); return n > 0; }\nfn pick(n: i64) -> i64 {\n    let value: i64 = (flag(n)) ? 11 : 22;\n    return value;\n}\nfn main() {\n    println(pick(1));\n    println(pick(-1));\n}\n",
         "11\n22\n",
         &["pick", "main"],
     );
@@ -814,34 +467,34 @@ class Item {
     pub fn add(self, n: i64) -> i64 { return self.field + n; }
     pub static fn echo(n: i64) -> i64 { return n; }
 }
-async fn one() -> i64 { await yield(); return 1; }
-async fn forwarded() -> i64 { return await one(); }
-async fn item() -> Item { await yield(); return new Item(3); }
-async fn array() -> Array<i64> { await yield(); return [7, 8]; }
+fn one() -> i64 { yield(); return 1; }
+fn forwarded() -> i64 { return one(); }
+fn item() -> Item { yield(); return new Item(3); }
+fn array() -> Array<i64> { yield(); return [7, 8]; }
 fn echo(n: i64) -> i64 { return n; }
 fn sum(a: i64, b: i64) -> i64 { return a + b; }
-async fn main() {
+fn main() {
     let obj = new Item(3);
-    println(-(await one()));
-    println((await one()) + 1);
-    println(1 + (await one()));
-    println(await one());
-    println(echo(await one()));
-    println(sum(1, await one()));
-    println((await item()).field);
-    println((await item()).add(1));
-    println(obj.add(await one()));
-    println(Item::echo(await one()));
-    println((new Item(await one())).field);
-    println(await forwarded());
-    println([await one(), 2][0]);
-    println([2, await one()][1]);
-    println((await array())[0]);
-    println([7, 8][await one()]);
-    let mut left = 0; for n in (await one())..3 { left = left + n; } println(left);
-    let mut right = 0; for n in 0..(await one()) { right = right + n; } println(right);
-    println(true ? (await one()) : 9);
-    println(false ? 9 : (await one()));
+    println(-(one()));
+    println((one()) + 1);
+    println(1 + (one()));
+    println(one());
+    println(echo(one()));
+    println(sum(1, one()));
+    println((item()).field);
+    println((item()).add(1));
+    println(obj.add(one()));
+    println(Item::echo(one()));
+    println((new Item(one())).field);
+    println(forwarded());
+    println([one(), 2][0]);
+    println([2, one()][1]);
+    println((array())[0]);
+    println([7, 8][one()]);
+    let mut left = 0; for n in (one())..3 { left = left + n; } println(left);
+    let mut right = 0; for n in 0..(one()) { right = right + n; } println(right);
+    println(true ? (one()) : 9);
+    println(false ? 9 : (one()));
 }
 "#,
     );

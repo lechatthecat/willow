@@ -29,12 +29,12 @@ class Stage {
     pub run: fn(i64) -> i64;
 }
 
-async fn run_in_task(f: fn(i64) -> i64, x: i64) -> i64 {
-    await sleep(1);
+fn run_in_task(f: fn(i64) -> i64, x: i64) -> i64 {
+    sleep(1);
     return f(x);
 }
 
-async fn main() {
+fn main() {
     let base = 100;
     let add_base = |x: i64| x + base;
 
@@ -69,8 +69,8 @@ async fn main() {
     // Tasks accept named functions and lambdas that capture immutable values.
     let a = spawn run_in_task(inc, 1);
     let b = spawn run_in_task(|x: i64| x * base, 2);
-    println(await a);                       // 2
-    println(await b);                       // 200
+    println(a.join());                       // 2
+    println(b.join());                       // 200
 
     // A local bound once to a named function is called directly.
     let f = double;

@@ -294,11 +294,11 @@ fn u8_scalar_runtime_contract_arithmetic() {
 #[test]
 fn u8_scalar_lock_and_task_storage() {
     let source = r#"
-async fn read(m: Mutex<u8>) -> u8 { lock m as value { return value; } }
-async fn main() {
+fn read(m: Mutex<u8>) -> u8 { lock m as value { return value; } }
+fn main() {
  let byte: u8 = 200; let m = Mutex::new(byte);
  lock m as mut value { value += 1; }
- println(await read(m));
+ println(read(m));
  let rw = RwLock::new(byte);
  lock write rw as mut value { value += 2; }
  lock read rw as value { println(value); }

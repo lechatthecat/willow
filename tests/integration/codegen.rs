@@ -611,21 +611,21 @@ fn cleanup(ok: bool) -> Result<void, String> {
 const NET_ECHO_SOURCE: &str = r#"
 import std::net;
 
-async fn exchange() -> Result<String, IoError> {
+fn exchange() -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    (await net::write_async(client, "ping"))?;
-    let server = (await accepting)?;
-    let text = (await net::read_async(server, 1024))?;
+    let client = (net::connect_async(address).join())?;
+    (net::write_async(client, "ping").join())?;
+    let server = (accepting.join())?;
+    let text = (net::read_async(server, 1024).join())?;
     net::shutdown(client)?;
     net::shutdown(server)?;
     return Ok(text);
 }
 
-async fn main() {
-    match await exchange() {
+fn main() {
+    match exchange() {
         Ok(text) => println(text),
         Err(error) => println("network error"),
     }

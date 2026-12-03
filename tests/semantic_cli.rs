@@ -820,7 +820,7 @@ fn imported_interface_lock_checks_allow_pure_and_reject_waiting_bodies() {
             "let value = 1;"
         };
         fs::write(f.0.join("src/pairing.wi"), format!("pub interface Pairing extends Send {{ fn pairings(self); }} pub class Lottery implements Pairing {{ pub channel: Channel<i64>; pub fn pairings(self) {{ {body} }} }}")).unwrap();
-        fs::write(f.0.join("src/main.wi"), "import pairing; fn invoke(p: pairing::Pairing) { p.pairings(); } async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let p = new pairing::Lottery(ch); lock m as n { invoke(p); } }").unwrap();
+        fs::write(f.0.join("src/main.wi"), "import pairing; fn invoke(p: pairing::Pairing) { p.pairings(); } fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let p = new pairing::Lottery(ch); lock m as n { invoke(p); } }").unwrap();
         let output = f.run(&["check", "."]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), !waiting, "{stderr}");
@@ -841,7 +841,7 @@ fn imported_interface_defaults_and_overrides_keep_the_selected_wait_effect() {
             format!("pub fn pairings(self, ch: Channel<i64>) {{ {body} }}")
         });
         fs::write(f.0.join("src/pairing.wi"), format!("pub interface Pairing extends Send {{ fn pairings(self, ch: Channel<i64>) {{ {default} }} }} pub class Lottery implements Pairing {{ {method} }}")).unwrap();
-        fs::write(f.0.join("src/main.wi"), "import pairing; fn invoke(p: pairing::Pairing, ch: Channel<i64>) { p.pairings(ch); } async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let p = new pairing::Lottery(); lock m as n { invoke(p, ch); } }").unwrap();
+        fs::write(f.0.join("src/main.wi"), "import pairing; fn invoke(p: pairing::Pairing, ch: Channel<i64>) { p.pairings(ch); } fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let p = new pairing::Lottery(); lock m as n { invoke(p, ch); } }").unwrap();
         let output = f.run(&["check", "."]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), !waiting, "{stderr}");
@@ -1784,7 +1784,7 @@ fn missing_position_symbols_explain_token_and_nearest_identifier() {
 #[test]
 fn async_capture_diagnostic_explains_nested_field_without_package_hash() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/order.wi"), "module order;\nimport std::collections::Array;\npub class Inner { pub inboxes: Array<Channel<i64>>; }\npub class Bank { pub inner: Inner; }\npub async fn consume(bank: Bank) {}\n").unwrap();
+    fs::write(f.0.join("src/order.wi"), "module order;\nimport std::collections::Array;\npub class Inner { pub inboxes: Array<Channel<i64>>; }\npub class Bank { pub inner: Inner; }\npub fn consume(bank: Bank) {}\n").unwrap();
     fs::write(
         f.0.join("src/main.wi"),
         "import order;\nfn call(bank: order::Bank) { spawn order::consume(bank); }\nfn main() {}\n",
@@ -1821,7 +1821,7 @@ fn suspension_evidence_preserves_await_sites_alongside_locks() {
     ] {
         for first in [false, true] {
             let lock = format!("    {mode} m as v {{ }}\n");
-            let waits = "    await sleep(0);\n    await yield();\n";
+            let waits = "    sleep(0);\n    yield();\n";
             let body = if first {
                 format!("{waits}{lock}")
             } else {
@@ -1829,7 +1829,7 @@ fn suspension_evidence_preserves_await_sites_alongside_locks() {
             };
             fs::write(
                 f.0.join("src/main.wi"),
-                format!("async fn watch(m: {ty}<i64>) {{\n{body}}}\nfn main() {{}}\n"),
+                format!("fn watch(m: {ty}<i64>) {{\n{body}}}\nfn main() {{}}\n"),
             )
             .unwrap();
             let expected = if first { [2, 3] } else { [3, 4] };
@@ -1856,7 +1856,7 @@ fn suspension_evidence_preserves_await_sites_alongside_locks() {
                         "{value}"
                     );
                     assert_eq!(site["witness"]["cause"]["location"]["column"], 5);
-                    assert_eq!(site["witness"]["awaited_type"], "Future<void>");
+                    assert_eq!(site["witness"]["awaited_type"], "void");
                     assert_eq!(site["task_relationship"]["kind"], "await");
                 }
                 assert!(
@@ -1886,8 +1886,8 @@ fn suspension_evidence_preserves_await_sites_alongside_locks() {
 fn suspension_evidence_all_preserves_large_await_loop_body() {
     let f = Fixture::new();
     for n in [8, 32, 64] {
-        let waits = "    await sleep(0);\n".repeat(n);
-        fs::write(f.0.join("src/main.wi"), format!("async fn watch(m: Mutex<i64>) {{\n  let mut i = 0;\n  while i < 1 {{\n    lock m as v {{ }}\n{waits}    i += 1;\n  }}\n}}\nfn main() {{}}\n")).unwrap();
+        let waits = "    sleep(0);\n".repeat(n);
+        fs::write(f.0.join("src/main.wi"), format!("fn watch(m: Mutex<i64>) {{\n  let mut i = 0;\n  while i < 1 {{\n    lock m as v {{ }}\n{waits}    i += 1;\n  }}\n}}\nfn main() {{}}\n")).unwrap();
         for all in [false, true] {
             let mut args = vec!["effects", "main::watch"];
             if all {
@@ -1917,7 +1917,7 @@ fn locks_have_suspend_compiler_evidence_after_await_and_in_callers() {
         ("lock read", "RwLock"),
         ("lock write", "RwLock"),
     ] {
-        fs::write(f.0.join("src/main.wi"), format!("async fn fees(m: {ty}<i64>) -> i64 {{\n    let mut out = 0;\n    {mode} m as value {{ out = value; }}\n    return out;\n}}\nasync fn transfer(m: {ty}<i64>) {{\n    await sleep(0);\n    {mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ spawn fees(m); }}\nfn main() {{}}\n")).unwrap();
+        fs::write(f.0.join("src/main.wi"), format!("fn fees(m: {ty}<i64>) -> i64 {{\n    let mut out = 0;\n    {mode} m as value {{ out = value; }}\n    return out;\n}}\nfn transfer(m: {ty}<i64>) {{\n    sleep(0);\n    {mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ spawn fees(m); }}\nfn main() {{}}\n")).unwrap();
         for (name, line) in [("fees", 3), ("transfer", 8), ("relay", 3)] {
             let value = f.json(&["effects", &format!("main::{name}"), "--explain"], 0);
             let evidence = value["result"]["effect_evidence"].as_array().unwrap();
@@ -1936,7 +1936,7 @@ fn lock_evidence_names_locked_value_type_and_mode_end_to_end() {
     let f = Fixture::new();
     fs::write(f.0.join("src/store.wi"), "module store;\npub enum Level { Low, High(i64) }\npub class Holder {\n    pub cache: Mutex<i64>;\n    pub init(self, cache: Mutex<i64>) { self.cache = cache; }\n}\n").unwrap();
     let long = "a_lock_operand_name_that_is_deliberately_much_longer_than_the_eighty_character_cap";
-    fs::write(f.0.join("src/main.wi"), format!("import store;\nimport store::Level;\nasync fn plain(m: Mutex<i64>) {{\n    lock m as v {{ }}\n}}\nasync fn reader(read: RwLock<Level>) {{\n    lock read read as v {{ }}\n}}\nasync fn writer(cache: RwLock<Level>) {{\n    lock write cache as mut v {{ v = Level::High(2); }}\n}}\nasync fn field(h: store::Holder) {{\n    lock h\n        .cache as v {{ }}\n}}\nasync fn wide({long}: Mutex<i64>) {{\n    lock {long} as v {{ }}\n}}\nfn relay(m: Mutex<i64>) {{ spawn plain(m); }}\nfn same<T>(x: T) -> T {{ return x; }}\nfn main() {{ println(same(1)); }}\n")).unwrap();
+    fs::write(f.0.join("src/main.wi"), format!("import store;\nimport store::Level;\nfn plain(m: Mutex<i64>) {{\n    lock m as v {{ }}\n}}\nfn reader(read: RwLock<Level>) {{\n    lock read read as v {{ }}\n}}\nfn writer(cache: RwLock<Level>) {{\n    lock write cache as mut v {{ v = Level::High(2); }}\n}}\nfn field(h: store::Holder) {{\n    lock h\n        .cache as v {{ }}\n}}\nfn wide({long}: Mutex<i64>) {{\n    lock {long} as v {{ }}\n}}\nfn relay(m: Mutex<i64>) {{ spawn plain(m); }}\nfn same<T>(x: T) -> T {{ return x; }}\nfn main() {{ println(same(1)); }}\n")).unwrap();
     // `same<T>` keeps generic presentation active; displays must not depend on it.
     let truncated = format!("{}…", &long[..80]);
     for (name, expression, mode, ty, line, column) in [
@@ -2039,15 +2039,12 @@ fn semantic_outputs_present_awaited_nominal_types_in_every_format() {
     let f = Fixture::new();
     fs::write(
         f.0.join("src/model.wi"),
-        "module model; pub class Item {}\n\
-         pub async fn make() -> Result<Item, String> { return Ok(new Item()); }\n",
+        "module model; pub class Item {}\npub fn make() -> Result<Item, String> { return Ok(new Item()); }\n",
     )
     .unwrap();
     fs::write(
         f.0.join("src/main.wi"),
-        "import model;\n\
-         async fn relay() -> Result<model::Item, String> { return await model::make(); }\n\
-         async fn main() { let task = spawn relay(); let item = await task; }\n",
+        "import model;\nfn relay() -> Result<model::Item, String> { return (spawn model::make()).join(); }\nfn main() { let task = spawn relay(); let item = task.join(); }\n",
     )
     .unwrap();
     for project in [false, true] {
@@ -2080,7 +2077,7 @@ fn semantic_outputs_present_awaited_nominal_types_in_every_format() {
                 }
                 if command == "effects" {
                     assert!(
-                        text.contains("await of Task<Result<model::Item, String>>"),
+                        text.contains("Waiting on Task<Result<model::Item, String>>"),
                         "{args:?}: {text}"
                     );
                 }
@@ -2101,8 +2098,7 @@ fn semantic_outputs_keep_dependency_await_types_distinct() {
         "[willow]\nmanifest-version=1\n[project]\nname='ledger'\nversion='1.0.0'\n",
     )
     .unwrap();
-    let model = "module model; pub class Item {}\n\
-                 pub async fn make() -> Result<Item, String> { return Ok(new Item()); }\n";
+    let model = "module model; pub class Item {}\npub fn make() -> Result<Item, String> { return Ok(new Item()); }\n";
     fs::write(f.0.join("ledger/src/model.wi"), model).unwrap();
     fs::write(f.0.join("src/model.wi"), model).unwrap();
     let manifest = fs::read_to_string(f.0.join("project.toml")).unwrap();
@@ -2113,14 +2109,7 @@ fn semantic_outputs_keep_dependency_await_types_distinct() {
     .unwrap();
     fs::write(
         f.0.join("src/main.wi"),
-        "import model; import external::model as other;\n\
-         fn same<T>(x: T) -> T { return x; }\n\
-         async fn main() {\n\
-             let local = spawn model::make(); let remote = spawn other::make();\n\
-             let a = await local; let b = await remote;\n\
-             let c = await (spawn other::make()).result();\n\
-             println(same(1));\n\
-         }\n",
+        "import model; import external::model as other;\nfn same<T>(x: T) -> T { return x; }\nfn main() {\nlet local = spawn model::make(); let remote = spawn other::make();\nlet a = local.join(); let b = remote.join();\nlet c = (spawn other::make()).join_result();\nprintln(same(1));\n}\n",
     )
     .unwrap();
     for format in ["human", "json", "ndjson"] {
@@ -2161,9 +2150,9 @@ fn semantic_outputs_keep_dependency_await_types_distinct() {
             if command == "effects" {
                 for ty in [
                     "Task<Result<model::Item, String>>",
-                    "TaskResult<Result<ledger::model::Item, String>>",
+                    "Task<Result<ledger::model::Item, String>>",
                 ] {
-                    assert!(text.contains(&format!("await of {ty}")), "{text}");
+                    assert!(text.contains(&format!("Waiting on {ty}")), "{text}");
                 }
                 if format == "json" {
                     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -2197,8 +2186,7 @@ fn semantic_await_witness_types_match_type_queries() {
         let (prefix, declaration, item, value) = if !argument.is_empty() {
             fs::write(
                 f.0.join("src/model.wi"),
-                format!("module model; pub class Item {{}} pub class Box<T> {{ pub value: T; }}\n\
-                 pub async fn make() -> Box<{argument}> {{ return new Box<{argument}>({value}); }}\n"),
+                format!("module model; pub class Item {{}} pub class Box<T> {{ pub value: T; }}\npub fn make() -> Box<{argument}> {{ return new Box<{argument}>({value}); }}\n"),
             )
             .unwrap();
             (
@@ -2214,14 +2202,14 @@ fn semantic_await_witness_types_match_type_queries() {
         } else {
             (
                 "",
-                "class Item {} async fn make() -> Item { return new Item(); }",
+                "class Item {} fn make() -> Item { return new Item(); }",
                 "Item",
                 "spawn make()",
             )
         };
         fs::write(
             f.0.join("src/main.wi"),
-            format!("{prefix}\n{declaration}\nasync fn relay() -> {item} {{ let task = {value}; return await task; }}\nasync fn main() {{ let task = spawn relay(); let item = await task; }}\n"),
+            format!("{prefix}\n{declaration}\nfn relay() -> {item} {{ let task = {value}; return task.join(); }}\nfn main() {{ let task = spawn relay(); let item = task.join(); }}\n"),
         ).unwrap();
         for owner in ["main", "relay"] {
             let binding = format!("main::{owner}::task");
@@ -2246,10 +2234,7 @@ fn semantic_await_witness_types_match_type_queries() {
                 for internal in ["$pkg", "$local", "$mono$", "$Tuple", "$receiver"] {
                     assert!(!text.contains(internal), "{text}");
                 }
-                assert!(
-                    text.contains(&format!("await of {display} lowers")),
-                    "{text}"
-                );
+                assert!(text.contains(&format!("Waiting on {display}")), "{text}");
                 if format != "human" {
                     assert!(
                         text.contains(&format!(
@@ -2285,50 +2270,55 @@ fn await_block_bounds_explain_lowering_without_blaming_locks() {
         ("lock read", "RwLock"),
         ("lock write", "RwLock"),
     ] {
-        for (setup, wait) in [
-            ("", "await sleep(0);"),
-            ("", "await sleep(1);"),
-            ("", "await yield();"),
-            ("let timer = sleep(0);", "await timer;"),
+        for (setup, wait, operand) in [
+            ("", "sleep(0);", "void"),
+            ("", "sleep(1);", "void"),
+            ("", "yield();", "void"),
+            ("let timer = spawn sleep(0);", "timer.join();", "Task<()>"),
         ] {
             let f = Fixture::new();
-            fs::write(f.0.join("src/main.wi"), format!("async fn fees(m: {ty}<i64>) {{ {mode} m as value {{ }} }}\nasync fn transfer(m: {ty}<i64>) {{\n{setup}\n{wait}\n{mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ spawn transfer(m); }}\nfn main() {{}}\n")).unwrap();
+            fs::write(f.0.join("src/main.wi"), format!("fn fees(m: {ty}<i64>) {{ {mode} m as value {{ }} }}\nfn transfer(m: {ty}<i64>) {{\n{setup}\n{wait}\n{mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ spawn transfer(m); }}\nfn main() {{}}\n")).unwrap();
             for name in ["transfer", "relay"] {
                 let selector = format!("main::{name}");
                 let result = f.json(&["effects", &selector, "--explain"], 0);
                 let evidence = result["result"]["effect_evidence"].as_array().unwrap();
-                if setup.is_empty() {
-                    assert!(
-                        evidence
-                            .iter()
-                            .all(|e| e["effect"] != RuntimeEffects::MAY_BLOCK.bits()),
-                        "{result}"
-                    );
-                    assert_eq!(
-                        result["result"]["bounds"]["runtime"].as_u64().unwrap()
-                            & u64::from(
-                                RuntimeEffects::MAY_BLOCK.bits()
-                                    | RuntimeEffects::NO_PREEMPT_REGION.bits()
-                            ),
-                        0,
-                        "{result}"
-                    );
-                    continue;
-                }
-                let block = evidence
-                    .iter()
-                    .find(|e| e["effect"] == RuntimeEffects::MAY_BLOCK.bits())
-                    .unwrap();
-                assert_eq!(block["status"], "conservative-bound", "{result}");
-                assert_eq!(block["witness"]["cause"]["operation"], "await", "{result}");
-                assert_eq!(block["witness"]["cause"]["location"]["line"], 4, "{result}");
-                let reason = block["witness"]["reason"].as_str().unwrap();
                 assert!(
-                    reason.contains("Future<void>")
-                        && reason.contains("does not establish which path executes"),
+                    evidence
+                        .iter()
+                        .all(|e| e["effect"] != RuntimeEffects::MAY_BLOCK.bits()),
                     "{result}"
                 );
-                assert_eq!(block["witness"]["awaited_type"], "Future<void>", "{result}");
+                assert_eq!(
+                    result["result"]["bounds"]["runtime"].as_u64().unwrap()
+                        & u64::from(
+                            RuntimeEffects::MAY_BLOCK.bits()
+                                | RuntimeEffects::NO_PREEMPT_REGION.bits()
+                        ),
+                    0,
+                    "{result}"
+                );
+                let waited = evidence
+                    .iter()
+                    .find(|e| {
+                        e["effect"] == RuntimeEffects::MAY_SUSPEND.bits()
+                            && e["witness"]["cause"]["operation"] == "await"
+                            && e["witness"]["cause"]["location"]["line"] == 4
+                    })
+                    .unwrap();
+                assert_eq!(waited["status"], "conservative-bound", "{result}");
+                assert_eq!(waited["witness"]["awaited_type"], operand, "{result}");
+                assert_eq!(
+                    waited["task_relationship"]["kind"],
+                    if name == "relay" { "spawn" } else { "await" },
+                    "{result}"
+                );
+                let reason = waited["witness"]["reason"].as_str().unwrap();
+                assert!(
+                    reason.contains(operand)
+                        && reason.contains("parks")
+                        && reason.contains("no OS thread blocks"),
+                    "{result}"
+                );
                 let output = f.run(&["effects", &selector]);
                 assert!(output.status.success());
                 let text = String::from_utf8(output.stdout).unwrap();
@@ -2355,37 +2345,7 @@ fn async_task_await_parks_instead_of_blocking() {
     let f = Fixture::new();
     fs::write(
         f.0.join("src/main.wi"),
-        "import std::collections::Array;\n\
-         class Svc { pub async fn run(self) -> i64 { return 3; } pub async fn twice(self) -> i64 { let t = spawn n(); return 2 * await t; } }\n\
-         async fn n() -> i64 { return 1; }\n\
-         async fn u() { }\n\
-         async fn s() -> String { return \"x\"; }\n\
-         async fn b() -> bool { return true; }\n\
-         async fn a1() -> i64 { let t = spawn n(); return await t; }\n\
-         async fn a2() { let t = spawn u(); await t; }\n\
-         async fn a3() { let t: Task<()> = spawn u(); await t; }\n\
-         async fn a4() -> i64 { return await n(); }\n\
-         async fn a5() { let t = spawn n(); let r = await t.result(); }\n\
-         async fn a6() -> i64 { let h: JoinHandle<i64> = spawn n(); return await h; }\n\
-         async fn a7(t: Task<i64>) -> i64 { return await t; }\n\
-         async fn a8() -> i64 { let t = spawn n(); return 1 + await t; }\n\
-         async fn a9() -> i64 { let mut x = 0; for i in 0..3 { x = x + await n(); } return x; }\n\
-         async fn a10() -> String { return await s(); }\n\
-         async fn a11(c: Svc) -> i64 { return await c.run(); }\n\
-         async fn a12() -> i64 { let t = spawn n(); if (await t > 0) { return 1; } return 0; }\n\
-         async fn a13() -> i64 { let x = await n(); let y = await n(); return x + y; }\n\
-         async fn a14() { await a1(); }\n\
-         async fn a15() -> i64 { let mut x = 0; while (x < 3) { x = x + await n(); } return x; }\n\
-         async fn a16() -> i64 { let t = spawn n(); match 1 { 1 => { return await t; }, _ => { return 0; } } }\n\
-         async fn a17() -> bool { return await b(); }\n\
-         async fn a18() -> i64 { let ts: Array<Task<i64>> = [spawn n(), spawn n()]; return await ts[0]; }\n\
-         async fn a19() -> bool { let t = spawn b(); return true && await t; }\n\
-         async fn a20() -> i64 { let t = spawn n(); let r = await t.result(); return match r { Ok(v) => v, Err(_) => 0 }; }\n\
-         fn relay() { spawn a1(); }\n\
-         async fn printed() -> i64 { let t = spawn n(); println(\"x\"); return await t; }\n\
-         async fn future(f: Future<i64>) -> i64 { return await f; }\n\
-         async fn timer() { let t = sleep(0); await t; }\n\
-         fn main() {}\n",
+        "import std::collections::Array;\nclass Svc { pub fn run(self) -> i64 { return 3; } pub fn twice(self) -> i64 { let t = spawn n(); return 2 * t.join(); } }\nfn n() -> i64 { return 1; }\nfn u() { }\nfn s() -> String { return \"x\"; }\nfn b() -> bool { return true; }\nfn a1() -> i64 { let t = spawn n(); return t.join(); }\nfn a2() { let t = spawn u(); t.join(); }\nfn a3() { let t: Task<()> = spawn u(); t.join(); }\nfn a4() -> i64 { return (spawn n()).join(); }\nfn a5() { let t = spawn n(); let r = t.join_result(); }\nfn a6() -> i64 { let h: JoinHandle<i64> = spawn n(); return h.join(); }\nfn a7(t: Task<i64>) -> i64 { return t.join(); }\nfn a8() -> i64 { let t = spawn n(); return 1 + t.join(); }\nfn a9() -> i64 { let mut x = 0; for i in 0..3 { x = x + (spawn n()).join(); } return x; }\nfn a10() -> String { return (spawn s()).join(); }\nfn a11(c: Svc) -> i64 { return (spawn c.run()).join(); }\nfn a12() -> i64 { let t = spawn n(); if (t.join() > 0) { return 1; } return 0; }\nfn a13() -> i64 { let x = (spawn n()).join(); let y = (spawn n()).join(); return x + y; }\nfn a14() { a1(); }\nfn a15() -> i64 { let mut x = 0; while (x < 3) { x = x + (spawn n()).join(); } return x; }\nfn a16() -> i64 { let t = spawn n(); match 1 { 1 => { return t.join(); }, _ => { return 0; } } }\nfn a17() -> bool { return (spawn b()).join(); }\nfn a18() -> i64 { let ts: Array<Task<i64>> = [spawn n(), spawn n()]; return ts[0].join(); }\nfn a19() -> bool { let t = spawn b(); return true && t.join(); }\nfn a20() -> i64 { let t = spawn n(); let r = t.join_result(); return match r { Ok(v) => v, Err(_) => 0 }; }\nfn relay() { spawn a1(); }\nfn printed() -> i64 { let t = spawn n(); println(\"x\"); return t.join(); }\nfn task_parameter(f: Task<i64>) -> i64 { return f.join(); }\nfn timer() { sleep(0); }\nfn main() {}\n",
     )
     .unwrap();
     let check = f.run(&["check"]);
@@ -2408,7 +2368,7 @@ fn async_task_await_parks_instead_of_blocking() {
         ("a2", "Task<()>"),
         ("a3", "Task<()>"),
         ("a4", "Task<i64>"),
-        ("a5", "TaskResult<i64>"),
+        ("a5", "Task<i64>"),
         ("a6", "Task<i64>"),
         ("a7", "Task<i64>"),
         ("a8", "Task<i64>"),
@@ -2423,7 +2383,7 @@ fn async_task_await_parks_instead_of_blocking() {
         ("a17", "Task<bool>"),
         ("a18", "Task<i64>"),
         ("a19", "Task<bool>"),
-        ("a20", "TaskResult<i64>"),
+        ("a20", "Task<i64>"),
         ("Svc::twice", "Task<i64>"),
     ] {
         let selector = format!("main::{name}");
@@ -2442,7 +2402,7 @@ fn async_task_await_parks_instead_of_blocking() {
             assert_eq!(w["witness"]["awaited_type"], awaited, "{name}: {value}");
             let reason = w["witness"]["reason"].as_str().unwrap();
             assert!(
-                reason.contains(&format!("await of {awaited}"))
+                reason.contains(&format!("Waiting on {awaited}"))
                     && reason.contains("parks")
                     && reason.contains("no OS thread blocks"),
                 "{name}: {value}"
@@ -2484,22 +2444,36 @@ fn async_task_await_parks_instead_of_blocking() {
             .all(|w| w["effect"] != E::MAY_BLOCK.bits()),
         "{printed}"
     );
-    // Future<T> values lower to a blocking runtime call and stay conservative.
-    for (name, awaited) in [("future", "Future<i64>"), ("timer", "Future<void>")] {
+    // Both handle waits and timers park this task; neither is an OS-thread wait.
+    for (name, awaited) in [("task_parameter", "Task<i64>"), ("timer", "void")] {
         let value = f.json(&["effects", &format!("main::{name}"), "--explain"], 0);
-        let block = await_witnesses(&value)
-            .into_iter()
-            .find(|w| w["effect"] == E::MAY_BLOCK.bits())
-            .unwrap_or_else(|| panic!("{name}: {value}"));
-        assert_eq!(block["witness"]["awaited_type"], awaited, "{value}");
-        assert!(
-            block["witness"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("does not establish which path executes"),
-            "{value}"
-        );
+        let bits = value["result"]["bounds"]["runtime"].as_u64().unwrap();
+        assert_eq!(bits & u64::from(excluded), 0, "{value}");
+        assert_ne!(bits & u64::from(E::MAY_SUSPEND.bits()), 0, "{value}");
+        let waits = await_witnesses(&value);
+        assert!(!waits.is_empty(), "{value}");
+        for wait in waits {
+            assert_eq!(wait["witness"]["awaited_type"], awaited, "{value}");
+            let reason = wait["witness"]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("parks") && reason.contains("no OS thread blocks"),
+                "{value}"
+            );
+        }
     }
+    // Removed future-await surface is diagnosed, never silently treated as join.
+    fs::write(
+        f.0.join("src/main.wi"),
+        "fn invalid(f: Future<i64>) -> i64 { return f.join(); } fn main() {}",
+    )
+    .unwrap();
+    let rejected = f.run(&["check"]);
+    assert!(!rejected.status.success());
+    let diagnostics = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        diagnostics.contains("E0201") && diagnostics.contains("Future<i64>"),
+        "{diagnostics}"
+    );
 }
 
 #[test]
@@ -3482,10 +3456,16 @@ fn effect_precision_arithmetic_select_concat_and_allocation() {
             assert_ne!(bits & u64::from(E::MAY_SUSPEND.bits()), 0, "{value}");
         }
     }
-    for name in ["sync_select", "select_with_io"] {
+    for (name, blocks) in [("sync_select", false), ("select_with_io", true)] {
         let value = f.json(&["effects", &format!("main::{name}")], 0);
+        let bits = value["result"]["bounds"]["runtime"].as_u64().unwrap();
+        assert_eq!(
+            bits & u64::from(E::MAY_BLOCK.bits()) != 0,
+            blocks,
+            "{name}: {value}"
+        );
         assert_ne!(
-            value["result"]["bounds"]["runtime"].as_u64().unwrap() & u64::from(E::MAY_BLOCK.bits()),
+            bits & u64::from(E::MAY_SUSPEND.bits()),
             0,
             "{name}: {value}"
         );
@@ -3519,13 +3499,13 @@ fn effect_precision_select_callable_contexts() {
     fs::write(
         &path,
         r#"
-async fn enclosing() { || { select { sleep(0) => {} } }; }
-async fn recv_case(ch: Channel<i64>) { select { let v = ch.recv() => {} } }
-async fn send_case(ch: Channel<i64>) { select { ch.send(1) => {} } }
-async fn default_case() { select { default => {} } }
+fn enclosing() { || { select { sleep(0) => {} } }; }
+fn recv_case(ch: Channel<i64>) { select { let v = ch.recv() => {} } }
+fn send_case(ch: Channel<i64>) { select { ch.send(1) => {} } }
+fn default_case() { select { default => {} } }
 class Selector {
     pub fn wait(self) { select { sleep(0) => {} } }
-    pub async fn cooperative(self) { select { sleep(0) => {} } }
+    pub fn cooperative(self) { select { sleep(0) => {} } }
 }
 interface Waiting { fn wait(self) { select { sleep(0) => {} } } }
 fn main() {}
@@ -3559,7 +3539,7 @@ fn main() {}
             "{name}: {function:?}"
         );
     }
-    let sync: Vec<_> = snapshot
+    let waiting: Vec<_> = snapshot
         .functions
         .iter()
         .filter(|f| {
@@ -3569,7 +3549,7 @@ fn main() {}
         })
         .collect();
     assert_eq!(
-        sync.len(),
+        waiting.len(),
         3,
         "{:?}",
         snapshot
@@ -3578,9 +3558,14 @@ fn main() {}
             .map(|f| &f.name)
             .collect::<Vec<_>>()
     );
-    for function in sync {
-        assert_ne!(
+    for function in waiting {
+        assert_eq!(
             function.runtime_effects & E::MAY_BLOCK.bits(),
+            0,
+            "{function:?}"
+        );
+        assert_ne!(
+            function.runtime_effects & E::MAY_SUSPEND.bits(),
             0,
             "{function:?}"
         );
@@ -3675,17 +3660,17 @@ fn select_bindings_support_direct_queries_and_rename() {
     for (operation, ty, setup) in [
         ("ch.recv()", "i64", ""),
         ("ch.recv_opt()", "Option<i64>", ""),
-        ("await task", "i64", "let task = spawn answer();"),
+        ("task.join()", "i64", "let task = spawn answer();"),
     ] {
         for rename_selector in 0..3 {
             let f = Fixture::new();
             let source = format!(
-                "module engine;\nasync fn answer() -> i64 {{ return 7; }}\npub async fn search() {{\n    let ch = Channel<i64>::new();\n    {setup}\n    select {{\n        let resp = {operation} => {{ let first = resp; let second = resp; }}\n        default => {{}}\n    }}\n}}\n"
+                "module engine;\nfn answer() -> i64 {{ return 7; }}\npub fn search() {{\n    let ch = Channel<i64>::new();\n    {setup}\n    select {{\n        let resp = {operation} => {{ let first = resp; let second = resp; }}\n        default => {{}}\n    }}\n}}\n"
             );
             fs::write(f.0.join("src/engine.wi"), &source).unwrap();
             fs::write(
                 f.0.join("src/main.wi"),
-                "import engine;\nasync fn main() { await engine::search(); }\n",
+                "import engine;\nfn main() { engine::search(); }\n",
             )
             .unwrap();
             let line = source.lines().nth(6).unwrap();
@@ -3914,7 +3899,7 @@ fn explicit_panic_effects_locate_raise_and_payload_allocation() {
         f.0.join("src/main.wi"),
         r#"
 fn raise(message: String) { panic(message); }
-async fn async_raise(message: String) { panic(message); }
+fn async_raise(message: String) { panic(message); }
 fn relay(message: String) { raise(message); }
 fn literal_first(message: String) { let label = "cold"; panic(message); }
 fn main() {}
@@ -4178,7 +4163,29 @@ fn effect_witness_precision_literals_scheduler_and_unknown_origins() {
             0,
             "{value}"
         );
-        assert_ne!(bits & u64::from(E::MAY_SUSPEND.bits()), 0, "{value}");
+        assert_eq!(
+            bits & u64::from(E::MAY_SUSPEND.bits()) != 0,
+            name != "timer_relay",
+            "{value}"
+        );
+        if name == "timer_relay" {
+            let sites: Vec<_> = value["result"]["effect_evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|site| site["effect"] == E::MAY_SUSPEND.bits())
+                .collect();
+            assert_eq!(sites.len(), 1, "{value}");
+            assert_eq!(sites[0]["task_relationship"]["kind"], "spawn", "{value}");
+            assert_eq!(
+                sites[0]["task_relationship"]["location"]["line"], 14,
+                "{value}"
+            );
+            assert_eq!(
+                sites[0]["witness"]["cause"]["location"]["line"], 11,
+                "{value}"
+            );
+        }
     }
     // `increment` is the only checked arity-1 function value, so the indirect
     // call in `apply` is bounded rather than unknown.
@@ -4226,10 +4233,10 @@ fn effect_witness_precision_literals_scheduler_and_unknown_origins() {
 fn effect_witness_precision_shadowed_scheduler_names_are_task_awaits() {
     use willow_compiler::semantic::effects::RuntimeEffects as E;
     let f = Fixture::new();
-    // A user `sleep` is not the scheduler builtin: awaiting it awaits its Task.
+    // A user `sleep` is not the scheduler builtin: its explicit join waits for its Task.
     fs::write(
         f.0.join("src/main.wi"),
-        "async fn sleep(n: i64) {}\nasync fn custom() { await sleep(1); }\nasync fn main() {}\n",
+        "fn done() {}\nfn sleep(n: i64) -> Task<()> { return spawn done(); }\nfn custom() { let task = sleep(1); task.join(); }\nfn main() {}\n",
     )
     .unwrap();
     let value = f.json(&["effects", "main::custom", "--explain"], 0);
@@ -4243,6 +4250,126 @@ fn effect_witness_precision_shadowed_scheduler_names_are_task_awaits() {
         .find(|e| e["witness"]["cause"]["operation"] == "await")
         .unwrap();
     assert_eq!(suspend["witness"]["awaited_type"], "Task<()>", "{value}");
+    // The same spelling with an ordinary result cannot fabricate a wait site.
+    fs::write(
+        f.0.join("src/main.wi"),
+        "fn sleep(n: i64) {} fn yield() {} fn custom() { sleep(1); yield(); } fn main() {}\n",
+    )
+    .unwrap();
+    let ordinary = f.json(&["effects", "main::custom", "--explain"], 0);
+    assert_eq!(
+        ordinary["result"]["bounds"]["runtime"].as_u64().unwrap()
+            & u64::from(E::MAY_SUSPEND.bits()),
+        0,
+        "{ordinary}"
+    );
+    assert!(
+        ordinary["result"]["effect_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|site| site["witness"]["cause"]["operation"] != "await"),
+        "{ordinary}"
+    );
+    for source in [
+        "fn custom() { let sleep = |n: i64| {}; let yield = || {}; sleep(1); yield(); } fn main() { custom(); }\n",
+        "fn noop(n: i64) {} fn pause() {} fn custom(sleep: fn(i64) -> void, yield: fn() -> void) { sleep(1); yield(); } fn main() { custom(noop, pause); }\n",
+    ] {
+        fs::write(f.0.join("src/main.wi"), source).unwrap();
+        let shadowed = f.json(&["effects", "main::custom", "--explain"], 0);
+        assert_eq!(
+            shadowed["result"]["bounds"]["runtime"].as_u64().unwrap()
+                & u64::from(E::MAY_SUSPEND.union(E::MAY_BLOCK).bits()),
+            0,
+            "{source}\n{shadowed}"
+        );
+        for field in ["effect_evidence", "compiler_witnesses"] {
+            assert!(
+                shadowed["result"][field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|site| site["witness"]["cause"]["operation"] != "await"),
+                "{source}\n{shadowed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn builtin_wait_effect_evidence_separates_spawn_from_ordinary_calls() {
+    use willow_compiler::semantic::effects::RuntimeEffects as E;
+    let f = Fixture::new();
+    let source = "fn only_spawn() {\n    spawn sleep(1);\n}\nfn mixed() {\n    spawn sleep(1);\n    sleep(2);\n}\nfn argument() -> i64 { sleep(0); return 1; }\nfn spawned_argument() { spawn sleep(argument()); }\nfn main() {}\n";
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    for (name, suspends, child_line, local_line) in
+        [("only_spawn", false, 2, None), ("mixed", true, 5, Some(6))]
+    {
+        let value = f.json(
+            &["effects", &format!("main::{name}"), "--all", "--explain"],
+            0,
+        );
+        let runtime = value["result"]["bounds"]["runtime"].as_u64().unwrap();
+        assert_eq!(
+            runtime & u64::from(E::MAY_SUSPEND.bits()) != 0,
+            suspends,
+            "{value}"
+        );
+        let state = value["result"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|state| state["effect"] == E::MAY_SUSPEND.bits())
+            .unwrap();
+        assert_eq!(
+            state["state"],
+            if suspends { "may" } else { "none" },
+            "{value}"
+        );
+        let sites: Vec<_> = value["result"]["effect_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|site| {
+                site["effect"] == E::MAY_SUSPEND.bits()
+                    && site["witness"]["cause"]["operation"] == "await"
+            })
+            .collect();
+        let child: Vec<_> = sites
+            .iter()
+            .filter(|site| site["task_relationship"]["kind"] == "spawn")
+            .collect();
+        assert_eq!(child.len(), 1, "{value}");
+        assert_eq!(
+            child[0]["witness"]["cause"]["location"]["line"], child_line,
+            "{value}"
+        );
+        let local: Vec<_> = sites
+            .iter()
+            .filter(|site| site["task_relationship"]["kind"] != "spawn")
+            .collect();
+        assert_eq!(local.len(), usize::from(local_line.is_some()), "{value}");
+        if let Some(line) = local_line {
+            assert_eq!(
+                local[0]["witness"]["cause"]["location"]["line"], line,
+                "{value}"
+            );
+        }
+    }
+    let argument = f.json(&["effects", "main::spawned_argument", "--all"], 0);
+    let state = argument["result"]["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|state| state["effect"] == E::MAY_SUSPEND.bits())
+        .unwrap();
+    assert_eq!(state["state"], "may", "{argument}");
+    assert_ne!(
+        argument["result"]["bounds"]["runtime"].as_u64().unwrap()
+            & u64::from(E::MAY_SUSPEND.bits()),
+        0,
+        "{argument}"
+    );
 }
 
 #[test]
@@ -4897,14 +5024,14 @@ fn effect_await_reasons_use_checked_operand_types() {
     fs::write(
         f.0.join("src/main.wi"),
         r#"
-async fn value() -> i64 { return 1; }
-async fn task_wait(t: Task<i64>) -> i64 { return await t; }
-async fn future_wait() { let f = sleep(1); await f; }
-async fn main() {}
+fn value() -> i64 { return 1; }
+fn task_wait(t: Task<i64>) -> i64 { return t.join(); }
+fn timer_wait() { sleep(1); }
+fn main() {}
 "#,
     )
     .unwrap();
-    for (name, ty) in [("task_wait", "Task<i64>"), ("future_wait", "Future<void>")] {
+    for (name, ty) in [("task_wait", "Task<i64>"), ("timer_wait", "void")] {
         let v = f.json(&["effects", &format!("main::{name}"), "--explain"], 0);
         let evidence = v["result"]["effect_evidence"].as_array().unwrap();
         let waits: Vec<_> = evidence
@@ -5084,7 +5211,7 @@ fn channel_effect_types_async_and_nonchannel_controls() {
 fn boolean(ch: Channel<bool>) { ch.send(true); let v = ch.recv(); }
 fn floating(ch: Channel<f64>) { ch.send(1.0); let v = ch.recv(); }
 fn pointer(ch: Channel<String>, v: String) { ch.send(v); let x = ch.recv(); }
-async fn asynchronous(ch: Channel<i64>) { ch.send(1); let x = ch.recv_opt(); }
+fn asynchronous(ch: Channel<i64>) { ch.send(1); let x = ch.recv_opt(); }
 fn closed(ch: Channel<i64>) { ch.close(); }
 class Custom { pub fn recv(self) -> i64 { return 1; } }
 fn custom(c: Custom) -> i64 { return c.recv(); }
@@ -6040,7 +6167,7 @@ fn every_effect_evidence_line_has_a_status() {
     // allocation witness is listed on its own line.
     fs::write(
         f.0.join("src/main.wi"),
-        "module main;\nclass Box { pub n: i64; }\nfn make(k: i64) -> Box { return new Box(10 / k); }\nasync fn worker(out: Channel<Box>, k: i64) {\n    out.send(make(k));\n}\nfn main() { }\n",
+        "module main;\nclass Box { pub n: i64; }\nfn make(k: i64) -> Box { return new Box(10 / k); }\nfn worker(out: Channel<Box>, k: i64) {\n    out.send(make(k));\n}\nfn main() { }\n",
     )
     .unwrap();
     let output = f.run(&["effects", "main::worker"]);
@@ -6283,12 +6410,12 @@ fn sentinel_diagnostics_compound_uses() {
             "let x = arr == arr;",
             "let x = arr && true;",
             "let alias = arr; println(alias);",
-            "let x = await arr;",
+            "let x = arr.join();",
             "let x = arr(1);",
         ] {
             fs::write(
                 f.0.join("src/main.wi"),
-                format!("fn take(n: i64) {{}} async fn main() {{ let bad = absent; let arr = {compound}; {use_site} }}"),
+                format!("fn take(n: i64) {{}} fn main() {{ let bad = absent; let arr = {compound}; {use_site} }}"),
             )
             .unwrap();
             for format in ["human", "ndjson", "json"] {
@@ -6599,7 +6726,7 @@ fn sentinel_diagnostics_concurrency_arguments() {
             "r.or_else(poison);",
             "select { sleep(poison) => {} }",
             "select { ch.send(poison) => {} }",
-            "select { let x = await poison => { println(x); } }",
+            "select { let x = poison.join() => { println(x); } }",
             "select { let x = poison.recv() => { println(x); } }",
             "select { poison.send(1) => {} }",
             "atomic.store(poison);",
@@ -6607,7 +6734,7 @@ fn sentinel_diagnostics_concurrency_arguments() {
             "token.attach(poison);",
         ] {
             let source = format!(
-                "async fn main() {{ let bad = absent; let poison = {recovery}; let o = Option::Some(1); let r: Result<i64, String> = Ok(1); let ch = Channel<i64>::new(); let atomic = AtomicI64::new(0); let cell = BlockingCell<i64>::new(0); let token = CancellationToken::new(); {statement} }}"
+                "fn main() {{ let bad = absent; let poison = {recovery}; let o = Option::Some(1); let r: Result<i64, String> = Ok(1); let ch = Channel<i64>::new(); let atomic = AtomicI64::new(0); let cell = BlockingCell<i64>::new(0); let token = CancellationToken::new(); {statement} }}"
             );
             sentinel_assert_diagnostics(&f, &source, 1, "absent");
         }
@@ -6639,13 +6766,13 @@ fn sentinel_diagnostics_concurrency_independent_errors() {
             "missing",
         ),
         (
-            "fn main() { let bad = absent; select { let x = await bad => { println(x); } } }",
-            2,
-            "E0801",
+            "fn main() { let bad = absent; select { let x = bad.join() => { println(x); } } }",
+            1,
+            "absent",
         ),
         (
-            "fn main() { let bad = absent; select { let x = await bad => { println(missing); } } }",
-            3,
+            "fn main() { let bad = absent; select { let x = bad.join() => { println(missing); } } }",
+            2,
             "missing",
         ),
         (
@@ -6699,9 +6826,9 @@ fn sentinel_diagnostics_concurrency_independent_errors() {
             "timeout must",
         ),
         (
-            "async fn main() { select { let x = await 1 => {} } }",
+            "fn main() { select { let x = 1.join() => {} } }",
             1,
-            "cannot await",
+            "Task<T>",
         ),
     ] {
         sentinel_assert_diagnostics(&f, source, count, message);
@@ -6714,24 +6841,24 @@ fn sentinel_diagnostics_lock_targets() {
     for recovery in ["bad", "[bad]", "[[bad]]", "(1, bad)"] {
         for mode in ["lock", "lock read", "lock write"] {
             for (context, body, count, message) in [
-                ("async ", "let x = value + 1;", 1, "absent"),
-                ("async ", "let x = missing;", 2, "missing"),
-                ("", "let x = value + 1;", 2, "E2603"),
+                ("yield();", "let x = value + 1;", 1, "absent"),
+                ("yield();", "let x = missing;", 2, "missing"),
+                ("", "let x = value + 1;", 1, "absent"),
             ] {
                 let source = format!(
-                    "{context}fn main() {{ let bad = absent; let poison = {recovery}; {mode} poison as value {{ {body} }} }}"
+                    "fn main() {{ {context} let bad = absent; let poison = {recovery}; {mode} poison as value {{ {body} }} }}"
                 );
                 sentinel_assert_diagnostics(&f, &source, count, message);
             }
         }
     }
     for mode in ["lock", "lock read", "lock write"] {
-        let source = format!("async fn main() {{ let target = 1; {mode} target as value {{}} }}");
+        let source = format!("fn main() {{ let target = 1; {mode} target as value {{}} }}");
         sentinel_assert_diagnostics(&f, &source, 1, "E2602");
     }
     sentinel_assert_diagnostics(
         &f,
-        "async fn main() { lock absent as value { let x = value + 1; } }",
+        "fn main() { lock absent as value { let x = value + 1; } }",
         1,
         "absent",
     );
@@ -6790,7 +6917,7 @@ fn task_effect_evidence_keeps_local_sites_and_labels_task_boundaries() {
             } else {
                 "src/main.wi"
             };
-            let start = source.find(&format!("async fn {name}")).unwrap();
+            let start = source.find(&format!("fn {name}")).unwrap();
             let end = source[start..].find("\n}").unwrap() + start + 2;
             for fact in result["compiler_witnesses"].as_array().unwrap() {
                 let loc = &fact["witness"]["cause"]["location"];
@@ -6874,8 +7001,8 @@ fn task_effect_evidence_keeps_local_sites_and_labels_task_boundaries() {
 #[test]
 fn task_effect_evidence_imports_generics_methods_and_sync_relays() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/order.wi"), "module order;\npub async fn send(ch: Channel<i64>) { ch.send(1); ch.send(2); }\npub fn worker<T>(ch: Channel<i64>, tag: T) -> Task<()> { return spawn send(ch); }\npub class Worker { pub async fn run(self, ch: Channel<i64>) { ch.send(3); } }\n").unwrap();
-    fs::write(f.0.join("src/main.wi"), "import order;\nfn sync_send(ch: Channel<i64>) { ch.send(4); }\nasync fn nested(ch: Channel<i64>) { sync_send(ch); }\nfn relay(ch: Channel<i64>) { spawn nested(ch); }\nasync fn generic(ch: Channel<i64>) { let a = order::worker(ch, 1); let b = order::worker(ch, true); await a; await b; }\nasync fn method(w: order::Worker, ch: Channel<i64>) { await w.run(ch); }\nfn direct(ch: Channel<i64>) { sync_send(ch); }\nfn hop(ch: Channel<i64>) { direct(ch); }\nfn mixed(ch: Channel<i64>) { spawn nested(ch); hop(ch); }\nfn main() {}\n").unwrap();
+    fs::write(f.0.join("src/order.wi"), "module order;\npub fn send(ch: Channel<i64>) { ch.send(1); ch.send(2); }\npub fn worker<T>(ch: Channel<i64>, tag: T) -> Task<()> { return spawn send(ch); }\npub class Worker { pub fn run(self, ch: Channel<i64>) { ch.send(3); } }\n").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import order;\nfn sync_send(ch: Channel<i64>) { ch.send(4); }\nfn nested(ch: Channel<i64>) { sync_send(ch); }\nfn relay(ch: Channel<i64>) { spawn nested(ch); }\nfn generic(ch: Channel<i64>) { let a = order::worker(ch, 1); let b = order::worker(ch, true); a.join(); b.join(); }\nfn method(w: order::Worker, ch: Channel<i64>) { let task = spawn w.run(ch); task.join(); }\nfn direct(ch: Channel<i64>) { sync_send(ch); }\nfn hop(ch: Channel<i64>) { direct(ch); }\nfn mixed(ch: Channel<i64>) { spawn nested(ch); hop(ch); }\nfn main() {}\n").unwrap();
     for (name, expected, task) in [
         ("generic", 2, true),
         ("method", 1, true),
@@ -6928,84 +7055,97 @@ fn task_effect_evidence_imports_generics_methods_and_sync_relays() {
 }
 
 #[test]
-fn task_effect_dispatch_candidates_use_body_asyncness_and_call_location() {
+fn task_effect_dispatch_candidates_use_explicit_boundary_and_call_location() {
+    use willow_compiler::semantic::effects::RuntimeEffects as E;
     for interface in [false, true] {
         for inherited in [false, true] {
-            let f = Fixture::new();
-            let contract = if interface {
-                "interface Reading { fn read(self, ch: Channel<i64>) -> Task<()>; }"
-            } else {
-                "open class Reading { pub open fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }"
-            };
-            let sync = if interface {
-                "class SyncReader implements Reading { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }"
-            } else {
-                ""
-            };
-            let asynchronous = match (interface, inherited) {
-                (true, false) => {
-                    "class AsyncReader implements Reading { pub async fn read(self, ch: Channel<i64>) { ch.send(20); } }"
-                }
-                (true, true) => {
-                    "open class Parent { pub async fn read(self, ch: Channel<i64>) { ch.send(20); } }\nclass AsyncReader extends Parent implements Reading {}"
-                }
-                (false, false) => {
-                    "class AsyncReader extends Reading { pub override async fn read(self, ch: Channel<i64>) { ch.send(20); } }"
-                }
-                (false, true) => {
-                    "open class Parent extends Reading { pub override async fn read(self, ch: Channel<i64>) { ch.send(20); } }\nclass AsyncReader extends Parent {}"
-                }
-            };
-            let source = format!(
-                "async fn done() {{}}\n{contract}\n{sync}\n{asynchronous}\nfn invoke(r: Reading, ch: Channel<i64>) -> Task<()> {{ return r.read(ch); }}\nfn main() {{}}\n"
-            );
-            fs::write(f.0.join("src/main.wi"), &source).unwrap();
-            let line = |needle| {
-                source[..source.find(needle).unwrap()]
-                    .bytes()
-                    .filter(|&b| b == b'\n')
-                    .count()
-                    + 1
-            };
-            let value = f.json(&["effects", "invoke", "--explain"], 0);
-            let sites: Vec<_> = value["result"]["effect_evidence"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|fact| fact["witness"]["cause"]["operation"] == "channel-send")
-                .collect();
-            assert_eq!(
-                sites.len(),
-                2,
-                "interface={interface} inherited={inherited}: {value}"
-            );
-            for (needle, spawned) in [("ch.send(10)", false), ("ch.send(20)", true)] {
-                let site = sites
-                    .iter()
-                    .find(|site| site["witness"]["cause"]["location"]["line"] == line(needle))
-                    .unwrap();
+            for spawned in [false, true] {
+                let f = Fixture::new();
+                let contract = if interface {
+                    "interface Reading extends Sync { fn read(self, ch: Channel<i64>) -> void; }"
+                } else {
+                    "open class Reading { pub open fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }"
+                };
+                let sync = if interface {
+                    "class SyncReader implements Reading { pub fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }"
+                } else {
+                    ""
+                };
+                let asynchronous = match (interface, inherited) {
+                    (true, false) => {
+                        "class AsyncReader implements Reading { pub fn read(self, ch: Channel<i64>) { ch.send(20); } }"
+                    }
+                    (true, true) => {
+                        "open class Parent { pub fn read(self, ch: Channel<i64>) { ch.send(20); } }\nclass AsyncReader extends Parent implements Reading {}"
+                    }
+                    (false, false) => {
+                        "class AsyncReader extends Reading { pub override fn read(self, ch: Channel<i64>) { ch.send(20); } }"
+                    }
+                    (false, true) => {
+                        "open class Parent extends Reading { pub override fn read(self, ch: Channel<i64>) { ch.send(20); } }\nclass AsyncReader extends Parent {}"
+                    }
+                };
+                let boundary = if spawned { "spawn " } else { "" };
+                let result = if spawned { "Task<()>" } else { "void" };
+                let returning = if spawned { "return " } else { "" };
+                let source = format!(
+                    "fn done() {{}}\n{contract}\n{sync}\n{asynchronous}\nfn invoke(r: Reading, ch: Channel<i64>) -> {result} {{ {returning}{boundary}r.read(ch); }}\nfn main() {{}}\n"
+                );
+                fs::write(f.0.join("src/main.wi"), &source).unwrap();
+                let line = |needle| {
+                    source[..source.find(needle).unwrap()]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        + 1
+                };
+                let value = f.json(&["effects", "invoke", "--explain"], 0);
                 assert_eq!(
-                    site["task_relationship"]["kind"] == "spawn",
-                    spawned,
+                    value["result"]["bounds"]["runtime"].as_u64().unwrap()
+                        & u64::from(E::MAY_SUSPEND.bits())
+                        != 0,
+                    !spawned,
+                    "interface={interface} inherited={inherited} spawned={spawned}: {value}"
+                );
+                let sites: Vec<_> = value["result"]["effect_evidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|fact| fact["witness"]["cause"]["operation"] == "channel-send")
+                    .collect();
+                assert_eq!(
+                    sites.len(),
+                    2,
                     "interface={interface} inherited={inherited}: {value}"
                 );
-                if spawned {
+                for needle in ["ch.send(10)", "ch.send(20)"] {
+                    let site = sites
+                        .iter()
+                        .find(|site| site["witness"]["cause"]["location"]["line"] == line(needle))
+                        .unwrap();
                     assert_eq!(
-                        site["task_relationship"]["location"]["path"], "src/main.wi",
-                        "{value}"
+                        site["task_relationship"]["kind"] == "spawn",
+                        spawned,
+                        "interface={interface} inherited={inherited}: {value}"
                     );
-                    assert_eq!(
-                        site["task_relationship"]["location"]["line"],
-                        line("return r.read"),
-                        "{value}"
-                    );
-                    let start = site["task_relationship"]["location"]["start"]
-                        .as_u64()
-                        .unwrap() as usize;
-                    let end = site["task_relationship"]["location"]["end"]
-                        .as_u64()
-                        .unwrap() as usize;
-                    assert_eq!(&source[start..end], "read", "{value}");
+                    if spawned {
+                        assert_eq!(
+                            site["task_relationship"]["location"]["path"], "src/main.wi",
+                            "{value}"
+                        );
+                        assert_eq!(
+                            site["task_relationship"]["location"]["line"],
+                            line("r.read"),
+                            "{value}"
+                        );
+                        let start = site["task_relationship"]["location"]["start"]
+                            .as_u64()
+                            .unwrap() as usize;
+                        let end = site["task_relationship"]["location"]["end"]
+                            .as_u64()
+                            .unwrap() as usize;
+                        assert_eq!(&source[start..end], "spawn r.read", "{value}");
+                    }
                 }
             }
         }
@@ -7014,67 +7154,105 @@ fn task_effect_dispatch_candidates_use_body_asyncness_and_call_location() {
 
 #[test]
 fn task_effect_dispatch_imported_and_keyed_contracts_keep_call_site() {
+    use willow_compiler::semantic::effects::RuntimeEffects as E;
     for kind in ["interface", "generic", "virtual"] {
-        let f = Fixture::new();
-        let (contract, ty, sync, asynchronous, noise) = match kind {
-            "interface" => (
-                "pub interface Reading { fn read(self, ch: Channel<i64>) -> Task<()>; }",
-                "Reading",
-                "class SyncReader implements order::Reading { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }",
-                "class AsyncReader implements order::Reading { pub async fn read(self, ch: Channel<i64>) { ch.send(20); } }",
-                "",
+        for spawned_boundary in [false, true] {
+            let f = Fixture::new();
+            let (contract, ty, sync, asynchronous, noise) = match kind {
+                "interface" => (
+                    "pub interface Reading extends Sync { fn read(self, ch: Channel<i64>) -> void; }",
+                    "Reading",
+                    "class SyncReader implements order::Reading { pub fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }",
+                    "class AsyncReader implements order::Reading { pub fn read(self, ch: Channel<i64>) { ch.send(20); } }",
+                    "",
+                ),
+                "generic" => (
+                    "pub interface Reading<T> extends Sync { fn read(self, ch: Channel<i64>) -> void; }",
+                    "Reading<i64>",
+                    "class SyncReader implements order::Reading<i64> { pub fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }",
+                    "class AsyncReader implements order::Reading<i64> { pub fn read(self, ch: Channel<i64>) { ch.send(20); } }",
+                    "",
+                ),
+                _ => (
+                    "pub open class Reading { pub open fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }",
+                    "Reading",
+                    "",
+                    "class AsyncReader extends order::Reading { pub override fn read(self, ch: Channel<i64>) { ch.send(20); } }",
+                    "",
+                ),
+            };
+            let boundary = if spawned_boundary { "spawn " } else { "" };
+            let result = if spawned_boundary { "Task<()>" } else { "void" };
+            let returning = if spawned_boundary { "return " } else { "" };
+            let api = format!(
+                "module order;\n{contract}\npub fn invoke(r: {ty}, ch: Channel<i64>) -> {result} {{ {returning}{boundary}r.read(ch); }}\nfn done() {{}}\n"
+            );
+            fs::write(f.0.join("src/order.wi"), &api).unwrap();
+            fs::write(
+            f.0.join("src/main.wi"),
+            format!(
+                "import order;\nfn done() {{}}\n{sync}\n{asynchronous}\n{noise}\nfn main() {{}}\n"
             ),
-            "generic" => (
-                "pub interface Reading<T> { fn read(self, ch: Channel<i64>) -> Task<()>; }",
-                "Reading<i64>",
-                "class SyncReader implements order::Reading<i64> { pub fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }",
-                "class AsyncReader implements order::Reading<i64> { pub async fn read(self, ch: Channel<i64>) { ch.send(20); } }",
-                "",
-            ),
-            _ => (
-                "pub open class Reading { pub open fn read(self, ch: Channel<i64>) -> Task<()> { ch.send(10); return spawn done(); } }",
-                "Reading",
-                "",
-                "class AsyncReader extends order::Reading { pub override async fn read(self, ch: Channel<i64>) { ch.send(20); } }",
-                "",
-            ),
-        };
-        let api = format!(
-            "module order;\n{contract}\npub fn invoke(r: {ty}, ch: Channel<i64>) -> Task<()> {{ return r.read(ch); }}\nasync fn done() {{}}\n"
-        );
-        fs::write(f.0.join("src/order.wi"), &api).unwrap();
-        fs::write(f.0.join("src/main.wi"), format!("import order;\nasync fn done() {{}}\n{sync}\n{asynchronous}\n{noise}\nfn main() {{}}\n")).unwrap();
-        let value = f.json(&["effects", "order::invoke", "--explain"], 0);
-        let sites: Vec<_> = value["result"]["effect_evidence"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|fact| fact["witness"]["cause"]["operation"] == "channel-send")
-            .collect();
-        assert_eq!(sites.len(), 2, "{kind}: {value}");
-        let spawned: Vec<_> = sites
-            .iter()
-            .filter(|fact| fact["task_relationship"]["kind"] == "spawn")
-            .collect();
-        assert_eq!(spawned.len(), 1, "{kind}: {value}");
-        let fact = spawned[0];
-        assert_eq!(
-            fact["witness"]["cause"]["location"]["path"], "src/main.wi",
-            "{value}"
-        );
-        assert_eq!(fact["witness"]["cause"]["location"]["line"], 4, "{value}");
-        assert_eq!(
-            fact["task_relationship"]["location"]["path"], "src/order.wi",
-            "{value}"
-        );
-        assert_eq!(fact["task_relationship"]["location"]["line"], 3, "{value}");
-        let start = fact["task_relationship"]["location"]["start"]
-            .as_u64()
-            .unwrap() as usize;
-        let end = fact["task_relationship"]["location"]["end"]
-            .as_u64()
-            .unwrap() as usize;
-        assert_eq!(&api[start..end], "read", "{value}");
+        )
+        .unwrap();
+            let value = f.json(&["effects", "order::invoke", "--explain"], 0);
+            assert_eq!(
+                value["result"]["bounds"]["runtime"].as_u64().unwrap()
+                    & u64::from(E::MAY_SUSPEND.bits())
+                    != 0,
+                !spawned_boundary,
+                "{kind} spawned={spawned_boundary}: {value}"
+            );
+            let sites: Vec<_> = value["result"]["effect_evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|fact| fact["witness"]["cause"]["operation"] == "channel-send")
+                .collect();
+            assert_eq!(sites.len(), 2, "{kind}: {value}");
+            let spawned: Vec<_> = sites
+                .iter()
+                .filter(|fact| fact["task_relationship"]["kind"] == "spawn")
+                .collect();
+            assert_eq!(
+                spawned.len(),
+                if spawned_boundary { 2 } else { 0 },
+                "{kind}: {value}"
+            );
+            if !spawned_boundary {
+                assert!(
+                    sites.iter().all(|site| site["task_relationship"].is_null()),
+                    "{value}"
+                );
+                continue;
+            }
+            let fact = spawned
+                .iter()
+                .find(|fact| {
+                    fact["witness"]["cause"]["location"]["path"] == "src/main.wi"
+                        && fact["witness"]["cause"]["location"]["line"] == 4
+                })
+                .unwrap();
+            assert_eq!(
+                fact["witness"]["cause"]["location"]["path"], "src/main.wi",
+                "{value}"
+            );
+            assert_eq!(fact["witness"]["cause"]["location"]["line"], 4, "{value}");
+            assert_eq!(
+                fact["task_relationship"]["location"]["path"], "src/order.wi",
+                "{value}"
+            );
+            assert_eq!(fact["task_relationship"]["location"]["line"], 3, "{value}");
+            for fact in spawned {
+                let start = fact["task_relationship"]["location"]["start"]
+                    .as_u64()
+                    .unwrap() as usize;
+                let end = fact["task_relationship"]["location"]["end"]
+                    .as_u64()
+                    .unwrap() as usize;
+                assert_eq!(&api[start..end], "spawn r.read", "{value}");
+            }
+        }
     }
 }
 
@@ -7340,7 +7518,7 @@ fn open_self_call_effects_use_closed_dispatch_family() {
 #[test]
 fn open_self_call_effects_preserve_effectful_overrides() {
     for (body, bit) in [
-        ("select { sleep(0) => {} } return 2;", 2),
+        ("select { sleep(0) => {} } return 2;", 4),
         ("let values = [1, 2]; return 2;", 1),
         ("return 1 / 0;", 32),
     ] {
@@ -7683,7 +7861,7 @@ fn inherited_method_effects_preserve_waits_and_contract_rejection() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["effect"] == 2 && e["state"] == "may"),
+            .any(|e| e["effect"] == 4 && e["state"] == "may"),
         "{value}"
     );
     fs::write(
@@ -7708,12 +7886,12 @@ fn discarded_task_check_warns_for_direct_and_imported_calls() {
     let f = Fixture::new();
     fs::write(
         f.0.join("src/order.wi"),
-        "module order; async fn base() -> i64 { return 1; } pub fn work<T>(value: T) -> Task<i64> { return spawn base(); }",
+        "module order; fn base() -> i64 { return 1; } pub fn work<T>(value: T) -> Task<i64> { return spawn base(); }",
     )
     .unwrap();
     fs::write(
         f.0.join("src/main.wi"),
-        "import order; async fn main() { sleep(1); order::work(1); }",
+        "import order; fn timer() -> Task<void> { return spawn sleep(1); } fn main() { timer(); order::work(1); }",
     )
     .unwrap();
     for args in [vec!["check"], vec!["check", "src/main.wi"]] {
@@ -7721,13 +7899,13 @@ fn discarded_task_check_warns_for_direct_and_imported_calls() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}");
         assert_eq!(stderr.matches("warning[W0802]").count(), 2, "{stderr}");
-        assert!(stderr.contains("await ..."), "{stderr}");
+        assert!(stderr.contains("`.join()`"), "{stderr}");
         assert!(
             stderr.contains("check ok: no errors, 2 warnings"),
             "{stderr}"
         );
     }
-    fs::write(f.0.join("src/main.wi"), "import order; async fn main() { await sleep(1); let task = order::work(1); await task; let _ = order::work(1); }").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import order; fn main() { sleep(1); let task = order::work(1); task.join(); let _ = order::work(1); }").unwrap();
     let output = f.run(&["check"]);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stderr}");
@@ -7738,17 +7916,17 @@ fn discarded_task_check_warns_for_direct_and_imported_calls() {
 }
 
 #[test]
-fn async_declaration_type_preserves_callable_marker() {
+fn waiting_declaration_type_uses_the_ordinary_callable_signature() {
     let f = Fixture::new();
     fs::write(
         f.0.join("src/main.wi"),
-        "async fn serve(n: i64) { await sleep(n); }\nfn sync(n: i64) {}\nasync fn main() { await serve(1); }\n",
+        "fn serve(n: i64) { sleep(n); }\nfn sync(n: i64) {}\nfn main() { serve(1); }\n",
     )
     .unwrap();
     for (selector, expected) in [
-        ("serve", "async fn(i64) -> void"),
-        ("main.wi:1:10", "async fn(i64) -> void"),
-        ("main.wi:3:25", "async fn(i64) -> void"),
+        ("serve", "fn(i64) -> void"),
+        ("main.wi:1:4", "fn(i64) -> void"),
+        ("main.wi:3:13", "fn(i64) -> void"),
         ("sync", "fn(i64) -> void"),
     ] {
         for command in ["type", "symbol"] {
@@ -8016,8 +8194,8 @@ fn type_parameter_project_selectors_and_positions_share_identity() {
 #[test]
 fn dispatch_effects_imported_union_removes_unit_external_bounds() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/contract.wi"), "module contract; pub interface Worker extends Sync { fn work(self) -> Task<void>; }\npub fn invoke(w: Worker) -> Task<void> { return w.work(); }\n").unwrap();
-    fs::write(f.0.join("src/main.wi"), "import contract; class Pure implements contract::Worker { pub async fn work(self) {} } class Other implements contract::Worker { pub async fn work(self) {} } fn main() {}\n").unwrap();
+    fs::write(f.0.join("src/contract.wi"), "module contract; pub interface Worker extends Sync { fn work(self) -> void; }\npub fn invoke(w: Worker) -> void { w.work(); }\n").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import contract; class Pure implements contract::Worker { pub fn work(self) {} } class Other implements contract::Worker { pub fn work(self) {} } fn main() {}\n").unwrap();
     let value = f.json(&["effects", "contract::invoke", "--explain"], 0);
     assert!(
         value["result"]["effects"]
@@ -8071,47 +8249,47 @@ fn closed_dispatch_fixture(
 ) -> (Fixture, String, String) {
     let f = Fixture::new();
     let prefix = if imported { "api::" } else { "" };
-    let body = if suspends { "await sleep(0);" } else { "" };
+    let body = if suspends { "sleep(0);" } else { "" };
     let (contract, receiver, implementations) = match kind {
         "interface" => (
-            "pub interface Worker { fn work(self) -> Task<void>; }",
+            "pub interface Worker { fn work(self) -> void; }",
             "Worker",
             format!(
-                "class Pure implements {prefix}Worker {{ pub async fn work(self) {{}} }}\nclass Other implements {prefix}Worker {{ pub async fn work(self) {{ {body} }} }}"
+                "class Pure implements {prefix}Worker {{ pub fn work(self) {{}} }}\nclass Other implements {prefix}Worker {{ pub fn work(self) {{ {body} }} }}"
             ),
         ),
         "generic" => (
-            "pub interface Worker<T> { fn work(self) -> Task<void>; }",
+            "pub interface Worker<T> { fn work(self) -> void; }",
             "Worker<i64>",
             format!(
-                "class Pure implements {prefix}Worker<i64> {{ pub async fn work(self) {{}} }}\nclass Other implements {prefix}Worker<i64> {{ pub async fn work(self) {{ {body} }} }}\nclass Noise implements {prefix}Worker<bool> {{ pub async fn work(self) {{ await sleep(0); }} }}"
+                "class Pure implements {prefix}Worker<i64> {{ pub fn work(self) {{}} }}\nclass Other implements {prefix}Worker<i64> {{ pub fn work(self) {{ {body} }} }}\nclass Noise implements {prefix}Worker<bool> {{ pub fn work(self) {{ sleep(0); }} }}"
             ),
         ),
         "open" => (
-            "pub open class Worker { pub open fn work(self) -> Task<void> { return spawn done(); } }",
+            "pub open class Worker { pub open fn work(self) -> void {  } }",
             "Worker",
             format!(
-                "class Pure extends {prefix}Worker {{}}\nclass Other extends {prefix}Worker {{ pub override async fn work(self) {{ {body} }} }}"
+                "class Pure extends {prefix}Worker {{}}\nclass Other extends {prefix}Worker {{ pub override fn work(self) {{ {body} }} }}"
             ),
         ),
         "inherited" => (
-            "pub interface Worker { fn work(self) -> Task<void>; }",
+            "pub interface Worker { fn work(self) -> void; }",
             "Worker",
             format!(
-                "open class Parent {{ pub async fn work(self) {{ {body} }} }}\nclass Other extends Parent implements {prefix}Worker {{}}\nclass Pure implements {prefix}Worker {{ pub async fn work(self) {{}} }}"
+                "open class Parent {{ pub fn work(self) {{ {body} }} }}\nclass Other extends Parent implements {prefix}Worker {{}}\nclass Pure implements {prefix}Worker {{ pub fn work(self) {{}} }}"
             ),
         ),
         "default" => (
-            "pub interface Worker { fn work(self) -> Task<void> { return spawn done(); } }",
+            "pub interface Worker { fn work(self) -> void {  } }",
             "Worker",
             format!(
-                "class Pure implements {prefix}Worker {{}}\nclass Other implements {prefix}Worker {{ pub async fn work(self) {{ {body} }} }}"
+                "class Pure implements {prefix}Worker {{}}\nclass Other implements {prefix}Worker {{ pub fn work(self) {{ {body} }} }}"
             ),
         ),
         _ => unreachable!(),
     };
     let api = format!(
-        "{contract}\nasync fn done() {{}}\npub fn invoke(w: {receiver}) -> Task<void> {{ return w.work(); }}\npub fn relay(w: {receiver}) -> Task<void> {{ return invoke(w); }}\n"
+        "{contract}\nfn done() {{}}\npub fn invoke(w: {receiver}) -> void {{ w.work(); }}\npub fn relay(w: {receiver}) -> void {{ invoke(w); }}\n"
     );
     let selector = if imported {
         fs::write(f.0.join("src/api.wi"), format!("module api;\n{api}")).unwrap();
@@ -8190,12 +8368,30 @@ fn dispatch_effects_closed_unions_twenty_perspectives() {
                         serde_json::json!([value["result"]["selected"]["id"], id]),
                         "{value}"
                     );
-                    let location = &evidence["task_relationship"]["location"];
+                    let location = &evidence["witness"]["cause"]["location"];
                     let path = location["path"].as_str().unwrap();
                     let source = fs::read_to_string(f.0.join(path)).unwrap();
                     let start = location["start"].as_u64().unwrap() as usize;
                     let end = location["end"].as_u64().unwrap() as usize;
-                    assert_eq!(&source[start..end], "work", "{value}");
+                    assert!(source[start..end].starts_with("sleep"), "{value}");
+                    assert_ne!(evidence["task_relationship"]["kind"], "spawn", "{value}");
+                    let method = selector.replace("invoke", "Worker::work");
+                    let references = f.json(&["refs", &method, "--all"], 0);
+                    assert!(
+                        references["result"]["references"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|reference| {
+                                let location = &reference["location"];
+                                let path = location["path"].as_str().unwrap();
+                                let source = fs::read_to_string(f.0.join(path)).unwrap();
+                                let start = location["start"].as_u64().unwrap() as usize;
+                                let end = location["end"].as_u64().unwrap() as usize;
+                                reference["role"] == "call" && &source[start..end] == "work"
+                            }),
+                        "{references}"
+                    );
                     assert!(location["line"].is_number() && location["column"].is_number());
                 }
                 let impact = f.json(&["impact", &selector], 0);
@@ -8257,9 +8453,9 @@ fn dispatch_effects_keep_local_panics_and_unresolved_calls() {
 fn dispatch_effects_generic_imports_keep_distinct_interface_keys() {
     let f = Fixture::new();
     for (module, ty) in [("api", "i64"), ("alternate", "bool")] {
-        fs::write(f.0.join(format!("src/{module}.wi")), format!("module {module}; pub interface Worker<T> {{ fn work(self) -> Task<void>; }} pub fn invoke(w: Worker<{ty}>) -> Task<void> {{ return w.work(); }}\n")).unwrap();
+        fs::write(f.0.join(format!("src/{module}.wi")), format!("module {module}; pub interface Worker<T> {{ fn work(self) -> void; }} pub fn invoke(w: Worker<{ty}>) -> void {{ w.work(); }}\n")).unwrap();
     }
-    fs::write(f.0.join("src/main.wi"), "import api; import alternate; class Both implements api::Worker<i64>, alternate::Worker<bool> { pub async fn work(self) {} } class Wrong implements alternate::Worker<i64> { pub async fn work(self) { await sleep(0); } } class Other implements api::Worker<bool> { pub async fn work(self) { await sleep(0); } } fn main() {}\n").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import api; import alternate; class Both implements api::Worker<i64>, alternate::Worker<bool> { pub fn work(self) {} } class Wrong implements alternate::Worker<i64> { pub fn work(self) { sleep(0); } } class Other implements api::Worker<bool> { pub fn work(self) { sleep(0); } } fn main() {}\n").unwrap();
     for selector in ["api::invoke", "alternate::invoke"] {
         let value = f.json(&["effects", selector], 0);
         assert!(

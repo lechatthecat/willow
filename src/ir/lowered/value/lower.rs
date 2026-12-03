@@ -29,29 +29,25 @@ impl<'a> CallParameters<'a> {
 struct CallSignature<'a> {
     params: CallParameters<'a>,
     output: &'a Type,
-    is_async: bool,
 }
 
 impl CallSignature<'_> {
     fn returns(&self, ty: &Type) -> bool {
-        if self.is_async {
-            matches!(ty, Type::Generic(id, args) if *id == TypeId::local("Task")
-                && args.as_slice() == std::slice::from_ref(self.output))
-        } else {
-            self.output == ty
-        }
+        self.output == ty
     }
 }
 
 struct Callables<'s, 'r> {
     signatures: HashMap<FunctionId, CallSignature<'s>>,
     resolution: &'r LoweringDeclarations<'r>,
+    defer_named_calls: bool,
 }
 impl<'r> Callables<'_, 'r> {
     fn new(resolution: &'r LoweringDeclarations<'r>) -> Self {
         Self {
             resolution,
             signatures: HashMap::new(),
+            defer_named_calls: false,
         }
     }
 }
@@ -91,13 +87,8 @@ fn static_call<'a>(
         if !signature.declaration.is_static || signature.declaration.params.len() != args.len() {
             return false;
         }
-        let output_matches = if signature.declaration.is_async {
-            matches!(result, Type::Generic(id, args) if *id == TypeId::local("Task")
-                && args.as_slice() == std::slice::from_ref(signature.return_type().as_ref()))
-        } else {
-            signature.return_type().as_ref() == result
-        };
-        return output_matches && plan.method_parameters(&signature, args, callables.resolution);
+        return signature.return_type().as_ref() == result
+            && plan.method_parameters(&signature, args, callables.resolution);
     }
     if callables.resolution.classes.contains_key(class)
         || callables.resolution.enums.contains_key(class)
@@ -276,14 +267,10 @@ fn builtin_call(
         return args.is_empty();
     }
     if name == "sleep" {
-        return matches!(args, [arg] if arg.ty == Type::I64)
-            && (*result == Type::Void
-                || matches!(result, Type::Generic(name, payloads) if crate::semantic::builtin_types::resolve_name(name) == Some(Builtin::Future) && payloads == &[Type::Void]));
+        return matches!(args, [arg] if arg.ty == Type::I64) && *result == Type::Void;
     }
     if name == "yield" {
-        return args.is_empty()
-            && (*result == Type::Void
-                || matches!(result, Type::Generic(name, payloads) if crate::semantic::builtin_types::resolve_name(name) == Some(Builtin::Future) && payloads == &[Type::Void]));
+        return args.is_empty() && *result == Type::Void;
     }
     crate::semantic::intrinsics::builtin_call_runtime_name(name).is_some()
         && args.is_empty()
@@ -495,7 +482,6 @@ fn scalar<'e>(
     names: &HashMap<String, LirLocalId>,
     locals: &[LirLocal],
     callables: &'e Callables,
-    is_async: bool,
     plan: &mut ScalarPlan<'e>,
 ) -> bool {
     plan.snapshots = false;
@@ -514,10 +500,14 @@ fn scalar<'e>(
             enum_variant_supported(class, method, &node.ty, args, callables)
                 || static_call(class, method, args, &node.ty, callables, plan)
         }
-        HirExprKind::Await { inner, .. } => crate::semantic::builtin_types::unary_arg(&inner.ty, crate::semantic::builtin_types::BuiltinTypeId::Future) == Some(&node.ty)
-            || (crate::semantic::type_checker::types::awaitable_task_type(&inner.ty).is_some()
-                && crate::semantic::type_checker::types::await_output_type(&inner.ty).as_ref() == Some(&node.ty))
-            || (!is_async && node.ty == Type::Void && matches!(&inner.kind, HirExprKind::Call { callee, args, binding: HirCallBinding::Function } if (callee.is_free_named("sleep") || callee.is_free_named("yield")) && builtin_call(callee, args, &inner.ty, || false))),
+        HirExprKind::Spawn { call } => crate::semantic::builtin_types::unary_arg(&node.ty, crate::semantic::builtin_types::BuiltinTypeId::Task) == Some(&call.ty)
+            && match &call.kind {
+                HirExprKind::Call { callee, binding, .. } => binding.is_local() || callables.signatures.contains_key(callee),
+                HirExprKind::MethodCall { builtin, .. } => builtin.is_none(),
+                HirExprKind::StaticCall { class, method, .. } => super::super::static_signature(callables.resolution, class, method).is_some(),
+                HirExprKind::Invoke { .. } => true,
+                _ => false,
+            },
         HirExprKind::Array { .. } => matches!(node.ty, Type::Array(_)),
         HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. } | HirExprKind::Range { .. } => true,
         HirExprKind::Unary { .. } => matches!(node.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool),
@@ -527,7 +517,7 @@ fn scalar<'e>(
         HirExprKind::MethodCall { object, method, args, super_class, builtin } => {
             plan.snapshots = true;
             match builtin {
-                Some(id) => !(is_async && id.is_suspension_point()),
+                Some(_) => true,
                 None => instance_method(&object.ty, *super_class, method, args, callables, plan),
             }
         }
@@ -539,6 +529,10 @@ fn scalar<'e>(
                     && params.iter().zip(args).all(|(ty, arg)| argument_coercible(ty, arg, callables.resolution)))
         }
         HirExprKind::Call { callee, binding, args } => {
+            // The structural pass has no declaration table. A spelling such
+            // as `sleep` can name user code, so resolve calls only after all
+            // source headers have been indexed by lower_calls.
+            if callables.defer_named_calls { return false; }
             plan.snapshots = true;
             if binding.is_local() {
                 let Some(local) = plan.local_callee(*callee, names) else { return false };
@@ -663,14 +657,12 @@ fn emit(
     local
 }
 
-pub(in crate::ir::lowered) fn lower_blocks(
-    blocks: &mut [SourceBlock],
-    locals: &mut Vec<LirLocal>,
-    is_async: bool,
-) {
+pub(in crate::ir::lowered) fn lower_blocks(blocks: &mut [SourceBlock], locals: &mut Vec<LirLocal>) {
     let hir = Default::default();
     let resolution = LoweringDeclarations::new(&hir);
-    lower_blocks_with(blocks, locals, &Callables::new(&resolution), is_async);
+    let mut callables = Callables::new(&resolution);
+    callables.defer_named_calls = true;
+    lower_blocks_with(blocks, locals, &callables);
 }
 
 pub(in crate::ir::lowered) fn lower_calls<'r>(
@@ -688,14 +680,13 @@ pub(in crate::ir::lowered) fn lower_calls<'r>(
             CallSignature {
                 params: CallParameters::Source(&f.params),
                 output: &f.return_type,
-                is_async: f.is_async,
             },
         );
-        pending.push((&mut f.blocks, &mut f.locals, false));
+        pending.push((&mut f.blocks, &mut f.locals));
     }
     for lambda in lambdas {
         let f = &mut lambda.function;
-        pending.push((&mut f.blocks, &mut f.locals, false));
+        pending.push((&mut f.blocks, &mut f.locals));
     }
     for (name, sig) in &resolution.functions {
         let std::collections::hash_map::Entry::Vacant(slot) = callables.signatures.entry(*name)
@@ -713,64 +704,15 @@ pub(in crate::ir::lowered) fn lower_calls<'r>(
         slot.insert(CallSignature {
             params: CallParameters::Declaration(&sig.params),
             output: &sig.return_type,
-            is_async: sig.is_async,
         });
     }
-    let mut dispatch = super::super::dispatch::DispatchEffects::default();
-    while let Some((blocks, locals, is_async)) = pending.pop() {
-        lower_blocks_with(blocks, locals, &callables, is_async);
+    while let Some((blocks, locals)) = pending.pop() {
+        lower_blocks_with(blocks, locals, &callables);
         for block in blocks {
             for inst in &mut block.instrs {
-                if let SourceInst::Compute {
-                    value:
-                        LirRvalue::MethodCall {
-                            receiver_ty,
-                            method,
-                            is_async,
-                            super_class,
-                            result,
-                            ..
-                        },
-                    ..
-                } = inst
-                {
-                    let receiver = super_class.map(Type::Named);
-                    let receiver = receiver.as_ref().unwrap_or(receiver_ty);
-                    *is_async = super::super::method_is_async(resolution, receiver, method)
-                        || (super_class.is_none()
-                            && matches!(result, Type::Generic(name, _) if crate::semantic::builtin_types::resolve_name(name) == Some(crate::semantic::builtin_types::BuiltinTypeId::Task))
-                            && matches!(receiver, Type::Named(class) | Type::Generic(class, _)
-                            if dispatch.may_start_task(resolution, *class, method)));
-                }
-                if let SourceInst::Compute {
-                    value:
-                        LirRvalue::StaticCall {
-                            class,
-                            method,
-                            is_async,
-                            ..
-                        },
-                    ..
-                } = inst
-                {
-                    *is_async = resolution
-                        .modules
-                        .get(class)
-                        .and_then(|module| module.get(method))
-                        .map_or_else(
-                            || {
-                                super::super::method_is_async(
-                                    resolution,
-                                    &Type::Named(*class),
-                                    method,
-                                )
-                            },
-                            |signature| signature.is_async,
-                        );
-                }
                 if let SourceInst::Defer { body, .. } = inst {
                     let f = &mut body.function;
-                    pending.push((&mut f.blocks, &mut f.locals, false));
+                    pending.push((&mut f.blocks, &mut f.locals));
                 }
             }
         }
@@ -783,14 +725,13 @@ fn lower_store(
     locals: &mut Vec<LirLocal>,
     names: &HashMap<String, LirLocalId>,
     callables: &Callables,
-    is_async: bool,
 ) -> bool {
     let mut plan = ScalarPlan::default();
     // Each store operand carries its own snapshot policy into emission.
     let mut snapshots = [false; 3];
     let mut flags = snapshots.iter_mut();
     let mut valid_operand = |expr| {
-        let valid = scalar(expr, names, locals, callables, is_async, &mut plan);
+        let valid = scalar(expr, names, locals, callables, &mut plan);
         *flags.next().expect("a store has at most three operands") = plan.snapshots;
         valid
     };
@@ -819,7 +760,7 @@ fn lower_store(
         plan.snapshots = flags.next().expect("each store operand was validated");
         let value = if scalar::needs_lowering(expr) {
             LirOperand::Local(scalar::lower_validated(
-                expr, emitted, locals, names, callables, is_async, &mut plan,
+                expr, emitted, locals, names, callables, &mut plan,
             )?)
         } else {
             LirOperand::from_flat_expr(expr, |name| Some(names[name]))
@@ -920,7 +861,6 @@ fn lower_blocks_with(
     blocks: &mut [SourceBlock],
     locals: &mut Vec<LirLocal>,
     callables: &Callables,
-    is_async: bool,
 ) {
     let names = locals
         .iter()
@@ -929,7 +869,7 @@ fn lower_blocks_with(
     for block in blocks {
         let mut emitted = Vec::new();
         for mut inst in std::mem::take(&mut block.instrs) {
-            if lower_store(&inst, &mut emitted, locals, &names, callables, is_async) {
+            if lower_store(&inst, &mut emitted, locals, &names, callables) {
                 continue;
             }
             match &mut inst {
@@ -938,10 +878,10 @@ fn lower_blocks_with(
                     {
                         value.ty = ty.clone();
                     }
-                    lower(value, &mut emitted, locals, &names, callables, is_async)
+                    lower(value, &mut emitted, locals, &names, callables)
                 }
                 SourceInst::Assign { value, .. } | SourceInst::Expr(value) => {
-                    lower(value, &mut emitted, locals, &names, callables, is_async)
+                    lower(value, &mut emitted, locals, &names, callables)
                 }
                 ir_variants!(
                     SourceInst;
@@ -980,8 +920,11 @@ fn lower_blocks_with(
         }
         match &mut block.terminator {
             SourceTerminator::Branch { cond, .. } | SourceTerminator::Return(Some(cond)) => {
-                lower(cond, &mut emitted, locals, &names, callables, is_async);
-                if cond.ty == Type::Never {
+                lower(cond, &mut emitted, locals, &names, callables);
+                // Early lowering may defer a call until declaration signatures
+                // are installed. Only discard the operand after its effects
+                // were emitted and it became the resulting Never temporary.
+                if cond.ty == Type::Never && matches!(cond.kind, HirExprKind::Var(_)) {
                     block.terminator = SourceTerminator::Return(None);
                 }
             }
@@ -1008,7 +951,12 @@ mod tests {
             for depth in [0, 8, 32] {
                 let ty = (0..depth).fold(Type::I64, |ty, _| Type::Array(Box::new(ty)));
                 for source_headers in [false, true] {
-                    for is_async in [false, true] {
+                    for task_result in [false, true] {
+                        let output = if task_result {
+                            Builtin::Task.apply(vec![ty.clone()])
+                        } else {
+                            ty.clone()
+                        };
                         let mut hir = HirResolution::default();
                         let mut functions = Vec::new();
                         for i in 0..count {
@@ -1018,22 +966,21 @@ mod tests {
                                 HirSignature {
                                     params: vec![ty.clone()],
                                     param_modes: vec![],
-                                    return_type: ty.clone(),
-                                    is_async,
+                                    return_type: output.clone(),
                                     is_static: false,
                                 },
                             );
                             if source_headers {
                                 functions.push(SourceFunction {
+                                    parameter_clears: HashMap::new(),
                                     name,
-                                    is_async,
                                     params: vec![HirParam {
                                         name: "x".into(),
                                         ty: ty.clone(),
                                         by_reference: false,
                                         span: Span::dummy(),
                                     }],
-                                    return_type: ty.clone(),
+                                    return_type: output.clone(),
                                     locals: vec![],
                                     blocks: vec![],
                                     captures: vec![],
@@ -1046,7 +993,7 @@ mod tests {
                         let rebuilt = REBUILT_TYPE_NODES.get();
                         assert_eq!(rebuilt, 0);
                         println!(
-                            "functions={count} depth={depth} overlap={source_headers} async={is_async} setup_rebuilt={rebuilt}"
+                            "functions={count} depth={depth} overlap={source_headers} task_result={task_result} setup_rebuilt={rebuilt}"
                         );
                     }
                 }
@@ -1055,19 +1002,19 @@ mod tests {
     }
 
     #[test]
-    fn scalar_signatures_emit_winning_parameters_and_async_outputs() {
+    fn scalar_signatures_emit_winning_parameters_and_spawn_outputs() {
         use crate::ir::lowered::{lower_function, tests::checked_hir};
         let mut hir = checked_hir(
             "
             fn local_sync(x: i64) -> i64 {return x;}
-            async fn local_async(x: i64) -> i64 {return x;}
+            fn local_spawned(x: i64) -> i64 {return x;}
             fn imported_sync(x: i64) -> i64 {return x;}
-            async fn imported_async(x: i64) -> i64 {return x;}
-            fn probe() { local_sync(1); spawn local_async(2); imported_sync(3); spawn imported_async(4); }
+            fn imported_spawned(x: i64) -> i64 {return x;}
+            fn probe() { local_sync(1); spawn local_spawned(2); imported_sync(3); spawn imported_spawned(4); }
         ",
         );
-        // Give the shadowed declarations different types and async flags.
-        for name in ["local_sync", "local_async"] {
+        // Source headers must override the shadowed declarations for calls and spawn.
+        for name in ["local_sync", "local_spawned"] {
             let sig = hir
                 .resolution
                 .functions
@@ -1075,14 +1022,13 @@ mod tests {
                 .unwrap();
             sig.params = vec![Type::Bool];
             sig.return_type = Type::Bool;
-            sig.is_async = !sig.is_async;
         }
         let view = LoweringDeclarations::new(&hir.resolution);
         let mut functions: Vec<_> = hir
             .functions
             .iter()
             .filter(|f| {
-                !f.name.is_free_named("imported_sync") && !f.name.is_free_named("imported_async")
+                !f.name.is_free_named("imported_sync") && !f.name.is_free_named("imported_spawned")
             })
             .map(|f| lower_function(f, None, &view))
             .collect();
@@ -1099,7 +1045,7 @@ mod tests {
                 let SourceInst::Compute { value, .. } = inst else {
                     return None;
                 };
-                let (id, params, ty, is_async) = match value {
+                let (id, params, ty, spawned) = match value {
                     LirRvalue::DirectCall {
                         callee,
                         params,
@@ -1116,16 +1062,16 @@ mod tests {
                 };
                 assert_eq!(params.as_slice(), &[Type::I64]);
                 assert_eq!(*ty, Type::I64);
-                Some((id.to_string(), is_async))
+                Some((id.to_string(), spawned))
             })
             .collect();
         assert_eq!(
             calls,
             [
                 ("local_sync", false),
-                ("local_async", true),
+                ("local_spawned", true),
                 ("imported_sync", false),
-                ("imported_async", true)
+                ("imported_spawned", true)
             ]
             .map(|(name, a)| (name.to_owned(), a))
         );
@@ -1140,7 +1086,7 @@ mod tests {
     fn check_scheduler_builtin_results(callee: &str, args: &[HirExpr]) {
         for (result, expected) in [
             (Type::Void, true),
-            (Builtin::Future.apply(vec![Type::Void]), true),
+            (Builtin::Future.apply(vec![Type::Void]), false),
             (Type::Named(TypeId::local("Future")), false),
             (Builtin::Future.apply(vec![]), false),
             (Builtin::Future.apply(vec![Type::Void, Type::Void]), false),
@@ -1170,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_builtin_sleep_requires_exact_future_void_and_duration() {
+    fn scheduler_builtin_sleep_requires_void_and_duration() {
         let duration = HirExpr {
             kind: HirExprKind::Var("duration".into()),
             ty: Type::I64,
@@ -1192,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_builtin_yield_requires_exact_future_void_and_no_arguments() {
+    fn scheduler_builtin_yield_requires_void_and_no_arguments() {
         check_scheduler_builtin_results("yield", &[]);
         let argument = HirExpr {
             kind: HirExprKind::Var("argument".into()),

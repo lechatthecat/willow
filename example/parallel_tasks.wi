@@ -1,15 +1,7 @@
-// parallel_tasks.wi — concurrent async tasks with await.
-//
-// Calling an `async fn` creates a lightweight task on Willow's cooperative
-// scheduler (not an OS thread).  `await task` waits until that task completes
-// and returns its result.  Tasks are cheap, so creating many of them is fine.
-//
-// Creating multiple tasks and awaiting them all is the basic pattern for
-// concurrent computation in Willow.  Awaiting requires an async context, so
-// `main` is declared `async`.
+// Explicitly spawned tasks compute independently; join waits for each result.
+// Ordinary recursive calls remain in their current task. Native computation
+// uses a preemptible lent stack; recursion does not create another task.
 
-// A wrapper creates one task; recursive calls remain ordinary synchronous
-// calls on its preemptible task-owned stack. No task is spawned per recursion.
 fn fib(n: i64) -> i64 {
     if n <= 1 {
         return n;
@@ -17,32 +9,32 @@ fn fib(n: i64) -> i64 {
     return fib(n - 1) + fib(n - 2);
 }
 
-async fn fib_task(n: i64) -> i64 {
+fn fib_task(n: i64) -> i64 {
     return fib(n);
 }
 
-async fn double(x: i64) -> i64 {
+fn double(x: i64) -> i64 {
     return x * 2;
 }
 
-async fn is_positive(x: i64) -> bool {
+fn is_positive(x: i64) -> bool {
     return x > 0;
 }
 
-async fn main() {
-    // Create three independent tasks (an async call returns a Task).
+fn main() {
+    // Create three independent tasks (spawn returns a Task).
     let a = spawn fib_task(10);
     let b = spawn fib_task(12);
     let c = spawn fib_task(15);
 
-    // `await` waits for each task and returns its result.
-    println(await a);   // 55
-    println(await b);   // 144
-    println(await c);   // 610
+    // join waits for each task and returns its result.
+    println(a.join());   // 55
+    println(b.join());   // 144
+    println(c.join());   // 610
 
     // Non-i64 return types work too.
     let d = spawn double(21);
     let e = spawn is_positive(-5);
-    println(await d);   // 42
-    println(await e);   // false
+    println(d.join());   // 42
+    println(e.join());   // false
 }

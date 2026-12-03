@@ -11,8 +11,8 @@ fn test_dgwo5_plain_interface_arg_e2404() {
         r#"
 interface Animal { fn speak(self) -> String; }
 class Dog implements Animal { pub fn speak(self) -> String { return "woof"; } }
-async fn run(a: Animal) -> i64 { await sleep(1); return 0; }
-async fn main() { println(await spawn run(new Dog())); }
+fn run(a: Animal) -> i64 { sleep(1); return 0; }
+fn main() { println((spawn run(new Dog())).join()); }
 "#,
     );
     assert!(!ok);
@@ -27,8 +27,8 @@ fn test_dgwo5_send_only_interface_arg_e2405() {
         r#"
 interface Job extends Send { fn go(self) -> i64; }
 class J implements Job { pub fn go(self) -> i64 { return 1; } }
-async fn run(j: Job) -> i64 { await sleep(1); return j.go(); }
-async fn main() { println(await spawn run(new J())); }
+fn run(j: Job) -> i64 { sleep(1); return j.go(); }
+fn main() { println((spawn run(new J())).join()); }
 "#,
     );
     assert!(!ok);
@@ -42,8 +42,8 @@ fn test_dgwo5_sync_interface_arg_accepted() {
         r#"
 interface Job extends Sync { fn go(self) -> i64; }
 class J implements Job { pub fn go(self) -> i64 { return 9; } }
-async fn run(j: Job) -> i64 { await sleep(1); return j.go(); }
-async fn main() { println(await spawn run(new J())); }
+fn run(j: Job) -> i64 { sleep(1); return j.go(); }
+fn main() { println((spawn run(new J())).join()); }
 "#,
     );
     assert!(ok, "interface extends Sync should be accepted: {stderr}");
@@ -55,8 +55,8 @@ fn test_dgwo5_interface_arg_rejected_by_default() {
         r#"
 interface Animal { fn speak(self) -> i64; }
 class Dog implements Animal { pub fn speak(self) -> i64 { return 7; } }
-async fn run(a: Animal) -> i64 { await sleep(1); return a.speak(); }
-async fn main() { println(await spawn run(new Dog())); }
+fn run(a: Animal) -> i64 { sleep(1); return a.speak(); }
+fn main() { println((spawn run(new Dog())).join()); }
 "#,
         &[],
     );

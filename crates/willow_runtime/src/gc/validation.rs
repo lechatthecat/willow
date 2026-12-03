@@ -116,7 +116,7 @@ pub(super) fn verify_remembered_set(
             Ok(())
         }
         if trace.is_none()
-            && metadata.type_id != willow_abi::GC_BITMAP_TYPE_ID
+            && !willow_abi::is_bitmap_type(metadata.type_id)
             && inline_mask.is_power_of_two()
         {
             return verify_slot(

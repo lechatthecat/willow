@@ -30,7 +30,7 @@ fn audit(ch: Channel<i64>) {
     let v = ch.recv();
 }
 
-async fn main() {
+fn main() {
     let balance = Mutex::new(100);
     let ch = Channel<i64>::new();
     lock balance as mut value {
@@ -65,7 +65,7 @@ check again.
 | [`@effects(...)`](#effect-contracts-declare-the-property-on-any-function) | A function has none of the declared effects, including through its calls. Unknown effects are rejected. | Native declarations are trusted. `no_alloc` covers Willow allocation, not native allocation. |
 
 These rules don't exclude every deadlock or data race: tasks can still wait
-forever on channels or `await` outside a lock. See [current limits](#current-boundaries).
+forever on channels or task joins outside a lock. See [current limits](#current-boundaries).
 
 <a id="e2607-a-bug-finder-for-some-permanent-waits"></a>
 
@@ -73,9 +73,9 @@ forever on channels or `await` outside a lock. See [current limits](#current-bou
 straight-line code. It is a bug finder: a program without E2607 can still hang.
 See the [supported and unsupported cases](src/semantic/permanent_wait/tests.rs).
 
-At run time, when an unfinished `async main` and all of its tasks are stuck on
-channels or `await`, the program prints a wait witness and exits with status 1.
-See [deadlock detection](#runtime-channelawait-deadlock-detection).
+At run time, when an unfinished `main` and all of its tasks are stuck on
+channels or task joins, the program prints a wait witness and exits with status 1.
+See [deadlock detection](#runtime-channeljoin-deadlock-detection).
 
 ### Compiler-owned semantic evidence
 
@@ -179,15 +179,15 @@ See [installation and toolchain requirements](RELEASE_README.md).
 ## A taste of Willow
 
 ```willow
-async fn deposit(balance: Mutex<i64>, amount: i64) {
+fn deposit(balance: Mutex<i64>, amount: i64) {
     lock balance as mut value {
         value = value + amount;
     }
 }
 
-async fn main() {
+fn main() {
     let balance = Mutex::new(100);
-    await deposit(balance, 5);
+    deposit(balance, 5);
     lock balance as value { println(value); } // 105
 }
 ```
@@ -241,32 +241,35 @@ their source spelling, so parsing and writing `2` yields `2`. See the
 
 ### Tasks
 
-`await f(args)` runs an async function inside the current task and waits
-for its result. It does not start a new task, and arguments are only borrowed
-for the call, so a non-`Sync` object can be passed and used again afterwards.
-`spawn f(args)` starts a separate task and gives a `Task<T>`; only `spawn`
-checks `Sync` and task loans. `await join(a, b, ...)` waits for several tasks
-and returns their results as a tuple. Any other async call, such as
-`let t = f(args);`, is error E0814; its fix inserts `spawn `. `spawn` before
-a call of a non-async function is error E0815.
+An ordinary call `f(args)` runs in the current task and returns its result.
+It can wait without a special function declaration or call-site keyword.
+`spawn f(args)` evaluates the callable, receiver and arguments once, in order,
+then starts a separate task and returns `Task<T>`. Task capture and loan checks
+apply at that boundary.
 
 ```willow
-async fn square(x: i64) -> i64 { x * x }
+fn square(x: i64) -> i64 { x * x }
 
-async fn main() {
+fn main() {
     let a = spawn square(3); // runs alongside main
-    let b = await square(4); // waits here
+    let b = square(4);       // returns in this task
     spawn square(5);         // detached on purpose
-    println(await a + b);    // 25
-    let (c, d) = await join(spawn square(6), spawn square(7));
+    println(a.join() + b);   // 25
+    let (c, d) = join(spawn square(6), spawn square(7));
     println(c + d);          // 85
 }
 ```
 
+`t.join()` waits for one task; `join(a, b, ...)` evaluates all task operands
+before waiting and returns their results in order. `t.join_result()` reports
+cancellation as a result. Join and channel operations can also be selected with
+`select`. `async fn`, call-site `async` and `await` are rejected with migration
+diagnostics; there is no compatibility mode.
+
 The statement `spawn f(args);` detaches the task without a warning. A spawned
 task bound to a local that is never read is warning W0803. See the
-[spawn and await example](example/spawn_await.wi) and the
-[same-task await example](example/same_task_await.wi).
+[task example](example/spawn_await.wi) and the
+[same-task call example](example/same_task_await.wi).
 
 ## Integer overflow checks
 
@@ -289,13 +292,15 @@ with the source location and runs `defer`. `wrapping_*` and `checked_*`
 methods, division, remainder and array bounds keep their own behavior. See the
 [example](example/integer_overflow.wi).
 
-## Runtime channel/await deadlock detection
+<a id="runtime-channelawait-deadlock-detection"></a>
 
-When an unfinished `async main` and all of its tasks are suspended on channel
-operations, `await` or `select`, and nothing else can wake them (no runnable
+## Runtime channel/join deadlock detection
+
+When an unfinished `main` and all of its tasks are suspended on channel
+operations, task joins or `select`, and nothing else can wake them (no runnable
 task, timer, I/O waiter or blocking operation), the runtime prints
 `runtime deadlock` with a wait witness and exits with status 1. This covers
-empty receives, full bounded sends, channel cycles and await chains.
+empty receives, full bounded sends, channel cycles and join chains.
 
 ```text
 runtime deadlock: task 1 (main) blocked on await; no runnable task or wake source remains
@@ -306,7 +311,7 @@ witness (registered waits; select entries are alternatives):
     RecvWait -> channel 0x1234
 ```
 
-The witness starts at main and follows await targets, listing task IDs, names,
+The witness starts at main and follows join targets, listing task IDs, names,
 spawn sites and channel waits. IDs, names and addresses vary between runs.
 Channel identifiers are opaque; a registration doesn't name a sender, and
 `select` entries are alternatives. Output is capped at 64 tasks and 256
@@ -324,8 +329,7 @@ Not detected:
   registration or blocking call outstanding.
 - An external peer never answers, a system call never returns, native code
   breaks its declared effects, or the program livelocks.
-- Synchronous `main`, nested synchronous scheduler drives and native blocking
-  paths.
+- Nested native scheduler drives and native blocking paths.
 - Detached tasks still blocked after main returns.
 
 See the [scheduler](crates/willow_runtime/src/scheduler.rs),
@@ -361,7 +365,7 @@ worker keeps running other tasks while one waits. Inside `no_wait`,
 [execution policy](protocol/ai_toolchain/RUST_BRIDGE.md#synchronous-foreign-execution-paths).
 
 - <a id="boundary-types"></a>**Boundary types:** scalars, strings, supported arrays, records, opaque handles, and Option/Result built from them. Classes, closures and raw pointers can't cross. See the [record mapping](example/rust_record_bridge/README.md), [interface extraction](src/rust_module.rs) and [type mapping](src/rust_bridge_ir.rs).
-- <a id="async-calls-willow-task-awaits-rust-future"></a>**Async:** Willow can await a Rust `Future` that is `Send + 'static` and owns its inputs. Rust can't call back into Willow. See the [async example](example/rust_async_pull) and [interop directions](protocol/ai_toolchain/RUST_BRIDGE.md#remaining-interop-directions).
+- <a id="async-calls-willow-task-awaits-rust-future"></a>**Rust futures:** Willow can wait for a Rust `Future` that is `Send + 'static` and owns its inputs. Rust can't call back into Willow. See the [async example](example/rust_async_pull) and [interop directions](protocol/ai_toolchain/RUST_BRIDGE.md#remaining-interop-directions).
 - <a id="where-the-guarantees-stop"></a>**Assumptions:** `#[willow::assume(no_block)]` and `no_io` are the developer's claims about Rust code, including its conversions and destructors. Each needs a current review fingerprint. See [bounded calls](protocol/ai_toolchain/RUST_BRIDGE.md#bounded-synchronous-calls-from-tasks) and [reviewed assumptions](protocol/ai_toolchain/RUST_BRIDGE.md#reviewed-effect-assumptions).
 
 ### Concurrency
@@ -373,22 +377,22 @@ and lock-order rules, with executable models and differential tests.
 
 **Captures and transfers (E2402/E2408).** `Send` and `Sync` are inferred from a
 type's structure. Mutable arrays and maps aren't `Sync`. A fresh local value
-with `Send` contents can be lent to one task until that task is awaited
+with `Send` contents can be lent to one task until that task is joined
 unconditionally in the same block. Values that loop or escape follow stricter rules. Tasks can't reach
 non-`Sync` statics, even through helpers. See [loans](example/owned_task_loans.wi),
 [ownership transfer](example/ownership_transfer.wi),
 [capture tests](tests/integration/concurrency/capture_checking.rs) and
 [static sharing](src/semantic/type_checker/static_sharing.rs).
 
-**Shared mutable objects.** `spawn f(args)` starts a task, and `await f(args)`
-runs the call in the current task and waits for it. A mutable object can't be shared with another task through
+**Shared mutable objects.** `spawn f(args)` starts a task. An ordinary `f(args)`
+runs the call in the current task and returns its result. A mutable object can't be shared with another task through
 arguments, closures, channels or fields while unprotected access to it remains.
 The diagnostic names the boundary or alias involved.
 
 To share mutable state, use `Mutex<T>`, `RwLock<T>` or atomics, or share frozen
 data. Sending a non-`Sync` object through a channel transfers it: the sender
 and its aliases can't use it afterwards. A fresh local object can be lent to one
-task and used again after that task is awaited unconditionally in the block
+task and used again after that task is joined unconditionally in the block
 that lent it. See the
 [shared-object example](example/shared_object_safety.wi).
 
@@ -408,7 +412,7 @@ channel panics before its body runs. See the
 <a id="e2604-a-lock-body-never-waits"></a>
 <a id="how-the-effect-analysis-follows-calls"></a>
 
-**Lock bodies (E2604).** `await`, `select`, channel waits, blocking cells and
+**Lock bodies (E2604).** Task joins, `select`, channel waits, blocking cells and
 synchronous file APIs are rejected inside a lock body, including through
 helpers, dynamic dispatch and imports. Console output and reviewed nonblocking
 Rust calls are allowed. See [effect propagation](src/compiler_db/effects.rs),

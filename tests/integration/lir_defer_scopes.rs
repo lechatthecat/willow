@@ -504,16 +504,7 @@ fn main() {{
 //     cannot quietly reroute the cooperative path.
 #[test]
 fn lir_defer_scopes_21_async_keeps_the_cooperative_path() {
-    let source = "async fn work(n: i64) -> i64 {
-    defer println(\"leave work\");
-    if n > 0 { return n * 2; }
-    return 0;
-}
-async fn main() {
-    defer println(\"leave main\");
-    println(await work(3));
-}
-";
+    let source = "fn work(n: i64) -> i64 {\n    defer println(\"leave work\");\n    if n > 0 { return n * 2; }\n    return 0;\n}\nfn main() {\n    defer println(\"leave main\");\n    println(work(3));\n}\n";
     assert_defers(source, "leave work\n6\nleave main\n");
     assert_walker_compiled(source, &["work", "main"]);
 }

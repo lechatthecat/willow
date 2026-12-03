@@ -27,16 +27,6 @@ impl TypeChecker {
                         } else {
                             elem
                         };
-                        // Include the received binding in the task's Send check,
-                        // independently of other bindings at the same source span.
-                        if self.local.current_async_context {
-                            self.record_async_local(
-                                elem.clone(),
-                                binding,
-                                case.span,
-                                super::async_retention::Key::binding(binding),
-                            );
-                        }
                         self.define_var(
                             binding.clone(),
                             VarInfo {
@@ -70,18 +60,28 @@ impl TypeChecker {
                         .with_label(Label::primary(value.span(), "wrong value type"));
                         self.push(self.with_callable_kind_help(diagnostic, &elem, &v_ty));
                     }
-                    // A bounded send can suspend while holding the value,
-                    // so its type participates in the task's Send check.
-                    if self.local.current_async_context && *elem != Type::Void {
-                        self.record_async_local(
-                            elem.into_owned(),
-                            "select send value",
-                            value.span(),
-                            super::async_retention::Key::Value(value.id()),
-                        );
-                    }
                 }
                 SelectCaseKind::Timeout { millis } => {
+                    // The parser recognizes the readiness spelling; resolution
+                    // must still identify the builtin rather than a shadowing value.
+                    let builtin = self.symbols.lookup_var("sleep").is_none()
+                        && self.symbols.lookup_func("sleep").is_some_and(|info| {
+                            info.declaration_span == crate::diagnostics::Span::dummy()
+                                && info.module_path.is_none()
+                        });
+                    if !builtin {
+                        self.push(
+                            Diagnostic::new(
+                                Severity::Error,
+                                ErrorCode::E0103,
+                                "select timeout requires the builtin `sleep` operation",
+                            )
+                            .with_label(Label::primary(
+                                case.span,
+                                "`sleep` resolves to a user callable",
+                            )),
+                        );
+                    }
                     let ms_ty = self.check_expr(millis);
                     if ms_ty != Type::I64 && !Self::contains_error_type(&ms_ty) {
                         self.push(
@@ -97,65 +97,43 @@ impl TypeChecker {
                         );
                     }
                 }
-                SelectCaseKind::Join { binding, task } => {
-                    // A task case IS an `await`, so it obeys the same rule as
-                    // one written outside a select: waiting on a task is only
-                    // possible in an async fn. Channel and
-                    // `sleep` cases stay legal in a sync select.
-                    if !self.local.current_async_context {
-                        self.push(
-                            Diagnostic::new(
-                                Severity::Error,
-                                ErrorCode::E0801,
-                                "`await` can only be used inside an async function",
-                            )
-                            .with_label(Label::primary(
-                                case.span,
-                                "`await` used in a non-async function",
-                            ))
-                            .with_help("make the enclosing function `async`"),
-                        );
-                    }
-                    let outer_join = self.local.select_join_operand.replace(task.id());
+                SelectCaseKind::Join {
+                    binding,
+                    task,
+                    cancel_aware,
+                } => {
+                    // `t.join()` / `t.join_result()` in a case is a readiness
+                    // operation on a task handle, never a user method call.
                     let task_ty = self.check_expr(task);
-                    self.local.select_join_operand = outer_join;
-                    // Cancellation-awareness follows the awaited TYPE, not the
-                    // syntax. An inline `t.result()`, a held `TaskResult<T>`,
-                    // and a user-defined `result()` returning `Task<T>` are
-                    // therefore classified consistently.
-                    let (output_ty, cancel_aware) = match awaitable_task_type(&task_ty) {
-                        Some(shape) => shape,
-                        None if Self::contains_error_type(&task_ty) => (Self::error_type(), false),
-                        None => {
-                            self.push(
-                                Diagnostic::new(
-                                    Severity::Error,
-                                    ErrorCode::E0805,
-                                    format!(
-                                        "cannot await `{}` in a select case",
-                                        self.diagnostic_type_name(&task_ty)
+                    let output_ty =
+                        match crate::semantic::type_checker::types::join_handle_result_type(
+                            &task_ty,
+                        ) {
+                            Some(ty) => ty,
+                            None if Self::contains_error_type(&task_ty) => Self::error_type(),
+                            None => {
+                                self.push(
+                                    Diagnostic::new(
+                                        Severity::Error,
+                                        ErrorCode::E0805,
+                                        format!(
+                                            "a `select` join case needs a task, found `{}`",
+                                            self.diagnostic_type_name(&task_ty)
+                                        ),
+                                    )
+                                    .with_label(
+                                        Label::primary(task.span(), "expected a `Task<T>`"),
                                     ),
-                                )
-                                .with_label(Label::primary(task.span(), "expected a task")),
-                            );
-                            (Type::I64, false)
-                        }
-                    };
-                    let result_ty = if cancel_aware {
+                                );
+                                Self::error_type()
+                            }
+                        };
+                    let result_ty = if *cancel_aware {
                         B::Result.apply(vec![output_ty, Type::Named("Cancelled".to_string())])
                     } else {
                         output_ty
                     };
                     if binding != "_" {
-                        // Include the join binding just like a received binding.
-                        if self.local.current_async_context {
-                            self.record_async_local(
-                                result_ty.clone(),
-                                binding,
-                                case.span,
-                                super::async_retention::Key::binding(binding),
-                            );
-                        }
                         self.define_var(
                             binding.clone(),
                             VarInfo {
@@ -269,7 +247,63 @@ impl TypeChecker {
                             TransformResult::ResultErr => {
                                 B::Result.apply(vec![inner.clone(), output])
                             }
-                            TransformResult::Direct => output,
+                            TransformResult::Direct => {
+                                if output == Type::Never {
+                                    return match (builtin.id, method) {
+                                        (B::Result, AdtMethod::AndThen) => {
+                                            B::Result.apply(vec![Type::Void, error.clone()])
+                                        }
+                                        (B::Result, AdtMethod::OrElse) => {
+                                            B::Result.apply(vec![inner.clone(), Type::Void])
+                                        }
+                                        (B::Option, AdtMethod::AndThen) => {
+                                            B::Option.apply(vec![Type::Void])
+                                        }
+                                        _ => obj_ty.clone(),
+                                    };
+                                }
+                                if Self::contains_error_type(&output) {
+                                    return Self::error_type();
+                                }
+                                let Some(returned) = builtin_types::resolve(&output)
+                                    .filter(|returned| returned.id == builtin.id)
+                                else {
+                                    self.push(
+                                        Diagnostic::new(
+                                            Severity::Error,
+                                            ErrorCode::E0201,
+                                            format!("`{owner}::{spelling}` callback must return `{owner}`, found `{}`", self.diagnostic_type_name(&output)),
+                                        ).with_label(Label::primary(call.args[0].expr.span(), "incompatible callback result")),
+                                    );
+                                    return obj_ty.clone();
+                                };
+                                let mut payloads = returned.args.to_vec();
+                                // The arm that bypasses the callback retains its
+                                // payload type. A void inference placeholder on
+                                // either side contributes no concrete type.
+                                let retained = match (builtin.id, method) {
+                                    (B::Result, AdtMethod::AndThen) => Some((1, error)),
+                                    (B::Result | B::Option, AdtMethod::OrElse) => Some((0, inner)),
+                                    _ => None,
+                                };
+                                if let Some((index, retained)) = retained
+                                    && *retained != Type::Void
+                                {
+                                    let returned = &payloads[index];
+                                    if *returned != Type::Void {
+                                        self.check_builtin_argument(
+                                            BuiltinArgument::Closure,
+                                            owner,
+                                            spelling,
+                                            retained,
+                                            returned,
+                                            call.args[0].expr.span(),
+                                        );
+                                    }
+                                    payloads[index] = retained.clone();
+                                }
+                                builtin.id.apply(payloads)
+                            }
                         }
                     }
                     _ if !matches!(f_ty, Type::Fn(..) | Type::Closure(..))
@@ -349,9 +383,9 @@ impl TypeChecker {
                 // replacement rather than an empty method list.
                 diagnostic.with_help(
                     if B::from_name(lock) == Some(B::Mutex) {
-                        "`Mutex<T>` has no accessor methods: a get/set read-modify-write can lose updates. Use `lock <mutex> as [mut] value { .. }` inside an `async fn`, or `BlockingCell<T>` for native-blocking compatibility"
+                        "`Mutex<T>` has no accessor methods: a get/set read-modify-write can lose updates. Use `lock <mutex> as [mut] value { .. }`, or `BlockingCell<T>` for native-blocking compatibility"
                     } else {
-                        "`RwLock<T>` has no accessor methods: separate read/write calls can lose a read-modify-write update. Use `lock read <rwlock> as value { .. }` or `lock write <rwlock> as [mut] value { .. }` inside an `async fn`, or `BlockingRwCell<T>` for native-blocking compatibility"
+                        "`RwLock<T>` has no accessor methods: separate read/write calls can lose a read-modify-write update. Use `lock read <rwlock> as value { .. }` or `lock write <rwlock> as [mut] value { .. }`, or `BlockingRwCell<T>` for native-blocking compatibility"
                     },
                 )
             } else {
@@ -555,48 +589,6 @@ impl TypeChecker {
             }
         }
     }
-    pub(super) fn check_retired_task_wait(
-        &mut self,
-        obj_ty: &Type,
-        call: &MethodCallExpr,
-        spelling: &str,
-        name: MethodName,
-    ) -> Type {
-        self.check_discarded_builtin_args(&call.args);
-        let is_try_join = name == MethodName::TryJoin;
-        let code = if is_try_join {
-            ErrorCode::E0813
-        } else {
-            ErrorCode::E0812
-        };
-        self.push(
-            Diagnostic::new(
-                Severity::Error,
-                code,
-                format!(
-                    "`{}::{}` has been removed",
-                    self.diagnostic_type_name(obj_ty),
-                    if is_try_join { "try_join()" } else { "join()" }
-                ),
-            )
-            .with_label(Label::primary(
-                call.span,
-                format!("`{}` no longer exists", spelling),
-            ))
-            .with_help("use `await task`")
-            .with_help("make the containing function `async` if necessary")
-            .with_help("to handle cancellation as a value, use `await task.result()`"),
-        );
-        let Type::Generic(_, args) = obj_ty else {
-            unreachable!()
-        };
-        if is_try_join {
-            Type::Void
-        } else {
-            args[0].clone()
-        }
-    }
-
     pub(super) fn check_invalid_channel_receiver(
         &mut self,
         obj_ty: &Type,
@@ -668,18 +660,6 @@ impl TypeChecker {
         );
         if let Some(arg) = call.args.first() {
             let arg_ty = self.check_expr_expecting(&arg.expr, element_ty);
-            // Record each suspended value independently: a
-            // cooperative `send` on a bounded channel is a suspend
-            // point, so the lowering frame-backs channel + value and
-            // carries the value into the task.
-            if self.local.current_async_context && *element_ty != Type::Void {
-                self.record_async_local(
-                    element_ty.clone(),
-                    "channel send value",
-                    arg.expr.span(),
-                    super::async_retention::Key::Value(arg.expr.id()),
-                );
-            }
             if matches!(arg.mode, CallArgMode::Reference { .. }) {
                 self.push(
                     Diagnostic::new(

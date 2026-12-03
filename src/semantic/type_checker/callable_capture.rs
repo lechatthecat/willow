@@ -127,7 +127,7 @@ mod tests {
     use super::*;
 
     const DECLS: &str = "import std::collections::Array;
-async fn run(f: fn() -> i64) -> i64 { return f(); }
+fn run(f: fn() -> i64) -> i64 { return f(); }
 fn identity(f: fn() -> i64) -> fn() -> i64 { return f; }
 fn make(a: Array<i64>) -> fn() -> i64 { return || a.len(); }
 class Holder { pub f: fn() -> i64; }
@@ -1002,18 +1002,33 @@ fn one() -> i64 { return 1; }
 
     #[test]
     fn capture_flow_returns_the_value_before_deferred_reassignment() {
+        // Named returns are ordinary until the actual spawn boundary. Their
+        // inferred task-local result must still be rejected there.
+        let named_source = format!(
+            "{DECLS}\nfn produce() -> fn() -> i64 {{ let a = [1]; let b = [2]; let mut f = || a.len(); defer {{ f = || b.len(); }} return f; }} fn main() {{ let task = spawn produce(); task.join(); }}"
+        );
+        let named_errors = check_source(&named_source);
+        assert!(
+            named_errors
+                .iter()
+                .any(|error| error.code == ErrorCode::E2402
+                    && error
+                        .primary_span()
+                        .is_some_and(|span| &named_source[span.start..span.end] == "produce")),
+            "spawned result sharing diagnostic: {named_errors:?}"
+        );
+
+        // The local callable's return summary must snapshot its result before
+        // cleanup mutates the binding. Transfer that returned value afterward
+        // so the original provenance obligation remains observable.
         let source = format!(
-            "{DECLS}\nasync fn produce() -> fn() -> i64 {{ let a = [1]; let b = [2]; let mut f = || a.len(); defer {{ f = || b.len(); }} return f; }} fn main() {{}}"
+            "{DECLS}\nfn main() {{ let a = [1]; let b = [2]; let mut f = || a.len(); let produce = || {{ defer {{ f = || b.len(); }} return f; }}; let result = produce(); let _ = spawn run(result); }}"
         );
         let errors = check_source(&source);
         let error = errors
             .iter()
-            .find(|d| {
-                d.code == ErrorCode::E2402
-                    && d.primary_span()
-                        .is_some_and(|span| &source[span.start..span.end] == "return")
-            })
-            .unwrap_or_else(|| panic!("return sharing diagnostic: {errors:?}"));
+            .find(|d| d.code == ErrorCode::E2402)
+            .unwrap_or_else(|| panic!("returned capture sharing diagnostic: {errors:?}"));
         assert!(
             error
                 .labels

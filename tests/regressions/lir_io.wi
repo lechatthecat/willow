@@ -36,16 +36,16 @@ fn is_failure(error: IoError) -> bool {
     };
 }
 
-async fn async_roundtrip(path: String, text: String) -> Result<String, IoError> {
-    (await fs::write_string_async(path, text))?;
-    let back = (await fs::read_to_string_async(path))?;
-    (await fs::remove_file_async(path))?;
+fn async_roundtrip(path: String, text: String) -> Result<String, IoError> {
+    (fs::write_string_async(path, text).join())?;
+    let back = (fs::read_to_string_async(path).join())?;
+    (fs::remove_file_async(path).join())?;
     return Ok(back);
 }
 
 // A socket handle as a parameter and as a return value.
-async fn greet(stream: TcpStream, message: String) -> Result<TcpStream, IoError> {
-    (await net::write_async(stream, message))?;
+fn greet(stream: TcpStream, message: String) -> Result<TcpStream, IoError> {
+    (net::write_async(stream, message).join())?;
     return Ok(stream);
 }
 
@@ -55,27 +55,27 @@ class Endpoint {
     pub address: String;
 }
 
-async fn serve(endpoint: Endpoint, message: String) -> Result<String, IoError> {
+fn serve(endpoint: Endpoint, message: String) -> Result<String, IoError> {
     let accepting = net::accept_async(endpoint.listener);
-    let client = (await net::connect_async(endpoint.address))?;
-    let sent = (await greet(client, message))?;
-    let server = (await accepting)?;
+    let client = (net::connect_async(endpoint.address).join())?;
+    let sent = (greet(client, message))?;
+    let server = (accepting.join())?;
     let streams = [sent, server];
-    let got = (await net::read_async(streams[1], 4096))?;
+    let got = (net::read_async(streams[1], 4096).join())?;
     net::shutdown(streams[0])?;
     net::shutdown(streams[1])?;
     return Ok(got);
 }
 
-async fn loopback(message: String) -> Result<String, IoError> {
+fn loopback(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let endpoint = new Endpoint(listener, address);
-    let got = (await serve(endpoint, message))?;
+    let got = (serve(endpoint, message))?;
     return Ok(got);
 }
 
-async fn main() {
+fn main() {
     let path = fs::temp_path("willow_lir_io");
 
     match roundtrip(path, "on disk") {
@@ -89,13 +89,13 @@ async fn main() {
         Err(error) => println(is_failure(error)),
     }
 
-    match await async_roundtrip(path, "written by a task") {
+    match async_roundtrip(path, "written by a task") {
         Ok(text) => println(text),
         Err(error) => println(is_failure(error)),
     }
-    println(await fs::exists_async(path));
+    println(fs::exists_async(path).join());
 
-    match await loopback("hello over loopback") {
+    match loopback("hello over loopback") {
         Ok(message) => println(message),
         Err(error) => println(is_failure(error)),
     }

@@ -467,7 +467,7 @@ fn the_accepted_target_is_64_bit_and_agrees_with_the_function_address_width() {
 fn unit_async_codegen_02_sleep_builtin_lowers_to_runtime_sleep() {
     assert_eq!(
         builtin_call_runtime_name("sleep"),
-        Some(rt::willow_timer_value_sleep)
+        Some(rt::willow_task_sleep)
     );
 }
 
@@ -475,7 +475,7 @@ fn unit_async_codegen_02_sleep_builtin_lowers_to_runtime_sleep() {
 fn unit_async_codegen_02c_yield_builtin_lowers_to_runtime_yield() {
     assert_eq!(
         builtin_call_runtime_name("yield"),
-        Some(rt::willow_timer_value_yield)
+        Some(rt::willow_task_yield)
     );
 }
 
@@ -824,31 +824,46 @@ fn async_frame_20_gc_slots_beyond_runtime_mask_are_traced() {
 }
 
 #[test]
-fn unit_async_codegen_08_async_function_call_returns_task_type() {
-    let function = FunctionDecl {
-        requires: Vec::new(),
-        ensures: Vec::new(),
-        effect_contracts: Vec::new(),
-        return_type_span: None,
-        type_params: Vec::new(),
-        name: "work".to_string(),
-        modifiers: Modifiers::ASYNC,
-        params: Vec::new(),
-        return_type: crate::parser::ast::Type::I64,
-        body: Block {
-            id: crate::parser::ast::BodyId::fresh(),
-            stmts: Vec::new(),
-            span: crate::diagnostics::Span::dummy(),
-        },
-        span: crate::diagnostics::Span::dummy(),
-        rust_bridge: None,
-        constant: None,
+fn ordinary_waiting_calls_and_explicit_spawn_have_distinct_return_types() {
+    use crate::parser::ast::Type as AstType;
+    let source = "fn work() -> i64 { sleep(1); return 7; } fn main() { let value = work(); let task = spawn work(); println(task.join()); }";
+    let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
+    let (program, errors) = crate::parser::Parser::new(tokens).parse();
+    assert!(errors.is_empty(), "{errors:?}");
+    let Item::Function(work) = &program.items[0] else {
+        panic!("work function");
     };
-
-    assert_eq!(
-        function_call_return_type(&function),
-        Type::Generic("Task".to_string().into(), vec![Type::I64])
-    );
+    assert_eq!(function_call_return_type(work), Type::I64);
+    let mut checker = crate::semantic::TypeChecker::new();
+    checker.check_program(&program);
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let Item::Function(main) = &program.items[1] else {
+        panic!("main function");
+    };
+    let mut observed = [0; 3];
+    for event in crate::parser::iter::AstWalk::new(crate::parser::iter::AstEvent::Block(&main.body))
+    {
+        match event {
+            crate::parser::iter::AstEvent::Expr(Expr::Call(call)) if call.callee == "work" => {
+                let expected = if call.spawn.is_some() {
+                    observed[1] += 1;
+                    AstType::Generic("Task".into(), vec![AstType::I64])
+                } else {
+                    observed[0] += 1;
+                    AstType::I64
+                };
+                assert_eq!(checker.expr_types[&call.id], expected);
+            }
+            crate::parser::iter::AstEvent::Expr(Expr::MethodCall(call))
+                if call.method.as_str() == "join" =>
+            {
+                observed[2] += 1;
+                assert_eq!(checker.expr_types[&call.id], AstType::I64);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(observed, [1, 1, 1]);
 }
 
 #[test]

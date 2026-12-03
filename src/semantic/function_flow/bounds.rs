@@ -28,14 +28,12 @@ pub(crate) fn attach(
             continue;
         }
         let bound = call.bound();
-        graph.merge(
-            call.caller,
-            CallSites {
-                targets: [bound].into(),
-                call_spans: [(bound, call.span)].into(),
-                ..Default::default()
-            },
-        );
+        let mut sites = CallSites {
+            call_spans: [(bound, call.span)].into(),
+            ..Default::default()
+        };
+        sites.record_target(bound, call.spawned);
+        graph.merge(call.caller, sites);
         if !built.insert(bound) {
             continue;
         }

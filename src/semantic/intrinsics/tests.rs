@@ -259,7 +259,7 @@ fn channel_send_and_recv_return_types() {
 /// are suspension points. The cooperative passes key off this instead of
 /// re-testing the method name.
 #[test]
-fn only_channel_send_and_recv_suspend() {
+fn task_completion_and_channel_operations_suspend() {
     let suspending: Vec<Intrinsic> = Intrinsic::ALL
         .iter()
         .copied()
@@ -268,6 +268,8 @@ fn only_channel_send_and_recv_suspend() {
     assert_eq!(
         suspending,
         vec![
+            Intrinsic::TaskJoin,
+            Intrinsic::TaskJoinResult,
             Intrinsic::ChannelSend,
             Intrinsic::ChannelRecv,
             Intrinsic::ChannelRecvOpt
@@ -357,8 +359,11 @@ fn task_and_join_handle_resolve_identically() {
             Some(Intrinsic::TaskIsCancelled)
         );
         assert_eq!(
-            ret_of(&t, "result", 0),
-            Some(generic("TaskResult", vec![Type::I64]))
+            ret_of(&t, "join_result", 0),
+            Some(generic(
+                "Result",
+                vec![Type::I64, Type::Named("Cancelled".into())]
+            ))
         );
         assert_eq!(ret_of(&t, "cancel", 0), Some(Type::Void));
         assert_eq!(ret_of(&t, "is_cancelled", 0), Some(Type::Bool));
@@ -649,7 +654,7 @@ fn every_intrinsic_is_reachable_from_resolve() {
         "sub",
         "cancel",
         "is_cancelled",
-        "result",
+        "join_result",
         "child",
         "attach",
         "finish",
@@ -701,7 +706,7 @@ fn all_variants_are_listed() {
     assert_eq!(unique.len(), Intrinsic::ALL.len(), "duplicate in ALL");
     assert_eq!(
         Intrinsic::ALL.len(),
-        77,
+        78,
         "Intrinsic::ALL must list every variant; update the count when adding one"
     );
 }

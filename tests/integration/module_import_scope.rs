@@ -335,8 +335,8 @@ module slow;
 
 import pricing::discount;
 
-pub async fn later(n: i64) -> i64 {
-    await yield();
+pub fn later(n: i64) -> i64 {
+    yield();
     return discount(n);
 }
 "#;
@@ -344,8 +344,8 @@ pub async fn later(n: i64) -> i64 {
 import sales::discount;
 import slow;
 
-async fn main() {
-    println(await slow::later(5));
+fn main() {
+    println(slow::later(5));
     println(discount(5));
 }
 "#;

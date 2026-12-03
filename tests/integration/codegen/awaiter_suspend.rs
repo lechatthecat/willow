@@ -14,20 +14,20 @@ use super::*;
 fn coop_await_01_mixed_call_and_sleep_await_spawned() {
     let (out, ok) = compile_and_run(
         r#"
-async fn helper(x: i64) -> i64 {
-    await sleep(1);
+fn helper(x: i64) -> i64 {
+    sleep(1);
     return x * 10;
 }
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     println(id);
-    let h = await helper(id);
-    await sleep(1);
+    let h = helper(id);
+    sleep(1);
     println(h);
     return h + id;
 }
-async fn main() {
+fn main() {
     let a = spawn worker(1);
-    println(await a);
+    println(a.join());
 }
 "#,
     );
@@ -40,20 +40,20 @@ async fn main() {
 fn coop_await_02_mixed_workers_interleave_gc() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn helper(x: i64) -> i64 {
-    await sleep(1);
+fn helper(x: i64) -> i64 {
+    sleep(1);
     return x * 10;
 }
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     println(id);
-    let h = await helper(id);
+    let h = helper(id);
     println(h);
     return h + id;
 }
-async fn main() {
+fn main() {
     let a = spawn worker(1);
     let b = spawn worker(2);
-    println(await a + await b);
+    println(a.join() + b.join());
 }
 "#,
     );
@@ -80,14 +80,14 @@ async fn main() {
 fn coop_await_03_sequential_string_call_awaits_gc() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn step(s: String) -> String {
-    await sleep(1);
+fn step(s: String) -> String {
+    sleep(1);
     return s + "!";
 }
-async fn main() {
-    let a = await step("a");
-    let b = await step(a);
-    let c = await step(b);
+fn main() {
+    let a = step("a");
+    let b = step(a);
+    let c = step(b);
     println(c);
 }
 "#,
@@ -101,14 +101,14 @@ async fn main() {
 fn coop_await_04_call_await_result_in_control_flow() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn compute(x: i64) -> i64 {
-    await sleep(1);
+fn compute(x: i64) -> i64 {
+    sleep(1);
     return x + 5;
 }
-async fn main() {
-    let v = await compute(10);
+fn main() {
+    let v = compute(10);
     if v > 12 {
-        await sleep(1);
+        sleep(1);
         println(v * 2);
     } else {
         println(0);
@@ -125,14 +125,14 @@ async fn main() {
 fn coop_await_05_discarded_call_await() {
     let (out, ok) = compile_and_run(
         r#"
-async fn tick(n: i64) -> i64 {
-    await sleep(1);
+fn tick(n: i64) -> i64 {
+    sleep(1);
     println(n);
     return n;
 }
-async fn main() {
-    await tick(1);
-    await tick(2);
+fn main() {
+    tick(1);
+    tick(2);
     println(3);
 }
 "#,
@@ -147,18 +147,18 @@ async fn main() {
 fn coop_await_06_assignment_call_await() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn next(n: i64) -> i64 {
-    await sleep(1);
+fn next(n: i64) -> i64 {
+    sleep(1);
     return n + 1;
 }
-async fn worker() -> i64 {
+fn worker() -> i64 {
     let mut total = 0;
-    total = await next(10);
-    await sleep(1);
+    total = next(10);
+    sleep(1);
     return total + 5;
 }
-async fn main() {
-    println(await worker());
+fn main() {
+    println(worker());
 }
 "#,
     );
@@ -171,15 +171,15 @@ async fn main() {
 fn coop_await_07_return_call_await_chain_gc() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn mark(s: String) -> String {
-    await sleep(1);
+fn mark(s: String) -> String {
+    sleep(1);
     return s + "!";
 }
-async fn wrap(s: String) -> String {
-    return await mark(s);
+fn wrap(s: String) -> String {
+    return mark(s);
 }
-async fn main() {
-    println(await wrap("ok"));
+fn main() {
+    println(wrap("ok"));
 }
 "#,
     );
@@ -196,14 +196,14 @@ fn coop_await_08_field_assignment_call_await_gc() {
 class Holder {
     pub text: String;
 }
-async fn mark(s: String) -> String {
-    await sleep(1);
+fn mark(s: String) -> String {
+    sleep(1);
     return s + "!";
 }
-async fn main() {
+fn main() {
     let h = new Holder("seed");
-    h.text = await mark("field");
-    await sleep(1);
+    h.text = mark("field");
+    sleep(1);
     println(h.text);
 }
 "#,
@@ -220,14 +220,14 @@ fn coop_await_09_index_assignment_call_await_gc() {
         r#"
 import std::collections::Array;
 
-async fn mark(s: String) -> String {
-    await sleep(1);
+fn mark(s: String) -> String {
+    sleep(1);
     return s + "!";
 }
-async fn main() {
+fn main() {
     let mut xs: Array<String> = ["seed"];
-    xs[0] = await mark("index");
-    await sleep(1);
+    xs[0] = mark("index");
+    sleep(1);
     println(xs[0]);
 }
 "#,

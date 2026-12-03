@@ -34,7 +34,7 @@ pub(crate) unsafe fn spawn_global_task_initialized(
 ) -> u64 {
     // SAFETY: The supplied callback matches this frame layout; the frame storage remains live
     // across scheduling and callback execution.
-    unsafe { spawn_global_task_initialized_inner(poll, frame, cancel, initialize, false) }
+    unsafe { spawn_global_task_initialized_inner(poll, frame, cancel, initialize, false, true) }
 }
 
 /// Spawn a generated poll whose synchronous calls enter a stack lazily.
@@ -51,7 +51,7 @@ pub unsafe extern "C" fn willow_sched_spawn_cooperative(
 ) -> i64 {
     // SAFETY: The supplied callback matches this frame layout; the frame storage remains live
     // across scheduling and callback execution.
-    (unsafe { spawn_global_task_initialized_inner(poll, frame, None, |_| {}, true) }) as i64
+    (unsafe { spawn_global_task_initialized_inner(poll, frame, None, |_| {}, true, true) }) as i64
 }
 
 /// # Safety
@@ -64,6 +64,7 @@ pub(super) unsafe fn spawn_global_task_initialized_inner(
     cancel: Option<RuntimeCancelFn>,
     initialize: impl FnOnce(RuntimeTaskId),
     cooperative_poll: bool,
+    native_cleanup: bool,
 ) -> u64 {
     // The caller holds `frame` unrooted once the task is published and may
     // finish on another worker.
@@ -89,7 +90,7 @@ pub(super) unsafe fn spawn_global_task_initialized_inner(
         crate::gc::PublicationPoint::Spawn,
         true,
     );
-    target.publish(id, poll, frame, cancel, cooperative_poll);
+    target.publish(id, poll, frame, cancel, cooperative_poll, native_cleanup);
     root.publish();
     crate::observability::record(
         crate::observability::RuntimeEventKind::TaskSpawn,
@@ -265,8 +266,8 @@ pub(crate) fn install_channel_ownership(task_id: u64, token: ChannelOwnershipTok
         .with_mut(task_id, |task| {
             let state = task.state.load();
             if state.lifecycle().is_terminal()
-                || state.lifecycle() == TaskLifecycle::Cancelling
-                || state.cancel_requested()
+                || ((state.lifecycle() == TaskLifecycle::Cancelling || state.cancel_requested())
+                    && !task.panic_context().cancellation_cleanup_active())
             {
                 return false;
             }
@@ -287,8 +288,8 @@ pub(crate) fn transition_channel_ownership(
         .with_mut(task_id, |task| {
             let state = task.state.load();
             if state.lifecycle().is_terminal()
-                || state.lifecycle() == TaskLifecycle::Cancelling
-                || state.cancel_requested()
+                || ((state.lifecycle() == TaskLifecycle::Cancelling || state.cancel_requested())
+                    && !task.panic_context().cancellation_cleanup_active())
             {
                 return false;
             }
@@ -335,8 +336,8 @@ pub(crate) fn install_lock_wait_link(
             let state = task.state.load();
             let lifecycle = state.lifecycle();
             if lifecycle.is_terminal()
-                || lifecycle == TaskLifecycle::Cancelling
-                || state.cancel_requested()
+                || ((lifecycle == TaskLifecycle::Cancelling || state.cancel_requested())
+                    && !task.panic_context().cancellation_cleanup_active())
             {
                 return false;
             }
@@ -565,16 +566,135 @@ pub unsafe extern "C" fn willow_sched_tag_current_task(name: *const u8, name_len
     if name.is_null() || name_len <= 0 {
         return;
     }
+    // A previous claim retained the validated static string. Repeated poll
+    // tags compare addresses before decoding, so long names add no per-poll scan.
+    if current_name_matches(name, name_len as usize) {
+        return;
+    }
     // SAFETY: generated code passes its static string data.
     let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(name, name_len as usize) };
+    #[cfg(test)]
+    NAME_DECODED_BYTES.with(|count| count.set(count.get() + bytes.len()));
     name_current_task(String::from_utf8_lossy(bytes));
 }
 
-/// Store `name` in the current task's record (one table write per task).
+fn current_name_matches(name: *const u8, length: usize) -> bool {
+    let Some(id) = current_task_id() else {
+        return false;
+    };
+    let tasks = global_task_table();
+    CURRENT_EXECUTION.with(|slot| {
+        let current = slot.borrow();
+        current.owner == Some(id)
+            && std::ptr::eq(current.cancel_epoch_source, &tasks.cancel_epoch)
+            && current
+                .static_name
+                .is_some_and(|old| name == old.as_ptr() && length == old.len())
+    })
+}
+
+/// Store a changed name. A claim already read the current static name under
+/// the task lock, so unchanged generated poll tags need only pointer checks.
 pub(crate) fn name_current_task(name: std::borrow::Cow<'static, str>) {
     if let Some(id) = current_task_id() {
-        global_task_table().with_mut(id, |task| task.set_name(name));
+        let tasks = global_task_table();
+        let static_name = match &name {
+            std::borrow::Cow::Borrowed(name) => Some(*name),
+            std::borrow::Cow::Owned(_) => None,
+        };
+        if static_name.is_some_and(|name| current_name_matches(name.as_ptr(), name.len())) {
+            return;
+        }
+        #[cfg(test)]
+        NAME_WRITES.with(|count| count.set(count.get() + 1));
+        tasks.with_mut(id, |task| task.set_name(name));
+        CURRENT_EXECUTION.with(|slot| {
+            let mut current = slot.borrow_mut();
+            if current.owner == Some(id)
+                && std::ptr::eq(current.cancel_epoch_source, &tasks.cancel_epoch)
+            {
+                current.static_name = static_name;
+            }
+        });
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NAME_WRITES: Cell<usize> = const { Cell::new(0) };
+    static NAME_DECODED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[test]
+fn unchanged_poll_names_do_not_relock_task_records_across_claims_and_name_changes() {
+    let _runtime = crate::gc::isolated_runtime();
+    for polls in [1, 8, 64, 4096] {
+        let first = with_global(|scheduler| scheduler.spawn_placeholder());
+        let second = with_global(|scheduler| scheduler.spawn_placeholder());
+        NAME_WRITES.with(|count| count.set(0));
+        NAME_DECODED_BYTES.with(|count| count.set(0));
+        for _ in 0..polls {
+            for (id, name) in [(first, "first"), (second, "second")] {
+                set_current_task(Some(id));
+                for _ in 0..4 {
+                    // SAFETY: the test strings are immutable static literals.
+                    unsafe { willow_sched_tag_current_task(name.as_ptr(), name.len() as i64) };
+                }
+                set_current_task(None);
+            }
+        }
+        assert_eq!(NAME_WRITES.with(Cell::get), 2);
+        assert_eq!(
+            NAME_DECODED_BYTES.with(Cell::get),
+            "first".len() + "second".len()
+        );
+        set_current_task(Some(first));
+        name_current_task("nested".into());
+        name_current_task("nested".into());
+        assert_eq!(NAME_WRITES.with(Cell::get), 3);
+        assert_eq!(
+            global_task_table()
+                .with(first, |task| task.name().unwrap().to_owned())
+                .unwrap(),
+            "nested"
+        );
+        name_current_task(std::borrow::Cow::Owned("owned".to_owned()));
+        name_current_task("first".into());
+        name_current_task("first".into());
+        assert_eq!(NAME_WRITES.with(Cell::get), 5);
+        set_current_task(None);
+        println!("polls={polls} tasks=2 unchanged_tag_writes=2 changed_tag_writes=3");
+    }
+}
+
+#[test]
+fn static_poll_name_cache_preserves_lossy_names_and_bounds_decoding() {
+    let _runtime = crate::gc::isolated_runtime();
+    static LONG: [u8; 4096] = [b'x'; 4096];
+    static INVALID: [u8; 2] = [0xff, b'y'];
+    let id = with_global(|scheduler| scheduler.spawn_placeholder());
+    set_current_task(Some(id));
+    NAME_DECODED_BYTES.with(|count| count.set(0));
+    for _ in 0..4096 {
+        // SAFETY: both arrays are process-lifetime initialized static storage.
+        unsafe { willow_sched_tag_current_task(LONG.as_ptr(), LONG.len() as i64) };
+    }
+    assert_eq!(NAME_DECODED_BYTES.with(Cell::get), LONG.len());
+    for _ in 0..2 {
+        // SAFETY: invalid UTF-8 is accepted and converted to the diagnostic name.
+        unsafe { willow_sched_tag_current_task(INVALID.as_ptr(), INVALID.len() as i64) };
+    }
+    assert_eq!(
+        NAME_DECODED_BYTES.with(Cell::get),
+        LONG.len() + 2 * INVALID.len()
+    );
+    assert_eq!(
+        global_task_table()
+            .with(id, |task| task.name().unwrap().to_owned())
+            .unwrap(),
+        "\u{fffd}y"
+    );
+    set_current_task(None);
 }
 
 /// Record an explicit panic location for the current task (cold path).
@@ -593,7 +713,7 @@ pub(crate) fn record_current_wait_site() {
 pub(crate) fn set_current_execution_site(frame: crate::stack_trace::RuntimeFrame) {
     if let Some(id) = current_task_id() {
         global_task_table().with_mut(id, |task| {
-            task.set_execution_site(crate::stack_trace::ExecutionSite::Panic(frame))
+            task.set_execution_site(crate::stack_trace::ExecutionSite::Panic(Box::new(frame)))
         });
     }
 }
@@ -734,7 +854,7 @@ pub extern "C" fn willow_sched_sleep(millis: i64) {
 }
 
 /// Cooperatively yield the currently-running task. The compiler emits this from
-/// `await yield()` immediately before returning Pending from the poll fn.
+/// `yield()` immediately before returning Pending from the poll fn.
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_sched_yield() {
@@ -744,7 +864,7 @@ pub extern "C" fn willow_sched_yield() {
     crate::gc::stress_collect("await");
 }
 
-/// Await another task's completion (for `await <task>`): returns 1 if `awaitee`
+/// Await another task's completion (for `task.join()`): returns 1 if `awaitee`
 /// has already completed (the caller may read its result and continue), else
 /// registers the currently-running task as a waiter and returns 0 — the caller
 /// then returns Pending and is woken when `awaitee` completes.
@@ -761,7 +881,7 @@ pub extern "C" fn willow_sched_await(awaitee: u64) -> i32 {
     ready
 }
 
-/// Frame-backed `await <task>`.
+/// Frame-backed `task.join()`.
 ///
 /// Same contract as [`willow_sched_await`], but the terminal check is an
 /// `Acquire` load of the awaitee's frame-header status instead of a scheduler
@@ -828,24 +948,40 @@ pub unsafe extern "C" fn willow_frame_await_check(frame: *mut c_void, id: u64) {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_monotonic_millis() -> i64 {
+    monotonic_elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+fn monotonic_elapsed() -> Duration {
     #[cfg(test)]
     if let Some(elapsed) = crate::test_sync::scheduler_elapsed() {
-        return elapsed.as_millis().min(i64::MAX as u128) as i64;
+        return elapsed;
     }
     #[cfg(feature = "deterministic-test-clock")]
     {
         crate::test_clock::elapsed()
-            .as_millis()
-            .min(i64::MAX as u128) as i64
     }
-    #[cfg(not(feature = "deterministic-test-clock"))]
-    pub(super) static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
     #[cfg(not(feature = "deterministic-test-clock"))]
     {
-        crate::timer::scheduler_now()
-            .saturating_duration_since(*START)
-            .as_millis() as i64
+        static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+        crate::timer::scheduler_now().saturating_duration_since(*START)
     }
+}
+
+/// Start a compiler-frame sleep and return its absolute monotonic deadline.
+/// Round only a fractional clock tick; an exact millisecond needs no padding.
+/// Long waits are armed in bounded chunks and rechecked by the continuation.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_sched_sleep_start(millis: i64) -> i64 {
+    let elapsed = monotonic_elapsed();
+    let now = elapsed.as_millis().min(i64::MAX as u128) as i64;
+    let fractional = millis > 0 && !elapsed.subsec_nanos().is_multiple_of(1_000_000);
+    let duration = millis
+        .max(0)
+        .saturating_add(i64::from(fractional))
+        .min(i64::MAX - now);
+    willow_sched_sleep(duration.min(86_400_000));
+    now + duration
 }
 
 /// Sleep the CALLING OS THREAD until the monotonic deadline (sync select's
@@ -899,5 +1035,32 @@ pub extern "C" fn willow_sched_task_state(id: u64) -> i32 {
         // intentionally does not duplicate Completed/Cancelled/Panicked. The
         // frame status is the authoritative terminal diagnostic.
         Some(TaskLifecycle::Terminal) | None => -1,
+    }
+}
+
+/// Publish a compiler continuation with cancellation metadata and task id installed first.
+///
+/// # Safety
+/// The frame is initialized and nonmoving, and both entries match its layout.
+pub(super) unsafe fn spawn_compiler_frame(
+    poll: RuntimePollFn,
+    frame: *mut c_void,
+    cancel: Option<RuntimeCancelFn>,
+    native_cleanup: bool,
+    native_poll: bool,
+) -> u64 {
+    // SAFETY: Forwarded initialized-frame contract; the initializer precedes publication.
+    unsafe {
+        spawn_global_task_initialized_inner(
+            poll,
+            frame,
+            cancel,
+            |id| {
+                // The fixed task-id data slot follows the three-word header and result.
+                *frame.cast::<u64>().add(4) = id;
+            },
+            !native_poll,
+            native_cleanup,
+        )
     }
 }

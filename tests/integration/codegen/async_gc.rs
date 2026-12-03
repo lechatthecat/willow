@@ -12,13 +12,13 @@ use super::*;
 fn coop_gc_01_collect_before_await() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn run() -> String {
+fn run() -> String {
     let s = "kept";
     gc_collect();
-    await sleep(1);
+    sleep(1);
     return s;
 }
-async fn main() { println(await run()); }
+fn main() { println(run()); }
 "#,
     );
     assert!(ok, "{out}");
@@ -30,13 +30,13 @@ async fn main() { println(await run()); }
 fn coop_gc_02_collect_after_await() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn run() -> String {
+fn run() -> String {
     let s = "kept";
-    await sleep(1);
+    sleep(1);
     gc_collect();
     return s;
 }
-async fn main() { println(await run()); }
+fn main() { println(run()); }
 "#,
     );
     assert!(ok, "{out}");
@@ -50,14 +50,14 @@ fn coop_gc_03_object_across_await() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
 class Box { v: i64; pub static fn new(v: i64) -> Box { return new Box(v); } pub fn get(self) -> i64 { return self.v; } }
-async fn run() -> i64 {
+fn run() -> i64 {
     let b = Box::new(42);
     gc_collect();
-    await sleep(1);
+    sleep(1);
     gc_collect();
     return b.get();
 }
-async fn main() { println(await run()); }
+fn main() { println(run()); }
 "#,
     );
     assert!(ok, "{out}");
@@ -70,12 +70,12 @@ async fn main() { println(await run()); }
 fn coop_gc_04_joinhandle_keeps_result_alive() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn tag(n: i64) -> String { return "tag"; }
-async fn main() {
+fn tag(n: i64) -> String { return "tag"; }
+fn main() {
     let h = spawn tag(7);
     gc_collect();
     gc_collect();
-    println(await h);
+    println(h.join());
 }
 "#,
     );
@@ -89,18 +89,18 @@ async fn main() {
 fn coop_gc_05_combined_stress_loop() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn build(n: i64) -> String {
+fn build(n: i64) -> String {
     let mut s = "";
     let mut i = 0;
     while i < n {
-        await sleep(1);
+        sleep(1);
         s = s + "ab";
         gc_collect();
         i = i + 1;
     }
     return s;
 }
-async fn main() { println(await build(4)); }
+fn main() { println(build(4)); }
 "#,
     );
     assert!(ok, "{out}");
@@ -113,13 +113,13 @@ async fn main() { println(await build(4)); }
 fn coop_spawn_06_spawn_async_leaf_sync_main() {
     let (out, ok) = compile_and_run(
         r#"
-async fn work(x: i64) -> i64 {
-    await sleep(1);
+fn work(x: i64) -> i64 {
+    sleep(1);
     return x + 1;
 }
-async fn main() {
+fn main() {
     let h = spawn work(41);
-    println(await h);
+    println(h.join());
 }
 "#,
     );
@@ -133,21 +133,21 @@ fn coop_spawn_07_spawn_async_leaf_multiple_gc() {
     // stress to exercise frame/result tracing.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn add(a: i64, b: i64) -> i64 {
-    await sleep(1);
+fn add(a: i64, b: i64) -> i64 {
+    sleep(1);
     return a + b;
 }
-async fn tag(name: String) -> String {
-    await sleep(1);
+fn tag(name: String) -> String {
+    sleep(1);
     return "hi " + name;
 }
-async fn main() {
+fn main() {
     let h1 = spawn add(40, 2);
     let h2 = spawn add(10, 5);
     let h3 = spawn tag("willow");
-    println(await h1);
-    println(await h2);
-    println(await h3);
+    println(h1.join());
+    println(h2.join());
+    println(h3.join());
 }
 "#,
     );
@@ -179,17 +179,17 @@ fn coop_spawn_08_spawn_async_leaf_runs_to_completion() {
     //   * the awaited value is the leaf's real return value.
     let (out, ok) = compile_and_run(
         r#"
-async fn work(x: i64) -> i64 {
+fn work(x: i64) -> i64 {
     println(100);
-    await sleep(1);
+    sleep(1);
     println(200);
     return x;
 }
-async fn main() {
+fn main() {
     println(1);
     let h = spawn work(42);
     println(2);
-    let r = await h;
+    let r = h.join();
     println(3);
     println(r);
 }
@@ -234,16 +234,16 @@ async fn main() {
 fn coop_concurrent_01_two_workers_interleave() {
     let (out, ok) = compile_and_run(
         r#"
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     println(id);
-    await sleep(1);
+    sleep(1);
     println(id + 100);
     return id;
 }
-async fn main() {
+fn main() {
     let a = spawn worker(1);
     let b = spawn worker(2);
-    println(await a + await b);
+    println(a.join() + b.join());
 }
 "#,
     );
@@ -268,9 +268,9 @@ async fn main() {
 fn coop_yield_01_main_resumes_without_timer() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     println(1);
-    await yield();
+    yield();
     println(2);
 }
 "#,
@@ -283,16 +283,16 @@ async fn main() {
 fn coop_yield_02_spawned_workers_interleave() {
     let (out, ok) = compile_and_run(
         r#"
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     println(id);
-    await yield();
+    yield();
     println(id + 10);
     return id;
 }
-async fn main() {
+fn main() {
     let a = spawn worker(1);
     let b = spawn worker(2);
-    println(await a + await b);
+    println(a.join() + b.join());
 }
 "#,
     );
@@ -317,17 +317,17 @@ async fn main() {
 fn coop_yield_03_gc_string_survives_yield() {
     let (out, ok) = compile_and_run_gc_stress_all(
         r#"
-async fn keep(text: String) -> String {
+fn keep(text: String) -> String {
     let held = text + "!";
     gc_collect();
-    await yield();
+    yield();
     gc_collect();
     return held + "?";
 }
-async fn main() {
+fn main() {
     let task = spawn keep("yield");
     gc_collect();
-    println(await task);
+    println(task.join());
 }
 "#,
     );
@@ -339,17 +339,17 @@ async fn main() {
 fn coop_concurrent_02_three_workers_interleave_gc() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     println(id);
-    await sleep(1);
+    sleep(1);
     println(id * 10);
     return id;
 }
-async fn main() {
+fn main() {
     let a = spawn worker(1);
     let b = spawn worker(2);
     let c = spawn worker(3);
-    println(await a + await b + await c);
+    println(a.join() + b.join() + c.join());
 }
 "#,
     );
@@ -373,21 +373,21 @@ fn coop_concurrent_03_spawn_then_await_in_main() {
     // scheduler — the background worker interleaves during that await.
     let (out, ok) = compile_and_run(
         r#"
-async fn bg() -> i64 {
+fn bg() -> i64 {
     println(7);
-    await sleep(1);
+    sleep(1);
     println(8);
     return 0;
 }
-async fn f() -> i64 {
-    await sleep(1);
+fn f() -> i64 {
+    sleep(1);
     return 42;
 }
-async fn main() {
+fn main() {
     let h = spawn bg();
-    let x = await f();
+    let x = f();
     println(x);
-    await h;
+    h.join();
 }
 "#,
     );

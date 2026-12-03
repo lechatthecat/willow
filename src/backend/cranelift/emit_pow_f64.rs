@@ -130,6 +130,80 @@ impl UnitCodegenContext<'_> {
         Ok(())
     }
 
+    /// Builtin aliases share one native kernel and one pair of task entries.
+    /// Runtime imports must exist before emitting the initializer and driver.
+    pub(super) fn declare_pow_task_entries(&mut self) -> Result<()> {
+        use crate::diagnostics::Span;
+        use crate::ir::lowered::{LirFunction, LirLocal, LirLocalId, LirStorageKind};
+        use crate::parser::ast::Param;
+        let body = self.func_ids[POW_F64_SYMBOL];
+        if self.output.frame_plans.contains_key(&body) {
+            return Ok(());
+        }
+        let span = Span::new(0, 0, 0, 0);
+        let params: Vec<_> = ["base", "exponent"]
+            .into_iter()
+            .map(|name| Param {
+                name: name.to_owned(),
+                ty: Type::F64.to_source(),
+                mode: ParamMode::Value,
+                sending: false,
+                span,
+                type_span: span,
+            })
+            .collect();
+        let stub = LirFunction {
+            name: self.func_ids.scope().lookup_id(POW_F64_SYMBOL),
+            params: Vec::new(),
+            return_type: Type::F64,
+            blocks: Vec::new(),
+            captures: Vec::new(),
+            locals: params
+                .iter()
+                .enumerate()
+                .map(|(index, p)| LirLocal {
+                    id: LirLocalId(index as u32),
+                    name: p.name.clone(),
+                    ty: Type::F64,
+                    storage_kind: LirStorageKind::Value,
+                    source_span: None,
+                    synthetic: true,
+                    parameter: true,
+                })
+                .collect(),
+        };
+        let mut signature = self
+            .output
+            .module
+            .declarations()
+            .get_function_decl(body)
+            .signature
+            .clone();
+        signature.returns = vec![AbiParam::new(super::reference_type(
+            self.output.module.target_config(),
+        ))];
+        for role in ["init", "spawn"] {
+            let symbol = format!("{POW_F64_SYMBOL}${role}");
+            let id = self
+                .output
+                .module
+                .declare_optional_function(&symbol, &signature)?;
+            self.func_ids.insert(symbol, id);
+        }
+        let ctor = self.func_ids[format!("{POW_F64_SYMBOL}$init").as_str()];
+        self.compile_task_entry(super::async_codegen::TaskEntry {
+            ctor,
+            body,
+            params: &params,
+            returns: &Type::F64,
+            stub: &stub,
+            method: None,
+            span,
+            display_name: "pow",
+        })?;
+        self.compile_frame_spawn_wrapper(POW_F64_SYMBOL, ctor)
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "one SSA dispatcher shares exponent classification and the general kernel across IEEE special cases and the integral fast path; keeping block dominance and domain-check ordering visible aids numerical review"

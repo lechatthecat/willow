@@ -133,7 +133,6 @@ impl TypeChecker {
                 f.params,
                 f.return_type,
                 f.public(),
-                f.is_async(),
                 f.constant,
                 f.rust_bridge,
                 sending_function(f)
@@ -153,7 +152,6 @@ impl TypeChecker {
             f.params,
             f.return_type,
             f.public(),
-            f.is_async(),
             f.constant,
             f.rust_bridge,
             sending_function(f),
@@ -216,7 +214,6 @@ impl TypeChecker {
             params,
             return_type,
             public: f.public(),
-            is_async: f.is_async(),
             declaration_span: f.span,
             module_path: None,
             constant: f.constant.clone(),

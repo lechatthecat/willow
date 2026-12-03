@@ -13,7 +13,7 @@
 //   * `**` is RIGHT associative:  2 ** 3 ** 2  is  2 ** (3 ** 2)  = 512
 //   * `**` binds tighter than `*`, `/`, `%`, `+`, `-` and comparisons
 //   * `**` binds tighter than prefix `-`, so  -2 ** 2  is  -(2 ** 2)  = -4
-//   * `await` binds tighter than `**`:  await t ** 2  is  (await t) ** 2
+//   * a join is a call expression: t.join() ** 2 squares the joined result
 //   * operands must both be `i64` or both be `f64`; mixing is a type error
 //
 // An integer power has no fractional result, so a negative exponent is not a

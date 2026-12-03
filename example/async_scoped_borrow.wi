@@ -1,17 +1,17 @@
 // Borrowed tasks join before their owning lexical block ends.
-async fn read(value: &i64) -> i64 {
-    await yield();
+fn read(value: &i64) -> i64 {
+    yield();
     return value;
 }
 
-async fn increment(value: &mut i64) {
-    await yield();
+fn increment(value: &mut i64) {
+    yield();
     value = value + 1;
 }
 
-async fn main() {
+fn main() {
     let value = 40;
-    let direct = await read(&value);
+    let direct = read(&value);
     println(direct);
 
     let scope = TaskScope::new();
@@ -21,9 +21,9 @@ async fn main() {
     let second = child.add(pending);
     let mut counter = 1;
     child.add(spawn increment(&counter));
-    await scope.finish();
-    println(await first + await second);
-    await increment(&counter);
+    scope.finish().join();
+    println(first.join() + second.join());
+    increment(&counter);
     println(counter);
 
     let parent = TaskScope::new();
@@ -31,8 +31,8 @@ async fn main() {
         let local = 42;
         let nested = parent.child();
         let task = nested.add(spawn read(&local));
-        await nested.finish();
-        println(await task);
+        nested.finish().join();
+        println(task.join());
     }
-    await parent.finish();
+    parent.finish().join();
 }

@@ -210,49 +210,21 @@ println(read() > before);",
 #[test]
 fn gcpause_15_read_inside_an_async_function() {
     assert_prints_true(
-        "async fn probe() -> bool {
-    let before = gc_pause_count();
-    gc_minor_collect();
-    return gc_pause_count() > before;
-}
-async fn main() {
-    println(await probe());
-}
-",
+        "fn probe() -> bool {\n    let before = gc_pause_count();\n    gc_minor_collect();\n    return gc_pause_count() > before;\n}\nfn main() {\n    println(probe());\n}\n",
     );
 }
 
 #[test]
 fn gcpause_16_stops_from_other_tasks_are_visible() {
     assert_prints_true(&format!(
-        "{CHURN}async fn worker(objects: i64) -> i64 {{
-    return churn(objects);
-}}
-async fn main() {{
-    let minors = gc_minor_collections();
-    let before = gc_pause_count();
-    let first = spawn worker(1000000);
-    let second = spawn worker(1000000);
-    let done = await first + await second;
-    let collected = gc_minor_collections() - minors;
-    println(done == 2000000 && collected > 0 && gc_pause_count() - before >= collected);
-}}
-"
+        "{CHURN}fn worker(objects: i64) -> i64 {{\n    return churn(objects);\n}}\nfn main() {{\n    let minors = gc_minor_collections();\n    let before = gc_pause_count();\n    let first = spawn worker(1000000);\n    let second = spawn worker(1000000);\n    let done = first.join() + second.join();\n    let collected = gc_minor_collections() - minors;\n    println(done == 2000000 && collected > 0 && gc_pause_count() - before >= collected);\n}}\n"
     ));
 }
 
 #[test]
 fn gcpause_17_reads_hold_across_task_suspension() {
     assert_prints_true(
-        "async fn main() {
-    let count = gc_pause_count();
-    gc_minor_collect();
-    await yield();
-    let later = gc_pause_count();
-    await sleep(1);
-    println(later > count && gc_pause_count() >= later);
-}
-",
+        "fn main() {\n    let count = gc_pause_count();\n    gc_minor_collect();\n    yield();\n    let later = gc_pause_count();\n    sleep(1);\n    println(later > count && gc_pause_count() >= later);\n}\n",
     );
 }
 

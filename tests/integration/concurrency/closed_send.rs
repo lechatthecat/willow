@@ -4,7 +4,7 @@ use std::time::Duration;
 // Each matrix row checks the panic message, skipped success continuation,
 // lexical recovery, preservation of the buffered value, and closed-empty None.
 // All executions have a hang guard; synchronization uses channels, not sleeps.
-fn recovered_send(async_prefix: &str, ty: &str, value: &str, select: bool, bounded: bool) {
+fn recovered_send(wait_prefix: &str, ty: &str, value: &str, select: bool, bounded: bool) {
     let constructor = if bounded { "with_capacity(1)" } else { "new()" };
     let operation = if select {
         format!(
@@ -15,7 +15,7 @@ fn recovered_send(async_prefix: &str, ty: &str, value: &str, select: bool, bound
     };
     let source = format!(
         r#"
-{async_prefix}fn main() {{
+fn main() {{ {wait_prefix}
     let ch = Channel<{ty}>::{constructor};
     ch.send({value});
     ch.close();
@@ -59,19 +59,19 @@ closed_send_case!(
     false,
     true
 );
-closed_send_case!(closed_send_async_i64, "async ", "i64", "42", false, true);
+closed_send_case!(closed_send_async_i64, "yield();", "i64", "42", false, true);
 closed_send_case!(
     closed_send_async_bool,
-    "async ",
+    "yield();",
     "bool",
     "false",
     false,
     false
 );
-closed_send_case!(closed_send_async_f64, "async ", "f64", "2.5", false, true);
+closed_send_case!(closed_send_async_f64, "yield();", "f64", "2.5", false, true);
 closed_send_case!(
     closed_send_async_string,
-    "async ",
+    "yield();",
     "String",
     "\"value\" + 42.to_string()",
     false,
@@ -97,7 +97,7 @@ closed_send_case!(
 );
 closed_send_case!(
     closed_send_async_select_i64,
-    "async ",
+    "yield();",
     "i64",
     "42",
     true,
@@ -105,7 +105,7 @@ closed_send_case!(
 );
 closed_send_case!(
     closed_send_async_select_bool,
-    "async ",
+    "yield();",
     "bool",
     "false",
     true,
@@ -113,7 +113,7 @@ closed_send_case!(
 );
 closed_send_case!(
     closed_send_async_select_f64,
-    "async ",
+    "yield();",
     "f64",
     "2.5",
     true,
@@ -121,7 +121,7 @@ closed_send_case!(
 );
 closed_send_case!(
     closed_send_async_select_string,
-    "async ",
+    "yield();",
     "String",
     "\"value\" + 42.to_string()",
     true,
@@ -137,7 +137,7 @@ closed_send_case!(
 );
 closed_send_case!(
     closed_send_async_inline_option,
-    "async ",
+    "yield();",
     "Option<String>",
     "Some(\"kept\")",
     false,
@@ -145,7 +145,7 @@ closed_send_case!(
 );
 closed_send_case!(
     closed_send_async_select_inline_option,
-    "async ",
+    "yield();",
     "Option<String>",
     "Some(\"kept\")",
     true,
@@ -162,7 +162,7 @@ closed_send_case!(
 );
 closed_send_case!(
     closed_send_select_result_infers_payload,
-    "async ",
+    "yield();",
     "Result<i64, String>",
     "Ok(7)",
     true,
@@ -179,13 +179,13 @@ fn closed_send_select_rejects_wrong_variant_payload() {
 
 #[test]
 fn closed_send_unrecovered_exits_without_success() {
-    for prefix in ["", "async "] {
+    for prefix in ["", "yield();"] {
         for operation in [
             "ch.send(2);",
             "select { ch.send(2) => { println(\"bad arm\"); } }",
         ] {
             let source = format!(
-                "{prefix}fn main() {{ let ch = Channel<i64>::new(); ch.close(); {operation} println(\"bad continuation\"); }}"
+                "fn main() {{ {prefix} let ch = Channel<i64>::new(); ch.close(); {operation} println(\"bad continuation\"); }}"
             );
             let (out, ok) = compile_and_run_with_runtime_env(&source, &[], Duration::from_secs(60));
             assert!(!ok, "{out}");
@@ -218,7 +218,7 @@ fn send(ch: Channel<i64>) {
     ch.send(1);
     println("bad helper continuation");
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.close();
     if true {
@@ -245,7 +245,7 @@ fn closed_send_select_entry_closes_channel_and_evaluates_value_once() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
 fn value(ch: Channel<i64>) -> i64 { println("value"); ch.close(); return 2; }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} }
@@ -268,7 +268,7 @@ async fn main() {
 fn closed_send_open_full_select_uses_default_then_sends_after_drain() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::with_capacity(1);
     ch.send(1);
     select { ch.send(2) => { println("bad"); } default => { println("full"); } }
@@ -287,7 +287,7 @@ async fn main() {
 #[test]
 fn closed_send_many_producers_recover_on_close() {
     let source = r#"
-async fn sender(ch: Channel<String>, started: Channel<i64>, done: Channel<i64>) {
+fn sender(ch: Channel<String>, started: Channel<i64>, done: Channel<i64>) {
     if true {
     defer match recover() { Some(info) => { if info.message != "send on closed channel" { println("wrong panic"); } }, None => println("missing panic") }
     started.send(1);
@@ -296,7 +296,7 @@ async fn sender(ch: Channel<String>, started: Channel<i64>, done: Channel<i64>) 
     }
     done.send(1);
 }
-async fn main() {
+fn main() {
     let ch = Channel<String>::with_capacity(1);
     ch.send("kept");
     let started = Channel<i64>::new();
@@ -307,7 +307,7 @@ async fn main() {
     println(started.recv() + started.recv() + started.recv());
     ch.close();
     println(done.recv() + done.recv() + done.recv());
-    await a; await b; await c;
+    a.join(); b.join(); c.join();
     println(ch.recv());
     println(ch.recv_opt().is_none());
 }
@@ -335,10 +335,10 @@ async fn main() {
 
 #[test]
 fn closed_send_repeated_boxed_select_recovery_keeps_live_values() {
-    for prefix in ["", "async "] {
+    for prefix in ["", "yield();"] {
         let source = format!(
             r#"
-{prefix}fn main() {{
+fn main() {{ {prefix}
     let ch = Channel<Option<String>>::new();
     ch.close();
     let keep = Channel<String>::new();
@@ -371,7 +371,7 @@ fn closed_send_repeated_boxed_select_recovery_keeps_live_values() {
 fn closed_send_select_cleans_losing_waiters_before_recovery() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-async fn main() {
+fn main() {
     let full = Channel<i64>::with_capacity(1);
     full.send(11);
     let empty = Channel<i64>::new();
@@ -403,7 +403,7 @@ async fn main() {
 fn closed_send_sync_blocked_helper_is_woken_by_close() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-async fn closer(ch: Channel<String>, started: Channel<i64>) {
+fn closer(ch: Channel<String>, started: Channel<i64>) {
     started.recv();
     ch.close();
 }
@@ -412,7 +412,7 @@ fn send(ch: Channel<String>, started: Channel<i64>) {
     ch.send("rejected" + 7.to_string());
     println("bad helper");
 }
-async fn main() {
+fn main() {
     let ch = Channel<String>::with_capacity(1);
     ch.send("kept");
     let started = Channel<i64>::new();
@@ -422,7 +422,7 @@ async fn main() {
         send(ch, started);
         println("bad caller");
     }
-    await task;
+    task.join();
     println(ch.recv());
     println(ch.recv_opt().is_none());
 }

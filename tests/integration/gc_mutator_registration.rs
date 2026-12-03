@@ -47,8 +47,8 @@ fn double(value: i64) -> i64 {
     return value * 2;
 }
 
-async fn total(values: FrozenArray<i64>) -> i64 {
-    let mapped = await parallel::map(values, double);
+fn total(values: FrozenArray<i64>) -> i64 {
+    let mapped = parallel::map(values, double).join();
     let mut sum = 0;
     let mut index = 0;
     while index < mapped.len() {
@@ -58,13 +58,13 @@ async fn total(values: FrozenArray<i64>) -> i64 {
     return sum;
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 2, 3, 4, 5, 6, 7, 8];
     let frozen = values.freeze();
     let mut round = 0;
     let mut sum = 0;
     while round < 4 {
-        sum = sum + await total(frozen);
+        sum = sum + total(frozen);
         gc_collect();
         round = round + 1;
     }
@@ -75,29 +75,29 @@ async fn main() {
 const NET_TWO_EXCHANGES: &str = r#"
 import std::net;
 
-async fn exchange(message: String) -> String {
-    match await attempt(message) {
+fn exchange(message: String) -> String {
+    match attempt(message) {
         Ok(text) => return text,
         Err(error) => return "net failed",
     }
 }
 
-async fn attempt(message: String) -> Result<String, IoError> {
+fn attempt(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    (await net::write_async(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    let client = (net::connect_async(address).join())?;
+    (net::write_async(client, message).join())?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     return Ok(got);
 }
 
-async fn main() {
+fn main() {
     let first = spawn exchange("first");
     let second = spawn exchange("second");
-    println(await first);
-    println(await second);
+    println(first.join());
+    println(second.join());
 }
 "#;
 
@@ -136,7 +136,7 @@ fn triple(value: i64) -> i64 {
     return value * 3;
 }
 
-async fn churn(count: i64) -> i64 {
+fn churn(count: i64) -> i64 {
     let mut scratch: Array<String> = [];
     let mut index = 0;
     while index < count {
@@ -146,12 +146,12 @@ async fn churn(count: i64) -> i64 {
     return scratch.len();
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 2, 3];
     let frozen = values.freeze();
-    let first = await parallel::map(frozen, triple);
-    println(await churn(48));
-    let second = await parallel::map(frozen, triple);
+    let first = parallel::map(frozen, triple).join();
+    println(churn(48));
+    let second = parallel::map(frozen, triple).join();
     println(first.to_string());
     println(second.to_string());
 }
@@ -194,17 +194,17 @@ fn gcreg_06_many_async_tasks_and_collections() {
         r#"
 import std::collections::Array;
 
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     let mut ticks = 0;
     while ticks < id % 3 + 1 {
-        await sleep(1);
+        sleep(1);
         gc_collect();
         ticks = ticks + 1;
     }
     return id;
 }
 
-async fn main() {
+fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut id = 1;
     while id <= 12 {
@@ -214,7 +214,7 @@ async fn main() {
     let mut total = 0;
     let mut index = 0;
     while index < tasks.len() {
-        total = total + await tasks[index];
+        total = total + tasks[index].join();
         index = index + 1;
     }
     println(total);
@@ -237,12 +237,12 @@ fn negate(value: i64) -> i64 {
     return 0 - value;
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [4, 5, 6];
     let frozen = values.freeze();
     let mut round = 0;
     while round < 6 {
-        let mapped = await parallel::map(frozen, negate);
+        let mapped = parallel::map(frozen, negate).join();
         gc_collect();
         gc_minor_collect();
         if round == 5 {
@@ -263,7 +263,7 @@ fn gcreg_08_a_channel_across_the_worker_pool() {
     // reaches — a single-mutator scan never sees them.
     assert_env(
         r#"
-async fn producer(ch: Channel<String>) {
+fn producer(ch: Channel<String>) {
     let mut index = 0;
     while index < 3 {
         ch.send("item");
@@ -273,13 +273,13 @@ async fn producer(ch: Channel<String>) {
     ch.close();
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<String>::new();
     let handle = spawn producer(ch);
     println(ch.recv());
     println(ch.recv());
     println(ch.recv());
-    await handle;
+    handle.join();
 }
 "#,
         &[("WILLOW_WORKERS", "4"), ("WILLOW_GC_STRESS", "alloc")],
@@ -294,9 +294,9 @@ fn gcreg_09_a_lambda_mapper_under_stress() {
 import std::collections::Array;
 import std::parallel;
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [2, 4, 6, 8];
-    let mapped = await parallel::map(values.freeze(), |value| value + 1);
+    let mapped = parallel::map(values.freeze(), |value| value + 1).join();
     println(mapped.to_string());
 }
 "#,
@@ -318,9 +318,9 @@ fn square(value: i64) -> i64 {
     return value * value;
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [3, 5, 7];
-    let mapped = await parallel::map(values.freeze(), square);
+    let mapped = parallel::map(values.freeze(), square).join();
     let mut round = 0;
     while round < 8 {
         gc_collect();
@@ -360,13 +360,13 @@ fn double(value: i64) -> i64 {
     return value * 2;
 }
 
-async fn main() {
+fn main() {
     let ledger = new Ledger(0, "ledger");
     let values: Array<i64> = [1, 2, 3, 4];
     let frozen = values.freeze();
     let mut round = 0;
     while round < 3 {
-        let mapped = await parallel::map(frozen, double);
+        let mapped = parallel::map(frozen, double).join();
         let mut index = 0;
         while index < mapped.len() {
             ledger.total = ledger.total + mapped[index];
@@ -395,16 +395,16 @@ fn double(value: i64) -> i64 {
     return value * 2;
 }
 
-async fn mapped_sum(values: FrozenArray<i64>) -> i64 {
+fn mapped_sum(values: FrozenArray<i64>) -> i64 {
     defer println("done");
-    let mapped = await parallel::map(values, double);
+    let mapped = parallel::map(values, double).join();
     gc_collect();
     return mapped[0] + mapped[1];
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [10, 20];
-    println(await mapped_sum(values.freeze()));
+    println(mapped_sum(values.freeze()));
 }
 "#,
         &[("WILLOW_WORKERS", "4"), ("WILLOW_GC_STRESS", "alloc")],
@@ -428,9 +428,9 @@ fn tag(value: i64) -> i64 {
     return 0;
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 22, 333];
-    let mapped = await parallel::map(values.freeze(), tag);
+    let mapped = parallel::map(values.freeze(), tag).join();
     println(mapped.to_string());
 }
 "#,
@@ -459,9 +459,9 @@ fn width(value: i64) -> i64 {
     return 0;
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [2, 3, 4];
-    let mapped = await parallel::map(values.freeze(), width);
+    let mapped = parallel::map(values.freeze(), width).join();
     gc_collect();
     println(mapped.to_string());
 }
@@ -512,8 +512,8 @@ fn double(value: i64) -> i64 {
     return value * 2;
 }
 
-async fn feed(ch: Channel<i64>, values: FrozenArray<i64>) {
-    let mapped = await parallel::map(values, double);
+fn feed(ch: Channel<i64>, values: FrozenArray<i64>) {
+    let mapped = parallel::map(values, double).join();
     let mut index = 0;
     while index < mapped.len() {
         ch.send(mapped[index]);
@@ -523,7 +523,7 @@ async fn feed(ch: Channel<i64>, values: FrozenArray<i64>) {
     ch.close();
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 2, 3];
     let ch = Channel<i64>::new();
     let handle = spawn feed(ch, values.freeze());
@@ -534,7 +534,7 @@ async fn main() {
         gc_collect();
         taken = taken + 1;
     }
-    await handle;
+    handle.join();
     println(total);
 }
 "#,
@@ -571,21 +571,21 @@ fn gcreg_20_net_across_parked_sleeps() {
         r#"
 import std::net;
 
-async fn exchange(message: String) -> Result<String, IoError> {
+fn exchange(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
-    await sleep(1);
+    sleep(1);
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    await sleep(1);
-    (await net::write_async(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    let client = (net::connect_async(address).join())?;
+    sleep(1);
+    (net::write_async(client, message).join())?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     return Ok(got);
 }
 
-async fn main() {
-    match await exchange("after parking") {
+fn main() {
+    match exchange("after parking") {
         Ok(text) => println(text),
         Err(error) => println("net failed"),
     }

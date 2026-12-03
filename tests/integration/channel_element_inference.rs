@@ -78,23 +78,7 @@ fn assert_channels(source: &str, expected: &str, functions: &[&str]) {
 fn channel_element_01_annotated_string_round_trip() {
     assert_channels(
         &format!(
-            "async fn relay(count: i64) -> String {{
-    let ch: Channel<String> = Channel::new();
-    let mut i = 0;
-    while i < count {{
-        ch.send(\"value \" + i.to_string());
-        i = i + 1;
-    }}
-{PAD}    let mut out = \"\";
-    let mut k = 0;
-    while k < count {{
-        out = out + ch.recv() + \";\";
-        k = k + 1;
-    }}
-    return out;
-}}
-async fn main() {{ println(await relay(4)); }}
-"
+            "fn relay(count: i64) -> String {{\n    let ch: Channel<String> = Channel::new();\n    let mut i = 0;\n    while i < count {{\n        ch.send(\"value \" + i.to_string());\n        i = i + 1;\n    }}\n{PAD}    let mut out = \"\";\n    let mut k = 0;\n    while k < count {{\n        out = out + ch.recv() + \";\";\n        k = k + 1;\n    }}\n    return out;\n}}\nfn main() {{ println(relay(4)); }}\n"
         ),
         "value 0;value 1;value 2;value 3;\n",
         &["relay", "main"],
@@ -108,23 +92,7 @@ async fn main() {{ println(await relay(4)); }}
 fn channel_element_02_explicit_type_argument_unchanged() {
     assert_channels(
         &format!(
-            "async fn relay(count: i64) -> String {{
-    let ch = Channel<String>::new();
-    let mut i = 0;
-    while i < count {{
-        ch.send(\"value \" + i.to_string());
-        i = i + 1;
-    }}
-{PAD}    let mut out = \"\";
-    let mut k = 0;
-    while k < count {{
-        out = out + ch.recv() + \";\";
-        k = k + 1;
-    }}
-    return out;
-}}
-async fn main() {{ println(await relay(4)); }}
-"
+            "fn relay(count: i64) -> String {{\n    let ch = Channel<String>::new();\n    let mut i = 0;\n    while i < count {{\n        ch.send(\"value \" + i.to_string());\n        i = i + 1;\n    }}\n{PAD}    let mut out = \"\";\n    let mut k = 0;\n    while k < count {{\n        out = out + ch.recv() + \";\";\n        k = k + 1;\n    }}\n    return out;\n}}\nfn main() {{ println(relay(4)); }}\n"
         ),
         "value 0;value 1;value 2;value 3;\n",
         &["relay", "main"],
@@ -137,23 +105,7 @@ async fn main() {{ println(await relay(4)); }}
 fn channel_element_03_annotated_i64_stays_a_scalar() {
     assert_channels(
         &format!(
-            "async fn total(count: i64) -> i64 {{
-    let ch: Channel<i64> = Channel::new();
-    let mut i = 0;
-    while i < count {{
-        ch.send(i * i);
-        i = i + 1;
-    }}
-{PAD}    let mut sum = 0;
-    let mut k = 0;
-    while k < count {{
-        sum = sum + ch.recv();
-        k = k + 1;
-    }}
-    return sum;
-}}
-async fn main() {{ println((await total(5)).to_string()); }}
-"
+            "fn total(count: i64) -> i64 {{\n    let ch: Channel<i64> = Channel::new();\n    let mut i = 0;\n    while i < count {{\n        ch.send(i * i);\n        i = i + 1;\n    }}\n{PAD}    let mut sum = 0;\n    let mut k = 0;\n    while k < count {{\n        sum = sum + ch.recv();\n        k = k + 1;\n    }}\n    return sum;\n}}\nfn main() {{ println((total(5)).to_string()); }}\n"
         ),
         "30\n",
         &["total", "main"],
@@ -167,21 +119,7 @@ async fn main() {{ println((await total(5)).to_string()); }}
 fn channel_element_04_annotated_bool() {
     assert_channels(
         &format!(
-            "async fn flags() -> String {{
-    let ch: Channel<bool> = Channel::new();
-    ch.send(true);
-    ch.send(false);
-    ch.send(true);
-{PAD}    let mut out = \"\";
-    let mut k = 0;
-    while k < 3 {{
-        out = out + ch.recv().to_string() + \";\";
-        k = k + 1;
-    }}
-    return out;
-}}
-async fn main() {{ println(await flags()); }}
-"
+            "fn flags() -> String {{\n    let ch: Channel<bool> = Channel::new();\n    ch.send(true);\n    ch.send(false);\n    ch.send(true);\n{PAD}    let mut out = \"\";\n    let mut k = 0;\n    while k < 3 {{\n        out = out + ch.recv().to_string() + \";\";\n        k = k + 1;\n    }}\n    return out;\n}}\nfn main() {{ println(flags()); }}\n"
         ),
         "true;false;true;\n",
         &["flags", "main"],
@@ -193,20 +131,7 @@ async fn main() {{ println(await flags()); }}
 fn channel_element_05_annotated_f64() {
     assert_channels(
         &format!(
-            "async fn ratios() -> String {{
-    let ch: Channel<f64> = Channel::new();
-    ch.send(1.5);
-    ch.send(2.25);
-{PAD}    let mut out = \"\";
-    let mut k = 0;
-    while k < 2 {{
-        out = out + ch.recv().to_string() + \";\";
-        k = k + 1;
-    }}
-    return out;
-}}
-async fn main() {{ println(await ratios()); }}
-"
+            "fn ratios() -> String {{\n    let ch: Channel<f64> = Channel::new();\n    ch.send(1.5);\n    ch.send(2.25);\n{PAD}    let mut out = \"\";\n    let mut k = 0;\n    while k < 2 {{\n        out = out + ch.recv().to_string() + \";\";\n        k = k + 1;\n    }}\n    return out;\n}}\nfn main() {{ println(ratios()); }}\n"
         ),
         "1.5;2.25;\n",
         &["ratios", "main"],
@@ -220,30 +145,7 @@ async fn main() {{ println(await ratios()); }}
 fn channel_element_06_annotated_class_element() {
     assert_channels(
         &format!(
-            "class Note {{
-    pub text: String;
-    pub weight: i64;
-}}
-async fn notes(count: i64) -> String {{
-    let ch: Channel<Note> = Channel::new();
-    let mut i = 0;
-    while i < count {{
-        ch.send(new Note(\"note \" + i.to_string(), i));
-        i = i + 1;
-    }}
-{PAD}    let mut out = \"\";
-    let mut sum = 0;
-    let mut k = 0;
-    while k < count {{
-        let note = ch.recv();
-        sum = sum + note.weight;
-        out = out + note.text + \";\";
-        k = k + 1;
-    }}
-    return sum.to_string() + \" \" + out;
-}}
-async fn main() {{ println(await notes(4)); }}
-"
+            "class Note {{\n    pub text: String;\n    pub weight: i64;\n}}\nfn notes(count: i64) -> String {{\n    let ch: Channel<Note> = Channel::new();\n    let mut i = 0;\n    while i < count {{\n        ch.send(new Note(\"note \" + i.to_string(), i));\n        i = i + 1;\n    }}\n{PAD}    let mut out = \"\";\n    let mut sum = 0;\n    let mut k = 0;\n    while k < count {{\n        let note = ch.recv();\n        sum = sum + note.weight;\n        out = out + note.text + \";\";\n        k = k + 1;\n    }}\n    return sum.to_string() + \" \" + out;\n}}\nfn main() {{ println(notes(4)); }}\n"
         ),
         "6 note 0;note 1;note 2;note 3;\n",
         &["notes", "main"],
@@ -256,23 +158,7 @@ async fn main() {{ println(await notes(4)); }}
 fn channel_element_07_annotated_enum_element() {
     assert_channels(
         &format!(
-            "enum Tone {{ Flat, Sharp(String) }}
-async fn tones() -> String {{
-    let ch: Channel<Tone> = Channel::new();
-    ch.send(Tone::Sharp(\"high \" + \"c\"));
-    ch.send(Tone::Flat);
-    ch.send(Tone::Sharp(\"low \" + \"g\"));
-{PAD}    let mut out = \"\";
-    let mut k = 0;
-    while k < 3 {{
-        let tone = ch.recv();
-        out = out + match tone {{ Flat => \"flat\", Sharp(name) => name }} + \";\";
-        k = k + 1;
-    }}
-    return out;
-}}
-async fn main() {{ println(await tones()); }}
-"
+            "enum Tone {{ Flat, Sharp(String) }}\nfn tones() -> String {{\n    let ch: Channel<Tone> = Channel::new();\n    ch.send(Tone::Sharp(\"high \" + \"c\"));\n    ch.send(Tone::Flat);\n    ch.send(Tone::Sharp(\"low \" + \"g\"));\n{PAD}    let mut out = \"\";\n    let mut k = 0;\n    while k < 3 {{\n        let tone = ch.recv();\n        out = out + match tone {{ Flat => \"flat\", Sharp(name) => name }} + \";\";\n        k = k + 1;\n    }}\n    return out;\n}}\nfn main() {{ println(tones()); }}\n"
         ),
         "high c;flat;low g;\n",
         &["tones", "main"],
@@ -285,27 +171,7 @@ async fn main() {{ println(await tones()); }}
 fn channel_element_08_deep_buffer_across_a_collection() {
     assert_channels(
         &format!(
-            "async fn relay(count: i64) -> String {{
-    let ch: Channel<String> = Channel::new();
-    let mut i = 0;
-    while i < count {{
-        ch.send(\"v\" + i.to_string());
-        i = i + 1;
-    }}
-{PAD}    let mut first = \"\";
-    let mut last = \"\";
-    let mut k = 0;
-    while k < count {{
-        last = ch.recv();
-        if k == 0 {{
-            first = last;
-        }}
-        k = k + 1;
-    }}
-    return first + \"..\" + last;
-}}
-async fn main() {{ println(await relay(64)); }}
-"
+            "fn relay(count: i64) -> String {{\n    let ch: Channel<String> = Channel::new();\n    let mut i = 0;\n    while i < count {{\n        ch.send(\"v\" + i.to_string());\n        i = i + 1;\n    }}\n{PAD}    let mut first = \"\";\n    let mut last = \"\";\n    let mut k = 0;\n    while k < count {{\n        last = ch.recv();\n        if k == 0 {{\n            first = last;\n        }}\n        k = k + 1;\n    }}\n    return first + \"..\" + last;\n}}\nfn main() {{ println(relay(64)); }}\n"
         ),
         "v0..v63\n",
         &["relay", "main"],
@@ -318,22 +184,7 @@ async fn main() {{ println(await relay(64)); }}
 #[test]
 fn channel_element_09_annotated_channel_across_a_task() {
     assert_channels(
-        "async fn consume(ch: Channel<String>, count: i64) -> String {
-    let mut out = \"\";
-    let mut i = 0;
-    while i < count {
-        out = out + ch.recv() + \";\";
-        i = i + 1;
-    }
-    return out;
-}
-async fn main() {
-    let ch: Channel<String> = Channel::new();
-    ch.send(\"a\" + \"lpha\");
-    ch.send(\"b\" + \"eta\");
-    println(await consume(ch, 2));
-}
-",
+        "fn consume(ch: Channel<String>, count: i64) -> String {\n    let mut out = \"\";\n    let mut i = 0;\n    while i < count {\n        out = out + ch.recv() + \";\";\n        i = i + 1;\n    }\n    return out;\n}\nfn main() {\n    let ch: Channel<String> = Channel::new();\n    ch.send(\"a\" + \"lpha\");\n    ch.send(\"b\" + \"eta\");\n    println(consume(ch, 2));\n}\n",
         "alpha;beta;\n",
         &["consume", "main"],
     );
@@ -345,21 +196,7 @@ async fn main() {
 #[test]
 fn channel_element_10_annotated_channel_in_a_select() {
     assert_channels(
-        "fn take(ch: Channel<String>) -> String {
-    let mut got = \"none\";
-    select {
-        let v = ch.recv() => { got = v; }
-        default => { got = \"idle\"; }
-    }
-    return got;
-}
-async fn main() {
-    let ch: Channel<String> = Channel::new();
-    println(take(ch));
-    ch.send(\"que\" + \"ued\");
-    println(take(ch));
-}
-",
+        "fn take(ch: Channel<String>) -> String {\n    let mut got = \"none\";\n    select {\n        let v = ch.recv() => { got = v; }\n        default => { got = \"idle\"; }\n    }\n    return got;\n}\nfn main() {\n    let ch: Channel<String> = Channel::new();\n    println(take(ch));\n    ch.send(\"que\" + \"ued\");\n    println(take(ch));\n}\n",
         "idle\nqueued\n",
         &["take", "main"],
     );
@@ -371,21 +208,7 @@ async fn main() {
 fn channel_element_11_two_element_types_side_by_side() {
     assert_channels(
         &format!(
-            "async fn both() -> String {{
-    let words: Channel<String> = Channel::new();
-    let counts: Channel<i64> = Channel::new();
-    words.send(\"one \" + \"two\");
-    counts.send(7);
-    words.send(\"three\");
-    counts.send(9);
-{PAD}    let a = words.recv();
-    let b = counts.recv();
-    let c = words.recv();
-    let d = counts.recv();
-    return a + \"/\" + b.to_string() + \"/\" + c + \"/\" + d.to_string();
-}}
-async fn main() {{ println(await both()); }}
-"
+            "fn both() -> String {{\n    let words: Channel<String> = Channel::new();\n    let counts: Channel<i64> = Channel::new();\n    words.send(\"one \" + \"two\");\n    counts.send(7);\n    words.send(\"three\");\n    counts.send(9);\n{PAD}    let a = words.recv();\n    let b = counts.recv();\n    let c = words.recv();\n    let d = counts.recv();\n    return a + \"/\" + b.to_string() + \"/\" + c + \"/\" + d.to_string();\n}}\nfn main() {{ println(both()); }}\n"
         ),
         "one two/7/three/9\n",
         &["both", "main"],
@@ -398,14 +221,7 @@ async fn main() {{ println(await both()); }}
 fn channel_element_12_element_reachable_only_from_the_queue() {
     assert_channels(
         &format!(
-            "class Payload {{ pub body: String; }}
-async fn hold() -> String {{
-    let ch: Channel<Payload> = Channel::new();
-    ch.send(new Payload(\"held \" + \"value\"));
-{PAD}    return ch.recv().body;
-}}
-async fn main() {{ println(await hold()); }}
-"
+            "class Payload {{ pub body: String; }}\nfn hold() -> String {{\n    let ch: Channel<Payload> = Channel::new();\n    ch.send(new Payload(\"held \" + \"value\"));\n{PAD}    return ch.recv().body;\n}}\nfn main() {{ println(hold()); }}\n"
         ),
         "held value\n",
         &["hold", "main"],
@@ -419,17 +235,7 @@ async fn main() {{ println(await hold()); }}
 fn channel_element_13_annotated_channel_in_a_class_field() {
     assert_channels(
         &format!(
-            "class Hub {{
-    pub inbox: Channel<String>;
-}}
-async fn route() -> String {{
-    let ch: Channel<String> = Channel::new();
-    let hub = new Hub(ch);
-    hub.inbox.send(\"routed \" + \"message\");
-{PAD}    return hub.inbox.recv();
-}}
-async fn main() {{ println(await route()); }}
-"
+            "class Hub {{\n    pub inbox: Channel<String>;\n}}\nfn route() -> String {{\n    let ch: Channel<String> = Channel::new();\n    let hub = new Hub(ch);\n    hub.inbox.send(\"routed \" + \"message\");\n{PAD}    return hub.inbox.recv();\n}}\nfn main() {{ println(route()); }}\n"
         ),
         "routed message\n",
         &["route", "main"],
@@ -442,27 +248,7 @@ async fn main() {{ println(await route()); }}
 #[test]
 fn channel_element_14_buffer_reused_after_a_drain() {
     assert_channels(
-        "async fn twice() -> String {
-    let ch: Channel<String> = Channel::new();
-    ch.send(\"first \" + \"round\");
-    let mut padding = \"\";
-    let mut p = 0;
-    while p < 60 {
-        padding = \"pad \" + p.to_string();
-        p = p + 1;
-    }
-    let a = ch.recv();
-    ch.send(\"second \" + \"round\");
-    p = 0;
-    while p < 60 {
-        padding = \"pad \" + p.to_string();
-        p = p + 1;
-    }
-    let b = ch.recv();
-    return a + \"/\" + b;
-}
-async fn main() { println(await twice()); }
-",
+        "fn twice() -> String {\n    let ch: Channel<String> = Channel::new();\n    ch.send(\"first \" + \"round\");\n    let mut padding = \"\";\n    let mut p = 0;\n    while p < 60 {\n        padding = \"pad \" + p.to_string();\n        p = p + 1;\n    }\n    let a = ch.recv();\n    ch.send(\"second \" + \"round\");\n    p = 0;\n    while p < 60 {\n        padding = \"pad \" + p.to_string();\n        p = p + 1;\n    }\n    let b = ch.recv();\n    return a + \"/\" + b;\n}\nfn main() { println(twice()); }\n",
         "first round/second round\n",
         &["twice", "main"],
     );
@@ -475,19 +261,7 @@ async fn main() { println(await twice()); }
 fn channel_element_15_annotated_array_element() {
     assert_channels(
         &format!(
-            "import std::collections::Array;
-async fn rows() -> String {{
-    let ch: Channel<Array<i64>> = Channel::new();
-    let first: Array<i64> = [1, 2, 3];
-    let second: Array<i64> = [4, 5];
-    ch.send(first);
-    ch.send(second);
-{PAD}    let a = ch.recv();
-    let b = ch.recv();
-    return a.len().to_string() + \"/\" + b.len().to_string() + \"/\" + a[2].to_string();
-}}
-async fn main() {{ println(await rows()); }}
-"
+            "import std::collections::Array;\nfn rows() -> String {{\n    let ch: Channel<Array<i64>> = Channel::new();\n    let first: Array<i64> = [1, 2, 3];\n    let second: Array<i64> = [4, 5];\n    ch.send(first);\n    ch.send(second);\n{PAD}    let a = ch.recv();\n    let b = ch.recv();\n    return a.len().to_string() + \"/\" + b.len().to_string() + \"/\" + a[2].to_string();\n}}\nfn main() {{ println(rows()); }}\n"
         ),
         "3/2/3\n",
         &["rows", "main"],
@@ -499,13 +273,8 @@ async fn main() {{ println(await rows()); }}
 //     must keep being visible rather than silently becoming `i64`.
 #[test]
 fn channel_element_16_no_annotation_stays_void() {
-    let stderr = compile_error_stderr(
-        "async fn main() {
-    let ch = Channel::new();
-    ch.send(1);
-}
-",
-    );
+    let stderr =
+        compile_error_stderr("fn main() {\n    let ch = Channel::new();\n    ch.send(1);\n}\n");
     assert!(
         stderr.contains("E0802") && stderr.contains("Channel<void>"),
         "expected a send-into-`Channel<void>` error, got: {stderr}"
@@ -519,7 +288,7 @@ fn channel_element_16_no_annotation_stays_void() {
 fn channel_element_17_constructor_argument_uses_field_context() {
     assert_channels(
         &format!(
-            "class Hub {{ pub inbox: Channel<String>; }}\nasync fn main() {{\nlet hub = new Hub(Channel::new());\nhub.inbox.send(\"x\" + 1.to_string());\n{PAD}println(hub.inbox.recv());\n}}"
+            "class Hub {{ pub inbox: Channel<String>; }}\nfn main() {{\nlet hub = new Hub(Channel::new());\nhub.inbox.send(\"x\" + 1.to_string());\n{PAD}println(hub.inbox.recv());\n}}"
         ),
         "x1\n",
         &["main"],
@@ -538,22 +307,7 @@ fn channel_element_17_constructor_argument_uses_field_context() {
 fn channel_element_18_with_capacity_infers_from_the_annotation() {
     assert_channels(
         &format!(
-            "async fn main() {{
-    let ch: Channel<String> = Channel::with_capacity(8);
-    let mut i = 0;
-    while i < 4 {{
-        ch.send(\"held \" + i.to_string());
-        i = i + 1;
-    }}
-{PAD}    let mut out = \"\";
-    let mut k = 0;
-    while k < 4 {{
-        out = out + ch.recv() + \";\";
-        k = k + 1;
-    }}
-    println(out);
-}}
-"
+            "fn main() {{\n    let ch: Channel<String> = Channel::with_capacity(8);\n    let mut i = 0;\n    while i < 4 {{\n        ch.send(\"held \" + i.to_string());\n        i = i + 1;\n    }}\n{PAD}    let mut out = \"\";\n    let mut k = 0;\n    while k < 4 {{\n        out = out + ch.recv() + \";\";\n        k = k + 1;\n    }}\n    println(out);\n}}\n"
         ),
         "held 0;held 1;held 2;held 3;\n",
         &["main"],
@@ -566,7 +320,7 @@ fn channel_element_18_with_capacity_infers_from_the_annotation() {
 fn channel_element_18b_with_capacity_uses_field_context() {
     assert_channels(
         &format!(
-            "class Hub {{ pub inbox: Channel<String>; }}\nasync fn main() {{\nlet hub = new Hub(Channel::with_capacity(4));\nhub.inbox.send(\"x\" + 1.to_string());\n{PAD}println(hub.inbox.recv());\n}}"
+            "class Hub {{ pub inbox: Channel<String>; }}\nfn main() {{\nlet hub = new Hub(Channel::with_capacity(4));\nhub.inbox.send(\"x\" + 1.to_string());\n{PAD}println(hub.inbox.recv());\n}}"
         ),
         "x1\n",
         &["main"],
@@ -580,23 +334,7 @@ fn channel_element_18b_with_capacity_uses_field_context() {
 fn channel_element_19_bounded_channel_traces_its_buffer() {
     assert_channels(
         &format!(
-            "async fn relay(count: i64) -> String {{
-    let ch = Channel<String>::with_capacity(64);
-    let mut i = 0;
-    while i < count {{
-        ch.send(\"value \" + i.to_string());
-        i = i + 1;
-    }}
-{PAD}    let mut out = \"\";
-    let mut k = 0;
-    while k < count {{
-        out = out + ch.recv() + \";\";
-        k = k + 1;
-    }}
-    return out;
-}}
-async fn main() {{ println(await relay(4)); }}
-"
+            "fn relay(count: i64) -> String {{\n    let ch = Channel<String>::with_capacity(64);\n    let mut i = 0;\n    while i < count {{\n        ch.send(\"value \" + i.to_string());\n        i = i + 1;\n    }}\n{PAD}    let mut out = \"\";\n    let mut k = 0;\n    while k < count {{\n        out = out + ch.recv() + \";\";\n        k = k + 1;\n    }}\n    return out;\n}}\nfn main() {{ println(relay(4)); }}\n"
         ),
         "value 0;value 1;value 2;value 3;\n",
         &["relay", "main"],

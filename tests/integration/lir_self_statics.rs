@@ -353,13 +353,7 @@ fn main() { println(new Both().spelled()); }",
 #[test]
 fn lir_self_15_inside_an_async_method() {
     assert_project_output(
-        "class Slow {
-    pub n: i64;
-    pub static fn twice(v: i64) -> i64 { return v * 2; }
-    pub async fn doubled(self) -> i64 { return Self::twice(self.n); }
-}
-
-async fn main() { println(await new Slow(21).doubled()); }",
+        "class Slow {\n    pub n: i64;\n    pub static fn twice(v: i64) -> i64 { return v * 2; }\n    pub fn doubled(self) -> i64 { return Self::twice(self.n); }\n}\n\nfn main() { println(new Slow(21).doubled()); }",
         "42\n",
     );
 }
@@ -476,12 +470,7 @@ fn main() {
 #[test]
 fn lir_self_22_an_implicit_receiver_on_an_async_method() {
     assert_project_output(
-        "class Slow {
-    pub n: i64;
-    pub async fn doubled(step: i64) -> i64 { return self.n * 2 + step; }
-}
-
-async fn main() { println(await new Slow(20).doubled(2)); }",
+        "class Slow {\n    pub n: i64;\n    pub fn doubled(step: i64) -> i64 { return self.n * 2 + step; }\n}\n\nfn main() { println(new Slow(20).doubled(2)); }",
         "42\n",
     );
 }

@@ -222,7 +222,7 @@ fn unknown_function_suggests_the_nearest_visible_function() {
     for (name, source, callee, suggestion) in [
         (
             "leading word of a builtin",
-            "async fn main() { await yield_now(); }",
+            "fn main() { yield_now(); }",
             "yield_now",
             Some("yield"),
         ),

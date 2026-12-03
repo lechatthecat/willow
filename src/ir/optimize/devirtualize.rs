@@ -44,9 +44,8 @@ fn remove_use(local: LirLocalId, use_counts: &mut [u32], dead: &mut Vec<LirLocal
     }
 }
 
-/// Rewrite calls through locals that always hold one synchronous named
-/// function's value into direct calls. `direct` lists the functions a direct
-/// call may name (an `async` target would need its task protocol instead).
+/// Resolve calls through locals that always hold one named function while
+/// preserving whether the source invoked it in this task or spawned it.
 pub(crate) fn devirtualize_function_values(
     function: &mut SourceFunction,
     direct: &HashMap<FunctionId, usize>,
@@ -129,7 +128,7 @@ pub(crate) fn devirtualize_function_values(
                             HirExprKind;
                             Int, Float, Bool, Str, Binary, Unary, Call, Invoke, Print, Array,
                             Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral,
-                            StaticField, StaticCall, ReferenceArg, Range, Await, TryPropagate,
+                            StaticField, StaticCall, ReferenceArg, Range, Spawn, TryPropagate,
                             Lambda, Match, Select
                         ) => Def::Opaque,
                     };
@@ -199,6 +198,7 @@ pub(crate) fn devirtualize_function_values(
                 args,
                 params,
                 result,
+                spawn,
                 ..
             } = value
             else {
@@ -208,14 +208,33 @@ pub(crate) fn devirtualize_function_values(
                 continue;
             };
             remove_use(*callee, &mut use_counts, &mut dead);
-            *value = LirRvalue::DirectCall {
-                callee: target,
-                args: std::mem::take(args),
-                params: std::mem::take(params),
-                result: result.clone(),
+            *value = if *spawn {
+                LirRvalue::StartTask {
+                    callee: target,
+                    args: std::mem::take(args),
+                    params: std::mem::take(params),
+                    output: result.clone(),
+                }
+            } else {
+                LirRvalue::DirectCall {
+                    callee: target,
+                    args: std::mem::take(args),
+                    params: std::mem::take(params),
+                    result: result.clone(),
+                }
             };
         }
     }
+    remove_dead_callable_bindings(function, dead, &sources, &def_blocks, &mut use_counts);
+}
+
+fn remove_dead_callable_bindings(
+    function: &mut SourceFunction,
+    mut dead: Vec<LirLocalId>,
+    sources: &[Def],
+    def_blocks: &[Option<usize>],
+    use_counts: &mut [u32],
+) {
     // Remove bindings the rewrite left unread. Each resolved local has
     // exactly one definition, a function reference or a copy; removing a
     // copy may leave its source unread in turn.
@@ -234,7 +253,7 @@ pub(crate) fn devirtualize_function_values(
         #[cfg(test)]
         REMOVAL_VISITS.with(|visits| visits.update(|(marks, scans)| (marks + 1, scans)));
         if let Def::Copy(source) = sources[id] {
-            remove_use(source, &mut use_counts, &mut dead);
+            remove_use(source, use_counts, &mut dead);
         }
     }
     for (block, changed) in function.blocks.iter_mut().zip(changed_blocks) {

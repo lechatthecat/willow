@@ -515,14 +515,14 @@ fn module_call_20_runs_inside_an_async_function() {
         r#"
 import util;
 
-async fn work() -> i64 {
+fn work() -> i64 {
     let before = util::add(1, 2);
-    await yield();
+    yield();
     return util::add(before, 4);
 }
 
-async fn main() {
-    println(await work());
+fn main() {
+    println(work());
 }
 "#,
     );
@@ -532,7 +532,7 @@ async fn main() {
     let (ok, stderr) = compile_temp_project_with_env_stderr(&refs(&owned), "main.wi", &LIR_LOG[..]);
     assert!(ok, "compile failed under the walker:\n{stderr}");
     assert!(
-        stderr.contains("compiling async `work` from lowered IR"),
+        stderr.contains("compiling `work` from lowered IR"),
         "async `work` did not come from the walker:\n{stderr}"
     );
 }

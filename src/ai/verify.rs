@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+#[path = "verify_storage.rs"]
+mod saved;
+
 const BASELINE_SIZE_LIMIT: usize = 64 * 1024 * 1024;
 
 struct LimitedWriter<W> {
@@ -96,6 +99,9 @@ impl EditManifest {
         Ok(())
     }
     pub(super) fn check(&self, baseline: &Baseline, root: &Path) -> Result<()> {
+        if let Some(stored) = &baseline.stored {
+            return self.check(stored.materialize(baseline)?.as_ref(), root);
+        }
         self.validate()?;
         ensure!(
             self.baseline_revision == baseline.revision,
@@ -610,8 +616,8 @@ fn declaration_signature(s: &symbols::Symbol, names: &display::TypeNames) -> Dec
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "BaselineWire")]
 pub struct Baseline {
     schema_version: u32,
     compiler: String,
@@ -631,6 +637,77 @@ pub struct Baseline {
     diagnostic_lookup: BTreeMap<String, usize>,
     #[serde(skip)]
     public_count: usize,
+    #[serde(skip)]
+    stored: Option<Arc<saved::Stored>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BaselineWire {
+    schema_version: u32,
+    compiler: String,
+    compatibility: String,
+    revision: String,
+    complete: bool,
+    diagnostics: Vec<DiagnosticFact>,
+    facts: im::OrdMap<String, Arc<Fact>>,
+    inputs: im::OrdMap<String, String>,
+}
+
+impl TryFrom<BaselineWire> for Baseline {
+    type Error = anyhow::Error;
+
+    fn try_from(wire: BaselineWire) -> Result<Self> {
+        let mut baseline = Self {
+            schema_version: wire.schema_version,
+            compiler: wire.compiler,
+            compatibility: wire.compatibility,
+            revision: wire.revision,
+            complete: wire.complete,
+            diagnostics: wire.diagnostics,
+            facts: wire.facts,
+            inputs: wire.inputs,
+            callers: im::OrdMap::new(),
+            index: None,
+            diagnostic_index: None,
+            diagnostic_lookup: BTreeMap::new(),
+            public_count: 0,
+            stored: None,
+        };
+        for (key, fact) in &baseline.facts {
+            for callee in &fact.callees {
+                baseline
+                    .callers
+                    .entry(callee.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
+        baseline.reindex()?;
+        Ok(baseline)
+    }
+}
+
+impl Serialize for Baseline {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeStruct};
+        if let Some(stored) = &self.stored {
+            return stored
+                .materialize(self)
+                .map_err(S::Error::custom)?
+                .serialize(serializer);
+        }
+        let mut wire = serializer.serialize_struct("Baseline", 8)?;
+        wire.serialize_field("schema_version", &self.schema_version)?;
+        wire.serialize_field("compiler", &self.compiler)?;
+        wire.serialize_field("compatibility", &self.compatibility)?;
+        wire.serialize_field("revision", &self.revision)?;
+        wire.serialize_field("complete", &self.complete)?;
+        wire.serialize_field("diagnostics", &self.diagnostics)?;
+        wire.serialize_field("facts", &self.facts)?;
+        wire.serialize_field("inputs", &self.inputs)?;
+        wire.end()
+    }
 }
 /// Identity metadata produced while constructing baseline declaration facts.
 /// Report adapters reuse it rather than enumerating declarations again.
@@ -663,6 +740,7 @@ pub struct Delta<T> {
 pub struct Effects {
     pub changed: Vec<Change<EffectState>>,
     pub new_e2604: Vec<DiagnosticFact>,
+    /// Stable wire name for newly invalid task joins.
     pub newly_non_awaitable: Vec<DiagnosticFact>,
 }
 #[derive(Debug, Serialize)]
@@ -840,6 +918,7 @@ impl Baseline {
                     diagnostic_index: None,
                     diagnostic_lookup: BTreeMap::new(),
                     public_count: 0,
+                    stored: None,
                 };
                 result.inputs.insert(
                     relative(
@@ -1170,6 +1249,7 @@ impl Baseline {
             diagnostic_index: None,
             diagnostic_lookup: BTreeMap::new(),
             public_count: 0,
+            stored: None,
         };
         configuration_inputs(Path::new(&snapshot.workspace), &mut result.inputs)?;
         result.normalize_diagnostics(&snapshot.workspace);
@@ -1189,6 +1269,7 @@ impl Baseline {
         hash_serialized(&(
             self.schema_version,
             &self.compiler,
+            &self.compatibility,
             self.complete,
             &self.facts,
             &self.diagnostics,
@@ -1254,8 +1335,12 @@ impl Baseline {
         Ok(())
     }
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.save_with(path, BASELINE_SIZE_LIMIT, std::io::BufWriter::new)
+        if let Some(stored) = &self.stored {
+            return stored.materialize(self)?.save(path);
+        }
+        saved::save(self, path, BASELINE_SIZE_LIMIT)
     }
+    #[cfg(test)]
     fn save_with<W: std::io::Write>(
         &self,
         path: &Path,
@@ -1291,6 +1376,9 @@ impl Baseline {
         Self::load_with_limit(path, BASELINE_SIZE_LIMIT)
     }
     fn load_with_limit(path: &Path, limit: usize) -> Result<Self> {
+        if let Some(stored) = saved::load(path, limit)? {
+            return Ok(stored);
+        }
         use std::io::Read;
         let file = std::fs::File::open(path)?;
         ensure!(
@@ -1313,24 +1401,19 @@ impl Baseline {
             result.revision == result.digest()?,
             "corrupt verification baseline digest"
         );
-        // Derived indexes are rebuilt once at the untrusted storage boundary.
-        result.callers.clear();
-        for (key, fact) in &result.facts {
+        // Deserialization restored derived indexes once. The untrusted storage
+        // boundary additionally rejects references outside the captured facts.
+        for fact in result.facts.values() {
             for callee in &fact.callees {
                 ensure!(
                     result.facts.contains_key(callee),
                     "dangling baseline callee"
                 );
-                result
-                    .callers
-                    .entry(callee.clone())
-                    .or_default()
-                    .insert(key.clone());
             }
         }
         result.diagnostics.sort();
         result.diagnostics.dedup();
-        result.reindex()?;
+        result.reindex_diagnostics()?;
         Ok(result)
     }
     pub fn compare(&self, after: &Self) -> Result<Report> {
@@ -1348,6 +1431,25 @@ impl Baseline {
             !self.complete || !after.complete || self.compatibility == after.compatibility,
             "incompatible verification configuration"
         );
+        if self.stored.is_some() || after.stored.is_some() {
+            if self.stored.is_some() && after.stored.is_some() && self.revision == after.revision {
+                return Ok(saved::unchanged_report(self, after));
+            }
+            let before_owned = self
+                .stored
+                .as_ref()
+                .map(|s| s.materialize(self))
+                .transpose()?;
+            let after_owned = after
+                .stored
+                .as_ref()
+                .map(|s| s.materialize(after))
+                .transpose()?;
+            return before_owned
+                .as_deref()
+                .unwrap_or(self)
+                .compare_impl(after_owned.as_deref().unwrap_or(after));
+        }
         let mut work = Work::default();
         let mut changed = BTreeSet::new();
         if self.complete && after.complete {
@@ -1470,10 +1572,9 @@ impl Baseline {
                 newly_non_awaitable: added
                     .iter()
                     .filter(|d| {
-                        d.code == "E0803"
-                            && (d.message.starts_with("cannot await value")
-                                || d.message
-                                    == "synchronous filesystem operations cannot be awaited")
+                        d.code == "E0201"
+                            && (d.message.starts_with("no method `join` on type")
+                                || d.message.starts_with("no method `join_result` on type"))
                     })
                     .cloned()
                     .collect(),

@@ -298,10 +298,10 @@ fn queries_share_revision_and_match_compiler_facts() {
 
 #[test]
 fn timeout_branch_retries_but_success_branch_exits() {
-    let f = Fixture::new("async fn main() {}");
+    let f = Fixture::new("fn main() {}");
     let r = risk(
         &f,
-        r#"async fn main() {
+        r#"fn main() {
         let channel = Channel<i64>::new();
         while true {
             select {
@@ -438,10 +438,10 @@ fn retry_virtual_dispatch_includes_override_candidates() {
 
 #[test]
 fn lock_body_preserves_success_exit_and_repeating_path() {
-    let f = Fixture::new("async fn main() {}");
+    let f = Fixture::new("fn main() {}");
     let r = risk(
         &f,
-        r#"async fn main() {
+        r#"fn main() {
         let m = Mutex::new(0);
         while true {
             lock m as value {
@@ -757,10 +757,10 @@ fn risk_distinguishes_loop_timeout_retry_and_unreachable_effects() {
     assert_eq!(prints[0]["retry_detection"], "repetition-only");
     assert_eq!(prints[1]["execution_reachability"], "proven-unreachable");
     assert_eq!(prints[1]["new_side_effect"], "proven-absent");
-    let f = Fixture::new("async fn main() {}");
+    let f = Fixture::new("fn main() {}");
     let r = risk(
         &f,
-        "async fn main() { while true { select { sleep(1) => { println(1); continue; } } } }",
+        "fn main() { while true { select { sleep(1) => { println(1); continue; } } } }",
     );
     assert!(
         r["operations"]
@@ -800,11 +800,11 @@ fn callable_references_include_function_values_and_import_targets() {
 
 #[test]
 fn nested_select_and_defer_operands_preserve_evaluation_order() {
-    let f = Fixture::new("async fn main() {}");
+    let f = Fixture::new("fn main() {}");
     let r = risk(
         &f,
         r#"fn argument() -> i64 { println(7); return 1; }
-        async fn main() { while true {
+        fn main() { while true {
             defer println(argument());
             select { sleep(1) => { select { sleep(2) => { println(9); break; } } } }
         } }"#,
@@ -850,7 +850,7 @@ fn binding_forms_and_inherited_field_writes_keep_exact_reference_tokens() {
             let callback = |argument: i64| argument + 1;
             for index in 0..2 { println(callback(index)); }
         }
-        async fn main() {
+        fn main() {
             let mutex = Mutex::new(0);
             lock mutex as mut held { held = held + 1; }
             let channel = Channel<i64>::new();

@@ -18,16 +18,16 @@ fn allocate_after_len(xs: Array<i64>) -> Array<i64> { let n = xs.len(); return [
 fn allocate_before_len(xs: Array<i64>) -> i64 { let ys = [1]; return xs.len(); }
 fn make_array() -> Array<i64> { return [1]; }
 fn allocate_in_callee(xs: Array<i64>) -> Array<i64> { let n = xs.len(); return make_array(); }
-async fn async_select() { select { sleep(0) => {} } }
+fn async_select() { select { sleep(0) => {} } }
 fn sync_select() { select { sleep(0) => {} } }
-async fn select_with_io() { select { sleep(0) => { println(1); } } }
+fn select_with_io() { select { sleep(0) => { println(1); } } }
 class Selector {
-    pub async fn wait(self) { select { sleep(0) => {} } }
+    pub fn wait(self) { select { sleep(0) => {} } }
 }
-async fn main() {
+fn main() {
     println(float_div(6.0, 2.0));
     println(int_rem(5));
     println(concat("effect", " precision"));
     println(allocate_after_len([1]).len());
-    await async_select();
+    async_select();
 }

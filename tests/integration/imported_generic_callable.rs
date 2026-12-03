@@ -169,11 +169,25 @@ fn imported_generic_callable_symbols_scale_linearly() {
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout), "true\n".repeat(count));
         let symbols = project.defined_object_symbols();
-        assert_eq!(
-            symbols.iter().filter(|s| s.contains("$lambda.")).count(),
-            count,
-            "{symbols:?}"
-        );
+        // An erased callable carries the native entry and one shared task
+        // adapter triplet, regardless of how often the wrapper invokes it.
+        for role in ["", "$init", "$init$run", "$spawn"] {
+            assert_eq!(
+                symbols
+                    .iter()
+                    .filter(|symbol| {
+                        symbol.strip_prefix("$lambda.").is_some_and(|suffix| {
+                            let (index, actual_role) = suffix
+                                .find('$')
+                                .map_or((suffix, ""), |at| suffix.split_at(at));
+                            index.parse::<usize>().is_ok() && actual_role == role
+                        })
+                    })
+                    .count(),
+                count,
+                "role={role}: {symbols:?}",
+            );
+        }
         assert_eq!(
             symbols.iter().filter(|s| s.contains("call$mono$")).count(),
             1,

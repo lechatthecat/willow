@@ -18,17 +18,20 @@ class Number implements Value {
     pub value: i64;
     pub fn get(self) -> i64 { return self.value; }
 }
-async fn main() {
+fn main() {
     let values: Array<Value> = [new Number(42)];
-    await sleep(0);
+    sleep(0);
     println(values[0].get());
 }
 "#;
-    let (ok, errors) = compile_with_data_race_check(source);
-    assert!(!ok, "live non-Send interface array must be rejected");
-    assert!(errors.contains("E2402"), "{errors}");
-    assert!(errors.contains("`values` is retained"), "{errors}");
-    assert!(errors.contains("can suspend here"), "{errors}");
+    assert_same_task_retention(source, "42");
+    let transfer = source.replace(
+        "sleep(0);",
+        "let task = spawn consume(values); task.join();",
+    );
+    let transfer =
+        format!("{transfer} fn consume(values: Array<Value>) {{ println(values[0].get()); }}");
+    assert_spawn_rejected(&transfer);
 }
 
 #[test]
@@ -60,52 +63,50 @@ import std::collections::Array;
 class Holder {{ pub value: fn(i64) -> i64; }}
 fn identity(op: fn(i64) -> i64) -> fn(i64) -> i64 {{ return op; }}
 fn consume(op: fn(i64) -> i64, n: i64) {{ println(op(n)); }}
-async fn number() -> i64 {{ return 1; }}
-async fn main() {{
+fn number() -> i64 {{ return 1; }}
+fn main() {{
     let mut base = 1;
     let op: fn(i64) -> i64 = |x| {{ base = base + x; return base; }};
     let holder = new Holder(op);
     let ops: Array<fn(i64) -> i64> = [op];
-    consume({operand}, await number());
+    consume({operand}, number());
 }}
 "#
         );
-        let (ok, errors) = compile_with_data_race_check(&source);
-        assert!(!ok, "{operand}");
-        assert!(
-            errors.contains("E2402")
-                && errors.contains("intermediate value")
-                && errors.contains("operand evaluation can suspend"),
-            "{operand}: {errors}"
-        );
+        assert_same_task_retention(&source, "2");
+        assert_spawn_rejected(&source.replace("    consume(", "    spawn consume("));
     }
 }
 
 #[test]
 fn async_retention_patterns_and_saved_callee_rejected() {
-    for (body, label) in [
+    for (body, spawned) in [
         (
-            "match op { f => { await sleep(0); println(f(1)); } }",
-            "`f` is retained",
+            "match op { f => { sleep(0); println(f(1)); } }",
+            "match op { f => { sleep(0); spawn consume(f); } }",
         ),
         (
-            "match op { f if await choose() => {}, g => { println(g(1)); } }",
-            "intermediate value",
+            "match op { f if choose() => {}, g => { println(g(1)); } }",
+            "match op { f if choose() => {}, g => { spawn consume(g); } }",
         ),
-        ("defer op(1); await sleep(0);", "deferred callee"),
         (
-            "defer op(1); op = |x| x + 2; await sleep(0);",
-            "deferred callee",
+            "defer op(1); sleep(0);",
+            "defer spawn consume(op); sleep(0);",
+        ),
+        (
+            "defer op(1); op = |x| x + 2; sleep(0);",
+            "defer spawn consume(op); op = |x| x + 2; sleep(0);",
         ),
     ] {
-        let source = format!(
-            "async fn choose() -> bool {{ return false; }} async fn main() {{ let mut op: fn(i64) -> i64 = |x| x; {body} }}"
-        );
-        let (ok, errors) = compile_with_data_race_check(&source);
-        assert!(
-            !ok && errors.contains("E2402") && errors.contains(label),
-            "{body}: {errors}"
-        );
+        let prefix = "fn choose() -> bool { yield(); return false; } fn consume(op: fn(i64) -> i64) { println(op(1)); } fn main() { let mut base = 0; let mut op: fn(i64) -> i64 = |x| { base = base + x; println(base); return base; };";
+        let source = format!("{prefix} {body} }}");
+        let expected = if body.starts_with("defer") {
+            "1"
+        } else {
+            "1\n1"
+        };
+        assert_same_task_retention(&source, expected);
+        assert_spawn_rejected(&format!("{prefix} {spawned} }}"));
     }
 }
 
@@ -113,12 +114,12 @@ fn async_retention_patterns_and_saved_callee_rejected() {
 fn async_retention_ordered_cleanup_run_and_reject() {
     let (output, ok) = compile_and_run_with_runtime_env(
         r#"
-async fn work(flag: bool) {
+fn work(flag: bool) {
     let mut op: fn(i64) -> i64 = |x| x + 90;
     defer { if flag { op = |x| x + 1; } else { op = |x| x + 2; } println(op(1)); }
-    await sleep(0);
+    sleep(0);
 }
-async fn main() { await work(true); await work(false); }
+fn main() { work(true); work(false); }
 "#,
         &[
             ("WILLOW_WORKERS", "4"),
@@ -129,37 +130,30 @@ async fn main() { await work(true); await work(false); }
     );
     assert!(ok, "{output}");
     assert_eq!(output.trim(), "2\n3");
-    let (ok, errors) = compile_with_data_race_check(
-        r#"
-async fn work(flag: bool) {
-    let mut op: fn(i64) -> i64 = |x| x;
-    defer { if flag { op = |x| x + 1; } println(op(1)); }
-    await sleep(0);
-}
-async fn main() { await work(false); }
-"#,
+    assert_same_task_retention(
+        "fn work(flag: bool) { let mut base = 0; let mut op: fn(i64) -> i64 = |x| { base = base + x; return base; }; defer { if flag { op = |x| x + 1; } println(op(1)); } sleep(0); } fn main() { work(false); }",
+        "1",
     );
-    assert!(
-        !ok && errors.contains("E2402") && errors.contains("`op` is retained"),
-        "{errors}"
+    assert_spawn_rejected(
+        "fn consume(op: fn(i64) -> i64) { println(op(1)); } fn main() { let mut base = 0; let op: fn(i64) -> i64 = |x| { base = base + x; return base; }; defer spawn consume(op); sleep(0); }",
     );
 }
 
 #[test]
 fn async_retention_cleanup_continuations_run() {
     let source = r#"
-async fn main() {
+fn main() {
     let mut op: fn(i64) -> i64 = |x| x;
-    await sleep(0);
+    sleep(0);
     if true { defer { op = |x| x + 1; } }
     println(op(1));
-    while true { await sleep(0); defer { op = |x| x + 1; } break; }
+    while true { sleep(0); defer { op = |x| x + 1; } break; }
     println(op(1));
     op = |x| x;
     let mut i = 0;
     while i < 2 {
         println(op(1));
-        await sleep(0);
+        sleep(0);
         defer { op = |x| x + 1; }
         i = i + 1;
         continue;
@@ -185,12 +179,12 @@ async fn main() {
 fn async_retention_exhaustive_match_overwrites_run() {
     let source = r#"
 enum Tag { A, B }
-async fn work(flag: bool, tag: Tag) {
+fn work(flag: bool, tag: Tag) {
     let mut op: fn(i64) -> i64 = |x| x;
-    await sleep(0);
+    sleep(0);
     match flag { true => { op = |x| x + 1; }, false => { op = |x| x + 2; } }
     println(op(1));
-    await sleep(0);
+    sleep(0);
     match tag { Tag::A => { op = |x| x + 3; }, Tag::B => { op = |x| x + 4; } }
     println(op(1));
     defer {
@@ -199,9 +193,9 @@ async fn work(flag: bool, tag: Tag) {
         match tag { Tag::A => { op = |x| x + 7; }, Tag::B => { op = |x| x + 8; } }
         println(op(1));
     }
-    await sleep(0);
+    sleep(0);
 }
-async fn main() { await work(true, Tag::A); await work(false, Tag::B); }
+fn main() { work(true, Tag::A); work(false, Tag::B); }
 "#;
     let (ok, errors) = compile_with_data_race_check(source);
     assert!(ok, "{errors}");
@@ -221,13 +215,13 @@ async fn main() { await work(true, Tag::A); await work(false, Tag::B); }
 #[test]
 fn async_retention_literal_expression_branches_run() {
     let source = r#"
-async fn choose() -> bool { println(99); return true; }
-async fn main() {
+fn choose() -> bool { println(99); return true; }
+fn main() {
     let mut op: fn(i64) -> i64 = |x| x;
-    let a = false && await choose();
-    let b = true || await choose();
-    let c = true ? false : await choose();
-    let d = false ? await choose() : true;
+    let a = false && choose();
+    let b = true || choose();
+    let c = true ? false : choose();
+    let d = false ? choose() : true;
     println(op(1));
     println(a); println(b); println(c); println(d);
 }
@@ -246,15 +240,18 @@ async fn main() {
     assert!(ok, "{output}");
     assert_eq!(output.trim(), "1\nfalse\ntrue\nfalse\ntrue");
     for expr in [
-        "true && await choose()",
-        "false || await choose()",
-        "false ? false : await choose()",
+        "true && choose()",
+        "false || choose()",
+        "false ? false : choose()",
     ] {
         let source = format!(
-            "async fn choose() -> bool {{ return true; }} async fn main() {{ let mut op: fn(i64) -> i64 = |x| x; let b = {expr}; println(op(1)); }}"
+            "fn choose() -> bool {{ return true; }} fn main() {{ let mut op: fn(i64) -> i64 = |x| x; let b = {expr}; println(op(1)); }}"
         );
-        let (ok, errors) = compile_with_data_race_check(&source);
-        assert!(!ok && errors.contains("E2402"), "{expr}: {errors}");
+        assert_same_task_retention(&source, "1");
+        let transfer = source.replace("let mut op: fn(i64) -> i64 = |x| x;", "let mut base = 0; let mut op: fn(i64) -> i64 = |x| { base = base + x; return base; };").replace("println(op(1));", "spawn consume(op);");
+        assert_spawn_rejected(&format!(
+            "fn consume(op: fn(i64) -> i64) {{ println(op(1)); }} {transfer}"
+        ));
     }
 }
 
@@ -264,19 +261,19 @@ fn async_retention_bare_variant_rejections() {
         for cleanup in [false, true] {
             let body = if cleanup {
                 format!(
-                    "defer {{ match tag {{ {a} => {{}}, {b} => {{ println(op(1)); }} }} }} await sleep(0);"
+                    "defer {{ match tag {{ {a} => {{}}, {b} => {{ println(op(1)); }} }} }} sleep(0);"
                 )
             } else {
-                format!("match tag {{ {a} => {{}}, {b} => {{ await sleep(0); println(op(1)); }} }}")
+                format!("match tag {{ {a} => {{}}, {b} => {{ sleep(0); println(op(1)); }} }}")
             };
             let source = format!(
-                "enum Tag {{ A, B }} async fn work(tag: Tag) {{ let mut op: fn(i64) -> i64 = |x| x; {body} }} async fn main() {{ await work(Tag::B); }}"
+                "enum Tag {{ A, B }} fn work(tag: Tag) {{ let mut op: fn(i64) -> i64 = |x| x; {body} }} fn main() {{ work(Tag::B); }}"
             );
-            let (ok, errors) = compile_with_data_race_check(&source);
-            assert!(
-                !ok && errors.contains("E2402") && errors.contains("`op` is retained"),
-                "{a} cleanup={cleanup}: {errors}"
-            );
+            assert_same_task_retention(&source, "1");
+            let transfer = source.replace("let mut op: fn(i64) -> i64 = |x| x;", "let mut base = 0; let mut op: fn(i64) -> i64 = |x| { base = base + x; return base; };").replace("println(op(1));", "spawn consume(op);");
+            assert_spawn_rejected(&format!(
+                "fn consume(op: fn(i64) -> i64) {{ println(op(1)); }} {transfer}"
+            ));
         }
     }
 }
@@ -284,12 +281,12 @@ fn async_retention_bare_variant_rejections() {
 #[test]
 fn async_retention_literal_match_guards_run() {
     let source = r#"
-async fn main() {
+fn main() {
     let mut op: fn(i64) -> i64 = |x| x;
-    match true { _ if false => { await sleep(0); println(op(99)); }, _ => {} }
-    match true { _ if true => {}, _ => { await sleep(0); println(op(99)); } }
+    match true { _ if false => { sleep(0); println(op(99)); }, _ => {} }
+    match true { _ if true => {}, _ => { sleep(0); println(op(99)); } }
     println(op(1));
-    await sleep(0);
+    sleep(0);
     match true { _ if true => { op = |x| x + 1; }, _ => { println(op(99)); } }
     println(op(1));
     defer {
@@ -298,7 +295,7 @@ async fn main() {
         match true { _ if true => { op = |x| x + 3; }, _ => { println(op(99)); } }
         println(op(1));
     }
-    await sleep(0);
+    sleep(0);
 }
 "#;
     let (ok, errors) = compile_with_data_race_check(source);
@@ -319,41 +316,47 @@ async fn main() {
 #[test]
 fn async_retention_never_cli_diagnostics() {
     for (body, bad) in [
-        (r#"panic("stop"); await sleep(0); println(op(1));"#, false),
-        (r#"await sleep(0); panic("stop"); println(op(1));"#, false),
-        (r#"await sleep(0); println(op(1)); panic("stop");"#, true),
+        (r#"panic("stop"); sleep(0); println(op(1));"#, false),
+        (r#"sleep(0); panic("stop"); println(op(1));"#, false),
+        (r#"sleep(0); println(op(1)); panic("stop");"#, true),
         (
-            r#"defer { panic("stop"); println(op(1)); } await sleep(0);"#,
+            r#"defer { panic("stop"); println(op(1)); } sleep(0);"#,
             false,
         ),
         (
-            r#"defer { println(op(1)); } defer panic("stop"); await sleep(0);"#,
+            r#"defer { println(op(1)); } defer panic("stop"); sleep(0);"#,
             true,
         ),
     ] {
-        let source = format!("async fn main() {{ let mut op: fn(i64) -> i64 = |x| x; {body} }}");
-        let (ok, errors) = compile_with_data_race_check(&source);
-        assert_eq!(ok, !bad, "{body}: {errors}");
-        assert_eq!(errors.contains("E2402"), bad, "{body}: {errors}");
+        let source = format!(
+            "fn main() {{ defer {{ recover(); }} let mut op: fn(i64) -> i64 = |x| x; {body} }}"
+        );
+        assert_same_task_retention(&source, if bad { "1" } else { "" });
+        let body = body.replace("println(op(1));", "spawn consume(op);");
+        let source = format!(
+            "fn consume(op: fn(i64) -> i64) {{ println(op(1)); }} fn main() {{ let mut base = 0; let mut op: fn(i64) -> i64 = |x| {{ base = base + x; return base; }}; {body} }}"
+        );
+        // Capture validation is static, including unreachable spawn sites.
+        assert_spawn_rejected(&source);
     }
 }
 
 #[test]
 fn async_retention_never_cleanup_recovery_run() {
     let source = r#"
-async fn unreachable() {
+fn unreachable() {
     let op: fn(i64) -> i64 = |x| x;
     if true {
         defer { recover(); }
         panic("recovered");
-        await sleep(0);
+        sleep(0);
         println(op(99));
     }
 }
-async fn main() {
-    await unreachable();
+fn main() {
+    unreachable();
     let mut op: fn(i64) -> i64 = |x| x;
-    await sleep(0);
+    sleep(0);
     if true {
         defer { recover(); }
         defer { op = |x| x + 1; panic("cleanup"); println(op(99)); }
@@ -391,15 +394,23 @@ fn async_retention_exceptional_cleanup_cli() {
                 format!("{operation} op = |x| x + 1;")
             };
             let source = format!(
-                "fn fail() {{ panic(\"stop\"); }} async fn main() {{ let zero = 0; let mut values = [1]; let mut op: fn(i64) -> i64 = |x| x; defer {{ println(op(1)); }} defer {{ {cleanup} }} await sleep(0); }}"
+                "fn fail() {{ panic(\"stop\"); }} fn main() {{ let zero = 0; let mut values = [1]; let mut op: fn(i64) -> i64 = |x| x; defer {{ println(op(1)); }} defer {{ {cleanup} }} sleep(0); }}"
             );
-            let (ok, errors) = compile_with_data_race_check(&source);
-            assert_eq!(ok, overwrite_first, "{operation}: {errors}");
-            assert_eq!(
-                errors.contains("E2402"),
-                !overwrite_first,
-                "{operation}: {errors}"
-            );
+            let source = source.replace("fn main() {", "fn main() { defer { recover(); }");
+            let expected = if overwrite_first
+                || operation == "println(values[zero]);"
+                || operation == "values[zero] = 2;"
+            {
+                "2"
+            } else {
+                "1"
+            };
+            let expected = if operation == "println(values[zero]);" {
+                format!("1\n{expected}")
+            } else {
+                expected.to_string()
+            };
+            assert_same_task_retention(&source, &expected);
         }
     }
 }
@@ -408,12 +419,12 @@ fn async_retention_exceptional_cleanup_cli() {
 fn async_retention_exceptional_cleanup_overwrite_run() {
     let source = r#"
 fn fail() { panic("cleanup"); }
-async fn main() {
+fn main() {
     let mut op: fn(i64) -> i64 = |x| x;
     defer { recover(); }
     defer { println(op(1)); }
     defer { op = |x| x + 1; fail(); }
-    await sleep(0);
+    sleep(0);
 }
 "#;
     let (ok, errors) = compile_with_data_race_check(source);
@@ -434,31 +445,30 @@ async fn main() {
 #[test]
 fn async_retention_cancelled_select_commit() {
     let source = r#"
-async fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }
-async fn main() {
+fn slow() -> i64 { let gate = Channel<i64>::new(); gate.recv(); return 1; }
+fn main() {
     let t = spawn slow();
     t.cancel();
     // `is_cancelled` reports only the request; `select` sees `t` ready once a
     // worker has finalized it. Awaiting it first blocks until then.
     if true {
         defer { recover(); }
-        await t;
+        t.join();
     }
     let mut op: fn(i64) -> i64 = |x| x;
-    await sleep(0);
+    sleep(0);
     if true {
         defer { recover(); }
         // OVERWRITE
         select {
-            let value = await t => { op = |x| x + value; }
+            let value = t.join() => { op = |x| x + value; }
             default => { op = |x| x + 2; }
         }
     }
     println(op(1));
 }
 "#;
-    let (ok, errors) = compile_with_data_race_check(source);
-    assert!(!ok && errors.contains("E2402"), "{errors}");
+    assert_same_task_retention(source, "1");
     let positive = source.replace("// OVERWRITE", "op = |x| x + 1;");
     let (ok, errors) = compile_with_data_race_check(&positive);
     assert!(ok, "{errors}");
@@ -473,4 +483,27 @@ async fn main() {
     );
     assert!(ok, "{output}");
     assert_eq!(output.trim(), "2");
+}
+
+// Retention stays in the same logical task even when its continuation moves
+// between workers. Run the original observations under relocation/preemption;
+// separately assert the E2402 boundary on the same values when published.
+fn assert_same_task_retention(source: &str, expected: &str) {
+    let (ok, errors) = compile_with_data_race_check(source);
+    assert!(ok, "{source}\n{errors}");
+    let (out, ok) = compile_and_run_with_runtime_env(
+        source,
+        &[
+            ("WILLOW_WORKERS", "4"),
+            ("WILLOW_TASK_BUDGET", "1"),
+            ("WILLOW_GC_STRESS", "relocate"),
+        ],
+        std::time::Duration::from_secs(30),
+    );
+    assert!(ok, "{source}\n{out}");
+    assert_eq!(out.trim(), expected, "{source}");
+}
+fn assert_spawn_rejected(source: &str) {
+    let (ok, errors) = compile_with_data_race_check(source);
+    assert!(!ok && errors.contains("E2402"), "{source}\n{errors}");
 }

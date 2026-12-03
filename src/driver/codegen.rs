@@ -1272,7 +1272,7 @@ fn emit_frame_warnings(
             point_span,
             "large async frame allocated here",
         ))
-        .with_help("avoid keeping large arrays or objects live across await points");
+        .with_help("avoid keeping large arrays or objects live across waiting calls");
         emitter.emit(&diagnostic, warning_map)?;
     }
 
@@ -1388,10 +1388,25 @@ fn emit_bodies(
         }
         let mut receiver = "";
         let methods = batch.receiver_methods();
-        let compiled =
-            codegen.with_foreign_bodies(&scope, &checked, &batch.bare, &methods, |backend| {
-                batch.emit(db.bodies(), &defaults, backend, &mut receiver)
-            });
+        let generated_parents: Vec<_> = batch
+            .receivers
+            .iter()
+            .flat_map(|receiver| receiver.copies.iter())
+            .map(|&parent| {
+                db.bodies()
+                    .owner(parent)
+                    .map(|(unit, _)| (unit, parent))
+                    .with_context(|| format!("copied default {parent:?} has no owner"))
+            })
+            .collect::<Result<_>>()?;
+        let compiled = codegen.with_foreign_bodies(
+            &scope,
+            &checked,
+            &generated_parents,
+            &batch.bare,
+            &methods,
+            |backend| batch.emit(db.bodies(), &defaults, backend, &mut receiver),
+        );
         compiled.map_err(|error| {
             let stage = errors::CodegenStage::ForeignDefault {
                 provider: name.to_owned(),

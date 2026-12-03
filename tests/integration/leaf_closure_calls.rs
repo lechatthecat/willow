@@ -423,18 +423,18 @@ fn leaf_closures_inside_async_function() {
 class Box { pub n: i64; }
 fn make(b: Box) -> fn(i64) -> bool { return |n| b.n > n; }
 fn hit(b: Box, i: i64) -> bool { let f = make(b); gc_minor_collect(); return f(i); }
-async fn work(s: String) -> i64 {
+fn work(s: String) -> i64 {
     let mut hits = 0;
     let mut i = 0;
     let b = new Box(s.len());
     while i < 6 {
-        await sleep(1);
+        sleep(1);
         if hit(b, i) { hits = hits + 1; }
         i = i + 1;
     }
     return hits;
 }
-async fn main() { println(await work("abc" + "d")); }
+fn main() { println(work("abc" + "d")); }
 "#;
     let (out, ok) = compile_and_run_gc_stress_all(source);
     assert!(ok, "{out}");

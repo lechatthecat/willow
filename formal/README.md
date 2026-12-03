@@ -52,7 +52,7 @@ returns exactly that child's permissions and clears its bits. Parent access
 requires all parent bits in `R(v)`; child access requires all corresponding
 `C_o,t` bits. Reads and writes preserve permissions and, in these traces, the
 reference topology. A permanent transfer clears the parent's reachable bits
-without a later return. Task creation, cancellation requests, or an await on
+without a later return. Task creation, cancellation requests, or a join on
 only one possible path do not by themselves return permission.
 
 **Claim.** Every reachable state satisfies, for each object `o`,
@@ -124,7 +124,7 @@ really excludes further child access. The compiler establishes conservative
 alias components and loan intervals in
 [`transfer_ownership.rs`](../src/semantic/type_checker/transfer_ownership.rs).
 Branch joins and rebinding may retain aliases; a loan must finish by an
-unconditional await in its block instance, and loop loans must originate in
+unconditional join in its block instance, and loop loans must originate in
 that iteration. `@sending` transfers invalidate old aliases. The separate
 [`async_borrows.rs`](../src/semantic/async_borrows.rs) analysis handles explicit
 `&T`/`&mut T` borrowed tasks: shared reads may coexist, a mutable loan excludes
@@ -163,9 +163,9 @@ wait, crossing only edges transmitting that effect. Returning, branching and
 repeated calls need no additional states for this may-reach property; recursion
 does not require termination. Unknown calls, external targets without evidence
 and declared-but-unavailable bodies denote every effect. They cannot justify
-an empty summary. Bits are independent; an async task's own suspension does
+an empty summary. Bits are independent; a spawned task's own suspension does
 not necessarily suspend its creator, which motivates masks. This does not
-permit an awaited async call under a lock.
+permit an ordinary waiting call under a lock.
 
 **Claim.** If the summary at the lock-body entry omits the wait bit, no finite
 core execution from that entry reaches a modeled wait. Proof by path length:
@@ -246,7 +246,7 @@ one lock and waiting to acquire the next task's lock. A supposed cycle would
 give `r(a0) < r(a1) < ... < r(a0)`, contradicting strict order. Multiple held
 locks do not change the argument if each held/requested pair contributes its
 edge. E2604 is needed to exclude other modeled waits while locks are held.
-Neither rule excludes channel/await deadlocks outside critical sections,
+Neither rule excludes channel/join deadlocks outside critical sections,
 starvation, infinite holders or native lock cycles.
 
 `lock walk` is a separate operational extension, not part of this finite-graph
@@ -335,7 +335,7 @@ direct/alias/contained accesses, disjoint and overlapping child loans, join
 order, read/write accesses, exclusive permission restoration, conditional and
 unconditional rebinding, loop allocation origins and permanent transfers,
 base-receiver overrides, Send interface dispatch, same/different-arity function
-values, waiting lambdas, async override masks, imported dynamic dispatch,
+values, waiting lambdas, spawned override masks, imported dynamic dispatch,
 cyclic-import rejection and outside-lock controls.
 Failing comparisons print the generated source or graph/seed/mask for replay.
 

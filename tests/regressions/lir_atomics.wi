@@ -83,21 +83,21 @@ fn in_an_array() -> i64 {
 
 // The cell is a frame slot here: it has to be reachable on both sides of every
 // park, and the count has to be exact no matter how the two tasks interleave.
-async fn tick(c: AtomicI64, times: i64, done: AtomicBool) -> i64 {
+fn tick(c: AtomicI64, times: i64, done: AtomicBool) -> i64 {
     // Park before the first increment, so every slot this body needs is live
     // across a suspension that happens before any of them is used.
-    await sleep(1);
+    sleep(1);
     let mut i = 0;
     while i < times {
         c.add(1);
-        await yield();
+        yield();
         i = i + 1;
     }
     done.store(true);
     return times;
 }
 
-async fn main() {
+fn main() {
     println(previous_values());       // 12
     println(computed_operand());      // 19
     println(through_fields());        // true, then 48
@@ -120,8 +120,8 @@ async fn main() {
     println(done.load());             // false — nothing has stored yet
     let a = spawn tick(shared, 20, done);
     let b = spawn tick(shared, 30, done);
-    await a;
-    await b;
+    a.join();
+    b.join();
     println(shared.load());           // 50
     println(done.load());             // true
 

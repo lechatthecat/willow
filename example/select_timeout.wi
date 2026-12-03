@@ -1,32 +1,29 @@
-// select timeout + task-completion cases:
-//   sleep(ms) =>       ready once ms elapsed (deadline fixed at select entry)
-//   let v = await t => ready when the task completes (panics if cancelled;
-//                      use `let r = await t.result() =>` for `Result<T, Cancelled>`)
-// Combined with recv cases they give Go-style "wait with timeout" patterns.
+// Select chooses one ready task join, cancellation-aware join, or timeout.
+// Arm operands and deadlines are evaluated once; losing tasks keep running.
+// Any ordinary function can select. Only a winning operation is committed.
 
-async fn worker() -> i64 {
-    await sleep(30);
+fn worker() -> i64 {
+    sleep(30);
     return 42;
 }
 
 // A task that takes far longer than the timeout it is raced against.
-async fn slow_worker() -> i64 {
-    await sleep(2000);
+fn slow_worker() -> i64 {
+    sleep(2000);
     return 1;
 }
 
-// A task case is an `await`, so it needs an `async fn` — a select only waits
-// up to the nearest timeout deadline, so a slow task cannot make a near
-// timeout wait for it.
-async fn wait_with_timeout() {
+// A task case probes completion without eagerly joining. Select waits only
+// until an operation is ready or a timeout expires.
+fn wait_with_timeout() {
     let t = spawn slow_worker();
     select {
-        let v = await t => { println(v); }
+        let v = t.join() => { println(v); }
         sleep(30) => { println("gave up on the slow worker"); }
     }
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
 
     select {
@@ -36,9 +33,9 @@ async fn main() {
 
     let t = spawn worker();
     select {
-        let v = await t => { println(v); }
+        let v = t.join() => { println(v); }
         sleep(5000) => { println("worker too slow"); }
     }
 
-    await wait_with_timeout();
+    wait_with_timeout();
 }

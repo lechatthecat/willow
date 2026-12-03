@@ -95,7 +95,7 @@ fn first<T>(xs: [T; 1]) -> T { return xs[0]; }
 fn invoke(f: fn([i64; 1]) -> i64, xs: [i64; 1]) -> i64 { return f(xs); }
 fn read(xs: [i64; 1]) -> i64 { return xs[0]; }
 enum Wrapped { Values([String; 1]), Empty }
-async fn main() {
+fn main() {
     let xs: [i64; 1] = [42];
     println(invoke(read, xs));
     println(first(true ? [42] : [0]));
@@ -103,7 +103,7 @@ async fn main() {
     let wrapped = Wrapped::Values(strings);
     let dynamic: Array<[String; 1]> = [strings];
     let opt: Option<[i64; 1]> = Some(xs);
-    await sleep(1);
+    sleep(1);
     gc_collect();
     println(dynamic[0][0]);
     match wrapped { Values(v) => println(v[0]), Empty => println("bad") }
@@ -155,9 +155,9 @@ fn fixed_arrays_imported_payload_and_async_reference() {
                 r#"
 import values;
 import values::E;
-async fn borrow(xs: &mut [i64; 2]) -> i64 { return xs[0]; }
-async fn first(xs: [i64; 2]) -> i64 { await sleep(1); return xs[0]; }
-async fn main() {
+fn borrow(xs: &mut [i64; 2]) -> i64 { return xs[0]; }
+fn first(xs: [i64; 2]) -> i64 { sleep(1); return xs[0]; }
+fn main() {
     let mut xs: [i64; 2] = [40, 2];
     println(xs[0]);
     match values::pair() { E::Pair(v) => { println(v[0] + v[1]); for x in v { println(x); } }, E::Empty => println(0) }

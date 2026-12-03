@@ -412,17 +412,7 @@ fn main() { println(f(5)); }
 //     still. Pinned here so the synchronous change cannot reroute them.
 #[test]
 fn lir_defer_block_order_18_async_keeps_the_cooperative_path() {
-    let source = "async fn work(flag: bool) -> i64 {
-    defer println(\"leave work\");
-    if flag { return 1; } else { println(\"else\"); }
-    return 2;
-}
-async fn main() {
-    defer println(\"leave main\");
-    println(await work(false));
-    println(await work(true));
-}
-";
+    let source = "fn work(flag: bool) -> i64 {\n    defer println(\"leave work\");\n    if flag { return 1; } else { println(\"else\"); }\n    return 2;\n}\nfn main() {\n    defer println(\"leave main\");\n    println(work(false));\n    println(work(true));\n}\n";
     assert_defers(source, "else\nleave work\n2\nleave work\n1\nleave main\n");
     assert_walker_compiled(source, &["work", "main"]);
 }

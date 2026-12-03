@@ -1,23 +1,7 @@
 //! `@sending` ownership contracts: fresh results and consumed parameters.
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
 
-const PRELUDE: &str = "import std::collections::Array;
-class Res { pub grads: Array<f64>; pub n: i64; }
-class Holder { pub a: Array<i64>; }
-class G { pub static mut SHARED: Array<i64> = []; }
-fn opaque(a: Array<i64>) {}
-fn plain() -> Array<i64> { return [1]; }
-@sending fn fresh() -> Array<i64> { return [1, 2]; }
-@sending fn fresh_res(n: i64) -> Result<Res, String> {
-    let g: Array<f64> = [];
-    for i in 0..n { g.push(1.0); }
-    return Ok(new Res(g, n));
-}
-@sending fn maybe() -> Option<Array<i64>> { return Some([3]); }
-@sending fn nested() -> Result<Option<Array<i64>>, String> { return Ok(Some([4])); }
-fn give(@sending a: Array<i64>, c: Channel<Array<i64>>) { c.send(a); }
-async fn take(a: Array<i64>) { a[0] = 7; }
-";
+const PRELUDE: &str = "import std::collections::Array;\nclass Res { pub grads: Array<f64>; pub n: i64; }\nclass Holder { pub a: Array<i64>; }\nclass G { pub static mut SHARED: Array<i64> = []; }\nfn opaque(a: Array<i64>) { let retained = || a[0]; }\nfn plain() -> Array<i64> { return [1]; }\n@sending fn fresh() -> Array<i64> { return [1, 2]; }\n@sending fn fresh_res(n: i64) -> Result<Res, String> {\n    let g: Array<f64> = [];\n    for i in 0..n { g.push(1.0); }\n    return Ok(new Res(g, n));\n}\n@sending fn maybe() -> Option<Array<i64>> { return Some([3]); }\n@sending fn nested() -> Result<Option<Array<i64>>, String> { return Ok(Some([4])); }\nfn give(@sending a: Array<i64>, c: Channel<Array<i64>>) { c.send(a); }\nfn take(a: Array<i64>) { a[0] = 7; }\n";
 
 fn errors(source: &str) -> Vec<Diagnostic> {
     let source = format!("{PRELUDE}\n{source}");
@@ -47,19 +31,19 @@ fn sending_results_are_owned_by_the_caller() {
     for (name, body) in [
         (
             "plain result",
-            "async fn main() { let c: Channel<Array<i64>> = Channel::new(); c.send(fresh()); }",
+            "fn main() { let c: Channel<Array<i64>> = Channel::new(); c.send(fresh()); }",
         ),
         (
             "Ok binding",
-            "async fn w(out: Channel<Res>) { match fresh_res(3) { Ok(g) => { out.send(g); } Err(_) => { out.close(); } } }",
+            "fn w(out: Channel<Res>) { match fresh_res(3) { Ok(g) => { out.send(g); } Err(_) => { out.close(); } } }",
         ),
         (
             "Some binding",
-            "async fn w(c: Channel<Array<i64>>) { match maybe() { Some(a) => { c.send(a); } None => {} } }",
+            "fn w(c: Channel<Array<i64>>) { match maybe() { Some(a) => { c.send(a); } None => {} } }",
         ),
         (
             "nested payload",
-            "async fn w(c: Channel<Array<i64>>) { match nested() { Ok(Some(a)) => { c.send(a); } _ => {} } }",
+            "fn w(c: Channel<Array<i64>>) { match nested() { Ok(Some(a)) => { c.send(a); } _ => {} } }",
         ),
         (
             "try propagation",
@@ -67,11 +51,11 @@ fn sending_results_are_owned_by_the_caller() {
         ),
         (
             "let binding",
-            "async fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = fresh(); c.send(a); }",
+            "fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = fresh(); c.send(a); }",
         ),
         (
             "task loan",
-            "async fn main() { let a = fresh(); await take(a); println(a[0]); }",
+            "fn main() { let a = fresh(); (spawn take(a)).join(); println(a[0]); }",
         ),
         (
             "chained sending",
@@ -91,15 +75,15 @@ fn sending_results_are_owned_by_the_caller() {
         ),
         (
             "async sending awaited",
-            "@sending async fn later() -> Array<i64> { return [5]; } async fn main() { let c: Channel<Array<i64>> = Channel::new(); c.send(await later()); }",
+            "@sending fn later() -> Array<i64> { return [5]; } fn main() { let c: Channel<Array<i64>> = Channel::new(); c.send(later()); }",
         ),
         (
             "sending parameter",
-            "async fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = [1]; give(a, c); }",
+            "fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = [1]; give(a, c); }",
         ),
         (
             "sending parameter into task",
-            "async fn eat(@sending r: Res) { println(r.n); } async fn main() { let t = spawn eat(new Res([], 1)); await t; }",
+            "fn eat(@sending r: Res) { println(r.n); } fn main() { let t = spawn eat(new Res([], 1)); t.join(); }",
         ),
         (
             "fresh branches",
@@ -151,17 +135,17 @@ fn sending_rejects_aliased_values() {
         ),
         (
             "unannotated producer",
-            "async fn main() { let c: Channel<Array<i64>> = Channel::new(); c.send(plain()); }",
+            "fn main() { let c: Channel<Array<i64>> = Channel::new(); c.send(plain()); }",
             "cannot transfer a borrowed non-Sync value",
         ),
         (
             "use after sending argument",
-            "async fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = [1]; give(a, c); println(a[0]); }",
+            "fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = [1]; give(a, c); println(a[0]); }",
             "use of a non-Sync value after ownership transfer",
         ),
         (
             "alias used after send",
-            "async fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = fresh(); let b = a; c.send(a); println(b[0]); }",
+            "fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = fresh(); let b = a; c.send(a); println(b[0]); }",
             "use of a non-Sync value after ownership transfer",
         ),
         (
@@ -176,30 +160,30 @@ fn sending_rejects_aliased_values() {
         ),
         (
             "outer value in loop",
-            "async fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = [1]; for i in 0..2 { give(a, c); } }",
+            "fn main() { let c: Channel<Array<i64>> = Channel::new(); let a = [1]; for i in 0..2 { give(a, c); } }",
             "outer non-Sync value in a repeated loop",
         ),
         (
             "function value forgets sending",
-            "async fn main() { let c: Channel<Array<i64>> = Channel::new(); let f: fn() -> Array<i64> = fresh; c.send(f()); }",
+            "fn main() { let c: Channel<Array<i64>> = Channel::new(); let f: fn() -> Array<i64> = fresh; c.send(f()); }",
             "cannot transfer a borrowed non-Sync value",
         ),
         (
             "loan and transfer in one call",
-            "async fn both(a: Array<i64>, @sending b: Array<i64>) {} async fn main() { let a = [1]; await spawn both(a, a); }",
+            "fn both(a: Array<i64>, @sending b: Array<i64>) {} fn main() { let a = [1]; (spawn both(a, a)).join(); }",
             "after permanent transfer",
         ),
         (
             // A direct await lends nothing to a task, but the callee still
             // holds its first argument while it owns the second.
             "alias and transfer in one direct await",
-            "async fn both(a: Array<i64>, @sending b: Array<i64>) {} async fn main() { let a = [1]; await both(a, a); }",
-            "same direct await also borrows",
+            "fn both(a: Array<i64>, @sending b: Array<i64>) {} fn main() { let a = [1]; both(a, a); }",
+            "same call also borrows",
         ),
         (
             "aliased transfer in one direct await",
-            "async fn both(@sending b: Array<i64>, a: Array<i64>) {} async fn main() { let a = [1]; let c = a; await both(c, a); }",
-            "same direct await also borrows",
+            "fn both(@sending b: Array<i64>, a: Array<i64>) {} fn main() { let a = [1]; let c = a; both(c, a); }",
+            "same call also borrows",
         ),
     ] {
         let found = errors(body);
@@ -216,7 +200,7 @@ fn sending_rejects_aliased_values() {
 #[test]
 fn sending_help_names_the_contract_not_locks() {
     let found =
-        errors("async fn main() { let c: Channel<Array<i64>> = Channel::new(); c.send(plain()); }");
+        errors("fn main() { let c: Channel<Array<i64>> = Channel::new(); c.send(plain()); }");
     let help = found
         .iter()
         .find(|d| d.code == ErrorCode::E2408)
@@ -235,7 +219,7 @@ fn sending_help_names_the_contract_not_locks() {
 #[test]
 fn sending_returns_protected_values_as_lock_escapes() {
     let found = errors(
-        "@sending async fn leak(m: Mutex<Array<i64>>) -> Array<i64> { lock m as a { return a; } return [1]; }",
+        "@sending fn leak(m: Mutex<Array<i64>>) -> Array<i64> { lock m as a { return a; } return [1]; }",
     );
     assert!(
         found.iter().any(|d| d.code == ErrorCode::E2408),
@@ -289,7 +273,7 @@ fn sending_checks_scale_linearly() {
         let mut source = String::new();
         // Sending results sent directly, matched payloads, consumed
         // parameters and checked returns, each repeated `size` times.
-        source.push_str("async fn main() { let c: Channel<Array<i64>> = Channel::new();");
+        source.push_str("fn main() { let c: Channel<Array<i64>> = Channel::new();");
         for i in 0..size {
             source.push_str(&format!(
                 "c.send(fresh()); match maybe() {{ Some(m{i}) => {{ c.send(m{i}); }} None => {{}} }} let a{i} = [1]; give(a{i}, c);"
@@ -324,12 +308,10 @@ fn sending_checks_scale_linearly() {
 
 #[test]
 fn sending_argument_still_requires_send_contents() {
-    // `@sending` lifts only the Sync/loan requirement: a transferred value
-    // whose contents are task-local is still rejected at the async call.
+    // Transfer lifts only the Sync/loan requirement. An ordinary call accepts
+    // task-local contents; explicitly spawning it still requires Send.
     let found = errors(
-        "async fn run(@sending xs: Array<fn() -> i64>) -> i64 { return xs.len(); }
-@sending fn callbacks() -> Array<fn() -> i64> { let k = [1]; return [|| k[0]]; }
-async fn main() { println(await run(callbacks())); }",
+        "fn run(@sending xs: Array<fn() -> i64>) -> i64 { return xs.len(); }\nfn main() { let mut k = 1; println((spawn run([|| { k += 1; return k; }])).join()); }",
     );
     assert!(
         found.iter().any(|d| d.code == ErrorCode::E2402),

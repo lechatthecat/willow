@@ -857,7 +857,7 @@ mod tests {
 
     #[test]
     fn constructor_writes_after_self_escapes_count() {
-        let escaping = "class A { pub n: i64; pub m: i64; pub init(self) { self.m = 1; self.n = 0; let t = spawn spawn_reader(self); self.n = 5; } } async fn spawn_reader(a: A) -> i64 { return a.n; } fn main() {}";
+        let escaping = "class A { pub n: i64; pub m: i64; pub init(self) { self.m = 1; self.n = 0; let t = spawn spawn_reader(self); self.n = 5; } } fn spawn_reader(a: A) -> i64 { return a.n; } fn main() {}";
         assert!(reassigned(escaping, "A", "n"));
         // Written only before the escape: still construction.
         assert!(!reassigned(escaping, "A", "m"));
@@ -872,7 +872,7 @@ mod tests {
 
     #[test]
     fn writes_after_escaping_base_init_count() {
-        let base = "open class P { pub x: i64; pub init(self) { self.x = 0; let _t = spawn reader(self); } } async fn reader(p: P) -> i64 { return p.x; }";
+        let base = "open class P { pub x: i64; pub init(self) { self.x = 0; let _t = spawn reader(self); } } fn reader(p: P) -> i64 { return p.x; }";
         let sub = format!(
             "{base} class C extends P {{ pub y: i64; pub init(self) {{ super.init(); self.x = 5; self.y = 1; }} }} fn main() {{}}"
         );

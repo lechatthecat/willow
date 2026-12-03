@@ -193,16 +193,14 @@ fn main() {
 
 // --- 2. scheduler re-entry guard ---------------------------------------------
 
-/// Perspective 07. The scheduler cannot be driven from a defer body at all: the
-/// checker rejects `await`/`select` there, so the language-level half of the
-/// re-entry guard is a compile error rather than a runtime abort. The runtime
-/// half (a cleanup invocation that reaches the scheduler through the async
-/// cancel path) is pinned by `panic_context_15` in the runtime crate.
+/// Perspective 07. Recovery restores ordinary waiting permission even in
+/// the same defer. Parking its lent stack does not recursively drive another
+/// task; the scheduler re-entry guard remains independently enforced by the
+/// runtime's panic_context_15 test.
 #[test]
-fn prr_07_scheduler_reentry_from_cleanup_is_rejected_at_compile_time() {
+fn prr_07_recovered_cleanup_can_select_without_scheduler_reentry() {
     let source = r#"
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn producer(ch: Channel<i64>) -> i64 {
     ch.send(42);
     return 0;
 }
@@ -222,10 +220,13 @@ fn main() {
         }
         panic("boom");
     }
+    p.join();
     println("after");
 }
 "#;
-    assert_compile_error_contains(source, &["E0905", "not allowed inside a `defer`"]);
+    let (out, ok) = compile_and_run(source);
+    assert!(ok, "{out}");
+    assert_eq!(out, "recovered:boom\n42\nafter\n");
 }
 
 /// Perspective 08. The guard is scoped to the cleanup invocation, not to "a
@@ -236,8 +237,8 @@ fn main() {
 fn prr_08_scheduler_runs_again_after_a_recovered_panic() {
     let (out, ok) = compile_and_run(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn producer(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(42);
     return 0;
 }
@@ -271,20 +272,20 @@ fn main() {
 #[test]
 fn prr_09_awaiter_never_resumes_past_a_fatally_panicked_task() {
     let source = r#"
-async fn faulty() {
-    await sleep(1);
+fn faulty() {
+    sleep(1);
     panic("task-fault");
 }
 
-async fn watcher() {
+fn watcher() {
     let bad = spawn faulty();
-    await bad;
+    bad.join();
     println("watcher-resumed");
 }
 
-async fn main() {
+fn main() {
     let w = spawn watcher();
-    await w;
+    w.join();
     println("main-resumed");
 }
 "#;
@@ -305,14 +306,14 @@ async fn main() {
 #[test]
 fn prr_10_unhandled_task_panic_reports_before_aborting() {
     let source = r#"
-async fn faulty() {
-    await sleep(1);
+fn faulty() {
+    sleep(1);
     panic("reported");
 }
 
-async fn main() {
+fn main() {
     let bad = spawn faulty();
-    await bad;
+    bad.join();
     println("unreachable");
 }
 "#;
@@ -607,12 +608,12 @@ fn main() {
 #[test]
 fn prr_25_cancelled_await_fault_records_a_source_location() {
     let source = r#"
-async fn slow() -> i64 {
-    await sleep(600000);
+fn slow() -> i64 {
+    sleep(600000);
     return 1;
 }
 
-async fn main() {
+fn main() {
     let t = spawn slow();
     t.cancel();
     if true {
@@ -624,7 +625,7 @@ async fn main() {
             },
             None => println("none")
         }
-        println(await t);
+        println(t.join());
     }
     println("after");
 }

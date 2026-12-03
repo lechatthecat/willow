@@ -605,12 +605,12 @@ fn module_class_21_inside_async_functions() {
         r#"
 import geom;
 
-async fn later(n: i64) -> i64 {
+fn later(n: i64) -> i64 {
     return geom::sum(geom::point(n, n));
 }
 
-async fn main() {
-    println(await later(4));
+fn main() {
+    println(later(4));
 }
 "#,
     );
@@ -620,7 +620,7 @@ async fn main() {
     let (ok, stderr) = compile_temp_project_with_env_stderr(&files, "main.wi", &LIR_LOG);
     assert!(ok, "compile failed under the walker:\n{stderr}");
     for line in [
-        "compiling async `later` from lowered IR",
+        "compiling `later` from lowered IR",
         "compiling `main` from lowered IR",
     ] {
         assert!(

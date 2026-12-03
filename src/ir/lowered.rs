@@ -30,7 +30,6 @@ use crate::parser::ast::{ExprId, LockMode};
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
 use crate::semantic::ids::{FunctionId, SemanticType as Type, TypeId};
 use crate::semantic::intrinsics::{AdtMethod, BuiltinMethod, Intrinsic};
-use crate::semantic::type_checker::types::{await_output_type, awaitable_task_type};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -42,11 +41,10 @@ use super::typed_ast::{
 pub mod async_liveness;
 pub mod cleanup;
 mod lifetime;
-mod liveness;
+pub(crate) mod liveness;
 pub(crate) use liveness::normal_successors;
 mod declarations;
 mod defer_captures;
-mod dispatch;
 use declarations::LoweringDeclarations;
 mod nested_cfg;
 pub mod value;
@@ -85,7 +83,6 @@ pub(crate) struct SourceLambda {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SourceFunction {
     pub name: FunctionId,
-    pub is_async: bool,
     pub params: Vec<HirParam>,
     pub return_type: Type,
     pub blocks: Vec<SourceBlock>,
@@ -96,9 +93,19 @@ pub(crate) struct SourceFunction {
     /// function that is not a lifted
     /// capturing lambda. Each entry is also a `parameter` local, because the
     /// backend binds it at entry exactly like a parameter — the difference is
-    /// only where the value comes from: environment word `i + 1` instead of an
+    /// only where the value comes from: environment word `i + 4` instead of an
     /// argument register.
     pub captures: Vec<LirCapture>,
+    /// Owned ABI input roots end at these instruction boundaries. Keep this
+    /// lifetime metadata separate from the source control-flow shape; final
+    /// lowering materializes it before executable liveness/frame planning.
+    pub parameter_clears: HashMap<usize, Vec<ParameterClear>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParameterClear {
+    pub before_instruction: usize,
+    pub locals: Vec<LirLocalId>,
 }
 
 /// One slot of a lifted lambda's closure environment.
@@ -222,6 +229,9 @@ pub enum LirStorageKind {
     #[default]
     Value,
     GcOwner,
+    /// Compiler-only continuation address, possibly interior. The runtime
+    /// retains its allocation owner; this address must never be traced.
+    Continuation,
     /// An async borrowed parameter stores a traced owner and scalar offset.
     ReferenceCell,
 }
@@ -386,23 +396,6 @@ pub enum LirSelectOp {
         deadline: LirLocalId,
     },
     Default,
-}
-
-impl LirSelectOp {
-    fn wait_op(&self) -> Option<LirSelectWaitOp> {
-        match self {
-            LirSelectOp::Recv { channel, .. } => Some(LirSelectWaitOp::Recv { channel: *channel }),
-            LirSelectOp::Send { channel, value, .. } => Some(LirSelectWaitOp::Send {
-                channel: *channel,
-                value: *value,
-            }),
-            LirSelectOp::Join { task, .. } => Some(LirSelectWaitOp::Join { task: *task }),
-            LirSelectOp::Timeout { deadline, .. } => Some(LirSelectWaitOp::Timeout {
-                deadline: *deadline,
-            }),
-            LirSelectOp::Default => None,
-        }
-    }
 }
 
 impl SuspendOp {
@@ -644,6 +637,7 @@ pub(crate) enum SourceInst {
         operations: Vec<LirSelectOp>,
     },
     SelectProbe {
+        span: Span,
         operations: Vec<LirSelectOp>,
         ready: Vec<Option<LirLocalId>>,
     },
@@ -814,7 +808,6 @@ pub(in crate::ir) fn synchronous_function_indices(
     let index: HashMap<_, _> = functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| !f.is_async)
         .map(|(i, f)| (f.name, i))
         .collect();
     #[cfg(test)]
@@ -879,8 +872,8 @@ fn collect_lambda<'r>(
         b.lower_scope(body);
         let (blocks, locals) = b.finish();
         let function = SourceFunction {
+            parameter_clears: HashMap::new(),
             name: FunctionId::free(lambda_placeholder_name(*id)),
-            is_async: false,
             params: params.clone(),
             return_type: (**ret).clone(),
             blocks,
@@ -928,7 +921,7 @@ pub(crate) fn reference_place_name(place: &HirExpr) -> String {
                 HirExprKind;
                 Int, Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
                 New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
-                Await, TryPropagate, Lambda, Match, Select
+                Spawn, TryPropagate, Lambda, Match, Select
             ) => break "<expression>".into(),
         }
     };
@@ -945,7 +938,7 @@ pub(crate) fn reference_place_name(place: &HirExpr) -> String {
                     HirExprKind;
                     Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index,
                     Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
-                    ReferenceArg, Range, Await, TryPropagate, Lambda, Match, Select
+                    ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ) => out.push_str("<expr>"),
             }
             out.push(']');
@@ -1259,15 +1252,6 @@ std::thread_local! {
     pub(crate) static DECLARED_METHOD_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn method_is_async(resolution: &LoweringDeclarations<'_>, receiver: &Type, method: &str) -> bool {
-    let (Type::Named(class) | Type::Generic(class, _)) = receiver else {
-        return false;
-    };
-    resolution
-        .declared_method(*class, method)
-        .is_some_and(|decl| decl.signature.is_async)
-}
-
 fn method_signature<'a, 'r>(
     resolution: &LoweringDeclarations<'a>,
     receiver: &'r Type,
@@ -1484,10 +1468,9 @@ fn lower_function<'r>(
     class: Option<&TypeId>,
     resolution: &'r LoweringDeclarations<'r>,
 ) -> SourceFunction {
-    // Every body, `async` or not, is lowered as ordinary synchronous code: an
-    // async function's body runs on its task's own native stack, where each
-    // wait parks the whole stack.
-    let mut b = Builder::new(&f.params, false, resolution);
+    // Build ordinary source control flow first. Solved suspension effects
+    // later select native bodies or explicit compiler-frame continuations.
+    let mut b = Builder::new(&f.params, resolution);
     b.return_type = f.return_type.clone();
     for clause in &f.requires {
         b.lower_stmt(&contract_check(clause.clone(), false));
@@ -1496,7 +1479,6 @@ fn lower_function<'r>(
     if !f.ensures.is_empty() {
         b.contract_epilogue(f);
     }
-    b.materialize_preemption_safepoints();
     // The fall-through end of a function is an implicit `return;` (the type
     // checker has already guaranteed value-returning paths return).
     let (blocks, locals) = b.finish();
@@ -1505,8 +1487,8 @@ fn lower_function<'r>(
         None => f.name,
     };
     let function = SourceFunction {
+        parameter_clears: HashMap::new(),
         name,
-        is_async: f.is_async,
         params: f.params.clone(),
         return_type: f.return_type.clone(),
         blocks,
@@ -1579,7 +1561,6 @@ struct Builder<'r> {
     defer_depth: usize,
     defer_counter: u32,
     defer_scopes: Vec<std::collections::HashMap<HirDeferId, LirDeferId>>,
-    is_async: bool,
     suspend_counter: usize,
     locals: Vec<LirLocal>,
     /// Free names of descendant sites in the lexical cleanup currently being lowered.
@@ -1610,39 +1591,6 @@ struct ActiveLock {
     defer_depth: usize,
 }
 
-fn expr_suspends_here(expr: &HirExpr) -> bool {
-    match &expr.kind {
-        HirExprKind::Await { inner, .. }
-            if builtin_types::unary_arg(&inner.ty, B::Future).is_some()
-                && !matches!(&inner.kind, HirExprKind::Call { callee, binding: HirCallBinding::Function, .. } if matches!(callee.name().as_ref(), "sleep" | "yield")) =>
-        {
-            false
-        }
-        HirExprKind::Await { .. } | HirExprKind::Select { .. } => true,
-        HirExprKind::MethodCall { builtin, .. } => {
-            builtin.is_some_and(BuiltinMethod::is_suspension_point)
-        }
-        ir_variants!(
-            HirExprKind;
-            Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index,
-            Ternary, New, FieldAccess, ObjectLiteral, StaticField, StaticCall, ReferenceArg,
-            Range, TryPropagate, Lambda, Match
-        ) => false,
-    }
-}
-
-fn collect_suspensions<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
-    out.extend(
-        expr.walk_postorder(false)
-            .filter(|expr| expr_suspends_here(expr)),
-    );
-}
-
-/// Does a suspension live anywhere inside this expression?
-fn suspends_anywhere(expr: &HirExpr) -> bool {
-    expr.walk_postorder(false).any(expr_suspends_here)
-}
-
 /// The names a pattern binds, with the type each is bound at, in the order the
 /// emitter destructures them.
 ///
@@ -1671,177 +1619,40 @@ fn pattern_bindings(pattern: &HirPattern) -> Vec<(String, Type)> {
     }
 }
 
-fn rematerializable(expr: &HirExpr) -> bool {
-    matches!(
-        expr.kind,
-        HirExprKind::Int(_)
-            | HirExprKind::Float(_)
-            | HirExprKind::Bool(_)
-            | HirExprKind::Str(_)
-            | HirExprKind::Var(_)
-    )
-}
-
-#[cfg(test)]
-fn contains_suspend_span(node: &HirExpr, target_span: Span) -> bool {
-    node.walk_postorder(true)
-        .any(|child| child.span == target_span && expr_suspends_here(child))
-}
-
-fn hoistable_around(node: &HirExpr, target: &HirExpr, seen: &mut bool) -> bool {
-    let Some(path) = node.path_to(target) else {
-        return *seen || rematerializable(node);
-    };
-    let ancestors: std::collections::HashSet<*const HirExpr> =
-        path.into_iter().map(std::ptr::from_ref).collect();
-    let mut pending = vec![node];
-    while let Some(node) = pending.pop() {
-        if std::ptr::eq(node, target) {
-            *seen = true;
-            continue;
+fn callback_adt_method(expr: &HirExpr) -> Option<AdtMethod> {
+    match &expr.kind {
+        HirExprKind::MethodCall {
+            builtin: Some(BuiltinMethod::Adt(method)),
+            ..
+        } if matches!(
+            method,
+            AdtMethod::Map | AdtMethod::MapErr | AdtMethod::AndThen | AdtMethod::OrElse
+        ) =>
+        {
+            Some(*method)
         }
-        if !ancestors.contains(&std::ptr::from_ref(node)) {
-            if !*seen && !rematerializable(node) {
-                return false;
-            }
-            continue;
-        }
-        // Only unconditional operands can be pulled ahead of their parent.
-        let conditional = match &node.kind {
-            HirExprKind::Ternary { condition, .. } => {
-                !ancestors.contains(&std::ptr::from_ref(&**condition))
-            }
-            HirExprKind::Match { scrutinee, .. } => {
-                !ancestors.contains(&std::ptr::from_ref(&**scrutinee))
-            }
-            HirExprKind::Binary {
-                op: crate::parser::ast::BinOp::And | crate::parser::ast::BinOp::Or,
-                lhs,
-                ..
-            } => !ancestors.contains(&std::ptr::from_ref(&**lhs)),
-            HirExprKind::Select { .. } | HirExprKind::Lambda { .. } => true,
-            ir_variants!(
-                HirExprKind;
-                Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
-                Index, New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
-                ReferenceArg, Range, Await, TryPropagate
-            ) => false,
-        };
-        if conditional {
-            return false;
-        }
-        pending.extend(node.children().into_iter().rev());
+        _ => None,
     }
-    true
-}
-
-fn replace_suspension(expr: &HirExpr, target_span: Span, replacement: &HirExpr) -> HirExpr {
-    let mut out = expr.clone();
-    out.visit_mut_preorder(false, |node| {
-        if node.span == target_span && expr_suspends_here(node) {
-            *node = replacement.clone();
-            return false;
-        }
-        !matches!(
-            node.kind,
-            HirExprKind::Lambda { .. } | HirExprKind::Select { .. }
-        )
-    });
-    out
 }
 
 fn expression_needs_cfg(expr: &HirExpr) -> bool {
     expr.walk_postorder(false).any(|node| {
-        matches!(
-            node.kind,
-            HirExprKind::TryPropagate { .. }
-                | HirExprKind::Ternary { .. }
-                | HirExprKind::Match { .. }
-                | HirExprKind::Binary {
-                    op: crate::parser::ast::BinOp::And | crate::parser::ast::BinOp::Or,
-                    ..
-                }
-        )
+        callback_adt_method(node).is_some()
+            || matches!(
+                node.kind,
+                HirExprKind::TryPropagate { .. }
+                    | HirExprKind::Ternary { .. }
+                    | HirExprKind::Match { .. }
+                    | HirExprKind::Binary {
+                        op: crate::parser::ast::BinOp::And | crate::parser::ast::BinOp::Or,
+                        ..
+                    }
+            )
     })
-}
-
-fn expression_executes_call(expr: &HirExpr) -> bool {
-    expr.walk_postorder(false).any(|expr| {
-        // Array reads/length are bounded runtime operations, not scheduling
-        // boundaries. Still visit their operands: f()[g()] must retain the
-        // call boundary. Loop backedges already provide the required poll.
-        if let HirExprKind::Index { array, .. } = &expr.kind
-            && (matches!(array.ty, Type::Array(_))
-                || builtin_types::unary_arg(&array.ty, B::FrozenArray).is_some())
-        {
-            return false;
-        }
-        if let HirExprKind::MethodCall {
-            builtin: Some(BuiltinMethod::Intrinsic(Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen)),
-            ..
-        } = &expr.kind
-        {
-            return false;
-        }
-        matches!(
-            expr.kind,
-            HirExprKind::Call { .. }
-                | HirExprKind::MethodCall { .. }
-                | HirExprKind::StaticCall { .. }
-                | HirExprKind::New { .. }
-                | HirExprKind::ObjectLiteral { .. }
-                | HirExprKind::Print { .. }
-                | HirExprKind::Array { .. }
-                | HirExprKind::Index { .. }
-                | HirExprKind::Select { .. }
-        )
-    })
-}
-
-fn instruction_executes_call(inst: &SourceInst) -> bool {
-    match inst {
-        SourceInst::Let { value, .. }
-        | SourceInst::Assign { value, .. }
-        | SourceInst::StaticFieldAssign { value, .. }
-        | SourceInst::Expr(value) => expression_executes_call(value),
-        SourceInst::FieldAssign { object, value, .. } => {
-            expression_executes_call(object) || expression_executes_call(value)
-        }
-        SourceInst::IndexAssign {
-            array,
-            index,
-            value,
-        } => {
-            expression_executes_call(array)
-                || expression_executes_call(index)
-                || expression_executes_call(value)
-        }
-        SourceInst::SuperInit { .. } => true,
-        SourceInst::Defer { .. } => false,
-        // The release calls the runtime, but it is compiler-owned bookkeeping
-        // rather than a user statement, and a preemption edge in front of it
-        // would park the task holding a lock it is one instruction from giving
-        // back. Cleanup unwinding also emits release without a safepoint.
-        // A pattern test and its bindings are loads and integer compares on a
-        // value the enclosing block already holds. No call, so no safepoint.
-        SourceInst::Compute { .. }
-        | SourceInst::ReleaseLock { .. }
-        | SourceInst::EnterDeferScope { .. }
-        | SourceInst::LeaveDeferScope { .. }
-        | SourceInst::RestoreCallPreparation { .. }
-        | SourceInst::FlushDefers { .. }
-        | SourceInst::ClearScopeRoots { .. }
-        | SourceInst::MatchTest { .. }
-        | SourceInst::MatchBind { .. }
-        | SourceInst::SelectInit { .. }
-        | SourceInst::SelectProbe { .. }
-        | SourceInst::SelectPick { .. }
-        | SourceInst::SelectUnregister { .. }
-        | SourceInst::SelectCommit { .. } => false,
-    }
 }
 
 #[willow_continuations::methods(
+    lower_adt_callback,
     lower_assign_operands,
     lower_condition,
     lower_conditional_suspend,
@@ -1864,7 +1675,7 @@ fn instruction_executes_call(inst: &SourceInst) -> bool {
     lower_value_into
 )]
 impl<'r> Builder<'r> {
-    fn new(params: &[HirParam], is_async: bool, resolution: &'r LoweringDeclarations<'r>) -> Self {
+    fn new(params: &[HirParam], resolution: &'r LoweringDeclarations<'r>) -> Self {
         let mut builder = Self {
             return_type: Type::Void,
             resolution,
@@ -1877,7 +1688,6 @@ impl<'r> Builder<'r> {
             active_locks: Vec::new(),
             defer_counter: 0,
             defer_scopes: Vec::new(),
-            is_async,
             suspend_counter: 0,
             locals: Vec::new(),
             nested_defer_access: None,
@@ -1887,7 +1697,7 @@ impl<'r> Builder<'r> {
             local_by_name: std::collections::HashMap::new(),
         };
         for param in params {
-            builder.declare_local(
+            let local = builder.declare_local(
                 param.name.clone(),
                 param.ty.clone(),
                 Some(param.span),
@@ -1896,8 +1706,8 @@ impl<'r> Builder<'r> {
                     parameter: true,
                 },
             );
-            if is_async && param.by_reference {
-                builder.locals.last_mut().unwrap().storage_kind = LirStorageKind::ReferenceCell;
+            if param.by_reference {
+                builder.locals[local.0 as usize].storage_kind = LirStorageKind::ReferenceCell;
             }
         }
         builder
@@ -1915,7 +1725,7 @@ impl<'r> Builder<'r> {
         captures: &[HirCapture],
         resolution: &'r LoweringDeclarations<'r>,
     ) -> Self {
-        let mut builder = Self::new(&[], false, resolution);
+        let mut builder = Self::new(&[], resolution);
         for capture in captures {
             builder.declare_local(
                 capture.name.clone(),
@@ -1928,7 +1738,7 @@ impl<'r> Builder<'r> {
             );
         }
         for param in params {
-            builder.declare_local(
+            let local = builder.declare_local(
                 param.name.clone(),
                 param.ty.clone(),
                 Some(param.span),
@@ -1937,6 +1747,9 @@ impl<'r> Builder<'r> {
                     parameter: true,
                 },
             );
+            if param.by_reference {
+                builder.locals[local.0 as usize].storage_kind = LirStorageKind::ReferenceCell;
+            }
         }
         builder
     }
@@ -1948,7 +1761,7 @@ impl<'r> Builder<'r> {
         inputs: &[LirLocalId],
         nested_access: defer_captures::NestedAccess,
     ) -> SourceDeferBody {
-        let mut region = Self::new(&[], false, self.resolution);
+        let mut region = Self::new(&[], self.resolution);
         let name = self.cleanup_name.unwrap_or_else(|| {
             if let Some(receiver) = self.local_by_name.get("self")
                 && let Type::Named(owner) = self.locals[receiver.0 as usize].ty
@@ -1986,8 +1799,8 @@ impl<'r> Builder<'r> {
         let captures = cleanup_captures(inputs, &blocks, &locals);
         SourceDeferBody {
             function: Box::new(SourceFunction {
+                parameter_clears: HashMap::new(),
                 name,
-                is_async: false,
                 params: Vec::new(),
                 return_type: Type::Void,
                 blocks,
@@ -2069,7 +1882,7 @@ impl<'r> Builder<'r> {
     }
 
     fn push_synth_let(&mut self, name: &str, mutable: bool, value: HirExpr) -> LirLocalId {
-        if expression_needs_cfg(&value) || (self.is_async && suspends_anywhere(&value)) {
+        if expression_needs_cfg(&value) {
             let local = self.declare_local(
                 name.to_string(),
                 value.ty.clone(),
@@ -2090,30 +1903,6 @@ impl<'r> Builder<'r> {
             None,
             true,
         )
-    }
-
-    /// The nested-frame stack word of a direct `await f(args)`: a call the
-    /// program did not start with `spawn`. Other operands await a task.
-    fn direct_await_drive(&mut self, direct: bool, inner: &HirExpr) -> Option<LirLocalId> {
-        let call = matches!(
-            inner.kind,
-            HirExprKind::Call { .. }
-                | HirExprKind::MethodCall { builtin: None, .. }
-                | HirExprKind::StaticCall { .. }
-        );
-        if !(direct && call) {
-            return None;
-        }
-        let name = self.synthetic_name("await_stack");
-        Some(self.declare_local(
-            name,
-            Type::I64,
-            None,
-            LocalOptions {
-                synthetic: true,
-                parameter: false,
-            },
-        ))
     }
 
     // A terminal '$' is private to CFG storage. Source shadow suffixes end in a
@@ -2141,6 +1930,19 @@ impl<'r> Builder<'r> {
         id: LirDeferId,
         expr: &HirExpr,
     ) -> (HirExpr, Option<Vec<LirLocalId>>) {
+        if let HirExprKind::Spawn { call } = &expr.kind {
+            let (call, inputs) = self.capture_defer_expr(id, call);
+            return (
+                HirExpr {
+                    kind: HirExprKind::Spawn {
+                        call: Box::new(call),
+                    },
+                    ty: expr.ty.clone(),
+                    span: expr.span,
+                },
+                inputs,
+            );
+        }
         let capture =
             |this: &mut Self, role: &str, value: HirExpr, inputs: &mut Vec<LirLocalId>| {
                 let mut name = format!("__defer{}_{}$", id.0, role);
@@ -2234,7 +2036,7 @@ impl<'r> Builder<'r> {
             ir_variants!(
                 HirExprKind;
                 Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Array, Index, Ternary, New,
-                FieldAccess, ObjectLiteral, StaticField, ReferenceArg, Range, Await,
+                FieldAccess, ObjectLiteral, StaticField, ReferenceArg, Range, Spawn,
                 TryPropagate, Lambda, Match, Select
             ) => return (expr.clone(), None),
         };
@@ -2272,54 +2074,6 @@ impl<'r> Builder<'r> {
         }
     }
 
-    /// Make conditional scheduler preemption part of the CFG before liveness
-    /// runs. This mirrors the established placement (before call-bearing
-    /// instructions/terminators); the backend no longer invents these edges.
-    fn materialize_preemption_safepoints(&mut self) {
-        if !self.is_async {
-            return;
-        }
-        let original_blocks = self.blocks.len();
-        for index in 0..original_blocks {
-            let (instrs, terminator) = std::mem::take(&mut self.blocks[index]);
-            // Splitting a block does not move it out of its `defer` scopes, so
-            // every piece keeps the panic edges the whole block had.
-            let recovery = self.block_recovery[index].clone();
-            let mut current = index;
-            for inst in instrs {
-                if instruction_executes_call(&inst) {
-                    let resume = self.new_block();
-                    self.block_recovery[resume.0] = recovery.clone();
-                    self.blocks[current].1 = Some(SourceTerminator::Suspend {
-                        operation: SuspendOp::Preempt,
-                        resume,
-                    });
-                    current = resume.0;
-                }
-                self.blocks[current].0.push(inst);
-            }
-            let terminator = terminator.unwrap_or(SourceTerminator::Return(None));
-            let terminator_calls = match &terminator {
-                SourceTerminator::Branch { cond, .. } => expression_executes_call(cond),
-                SourceTerminator::Return(Some(value)) => expression_executes_call(value),
-                SourceTerminator::Jump(_)
-                | SourceTerminator::Suspend { .. }
-                | SourceTerminator::Return(_)
-                | SourceTerminator::CleanupReturn => false,
-            };
-            if terminator_calls {
-                let resume = self.new_block();
-                self.block_recovery[resume.0] = recovery.clone();
-                self.blocks[current].1 = Some(SourceTerminator::Suspend {
-                    operation: SuspendOp::Preempt,
-                    resume,
-                });
-                current = resume.0;
-            }
-            self.blocks[current].1 = Some(terminator);
-        }
-    }
-
     fn finish(self) -> (Vec<SourceBlock>, Vec<LirLocal>) {
         let mut locals = self.locals;
         let mut recovery = self.block_recovery;
@@ -2335,7 +2089,7 @@ impl<'r> Builder<'r> {
             })
             .collect();
         super::optimize::fold_blocks(&mut blocks);
-        value::lower_blocks(&mut blocks, &mut locals, self.is_async);
+        value::lower_blocks(&mut blocks, &mut locals);
         super::optimize::simplify_cfg(&mut blocks);
         let mut blocks = prune_unreachable(blocks);
         super::optimize::eliminate_dead_values(&mut blocks, &locals);

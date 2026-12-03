@@ -219,7 +219,6 @@ fn push_expr<'a>(pending: &mut Vec<AstEvent<'a>>, node: &'a Expr) {
                 pending.push(AstEvent::Expr(&field.value));
             }
         }
-        Expr::Await(awaited) => pending.push(AstEvent::Expr(&awaited.expr)),
         Expr::Select(select) => {
             for case in &select.cases {
                 pending.push(AstEvent::EnterScope);
@@ -235,7 +234,7 @@ fn push_expr<'a>(pending: &mut Vec<AstEvent<'a>>, node: &'a Expr) {
                         pending.push(AstEvent::Expr(value));
                     }
                     SelectCaseKind::Timeout { millis } => pending.push(AstEvent::Expr(millis)),
-                    SelectCaseKind::Join { task, binding } => {
+                    SelectCaseKind::Join { task, binding, .. } => {
                         pending.push(AstEvent::Expr(task));
                         pending.push(AstEvent::Bind(binding));
                     }

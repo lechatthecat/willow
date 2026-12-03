@@ -109,13 +109,13 @@ fn semantic_verify_added_removed_function() {
 fn semantic_verify_nonawaitable_diagnostic_and_recovery() {
     let f = Fixture::new();
     let a = f.capture("fn main() {}");
-    let b = f.capture("async fn main() { let n = await 1; }");
+    let b = f.capture("fn main() { let n = (1).join(); }");
     let r = a.compare(&b).unwrap();
     assert!(r.complete, "{r:?}");
     assert!(!r.effects.newly_non_awaitable.is_empty(), "{r:?}");
-    assert!(r.diagnostics.added.iter().any(|d| d.code == "E0803"));
+    assert!(r.diagnostics.added.iter().any(|d| d.code == "E0201"));
     let r = b.compare(&a).unwrap();
-    assert!(r.diagnostics.removed.iter().any(|d| d.code == "E0803"));
+    assert!(r.diagnostics.removed.iter().any(|d| d.code == "E0201"));
 }
 #[test]
 fn semantic_verify_parser_error_is_not_unchanged() {
@@ -151,7 +151,7 @@ fn semantic_verify_deterministic_json() {
 #[test]
 fn semantic_verify_relative_diagnostic_locations() {
     let f = Fixture::new();
-    let a = f.capture("fn main() { let n = await 1; }");
+    let a = f.capture("fn main() { let n = (1).join(); }");
     assert!(
         a.diagnostics
             .iter()
@@ -214,6 +214,7 @@ fn synthetic(n: usize) -> Baseline {
         })
         .collect();
     let mut b = Baseline {
+        stored: None,
         schema_version: 1,
         compiler: "test".into(),
         compatibility: "test".into(),
@@ -298,9 +299,10 @@ fn semantic_verify_sparse_effect_index_matches_full_reindex() {
                 .keys()
                 .collect::<Vec<_>>()
         );
-        let mut restored: Baseline = serde_json::from_value(sparse_wire.clone()).unwrap();
-        assert!(restored.index.is_none());
-        restored.reindex().unwrap();
+        let restored: Baseline = serde_json::from_value(sparse_wire.clone()).unwrap();
+        // Derived state is absent from the wire but rebuilt at deserialization,
+        // so callers can compare immediately without a private repair step.
+        assert!(restored.index.is_some());
         assert_eq!(
             serde_json::to_value(&restored.index).unwrap(),
             serde_json::to_value(&sparse.index).unwrap()
@@ -453,9 +455,8 @@ fn semantic_verify_fanout_and_shared_caller() {
 #[test]
 fn semantic_verify_lock_exposure_and_normal_checker_rejects() {
     let f = Fixture::new();
-    let a = f.capture("async fn main() { let m = Mutex::new(0); lock m as value {} }");
-    let b =
-        f.capture("async fn main() { let m = Mutex::new(0); lock m as value { await sleep(1); } }");
+    let a = f.capture("fn main() { let m = Mutex::new(0); lock m as value {} }");
+    let b = f.capture("fn main() { let m = Mutex::new(0); lock m as value { sleep(1); } }");
     let r = a.compare(&b).unwrap();
     assert!(r.complete, "{r:?}");
     assert!(!r.effects.new_e2604.is_empty(), "{r:?}");
@@ -646,7 +647,7 @@ fn semantic_verify_unknown_is_not_evidence_backed_may() {
 #[test]
 fn semantic_verify_relocated_diagnostic_is_not_new() {
     let f = Fixture::new();
-    let source = "async fn main() { let n = await 1; }";
+    let source = "fn main() { let n = (1).join(); }";
     let a = f.capture(source);
     let b = f.capture(&format!("// shifted source\n{source}"));
     let r = a.compare(&b).unwrap();
@@ -658,8 +659,8 @@ fn semantic_verify_relocated_diagnostic_is_not_new() {
 #[test]
 fn semantic_verify_duplicate_diagnostic_count_is_retained() {
     let f = Fixture::new();
-    let a = f.capture("async fn main() { let a = await 1; }");
-    let b = f.capture("async fn main() { let a = await 1; let b = await 1; }");
+    let a = f.capture("fn main() { let a = (1).join(); }");
+    let b = f.capture("fn main() { let a = (1).join(); let b = (1).join(); }");
     let r = a.compare(&b).unwrap();
     assert_eq!(r.effects.newly_non_awaitable.len(), 1, "{r:?}");
 }
@@ -667,7 +668,7 @@ fn semantic_verify_duplicate_diagnostic_count_is_retained() {
 #[test]
 fn semantic_verify_invalid_candidate_never_validates_or_applies() {
     let f = Fixture::new();
-    f.capture("async fn main() {}");
+    f.capture("fn main() {}");
     let entry = f.0.join("main.wi");
     let before = fs::read(&entry).unwrap();
     let snapshot = crate::CompilerSession::new(
@@ -694,7 +695,7 @@ fn semantic_verify_invalid_candidate_never_validates_or_applies() {
                 revision: snapshot.revision,
                 operations: vec![edit::Operation::ReplaceBody {
                     function,
-                    body: "{ let value = await 1; }".into(),
+                    body: "{ let value = (1).join(); }".into(),
                 }],
             },
             edit::ChangeFormat::Diff,
@@ -1237,7 +1238,8 @@ fn semantic_verify_retained_matches_clean_across_edits_and_topology() {
 fn semantic_verify_retained_concurrency_diagnostic_relocation_matches_clean() {
     let f = Fixture::new();
     let entry = f.0.join("main.wi");
-    let source = "async fn borrow(x: &mut fn(i64) -> i64) {} fn main() {}";
+    let source =
+        "fn borrow(x: &mut i64) {} fn main() { let mut x = 1; let pending = spawn borrow(&x); }";
     let mut retained = crate::compiler_db::revision::AnalysisRevision::default();
     fs::write(&entry, source).unwrap();
     let before = Baseline::capture_retained(&entry, None, &mut retained).unwrap();
@@ -2439,7 +2441,7 @@ fn verify_unrelated_import_changes_skip_semantics(with_borrows: bool) {
                 "class Box<T> {{ value: T; }} {} {}",
                 basic(),
                 if with_borrows {
-                    "async fn borrow(x: &i64) -> i64 { return x; } async fn consumer() { let x = 1; let t = spawn borrow(&x); await t; }"
+                    "fn borrow(x: &i64) -> i64 { return x; } fn consumer() { let x = 1; let t = spawn borrow(&x); t.join(); }"
                 } else {
                     ""
                 }
@@ -2450,12 +2452,7 @@ fn verify_unrelated_import_changes_skip_semantics(with_borrows: bool) {
             let mut retained = crate::compiler_db::revision::AnalysisRevision::default();
             let baseline = Baseline::capture_retained(&entry, None, &mut retained).unwrap();
             if with_borrows {
-                assert!(
-                    retained.incremental_stats["async_borrow_checks"]
-                        .as_u64()
-                        .unwrap()
-                        >= count
-                );
+                assert_eq!(retained.incremental_stats["async_borrow_checks"], 1);
             }
             for (case, candidate) in [
                 ("add", format!("import extra;\n{source}")),
@@ -2551,8 +2548,7 @@ fn verify_unrelated_import_changes_skip_semantics(with_borrows: bool) {
                     retained.incremental_stats
                 );
                 assert_eq!(
-                    retained.incremental_stats["async_borrow_checks"],
-                    usize::from(with_borrows && transaction && case == "add"),
+                    retained.incremental_stats["async_borrow_checks"], 0,
                     "{case} transaction={transaction} count={count}: {}",
                     retained.incremental_stats
                 );
@@ -2568,23 +2564,32 @@ fn semantic_verify_async_borrow_actual_dependencies_match_clean() {
     let f = Fixture::new();
     let entry = f.0.join("main.wi");
     let provider = f.0.join("provider.wi");
-    let asynchronous = "pub async fn borrow(x: &i64) -> i64 { return x; }";
-    let synchronous = "async fn other() -> i64 { return 1; } pub fn borrow(x: &i64) -> Task<i64> { return spawn other(); }";
-    let source = "import provider; async fn local(x: &i64) -> i64 { return x; } async fn active() { let x = 1; await local(&x); } async fn dependent() { let x = 1; let t = provider::borrow(&x); } fn main() {}";
+    let asynchronous = "pub fn borrow(x: &i64) -> i64 { yield(); return x; }";
+    let synchronous = "pub fn borrow(x: &i64) -> i64 { return x; }";
+    let source = "import provider; fn local(x: &i64) -> i64 { return x; } fn active() { let x = 1; local(&x); } fn dependent() { let x = 1; let t = spawn provider::borrow(&x); } fn main() {}";
     fs::write(&entry, source).unwrap();
     fs::write(&provider, asynchronous).unwrap();
     let mut retained = crate::compiler_db::revision::AnalysisRevision::default();
     let baseline = Baseline::capture_retained(&entry, None, &mut retained).unwrap();
     assert!(baseline.diagnostics.iter().any(|d| d.code == "E1708"));
     for (case, library, candidate, escaping, checks) in [
-        ("sync", synchronous, source.to_owned(), false, 1),
-        ("async", asynchronous, source.to_owned(), true, 1),
+        ("native", synchronous, source.to_owned(), true, 0),
+        ("waiting", asynchronous, source.to_owned(), true, 0),
+        // Removing the sole task boundary eliminates this body's borrow-check
+        // query entirely; warm/cold equality above still verifies removal.
+        (
+            "ordinary",
+            asynchronous,
+            source.replace("spawn provider::borrow(&x)", "provider::borrow(&x)"),
+            false,
+            0,
+        ),
         (
             "await",
             asynchronous,
             source.replace(
-                "let t = provider::borrow(&x);",
-                "let t = provider::borrow(&x); await t;",
+                "let t = spawn provider::borrow(&x);",
+                "let t = spawn provider::borrow(&x); t.join();",
             ),
             false,
             1,
@@ -2593,8 +2598,8 @@ fn semantic_verify_async_borrow_actual_dependencies_match_clean() {
             "nested",
             asynchronous,
             source.replace(
-                "let t = provider::borrow(&x);",
-                "let f = || { let t = provider::borrow(&x); };",
+                "let t = spawn provider::borrow(&x);",
+                "let f = || { let t = spawn provider::borrow(&x); };",
             ),
             true,
             1,

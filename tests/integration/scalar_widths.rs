@@ -271,7 +271,7 @@ fn scalar_widths_generic_storage_arrays_references_tasks_and_channels() {
     let mut source = String::from(
         "import std::collections::Array; fn identity<T>(x: T) -> T { return x; } class Cell<T> { pub value: T; }\n",
     );
-    let mut main = String::from("async fn main() { println(identity<bool>(true));\n");
+    let mut main = String::from("fn main() { println(identity<bool>(true));\n");
     let mut expected = String::from("true\n");
     let mut cases: Vec<_> = NEW_INTEGERS
         .iter()
@@ -288,7 +288,7 @@ fn scalar_widths_generic_storage_arrays_references_tasks_and_channels() {
         .collect();
     cases.push(("char", "'A'".into(), "'🌲'".into(), "A".into(), "🌲".into()));
     for (ty, low, high, low_text, high_text) in cases {
-        writeln!(source, "fn pass_{ty}(x: {ty}) -> {ty} {{ return x; }} fn set_{ty}(x: &mut {ty}) {{ x = {high}; }} async fn task_{ty}(x: {ty}) -> {ty} {{ await sleep(1); return x; }}").unwrap();
+        writeln!(source, "fn pass_{ty}(x: {ty}) -> {ty} {{ return x; }} fn set_{ty}(x: &mut {ty}) {{ x = {high}; }} fn task_{ty}(x: {ty}) -> {ty} {{ sleep(1); return x; }}").unwrap();
         writeln!(
             main,
             r#"if true {{
@@ -306,7 +306,7 @@ fn scalar_widths_generic_storage_arrays_references_tasks_and_channels() {
  let callable = pass_{ty}; println(callable(value));
  let mut mutable: {ty} = {low}; set_{ty}(&mutable); println(mutable);
  let channel = Channel<{ty}>::with_capacity(1); channel.send(value); println(channel.recv());
- println(await task_{ty}(value)); gc_collect(); println(values[1]);
+ println(task_{ty}(value)); gc_collect(); println(values[1]);
  println(match value {{ {high} => true, _ => false }});
 }}"#
         )
@@ -333,7 +333,7 @@ fn scalar_widths_async_select_scalar_transport() {
         .collect();
     cases.push(("u8", "255".into(), "255".into()));
     cases.push(("char", "'\\u{10FFFF}'".into(), "\u{10FFFF}".into()));
-    let mut source = String::from("async fn main() {\n");
+    let mut source = String::from("fn main() {\n");
     let mut expected = String::new();
     for (ty, literal, display) in cases {
         writeln!(

@@ -542,8 +542,8 @@ fn empty_array_binding_annotation_diagnostic() {
         (
             "Task<i64>",
             "spawn worker()",
-            "async fn worker() -> i64 { return 1; }",
-            "let result = await t;",
+            "fn worker() -> i64 { return 1; }",
+            "let result = t.join();",
         ),
     ] {
         for annotated in [false, true] {
@@ -553,7 +553,7 @@ fn empty_array_binding_annotation_diagnostic() {
                 String::new()
             };
             let source = format!(
-                "{PREFIX} {setup} async fn f() {{ let mut xs{annotation} = []; xs.push({value}); for t in xs {{ {usage} }} }}"
+                "{PREFIX} {setup} fn f() {{ let mut xs{annotation} = []; xs.push({value}); for t in xs {{ {usage} }} }}"
             );
             let (program, parse) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
             assert!(parse.is_empty(), "{parse:?}");

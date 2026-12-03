@@ -58,7 +58,7 @@ fn misplaced_import_after_each_item() {
         "interface I {}",
         "const X: i64 = 1;",
         "pub fn before() {}",
-        "async fn before() {}",
+        "fn before() {}",
     ] {
         for import in [
             "import std::io::println;",

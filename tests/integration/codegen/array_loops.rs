@@ -443,26 +443,26 @@ fn test_for_loop_perspective_20_async_await_in_main_and_leaf() {
         r#"
 import std::collections::Array;
 
-async fn sum(values: FrozenArray<i64>) -> i64 {
+fn sum(values: FrozenArray<i64>) -> i64 {
     let mut total = 0;
     let mut index = 0;
     while index < values.len() {
-        await sleep(1);
+        sleep(1);
         total = total + values[index];
         index = index + 1;
     }
     return total;
 }
 
-async fn main() {
+fn main() {
     let visible: Array<i64> = [1, 2];
     for value in visible {
-        await sleep(1);
+        sleep(1);
         println(value);
     }
 
     let hidden: Array<i64> = [3, 4];
-    let total = await sum(hidden.freeze());
+    let total = sum(hidden.freeze());
     println(total);
 }
 "#,

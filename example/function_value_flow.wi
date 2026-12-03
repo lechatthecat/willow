@@ -17,7 +17,7 @@ class ChildHandler extends BaseHandler {
 }
 open class StoredBase { pub inherited: fn(i64) -> i64; }
 class StoredChild extends StoredBase { pub count: i64; }
-async fn main() {
+fn main() {
     let mutex = Mutex::new(42);
     lock mutex as value {
         let unused = wait;

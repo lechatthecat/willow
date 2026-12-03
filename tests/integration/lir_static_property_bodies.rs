@@ -574,17 +574,7 @@ fn main() {
 fn lir_static_body_19_an_async_functions_defer() {
     let (out, ok) = compile_with_env_and_run_under(
         &with_registry(
-            "async fn work(n: i64) -> i64 {
-    defer {
-        Registry::count = n;
-    }
-    return n * 2;
-}
-
-async fn main() {
-    println(await work(4));
-    println(Registry::count);
-}",
+            "fn work(n: i64) -> i64 {\n    defer {\n        Registry::count = n;\n    }\n    return n * 2;\n}\n\nfn main() {\n    println(work(4));\n    println(Registry::count);\n}",
         ),
         &PLAIN,
         &[("WILLOW_WORKERS", "1")],

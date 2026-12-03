@@ -6,14 +6,14 @@
 // Runs use at least five active workers. WILLOW_WORKERS=N can request more;
 // values below five are clamped to five.
 
-async fn compute(n: i64) -> i64 {
+fn compute(n: i64) -> i64 {
     // Yield once so the scheduler interleaves the tasks rather than running each
     // straight through.
-    await sleep(1);
+    sleep(1);
     return n * n;
 }
 
-async fn main() {
+fn main() {
     let a = spawn compute(1);
     let b = spawn compute(2);
     let c = spawn compute(3);
@@ -21,11 +21,11 @@ async fn main() {
     let e = spawn compute(5);
 
     let mut total = 0;
-    total = total + await a;
-    total = total + await b;
-    total = total + await c;
-    total = total + await d;
-    total = total + await e;
+    total = total + a.join();
+    total = total + b.join();
+    total = total + c.join();
+    total = total + d.join();
+    total = total + e.join();
 
     println(total);   // 1 + 4 + 9 + 16 + 25 = 55
 }

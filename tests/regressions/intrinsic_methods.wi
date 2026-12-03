@@ -102,38 +102,38 @@ fn cells() {
     println(ready.get());        // true
 }
 
-async fn produce(ch: Channel<i64>) -> i64 {
+fn produce(ch: Channel<i64>) -> i64 {
     ch.send(7);
     ch.send(8);
     return 2;
 }
 
-async fn slow() -> i64 {
-    await sleep(10000);
+fn slow() -> i64 {
+    sleep(10000);
     return 1;
 }
 
-async fn value(number: i64, delay: i64) -> i64 {
-    await sleep(delay);
+fn value(number: i64, delay: i64) -> i64 {
+    sleep(delay);
     return number;
 }
 
 // Channel<T>: send, recv, close. send and recv are the two intrinsics that are
 // also suspension points, so the backend hoists them out of larger expressions.
-async fn channels() {
+fn channels() {
     let ch = Channel<i64>::new();
     let producer = spawn produce(ch);
     println(ch.recv());          // 7
     println(ch.recv());          // 8
-    println(await producer);     // 2
+    println(producer.join());     // 2
     ch.close();
 }
 
 // Task<T> / JoinHandle<T>: cancel, is_cancelled, result.
-async fn tasks() {
+fn tasks() {
     let finished = spawn value(10, 1);
     println(finished.is_cancelled());   // false
-    match await finished.result() {
+    match finished.join_result() {
         Ok(number) => println(number),  // 10
         Err(Cancelled) => println("unexpected cancellation"),
     }
@@ -145,7 +145,7 @@ async fn tasks() {
 
 // CancellationToken: is_cancelled, cancel, child, attach.
 // A child token inherits its parent's cancellation but never propagates upward.
-async fn tokens() {
+fn tokens() {
     let token = CancellationToken::new();
     println(token.is_cancelled());      // false
 
@@ -154,7 +154,7 @@ async fn tokens() {
     token.cancel();
     println(nested.is_cancelled());     // true, inherited from the parent
 
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(number) => println("unexpected completion"),
         Err(Cancelled) => println("token cancelled"),
     }
@@ -168,37 +168,37 @@ async fn tokens() {
 // TaskScope: is_cancelled, cancel, child, add, finish.
 // `add` and `attach` hand back the very Task they were given, so the result
 // type follows the argument rather than the receiver.
-async fn scopes() {
+fn scopes() {
     let scope = TaskScope::new();
     println(scope.is_cancelled());      // false
 
     let nested = scope.child();
     let first = scope.add(spawn value(10, 1));
     let second = nested.add(spawn value(20, 1));
-    match await scope.finish() {
+    match scope.finish().join() {
         Ok(done) => println("scope complete"),
         Err(Cancelled) => println("scope cancelled"),
     }
-    println(await first + await second); // 30
+    println(first.join() + second.join()); // 30
 
     let aborted = TaskScope::new();
     let pending = aborted.add(spawn slow());
     aborted.cancel();
     println(aborted.is_cancelled());    // true
-    match await pending.result() {
+    match pending.join_result() {
         Ok(number) => println("unexpected completion"),
         Err(Cancelled) => println("scope task cancelled"),
     }
 }
 
-async fn main() {
+fn main() {
     scalars();
     arrays();
     maps();
     atomics();
     cells();
-    await channels();
-    await tasks();
-    await tokens();
-    await scopes();
+    channels();
+    tasks();
+    tokens();
+    scopes();
 }

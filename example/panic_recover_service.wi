@@ -55,10 +55,10 @@ fn serve(request: Request) -> String {
     return status;
 }
 
-// The async form is the same shape. Concurrent tasks report through their
+// The explicitly spawned form is the same shape. Tasks report through their
 // return value instead of printing, so the transcript stays deterministic no
 // matter which worker finishes first.
-async fn serve_async(request: Request) -> String {
+fn serve_async(request: Request) -> String {
     let mut status = "500";
     if true {
         defer match recover() {
@@ -67,16 +67,16 @@ async fn serve_async(request: Request) -> String {
             },
             None => {}
         }
-        await sleep(1);
+        sleep(1);
         let body = handle(request);
         status = "200 body=" + body.to_string();
     }
     // The task resumes normally after a recovered scope: it can still suspend.
-    await sleep(1);
+    sleep(1);
     return status;
 }
 
-async fn main() {
+fn main() {
     println("sync requests:");
     let requests = [new Request(1, 21), new Request(2, -7), new Request(3, 5)];
     for request in requests {
@@ -89,7 +89,7 @@ async fn main() {
     let first = spawn serve_async(new Request(4, 10));
     let second = spawn serve_async(new Request(5, -1));
     let third = spawn serve_async(new Request(6, 3));
-    println(await first);
-    println(await second);
-    println(await third);
+    println(first.join());
+    println(second.join());
+    println(third.join());
 }

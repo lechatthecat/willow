@@ -204,11 +204,11 @@ fn wrapper(n: i64) -> i64 {
     return looper(n);
 }
 
-async fn task(n: i64) -> i64 {
+fn task(n: i64) -> i64 {
     return wrapper(n);
 }
 
-async fn main() {
+fn main() {
     run_ternary();
     run_binary();
     run_array_element();
@@ -220,5 +220,5 @@ async fn main() {
     run_nested_statement();
     run_control();
 
-    println(await task(4));
+    println(task(4));
 }

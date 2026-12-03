@@ -545,14 +545,14 @@ fn async_module_bodies_compile_from_lowered_ir() {
             r#"
 module slow;
 
-pub async fn doubled(n: i64) -> i64 {
+pub fn doubled(n: i64) -> i64 {
     let value = n * 2;
-    await yield();
+    yield();
     return value;
 }
 
-pub async fn pair(n: i64) -> i64 {
-    return await doubled(n) + await doubled(n);
+pub fn pair(n: i64) -> i64 {
+    return doubled(n) + doubled(n);
 }
 "#,
         ),
@@ -561,8 +561,8 @@ pub async fn pair(n: i64) -> i64 {
             r#"
 import slow;
 
-async fn main() {
-    println(await slow::pair(3));
+fn main() {
+    println(slow::pair(3));
 }
 "#,
         ),
@@ -571,7 +571,7 @@ async fn main() {
     assert!(ok, "build failed: {log}");
     for symbol in ["slow.doubled", "slow.pair"] {
         assert!(
-            log.contains(&format!("[lir] compiling async `{symbol}` from lowered IR")),
+            log.contains(&format!("[lir] compiling `{symbol}` from lowered IR")),
             "async module function `{symbol}` was not compiled from lowered IR: {log}"
         );
     }

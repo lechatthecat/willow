@@ -13,21 +13,21 @@
 //   * `cancel()` is observable immediately, before the scheduler next runs,
 //   * `await task.result()` turns cancellation into ordinary control flow.
 
-async fn compute(n: i64) -> i64 {
-    await sleep(5);
+fn compute(n: i64) -> i64 {
+    sleep(5);
     return n * 2;
 }
 
-async fn main() {
+fn main() {
     let done = spawn compute(21);
 
     // Not cancelled. Waiting is always expressed with `await`.
     println(done.is_cancelled());   // false
-    println(await done);            // 42
+    println(done.join());            // 42
 
     // The handle still knows how the task ended, and re-asking is stable.
     println(done.is_cancelled());   // false
-    println(await done);            // 42
+    println(done.join());            // 42
 
     // `cancel()` only REQUESTS cancellation; awaiting waits until the scheduler
     // has completed cancellation and all cancellation cleanup has run.
@@ -37,7 +37,7 @@ async fn main() {
 
     // `await task.result()` waits like `await task`, but maps cancellation to
     // a value instead of panicking.
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(v) => println(v),
         Err(e) => println(0),        // 0: cancelled, so there is no value
     }
@@ -45,7 +45,7 @@ async fn main() {
 
     // Result retrieval is non-consuming; the same cancellation-aware await is
     // valid again and observes the stable terminal answer.
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(v) => println(v),
         Err(e) => println(0),        // 0 again
     }
@@ -55,7 +55,7 @@ async fn main() {
     let mut total = 0;
     while spawned < 8 {
         let t = spawn compute(spawned);
-        total = total + await t;
+        total = total + t.join();
         if t.is_cancelled() {
             total = total + 1000;
         }

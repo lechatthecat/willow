@@ -4,7 +4,7 @@ import std::collections::Array;
 class Leaf { pub value: i64; }
 class Holder { pub leaf: Leaf; }
 
-async fn churn() -> i64 {
+fn churn() -> i64 {
     let holder = new Holder(new Leaf(0));
     let ring: Array<Leaf> = [new Leaf(0), new Leaf(0)];
     let mut i = 0;
@@ -14,11 +14,11 @@ async fn churn() -> i64 {
         ring[i % 2] = holder.leaf;
         if i % 8 == 0 { gc_minor_collect(); }
         if i % 32 == 0 { gc_collect(); }
-        await yield();
+        yield();
         if holder.leaf.value != i { panic("lost reference"); }
         sum = sum + ring[i % 2].value;
         i = i + 1;
     }
     return sum;
 }
-async fn main() { println(await churn()); }
+fn main() { println(churn()); }

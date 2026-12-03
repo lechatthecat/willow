@@ -13,13 +13,13 @@ fn shareable_captures_execute_across_tasks_channels_fields_and_returns() {
 #[test]
 fn shareable_captures_survive_gc_after_channel_transfer() {
     let source = r#"
-async fn produce(channel: Channel<fn() -> String>) {
+fn produce(channel: Channel<fn() -> String>) {
     let text = "captured " + "string";
     channel.send(|| { gc_collect(); return text; });
 }
-async fn main() {
+fn main() {
     let channel = Channel<fn() -> String>::new();
-    await produce(channel);
+    produce(channel);
     gc_collect();
     let f = channel.recv();
     gc_minor_collect();
@@ -48,7 +48,7 @@ fn shareable_captures_cli_rejections_keep_capture_labels() {
         ),
     ] {
         let source = format!(
-            "import std::collections::Array;\nasync fn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn main() {{\n{setup}\nlet channel = Channel<fn() -> i64>::new();\n{operation}\n}}"
+            "import std::collections::Array;\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn main() {{\n{setup}\nlet channel = Channel<fn() -> i64>::new();\n{operation}\n}}"
         );
         let project = TestProject::new("shareable_capture_diagnostics", &[("main.wi", &source)]);
         // Repeat through the build cache as well as fresh typed-body queries.
@@ -77,7 +77,7 @@ fn shareable_captures_cli_reassignment_replaces_capture_labels() {
             "select { channel.send(f) => {} }",
         ] {
             let source = format!(
-                "import std::collections::Array;\nasync fn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn main() {{\nlet a = [1];\nlet b = [2];\nlet mut f = || a.len();\nlet choice = true;\n{update}\nlet channel = Channel<fn() -> i64>::new();\n{transfer}\n}}"
+                "import std::collections::Array;\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn main() {{\nlet a = [1];\nlet b = [2];\nlet mut f = || a.len();\nlet choice = true;\n{update}\nlet channel = Channel<fn() -> i64>::new();\n{transfer}\n}}"
             );
             let project =
                 TestProject::new("reassigned_capture_diagnostics", &[("main.wi", &source)]);
@@ -126,7 +126,7 @@ fn shareable_captures_cli_deferred_and_loop_exits_keep_causal_labels() {
             "select { channel.send(f) => {} }",
         ] {
             let source = format!(
-                "import std::collections::Array;\nasync fn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn one() -> i64 {{ return 1; }}\nfn main() {{\nlet a = [1];\nlet b = [2, 3];\nlet mut f = || a.len();\nlet choice = true;\n{update}\nlet channel = Channel<fn() -> i64>::new();\n{transfer}\n}}"
+                "import std::collections::Array;\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn one() -> i64 {{ return 1; }}\nfn main() {{\nlet a = [1];\nlet b = [2, 3];\nlet mut f = || a.len();\nlet choice = true;\n{update}\nlet channel = Channel<fn() -> i64>::new();\n{transfer}\n}}"
             );
             let project = TestProject::new("capture_exit_diagnostics", &[("main.wi", &source)]);
             for _ in 0..2 {
@@ -240,7 +240,7 @@ fn shareable_captures_cli_match_and_call_effects_keep_causal_labels() {
         ] {
             let body = body.replace("TRANSFER", &transfer);
             let source = format!(
-                "import std::collections::Array;\nasync fn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn one() -> i64 {{ return 1; }}\nfn reject(value: void) -> bool {{ return false; }}\nfn invoke(f: fn()) {{ f(); }}\nfn main() {{\nlet a = [1];\nlet b = [2, 3];\nlet mut f = || a.len();\nlet channel = Channel<fn() -> i64>::new();\n{body}\n}}"
+                "import std::collections::Array;\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn one() -> i64 {{ return 1; }}\nfn reject(value: void) -> bool {{ return false; }}\nfn invoke(f: fn()) {{ f(); }}\nfn main() {{\nlet a = [1];\nlet b = [2, 3];\nlet mut f = || a.len();\nlet channel = Channel<fn() -> i64>::new();\n{body}\n}}"
             );
             let project = TestProject::new("capture_call_diagnostics", &[("main.wi", &source)]);
             for _ in 0..2 {

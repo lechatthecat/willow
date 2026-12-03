@@ -90,9 +90,9 @@ fn freeze_under_collections(seed: i64) -> i64 {
     return sum;
 }
 
-async fn pool_total() -> i64 {
+fn pool_total() -> i64 {
     let seeds: Array<i64> = [1, 2, 3, 4, 5, 6, 7, 8];
-    let sums = await parallel::map(seeds.freeze(), freeze_under_collections);
+    let sums = parallel::map(seeds.freeze(), freeze_under_collections).join();
     let mut total = 0;
     let mut i = 0;
     while i < sums.len() {
@@ -102,7 +102,7 @@ async fn pool_total() -> i64 {
     return total;
 }
 
-async fn main() {
+fn main() {
     // 0 + 10 + ... + 90 = 450, plus -1 for the key inserted after the freeze.
     println(frozen_sum(10));
 
@@ -118,6 +118,6 @@ async fn main() {
 
     // Each seed s contributes 16*s + (0 + ... + 15) = 16*s + 120;
     // seeds 1..8 sum to 36, so the total is 16*36 + 8*120 = 1536.
-    println(await pool_total());
+    println(pool_total());
     println(texts.len());
 }

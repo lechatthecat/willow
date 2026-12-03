@@ -192,15 +192,15 @@ fn gc_young_03_async_frame_slot_is_updated_after_minor_collection() {
 class Box {
     pub value: i64;
 }
-async fn worker() -> i64 {
+fn worker() -> i64 {
     let b = new Box(88);
     let moved = gc_moved_objects();
     gc_minor_collect();
     println(gc_moved_objects() > moved);
     return b.value;
 }
-async fn main() {
-    println(await worker());
+fn main() {
+    println(worker());
 }
 "#;
     assert_gc_allocation_modes(src, "true\n88\n", "false\n88\n");

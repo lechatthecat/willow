@@ -18,15 +18,15 @@ fn rooted(depth: i64, total: &mut i64) {
     total = total + token.value;
 }
 
-async fn worker(marker: i64, total: &mut i64) {
+fn worker(marker: i64, total: &mut i64) {
     rooted(7, &total);
 }
 
-async fn main() {
+fn main() {
     let mut total = 0;
     // The fixture is a spawned task: the marker enables the opt-in test
     // runtime's deterministic migration of task-owned frames.
     let task = spawn worker(731207731, &total);
-    await task;
+    task.join();
     println(total);
 }

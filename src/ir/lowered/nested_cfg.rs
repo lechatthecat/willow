@@ -1,6 +1,11 @@
 use super::*;
 use crate::ir::typed_ast::HirSignature;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CFG_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Evaluate eager operands with an explicit worklist. The builder continues to
 /// own emitted instructions, locals and names; this context only borrows it.
 struct NestedCfg<'b, 'e, 'r> {
@@ -13,7 +18,7 @@ struct NestedCfg<'b, 'e, 'r> {
 }
 
 pub(super) fn lower(builder: &mut Builder, value: &HirExpr) -> Option<HirExpr> {
-    if !(expression_needs_cfg(value) || builder.is_async && suspends_anywhere(value)) {
+    if !expression_needs_cfg(value) {
         return None;
     }
     let mut context = NestedCfg::new(builder, value);
@@ -33,6 +38,8 @@ struct CallArguments<'a> {
 enum Work<'a> {
     Eval(&'a HirExpr, bool, bool), // expression, place, root
     Finish(&'a HirExpr, usize, bool),
+    FinishSpawn(&'a HirExpr, &'a HirExpr, usize),
+    FinishAdt(&'a HirExpr, usize),
     ArrayStore(LirLocalId, usize, &'a Type, Span),
     FieldStore(LirLocalId, &'a Type, &'a str, Span),
     EnumStore(LirLocalId, TypeId, &'a str, usize, &'a Type, Span),
@@ -47,25 +54,29 @@ enum Work<'a> {
         call: MethodOperands<'a>,
         callee: FunctionId,
         conversions: Vec<(usize, ParameterType<'a>)>,
+        spawn: bool,
     },
-    MethodCall(&'a HirExpr, MethodOperands<'a>, LirLocalId, usize),
+    MethodCall(&'a HirExpr, MethodOperands<'a>, LirLocalId, usize, bool),
     IndirectCall {
         span: &'a Span,
         name: FunctionId,
         arity: usize,
         callee: LirLocalId,
+        spawn: bool,
     },
     DirectCall {
         span: &'a Span,
         callee: FunctionId,
         args: CallArguments<'a>,
         signature: &'a HirSignature,
+        spawn: bool,
     },
     StaticCall {
         expr: &'a HirExpr,
         class: TypeId,
         method: &'a str,
         args: CallArguments<'a>,
+        spawn: bool,
     },
     CaptureReference {
         expr: &'a HirExpr,
@@ -88,6 +99,14 @@ enum Work<'a> {
         bool,
         Span,
     ),
+}
+
+fn call_result_type(result: &Type, spawn: bool) -> Type {
+    if spawn {
+        B::Task.apply(vec![result.clone()])
+    } else {
+        result.clone()
+    }
 }
 
 fn callable_signature(ty: &Type) -> Option<(&[Type], &Type)> {
@@ -154,16 +173,19 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
     fn new(builder: &'b mut Builder<'r>, value: &'e HirExpr) -> Self {
         let mut control_flow = std::collections::HashSet::new();
         for node in value.walk_postorder(false) {
-            if matches!(
-                node.kind,
-                HirExprKind::TryPropagate { .. }
-                    | HirExprKind::Ternary { .. }
-                    | HirExprKind::Match { .. }
-                    | HirExprKind::Binary {
-                        op: crate::parser::ast::BinOp::And | crate::parser::ast::BinOp::Or,
-                        ..
-                    }
-            ) || (builder.is_async && expr_suspends_here(node))
+            #[cfg(test)]
+            CFG_VISITS.with(|work| work.set(work.get() + 1));
+            if callback_adt_method(node).is_some()
+                || matches!(
+                    node.kind,
+                    HirExprKind::TryPropagate { .. }
+                        | HirExprKind::Ternary { .. }
+                        | HirExprKind::Match { .. }
+                        | HirExprKind::Binary {
+                            op: crate::parser::ast::BinOp::And | crate::parser::ast::BinOp::Or,
+                            ..
+                        }
+                )
                 || (!matches!(node.kind, HirExprKind::Lambda { .. })
                     && node
                         .children()
@@ -190,6 +212,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         callee: FunctionId,
         args: &'e [HirExpr],
         signature: &'e HirSignature,
+        spawn: bool,
     ) -> Option<bool> {
         if args
             .iter()
@@ -210,6 +233,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 value_start: self.values.len(),
             },
             signature,
+            spawn,
         });
         push_declared_arguments(&mut self.pending, callee, args, &signature.params);
         Some(true)
@@ -249,6 +273,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         method: &'e str,
         args: &'e [HirExpr],
         conversions: Vec<(usize, ParameterType<'e>)>,
+        spawn: bool,
     ) -> Option<bool> {
         if args
             .iter()
@@ -269,6 +294,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 source: args,
                 value_start: self.values.len(),
             },
+            spawn,
         });
         push_method_arguments(
             &mut self.pending,
@@ -329,6 +355,17 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         args: &'e [HirExpr],
         source: LirLocalId,
     ) -> Option<bool> {
+        self.schedule_indirect_invocation(span, callee, args, source, false)
+    }
+
+    fn schedule_indirect_invocation(
+        &mut self,
+        span: &'e Span,
+        callee: FunctionId,
+        args: &'e [HirExpr],
+        source: LirLocalId,
+        spawn: bool,
+    ) -> Option<bool> {
         let ty = &self.builder.locals[source.0 as usize].ty;
         let Some((params, _)) = callable_signature(ty) else {
             return Some(false);
@@ -363,6 +400,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             name: callee,
             arity: args.len(),
             callee: local,
+            spawn,
         });
         let (params, _) = snapshot_signature(&self.builder.locals[local.0 as usize]);
         push_arguments(&mut self.pending, callee, args, |index, arg| {
@@ -544,8 +582,19 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
 
     // Some(true) queues a specialized path; Some(false) uses eager fallback.
     // None preserves a failed lowering attempt without undoing its prefix.
-    fn schedule(&mut self, expr: &'e HirExpr) -> Option<bool> {
+    fn schedule(&mut self, expr: &'e HirExpr, spawn: bool) -> Option<bool> {
         match &expr.kind {
+            HirExprKind::MethodCall { .. } if callback_adt_method(expr).is_some() => {
+                let operands = expr.children();
+                self.pending.push(Work::FinishAdt(expr, operands.len()));
+                self.pending.extend(
+                    operands
+                        .into_iter()
+                        .rev()
+                        .map(|operand| Work::Eval(operand, false, false)),
+                );
+                Some(true)
+            }
             HirExprKind::Call {
                 callee,
                 binding,
@@ -553,12 +602,15 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             } => {
                 if binding.is_local() {
                     let source = *self.builder.local_by_name.get(callee.name().as_ref())?;
-                    self.schedule_indirect_call(&expr.span, *callee, args, source)
+                    if spawn {
+                        self.schedule_indirect_invocation(&expr.span, *callee, args, source, true)
+                    } else {
+                        self.schedule_indirect_call(&expr.span, *callee, args, source)
+                    }
                 } else if let Some(signature) = self.resolution.functions.get(callee)
-                    && !signature.is_async
                     && arguments_compatible(self.resolution, &signature.params, args)
                 {
-                    self.schedule_direct_call(&expr.span, *callee, args, signature)
+                    self.schedule_direct_call(&expr.span, *callee, args, signature, spawn)
                 } else if callee.is_free_named("format") {
                     Some(with_format_segments(args, |template, segments| {
                         self.schedule_format(expr.span, args, template, segments)
@@ -598,10 +650,12 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                     },
                     callee: FunctionId::method(super_class.unwrap_or(*owner), method),
                     conversions,
+                    spawn,
                 });
                 self.pending.push(Work::Eval(object, false, false));
                 Some(true)
             }
+            HirExprKind::Spawn { call } => self.schedule_spawn(expr, call),
             HirExprKind::Array { elements } => self.schedule_array(expr, elements),
             HirExprKind::StaticCall {
                 class,
@@ -612,7 +666,14 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                     && signature.declaration.is_static
                     && let Some(conversions) = self.method_conversions(&signature, args)
                 {
-                    return self.schedule_static_call(expr, class, method, args, conversions);
+                    return self.schedule_static_call(
+                        expr,
+                        class,
+                        method,
+                        args,
+                        conversions,
+                        spawn,
+                    );
                 }
                 if self
                     .resolution
@@ -636,25 +697,50 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 HirExprKind;
                 Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Invoke, Print, Index,
                 Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
-                ReferenceArg, Range, Await, TryPropagate, Lambda, Match, Select
+                ReferenceArg, Range, TryPropagate, Lambda, Match, Select
             ) => Some(false),
         }
     }
 
+    /// A spawn evaluates the callable and its operands in this task, but never
+    /// evaluates the invocation itself. Reuse the ordinary call planners with
+    /// an explicit publication mode, including their receiver/reference snapshots.
+    fn schedule_spawn(&mut self, expr: &'e HirExpr, call: &'e HirExpr) -> Option<bool> {
+        if self.schedule(call, true)? {
+            return Some(true);
+        }
+        // Invoked callable expressions have no declaration-specific planner.
+        // Preserve the invocation shell while lowering only its eager operands.
+        let operands = call.children();
+        self.pending
+            .push(Work::FinishSpawn(expr, call, operands.len()));
+        self.pending.extend(
+            operands
+                .into_iter()
+                .rev()
+                .map(|operand| Work::Eval(operand, false, false)),
+        );
+        Some(true)
+    }
+
     fn eval(&mut self, expr: &'e HirExpr, place: bool, root: bool) -> Option<()> {
-        if !place && self.control_flow.contains(&std::ptr::from_ref(expr)) && self.schedule(expr)? {
+        if !place
+            && self.control_flow.contains(&std::ptr::from_ref(expr))
+            && self.schedule(expr, false)?
+        {
             return Some(());
         }
-        if matches!(
-            expr.kind,
-            HirExprKind::TryPropagate { .. }
-                | HirExprKind::Ternary { .. }
-                | HirExprKind::Match { .. }
-                | HirExprKind::Binary {
-                    op: crate::parser::ast::BinOp::And | crate::parser::ast::BinOp::Or,
-                    ..
-                }
-        ) || (self.builder.is_async && expr_suspends_here(expr))
+        if callback_adt_method(expr).is_some()
+            || matches!(
+                expr.kind,
+                HirExprKind::TryPropagate { .. }
+                    | HirExprKind::Ternary { .. }
+                    | HirExprKind::Match { .. }
+                    | HirExprKind::Binary {
+                        op: crate::parser::ast::BinOp::And | crate::parser::ast::BinOp::Or,
+                        ..
+                    }
+            )
         {
             let name = self.builder.synthetic_name("expression");
             let result = self.builder.declare_local(
@@ -810,7 +896,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 HirExprKind;
                 Int, Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
                 New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
-                Await, TryPropagate, Lambda, Match, Select
+                Spawn, TryPropagate, Lambda, Match, Select
             ) => return None,
         };
         let display = reference_place_name(place);
@@ -920,16 +1006,26 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         callee: FunctionId,
         args: CallArguments<'_>,
         signature: &HirSignature,
+        spawn: bool,
     ) -> Option<()> {
         let operands = self.take_call_arguments(args, |_| {});
         let local = self.builder.push_compute(
-            LirRvalue::DirectCall {
-                callee,
-                args: operands,
-                params: signature.params.clone(),
-                result: signature.return_type.clone(),
+            if spawn {
+                LirRvalue::StartTask {
+                    callee,
+                    args: operands,
+                    params: signature.params.clone(),
+                    output: signature.return_type.clone(),
+                }
+            } else {
+                LirRvalue::DirectCall {
+                    callee,
+                    args: operands,
+                    params: signature.params.clone(),
+                    result: signature.return_type.clone(),
+                }
             },
-            signature.return_type.clone(),
+            call_result_type(&signature.return_type, spawn),
             span,
             "call_result",
         );
@@ -944,6 +1040,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         class: TypeId,
         method: &str,
         args: CallArguments<'_>,
+        spawn: bool,
     ) -> Option<()> {
         let mut arg_types = Vec::with_capacity(args.source.len());
         let operands = self.take_call_arguments(args, |ty| arg_types.push(ty.clone()));
@@ -951,13 +1048,12 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             LirRvalue::StaticCall {
                 class,
                 method: method.to_owned(),
-                is_async: false,
-                direct: false,
+                spawn,
                 args: operands,
                 arg_types,
                 result: expr.ty.clone(),
             },
-            expr.ty.clone(),
+            call_result_type(&expr.ty, spawn),
             expr.span,
             "static_result",
         );
@@ -1034,6 +1130,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         name: FunctionId,
         arity: usize,
         callee: LirLocalId,
+        spawn: bool,
     ) -> Option<()> {
         let children = self.values.split_off(self.values.len() - arity);
         let args = children
@@ -1046,7 +1143,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         let local_name = self.builder.synthetic_name("indirect_result");
         let local = self.builder.declare_local(
             local_name,
-            result.clone(),
+            call_result_type(&result, spawn),
             None,
             LocalOptions {
                 synthetic: true,
@@ -1058,6 +1155,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             value: LirRvalue::IndirectCall {
                 callee: LirOperand::Local(callee),
                 name,
+                spawn,
                 args,
                 params,
                 result,
@@ -1075,6 +1173,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         call: MethodOperands<'e>,
         callee: FunctionId,
         conversions: Vec<(usize, ParameterType<'e>)>,
+        spawn: bool,
     ) -> Option<()> {
         let receiver = self.values.pop().expect("method receiver");
         let receiver = self.builder.flat_operand(&receiver);
@@ -1109,8 +1208,13 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 "reference_call",
             );
         }
-        self.pending
-            .push(Work::MethodCall(expr, call, local, self.values.len()));
+        self.pending.push(Work::MethodCall(
+            expr,
+            call,
+            local,
+            self.values.len(),
+            spawn,
+        ));
         push_method_arguments(&mut self.pending, callee, call.args, conversions);
 
         Some(())
@@ -1122,6 +1226,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         call: MethodOperands<'_>,
         receiver: LirLocalId,
         value_start: usize,
+        spawn: bool,
     ) -> Option<()> {
         let mut arg_types = Vec::with_capacity(call.args.len());
         let operands = self.take_call_arguments(
@@ -1134,7 +1239,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         let name = self.builder.synthetic_name("method_result");
         let local = self.builder.declare_local(
             name,
-            expr.ty.clone(),
+            call_result_type(&expr.ty, spawn),
             None,
             LocalOptions {
                 synthetic: true,
@@ -1147,9 +1252,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 receiver: LirOperand::Local(receiver),
                 receiver_ty: call.object.ty.clone(),
                 method: call.method.to_string(),
-                // Filled once all method calls have been lowered.
-                is_async: false,
-                direct: false,
+                spawn,
                 args: operands,
                 arg_types,
                 result: expr.ty.clone(),
@@ -1303,6 +1406,31 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         Some(())
     }
 
+    fn finish_spawn(&mut self, expr: &'e HirExpr, call: &'e HirExpr, count: usize) -> Option<()> {
+        let operands = self.values.split_off(self.values.len() - count);
+        let call = call.with_eager_operands(operands);
+        let lowered = HirExpr {
+            kind: HirExprKind::Spawn {
+                call: Box::new(call),
+            },
+            ty: expr.ty.clone(),
+            span: expr.span,
+        };
+        let name = self.builder.synthetic_name("spawn_result");
+        let local = self.builder.declare_local(
+            name,
+            expr.ty.clone(),
+            None,
+            LocalOptions {
+                synthetic: true,
+                parameter: false,
+            },
+        );
+        self.builder.lower_value_into(local, &lowered);
+        self.values.push(self.builder.local_expr(local, expr.span));
+        Some(())
+    }
+
     fn step(&mut self, work: Work<'e>) -> Option<()> {
         match work {
             Work::Eval(expr, place, root) => self.eval(expr, place, root),
@@ -1331,13 +1459,15 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 callee,
                 args,
                 signature,
-            } => self.direct_call(*span, callee, args, signature),
+                spawn,
+            } => self.direct_call(*span, callee, args, signature, spawn),
             Work::StaticCall {
                 expr,
                 class,
                 method,
                 args,
-            } => self.static_call(expr, class, method, args),
+                spawn,
+            } => self.static_call(expr, class, method, args, spawn),
             Work::FormatLiteral(local, text, first, span) => {
                 self.format_literal(local, crate::interpolate::decode_literal(text), first, span)
             }
@@ -1349,15 +1479,17 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 name,
                 arity,
                 callee,
-            } => self.indirect_call(*span, name, arity, callee),
+                spawn,
+            } => self.indirect_call(*span, name, arity, callee, spawn),
             Work::PrepareMethod {
                 expr,
                 call,
                 callee,
                 conversions,
-            } => self.prepare_method(expr, call, callee, conversions),
-            Work::MethodCall(expr, call, receiver, start) => {
-                self.method_call(expr, call, receiver, start)
+                spawn,
+            } => self.prepare_method(expr, call, callee, conversions, spawn),
+            Work::MethodCall(expr, call, receiver, start, spawn) => {
+                self.method_call(expr, call, receiver, start, spawn)
             }
             Work::ArrayStore(array, index, element, span) => {
                 self.array_store(array, index, element, span)
@@ -1375,6 +1507,24 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 span,
             } => self.constructor(object, class, args, *span),
             Work::Finish(expr, count, keep_expr) => self.finish(expr, count, keep_expr),
+            Work::FinishSpawn(expr, call, count) => self.finish_spawn(expr, call, count),
+            Work::FinishAdt(expr, count) => {
+                let operands = self.values.split_off(self.values.len() - count);
+                let lowered = expr.with_eager_operands(operands);
+                let name = self.builder.synthetic_name("adt_result");
+                let result = self.builder.declare_local(
+                    name,
+                    lowered.ty.clone(),
+                    None,
+                    LocalOptions {
+                        synthetic: true,
+                        parameter: false,
+                    },
+                );
+                self.builder.lower_adt_callback(&lowered, Some(result))?;
+                self.values.push(self.builder.local_expr(result, expr.span));
+                Some(())
+            }
         }
     }
 }

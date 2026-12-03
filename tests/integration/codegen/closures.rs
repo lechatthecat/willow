@@ -630,7 +630,7 @@ fn mutable_capture_immutable_rejected() {
 #[test]
 fn mutable_capture_async_transfer_rejected() {
     let (ok, stderr) = compile_with_compiler_env(
-        "async fn consume(f: fn() -> i64) -> i64 { return f(); } async fn main() { let mut n = 0; let f = || { n = n + 1; return n; }; println(await consume(f)); }",
+        "fn consume(f: fn() -> i64) -> i64 { return f(); } fn main() { let mut n = 0; let f = || { n = n + 1; return n; }; println((spawn consume(f)).join()); }",
         &PLAIN,
     );
     assert!(!ok);
@@ -795,14 +795,14 @@ fn defer_local_call_keeps_capture_storage_across_later_name_collisions() {
         r#"
 fn first(n: i64) { println(n); }
 fn second(n: i64) { println(100 + n); }
-async fn main() {
+fn main() {
     let mut f = first;
     defer f(1);
     let __defer0_callee = second;
     let __defer0_arg0 = 2;
     f = second;
     __defer0_callee(__defer0_arg0);
-    await sleep(1);
+    sleep(1);
 }
 "#,
         "102\n1\n",

@@ -7,7 +7,7 @@ fn benchmark_rounds() -> i64 {
     return 1000;
 }
 
-async fn pong(input: Channel<i64>, output: Channel<i64>, rounds: i64) {
+fn pong(input: Channel<i64>, output: Channel<i64>, rounds: i64) {
     let mut i = 0;
     while i < rounds {
         input.recv();
@@ -16,7 +16,7 @@ async fn pong(input: Channel<i64>, output: Channel<i64>, rounds: i64) {
     }
 }
 
-async fn main() {
+fn main() {
     let rounds = benchmark_rounds();
     let ping_channel = Channel<i64>::with_capacity(1);
     let pong_channel = Channel<i64>::with_capacity(1);
@@ -29,6 +29,6 @@ async fn main() {
         pong_channel.recv();
         i = i + 1;
     }
-    await worker;
+    worker.join();
     println("END");
 }

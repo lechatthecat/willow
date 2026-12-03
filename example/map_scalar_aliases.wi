@@ -3,7 +3,7 @@
 // compile time (E2408), so every access below goes through the lock.
 import std::collections::Map;
 
-async fn fill(wrapper: Mutex<Map<i64, i64>>, base: i64) {
+fn fill(wrapper: Mutex<Map<i64, i64>>, base: i64) {
     let mut i = 0;
     while i < 4096 {
         lock wrapper as values {
@@ -16,7 +16,7 @@ async fn fill(wrapper: Mutex<Map<i64, i64>>, base: i64) {
     }
 }
 
-async fn exercise(extra_writer: bool) {
+fn exercise(extra_writer: bool) {
     let values: Map<i64, i64> = Map::new();
     let shared = Mutex::new(values);
     let first = spawn fill(shared, 0);
@@ -38,8 +38,8 @@ async fn exercise(extra_writer: bool) {
         }
         expected = 12288;
     }
-    await first;
-    await second;
+    first.join();
+    second.join();
     lock shared as values {
         let mut valid = values.len() == expected;
         let mut key = 0;
@@ -53,7 +53,7 @@ async fn exercise(extra_writer: bool) {
     }
 }
 
-async fn main() {
-    await exercise(false); // two tasks writing through one mutex
-    await exercise(true);  // plus the caller writing under the same lock
+fn main() {
+    exercise(false); // two tasks writing through one mutex
+    exercise(true);  // plus the caller writing under the same lock
 }

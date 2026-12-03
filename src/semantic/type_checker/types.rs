@@ -25,9 +25,9 @@ pub(crate) fn join_handle_result_type<N: TypeName + Clone>(ty: &Type<N>) -> Opti
         .then(|| resolved.args[0].clone())
 }
 
-/// `TaskResult<T>` — the cancellation-aware awaitable returned by
-/// `Task<T>.result()`. Returns the task's own result type `T`;
-/// awaiting it produces `Result<T, Cancelled>`.
+/// Internal cancellation-aware task-result marker. Its payload type is `T`;
+/// the supported surface operation `Task<T>.join_result()` returns
+/// `Result<T, Cancelled>` directly.
 pub(crate) fn task_result_output_type<N: TypeName + Clone>(ty: &Type<N>) -> Option<Type<N>> {
     builtin_types::unary_arg(ty, B::TaskResult).cloned()
 }
@@ -36,30 +36,13 @@ pub(crate) fn task_result_output_type<N: TypeName + Clone>(ty: &Type<N>) -> Opti
 /// awaiting it is cancellation-aware (`Result<T, Cancelled>`) rather than
 /// panic-on-cancel (`T`).
 ///
-/// Cancellation-awareness is a property of the awaited TYPE, not of how the
-/// await was spelled: `await t.result()` and `let v = t.result(); await v` must
-/// behave identically. This one definition is shared by the type
-/// checker and the Cranelift backend so the two can never disagree about which
-/// handles are awaitable.
+/// This internal handle classification is shared by type checking and
+/// code generation. Source syntax uses `join` or `join_result`; it has no
+/// separate await expression.
 pub(crate) fn awaitable_task_type<N: TypeName + Clone>(ty: &Type<N>) -> Option<(Type<N>, bool)> {
     join_handle_result_type(ty)
         .map(|t| (t, false))
         .or_else(|| task_result_output_type(ty).map(|t| (t, true)))
-}
-
-/// The result type produced by `await`ing `ty`: `T` for `Task<T>`/`JoinHandle<T>`
-/// and `Future<T>`, `Result<T, Cancelled>` for `TaskResult<T>`.
-pub(crate) fn await_output_type<N: TypeName + Clone + From<&'static str>>(
-    ty: &Type<N>,
-) -> Option<Type<N>> {
-    if let Some((task_ty, cancel_aware)) = awaitable_task_type(ty) {
-        return Some(if cancel_aware {
-            B::Result.apply(vec![task_ty, B::Cancelled.apply(vec![])])
-        } else {
-            task_ty
-        });
-    }
-    builtin_types::unary_arg(ty, B::Future).cloned()
 }
 
 pub(crate) fn type_name<N: std::fmt::Display>(ty: &Type<N>) -> String {
@@ -171,19 +154,11 @@ pub(crate) fn is_i64_range_type<N: TypeName>(ty: &Type<N>) -> bool {
 }
 
 pub(crate) fn function_call_return_type(info: &FuncInfo) -> Type {
-    if info.is_async {
-        Type::Generic("Task".to_string(), vec![info.return_type.clone()])
-    } else {
-        info.return_type.clone()
-    }
+    info.return_type.clone()
 }
 
 pub(crate) fn method_call_return_type(info: &MethodInfo) -> Type {
-    if info.is_async {
-        Type::Generic("Task".to_string(), vec![info.return_type.clone()])
-    } else {
-        info.return_type.clone()
-    }
+    info.return_type.clone()
 }
 
 pub(crate) fn channel_element_type<N: TypeName>(ty: &Type<N>) -> Option<&Type<N>> {

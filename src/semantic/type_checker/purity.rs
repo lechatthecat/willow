@@ -130,7 +130,12 @@ mod tests {
                 true,
             ),
             ("defer", "@pure fn f() { defer { println(1); } }", true),
-            ("async", "@pure async fn f() { await sleep(1); }", true),
+            ("sleep", "@pure fn f() { sleep(1); }", true),
+            (
+                "spawn",
+                "fn g() -> i64 { return 1; } @pure fn f() -> i64 { let t = spawn g(); return t.join(); }",
+                true,
+            ),
             ("channel", "@pure fn f(c:Channel<i64>) { c.recv(); }", true),
             (
                 "dynamic",
@@ -700,14 +705,10 @@ impl TypeChecker {
         &self,
         body: &Block,
         params: &[Param],
-        asynchronous: bool,
         external: bool,
         immutable: &mut HashMap<Type, bool>,
     ) -> Node {
         let mut node = Node::default();
-        if asynchronous {
-            node.seed(PuritySummary::NONDETERMINISTIC, body.span);
-        }
         if external {
             node.seed(PuritySummary::UNKNOWN, body.span);
         }
@@ -725,6 +726,10 @@ impl TypeChecker {
                 AstEvent::Bind(name) => references.insert(name.to_owned(), false),
                 AstEvent::Expr(expr) => {
                     let bit = match expr {
+                        // A spawned task runs concurrently with this body.
+                        _ if expr.spawn_keyword().is_some() => {
+                            Some(PuritySummary::NONDETERMINISTIC)
+                        }
                         // Allocation is outside the supported purity subset.
                         // Literal allocations have no resolved call edge, and
                         // a constructor's body alone cannot prove allocation pure.
@@ -773,7 +778,7 @@ impl TypeChecker {
                             Some(PuritySummary::READ_EXTERNAL)
                         }
                         Expr::Print(..) => Some(PuritySummary::WRITE_EXTERNAL),
-                        Expr::Await(..) | Expr::Select(..) => Some(PuritySummary::NONDETERMINISTIC),
+                        Expr::Select(..) => Some(PuritySummary::NONDETERMINISTIC),
                         Expr::Binary(b)
                             if matches!(b.op, BinOp::Eq | BinOp::Ne)
                                 && self.expr_types.get(&b.lhs.id()).is_some_and(|t| {
@@ -862,7 +867,6 @@ impl TypeChecker {
                         self.purity_body(
                             &f.body,
                             &f.params,
-                            f.is_async(),
                             f.rust_bridge.is_some(),
                             &mut immutable,
                         ),
@@ -875,13 +879,7 @@ impl TypeChecker {
                         let id = FunctionId::method(TypeId::local(&c.name), &m.name);
                         nodes.insert(
                             id,
-                            self.purity_body(
-                                &m.body,
-                                &m.params,
-                                m.is_async(),
-                                false,
-                                &mut immutable,
-                            ),
+                            self.purity_body(&m.body, &m.params, false, &mut immutable),
                         );
                         spans.insert(id, m.span);
                         order.push(id);
@@ -893,7 +891,7 @@ impl TypeChecker {
                             let id = interface_default_effect_id(&i.name, &m.name);
                             nodes.insert(
                                 id,
-                                self.purity_body(body, &m.params, false, false, &mut immutable),
+                                self.purity_body(body, &m.params, false, &mut immutable),
                             );
                             spans.insert(id, m.span);
                             order.push(id);

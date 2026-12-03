@@ -89,15 +89,15 @@ fn assert_walker_owns(source: &str, functions: &[&str]) {
 fn lbo_01_read_section_hands_a_value_out() {
     assert_binds(
         r#"
-async fn peek(m: Mutex<i64>) -> i64 {
+fn peek(m: Mutex<i64>) -> i64 {
     gc_collect();
     let mut got = 0;
     lock m as value { got = value; }
     return got;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(41);
-    println(await peek(m));
+    println(peek(m));
 }
 "#,
         "41\n",
@@ -112,7 +112,7 @@ async fn main() {
 fn lbo_02_write_section_hands_a_value_out() {
     assert_binds(
         r#"
-async fn bump_and_report(m: Mutex<i64>) -> i64 {
+fn bump_and_report(m: Mutex<i64>) -> i64 {
     let mut seen = 0;
     lock m as mut value {
         value = value + 1;
@@ -120,9 +120,9 @@ async fn bump_and_report(m: Mutex<i64>) -> i64 {
     }
     return seen;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(9);
-    println(await bump_and_report(m));
+    println(bump_and_report(m));
     lock m as value { println(value); }
 }
 "#,
@@ -143,7 +143,7 @@ class Cell {
     pub init(self, id: i64) { self.id = id; }
     pub fn id(self) -> i64 { return self.id; }
 }
-async fn locked(m: Mutex<i64>, rounds: i64) -> i64 {
+fn locked(m: Mutex<i64>, rounds: i64) -> i64 {
     let mut i = 0;
     while i < rounds {
         lock m as mut value {
@@ -157,9 +157,9 @@ async fn locked(m: Mutex<i64>, rounds: i64) -> i64 {
     lock m as value { got = value; }
     return got;
 }
-async fn main() {
+fn main() {
     let m: Mutex<i64> = Mutex::new(0);
-    println(await locked(m, 5));
+    println(locked(m, 5));
 }
 "#,
         "10\n",
@@ -174,7 +174,7 @@ async fn main() {
 fn lbo_04_two_sections_two_locals() {
     assert_binds(
         r#"
-async fn both(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
+fn both(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
     gc_collect();
     let mut first = 0;
     let mut second = 0;
@@ -182,8 +182,8 @@ async fn both(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
     lock b as value { second = value; }
     return first * 100 + second;
 }
-async fn main() {
-    println(await both(Mutex::new(3), Mutex::new(7)));
+fn main() {
+    println(both(Mutex::new(3), Mutex::new(7)));
 }
 "#,
         "307\n",
@@ -198,14 +198,14 @@ async fn main() {
 fn lbo_05_a_local_declared_between_two_sections() {
     assert_binds(
         r#"
-async fn between(m: Mutex<i64>) -> i64 {
+fn between(m: Mutex<i64>) -> i64 {
     lock m as mut value { value = value * 2; }
     let mut got = 0;
     lock m as value { got = value + 1; }
     return got;
 }
-async fn main() {
-    println(await between(Mutex::new(20)));
+fn main() {
+    println(between(Mutex::new(20)));
 }
 "#,
         "41\n",
@@ -220,7 +220,7 @@ async fn main() {
 fn lbo_06_an_accumulator_across_a_loop() {
     assert_binds(
         r#"
-async fn total(m: Mutex<i64>, rounds: i64) -> i64 {
+fn total(m: Mutex<i64>, rounds: i64) -> i64 {
     let mut sum = 0;
     let mut i = 0;
     while i < rounds {
@@ -232,8 +232,8 @@ async fn total(m: Mutex<i64>, rounds: i64) -> i64 {
     }
     return sum;
 }
-async fn main() {
-    println(await total(Mutex::new(0), 4));
+fn main() {
+    println(total(Mutex::new(0), 4));
 }
 "#,
         "10\n",
@@ -248,13 +248,13 @@ async fn main() {
 fn lbo_07_a_string_comes_out_of_the_section() {
     assert_binds(
         r#"
-async fn label(m: Mutex<String>) -> String {
+fn label(m: Mutex<String>) -> String {
     let mut got = "none";
     lock m as value { got = value; }
     return got;
 }
-async fn main() {
-    println(await label(Mutex::new("held")));
+fn main() {
+    println(label(Mutex::new("held")));
 }
 "#,
         "held\n",
@@ -274,13 +274,13 @@ class Tag {
     pub init(self, text: String) { self.text = text; }
     pub fn text(self) -> String { return self.text; }
 }
-async fn unwrap(m: Mutex<Tag>) -> String {
+fn unwrap(m: Mutex<Tag>) -> String {
     let mut got = new Tag("empty");
     lock m as value { got = value; }
     return got.text();
 }
-async fn main() {
-    println(await unwrap(Mutex::new(new Tag("boxed"))));
+fn main() {
+    println(unwrap(Mutex::new(new Tag("boxed"))));
 }
 "#,
         "boxed\n",
@@ -296,16 +296,16 @@ fn lbo_09_an_array_comes_out_of_the_section() {
         r#"
 import std::collections::Array;
 
-async fn second(m: Mutex<Array<i64>>) -> i64 {
+fn second(m: Mutex<Array<i64>>) -> i64 {
     let mut got: Array<i64> = [0];
     // A protected Array is not Sync and may not escape the lock (E2408), so
     // the section binds a fresh copy of it.
     lock m as value { got = [value[0], value[1], value[2]]; }
     return got[1] + got.len();
 }
-async fn main() {
+fn main() {
     let xs: Array<i64> = [4, 5, 6];
-    println(await second(Mutex::new(xs)));
+    println(second(Mutex::new(xs)));
 }
 "#,
         "8\n",
@@ -319,14 +319,14 @@ async fn main() {
 fn lbo_10_an_f64_comes_out_of_the_section() {
     assert_binds(
         r#"
-async fn ratio(m: Mutex<f64>) -> f64 {
+fn ratio(m: Mutex<f64>) -> f64 {
     gc_collect();
     let mut got = 0.0;
     lock m as value { got = value * 2.0; }
     return got;
 }
-async fn main() {
-    println(await ratio(Mutex::new(1.5)));
+fn main() {
+    println(ratio(Mutex::new(1.5)));
 }
 "#,
         "3.0\n",
@@ -340,15 +340,15 @@ async fn main() {
 fn lbo_11_a_bool_comes_out_of_the_section() {
     assert_binds(
         r#"
-async fn ready(m: Mutex<i64>) -> bool {
+fn ready(m: Mutex<i64>) -> bool {
     gc_collect();
     let mut flag = false;
     lock m as value { flag = value > 0; }
     return flag;
 }
-async fn main() {
-    println(await ready(Mutex::new(3)));
-    println(await ready(Mutex::new(0)));
+fn main() {
+    println(ready(Mutex::new(3)));
+    println(ready(Mutex::new(0)));
 }
 "#,
         "true\nfalse\n",
@@ -363,7 +363,7 @@ async fn main() {
 fn lbo_12_rwlock_read_and_write_sections() {
     assert_binds(
         r#"
-async fn touch(l: RwLock<i64>) -> i64 {
+fn touch(l: RwLock<i64>) -> i64 {
     gc_collect();
     let mut before = 0;
     lock read l as value { before = value; }
@@ -374,8 +374,8 @@ async fn touch(l: RwLock<i64>) -> i64 {
     }
     return after;
 }
-async fn main() {
-    println(await touch(RwLock::new(21)));
+fn main() {
+    println(touch(RwLock::new(21)));
 }
 "#,
         "42\n",
@@ -389,7 +389,7 @@ async fn main() {
 fn lbo_13_a_branch_inside_the_section_picks_the_local() {
     assert_binds(
         r#"
-async fn split(m: Mutex<i64>) -> i64 {
+fn split(m: Mutex<i64>) -> i64 {
     gc_collect();
     let mut low = 0;
     let mut high = 0;
@@ -402,9 +402,9 @@ async fn split(m: Mutex<i64>) -> i64 {
     }
     return low * 1000 + high;
 }
-async fn main() {
-    println(await split(Mutex::new(4)));
-    println(await split(Mutex::new(40)));
+fn main() {
+    println(split(Mutex::new(4)));
+    println(split(Mutex::new(40)));
 }
 "#,
         "4000\n40\n",
@@ -419,7 +419,7 @@ async fn main() {
 fn lbo_14_a_match_arm_inside_the_section_sets_it() {
     assert_binds(
         r#"
-async fn classify(m: Mutex<i64>) -> String {
+fn classify(m: Mutex<i64>) -> String {
     let mut name = "?";
     lock m as value {
         match value {
@@ -430,10 +430,10 @@ async fn classify(m: Mutex<i64>) -> String {
     }
     return name;
 }
-async fn main() {
-    println(await classify(Mutex::new(0)));
-    println(await classify(Mutex::new(1)));
-    println(await classify(Mutex::new(9)));
+fn main() {
+    println(classify(Mutex::new(0)));
+    println(classify(Mutex::new(1)));
+    println(classify(Mutex::new(9)));
 }
 "#,
         "zero\none\nmany\n",
@@ -448,7 +448,7 @@ async fn main() {
 fn lbo_15_written_inside_returned_outside() {
     assert_binds(
         r#"
-async fn drain(m: Mutex<i64>) -> i64 {
+fn drain(m: Mutex<i64>) -> i64 {
     gc_collect();
     let mut taken = 0;
     lock m as mut value {
@@ -457,10 +457,10 @@ async fn drain(m: Mutex<i64>) -> i64 {
     }
     return taken;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(12);
-    println(await drain(m));
-    println(await drain(m));
+    println(drain(m));
+    println(drain(m));
 }
 "#,
         "12\n0\n",
@@ -475,7 +475,7 @@ async fn main() {
 fn lbo_16_a_section_that_never_runs_leaves_the_seed() {
     assert_binds(
         r#"
-async fn maybe(m: Mutex<i64>, take: bool) -> i64 {
+fn maybe(m: Mutex<i64>, take: bool) -> i64 {
     gc_collect();
     let mut got = -1;
     if take {
@@ -483,9 +483,9 @@ async fn maybe(m: Mutex<i64>, take: bool) -> i64 {
     }
     return got;
 }
-async fn main() {
-    println(await maybe(Mutex::new(5), true));
-    println(await maybe(Mutex::new(5), false));
+fn main() {
+    println(maybe(Mutex::new(5), true));
+    println(maybe(Mutex::new(5), false));
 }
 "#,
         "5\n-1\n",
@@ -503,15 +503,15 @@ fn lbo_17_an_address_taken_local_written_inside() {
 fn twice(n: &mut i64) {
     n = n * 2;
 }
-async fn doubled(m: Mutex<i64>) -> i64 {
+fn doubled(m: Mutex<i64>) -> i64 {
     gc_collect();
     let mut got = 0;
     lock m as value { got = value; }
     twice(&got);
     return got;
 }
-async fn main() {
-    println(await doubled(Mutex::new(8)));
+fn main() {
+    println(doubled(Mutex::new(8)));
 }
 "#,
         "16\n",
@@ -532,7 +532,7 @@ async fn main() {
 fn lbo_18_two_tasks_each_keep_their_own_local() {
     assert_binds(
         r#"
-async fn claim(m: Mutex<i64>, tag: i64) -> i64 {
+fn claim(m: Mutex<i64>, tag: i64) -> i64 {
     let mut mine = 0;
     lock m as mut value {
         value = value + 10;
@@ -540,12 +540,12 @@ async fn claim(m: Mutex<i64>, tag: i64) -> i64 {
     }
     return mine;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let a = spawn claim(m, 1);
     let b = spawn claim(m, 2);
-    let first = await a;
-    let second = await b;
+    let first = a.join();
+    let second = b.join();
     println(first + second);
     lock m as value { println(value); }
 }
@@ -563,16 +563,16 @@ async fn main() {
 fn lbo_19_a_local_live_across_a_park() {
     assert_binds(
         r#"
-async fn carried(m: Mutex<i64>, extra: i64) -> i64 {
+fn carried(m: Mutex<i64>, extra: i64) -> i64 {
     let mut carried = extra * 3;
     lock m as mut value {
         value = value + carried;
     }
     return carried + 1;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    println(await carried(m, 4));
+    println(carried(m, 4));
     lock m as value { println(value); }
 }
 "#,
@@ -611,7 +611,7 @@ fn pick(n: i64) -> String {
     }
     return who.label();
 }
-async fn main() {
+fn main() {
     println(pick(3));
     println(pick(0));
 }
@@ -629,7 +629,7 @@ fn lbo_21_an_enum_comes_out_of_the_section() {
     assert_binds(
         r#"
 enum Level { Low, High(i64) }
-async fn level(m: Mutex<i64>) -> Level {
+fn level(m: Mutex<i64>) -> Level {
     gc_collect();
     let mut got = Level::Low;
     lock m as value {
@@ -639,12 +639,12 @@ async fn level(m: Mutex<i64>) -> Level {
     }
     return got;
 }
-async fn main() {
-    match await level(Mutex::new(9)) {
+fn main() {
+    match level(Mutex::new(9)) {
         Level::High(n) => { println(n); }
         Level::Low => { println("low"); }
     }
-    match await level(Mutex::new(1)) {
+    match level(Mutex::new(1)) {
         Level::High(n) => { println(n); }
         Level::Low => { println("low"); }
     }
@@ -662,7 +662,7 @@ async fn main() {
 fn lbo_22_a_nested_scopes_local() {
     assert_binds(
         r#"
-async fn scoped(m: Mutex<i64>) -> i64 {
+fn scoped(m: Mutex<i64>) -> i64 {
     gc_collect();
     let mut out = 0;
     if out == 0 {
@@ -675,8 +675,8 @@ async fn scoped(m: Mutex<i64>) -> i64 {
     }
     return out;
 }
-async fn main() {
-    println(await scoped(Mutex::new(6)));
+fn main() {
+    println(scoped(Mutex::new(6)));
 }
 "#,
         "seen\n6\n",

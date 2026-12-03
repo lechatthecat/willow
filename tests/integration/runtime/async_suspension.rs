@@ -8,11 +8,11 @@ fn coop_async_01_main_suspends_at_sleep() {
     // driven by the scheduler; output is produced across the await points.
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     println(1);
-    await sleep(1);
+    sleep(1);
     println(2);
-    await sleep(1);
+    sleep(1);
     println(3);
 }
 "#,
@@ -25,8 +25,8 @@ async fn main() {
 fn coop_async_02_no_await_before_first_output() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
-    await sleep(1);
+fn main() {
+    sleep(1);
     println(42);
 }
 "#,
@@ -39,9 +39,9 @@ async fn main() {
 fn coop_async_03_gc_stress() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn main() {
+fn main() {
     println(1);
-    await sleep(1);
+    sleep(1);
     println(2);
 }
 "#,
@@ -56,12 +56,12 @@ fn coop_async_04_gc_locals_across_awaits() {
     // suspension (frame-backed). Run under GC stress (cooperative suspension slice 3).
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn main() {
+fn main() {
     let s = "hello";
-    await sleep(1);
+    sleep(1);
     println(s);
     let t = s + " world";
-    await sleep(1);
+    sleep(1);
     println(t);
 }
 "#,
@@ -76,14 +76,14 @@ fn coop_async_05_non_gc_locals_across_awaits() {
     // are not GC-traced (cooperative suspension slice 3b). GC-stress.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn main() {
+fn main() {
     let n = 10;
     let s = "v=";
-    await sleep(1);
+    sleep(1);
     let m = n + 5;
     println(s);
     println(m);
-    await sleep(1);
+    sleep(1);
     println(n);
 }
 "#,
@@ -99,18 +99,18 @@ fn coop_async_06_await_cooperative_leaf() {
     // result (cooperative suspension slice 4). GC-stress.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn wait_value() -> i64 {
-    await sleep(1);
+fn wait_value() -> i64 {
+    sleep(1);
     return 42;
 }
-async fn compute() -> i64 {
-    await sleep(1);
+fn compute() -> i64 {
+    sleep(1);
     return 7;
 }
-async fn main() {
-    let x = await wait_value();
+fn main() {
+    let x = wait_value();
     println(x);
-    let y = await compute();
+    let y = compute();
     println(y + 1);
 }
 "#,
@@ -127,17 +127,17 @@ fn coop_async_06b_eager_await_roots_leaf_frame_until_result_load() {
     // the task runtime root and before frame[RESULT] is loaded.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn make_text() -> String {
-    await sleep(1);
+fn make_text() -> String {
+    sleep(1);
     return "root" + "ed";
 }
-async fn make_number() -> i64 {
-    await sleep(1);
+fn make_number() -> i64 {
+    sleep(1);
     return 42;
 }
-async fn main() {
-    println(await make_text());
-    println(await make_number());
+fn main() {
+    println(make_text());
+    println(make_number());
 }
 "#,
     );
@@ -149,12 +149,12 @@ async fn main() {
 fn coop_async_06c_eager_await_survives_await_stress() {
     let (out, ok) = compile_and_run_gc_stress_mode(
         r#"
-async fn make_text() -> String {
-    await sleep(1);
+fn make_text() -> String {
+    sleep(1);
     return "await" + "-stress";
 }
-async fn main() {
-    println(await make_text());
+fn main() {
+    println(make_text());
 }
 "#,
         "await",
@@ -170,18 +170,18 @@ fn coop_async_07_cooperative_leaf_with_params() {
     // reads them back across the suspension (cooperative suspension slice 4b). GC-stress.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn greet(name: String, n: i64) -> String {
-    await sleep(1);
+fn greet(name: String, n: i64) -> String {
+    sleep(1);
     return "hi " + name;
 }
-async fn add(a: i64, b: i64) -> i64 {
-    await sleep(1);
+fn add(a: i64, b: i64) -> i64 {
+    sleep(1);
     return a + b;
 }
-async fn main() {
-    let g = await greet("willow", 3);
+fn main() {
+    let g = greet("willow", 3);
     println(g);
-    let s = await add(40, 2);
+    let s = add(40, 2);
     println(s);
 }
 "#,
@@ -196,17 +196,17 @@ fn coop_async_08_cooperative_leaf_with_locals() {
     // suspensions, frame-backed after the param slots (cooperative suspension 4c).
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn calc(base: i64) -> i64 {
+fn calc(base: i64) -> i64 {
     let a = base + 1;
     let label = "result";
-    await sleep(1);
+    sleep(1);
     let b = a * 2;
-    await sleep(1);
+    sleep(1);
     println(label);
     return b + base;
 }
-async fn main() {
-    let r = await calc(10);
+fn main() {
+    let r = calc(10);
     println(r);
 }
 "#,
@@ -221,14 +221,14 @@ fn coop_async_09_await_inside_if_and_while_in_main() {
     // a loop back-edge and branch-local suspend points.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn main() {
+fn main() {
     let mut i = 0;
     while i < 3 {
         if i == 1 {
-            await sleep(1);
+            sleep(1);
             println(10);
         } else {
-            await sleep(1);
+            sleep(1);
             println(i);
         }
         i = i + 1;
@@ -247,20 +247,20 @@ fn coop_async_10_await_inside_leaf_if_else_returns() {
     // cooperative leaf poll fn.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn pick(flag: bool) -> i64 {
+fn pick(flag: bool) -> i64 {
     if flag {
-        await sleep(1);
+        sleep(1);
         return 10;
     } else {
-        await sleep(1);
-        await sleep(1);
+        sleep(1);
+        sleep(1);
         return 20;
     }
 }
-async fn main() {
-    let a = await pick(true);
+fn main() {
+    let a = pick(true);
     println(a);
-    let b = await pick(false);
+    let b = pick(false);
     println(b);
 }
 "#,
@@ -275,10 +275,10 @@ fn coop_async_11_await_inside_for_loop_in_main() {
         r#"
 import std::collections::Array;
 
-async fn main() {
+fn main() {
     let xs: Array<i64> = [1, 2, 3];
     for x in xs {
-        await sleep(1);
+        sleep(1);
         println(x);
     }
     println(99);
@@ -295,20 +295,20 @@ fn coop_async_12_await_inside_for_loop_in_leaf() {
         r#"
 import std::collections::Array;
 
-async fn sum(values: FrozenArray<i64>) -> i64 {
+fn sum(values: FrozenArray<i64>) -> i64 {
     let mut total = 0;
     let mut index = 0;
     while index < values.len() {
-        await sleep(1);
+        sleep(1);
         total = total + values[index];
         index = index + 1;
     }
     return total;
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [4, 5, 6];
-    let total = await sum(values.freeze());
+    let total = sum(values.freeze());
     println(total);
 }
 "#,
@@ -388,6 +388,7 @@ fn main() {
     gc_minor_collect();
     println(gc_promoted_objects() - before);
     println(gc_survivor_space_live());
+    if temporary.len() != 0 { panic("drained array changed"); }
 }
 "#;
     let (out, ok) = compile_and_run_with_env(source, &[]);

@@ -53,7 +53,6 @@ fn expr_children<'a>(node: &'a Expr, visit: &mut impl FnMut(NodeRef<'a>)) {
                 visit(NodeRef::Expr(&f.value));
             }
         }
-        Expr::Await(v) => visit(NodeRef::Expr(&v.expr)),
         Expr::Select(v) => {
             for c in &v.cases {
                 match &c.kind {
@@ -243,7 +242,6 @@ fn expr_children_mut<'a>(node: &'a mut Expr, visit: &mut impl FnMut(NodeMut<'a>)
                 visit(NodeMut::Expr(&mut f.value));
             }
         }
-        Expr::Await(v) => visit(NodeMut::Expr(&mut v.expr)),
         Expr::Select(v) => {
             for c in &mut v.cases {
                 match &mut c.kind {
@@ -483,10 +481,6 @@ clone_shell_struct!(ObjectLiteralField {
     metadata: [name, span],
     syntax: [value]
 });
-clone_shell_struct!(AwaitExpr {
-    metadata: [id, span],
-    syntax: [expr]
-});
 clone_shell_struct!(SelectExpr {
     metadata: [id, span],
     syntax: [cases]
@@ -625,9 +619,14 @@ impl CloneShell for SelectCaseKind {
             Self::Timeout { millis } => Self::Timeout {
                 millis: millis.clone_shell(),
             },
-            Self::Join { binding, task } => Self::Join {
+            Self::Join {
+                binding,
+                task,
+                cancel_aware,
+            } => Self::Join {
                 binding: binding.clone(),
                 task: task.clone_shell(),
+                cancel_aware: *cancel_aware,
             },
             Self::Default => Self::Default,
         }
@@ -650,7 +649,6 @@ impl Expr {
             Self::StaticField(v) => Self::StaticField(v.clone()),
             Self::New(v) => Self::New(v.clone_shell()),
             Self::ObjectLiteral(v) => Self::ObjectLiteral(v.clone_shell()),
-            Self::Await(v) => Self::Await(v.clone_shell()),
             Self::Select(v) => Self::Select(v.clone_shell()),
             Self::Ternary(v) => Self::Ternary(v.clone_shell()),
             Self::Range(v) => Self::Range(v.clone_shell()),
@@ -813,7 +811,6 @@ mod tests {
             Expr::StaticField(..) => "StaticField",
             Expr::New(..) => "New",
             Expr::ObjectLiteral(..) => "ObjectLiteral",
-            Expr::Await(..) => "Await",
             Expr::Select(..) => "Select",
             Expr::Print(..) => "Print",
             Expr::Ternary(..) => "Ternary",
@@ -910,7 +907,6 @@ mod tests {
                 "StaticField",
                 "New",
                 "ObjectLiteral",
-                "Await",
                 "Select",
                 "Ternary",
                 "Range",
@@ -984,7 +980,7 @@ mod tests {
             "C::field",
             "new C(1)",
             "C { field: 1 }",
-            "await task",
+            "spawn f(task.join())",
             "print(1)",
             "true ? 1 : 2",
             "1..2",
@@ -1005,6 +1001,60 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn clone_preserves_spawn_metadata_and_select_completion_modes() {
+        let source = "fn main() { let a = spawn f(task.join()); let b = spawn object.method(argument()); let c = spawn Factory::make(argument()); select { let value = a.join() => {} let result = b.join_result() => {} } }";
+        let program = parse(source);
+        let cloned = program.clone();
+        assert_eq!(format!("{program:?}"), format!("{cloned:?}"));
+        let Item::Function(function) = &cloned.items[0] else {
+            panic!("expected function")
+        };
+        let mut starts = Vec::new();
+        let mut completion_modes = Vec::new();
+        let mut pending = function
+            .body
+            .stmts
+            .iter()
+            .map(NodeRef::Stmt)
+            .collect::<Vec<_>>();
+        while let Some(node) = pending.pop() {
+            if let NodeRef::Expr(expr) = &node {
+                let spawn = match expr {
+                    Expr::Call(call) => call.spawn,
+                    Expr::MethodCall(call) => call.spawn,
+                    Expr::StaticCall(call) => call.spawn,
+                    _ => None,
+                };
+                if let Some(span) = spawn {
+                    assert_eq!(&source[span.start..span.end], "spawn");
+                    starts.push(span.start);
+                }
+                if let Expr::Select(select) = expr {
+                    for case in &select.cases {
+                        if let SelectCaseKind::Join { cancel_aware, .. } = &case.kind {
+                            completion_modes.push(*cancel_aware);
+                        }
+                    }
+                }
+            }
+            node.for_each_child(|child| pending.push(child));
+        }
+        assert_eq!(starts.len(), 3, "each spawned call is visited exactly once");
+        starts.sort_unstable();
+        starts.dedup();
+        assert_eq!(
+            starts.len(),
+            3,
+            "each distinct call retains its own spawn span"
+        );
+        assert_eq!(completion_modes, [false, true]);
+        assert_eq!(
+            serde_json::to_string(&program).unwrap(),
+            serde_json::to_string(&cloned).unwrap()
+        );
+    }
+
     #[test]
     fn syntax_clone_drop_fifty_thousand_mixed_nodes_on_one_mib() {
         std::thread::Builder::new()

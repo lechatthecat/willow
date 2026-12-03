@@ -163,13 +163,13 @@ fn main() {
 fn gc_stress_07_spawn_await_void() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn say() {
+fn say() {
     println("hi");
 }
-async fn main() {
+fn main() {
     let h = spawn say();
     gc_collect();
-    await h;
+    h.join();
     println("done");
 }
 "#,
@@ -184,17 +184,17 @@ async fn main() {
 fn gc_stress_08_task_await_scalars() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn number() -> i64 {
+fn number() -> i64 {
     return 7;
 }
-async fn ratio() -> f64 {
+fn ratio() -> f64 {
     return 2.5;
 }
-async fn main() {
+fn main() {
     let f = spawn number();
     gc_collect();
-    println(await f);
-    println(await ratio());
+    println(f.join());
+    println(ratio());
 }
 "#,
     );
@@ -210,13 +210,13 @@ async fn main() {
 fn gc_stress_09_task_result_string_payload() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn work() -> String {
-    await sleep(1);
+fn work() -> String {
+    sleep(1);
     return "hel" + "lo";
 }
 
-async fn main() {
-    match await (spawn work()).result() {
+fn main() {
+    match (spawn work()).join_result() {
         Ok(value) => {
             gc_collect();
             println(value);
@@ -236,18 +236,18 @@ async fn main() {
 fn gc_stress_10_channel_spawn_producer() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn producer(ch: Channel<i64>) {
+fn producer(ch: Channel<i64>) {
     ch.send(10);
     ch.send(20);
     ch.close();
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let h = spawn producer(ch);
     gc_collect();
     println(ch.recv());
     println(ch.recv());
-    await h;
+    h.join();
 }
 "#,
     );

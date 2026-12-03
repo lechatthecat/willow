@@ -10,7 +10,7 @@ fn churn(n: i64, keep: Array<Node>) {
   i = i + 1;
  }
 }
-async fn main() {
+fn main() {
  let keep: Array<Node> = [];
  let mut i = 0;
  while i < 64 { keep.push(new Node(0, Option::None)); i = i + 1; }

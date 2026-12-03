@@ -34,7 +34,7 @@ pub(super) fn confined_scalar_maps(f: &LirFunction) -> bool {
                 | Type::Bool
         )
     };
-    if f.is_async
+    if f.has_suspension()
         || !f.captures.is_empty()
         || is_map(&f.return_type).is_some()
         || f.params.iter().any(|param| is_map(&param.ty).is_some())

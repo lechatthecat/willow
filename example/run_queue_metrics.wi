@@ -1,11 +1,11 @@
 // Run-queue metrics are cumulative, relaxed reads. Compare deltas rather than
 // assuming a fixed schedule or a transaction across several getters.
-async fn measured_worker(done: Channel<i64>) {
-    await yield();
+fn measured_worker(done: Channel<i64>) {
+    yield();
     done.send(1);
 }
 
-async fn main() {
+fn main() {
     let before = sched_global_pushes();
     let done = Channel<i64>::new();
     let mut i = 0;

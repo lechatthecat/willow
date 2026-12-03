@@ -66,7 +66,7 @@ impl Leaf {
                     | Type::Bool
             )
         };
-        if function.is_async
+        if function.has_suspension()
             || !function.captures.is_empty()
             || function.blocks.len() != 1
             || function.locals.len() > 32

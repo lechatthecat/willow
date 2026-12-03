@@ -291,8 +291,7 @@ impl Parser {
         }
         match self.peek_kind() {
             TokenKind::Fn => {
-                let mut function =
-                    self.parse_fn(modifiers & (Modifiers::PUBLIC | Modifiers::ASYNC))?;
+                let mut function = self.parse_fn(modifiers & Modifiers::PUBLIC)?;
                 if !function.type_params.is_empty() {
                     self.reject_sending(&contracts, &function.params, "generic functions")?;
                 }
@@ -307,10 +306,6 @@ impl Parser {
                 ErrorCode::E0105,
                 "`open` cannot be used on a `const` declaration",
             )),
-            TokenKind::Const if modifiers.contains(Modifiers::ASYNC) => Err(self.err(
-                ErrorCode::E0105,
-                "`async` cannot be used on a `const` declaration",
-            )),
             TokenKind::Const => Ok(self
                 .parse_const(modifiers & Modifiers::PUBLIC)?
                 .map(Item::Function)),
@@ -318,14 +313,7 @@ impl Parser {
                 ErrorCode::E0105,
                 "`open` cannot be used on an interface declaration",
             )),
-            TokenKind::Interface if modifiers.contains(Modifiers::ASYNC) => Err(self.err(
-                ErrorCode::E0105,
-                "`async` cannot be used on an interface declaration",
-            )),
             TokenKind::Interface => Ok(Some(Item::Interface(self.parse_interface(public)?))),
-            _ if modifiers.contains(Modifiers::ASYNC) => {
-                Err(self.err(ErrorCode::E0105, "`async` can only be used on `fn`"))
-            }
             _ => Err(self.err(
                 ErrorCode::E0105,
                 "expected `fn`, `class`, `enum`, `interface`, or `const`",
@@ -737,19 +725,13 @@ impl Parser {
             .with_label(Label::primary(name_span, "`fn init` is not a method"))
             .with_help("choose a different method name; constructors are class-only `init(self, ...)` declarations"));
         }
-        let (has_self, mut params) = self.parse_method_params(false).await?;
+        let (has_self, params) = self.parse_method_params(false).await?;
 
-        let mut return_type = if self.eat(TokenKind::Arrow) {
+        let return_type = if self.eat(TokenKind::Arrow) {
             self.parse_type_cont().await?
         } else {
             Type::Void
         };
-        // `-> Task<T>` is how an interface declares an async method: an
-        // `async fn` implements it, so its function values carry the same
-        // shareable contract as that async signature.
-        if matches!(&return_type, Type::Generic(name, _) if name == "Task") {
-            sync_callable_signature(&mut params, &mut return_type);
-        }
 
         // A method with a body (`{ ... }`) is a DEFAULT method;
         // a method ending in `;` is signature-only (required). A default method
@@ -861,7 +843,7 @@ impl Parser {
                 "write `init(self, ...)` for a constructor, or choose a different method name",
             ));
         }
-        let (_, mut params) = self
+        let (_, params) = self
             .parse_method_params(modifiers.contains(Modifiers::STATIC))
             .await?;
         let return_type = if self.eat(TokenKind::Arrow) {
@@ -891,10 +873,6 @@ impl Parser {
         };
         let body = self.parse_callable_block()?;
         let span = start.to(body.span);
-        let mut return_type = return_type;
-        if modifiers.contains(Modifiers::ASYNC) {
-            sync_callable_signature(&mut params, &mut return_type);
-        }
 
         Ok(MethodDecl {
             effect_contracts: Vec::new(),
@@ -1015,10 +993,6 @@ impl Parser {
         }
         let body = self.parse_callable_block()?;
         let span = start.to(body.span);
-        let mut return_type = return_type;
-        if modifiers.contains(Modifiers::ASYNC) {
-            sync_callable_signature(&mut params, &mut return_type);
-        }
         Ok(FunctionDecl {
             requires,
             ensures,
@@ -1444,7 +1418,7 @@ mod const_diagnostic_tests {
                 &["f"],
             ),
             (
-                "const A: Array<i64> = [1]; async fn f() {}",
+                "const A: Array<i64> = [1]; fn f() {}",
                 &[ErrorCode::E0109],
                 &["f"],
             ),
@@ -1722,16 +1696,6 @@ mod effect_contract_diagnostic_tests {
             EDIT_CELLS.with(|n| assert_eq!(n.get(), 50 * length));
         }
     }
-}
-
-/// An async body runs as a task that may resume on another worker, so the
-/// function values its signature carries must be shareable: every written
-/// `fn(...)` there is the Send + Sync callable kind.
-pub(super) fn sync_callable_signature(params: &mut [Param], return_type: &mut Type) {
-    for param in params {
-        param.ty = param.ty.with_callable_kind(true);
-    }
-    *return_type = return_type.with_callable_kind(true);
 }
 
 fn unsupported_where(span: Span) -> Diagnostic {

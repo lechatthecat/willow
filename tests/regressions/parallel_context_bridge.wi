@@ -13,9 +13,9 @@ fn helper(value: i64) -> i64 {
 
 fn mapper(value: i64) -> i64 { return helper(value); }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [4294967297, -4294967297, 9223372036854775807, -9223372036854775807, 0];
-    let result = await parallel::map(values.freeze(), mapper);
+    let result = parallel::map(values.freeze(), mapper).join();
     let mut i = 0;
     while i < result.len() {
         println(result[i]);

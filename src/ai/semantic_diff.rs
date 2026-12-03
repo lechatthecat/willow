@@ -592,7 +592,7 @@ impl Capture {
                 }
             }
         }
-        let panic_evidence = snapshot
+        let panic_evidence: im::OrdMap<_, _> = snapshot
             .semantic
             .panic_evidence
             .iter()
@@ -652,7 +652,11 @@ impl Capture {
             if bits & contract_bits(contract) != 0 {
                 violations.insert(key.clone());
             }
-            entries.push((hash(key), key.clone(), hash_serialized(contract)?));
+            entries.push((
+                hash(key),
+                key.clone(),
+                hash_serialized(&(contract, panic_evidence.get(key)))?,
+            ));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let contract_index = Node::build(&entries);
@@ -1020,6 +1024,8 @@ fn compare_keys(
             || summary_changed
             || raw_targets_changed
             || a.map(|f| &f.body) != b.map(|f| &f.body)
+            || base_key.and_then(|key| before.panic_evidence.get(key))
+                != new_key.and_then(|key| after.panic_evidence.get(key))
         {
             old_panic.extend(base_key.and_then(|key| before.panic_evidence.get_key_value(key)));
             new_panic.extend(new_key.and_then(|key| after.panic_evidence.get_key_value(key)));

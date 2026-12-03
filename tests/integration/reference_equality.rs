@@ -133,7 +133,7 @@ perspective!(
 
 perspective!(
     ref_eq_16_async_frame_across_suspension,
-    r#"async fn job(a: Value, b: Number) -> bool { await sleep(1); let first = a == b; await sleep(1); return first && a == b; } async fn main() { let n = new Number(14); println(await job(n, n)); println(await job(n, new Number(14))); }"#,
+    r#"fn job(a: Value, b: Number) -> bool { sleep(1); let first = a == b; sleep(1); return first && a == b; } fn main() { let n = new Number(14); println(job(n, n)); println(job(n, new Number(14))); }"#,
     "true\nfalse\n"
 );
 

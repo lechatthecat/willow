@@ -290,7 +290,9 @@ impl FrameTest {
     #[inline(always)]
     fn is_frame(&mut self, layout: &willow_abi::GcLayoutDescriptor, static_layout: bool) -> bool {
         let address = std::ptr::from_ref(layout) as usize;
-        layout.type_id as u32 == root::ASYNC_FRAME_TYPE_ID
+        (layout.type_id as u32 == root::ASYNC_FRAME_TYPE_ID
+            || layout.type_id as u32 == willow_abi::GC_BITMAP_FRAME_TYPE_ID
+            || layout.type_id as u32 == willow_abi::runtime_type_ids::COMPILER_FRAME_TYPE_ID)
             && address != self.plain[0]
             && address != self.plain[1]
             && self.fingerprint(layout, static_layout)
@@ -565,7 +567,10 @@ fn put_registry(key: (u64, u64), snapshot: Arc<registry::MinorRegistrySnapshot>)
 /// Inline-traced objects share type id zero with frames, so the layout kind
 /// decides (one fingerprint hash, only for type id zero).
 pub(super) fn is_frame(object: HeapObject) -> bool {
-    object.type_id() == root::ASYNC_FRAME_TYPE_ID && object.is_async_frame()
+    (object.type_id() == root::ASYNC_FRAME_TYPE_ID
+        || object.type_id() == willow_abi::GC_BITMAP_FRAME_TYPE_ID
+        || object.type_id() == willow_abi::runtime_type_ids::COMPILER_FRAME_TYPE_ID)
+        && object.is_async_frame()
 }
 
 /// Publish `value`: mark everything reachable from it that is not yet
@@ -676,8 +681,16 @@ const FRAME_RESULT_WORD: usize =
 
 /// The result slot of the async frame `frame` when it holds a reference.
 fn frame_result_slot(frame: HeapObject) -> Option<*mut *mut u8> {
+    if frame.type_id() == willow_abi::runtime_type_ids::COMPILER_FRAME_TYPE_ID {
+        // SAFETY: the registered frame type identifies an initialized exact owner.
+        return unsafe { crate::compiler_frame::result_is_reference(frame.payload().as_ptr()) }
+            .then(|| frame.payload_slot(FRAME_RESULT_WORD));
+    }
     frame
-        .with_live_layout(|layout, _| layout.gc_ref_mask & (1 << FRAME_RESULT_WORD) != 0)
+        .trace_metadata()
+        .inline_ref_mask()
+        .checked_shr(FRAME_RESULT_WORD as u32)
+        .is_some_and(|mask| mask & 1 != 0)
         .then(|| frame.payload_slot(FRAME_RESULT_WORD))
 }
 
@@ -862,7 +875,7 @@ fn add_counts(
 #[inline(always)]
 fn has_no_slots(object: HeapObject, hooks: &TraceHooks<'_>) -> bool {
     let metadata = object.trace_metadata();
-    metadata.type_id != willow_abi::GC_BITMAP_TYPE_ID
+    !willow_abi::is_bitmap_type(metadata.type_id)
         && metadata.inline_ref_mask() == 0
         && !hooks.may_have(metadata.type_id)
 }
@@ -923,7 +936,7 @@ fn traverse(
         let type_id = layout.type_id as u32;
         let payload_words =
             (layout.size as usize - std::mem::size_of::<GcHeader>()) / GC_STORAGE_WORD_BYTES;
-        if type_id == willow_abi::GC_BITMAP_TYPE_ID {
+        if willow_abi::is_bitmap_type(type_id) {
             // Word 0 of the bitmap holds the inline slots, words 1.. the rest.
             let descriptor = layout.gc_ref_mask as *const u64;
             // SAFETY: a bitmap object's mask is its immutable, process-lifetime
@@ -1146,9 +1159,8 @@ fn visit_slot(
         counts.promoted_bytes += layout.size;
         false
     };
-    let has_slots = type_id == willow_abi::GC_BITMAP_TYPE_ID
-        || layout.gc_ref_mask != 0
-        || hooks.may_have(type_id);
+    let has_slots =
+        willow_abi::is_bitmap_type(type_id) || layout.gc_ref_mask != 0 || hooks.may_have(type_id);
     if has_slots {
         work.push(child.payload().as_ptr() as usize);
     }

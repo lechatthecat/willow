@@ -1783,7 +1783,7 @@ fn atom_origin(
         // A residual compound expression has not been lowered to flat effects.
         ir_variants!(E; Binary, Unary, Call, Invoke, Print, Array, Index, Ternary, New,
             FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg,
-            Range, Await, TryPropagate, Lambda, Match, Select) => None,
+            Range, Spawn, TryPropagate, Lambda, Match, Select) => None,
     }
 }
 

@@ -629,17 +629,17 @@ fn main() {
 #[test]
 fn else_if_26_await_inside_rung() {
     let src = r#"
-async fn value(n: i64) -> i64 {
-    await sleep(1);
+fn value(n: i64) -> i64 {
+    sleep(1);
     return n;
 }
 
-async fn main() {
+fn main() {
     let n = 3;
     if n == 1 {
         println(1);
     } else if n == 3 {
-        let v = await value(30);
+        let v = value(30);
         println(v);
     } else {
         println(0);

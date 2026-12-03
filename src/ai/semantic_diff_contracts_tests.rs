@@ -504,6 +504,13 @@ fn proof_no_panic_verify_edit_dependency_and_output_bounds() {
             .any(|e| e["status"] == "UNPROVEN"),
         "{report:?}"
     );
+    for (side, status) in [("base", "PROVEN"), ("target", "UNPROVEN")] {
+        let summary = wire(&report.summary);
+        let evidence = summary["no_panic"][side].as_object().unwrap();
+        assert_eq!(evidence.len(), 2, "{report:?}");
+        assert_eq!(evidence["main.wi::function::f#0"]["status"], status);
+        assert_eq!(evidence["main.wi::function::helper#0"]["status"], "PROVEN");
+    }
 }
 
 #[test]

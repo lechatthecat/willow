@@ -138,12 +138,12 @@ perspective!(
 );
 perspective!(
     pair_25_async_local_across_suspend,
-    "async fn main() { let x: Option<i64> = Some(47); let y: Result<f64, bool> = Ok(1.5); await sleep(0); gc_collect(); println(x.unwrap()); println(y.unwrap() == 1.5); }",
+    "fn main() { let x: Option<i64> = Some(47); let y: Result<f64, bool> = Ok(1.5); sleep(0); gc_collect(); println(x.unwrap()); println(y.unwrap() == 1.5); }",
     "47\ntrue\n"
 );
 perspective!(
     pair_26_async_result_across_suspend,
-    "async fn produce() -> Option<i64> { await sleep(0); return Some(53); } async fn main() { let x = await produce(); gc_collect(); println(x.unwrap()); }",
+    "fn produce() -> Option<i64> { sleep(0); return Some(53); } fn main() { let x = produce(); gc_collect(); println(x.unwrap()); }",
     "53\n"
 );
 perspective!(
@@ -205,7 +205,7 @@ perspective!(
 );
 perspective!(
     pair_37_select_channel_roundtrip,
-    r#"async fn main() { let channel: Channel<Option<i64>> = Channel::new(); let value: Option<i64> = Some(109); channel.send(value); gc_collect(); select { let item = channel.recv() => { println(item.unwrap()); } default => { println("empty"); } } }"#,
+    r#"fn main() { let channel: Channel<Option<i64>> = Channel::new(); let value: Option<i64> = Some(109); channel.send(value); gc_collect(); select { let item = channel.recv() => { println(item.unwrap()); } default => { println("empty"); } } }"#,
     "109\n"
 );
 perspective!(
@@ -220,7 +220,7 @@ perspective!(
 );
 perspective!(
     pair_40_mutex_pair,
-    "async fn main() { let value: Option<i64> = Some(131); let mutex: Mutex<Option<i64>> = Mutex::new(value); lock mutex as mut item { println(item.unwrap()); item = Some(137); } gc_collect(); lock mutex as item { println(item.unwrap()); } }",
+    "fn main() { let value: Option<i64> = Some(131); let mutex: Mutex<Option<i64>> = Mutex::new(value); lock mutex as mut item { println(item.unwrap()); item = Some(137); } gc_collect(); lock mutex as item { println(item.unwrap()); } }",
     "131\n137\n"
 );
 
@@ -269,14 +269,18 @@ fn pair_44_deterministic_allocation_scaling() {
     }
 }
 
-perspective!(
-    pair_45_bounded_channel_send_survives_retry,
-    "async fn send(channel: Channel<Option<i64>>) { let value: Option<i64> = Some(2); channel.send(value); } async fn main() { let channel = Channel<Option<i64>>::with_capacity(1); let first: Option<i64> = Some(1); channel.send(first); let task = spawn send(channel); await sleep(1); gc_collect(); println(channel.recv().unwrap()); await task; println(channel.recv().unwrap()); }",
-    "1\n2\n"
-);
+#[test]
+fn pair_45_bounded_channel_send_survives_retry() {
+    let (out, ok) = super::support::compile_and_run_with_test_sync(
+        "fn send(channel: Channel<Option<i64>>, ready: Channel<i64>) { let value: Option<i64> = Some(2); ready.send(test_current_task()); channel.send(value); } fn main() { let channel = Channel<Option<i64>>::with_capacity(1); let ready = Channel<i64>::new(); let first: Option<i64> = Some(1); channel.send(first); let task = spawn send(channel, ready); let sender = ready.recv(); while !test_task_parked(sender) { yield(); } gc_collect(); println(channel.recv().unwrap()); task.join(); println(channel.recv().unwrap()); }",
+        &[],
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n2\n");
+}
 perspective!(
     pair_46_async_pair_parameters_and_result,
-    "async fn combine(a: Option<i64>, text: String, b: Result<i64,bool>) -> Result<i64,bool> { await sleep(0); gc_collect(); println(text); return Ok(a.unwrap() + b.unwrap()); } async fn main() { let x = await combine(Some(3), \"kept\" + \"!\", Ok(4)); println(x.unwrap()); }",
+    "fn combine(a: Option<i64>, text: String, b: Result<i64,bool>) -> Result<i64,bool> { sleep(0); gc_collect(); println(text); return Ok(a.unwrap() + b.unwrap()); } fn main() { let x = combine(Some(3), \"kept\" + \"!\", Ok(4)); println(x.unwrap()); }",
     "kept!\n7\n"
 );
 
@@ -376,11 +380,11 @@ fn pair_52_reference_resize_and_await_preserve_both_buffers() {
     let source = r#"
 import std::collections::Array;
 fn grow(a: Array<Result<i64,bool>>) -> i64 { a.push(Err(false)); return 0; }
-async fn pause(n: i64) -> i64 { await yield(); gc_minor_collect(); return n; }
+fn pause(n: i64) -> i64 { yield(); gc_minor_collect(); return n; }
 fn write(x: &mut Result<i64,bool>, ignored: i64) { gc_collect(); x = Ok(99); println(x.unwrap()); }
-async fn main() {
+fn main() {
     let a: Array<Result<i64,bool>> = [Ok(1)];
-    write(&a[0], await pause(grow(a)));
+    write(&a[0], pause(grow(a)));
     println(a[0].unwrap());
     println(a[1].unwrap_err());
 }
@@ -432,9 +436,9 @@ fn pair_55_reference_survives_later_argument_pop_and_suspend() {
             r#"
 import std::collections::Array;
 fn remove(a: Array<{ty}>) -> i64 {{ let old = a.pop(); gc_collect(); return old.unwrap(); }}
-async fn pause(n: i64) -> i64 {{ await yield(); gc_minor_collect(); return n; }}
+fn pause(n: i64) -> i64 {{ yield(); gc_minor_collect(); return n; }}
 fn write(x: &mut {ty}, removed: i64) {{ x = {constructor}(99); println(removed); println(x.unwrap()); }}
-async fn main() {{ let a: Array<{ty}> = [{constructor}(1)]; write(&a[0], await pause(remove(a))); println(a.len()); }}
+fn main() {{ let a: Array<{ty}> = [{constructor}(1)]; write(&a[0], pause(remove(a))); println(a.len()); }}
 "#
         );
         let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_GC_STRESS", "all")]);
@@ -472,9 +476,9 @@ fn replace(a: Array<{ty}>) -> i64 {{
     a.pop(); a.pop(); gc_collect(); a.push({constructor}(3));
     gc_minor_collect(); a.push({constructor}(4)); return 0;
 }}
-async fn pause(n: i64) -> i64 {{ await yield(); gc_minor_collect(); return n; }}
+fn pause(n: i64) -> i64 {{ yield(); gc_minor_collect(); return n; }}
 fn write(x: &mut {ty}, ignored: i64) {{ println(x.unwrap()); x = {constructor}(99); }}
-async fn main() {{ let a: Array<{ty}> = [{constructor}(1), {constructor}(2)]; write(&a[1], await pause(replace(a))); println(a[0].unwrap()); println(a[1].unwrap()); }}
+fn main() {{ let a: Array<{ty}> = [{constructor}(1), {constructor}(2)]; write(&a[1], pause(replace(a))); println(a[0].unwrap()); println(a[1].unwrap()); }}
 "#
         );
         let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_GC_STRESS", "all")]);

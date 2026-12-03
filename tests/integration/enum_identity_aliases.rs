@@ -498,14 +498,14 @@ fn alias_14_async_signature_and_frame() {
 import signal;
 import signal::Level as Rank;
 
-async fn measured(r: Rank) -> i64 {
-    await sleep(1);
+fn measured(r: Rank) -> i64 {
+    sleep(1);
     return signal::rank(r) * 100;
 }
 
-async fn main() {
-    println(await measured(Rank::Mid));
-    println(await measured(Rank::High));
+fn main() {
+    println(measured(Rank::Mid));
+    println(measured(Rank::High));
 }
 "#,
         "200\n300\n",
@@ -816,7 +816,7 @@ fn alias_24_the_example_runs() {
         );
     }
     assert!(
-        log.contains("[lir] compiling async `measured` from lowered IR"),
+        log.contains("[lir] compiling `measured` from lowered IR"),
         "`measured` did not compile from lowered IR: {log}"
     );
 }

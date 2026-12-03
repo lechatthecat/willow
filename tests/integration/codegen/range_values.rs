@@ -247,13 +247,13 @@ fn range_value_p13_literal_for_loop_regression() {
 fn range_value_p14_async_frame_across_await() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn compute() -> i64 {
+fn compute() -> i64 {
     let r = 3..7;
-    await sleep(1);
+    sleep(1);
     return r.start + r.end;
 }
-async fn main() {
-    let v = await compute();
+fn main() {
+    let v = compute();
     println(v);
 }
 "#,
@@ -267,17 +267,17 @@ async fn main() {
 fn range_value_p15_cooperative_for_over_variable() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn run() -> i64 {
+fn run() -> i64 {
     let r = 1..4;
     let mut total = 0;
     for x in r {
-        await sleep(1);
+        sleep(1);
         total = total + x;
     }
     return total;
 }
-async fn main() {
-    let t = await run();
+fn main() {
+    let t = run();
     println(t);
 }
 "#,

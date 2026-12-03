@@ -94,7 +94,7 @@ fn fixture(n: usize, start: usize, end: usize) -> Snapshot {
                 fallback: Vec::new(),
                 target: "f".into(),
                 location: location.clone(),
-                task_site: None,
+                task_site: Some(location.clone()),
             };
             n
         ],
@@ -104,6 +104,8 @@ fn fixture(n: usize, start: usize, end: usize) -> Snapshot {
         vec![
             semantic::UnresolvedCall {
                 operation: super::super::operation::Operation::IndirectCall,
+                target: Some("unavailable".into()),
+                task_site: Some(location.clone()),
                 location: location.clone()
             };
             n
@@ -230,6 +232,18 @@ fn typed_snapshot_relocation_preserves_all_witness_coordinates() {
         .as_ref()
         .unwrap();
     assert_eq!((path.start, path.end), (102, 103));
+    for task in [
+        projection.semantic.effect_calls["f"][0]
+            .task_site
+            .as_ref()
+            .unwrap(),
+        projection.semantic.unresolved_calls["f"][0]
+            .task_site
+            .as_ref()
+            .unwrap(),
+    ] {
+        assert_eq!((task.start, task.end), (102, 103));
+    }
     // Captured spans have no path and were never relocated by the wire visitor.
     let captured = &projection.semantic.witnesses["f"][1];
     let super::super::evidence::CauseSource::Captured { span } =

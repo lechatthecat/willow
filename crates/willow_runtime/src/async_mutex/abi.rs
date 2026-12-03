@@ -130,7 +130,7 @@ unsafe fn mutex_from_raw<'a>(raw: *mut c_void) -> Option<&'a AsyncMutex> {
 }
 
 /// The running task, or `None` outside any task. A lock statement is only legal
-/// inside an `async fn` (§6.1), so `None` means the caller is misusing the ABI.
+/// inside a task (§6.1), so `None` means the caller is misusing the ABI.
 fn current_task() -> Option<RuntimeTaskId> {
     crate::scheduler::current_task()
 }

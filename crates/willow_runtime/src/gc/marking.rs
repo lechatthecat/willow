@@ -496,7 +496,7 @@ impl ConcurrentCycle {
         let payload = value as *mut u8;
         let words = metadata.payload_size / GC_STORAGE_WORD_BYTES;
         let mut slots = inline_references(value, metadata, |child| children.push(child));
-        if metadata.type_id == willow_abi::GC_BITMAP_TYPE_ID {
+        if willow_abi::is_bitmap_type(metadata.type_id) {
             let descriptor = metadata.gc_ref_mask as *const u64;
             // SAFETY: bitmap descriptors are validated immutable static data.
             let count = unsafe { *descriptor } as usize;
@@ -528,7 +528,7 @@ impl ConcurrentCycle {
 
     /// Generated inline layouts have no additional native/legacy trace work.
     pub(super) fn generated_inline(&self, metadata: raw_heap::TraceMetadata) -> bool {
-        metadata.type_id != willow_abi::GC_BITMAP_TYPE_ID
+        !willow_abi::is_bitmap_type(metadata.type_id)
             && !self.legacy_traces.contains(&metadata.type_id)
             && !self.traces.contains_key(&metadata.type_id)
             && !self.slices.contains_key(&metadata.type_id)
@@ -749,7 +749,7 @@ impl ConcurrentCycle {
         const DESCRIPTOR_WORDS_PER_SLICE: usize = 8;
         // SAFETY: bitmap continuations originate in a validated queue object.
         let metadata = unsafe { self.objects.claimed_metadata(value) };
-        assert_eq!(metadata.type_id, willow_abi::GC_BITMAP_TYPE_ID);
+        assert!(willow_abi::is_bitmap_type(metadata.type_id));
         let descriptor = metadata.gc_ref_mask as *const u64;
         let words = metadata.payload_size / GC_STORAGE_WORD_BYTES;
         // SAFETY: allocation validates the immutable descriptor. Start and
@@ -1126,7 +1126,7 @@ impl ConcurrentCycle {
                     // SAFETY: a continuation retains its validated allocation
                     // through the active drain, including after minor remapping.
                     let metadata = unsafe { self.objects.claimed_metadata(object.addr()) };
-                    if metadata.type_id == willow_abi::GC_BITMAP_TYPE_ID {
+                    if willow_abi::is_bitmap_type(metadata.type_id) {
                         self.trace_bitmap_slice(object.addr(), word, &mut batch);
                     } else {
                         self.trace_native_slice(object.addr(), word, children, &mut batch);

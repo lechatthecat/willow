@@ -7,12 +7,12 @@ class Counter {
     pub fn len(self) -> i64 { return self.value + 1; }
 }
 
-async fn round_trip(channel: Channel<i64>, counter: Counter) -> i64 {
+fn round_trip(channel: Channel<i64>, counter: Counter) -> i64 {
     channel.send(counter.send(2));
     return channel.recv() + counter.recv() + counter.len();
 }
 
-async fn main() {
+fn main() {
     println("abc".substring(0, 1));
     println(3.wrapping_add(2).to_string());
     println(1.5.to_string());
@@ -26,5 +26,5 @@ async fn main() {
     println("abc".find("b").unwrap_or(-1).to_string());
     let channel = Channel<i64>::with_capacity(1);
     let task = spawn round_trip(channel, new Counter(5));
-    println(await task);
+    println(task.join());
 }

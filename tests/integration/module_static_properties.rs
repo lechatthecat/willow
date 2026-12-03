@@ -1050,25 +1050,11 @@ fn msp_31_an_async_module_function_writes_it() {
         &[
             (
                 "c.wi",
-                "pub class Counter { pub static mut made: i64 = 0; }
-
-pub fn made() -> i64 { return Counter::made; }
-
-pub async fn bump_async(n: i64) -> i64 {
-    Counter::made = Counter::made + n;
-    return Counter::made;
-}
-",
+                "pub class Counter { pub static mut made: i64 = 0; }\n\npub fn made() -> i64 { return Counter::made; }\n\npub fn bump_async(n: i64) -> i64 {\n    Counter::made = Counter::made + n;\n    return Counter::made;\n}\n",
             ),
             (
                 "main.wi",
-                "import c;
-
-async fn main() {
-    println(await c::bump_async(3));
-    println(c::made());
-}
-",
+                "import c;\n\nfn main() {\n    println(c::bump_async(3));\n    println(c::made());\n}\n",
             ),
         ],
         "main.wi",

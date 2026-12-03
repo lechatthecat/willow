@@ -532,8 +532,7 @@ impl Deriver<'_> {
             target,
             definitions: vec![],
         });
-        let mut modifiers = Modifiers::PUBLIC;
-        modifiers.set(Modifiers::ASYNC, symbol.is_async);
+        let modifiers = Modifiers::PUBLIC;
         Ok(FunctionDecl {
             requires: vec![],
             ensures: vec![],

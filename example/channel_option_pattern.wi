@@ -1,5 +1,5 @@
 // recv_opt returns Option<T>, so a while-let loop stops after close and drain.
-async fn main() {
+fn main() {
     let jobs = Channel<i64>::with_capacity(2);
     jobs.send(10);
     jobs.send(20);

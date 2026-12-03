@@ -9,7 +9,7 @@ use super::*;
 fn test_dgwo6_channel_send_recv_value_and_order() {
     let (out, ok) = compile_and_run(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: Channel<i64>) -> i64 {
     let mut x = 0;
     x = 41;
     x = x + 1;        // write happens-before the send
@@ -18,12 +18,12 @@ async fn producer(ch: Channel<i64>) -> i64 {
     ch.close();
     return 0;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let p = spawn producer(ch);
     println(ch.recv());   // 42 — the pre-send write is visible
     println(ch.recv());   // 100 — order preserved
-    await p;
+    p.join();
 }
 "#,
     );
@@ -35,17 +35,17 @@ async fn main() {
 fn test_dgwo6_mutex_value_visible_across_tasks() {
     let (out, ok) = compile_and_run(
         r#"
-async fn store(m: Mutex<i64>, value: i64) -> i64 {
-    await sleep(1);
+fn store(m: Mutex<i64>, value: i64) -> i64 {
+    sleep(1);
     lock m as mut cell {
         cell = value;
     }
     return value;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let writer = spawn store(m, 10);
-    await writer;
+    writer.join();
     lock m as cell {
         println(cell);   // the awaited task's write is visible
     }
@@ -60,17 +60,17 @@ async fn main() {
 fn test_dgwo6_atomic_counter_no_lost_updates() {
     let (out, ok) = compile_and_run(
         r#"
-async fn inc(c: AtomicI64, n: i64) -> i64 {
+fn inc(c: AtomicI64, n: i64) -> i64 {
     let mut i = 0;
-    while i < n { c.add(1); await sleep(1); i = i + 1; }
+    while i < n { c.add(1); sleep(1); i = i + 1; }
     return n;
 }
-async fn main() {
+fn main() {
     let c = AtomicI64::new(0);
     let a = spawn inc(c, 5);
     let b = spawn inc(c, 7);
-    await a;
-    await b;
+    a.join();
+    b.join();
     println(c.load());   // 12
 }
 "#,
@@ -83,10 +83,10 @@ async fn main() {
 fn test_dgwo6_await_makes_task_result_visible() {
     let (out, ok) = compile_and_run(
         r#"
-async fn compute() -> i64 { await sleep(1); return 7 * 6; }
-async fn main() {
+fn compute() -> i64 { sleep(1); return 7 * 6; }
+fn main() {
     let t = spawn compute();
-    println(await t);   // 42 — the task's writes are visible after await
+    println(t.join());   // 42 — the task's writes are visible after await
 }
 "#,
     );
@@ -152,11 +152,11 @@ fn test_dgwo4_scalar_only_and_nested_forwarding_accepted() {
     // argument, are both accepted.
     let (ok, stderr) = compile_with_data_race_check(
         r#"
-async fn inner(m: Mutex<i64>) -> i64 { await sleep(1); lock m as cell { return cell; } }
-async fn outer(m: Mutex<i64>, n: i64) -> i64 { return await inner(m) + n; }
-async fn main() {
+fn inner(m: Mutex<i64>) -> i64 { sleep(1); lock m as cell { return cell; } }
+fn outer(m: Mutex<i64>, n: i64) -> i64 { return inner(m) + n; }
+fn main() {
     let m = Mutex::new(5);
-    println(await outer(m, 1));
+    println(outer(m, 1));
 }
 "#,
     );

@@ -65,6 +65,27 @@ fn scheduler_callbacks_and_frame_handles_are_native_pointers() {
     let _: extern "C" fn(i64, i8) -> i8 = scheduler::willow_select_park;
     let _: unsafe extern "C" fn(i32, *mut c_void) = scheduler::willow_task_lock_park;
     let _: extern "C" fn(i64, u64) -> *mut c_void = async_frame::willow_async_frame_alloc;
+    let _: unsafe extern "C" fn(i64, i64, *const u64) -> *mut u8 =
+        async_frame::willow_async_frame_alloc_bitmap;
+}
+
+#[test]
+fn compiler_frame_entries_preserve_native_pointers_and_scalar_extents() {
+    use crate::compiler_frame::{
+        willow_compiler_frame_alloc, willow_compiler_frame_enter, willow_compiler_frame_prepare,
+        willow_compiler_frame_retire,
+    };
+    // Assignments pin exact Rust constness, widths and unsafe C calling ABI.
+    let _: unsafe extern "C" fn(*mut u8, *const u64) -> *mut u8 = willow_compiler_frame_prepare;
+    let _: unsafe extern "C" fn(i64, *const u64) -> *mut u8 = willow_compiler_frame_alloc;
+    let _: unsafe extern "C" fn(*mut u8, i64, *const u64) -> *mut u8 = willow_compiler_frame_enter;
+    let _: unsafe extern "C" fn(*mut u8) = willow_compiler_frame_retire;
+    // Schema positions additionally distinguish native pointers from generic
+    // words and fixed-width capacity/offset scalars on every target.
+    assert_schema("willow_compiler_frame_prepare", &[Ptr, Ptr], Some(Ptr));
+    assert_schema("willow_compiler_frame_alloc", &[I64, Ptr], Some(Ptr));
+    assert_schema("willow_compiler_frame_enter", &[Ptr, I64, Ptr], Some(Ptr));
+    assert_schema("willow_compiler_frame_retire", &[Ptr], None);
 }
 
 #[test]
@@ -119,9 +140,18 @@ fn collection_handles_are_pointers_and_payload_words_remain_i64() {
         i64,
     ) -> *mut u8 = string::willow_string_literal_slot;
     assert_schema("willow_string_literal_slot", &[Ptr, Ptr, I64], Some(Ptr));
-    let _: unsafe extern "C" fn(*const std::sync::atomic::AtomicPtr<u8>, *const u8) -> *mut u8 =
-        crate::function_value::willow_function_value_slot;
-    assert_schema("willow_function_value_slot", &[Ptr, Ptr], Some(Ptr));
+    let _: unsafe extern "C" fn(
+        *const std::sync::atomic::AtomicPtr<u8>,
+        *const u8,
+        *const u8,
+        *const u8,
+        u64,
+    ) -> *mut u8 = crate::function_value::willow_function_value_slot;
+    assert_schema(
+        "willow_function_value_slot",
+        &[Ptr, Ptr, Ptr, Ptr, I64],
+        Some(Ptr),
+    );
     let _: unsafe extern "C" fn(*const u8, i64) -> *mut u8 = string::willow_string_alloc;
     let _: unsafe extern "C" fn(*const u8, *const u8) -> *mut u8 = string::willow_string_concat;
     let _: unsafe extern "C" fn(*mut u64, i64) -> *mut u8 = string::willow_string_concat_n;
@@ -413,6 +443,11 @@ fn flags_ids_and_sizes_are_i64_next_to_native_pointers() {
     );
     assert_schema("willow_panic_raise", &[Ptr, Ptr, I64, I64], None);
     assert_schema("willow_async_frame_alloc", &[I64, I64], Some(Ptr));
+    assert_schema(
+        "willow_async_frame_alloc_bitmap",
+        &[I64, I64, Ptr],
+        Some(Ptr),
+    );
     assert_schema("willow_parallel_map_i64", &[Ptr, Ptr], Some(Ptr));
 }
 

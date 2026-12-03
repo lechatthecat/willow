@@ -105,7 +105,7 @@ fn written_bounds_explain_the_limit_everywhere_type_parameters_appear() {
         ),
         (
             "async function",
-            "async fn later<T: Show>(x: T) -> T { return x; }",
+            "fn later<T: Show>(x: T) -> T { return x; }",
             "T: Show",
             "Show",
         ),

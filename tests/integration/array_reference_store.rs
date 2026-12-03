@@ -306,7 +306,7 @@ fn array_reference_store_during_concurrent_marking_preserves_snapshot() {
     let source = r#"
 import std::collections::Array;
 class Node { pub value: i64; }
-async fn churn(seed: i64) -> i64 {
+fn churn(seed: i64) -> i64 {
     // A large old buffer exercises a cached card while marking activates.
     let xs: Array<Node> = [];
     let mut fill = 0;
@@ -326,19 +326,19 @@ async fn churn(seed: i64) -> i64 {
     }
     return total;
 }
-async fn main() {
+fn main() {
     let a = spawn churn(0);
     let b = spawn churn(1000000);
     let c = spawn churn(2000000);
     let mut k = 0;
     while k < 20 {
         gc_collect();
-        await sleep(1);
+        sleep(1);
         k = k + 1;
     }
-    let x = await a;
-    let y = await b;
-    let z = await c;
+    let x = a.join();
+    let y = b.join();
+    let z = c.join();
     println(x == y && y == z);
 }
 "#;

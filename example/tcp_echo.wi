@@ -4,23 +4,23 @@
 
 import std::net;
 
-async fn exchange() -> Result<String, IoError> {
+fn exchange() -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
 
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    (await net::write_async(client, "hello from Willow"))?;
+    let client = (net::connect_async(address).join())?;
+    (net::write_async(client, "hello from Willow").join())?;
 
-    let server = (await accepting)?;
-    let message = (await net::read_async(server, 4096))?;
+    let server = (accepting.join())?;
+    let message = (net::read_async(server, 4096).join())?;
     net::shutdown(client)?;
     net::shutdown(server)?;
     return Ok(message);
 }
 
-async fn main() {
-    match await exchange() {
+fn main() {
+    match exchange() {
         Ok(message) => println(message),
         Err(error) => println("TCP exchange failed"),
     }

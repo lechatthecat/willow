@@ -95,7 +95,7 @@ bash scripts/runtime_properties.sh
 This opt-in runner checks generated moving graphs, modeled old-graph reachability
 under `WILLOW_GC_STRESS=minor` and `alloc`, channel/select ownership and handoff,
 cancellation races and cleanup, representative invalid FFI inputs, and four
-compiled async/select/recovery regressions. Tests serialize access to global
+compiled suspension/select/recovery regressions. Tests serialize access to global
 runtime state. The runner clears inherited allocation stress where nursery
 movement is required; the separate stress invocations explicitly select modes.
 Fixed graph seeds and operation counts print with `--nocapture`; failures can be

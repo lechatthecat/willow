@@ -32,8 +32,8 @@ fn double(value: i64) -> i64 {
 
 // One round of mapped work. The mapper runs on pool workers, so the array it
 // returns was allocated by a thread that registered after this drive began.
-async fn round_total(values: FrozenArray<i64>) -> i64 {
-    let mapped = await parallel::map(values, double);
+fn round_total(values: FrozenArray<i64>) -> i64 {
+    let mapped = parallel::map(values, double).join();
     let mut sum = 0;
     let mut index = 0;
     while index < mapped.len() {
@@ -45,7 +45,7 @@ async fn round_total(values: FrozenArray<i64>) -> i64 {
 
 // Garbage between rounds, so the collection below has something to reclaim and
 // the ledger has something to survive.
-async fn churn(count: i64) -> i64 {
+fn churn(count: i64) -> i64 {
     let mut scratch: Array<String> = [];
     let mut index = 0;
     while index < count {
@@ -55,15 +55,15 @@ async fn churn(count: i64) -> i64 {
     return scratch.len();
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 2, 3, 4, 5, 6, 7, 8];
     let frozen = values.freeze();
     let ledger = new Ledger(0, "ledger");
 
     let mut round = 0;
     while round < 4 {
-        ledger.total = ledger.total + await round_total(frozen);
-        await churn(64);
+        ledger.total = ledger.total + round_total(frozen);
+        churn(64);
         // Collect with the pool still in play, then again after it has settled.
         gc_collect();
         gc_minor_collect();

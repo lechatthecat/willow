@@ -4,12 +4,12 @@ class Payload {
     pub value: i64;
 }
 
-async fn allocating_worker(rounds: i64, done: Channel<i64>) {
+fn allocating_worker(rounds: i64, done: Channel<i64>) {
     let values: Array<Payload> = [];
     let mut i = 0;
     while i < rounds {
         values.push(new Payload(i));
-        await yield();
+        yield();
         i = i + 1;
     }
     done.send(values.len());
@@ -24,7 +24,7 @@ fn benchmark_value(index: i64) -> i64 {
     return 1000;
 }
 
-async fn main() {
+fn main() {
     let count = benchmark_value(0);
     let rounds = benchmark_value(1);
     let done = Channel<i64>::new();

@@ -315,14 +315,14 @@ module tree;
 import bx::Bx;
 import bx::Bx as Box2;
 pub enum Two { P(Bx, Box2), Z }
-pub async fn visit(n: Two) -> i64 {
-    await yield();
-    return match n { Two::P(a, c) => { await yield(); return a.get() + c.hi; }, Two::Z => 0 };
+pub fn visit(n: Two) -> i64 {
+    yield();
+    return match n { Two::P(a, c) => { yield(); return a.get() + c.hi; }, Two::Z => 0 };
 }
 "#,
         r#"
 import tree; import bx::Bx;
-async fn main() { println(await tree::visit(tree::Two::P(new Bx(3), new Bx(4)))); }
+fn main() { println(tree::visit(tree::Two::P(new Bx(3), new Bx(4)))); }
 "#,
     );
     assert_eq!(out, "10\n");

@@ -378,8 +378,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 args,
                 result,
                 super_class,
-                direct,
-                is_async,
+                spawn,
                 ..
             } => {
                 if self.flat_method_frame_enabled(method) {
@@ -410,21 +409,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let (args, roots) = self.emit_flat_call_operands(function, args);
                 let result = if matches!(receiver_ty, Type::Named(name) | Type::Generic(name, _) if self.classes.is_interface(name))
                 {
-                    // An interface method is a declared Task producer: a
-                    // direct await joins whatever task its target returns.
-                    let task = self.emit_flat_interface_call(
+                    self.emit_flat_interface_call(
                         (receiver, receiver_ty),
                         method,
                         &args,
                         span,
-                        true,
-                        true,
-                    );
-                    if *direct {
-                        self.emit_task_join(task, result, false)
-                    } else {
-                        task
-                    }
+                        (true, true),
+                        *spawn,
+                    )
                 } else {
                     self.emit_flat_class_method(
                         receiver,
@@ -435,8 +427,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                             args: &args,
                             ret_ty: result,
                             span,
-                            direct: *direct,
-                            is_async: *is_async,
+                            frame_entry: *spawn,
                         },
                         receiver_rooted,
                         true,
@@ -452,7 +443,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 args,
                 arg_types,
                 result,
-                direct,
+                spawn,
                 ..
             } => {
                 // The relocatable operand roots stay valid: on every static
@@ -466,7 +457,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     (&args, arg_types),
                     result,
                     span,
-                    *direct,
+                    *spawn,
                 );
                 if !self.locals.terminated {
                     self.emit_pop_roots_n(roots);
@@ -839,7 +830,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     .collect();
                 let env = self.emit_gc_alloc(GcLayoutMetadata::aggregate(
                     GcObjectKind::Closure,
-                    1,
+                    willow_abi::dispatch_layout::CALLABLE_WORDS,
                     &slots,
                     reference_type(self.module.target_config()).bytes(),
                 ));
@@ -850,7 +841,29 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     false,
                     GcStoreDestination::ObjectField,
                 );
-                let mut capture_word = 1;
+                for role in [
+                    willow_abi::dispatch_layout::INIT_ENTRY,
+                    willow_abi::dispatch_layout::SPAWN_ENTRY,
+                ] {
+                    let address = self.emit_callable_address(fid, role);
+                    self.emit_gc_heap_store_classified(
+                        env,
+                        (role * 8) as i32,
+                        address,
+                        false,
+                        GcStoreDestination::ObjectField,
+                    );
+                }
+                let mut capture_word = willow_abi::dispatch_layout::CALLABLE_WORDS as i32;
+                let capability = self.callable_capability(fid);
+                let capability = self.builder.ins().iconst(types::I64, capability as i64);
+                self.emit_gc_heap_store_classified(
+                    env,
+                    (willow_abi::dispatch_layout::CAPABILITY_WORD * 8) as i32,
+                    capability,
+                    false,
+                    GcStoreDestination::ObjectField,
+                );
                 for capture in captures {
                     let value = self.emit_lir_operand(function, capture);
                     let ty = capture.ty(&function.locals).expect("capture type");
@@ -1125,6 +1138,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 args,
                 params,
                 result,
+                spawn,
             } => {
                 // A local that always holds one named function's value was
                 // already rewritten to a direct call
@@ -1141,10 +1155,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     .map(|argument| self.emit_lir_operand(function, argument))
                     .collect();
                 let target = self.emit_lir_operand(function, callee);
-                let word = self
-                    .builder
-                    .ins()
-                    .load(pointer, MemFlagsData::trusted(), target, 0);
+                let entry = self.callable_entry(*spawn);
+                let word = self.builder.ins().load(
+                    pointer,
+                    MemFlagsData::trusted(),
+                    target,
+                    (entry * pointer.bytes()) as i32,
+                );
                 // The function value itself is the trailing argument: a lambda
                 // reads its captures through it, a named function ignores it.
                 values.push(target);
@@ -1153,7 +1170,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     .params
                     .extend(params.iter().map(|ty| AbiParam::new(self.clif_type(ty))));
                 signature.params.push(AbiParam::new(pointer));
-                if *result != Type::Void {
+                if *spawn {
+                    signature.returns.push(AbiParam::new(pointer));
+                } else if *result != Type::Void {
                     signature
                         .returns
                         .push(AbiParam::new(self.clif_type(result)));
@@ -1163,7 +1182,22 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // A body that may raise tags its code word (see
                 // `LirRvalue::Closure`); only a tagged one needs the
                 // panic-depth protocol around the call.
-                self.emit_promoted_fn_call(signature, word, &values, (params, result), &name, span)
+                if *spawn {
+                    let depth = self.emit_pre_willow_call_panic_depth();
+                    let call = self.builder.ins().call_indirect(signature, word, &values);
+                    let frame = self.builder.inst_results(call)[0];
+                    self.emit_post_willow_call_panic_check(depth);
+                    frame
+                } else {
+                    self.emit_promoted_fn_call(
+                        signature,
+                        word,
+                        &values,
+                        (params, result),
+                        &name,
+                        span,
+                    )
+                }
             }
             ir_variants!(
                 LirRvalue;
@@ -1370,9 +1404,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         (args, arg_types): (&[cranelift_codegen::ir::Value], &[Type]),
         ret_ty: &Type,
         span: Span,
-        direct: bool,
+        frame_entry: bool,
     ) -> cranelift_codegen::ir::Value {
-        self.emit_lir_static_call_values_inner(class, method, args, arg_types, ret_ty, span, direct)
+        self.emit_lir_static_call_values_inner(
+            class,
+            method,
+            args,
+            arg_types,
+            ret_ty,
+            span,
+            frame_entry,
+        )
     }
     #[allow(
         clippy::too_many_arguments,
@@ -1386,7 +1428,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         _arg_types: &[Type],
         ret_ty: &Type,
         span: crate::diagnostics::Span,
-        direct: bool,
+        frame_entry: bool,
     ) -> cranelift_codegen::ir::Value {
         let resolved_class = self.static_call_class_name(class);
         let class = resolved_class.as_str();
@@ -1503,13 +1545,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             let fid = *self.func_ids.get(mangled.as_str()).unwrap_or_else(|| {
                 panic!("eligible LIR module call `{class}::{method}` has no declared function")
             });
-            let body = direct.then(|| self.task_body_of(fid)).flatten();
-            let fref = self
-                .module
-                .declare_func_in_func(body.unwrap_or(fid), self.builder.func);
+            let nested = frame_entry.then(|| self.nested_initializer(fid)).flatten();
+            let entry =
+                nested.unwrap_or_else(|| self.callable_func(fid, self.callable_entry(frame_entry)));
+            let fref = self.module.declare_func_in_func(entry, self.builder.func);
             let pushed = self.emit_callstack_push(&user_callee, span);
             let panic_depth = self.emit_pre_user_call_panic_depth(&mangled);
-            let call = self.builder.ins().call(fref, args);
+            let mut call_args = args.to_vec();
+            if nested.is_some() {
+                call_args.push(self.suspension.async_frame.expect("nested module frame"));
+            }
+            let call = self.builder.ins().call(fref, &call_args);
             let result = self
                 .builder
                 .inst_results(call)
@@ -1529,16 +1575,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.emit_flat_reference_call_end();
             }
             self.emit_post_willow_call_panic_check(panic_depth);
-            // A direct await of a non-async target joins the task it returned.
-            return if direct && body.is_none() {
-                self.emit_task_join(result, ret_ty, false)
-            } else {
-                result
-            };
+            return result;
         }
         let mangled = class_method_symbol_name(self.known_modules, class, method);
         let fid = self.func_ids[&mangled];
-        let body = direct.then(|| self.task_body_of(fid)).flatten();
+        let nested = frame_entry.then(|| self.nested_initializer(fid)).flatten();
+        let entry =
+            nested.unwrap_or_else(|| self.callable_func(fid, self.callable_entry(frame_entry)));
         let dummy_self = self
             .builder
             .ins()
@@ -1548,11 +1591,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 .iter()
                 .any(|mode| matches!(mode, ParamMode::Reference { .. }))
         });
-        let fref = self
-            .module
-            .declare_func_in_func(body.unwrap_or(fid), self.builder.func);
+        let fref = self.module.declare_func_in_func(entry, self.builder.func);
         let mut call_args = vec![dummy_self];
         call_args.extend_from_slice(args);
+        if nested.is_some() {
+            call_args.push(self.suspension.async_frame.expect("nested static frame"));
+        }
         let pushed = self.emit_callstack_push(method, span);
         let panic_depth = self.emit_pre_user_call_panic_depth(&mangled);
         let call = self.builder.ins().call(fref, &call_args);
@@ -1575,11 +1619,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             self.emit_flat_reference_call_end();
         }
         self.emit_post_willow_call_panic_check(panic_depth);
-        if direct && body.is_none() {
-            self.emit_task_join(result, ret_ty, false)
-        } else {
-            result
-        }
+        result
     }
 
     /// Instantiate all variants once for this enum type. Physical offsets are

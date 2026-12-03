@@ -1,5 +1,6 @@
-//! Task-owned native stacks. A synchronous safepoint suspends the complete
-//! call chain; the scheduler can run another task without recursive re-entry.
+//! Native stacks lent to tasks at native execution and cleanup boundaries.
+//! A synchronous safepoint suspends the native call chain; the scheduler can
+//! run another task without recursive re-entry. Compiler polls need no stack.
 //!
 //! Context objects and stack mappings stay at stable addresses. No TLS borrow,
 //! scheduler lock, or GC registry lock crosses a context switch. Implicit

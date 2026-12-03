@@ -4,12 +4,12 @@ use super::*;
 fn test_async_await_mvp_compiles_and_runs() {
     let (stdout, ok) = compile_and_run(
         r#"
-async fn work() -> i64 {
+fn work() -> i64 {
     return 42;
 }
 
-async fn main() {
-    let value = await work();
+fn main() {
+    let value = work();
     println(value);
 }
 "#,
@@ -46,26 +46,34 @@ fn test_workers_high_count_still_correct_under_gc_stress() {
     assert_eq!(out, "14\n");
 }
 
-/// Task locals live on the task's native stack, so a body with 1020 locals
-/// read across a suspension keeps a parameter-only frame and gets no
-/// large-frame warning.
+/// Locals live across suspension need continuation slots. The same locals
+/// consumed before suspension remain outside the persistent frame.
 #[test]
 fn task_locals_stay_out_of_the_heap_frame() {
-    let mut source = String::from("async fn oversized() {\n    let mut total: i64 = 0;\n");
+    let mut source = String::from("fn oversized() {\n    let mut total: i64 = 0;\n");
     for index in 0..1019 {
         source.push_str(&format!("    let value_{index}: i64 = {index};\n"));
     }
-    source.push_str("    await yield();\n");
+    source.push_str("    yield();\n");
     for index in 0..1019 {
         source.push_str(&format!("    total = total + value_{index};\n"));
     }
     source.push_str("    println(total);\n}\nfn main() {}\n");
 
     let (ok, stderr) = compile_with_compiler_env(&source, &[]);
-    assert!(ok, "stack-resident locals must compile: {stderr}");
+    assert!(ok, "continuation locals must compile: {stderr}");
+    assert!(
+        stderr.contains("warning[W0801]"),
+        "live locals must be included in the frame: {stderr}"
+    );
+    let dead = source
+        .replace("    yield();\n", "")
+        .replace("    println(total);", "    println(total); yield();");
+    let (ok, stderr) = compile_with_compiler_env(&dead, &[]);
+    assert!(ok, "{stderr}");
     assert!(
         !stderr.contains("warning[W0801]"),
-        "locals must stay out of the frame: {stderr}"
+        "dead locals must stay out of the frame: {stderr}"
     );
 }
 
@@ -75,7 +83,7 @@ fn task_locals_stay_out_of_the_heap_frame() {
 fn task_parameters_drive_the_large_frame_warning() {
     let params: Vec<String> = (0..1020).map(|index| format!("p_{index}: i64")).collect();
     let source = format!(
-        "async fn oversized({}) {{ }}\nfn main() {{}}\n",
+        "fn oversized({}) {{ }}\nfn main() {{}}\n",
         params.join(", ")
     );
     let (ok, stderr) = compile_with_compiler_env(&source, &[]);
@@ -109,18 +117,18 @@ fn async_frame_narrowing_example_output() {
 #[test]
 fn coop_shadow_roots_unwind_on_scope_and_terminal_ready() {
     let source = r#"
-async fn leak_root() {
-    await yield();
+fn leak_root() {
+    yield();
     if true {
         let branch_dead = "branch" + " root";
     }
     let terminal_dead = "terminal" + " root";
 }
 
-async fn main() {
+fn main() {
     let mut i = 0;
     while i < 64 {
-        await leak_root();
+        leak_root();
         let allocation = "still" + " alive";
         if i == 63 {
             println(allocation);
@@ -145,7 +153,7 @@ async fn main() {
 /// the destroyed prior poll stack.
 #[test]
 fn coop_shadow_roots_unwind_and_restore_across_poll_returns() {
-    let mut source = String::from("async fn parked() {\n");
+    let mut source = String::from("fn parked() {\n");
     for index in 0..64 {
         source.push_str(&format!(
             "    let dead_{index}: String = \"left\" + \"{index}\";\n"
@@ -153,13 +161,13 @@ fn coop_shadow_roots_unwind_and_restore_across_poll_returns() {
     }
     source.push_str(
         r#"
-    await yield();
+    yield();
     let after = "still" + " alive";
     println(after);
 }
 
-async fn main() {
-    await parked();
+fn main() {
+    parked();
 }
 "#,
     );
@@ -182,7 +190,7 @@ async fn main() {
 #[test]
 fn coop_shadow_roots_match_block_restores_tracker_before_await() {
     let source = r#"
-async fn matched() {
+fn matched() {
     match 1 {
         1 => {
             let dead = "match" + " root";
@@ -190,13 +198,13 @@ async fn matched() {
         _ => {}
     }
 
-    await yield();
+    yield();
     let after = "match" + " ok";
     println(after);
 }
 
-async fn main() {
-    await matched();
+fn main() {
+    matched();
 }
 "#;
 
@@ -221,16 +229,16 @@ async fn main() {
 #[test]
 fn coop_shadow_roots_defer_block_restores_tracker_before_ready() {
     let source = r#"
-async fn deferred() {
+fn deferred() {
     defer {
         let dead = "defer" + " root";
     }
-    await yield();
+    yield();
     return;
 }
 
-async fn main() {
-    await deferred();
+fn main() {
+    deferred();
     let after = "defer" + " ok";
     println(after);
 }
@@ -255,11 +263,11 @@ async fn main() {
 /// compile and run: locals are stack roots, not frame slots.
 #[test]
 fn async_frame_narrowing_drops_dead_gc_locals_beyond_frame_mask_capacity() {
-    let mut source = String::from("async fn oversized() {\n");
+    let mut source = String::from("fn oversized() {\n");
     for index in 0..64 {
         source.push_str(&format!("    let value_{index}: String = \"dead\";\n"));
     }
-    source.push_str("    await sleep(0);\n}\nasync fn main() { await oversized(); println(1); }\n");
+    source.push_str("    sleep(0);\n}\nfn main() { oversized(); println(1); }\n");
     let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_GC_STRESS", "alloc")]);
     assert!(ok, "{out}");
     assert_eq!(out, "1\n");
@@ -271,23 +279,23 @@ fn preempt_loop_backedge_allows_ready_task_to_run() {
     // task releases them. This proves progress without assuming print order
     // between independently scheduled finite tasks.
     let source = r#"
-async fn cpu_bound(started: AtomicI64, done: AtomicBool) {
+fn cpu_bound(started: AtomicI64, done: AtomicBool) {
     started.add(1);
     while !done.load() { }
 }
-async fn quick(done: AtomicBool) {
+fn quick(done: AtomicBool) {
     println(2);
     done.store(true);
 }
-async fn main() {
+fn main() {
     let started = AtomicI64::new(0);
     let done = AtomicBool::new(false);
     let a = spawn cpu_bound(started, done); let b = spawn cpu_bound(started, done);
     let c = spawn cpu_bound(started, done); let d = spawn cpu_bound(started, done);
     let e = spawn cpu_bound(started, done); let f = spawn cpu_bound(started, done);
-    while started.load() < 6 { await yield(); }
-    await quick(done);
-    await a; await b; await c; await d; await e; await f;
+    while started.load() < 6 { yield(); }
+    quick(done);
+    a.join(); b.join(); c.join(); d.join(); e.join(); f.join();
     println(1);
 }
 "#;
@@ -305,25 +313,25 @@ async fn main() {
 #[test]
 fn preempt_async_spin_does_not_starve_timer_task() {
     let source = r#"
-async fn spin(done: AtomicBool, started: AtomicBool) -> i64 {
+fn spin(done: AtomicBool, started: AtomicBool) -> i64 {
     while !done.load() {
         started.store(true);
     }
     return 0;
 }
-async fn delayed(done: AtomicBool) -> i64 {
-    await sleep(1);
+fn delayed(done: AtomicBool) -> i64 {
+    sleep(1);
     println(42);
     done.store(true);
     return 0;
 }
-async fn main() {
+fn main() {
     let done = AtomicBool::new(false);
     let started = AtomicBool::new(false);
     let background = spawn spin(done, started);
-    while !started.load() { await yield(); }
-    await delayed(done);
-    await background;
+    while !started.load() { yield(); }
+    delayed(done);
+    background.join();
 }
 "#;
 
@@ -338,15 +346,15 @@ async fn main() {
 #[test]
 fn preempt_range_for_resumes_with_frame_backed_index() {
     let source = r#"
-async fn sum() -> i64 {
+fn sum() -> i64 {
     let mut total = 0;
     for i in 0..100 {
         total = total + i;
     }
     return total;
 }
-async fn main() {
-    println(await sum());
+fn main() {
+    println(sum());
 }
 "#;
 
@@ -359,7 +367,7 @@ async fn main() {
 fn preempt_array_for_keeps_gc_values_live() {
     let source = r#"
 import std::collections::Array;
-async fn concatenate() -> String {
+fn concatenate() -> String {
     let values: Array<String> = ["a", "b", "c"];
     let mut out = "";
     for value in values {
@@ -367,8 +375,8 @@ async fn concatenate() -> String {
     }
     return out;
 }
-async fn main() {
-    println(await concatenate());
+fn main() {
+    println(concatenate());
 }
 "#;
 
@@ -383,20 +391,20 @@ async fn main() {
 #[test]
 fn preempt_call_boundaries_interleave_straight_line_tasks() {
     let source = r#"
-async fn first() -> i64 {
+fn first() -> i64 {
     println(1);
     println(3);
     return 0;
 }
-async fn second() -> i64 {
+fn second() -> i64 {
     println(2);
     return 0;
 }
-async fn main() {
+fn main() {
     let a = spawn first();
     let b = spawn second();
-    await a;
-    await b;
+    a.join();
+    b.join();
 }
 "#;
 
@@ -419,25 +427,25 @@ async fn main() {
 #[test]
 fn preempt_await_channel_and_allocation_statements_resume() {
     let source = r#"
-async fn producer(ch: Channel<String>, ready: Channel<i64>) -> i64 {
+fn producer(ch: Channel<String>, ready: Channel<i64>) -> i64 {
     let consumer = ready.recv();
-    while !test_task_parked(consumer) { await yield(); }
+    while !test_task_parked(consumer) { yield(); }
     let value = "pre" + "empt";
     ch.send(value);
     return 0;
 }
-async fn consumer(ch: Channel<String>, ready: Channel<i64>) -> String {
+fn consumer(ch: Channel<String>, ready: Channel<i64>) -> String {
     ready.send(test_current_task());
     let value = ch.recv();
     return value;
 }
-async fn main() {
+fn main() {
     let ch = Channel<String>::new();
     let ready = Channel<i64>::new();
     let p = spawn producer(ch, ready);
     let c = spawn consumer(ch, ready);
-    println(await c);
-    await p;
+    println(c.join());
+    p.join();
 }
 "#;
 

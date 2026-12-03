@@ -357,11 +357,7 @@ fn main() { println(Box::unit()); }
 #[test]
 fn missing_return_17_an_async_function() {
     assert_missing_return(
-        "async fn compute(x: i64) -> i64 {
-    let y = x + 1;
-}
-async fn main() { println(await compute(1)); }
-",
+        "fn compute(x: i64) -> i64 {\n    let y = x + 1;\n}\nfn main() { println(compute(1)); }\n",
         "`compute`",
     );
 }
@@ -370,11 +366,7 @@ async fn main() { println(await compute(1)); }
 #[test]
 fn missing_return_18_an_async_method() {
     assert_missing_return(
-        "class Worker {
-    pub async fn step(x: i64) -> i64 { let y = x; }
-}
-async fn main() { println(await new Worker().step(1)); }
-",
+        "class Worker {\n    pub fn step(x: i64) -> i64 { let y = x; }\n}\nfn main() { println(new Worker().step(1)); }\n",
         "`Worker::step`",
     );
 }
@@ -454,36 +446,11 @@ fn main() {
 #[test]
 fn missing_return_23_select_and_lock_bodies() {
     assert_missing_return(
-        "async fn watch(ch: Channel<i64>) -> i64 {
-    select {
-        let v = ch.recv() => { return v; }
-        sleep(10) => { println(\"late\"); }
-    }
-}
-async fn main() {
-    let ch = Channel<i64>::new();
-    ch.send(4);
-    println(await watch(ch));
-}
-",
+        "fn watch(ch: Channel<i64>) -> i64 {\n    select {\n        let v = ch.recv() => { return v; }\n        sleep(10) => { println(\"late\"); }\n    }\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    ch.send(4);\n    println(watch(ch));\n}\n",
         "`watch`",
     );
     assert_accepted(
-        "async fn take(m: Mutex<i64>, amount: i64) -> bool {
-    lock m as mut value {
-        if value < amount {
-            return false;
-        }
-        value = value - amount;
-        return true;
-    }
-}
-async fn main() {
-    let m = Mutex<i64>::new(10);
-    println(await take(m, 4));
-    println(await take(m, 40));
-}
-",
+        "fn take(m: Mutex<i64>, amount: i64) -> bool {\n    lock m as mut value {\n        if value < amount {\n            return false;\n        }\n        value = value - amount;\n        return true;\n    }\n}\nfn main() {\n    let m = Mutex<i64>::new(10);\n    println(take(m, 4));\n    println(take(m, 40));\n}\n",
         "true\nfalse\n",
     );
 }

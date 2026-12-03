@@ -15,13 +15,13 @@ class Numbers {
 }
 
 @effects(no_block)
-async fn pause() { await sleep(1); }
+fn pause() { sleep(1); }
 
 @effects(no_wait)
 fn make_task() -> Task<void> { return spawn pause(); }
 
-async fn main() {
+fn main() {
     let task = make_task();
-    await task;
+    task.join();
     println(twice(Numbers::answer(), add));
 }

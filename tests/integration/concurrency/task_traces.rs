@@ -14,7 +14,7 @@ use super::*;
 #[test]
 fn trace_01_panic_has_task_id() {
     let (out, ok) = compile_and_run_check_exit(
-        "async fn t() -> i64 { await sleep(1); panic(\"boom\"); }\nasync fn main() { let h = spawn t(); println(await h); }",
+        "fn t() -> i64 { sleep(1); panic(\"boom\"); }\nfn main() { let h = spawn t(); println(h.join()); }",
     );
     assert!(!ok);
     assert!(out.contains("[task "), "{out}");
@@ -23,7 +23,7 @@ fn trace_01_panic_has_task_id() {
 #[test]
 fn trace_02_panic_has_spawn_site() {
     let (out, ok) = compile_and_run_check_exit(
-        "async fn t() -> i64 { await sleep(1); panic(\"boom\"); }\nasync fn main() { let h = spawn t(); println(await h); }",
+        "fn t() -> i64 { sleep(1); panic(\"boom\"); }\nfn main() { let h = spawn t(); println(h.join()); }",
     );
     assert!(!ok);
     assert!(out.contains("spawned at "), "{out}");
@@ -34,7 +34,7 @@ fn trace_02_panic_has_spawn_site() {
 fn trace_03_spawn_line_is_call_site() {
     // The spawn happens on line 4, the async fn is defined on line 1.
     let (out, ok) = compile_and_run_check_exit(
-        "async fn t() -> i64 { await sleep(1); panic(\"boom\"); }\nfn pad1() {}\nfn pad2() {}\nasync fn main() { let h = spawn t(); println(await h); }",
+        "fn t() -> i64 { sleep(1); panic(\"boom\"); }\nfn pad1() {}\nfn pad2() {}\nfn main() { let h = spawn t(); println(h.join()); }",
     );
     assert!(!ok);
     assert!(out.contains(".wi:4"), "{out}");
@@ -49,7 +49,7 @@ fn trace_04_fire_and_forget_records_site() {
     // The awaited task does not suspend before panicking: this covers the
     // plain-call task creation path.
     let (out, ok) = compile_and_run_check_exit(
-        "async fn t() -> i64 { panic(\"boom\"); }\nasync fn main() { let h = spawn t(); println(await h); }",
+        "fn t() -> i64 { panic(\"boom\"); }\nfn main() { let h = spawn t(); println(h.join()); }",
     );
     assert!(!ok);
     assert!(out.contains("spawned at "), "{out}");
@@ -59,7 +59,7 @@ fn trace_04_fire_and_forget_records_site() {
 fn trace_05_direct_await_runs_in_the_awaiting_task() {
     // `await t()` starts no task: the callee and main share task 1.
     let (out, ok) = compile_and_run_check_exit(
-        "async fn t() -> i64 { await sleep(1); panic(\"boom\"); }\nasync fn main() { let v = await t(); println(v); }",
+        "fn t() -> i64 { sleep(1); panic(\"boom\"); }\nfn main() { let v = t(); println(v); }",
     );
     assert!(!ok);
     assert!(!out.contains("spawned at "), "{out}");
@@ -67,25 +67,24 @@ fn trace_05_direct_await_runs_in_the_awaiting_task() {
     assert!(out.contains("1: main at "), "{out}");
     // The task row names the task's entry function at its current site.
     assert!(out.contains("0: async main at "), "{out}");
-    assert!(out.contains(":1:39 [task 1]"), "{out}");
+    assert!(out.contains(":1:27 [task 1]"), "{out}");
     assert!(!out.contains("[task 2"), "{out}");
 }
 
 #[test]
 fn trace_06_main_task_row_has_id_and_current_site_but_no_spawn_site() {
-    let (out, ok) =
-        compile_and_run_check_exit("async fn main() { await sleep(1); panic(\"boom\"); }");
+    let (out, ok) = compile_and_run_check_exit("fn main() { sleep(1); panic(\"boom\"); }");
     assert!(!ok);
     assert!(out.contains("0: main at "), "{out}");
     assert!(out.contains("0: async main at "), "{out}");
-    assert!(out.contains(":1:35 [task 1]"), "{out}");
+    assert!(out.contains(":1:23 [task 1]"), "{out}");
     assert!(!out.contains("spawned at"), "{out}");
 }
 
 #[test]
 fn trace_07_distinct_task_ids() {
     let (out, ok) = compile_and_run(
-        "async fn t() -> i64 { await sleep(1); return 1; }\nasync fn main() { let a = spawn t(); let b = spawn t(); println(await a + await b); }",
+        "fn t() -> i64 { sleep(1); return 1; }\nfn main() { let a = spawn t(); let b = spawn t(); println(a.join() + b.join()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "2\n");
@@ -94,7 +93,7 @@ fn trace_07_distinct_task_ids() {
 #[test]
 fn trace_08_nested_chain_ids_per_frame() {
     let (out, ok) = compile_and_run_check_exit(
-        "async fn inner() -> i64 { await sleep(1); panic(\"boom\"); }\nasync fn outer() -> i64 { let v = await inner(); return v; }\nasync fn main() { println(await outer()); }",
+        "fn inner() -> i64 { sleep(1); panic(\"boom\"); }\nfn outer() -> i64 { let v = inner(); return v; }\nfn main() { println(outer()); }",
     );
     assert!(!ok);
     assert!(out.contains("0: inner at "), "{out}");
@@ -111,27 +110,27 @@ fn trace_09_spawned_child_below_direct_await_chain() {
     // A spawned task joined from inside a call chain lists its own id and
     // spawn site, then the joining task.
     let (out, ok) = compile_and_run_check_exit(
-        "async fn work() -> i64 { await sleep(1); panic(\"boom\"); }\nasync fn mid() -> i64 { let h = spawn work(); return await h; }\nasync fn main() { println(await mid()); }",
+        "fn work() -> i64 { sleep(1); panic(\"boom\"); }\nfn mid() -> i64 { let h = spawn work(); return h.join(); }\nfn main() { println(mid()); }",
     );
     assert!(!ok);
     assert!(out.contains("0: work at "), "{out}");
     assert!(out.contains("0: async work at "), "{out}");
-    assert!(out.contains(":1:42 [task 2, spawned at "), "{out}");
+    assert!(out.contains(":1:30 [task 2, spawned at "), "{out}");
     assert!(out.contains(".wi:2]"), "{out}");
     // The joining task's row points at its parked join inside `mid`.
     assert!(out.contains("1: async main at "), "{out}");
-    assert!(out.contains(":2:54 [task 1]"), "{out}");
+    assert!(out.contains(":2:50 [task 1]"), "{out}");
 }
 
 #[test]
 fn trace_10_chain_keeps_fn_name() {
     let (out, ok) = compile_and_run_check_exit(
-        "async fn my_worker() -> i64 { await sleep(1); panic(\"boom\"); }\nasync fn main() { println(await my_worker()); }",
+        "fn my_worker() -> i64 { sleep(1); panic(\"boom\"); }\nfn main() { println(my_worker()); }",
     );
     assert!(!ok);
     assert!(out.contains("0: my_worker at "), "{out}");
     let spawned = compile_and_run_check_exit(
-        "async fn my_worker() -> i64 { await sleep(1); panic(\"boom\"); }\nasync fn main() { let h = spawn my_worker(); println(await h); }",
+        "fn my_worker() -> i64 { sleep(1); panic(\"boom\"); }\nfn main() { let h = spawn my_worker(); println(h.join()); }",
     )
     .0;
     assert!(spawned.contains("0: async my_worker at "), "{spawned}");

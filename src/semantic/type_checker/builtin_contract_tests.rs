@@ -1,4 +1,4 @@
-//! Behavioral snapshots captured before consolidating builtin checks.
+//! Exact builtin diagnostic snapshots, including rejected callback result types.
 use super::check_source;
 
 #[test]
@@ -20,7 +20,7 @@ fn builtin_contract_diagnostics() {
                 "and_then",
                 "or_else",
             ],
-            8170932197896119529,
+            15264862134882370256,
         ),
         (
             "Result<i64, String>",
@@ -36,7 +36,7 @@ fn builtin_contract_diagnostics() {
                 "and_then",
                 "or_else",
             ],
-            15748745498989291629,
+            17513904517238297385,
         ),
         (
             "Channel<i64>",
@@ -46,7 +46,7 @@ fn builtin_contract_diagnostics() {
         (
             "Task<i64>",
             &["result", "cancel", "is_cancelled", "join", "try_join"],
-            16152542586801427613,
+            1362405517020656101,
         ),
         (
             "CancellationToken",
@@ -72,7 +72,7 @@ fn builtin_contract_diagnostics() {
                 "add",
                 "missing",
             ],
-            2882140490731841959,
+            8930418438499272235,
         ),
         (
             "AtomicI64",
@@ -121,7 +121,7 @@ fn builtin_contract_diagnostics() {
         (
             "Array<i64>",
             &["push", "pop", "len", "get", "set"],
-            14817040709860707179,
+            17100428985598757571,
         ),
         (
             "i64",
@@ -129,6 +129,7 @@ fn builtin_contract_diagnostics() {
             2276911570535595592,
         ),
     ];
+    let mut mismatches = Vec::new();
     for (ty, methods, expected) in families {
         let mut snapshot = String::new();
         for method in *methods {
@@ -156,8 +157,13 @@ fn builtin_contract_diagnostics() {
         let hash = snapshot.bytes().fold(0xcbf29ce484222325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
         });
-        assert_eq!(hash, *expected, "{ty}:\n{snapshot}");
+        if hash != *expected {
+            mismatches.push(format!(
+                "{ty}: hash={hash}, expected={expected}\n{snapshot}"
+            ));
+        }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[test]
@@ -219,5 +225,39 @@ fn builtin_contract_work_is_linear_in_calls_and_arguments() {
                 calls * args
             );
         }
+    }
+}
+
+#[test]
+fn builtin_contract_combinators_retain_bypassed_payloads() {
+    for body in [
+        "let x: Result<i64, String> = Err(\"kept\"); let y: Result<i64, String> = x.and_then(|v: i64| { return Ok(v); });",
+        "let x: Result<String, i64> = Ok(\"kept\"); let y: Result<String, i64> = x.or_else(|v: i64| { return Err(v); });",
+    ] {
+        let source = format!(
+            "enum Option<T> {{ Some(T), None }} enum Result<T, E> {{ Ok(T), Err(E) }} fn main() {{ {body} }}"
+        );
+        assert!(
+            check_source(&source).is_empty(),
+            "{source}: {:?}",
+            check_source(&source)
+        );
+    }
+    for body in [
+        "let x: Result<i64, String> = Ok(1); x.and_then(|v: i64| { return v; });",
+        "let x: Option<i64> = Some(1); x.and_then(|v: i64| { return v; });",
+        "let x: Result<i64, String> = Ok(1); x.and_then(|v: i64| -> Result<i64, bool> { return Err(true); });",
+        "let x: Result<String, i64> = Err(1); x.or_else(|v: i64| -> Result<bool, i64> { return Ok(true); });",
+        "let x: Option<i64> = Some(1); x.or_else(|| -> Option<String> { return Some(\"bad\"); });",
+    ] {
+        let source = format!(
+            "enum Option<T> {{ Some(T), None }} enum Result<T, E> {{ Ok(T), Err(E) }} fn main() {{ {body} }}"
+        );
+        let diagnostics = check_source(&source);
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert!(
+            format!("{diagnostics:?}").contains("E0201"),
+            "{source}: {diagnostics:?}"
+        );
     }
 }

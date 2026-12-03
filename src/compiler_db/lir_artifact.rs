@@ -64,7 +64,6 @@ impl FlatLir {
                                 && placeholder.params.is_empty()
                                 && placeholder.locals.is_empty()
                                 && placeholder.captures.is_empty()
-                                && !placeholder.is_async
                                 && placeholder.name == crate::semantic::ids::FunctionId::free("")
                                 && placeholder.return_type
                                     == crate::semantic::ids::SemanticType::Void,
@@ -196,7 +195,7 @@ mod tests {
 
     #[test]
     fn compiler_generated_lir_roundtrip() {
-        let source = "async fn f() { defer { println(1); } await sleep(1); }";
+        let source = "fn f() { defer { println(1); } sleep(1); }";
         let (program, errors) =
             crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())
                 .parse();

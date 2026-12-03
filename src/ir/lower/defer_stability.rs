@@ -383,7 +383,7 @@ impl<'a, 's> Scan<'a, 's> {
             }
             kind => {
                 match &*kind {
-                    E::Await { .. } | E::Select { .. } | E::Invoke { .. } => self.alias_effect(),
+                    E::Spawn { .. } | E::Select { .. } | E::Invoke { .. } => self.alias_effect(),
                     E::Print { value, .. }
                         if !matches!(value.ty, Type::Bool | Type::F64 | Type::String)
                             && value.ty.integer_layout().is_none() =>

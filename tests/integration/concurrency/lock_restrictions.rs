@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn lock_lower_28_sync_function_accepted() {
     let (out, ok) = compile_and_run(
-        "fn helper(m: Mutex<i64>) { lock m as value { println(value); } }\nasync fn t(m: Mutex<i64>) { helper(m); }\nasync fn main() { let m = Mutex::new(7); helper(m); let h = spawn t(m); await h; }\n",
+        "fn helper(m: Mutex<i64>) { lock m as value { println(value); } }\nfn t(m: Mutex<i64>) { helper(m); }\nfn main() { let m = Mutex::new(7); helper(m); let h = spawn t(m); h.join(); }\n",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "7\n7\n");
@@ -19,7 +19,7 @@ fn lock_lower_28_sync_function_accepted() {
 #[test]
 fn lock_lower_29_await_in_body_rejected() {
     assert_compile_error_contains(
-        "async fn main() { let m = Mutex::new(0); lock m as value { await sleep(1); } }\n",
+        "fn main() { let m = Mutex::new(0); lock m as value { sleep(1); } }\n",
         &[
             "error[E2604]",
             "cannot suspend or block while holding a Willow lock",
@@ -31,7 +31,7 @@ fn lock_lower_29_await_in_body_rejected() {
 #[test]
 fn lock_lower_30_cyclic_acquisition_rejected() {
     assert_compile_error_contains(
-        "async fn main() { let a = Mutex::new(0); let b = Mutex::new(0); lock a as x { lock b as y {} } lock b as y { lock a as x {} } }",
+        "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); lock a as x { lock b as y {} } lock b as y { lock a as x {} } }",
         &["error[E2605]", "cycle"],
     );
 }
@@ -41,7 +41,7 @@ fn lock_lower_30_cyclic_acquisition_rejected() {
 #[test]
 fn lock_lower_31_wrong_lock_type_rejected() {
     assert_compile_error_contains(
-        "async fn main() { let r = RwLock::new(0); lock r as value { println(value); } }\n",
+        "fn main() { let r = RwLock::new(0); lock r as value { println(value); } }\n",
         &["error[E2602]", "`lock` requires `Mutex<T>`", "lock read"],
     );
 }
@@ -50,7 +50,7 @@ fn lock_lower_31_wrong_lock_type_rejected() {
 #[test]
 fn lock_lower_32_read_binding_cannot_be_mut() {
     assert_compile_error_contains(
-        "async fn main() { let r = RwLock::new(0); lock read r as mut value { } }\n",
+        "fn main() { let r = RwLock::new(0); lock read r as mut value { } }\n",
         &["error[E2601]", "cannot be `mut`"],
     );
 }
@@ -88,7 +88,7 @@ fn main() {
 fn lock_lower_34_held_cancellation_commits_releases_then_runs_outer_defer() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn victim(m: Mutex<i64>, entered: AtomicBool, contender_entered: AtomicBool) {
+fn victim(m: Mutex<i64>, entered: AtomicBool, contender_entered: AtomicBool) {
     defer {
         while !contender_entered.load() { }
         println("outer");
@@ -106,27 +106,27 @@ async fn victim(m: Mutex<i64>, entered: AtomicBool, contender_entered: AtomicBoo
     }
 }
 
-async fn contender(m: Mutex<i64>, entered: AtomicBool) {
+fn contender(m: Mutex<i64>, entered: AtomicBool) {
     lock m as value {
         entered.store(true);
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let victim_entered = AtomicBool::new(false);
     let contender_entered = AtomicBool::new(false);
     let stopped = spawn victim(m, victim_entered, contender_entered);
     while !victim_entered.load() {
-        await yield();
+        yield();
     }
     let next = spawn contender(m, contender_entered);
     stopped.cancel();
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(_) => println("unexpected completion"),
         Err(Cancelled) => { }
     }
-    await next;
+    next.join();
     lock m as value {
         println(value);
     }
@@ -151,7 +151,7 @@ fn lock_lower_35_release_clears_the_protected_gc_frame_slot() {
         r#"
 class Box { pub value: i64; }
 
-async fn read_then_stay_alive(m: Mutex<Box>, read_done: AtomicBool, stop: AtomicBool) {
+fn read_then_stay_alive(m: Mutex<Box>, read_done: AtomicBool, stop: AtomicBool) {
     lock m as value {
         let observed = value.value;
     }
@@ -162,13 +162,13 @@ async fn read_then_stay_alive(m: Mutex<Box>, read_done: AtomicBool, stop: Atomic
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(new Box(1));
     let read_done = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
     let reader = spawn read_then_stay_alive(m, read_done, stop);
     while !read_done.load() {
-        await yield();
+        yield();
     }
 
     lock m as mut value {
@@ -180,7 +180,7 @@ async fn main() {
     println(after < peak);
 
     stop.store(true);
-    await reader;
+    reader.join();
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -206,21 +206,21 @@ fn wait_until_acquire(started: AtomicBool, proceed: Channel<i64>) {
     proceed.recv();
 }
 
-async fn holder(m: Mutex<i64>, holding: AtomicBool, release: AtomicBool) {
+fn holder(m: Mutex<i64>, holding: AtomicBool, release: AtomicBool) {
     lock m as value {
         holding.store(true);
         while !release.load() { }
     }
 }
 
-async fn contender(m: Mutex<i64>, started: AtomicBool, proceed: Channel<i64>) {
+fn contender(m: Mutex<i64>, started: AtomicBool, proceed: Channel<i64>) {
     wait_until_acquire(started, proceed);
     lock m as value {
         println("unexpected acquisition");
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let holding = AtomicBool::new(false);
     let release = AtomicBool::new(false);
@@ -229,22 +229,22 @@ async fn main() {
 
     let owner = spawn holder(m, holding, release);
     while !holding.load() {
-        await yield();
+        yield();
     }
     let stopped = spawn contender(m, started, proceed);
     while !started.load() {
-        await yield();
+        yield();
     }
 
     stopped.cancel();
     proceed.send(1);
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(_) => println("unexpected completion"),
         Err(Cancelled) => println("cancelled"),
     }
 
     release.store(true);
-    await owner;
+    owner.join();
     println("done");
 }
 "#,
@@ -271,7 +271,7 @@ fn receive(ch: Channel<i64>) -> i64 {
     return ch.recv();
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     lock m as value {
@@ -302,7 +302,7 @@ interface Receiver extends Send {
 
 class Impl implements Receiver {}
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let receiver: Receiver = new Impl();
@@ -331,7 +331,7 @@ interface Receiver extends Send {
 
 class Impl implements Receiver {}
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let receiver = new Impl();
@@ -377,7 +377,7 @@ pub class Impl implements Receiver {
                 r#"
 import receiver;
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let target: receiver::Receiver = new receiver::Impl(ch);
@@ -418,7 +418,7 @@ class Impl implements Receiver {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let receiver: Receiver = new Impl();
@@ -450,7 +450,7 @@ class Derived extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new Derived();
@@ -491,7 +491,7 @@ class Loud extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let quiet = new Quiet();
@@ -534,7 +534,7 @@ class Three extends Base {
     }
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     let base: Base = new One();
@@ -559,11 +559,11 @@ async fn main() {
 fn lock_lower_44_eager_async_call_does_not_transmit_the_wait() {
     let (out, ok) = compile_and_run(
         r#"
-async fn waiter(ch: Channel<i64>) -> i64 {
+fn waiter(ch: Channel<i64>) -> i64 {
     return ch.recv();
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     ch.send(4);
@@ -587,15 +587,15 @@ async fn main() {
 fn lock_lower_45_awaiting_inside_the_section_is_still_rejected() {
     assert_compile_error_contains(
         r#"
-async fn waiter(ch: Channel<i64>) -> i64 {
+fn waiter(ch: Channel<i64>) -> i64 {
     return ch.recv();
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     lock m as mut value {
-        value = await waiter(ch);
+        value = waiter(ch);
     }
 }
 "#,
@@ -610,7 +610,7 @@ async fn main() {
 fn lock_lower_46_a_sync_waiting_helper_still_taints_through_a_masked_sibling() {
     assert_compile_error_contains(
         r#"
-async fn spawned(ch: Channel<i64>) -> i64 {
+fn spawned(ch: Channel<i64>) -> i64 {
     return ch.recv();
 }
 
@@ -623,7 +623,7 @@ fn mixed(ch: Channel<i64>) -> i64 {
     return blocking(ch);
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     lock m as mut value {
@@ -673,7 +673,7 @@ fn odd(n: i64) -> bool {
     return even(n - 1);
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     lock m as mut value {
         if even(6) {
@@ -712,7 +712,7 @@ fn odd(n: i64, ch: Channel<i64>) -> bool {
     return even(n - 1, ch);
 }
 
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch: Channel<i64> = Channel::new();
     lock m as mut value {
@@ -741,7 +741,7 @@ fn fib(n: i64) -> i64 {
     return fib(n - 1) + fib(n - 2);
 }
 
-async fn main() {
+fn main() {
     println(fib(10));
 }
 "#,
@@ -773,7 +773,7 @@ fn drive(n: i64) -> i64 {
     return total;
 }
 
-async fn main() {
+fn main() {
     println(drive(3));
 }
 "#,
@@ -811,7 +811,7 @@ fn rwlock_lower_03_sixteen_workers_keep_exclusive_writes_exact() {
 #[test]
 fn rwlock_lower_04_reference_commit_survives_gc_stress() {
     let source = r#"
-async fn main() {
+fn main() {
     let r = RwLock::new("");
     lock write r as mut value { value = "wil" + "low"; }
     gc_collect();
@@ -827,16 +827,16 @@ async fn main() {
 fn rwlock_lower_05_early_return_releases_reader_and_writer() {
     let (out, ok) = compile_and_run(
         r#"
-async fn set(r: RwLock<i64>) -> i64 {
+fn set(r: RwLock<i64>) -> i64 {
     lock write r as mut value { value = 9; return value; }
 }
-async fn get(r: RwLock<i64>) -> i64 {
+fn get(r: RwLock<i64>) -> i64 {
     lock read r as value { return value; }
 }
-async fn main() {
+fn main() {
     let r = RwLock::new(1);
-    println(await set(r));
-    println(await get(r));
+    println(set(r));
+    println(get(r));
 }
 "#,
     );
@@ -847,7 +847,7 @@ async fn main() {
 #[test]
 fn rwlock_lower_06_read_binding_is_immutable() {
     assert_compile_error_contains(
-        "async fn main() { let r = RwLock::new(0); lock read r as value { value = 1; } }",
+        "fn main() { let r = RwLock::new(0); lock read r as value { value = 1; } }",
         &["error[E0301]", "immutable"],
     );
 }
@@ -856,7 +856,7 @@ fn rwlock_lower_06_read_binding_is_immutable() {
 fn rwlock_lower_07_accessors_are_replaced_atomically() {
     for method in ["read()", "write(1)"] {
         assert_compile_error_contains(
-            &format!("async fn main() {{ let r = RwLock::new(0); r.{method}; }}"),
+            &format!("fn main() {{ let r = RwLock::new(0); r.{method}; }}"),
             &["lock read", "lock write", "BlockingRwCell<T>"],
         );
     }
@@ -875,13 +875,13 @@ fn rwlock_lower_08_blocking_compatibility_type_is_explicit() {
 fn rwlock_lower_09_multiple_reader_tasks_complete() {
     let (out, ok) = compile_and_run_with_env(
         r#"
-async fn read(r: RwLock<i64>) -> i64 {
+fn read(r: RwLock<i64>) -> i64 {
     lock read r as value { return value; }
 }
-async fn main() {
+fn main() {
     let r = RwLock::new(7);
     let a = spawn read(r); let b = spawn read(r); let c = spawn read(r); let d = spawn read(r);
-    println(await a + await b + await c + await d);
+    println(a.join() + b.join() + c.join() + d.join());
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -894,24 +894,24 @@ async fn main() {
 fn rwlock_lower_10_one_worker_progresses_unrelated_task_while_waiter_is_parked() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn hold(r: RwLock<i64>, entered: AtomicI64, progressed: AtomicI64) {
+fn hold(r: RwLock<i64>, entered: AtomicI64, progressed: AtomicI64) {
     lock write r as mut value {
         entered.store(1);
         while progressed.load() == 0 {}
         value = 9;
     }
 }
-async fn wait_for_read(r: RwLock<i64>, entered: AtomicI64, ready: Channel<i64>) -> i64 {
-    while entered.load() == 0 { await yield(); }
+fn wait_for_read(r: RwLock<i64>, entered: AtomicI64, ready: Channel<i64>) -> i64 {
+    while entered.load() == 0 { yield(); }
     ready.send(test_current_task());
     lock read r as value { return value; }
 }
-async fn unrelated(ready: Channel<i64>, progressed: AtomicI64) {
+fn unrelated(ready: Channel<i64>, progressed: AtomicI64) {
     let waiter = ready.recv();
-    while !test_task_parked(waiter) { await yield(); }
+    while !test_task_parked(waiter) { yield(); }
     progressed.store(1);
 }
-async fn main() {
+fn main() {
     let r = RwLock::new(0);
     let entered = AtomicI64::new(0);
     let progressed = AtomicI64::new(0);
@@ -919,10 +919,10 @@ async fn main() {
     let owner = spawn hold(r, entered, progressed);
     let waiter = spawn wait_for_read(r, entered, ready);
     let bystander = spawn unrelated(ready, progressed);
-    await owner;
-    await bystander;
+    owner.join();
+    bystander.join();
     println(progressed.load());
-    println(await waiter);
+    println(waiter.join());
 }
 "#,
         &[("WILLOW_WORKERS", "1"), ("WILLOW_TASK_BUDGET", "1")],
@@ -936,7 +936,7 @@ fn lock_gc_handle_01_mutex_constructor_roots_reference_argument() {
     let (out, ok) = compile_and_run_with_env(
         r#"
 class Node { pub value: i64; }
-async fn main() {
+fn main() {
     let m = Mutex::new(new Node(7));
     gc_collect();
     lock m as node { println(node.value); }
@@ -953,7 +953,7 @@ fn lock_gc_handle_02_rwlock_constructor_and_trace_update_reference() {
     let (out, ok) = compile_and_run_with_env(
         r#"
 class Node { pub value: i64; }
-async fn main() {
+fn main() {
     let r = RwLock::new(new Node(8));
     gc_collect();
     lock read r as node { println(node.value); }
@@ -972,7 +972,7 @@ fn lock_gc_handle_03_mutex_constructor_remembers_young_value_through_holder() {
 class Payload { pub tag: i64; }
 class Holder { pub lock: Mutex<Payload>; }
 
-async fn main() {
+fn main() {
     // Runtime lock handles are old-generation objects. Keep this handle reachable
     // only through another object so a direct stack root cannot mask a missing
     // old-to-young remembered-set edge for its initial protected value.
@@ -1001,7 +1001,7 @@ fn lock_gc_handle_04_rwlock_constructor_remembers_young_value_through_holder() {
 class Payload { pub tag: i64; }
 class Holder { pub lock: RwLock<Payload>; }
 
-async fn main() {
+fn main() {
     // Deliberately do not enable WILLOW_GC_STRESS=alloc: stress allocation sends
     // the payload directly to old generation and makes this edge vacuous.
     let holder = new Holder(RwLock::new(new Payload(7654321)));
@@ -1027,27 +1027,27 @@ fn lock_gc_handle_05_waiting_and_owned_frames_root_rwlock_during_collection() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
 class Node { pub value: i64; }
-async fn hold(r: RwLock<Node>, started: AtomicI64, collected: AtomicBool) {
+fn hold(r: RwLock<Node>, started: AtomicI64, collected: AtomicBool) {
     lock write r as mut node {
         started.store(1);
         while !collected.load() {}
         node = new Node(node.value + 1);
     }
 }
-async fn wait_read(r: RwLock<Node>, started: AtomicI64, ready: Channel<i64>) -> i64 {
+fn wait_read(r: RwLock<Node>, started: AtomicI64, ready: Channel<i64>) -> i64 {
     // Spawn order does not guarantee acquisition order. Wait until the writer
     // owns the lock so this read must observe its update after release.
-    while started.load() == 0 { await yield(); }
+    while started.load() == 0 { yield(); }
     ready.send(test_current_task());
     lock read r as node { return node.value; }
 }
-async fn collect_when_held(ready: Channel<i64>, collected: AtomicBool) {
+fn collect_when_held(ready: Channel<i64>, collected: AtomicBool) {
     let waiter = ready.recv();
-    while !test_task_parked(waiter) { await yield(); }
+    while !test_task_parked(waiter) { yield(); }
     gc_collect();
     collected.store(true);
 }
-async fn main() {
+fn main() {
     let r = RwLock::new(new Node(10));
     let started = AtomicI64::new(0);
     let ready = Channel<i64>::new();
@@ -1055,9 +1055,9 @@ async fn main() {
     let owner = spawn hold(r, started, collected);
     let waiter = spawn wait_read(r, started, ready);
     let collector = spawn collect_when_held(ready, collected);
-    await owner;
-    await collector;
-    println(await waiter);
+    owner.join();
+    collector.join();
+    println(waiter.join());
 }
 "#,
         &[
@@ -1074,14 +1074,14 @@ async fn main() {
 #[test]
 fn async_reference_escape_reports_e1708() {
     let (ok, diagnostics) = compile_with_compiler_env(
-        "async fn read(x: &i64) -> i64 { return x; } async fn main() { let x = 1; let _task = spawn read(&x); }",
+        "fn read(x: &i64) -> i64 { return x; } fn main() { let x = 1; let _task = spawn read(&x); }",
         &[],
     );
-    assert!(!ok, "escaping async borrow unexpectedly compiled");
+    assert!(!ok, "escaping task borrow unexpectedly compiled");
     assert!(!diagnostics.contains("error[E1707]"), "{diagnostics}");
     assert!(diagnostics.contains("error[E1708]"), "{diagnostics}");
     assert!(
-        diagnostics.contains("async reference borrow escapes its discharge block"),
+        diagnostics.contains("task reference borrow escapes its discharge block"),
         "{diagnostics}"
     );
 }
@@ -1092,11 +1092,11 @@ fn imported_synchronous_reference_call_returns_independent_task() {
         &[
             (
                 "factory.wi",
-                "async fn other() -> i64 { return 42; } pub fn make(x: &i64) -> Task<i64> { return spawn other(); }",
+                "fn other() -> i64 { return 42; } pub fn make(x: &i64) -> Task<i64> { return spawn other(); }",
             ),
             (
                 "main.wi",
-                "import factory; fn consume(task: Task<i64>) -> Task<i64> { return task; } async fn main() { let x = 1; let task = factory::make(&x); println(await consume(task)); }",
+                "import factory; fn consume(task: Task<i64>) -> Task<i64> { return task; } fn main() { let x = 1; let task = factory::make(&x); println(consume(task).join()); }",
             ),
         ],
         "main.wi",
@@ -1110,10 +1110,7 @@ fn imported_asynchronous_reference_call_still_rejects_escape() {
     let project = TestProject::new(
         "imported_async_reference_escape",
         &[
-            (
-                "factory.wi",
-                "pub async fn make(x: &i64) -> i64 { return x; }",
-            ),
+            ("factory.wi", "pub fn make(x: &i64) -> i64 { return x; }"),
             (
                 "main.wi",
                 "import factory; fn consume(task: Task<i64>) {} fn main() { let x = 1; let task = spawn factory::make(&x); consume(task); }",
@@ -1150,16 +1147,16 @@ fn lock_imported_callable_effects() {
         ),
         (
             "free async",
-            "pub async fn run(ch: Channel<i64>) { ch.recv(); }",
+            "pub fn run(ch: Channel<i64>) { ch.recv(); }",
             "import worker;",
             "let task = spawn worker::run(ch);",
             false,
         ),
         (
             "async awaited",
-            "pub async fn run(ch: Channel<i64>) { ch.recv(); }",
+            "pub fn run(ch: Channel<i64>) { ch.recv(); }",
             "import worker;",
-            "await worker::run(ch);",
+            "worker::run(ch);",
             true,
         ),
         (
@@ -1178,7 +1175,7 @@ fn lock_imported_callable_effects() {
         ),
         (
             "item async",
-            "pub async fn run(ch: Channel<i64>) { ch.recv(); }",
+            "pub fn run(ch: Channel<i64>) { ch.recv(); }",
             "import worker::run;",
             "let task = spawn run(ch);",
             false,
@@ -1206,7 +1203,7 @@ fn lock_imported_callable_effects() {
         ),
         (
             "method async",
-            "pub class Runner { pub async fn run(self, ch: Channel<i64>) { ch.recv(); } }",
+            "pub class Runner { pub fn run(self, ch: Channel<i64>) { ch.recv(); } }",
             "import worker;",
             "let runner = new worker::Runner(); let task = spawn runner.run(ch);",
             false,
@@ -1220,7 +1217,7 @@ fn lock_imported_callable_effects() {
         ),
         (
             "sync spawn",
-            "async fn wait(ch: Channel<i64>) { ch.recv(); } pub fn run(ch: Channel<i64>) { let _task = spawn wait(ch); }",
+            "fn wait(ch: Channel<i64>) { ch.recv(); } pub fn run(ch: Channel<i64>) { let _task = spawn wait(ch); }",
             "import worker;",
             "worker::run(ch);",
             false,
@@ -1234,7 +1231,7 @@ fn lock_imported_callable_effects() {
         ),
         (
             "local spawn wrapper",
-            "pub async fn run(ch: Channel<i64>) { ch.recv(); }",
+            "pub fn run(ch: Channel<i64>) { ch.recv(); }",
             "import worker; fn wrapper(ch: Channel<i64>) { let task = spawn worker::run(ch); }",
             "wrapper(ch);",
             false,
@@ -1324,7 +1321,7 @@ fn lock_imported_callable_effects() {
             _ => ("Mutex", "lock"),
         };
         let main = format!(
-            "{imports} async fn main() {{ let m = {mutex}::new(0); let ch: Channel<i64> = Channel::new(); {lock} m as value {{ {call} }} }}"
+            "{imports} fn main() {{ let m = {mutex}::new(0); let ch: Channel<i64> = Channel::new(); {lock} m as value {{ {call} }} }}"
         );
         let project = TestProject::new(
             "lock_imported_effect",
@@ -1364,7 +1361,7 @@ fn lock_imported_default_from_third_module() {
             ),
             (
                 "main.wi",
-                "import impls; async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let runner = new impls::Runner(); lock m as value { runner.run(ch); } }",
+                "import impls; fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let runner = new impls::Runner(); lock m as value { runner.run(ch); } }",
             ),
         ],
     );
@@ -1404,7 +1401,7 @@ fn lock_project_local_method_identity() {
             ),
             (
                 "src/main.wi",
-                "import sheet::Sheet; async fn main() { let doc = Mutex::new(new Sheet(0)); lock doc as s { println(s.set(1)); } }",
+                "import sheet::Sheet; fn main() { let doc = Mutex::new(new Sheet(0)); lock doc as s { println(s.set(1)); } }",
             ),
         ],
     );
@@ -1501,7 +1498,7 @@ fn lock_project_method_evidence_matrix() {
                 "let c = new provider::C(ch);"
             };
             let main = format!(
-                "import provider; async fn main() {{ let ch: Channel<i64> = Channel::new(); {receiver} let m = Mutex::new(0); lock m as n {{ println(c.run()); }} }}"
+                "import provider; fn main() {{ let ch: Channel<i64> = Channel::new(); {receiver} let m = Mutex::new(0); lock m as n {{ println(c.run()); }} }}"
             );
             let project = TestProject::new(
                 "lock_project_evidence",
@@ -1562,7 +1559,7 @@ fn lock_project_inherited_interface_evidence() {
             ("import provider::Child as Selected;", "Selected"),
         ] {
             let main = format!(
-                "{import} async fn main() {{ let ch: Channel<i64> = Channel::new(); let c = new {receiver}(ch); let m = Mutex::new(0); lock m as n {{ println(c.run()); }} }}"
+                "{import} fn main() {{ let ch: Channel<i64> = Channel::new(); let c = new {receiver}(ch); let m = Mutex::new(0); lock m as n {{ println(c.run()); }} }}"
             );
             let project = TestProject::new(
                 "lock_project_inherited",
@@ -1621,7 +1618,7 @@ fn lock_project_super_constructor_evidence() {
                 ("src/provider.wi", &provider),
                 (
                     "src/main.wi",
-                    "import provider; async fn main() { let ch: Channel<i64> = Channel::new(); let m = Mutex::new(0); lock m as n { println(provider::build(ch)); } }",
+                    "import provider; fn main() { let ch: Channel<i64> = Channel::new(); let m = Mutex::new(0); lock m as n { println(provider::build(ch)); } }",
                 ),
             ],
         );

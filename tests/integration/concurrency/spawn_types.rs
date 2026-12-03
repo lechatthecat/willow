@@ -7,13 +7,13 @@ use super::*;
 fn test_spawn_void_function_await_completes() {
     let (out, ok) = compile_and_run(
         r#"
-async fn say() {
+fn say() {
     println("hi");
 }
 
-async fn main() {
+fn main() {
     let h = spawn say();
-    await h;
+    h.join();
     println("done");
 }
 "#,
@@ -27,15 +27,15 @@ async fn main() {
 fn test_spawn_bool_return_await_value() {
     let (out, ok) = compile_and_run(
         r#"
-async fn is_even(x: i64) -> bool {
+fn is_even(x: i64) -> bool {
     return x % 2 == 0;
 }
 
-async fn main() {
+fn main() {
     let h1 = spawn is_even(4);
     let h2 = spawn is_even(7);
-    println(await h1);
-    println(await h2);
+    println(h1.join());
+    println(h2.join());
 }
 "#,
     );
@@ -48,13 +48,13 @@ async fn main() {
 fn test_spawn_f64_return_await_value() {
     let (out, ok) = compile_and_run(
         r#"
-async fn half(x: f64) -> f64 {
+fn half(x: f64) -> f64 {
     return x / 2.0;
 }
 
-async fn main() {
+fn main() {
     let h = spawn half(10.0);
-    let r = await h;
+    let r = h.join();
     println(r);
 }
 "#,
@@ -68,13 +68,13 @@ async fn main() {
 fn test_spawn_three_argument_function() {
     let (out, ok) = compile_and_run(
         r#"
-async fn sum3(a: i64, b: i64, c: i64) -> i64 {
+fn sum3(a: i64, b: i64, c: i64) -> i64 {
     return a + b + c;
 }
 
-async fn main() {
+fn main() {
     let h = spawn sum3(10, 20, 30);
-    println(await h);
+    println(h.join());
 }
 "#,
     );
@@ -87,14 +87,14 @@ async fn main() {
 fn test_spawn_await_result_used_in_expression() {
     let (out, ok) = compile_and_run(
         r#"
-async fn square(x: i64) -> i64 {
+fn square(x: i64) -> i64 {
     return x * x;
 }
 
-async fn main() {
+fn main() {
     let a = spawn square(3);
     let b = spawn square(4);
-    println(await a + await b);
+    println(a.join() + b.join());
 }
 "#,
     );
@@ -107,15 +107,15 @@ async fn main() {
 fn test_spawn_same_function_twice_produces_independent_results() {
     let (out, ok) = compile_and_run(
         r#"
-async fn double(x: i64) -> i64 {
+fn double(x: i64) -> i64 {
     return x * 2;
 }
 
-async fn main() {
+fn main() {
     let h1 = spawn double(5);
     let h2 = spawn double(6);
-    println(await h1);
-    println(await h2);
+    println(h1.join());
+    println(h2.join());
 }
 "#,
     );
@@ -131,10 +131,10 @@ fn test_spawn_in_release_mode_produces_correct_output() {
     let bin_path = temp_path(format!("willow_spawn_rel_{}", id));
 
     let source = r#"
-async fn square(x: i64) -> i64 { return x * x; }
-async fn main() {
+fn square(x: i64) -> i64 { return x * x; }
+fn main() {
     let h = spawn square(7);
-    println(await h);
+    println(h.join());
 }
 "#;
     std::fs::write(&src_path, source).unwrap();
@@ -168,18 +168,14 @@ async fn main() {
 
 /// Awaiting a non-awaitable type (e.g. i64) in value position must be an error.
 #[test]
-fn test_await_of_non_awaitable_in_value_position_reports_e0803() {
+fn test_await_of_non_awaitable_in_value_position_reports_unknown_method() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let x: i64 = 42;
-    println(await x);
+    println(x.join());
 }
 "#,
-        &[
-            "error[E0803]",
-            "cannot await value of type `i64`",
-            "await only `Task<T>` values",
-        ],
+        &["error[E0201]", "no method `join` on type `i64`"],
     );
 }

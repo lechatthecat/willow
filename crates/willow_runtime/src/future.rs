@@ -356,7 +356,10 @@ impl WillowFutureVoid {
                         .as_millis()
                         .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0));
                     crate::scheduler::willow_sched_sleep(millis.min(i64::MAX as u128) as i64);
-                    crate::native_stack::suspend_with_result(crate::task::RUNTIME_POLL_PENDING);
+                    // Timer waits obey the same cleanup boundary as channel,
+                    // join and select waits. Native safepoint preemption uses
+                    // its separate stack-suspension path.
+                    crate::scheduler::park(crate::task::RUNTIME_POLL_PENDING);
                 }
                 return true;
             }

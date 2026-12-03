@@ -39,7 +39,7 @@ struct Model {
     // An uncalled waiting lambda value, placed in module zero. It participates
     // in the same arity candidate pool as named values, even when unused.
     lambda: Option<usize>,
-    async_virtual: bool,
+    spawn_virtual: bool,
 }
 
 impl Model {
@@ -50,7 +50,7 @@ impl Model {
             arity: vec![1; n],
             modules: vec![0; n],
             lambda: None,
-            async_virtual: false,
+            spawn_virtual: false,
         }
     }
 
@@ -68,7 +68,7 @@ impl Model {
                 work += 1;
                 match edge.kind {
                     Kind::Indirect => expanded[from].push(edge.to),
-                    Kind::Virtual if self.async_virtual => {}
+                    Kind::Virtual if self.spawn_virtual => {}
                     Kind::Direct | Kind::Virtual | Kind::Interface | Kind::Imported => {
                         expanded[from].push(edge.to);
                     }
@@ -115,8 +115,8 @@ impl Model {
         let args = self.args(to);
         match edge.kind {
             Kind::Direct | Kind::Imported => writeln!(source, "{prefix}f{to}({args});"),
-            // An async override starts a task the caller never waits for.
-            Kind::Virtual if self.async_virtual => writeln!(
+            // Explicit spawn starts an override task the caller never waits for.
+            Kind::Virtual if self.spawn_virtual => writeln!(
                 source,
                 "let o{serial}: {prefix}B{to} = new {prefix}D{to}(); let _ = spawn o{serial}.run({args});"
             ),
@@ -184,10 +184,9 @@ impl Model {
             }
             source.push_str("}\n");
             if virtuals[i] {
-                let async_ = if self.async_virtual { "async " } else { "" };
                 writeln!(source,
-                    "pub open class B{i} {{ pub open {async_}fn run(self, {params}) {{}} }}\n\
-                     pub class D{i} extends B{i} {{ pub override {async_}fn run(self, {params}) {{ f{i}({args}); }} }}").unwrap();
+                    "pub open class B{i} {{ pub open fn run(self, {params}) {{}} }}\n\
+                     pub class D{i} extends B{i} {{ pub override fn run(self, {params}) {{ f{i}({args}); }} }}").unwrap();
             }
             if interfaces[i] {
                 writeln!(source,
@@ -208,7 +207,7 @@ impl Model {
         } else {
             ("", "")
         };
-        writeln!(sources[0], "async fn main() {{ let ch = Channel<i64>::new(); let m = Mutex::new(0); {open} f0({}); {close} }}", self.args(0)).unwrap();
+        writeln!(sources[0], "fn main() {{ let ch = Channel<i64>::new(); let m = Mutex::new(0); {open} f0({}); {close} }}", self.args(0)).unwrap();
         sources
     }
 
@@ -324,14 +323,13 @@ fn core_model_effects_source_masks_and_arity() {
     let mut cases = 0;
     for kind in LOCAL_KINDS {
         for waiting in [false, true] {
-            for asynchronous in [false, true] {
+            for spawned in [false, true] {
                 let mut model = Model::empty(2);
                 model.edges[0].push(Edge { kind, to: 1 });
                 model.waits[1] = waiting;
-                model.async_virtual = asynchronous;
-                let label =
-                    format!("mask kind={kind:?} waiting={waiting} async_virtual={asynchronous}");
-                let expected = waiting && !(kind == Kind::Virtual && asynchronous);
+                model.spawn_virtual = spawned;
+                let label = format!("mask kind={kind:?} waiting={waiting} spawn_virtual={spawned}");
+                let expected = waiting && !(kind == Kind::Virtual && spawned);
                 assert_eq!(model.compare(&label, true), expected);
                 assert!(!model.compare(&label, false));
                 cases += 1;

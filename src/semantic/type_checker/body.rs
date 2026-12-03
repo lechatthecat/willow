@@ -21,6 +21,10 @@ pub(super) type DeclaredTypeParams = indexmap::IndexSet<String, crate::counted_h
 /// Immutable declarations and unit orchestration are deliberately absent.
 pub(super) struct BodyState {
     pub(super) native_captures: HashMap<ExprId, Vec<String>>,
+    /// Direct child capture inputs for the enclosing ownership walk. Child
+    /// output tables stay in their own artifacts; no descendant tables are
+    /// copied into ancestors. This projection is discarded with the root body.
+    pub(super) ownership_captures: HashMap<ExprId, Vec<(String, Type)>>,
     /// One causal witness per expression/binding, shared across alias chains.
     /// Diagnostic-only: callable kinds remain the authority for sharing.
     pub(super) callable_causes: HashMap<Span, std::rc::Rc<Label>>,
@@ -41,17 +45,8 @@ pub(super) struct BodyState {
     /// The outer function/method body is depth 1. Reset for lambdas so recovery
     /// capability cannot cross a function boundary.
     pub(crate) lexical_block_depth: u32,
-    /// Types carried by the current callable's async locals and suspension
-    /// temporaries. Each occurrence has its own slot, independent of source
-    /// spans; callable checking drains its slots after checking Send.
-    pub(super) async_local_types: Vec<Type>,
     /// Capture arguments awaiting the body-local exclusive-loan proof.
     pub(super) task_loan_args: HashSet<ExprId>,
-    /// Arguments a direct await passes to a parameter the callee may not let
-    /// escape (the task-loan payload types). The callee runs inside this
-    /// task and its body is checked not to retain them, so after the await
-    /// they are ordinary uses rather than escapes.
-    pub(super) direct_await_args: HashSet<ExprId>,
     /// Calls to `@sending` functions: their results are fresh owned values.
     pub(super) sending_results: HashSet<ExprId>,
     /// Arguments bound to `@sending` parameters: each call transfers them.
@@ -61,9 +56,6 @@ pub(super) struct BodyState {
     pub(super) sending_body: Option<(BodyId, bool, Vec<String>)>,
     /// Coverage facts reused by source retention, scoped to the current body.
     pub(super) exhaustive_matches: std::collections::HashSet<ExprId>,
-    /// Source/synthetic bindings keyed by frame slot for task-mobility labels.
-    /// Drained with the callable slots.
-    pub(super) async_local_bindings: HashMap<usize, (String, Span, super::async_retention::Key)>,
     /// The type parameters of the generic declaration whose written types are
     /// being normalized or validated (`T` inside `enum Wrap<T>` or `interface Conv<T>`).
     /// A bare `T` there names a parameter, not a missing type, so
@@ -71,7 +63,7 @@ pub(super) struct BodyState {
     /// list and reports the name as unknown.
     pub(super) declared_type_params: DeclaredTypeParams,
     /// Unannotated map constructors and uses awaiting their first insertion.
-    pub(super) inferred_maps: HashMap<Span, (Vec<ExprId>, Option<usize>)>,
+    pub(super) inferred_maps: HashMap<Span, Vec<ExprId>>,
     /// Every use recorded in `inferred_maps`, for the lambda boundary: a use
     /// typed before its map is resolved holds a placeholder.
     pub(super) pending_map_uses: HashSet<ExprId>,
@@ -94,32 +86,15 @@ pub(super) struct BodyState {
     /// While an interface default body is checked once for every receiver: the interface type
     /// its opaque `Self` converts to.
     pub(super) self_interface: Option<Type>,
-    /// Whether the body being checked is an `async fn` (or async method), i.e.
-    /// whether it has a task frame to suspend into. Cleared inside a lambda
-    /// body: a lambda has no `async` form and the backend lifts it into a plain
-    /// private function, so `await` written there is E0801 however the
-    /// enclosing function was declared.
-    pub(super) current_async_context: bool,
-    /// The operand of the `await` being checked. An async call written
-    /// directly there (`await f(x)`) needs no `spawn`.
-    pub(super) awaited_operand: Option<ExprId>,
-    /// The receiver of the method call being checked. A `spawn` fix for an
-    /// async call there needs parentheses, so none is offered.
-    pub(super) receiver_operand: Option<ExprId>,
-    /// The operand of a `select` task case. The cases race, so the operand
-    /// must be a task started with `spawn`; a direct call there is E0814 with
-    /// a select-specific explanation.
-    pub(super) select_join_operand: Option<ExprId>,
-    /// Calls whose callee resolved to an async function and whose own type
-    /// is not recorded yet. Recording the call consumes its entry to check
-    /// the task-start site; a set because argument calls resolve in between.
-    pub(super) async_calls: HashSet<ExprId>,
-    /// Spawned calls that already have an error (not async, or unresolved);
-    /// W0803 stays quiet for them. Empty, and unallocated, in valid code.
-    pub(super) rejected_spawns: HashSet<ExprId>,
     /// Calls written with `spawn`: only their arguments cross a task
     /// boundary. Unallocated in a body without `spawn`.
     pub(super) spawned_calls: HashSet<ExprId>,
+    /// Spawn arguments already checked against a resolved parameter contract.
+    /// The common expression tail checks all remaining specialized call paths.
+    pub(super) checked_spawn_captures: HashSet<ExprId>,
+    /// The statically resolved targets of each call in this body, for the
+    /// ownership walk's argument-retention facts. Empty when unknown.
+    pub(super) call_targets: HashMap<ExprId, Vec<FunctionId>>,
     /// Set while checking a `static fn` body — `self` is unavailable there
     /// (static member support §9.2 → E0831).
     pub(super) in_static_method: bool,
@@ -150,15 +125,13 @@ impl Default for BodyState {
             loop_depth: 0,
             lock_depth: 0,
             lexical_block_depth: 0,
-            async_local_types: Vec::new(),
             task_loan_args: HashSet::new(),
-            direct_await_args: HashSet::new(),
             native_captures: HashMap::new(),
+            ownership_captures: HashMap::new(),
             sending_results: HashSet::new(),
             sending_args: HashSet::new(),
             sending_body: None,
             exhaustive_matches: std::collections::HashSet::new(),
-            async_local_bindings: HashMap::new(),
             declared_type_params: Default::default(),
             inferred_maps: HashMap::new(),
             pending_map_uses: HashSet::new(),
@@ -169,13 +142,9 @@ impl Default for BodyState {
             lambda_holes_deferred: false,
             current_class: None,
             self_interface: None,
-            current_async_context: false,
-            awaited_operand: None,
-            receiver_operand: None,
-            select_join_operand: None,
-            async_calls: HashSet::new(),
-            rejected_spawns: HashSet::new(),
             spawned_calls: HashSet::new(),
+            checked_spawn_captures: HashSet::new(),
+            call_targets: HashMap::new(),
             in_static_method: false,
             in_static_initializer: false,
             in_constructor: false,
@@ -231,6 +200,7 @@ pub(super) struct BodyOutputs {
     analysis_calls: HashMap<ExprId, Option<FunctionId>>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
+    loan_retention: HashMap<FunctionId, crate::compiler_db::effects::LoanRetention>,
     lock_direct: HashMap<FunctionId, DirectLockEffects>,
     lock_direct_sites: Vec<LockEffectCause>,
     lock_sites: Vec<LockEffectCallsite>,
@@ -266,6 +236,8 @@ pub(crate) struct TypedBody {
     analysis_calls: HashMap<ExprId, Option<FunctionId>>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
+    #[serde(with = "crate::compiler_db::map_entries")]
+    loan_retention: HashMap<FunctionId, crate::compiler_db::effects::LoanRetention>,
     #[serde(with = "crate::compiler_db::map_entries")]
     lock_direct: HashMap<FunctionId, DirectLockEffects>,
     lock_direct_sites: Vec<LockEffectCause>,
@@ -308,6 +280,7 @@ impl TypedBody {
             analysis_calls: outputs.analysis_calls,
             analysis_symbols: outputs.analysis_symbols,
             task_method_calls: outputs.task_method_calls,
+            loan_retention: outputs.loan_retention,
             lock_direct: outputs.lock_direct,
             lock_direct_sites: outputs.lock_direct_sites,
             lock_sites: outputs.lock_sites,
@@ -522,21 +495,13 @@ impl TypeChecker {
     ) -> anyhow::Result<()> {
         self.unsafe_static_accesses
             .extend(body.unsafe_static_accesses);
+        self.loan_retention.extend(body.loan_retention);
         for (caller, reads) in body.static_reads {
             self.static_reads.entry(caller).or_default().extend(reads);
         }
         for (caller, sites) in body.resolved_calls {
             let current = self.resolved_calls.entry(caller).or_default();
-            current.unknown_span = current.unknown_span.or(sites.unknown_span);
-            current.indirect_spans.extend(sites.indirect_spans);
-            current.call_spans.extend(sites.call_spans);
-            current.targets.extend(sites.targets);
-            current.virtual_spans.extend(sites.virtual_spans);
-            current.virtual_calls.extend(sites.virtual_calls);
-            current
-                .unsupported_initialization
-                .extend(sites.unsupported_initialization);
-            current.has_unknown |= sites.has_unknown;
+            current.merge(sites);
         }
         self.expr_types.extend(body.expr_types);
         self.analysis_calls.extend(body.analysis_calls);
@@ -636,6 +601,7 @@ impl TypeChecker {
         swap(&mut self.analysis_calls, &mut outputs.analysis_calls);
         swap(&mut self.analysis_symbols, &mut outputs.analysis_symbols);
         swap(&mut self.task_method_calls, &mut outputs.task_method_calls);
+        swap(&mut self.loan_retention, &mut outputs.loan_retention);
         swap(&mut self.effect_inputs.direct, &mut outputs.lock_direct);
         swap(
             &mut self.effect_inputs.direct_sites,
@@ -745,6 +711,15 @@ impl TypeChecker {
         };
         if let Some(ty) = lambda_ty {
             self.expr_types.insert(l.id, ty);
+        }
+        if let Some(captures) = child.lambda_captures.get(&l.id) {
+            self.local.ownership_captures.insert(
+                l.id,
+                captures
+                    .iter()
+                    .map(|capture| (capture.name.clone(), capture.ty.clone()))
+                    .collect(),
+            );
         }
         self.lambdas.nested_errors += child.diagnostics.len() + child.nested_errors;
         self.lambdas.splices.push(LambdaSplice {
@@ -1051,8 +1026,8 @@ mod tests {
                 let choice: Choice = Yes(add(1));
                 return match choice { Yes(value) => value, No => 0 };
             }
-            async fn read(value: &i64) -> i64 { return value; }
-            async fn main() { let n = infer(); println(await read(&n)); }
+            fn read(value: &i64) -> i64 { return value; }
+            fn main() { let n = infer(); println(read(&n)); }
         "#,
         );
         assert!(checker.errors.is_empty(), "{:?}", checker.errors);
@@ -1070,9 +1045,56 @@ mod tests {
     }
 
     #[test]
+    fn typed_body_ownership_observes_direct_child_captures() {
+        for depth in [1, 8, 32] {
+            let mut body = String::from("println(a[0]);");
+            for _ in 0..depth {
+                body = format!("let saved = || {{ {body} }};");
+            }
+            let mut program = parse(&format!(
+                "import std::collections::Array; fn retain(a: Array<i64>) {{ {body} }} fn main() {{ let a = [1]; retain(a); let m = Mutex::new(a); }}"
+            ));
+            let queries = queries(&mut program);
+            let mut standalone = TypeChecker::new();
+            standalone.set_enforce_send_sync(true);
+            standalone.check_program(&program);
+            assert!(
+                standalone
+                    .errors
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == ErrorCode::E2408),
+                "{:?}",
+                standalone.errors
+            );
+            for _ in 0..2 {
+                let mut cached = TypeChecker::new();
+                cached.set_enforce_send_sync(true);
+                cached.set_body_queries(Rc::clone(&queries));
+                cached.check_program(&program);
+                cached.finish_body_queries().unwrap();
+                assert_eq!(
+                    serde_json::to_value(&cached.errors).unwrap(),
+                    serde_json::to_value(&standalone.errors).unwrap(),
+                    "depth={depth}"
+                );
+            }
+            // A direct-capture projection is ephemeral. Serialized parent
+            // artifacts retain only their own output table, never descendants.
+            let mut capture_entries = 0;
+            for id in queries.index().ids() {
+                let body = queries.read(id).unwrap();
+                capture_entries += body.lambda_captures.len();
+                assert!(body.lambda_captures.len() <= 1);
+            }
+            assert_eq!(capture_entries, depth);
+            assert_eq!(queries.stats().computations, depth + 2);
+        }
+    }
+
+    #[test]
     fn typed_body_preserves_reference_modes_and_retention() {
         let (checker, queries, program) = compare(
-            "async fn read(x: &i64) {} fn mutate(x: &mut i64) {} async fn other() -> i64 { return 0; } fn make(x: &i64) -> Task<i64> { return spawn other(); } async fn main() { let mut x = 1; let t = spawn read(&x); mutate(&x); await t; let independent = make(&x); }",
+            "fn read(x: &i64) {} fn mutate(x: &mut i64) {} fn other() -> i64 { return 0; } fn make(x: &i64) -> Task<i64> { return spawn other(); } fn main() { let mut x = 1; let t = spawn read(&x); mutate(&x); t.join(); let independent = make(&x); }",
         );
         assert!(checker.errors.is_empty(), "{:?}", checker.errors);
         assert_eq!(checker.reference_arg_modes.len(), 3);
@@ -1174,7 +1196,7 @@ mod tests {
                 if n <= 0 { return ch.recv(); }
                 return first(ch, n - 1);
             }
-            async fn main() {
+            fn main() {
                 let mutex = Mutex::new(0);
                 let ch: Channel<i64> = Channel::new();
                 lock mutex as value { let result = first(ch, 1); }
@@ -1410,10 +1432,10 @@ mod tests {
 
     #[test]
     fn typed_body_mixed_wait_contract_evidence_replays() {
-        for body in ["c.get(); await sleep(1);", "await sleep(1); c.get();"] {
-            for (contract, root) in [("no_suspend", "await"), ("no_block", "BlockingCell.get")] {
+        for body in ["c.get(); sleep(1);", "sleep(1); c.get();"] {
+            for (contract, root) in [("no_suspend", "sleep"), ("no_block", "BlockingCell.get")] {
                 let source =
-                    format!("@effects({contract}) async fn f(c: BlockingCell<i64>) {{ {body} }}");
+                    format!("@effects({contract}) fn f(c: BlockingCell<i64>) {{ {body} }}");
                 let (checker, queries, _) = compare(&source);
                 let error = checker
                     .errors
@@ -1556,7 +1578,7 @@ mod tests {
         assert_lambdas_typed_once(
             r#"
             fn recv(ch: Channel<i64>) -> i64 { return ch.recv(); }
-            async fn main() {
+            fn main() {
                 let mutex = Mutex::new(0);
                 let ch: Channel<i64> = Channel::new();
                 let f = |n: i64| { lock mutex as value { let r = recv(ch); } return n; };

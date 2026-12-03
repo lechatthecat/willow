@@ -400,7 +400,7 @@ impl AtomicTaskState {
         }
     }
 
-    /// Requeue a task voluntarily (`await yield()`), keeping it runnable.
+    /// Requeue a task voluntarily (`yield()`), keeping it runnable.
     /// [`BoundaryOutcome::Requeue`] means the caller claimed the queue slot and
     /// must push the id.
     pub fn requeue_after_poll(&self) -> BoundaryOutcome {

@@ -757,6 +757,7 @@ fn main() {
     gc_collect();
     println(r1 + r2);
     println(gc_allocated_bytes() > 0);
+    if b.get() != r2 { panic("live object changed"); }
 }
 "#,
     );

@@ -139,7 +139,7 @@ import std::collections::Array;
 class Store {
     pub static mut values: Array<i64> = [];
 }
-async fn grow() {
+fn grow() {
     let mut k: i64 = 0;
     while k < 100 {
         Store::values.push(1);
@@ -155,13 +155,13 @@ fn count() -> i64 {
     }
     return n;
 }
-async fn main() {
+fn main() {
     let mut k: i64 = 0;
     while k < 1000 { Store::values.push(1); k = k + 1; }
     let task = spawn grow();
     let n = count();
     println(n);
-    await task;
+    task.join();
     println(Store::values.len());
 }
 "#;
@@ -201,13 +201,13 @@ fn spin(ready: Channel<i64>) -> i64 {
     }
     return total;
 }
-async fn worker(ready: Channel<i64>) { spin(ready); }
-async fn main() {
+fn worker(ready: Channel<i64>) { spin(ready); }
+fn main() {
     let ready = Channel<i64>::new();
     let task = spawn worker(ready);
     ready.recv();
     task.cancel();
-    await task.result();
+    task.join_result();
     println("done");
 }
 "#,
@@ -248,7 +248,7 @@ fn main() {
 fn main_thread_array_loop_stops_for_collections() {
     let source = r#"
 import std::collections::Array;
-async fn churn(start: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn churn(start: Channel<i64>, ready: Channel<i64>) -> i64 {
     ready.send(1);
     start.recv();
     let mut k: i64 = 0;
@@ -260,7 +260,7 @@ async fn churn(start: Channel<i64>, ready: Channel<i64>) -> i64 {
     }
     return k;
 }
-async fn main() {
+fn main() {
     let start = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let xs: Array<i64> = [1, 2, 3, 4];
@@ -274,7 +274,7 @@ async fn main() {
         total = total + xs[i % xs.len()];
         i = i + 1;
     }
-    let completed = await task;
+    let completed = task.join();
     let collected = gc_major_collections() - before;
     println(total);
     println(completed);

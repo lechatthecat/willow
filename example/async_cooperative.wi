@@ -1,13 +1,11 @@
-// Cooperative async suspension (cooperative suspension, Stage 2). This `async fn main`
-// is lowered to a poll-function state machine: each `await sleep(n)` stores the
-// resume state in the heap frame, registers a timer wake, and yields to the
-// cooperative scheduler (it does NOT block a thread). The timer-aware run loop
-// resumes it. Output is produced across the suspension points, in order.
+// Ordinary main can sleep. The compiler stores the resume state and live
+// values, registers a timer wake, and returns control to the scheduler.
+// The timer resumes main, which prints its values in source order.
 
-async fn main() {
+fn main() {
     println(1);
-    await sleep(1);
+    sleep(1);
     println(2);
-    await sleep(1);
+    sleep(1);
     println(3);
 }

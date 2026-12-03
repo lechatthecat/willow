@@ -100,18 +100,11 @@ fn normalized_unit_provenance_preserves_lambdas_before_await_and_builtin_aliases
             let project = Project::new();
             let source = |tail: &str| {
                 format!(
-                    "import std::collections::Array as Values;\n\
-                     fn apply(f: fn(i64) -> i64, value: i64) -> i64 {{ return f(value); }}\n\
-                     async fn fetch(value: i64) -> i64 {{ await yield(); return value; }}\n\
-                     pub async fn run() -> i64 {{\n\
-                         let values: Values<i64> = [40];\n\
-                         let extra = 2;\n\
-                         {tail}\n\
-                     }}\n"
+                    "import std::collections::Array as Values;\nfn apply(f: fn(i64) -> i64, value: i64) -> i64 {{ return f(value); }}\nfn fetch(value: i64) -> i64 {{ yield(); return value; }}\npub fn run() -> i64 {{\nlet values: Values<i64> = [40];\nlet extra = 2;\n{tail}\n}}\n"
                 )
             };
             let before_await = source(&format!(
-                "return apply(|n: i64| n + {}, await fetch(values[0]));",
+                "return apply(|n: i64| n + {}, fetch(values[0]));",
                 if captures { "extra" } else { "2" }
             ));
             // A lambda capturing only immutable `Send` + `Sync` bindings is
@@ -122,13 +115,13 @@ fn normalized_unit_provenance_preserves_lambdas_before_await_and_builtin_aliases
                 std::fs::write(project.0.join("worker.wi"), source).unwrap();
                 std::fs::write(
                     project.0.join("main.wi"),
-                    "import worker; async fn main() { println(await worker::run()); }",
+                    "import worker; fn main() { println(worker::run()); }",
                 )
                 .unwrap();
             } else {
                 std::fs::write(
                     project.0.join("main.wi"),
-                    format!("{source} async fn main() {{ println(await run()); }}"),
+                    format!("{source} fn main() {{ println(run()); }}"),
                 )
                 .unwrap();
             }

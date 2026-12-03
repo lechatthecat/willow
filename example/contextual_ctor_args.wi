@@ -14,7 +14,7 @@ fn empty_index() -> RwLock<Map<String, Array<i64>>> {
     return RwLock::new(Map::new());
 }
 
-async fn main() {
+fn main() {
     let seen: Mutex<Map<i64, i64>> = Mutex::new(Map::new());
     lock seen as mut m { m.insert(3, 9); }
     lock seen as m { println(m.get(3).unwrap_or(0)); }

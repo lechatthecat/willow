@@ -1,11 +1,11 @@
-async fn producer(ch: Channel<i64>) {
+fn producer(ch: Channel<i64>) {
     ch.send(10);
     ch.send(20);
     ch.send(30);
     ch.close();
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let h = spawn producer(ch);
 
@@ -13,5 +13,5 @@ async fn main() {
     println(ch.recv());
     println(ch.recv());
 
-    await h;
+    h.join();
 }

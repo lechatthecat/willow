@@ -471,9 +471,6 @@ pub(crate) fn normalize_std_collection_expr(expr: &mut Expr, imports: &StdCollec
                 normalize_std_collection_expr(&mut field.value, imports);
             }
         }
-        Expr::Await(await_expr) => {
-            normalize_std_collection_expr(&mut await_expr.expr, imports);
-        }
         Expr::Print(arg, _, _, _) => normalize_std_collection_expr(arg, imports),
         Expr::Ternary(ternary) => {
             normalize_std_collection_expr(&mut ternary.condition, imports);

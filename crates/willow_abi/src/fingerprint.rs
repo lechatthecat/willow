@@ -7,15 +7,25 @@
 use crate::schema::RuntimeAbiSchema;
 use crate::*;
 
-// Revision 4 requires worker-affine implicit preemption. A compiler that
-// accepts dead/no-await non-Send locals must reject older migrating runtimes.
-pub const CONTRACT_REVISION: u64 = 4;
+// Revision 6 includes native/init/spawn dispatch and embedded compiler-frame
+// ownership. Older runtimes cannot execute these entries or trace their frames.
+pub const CONTRACT_REVISION: u64 = 6;
 
 /// All currently supported executable targets use 64-bit pointers.
 pub const ABI_HASH_64: u64 = abi_hash(&RUNTIME_ABI, 8, CONTRACT_CONSTANTS);
 
 const CONTRACT_CONSTANTS: &[u64] = &[
     CONTRACT_REVISION,
+    RuntimePollResult::Call as u64,
+    frame_status::NESTED as u64,
+    continuation_frame::POLL_SLOT as u64,
+    continuation_frame::CANCEL_SLOT as u64,
+    continuation_frame::FLAGS_SLOT as u64,
+    continuation_frame::CHILD_SLOT as u64,
+    continuation_frame::PARAMETER_SLOT as u64,
+    continuation_frame::OWNER_SLOT as u64,
+    continuation_frame::TRACE_SLOT as u64,
+    continuation_frame::LAYOUT_SLOT as u64,
     generated_context::HELPER_OFFSET as u64,
     generated_context::TLAB_OFFSET as u64,
     generated_context::SIZE as u64,
@@ -71,6 +81,17 @@ const CONTRACT_CONSTANTS: &[u64] = &[
     collection_element::U64 as u64,
     collection_element::CHAR as u64,
     dispatch_layout::CLASS_ID_BYTES as u64,
+    dispatch_layout::CALLABLE_WORDS as u64,
+    dispatch_layout::NATIVE_ENTRY as u64,
+    dispatch_layout::INIT_ENTRY as u64,
+    dispatch_layout::SPAWN_ENTRY as u64,
+    dispatch_layout::CAPABILITY_WORD as u64,
+    dispatch_layout::RESUMABLE,
+    dispatch_layout::NATIVE,
+    dispatch_layout::VIRTUAL_SLOT_BASE,
+    continuation_frame::NATIVE_CLEANUP as u64,
+    continuation_frame::NATIVE_POLL as u64,
+    continuation_frame::NESTED_ROOT as u64,
     dispatch_layout::INTERFACE_GC_REF_MASK,
     gc_header::MARKED_OFFSET as u64,
     gc_header::ALLOCATED_OFFSET as u64,

@@ -78,7 +78,7 @@ fn cost_of(signal: Signal) -> i64 {
 // the root is pushed and popped on every iteration, so the depth is back where
 // it started each time round. The signals are built here rather than passed in
 // because an `Array<T>` is not `Sync` and so cannot cross a task boundary.
-async fn total(count: i64) -> String {
+fn total(count: i64) -> String {
     let mut sum = 0;
     let mut trail = "";
     let mut i = 0;
@@ -162,8 +162,8 @@ fn route_for(signal: Signal) -> String {
 
 // The same body shapes inside a poll function. Nothing here suspends: an arm
 // body has no cooperative await split of its own, so the walker refuses one.
-async fn describe_async(signal: Signal) -> String {
-    await yield();
+fn describe_async(signal: Signal) -> String {
+    yield();
     let mut out = "";
     match signal {
         Step(n) => {
@@ -177,7 +177,7 @@ async fn describe_async(signal: Signal) -> String {
             out = "async " + name;
         },
     }
-    await yield();
+    yield();
     return out;
 }
 
@@ -225,7 +225,7 @@ fn drain(ch: Channel<i64>) -> String {
     return label;
 }
 
-async fn main() {
+fn main() {
     println(describe(Signal::Halt));
     println(describe(Signal::Step(3)));
     println(describe(Signal::Label("x")));
@@ -233,13 +233,13 @@ async fn main() {
     println(cost_of(Signal::Step(4)).to_string());
     println(cost_of(Signal::Label("here")).to_string());
 
-    let totals = await total(6);
+    let totals = total(6);
     println(totals);
 
     println(nested(Signal::Step(2), true));
     println(nested(Signal::Step(2), false));
     println(route_for(Signal::Step(9)));
-    let async_text = await describe_async(Signal::Step(6));
+    let async_text = describe_async(Signal::Step(6));
     println(async_text);
     println(guarded(false));
     println(guarded(true));

@@ -222,6 +222,9 @@ pub struct Witness {
         deserialize_with = "present_nullable"
     )]
     pub awaited_type: Option<Option<String>>,
+    /// This operation executes inside an explicit spawned builtin wrapper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned: Option<bool>,
     #[serde(skip)]
     pub(crate) awaited: Option<AwaitType>,
 }
@@ -237,6 +240,7 @@ impl Witness {
             certainty: None,
             reason: None,
             awaited_type: None,
+            spawned: None,
             awaited: None,
         }
     }

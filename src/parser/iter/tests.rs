@@ -171,7 +171,7 @@ fn p10_defer_expression_and_block_bodies_are_visited() {
 #[test]
 fn p11_lock_visits_target_and_body() {
     assert_eq!(
-        vars("async fn f() { lock target as cell { body; } }"),
+        vars("fn f() { lock target as cell { body; } }"),
         ["target", "body"]
     );
 }
@@ -254,7 +254,7 @@ fn p21_object_literal_field_values_are_visited() {
 // 22. `await` operand.
 #[test]
 fn p22_await_visits_its_operand() {
-    assert_eq!(vars("async fn f() { let a = await task; }"), ["task"]);
+    assert_eq!(vars("fn f() { let a = task.join(); }"), ["task"]);
 }
 
 // 23. every `select` case kind exposes its expressions AND its body. The
@@ -263,13 +263,7 @@ fn p22_await_visits_its_operand() {
 #[test]
 fn p23_select_visits_case_expressions_and_bodies() {
     let seen = vars(
-        "async fn f() { select { \
-             let v = recv_chan.recv() => { recv_body; } \
-             send_chan.send(sent) => { send_body; } \
-             sleep(delay) => { timeout_body; } \
-             let j = await joined => { join_body; } \
-             default => { default_body; } \
-         } }",
+        "fn f() { select { let v = recv_chan.recv() => { recv_body; } send_chan.send(sent) => { send_body; } sleep(delay) => { timeout_body; } let j = joined.join() => { join_body; } default => { default_body; } } }",
     );
     assert_eq!(
         seen,
@@ -389,15 +383,7 @@ fn p33_lambda_parameter_does_not_escape_the_lambda() {
 #[test]
 fn p34_scopes_are_balanced() {
     let trace = scope_trace(
-        "async fn f() { \
-             let a = 1; \
-             if a > 0 { let b = 2; } else { let c = 3; } \
-             while a > 0 { let d = 4; } \
-             for e in [1] { let g = 5; } \
-             lock a as cell { let h = 6; } \
-             let i = |j| j; \
-             let k = match a { 1 => 2, _ => 3 }; \
-         }",
+        "fn f() { let a = 1; if a > 0 { let b = 2; } else { let c = 3; } while a > 0 { let d = 4; } for e in [1] { let g = 5; } lock a as cell { let h = 6; } let i = |j| j; let k = match a { 1 => 2, _ => 3 }; }",
     );
     // `scope_trace` already asserts the stack drained; this pins that the
     // walk really nested rather than staying flat.
@@ -463,7 +449,7 @@ fn p37_for_binding_is_not_visible_in_the_iterable() {
 // 38. a `lock` binding is scoped to the critical section.
 #[test]
 fn p38_lock_binding_is_scoped_to_the_body() {
-    let trace = scope_trace("async fn f() { lock target as cell { let a = cell; } let b = cell; }");
+    let trace = scope_trace("fn f() { lock target as cell { let a = cell; } let b = cell; }");
     let reads: Vec<_> = trace
         .resolved
         .iter()
@@ -517,13 +503,7 @@ fn p41_class_downcast_binds_its_name_but_not_underscore() {
 #[test]
 fn p42_select_case_bindings_are_scoped_to_their_case() {
     let trace = scope_trace(
-        "async fn f() { \
-             select { \
-                 let v = ch.recv() => { let a = v; } \
-                 let j = await t => { let b = j; } \
-                 default => { let c = v; } \
-             } \
-         }",
+        "fn f() { select { let v = ch.recv() => { let a = v; } let j = t.join() => { let b = j; } default => { let c = v; } } }",
     );
     let v_reads: Vec<_> = trace
         .resolved
@@ -620,51 +600,7 @@ fn p47_walker_works_through_a_trait_object() {
 //     `match` arms still compile.
 #[test]
 fn p48_every_child_slot_of_every_node_is_reached() {
-    let source = "\
-open class Marker {
-    field: i64;
-    fn m(self, p: i64) -> i64 { return p; }
-}
-
-async fn f(param: i64) -> i64 {
-    let let_init = m_let;
-    assigned = m_assign;
-    obj.field = m_field_value;
-    C::prop = m_static_value;
-    arr[m_index] = m_index_value;
-    if m_if_cond { m_then; } else { m_else; }
-    while m_while_cond { m_while_body; break; continue; }
-    for iterated in m_iterable { m_for_body; }
-    defer g(m_defer_expr);
-    defer { m_defer_block; }
-    lock m_lock_target as cell { m_lock_body; }
-    let binary = m_lhs + m_rhs;
-    let unary = -m_unary;
-    call(m_call_arg, &m_ref_arg);
-    let field_access = m_access_object.field;
-    m_receiver.method(m_method_arg);
-    C::stat(m_static_arg);
-    let created = new C(m_new_arg);
-    let literal = C { x: m_literal_value };
-    let awaited = await m_awaited;
-    select {
-        let v = m_recv_channel.recv() => { m_recv_body; }
-        m_send_channel.send(m_sent) => { m_send_body; }
-        sleep(m_delay) => { m_timeout_body; }
-        let j = await m_joined => { m_join_body; }
-        default => { m_default_body; }
-    }
-    println(m_printed);
-    let ternary = m_cond ? m_then_expr : m_else_expr;
-    let ranged = m_range_start..m_range_end;
-    let lambda = |lp| m_lambda_body;
-    let matched = match m_scrutinee { 1 => m_arm_expr, _ => { m_arm_block; } };
-    let propagated = m_fallible?;
-    let array = [m_element];
-    let indexed = m_index_array[m_index_index];
-    return m_returned;
-}
-";
+    let source = "open class Marker {\n    field: i64;\n    fn m(self, p: i64) -> i64 { return p; }\n}\n\nfn f(param: i64) -> i64 {\n    let let_init = m_let;\n    assigned = m_assign;\n    obj.field = m_field_value;\n    C::prop = m_static_value;\n    arr[m_index] = m_index_value;\n    if m_if_cond { m_then; } else { m_else; }\n    while m_while_cond { m_while_body; break; continue; }\n    for iterated in m_iterable { m_for_body; }\n    defer g(m_defer_expr);\n    defer { m_defer_block; }\n    lock m_lock_target as cell { m_lock_body; }\n    let binary = m_lhs + m_rhs;\n    let unary = -m_unary;\n    call(m_call_arg, &m_ref_arg);\n    let field_access = m_access_object.field;\n    m_receiver.method(m_method_arg);\n    C::stat(m_static_arg);\n    let created = new C(m_new_arg);\n    let literal = C { x: m_literal_value };\n    let awaited = m_awaited.join();\n    select {\n        let v = m_recv_channel.recv() => { m_recv_body; }\n        m_send_channel.send(m_sent) => { m_send_body; }\n        sleep(m_delay) => { m_timeout_body; }\n        let j = m_joined.join() => { m_join_body; }\n        default => { m_default_body; }\n    }\n    println(m_printed);\n    let ternary = m_cond ? m_then_expr : m_else_expr;\n    let ranged = m_range_start..m_range_end;\n    let lambda = |lp| m_lambda_body;\n    let matched = match m_scrutinee { 1 => m_arm_expr, _ => { m_arm_block; } };\n    let propagated = m_fallible?;\n    let array = [m_element];\n    let indexed = m_index_array[m_index_index];\n    return m_returned;\n}\n";
     let seen = vars(source);
     let expected = [
         "m_let",
@@ -732,13 +668,7 @@ async fn f(param: i64) -> i64 {
 #[test]
 fn p49_a_program_using_every_construct_balances_its_scopes() {
     let trace = scope_trace(
-        "async fn f() { \
-             for a in [1] { let b = a; } \
-             lock t as c { let d = c; } \
-             let e = |g| g; \
-             let h = match x { Dog(i) => i, Shape::Circle(j) => j, _ => 0 }; \
-             select { let v = ch.recv() => { let k = v; } default => { } } \
-         }",
+        "fn f() { for a in [1] { let b = a; } lock t as c { let d = c; } let e = |g| g; let h = match x { Dog(i) => i, Shape::Circle(j) => j, _ => 0 }; select { let v = ch.recv() => { let k = v; } default => { } } }",
     );
     for name in ["a", "c", "g", "i", "j", "v"] {
         assert!(always_bound(&trace, name), "`{name}` never resolved");
@@ -750,6 +680,6 @@ fn p49_a_program_using_every_construct_balances_its_scopes() {
 #[test]
 fn p50_empty_bodies_are_handled() {
     assert_eq!(vars("fn f() { }"), Vec::<String>::new());
-    let trace = scope_trace("async fn f() { select { } }");
+    let trace = scope_trace("fn f() { select { } }");
     assert!(trace.resolved.is_empty());
 }

@@ -218,17 +218,17 @@ fn main() {
 fn fmgc_06_frozen_map_across_an_await() {
     run(
         r#"
-async fn later(frozen: FrozenMap<i64, Node>) -> i64 {
+fn later(frozen: FrozenMap<i64, Node>) -> i64 {
     gc_minor_collect();
-    await sleep(1);
+    sleep(1);
     gc_minor_collect();
     return sum_frozen(frozen, 8);
 }
-async fn main() {
+fn main() {
     let nodes = build(8);
     let frozen = nodes.freeze();
     gc_minor_collect();
-    println(await later(frozen));
+    println(later(frozen));
 }
 "#,
         &MINOR_STRESS,
@@ -253,12 +253,12 @@ fn freeze_under_collections(seed: i64) -> i64 {
     }
     return sum_frozen(frozen, 16);
 }
-async fn main() {
+fn main() {
     let seeds: Array<i64> = [1, 2, 3, 4, 5, 6, 7, 8];
     let mut total = 0;
     let mut round = 0;
     while round < 3 {
-        let sums = await parallel::map(seeds.freeze(), freeze_under_collections);
+        let sums = parallel::map(seeds.freeze(), freeze_under_collections).join();
         let mut i = 0;
         while i < sums.len() {
             total = total + sums[i];
@@ -451,9 +451,9 @@ fn freeze_names(seed: i64) -> i64 {
     }
     return hits;
 }
-async fn main() {
+fn main() {
     let seeds: Array<i64> = [1, 2, 3, 4, 5, 6, 7, 8];
-    let hits = await parallel::map(seeds.freeze(), freeze_names);
+    let hits = parallel::map(seeds.freeze(), freeze_names).join();
     let mut total = 0;
     let mut i = 0;
     while i < hits.len() {

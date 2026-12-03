@@ -19,20 +19,20 @@ fn publish(@sending batch: Array<i64>, out: Channel<Array<i64>>) {
     out.send(batch);
 }
 
-async fn worker(out: Channel<Gradients>) {
+fn worker(out: Channel<Gradients>) {
     match compute(3) {
         Ok(g) => { out.send(g); }
         Err(_) => { out.close(); }
     }
 }
 
-async fn main() {
+fn main() {
     let results: Channel<Gradients> = Channel::new();
     let task = spawn worker(results);
     let g = results.recv();
     println(g.steps);
     println(g.values.len());
-    await task;
+    task.join();
 
     let batches: Channel<Array<i64>> = Channel::new();
     let batch = [4, 5];

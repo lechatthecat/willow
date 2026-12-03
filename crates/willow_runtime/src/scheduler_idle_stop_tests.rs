@@ -147,7 +147,7 @@ const CHAIN_WAITERS: usize = 2;
 
 /// A chain node: registers as a waiter on its child and parks, then completes
 /// when the wake re-polls it and the child is terminal. This is the shape the
-/// compiler emits for `await <task>`.
+/// compiler emits for `task.join()`.
 unsafe extern "C" fn poll_await_child(frame: *mut c_void) -> i32 {
     // SAFETY: The allocated frame matches this poll's word-aligned state layout.
     let node = unsafe { &mut *(frame as *mut ChainFrame) };

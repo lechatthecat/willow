@@ -2,7 +2,7 @@
 interface Source<T> {
     fn get(self) -> T;
 }
-async fn background() -> i64 { return 1; }
+fn background() -> i64 { return 1; }
 interface Described extends Send {
     fn describe(self) -> String;
 }

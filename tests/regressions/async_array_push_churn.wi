@@ -11,7 +11,7 @@ fn churn(n: i64) -> i64 {
     }
     return s;
 }
-async fn main() {
+fn main() {
     println(churn(100000)); // 10000000
     println(gc_minor_collections() > 0);
     println(gc_major_collections() == 0);

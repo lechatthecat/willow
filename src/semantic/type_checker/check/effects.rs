@@ -83,10 +83,9 @@ impl TypeChecker {
                         crate::ai::incremental_snapshot::record_root(*unit, item_index, function);
                     }
                     register_root(function.body.id, EffectRootLocation::Function(item_index));
-                    self.effect_index.callables.insert(
-                        FunctionId::free_from_source_name(function.name.as_str()),
-                        function.is_async(),
-                    );
+                    self.effect_index
+                        .callables
+                        .insert(FunctionId::free_from_source_name(function.name.as_str()));
                 }
                 Item::Class(class) => {
                     let owner = TypeId::local(class.name.as_str());
@@ -111,10 +110,9 @@ impl TypeChecker {
                             FunctionId::method(canonical, &method.name),
                             FunctionId::method(owner, &method.name),
                         );
-                        self.effect_index.callables.insert(
-                            FunctionId::method(owner, method.name.as_str()),
-                            method.is_async(),
-                        );
+                        self.effect_index
+                            .callables
+                            .insert(FunctionId::method(owner, method.name.as_str()));
                     }
                     for (member, constructor) in class.constructors.iter().enumerate() {
                         if let Some((_, unit)) = &root_queries {
@@ -141,7 +139,7 @@ impl TypeChecker {
                         );
                         self.effect_index
                             .callables
-                            .insert(FunctionId::method(owner, "init"), false);
+                            .insert(FunctionId::method(owner, "init"));
                     }
                 }
                 Item::Interface(interface) => {
@@ -182,7 +180,7 @@ impl TypeChecker {
             })
             .collect::<Vec<_>>();
         for callable in interface_callables {
-            self.effect_index.callables.insert(callable, false);
+            self.effect_index.callables.insert(callable);
         }
         for interface in program.items.iter().filter_map(|item| match item {
             Item::Interface(interface) => Some(interface),
@@ -190,10 +188,9 @@ impl TypeChecker {
         }) {
             for method in &interface.methods {
                 if method.default_body.is_some() && interface.type_params.is_empty() {
-                    self.effect_index.callables.insert(
-                        interface_default_effect_id(&interface.name, &method.name),
-                        false,
-                    );
+                    self.effect_index
+                        .callables
+                        .insert(interface_default_effect_id(&interface.name, &method.name));
                 }
             }
         }
@@ -421,11 +418,15 @@ impl TypeChecker {
                                 .entry(implementation_id)
                                 .or_default()
                                 .insert(default);
+                            // Preserve the concrete implementation edge: a
+                            // default body alone does not prove that an open
+                            // interface has any implementations. Contract
+                            // analysis uses that distinction to fail closed.
                             self.effect_inputs
                                 .edges
                                 .entry(interface_id)
                                 .or_default()
-                                .insert(default);
+                                .insert(implementation_id);
                         }
                         Some((false, _, _)) => {
                             self.effect_inputs
@@ -536,24 +537,16 @@ impl TypeChecker {
         result
     }
 
-    /// Record a typed call to a local or imported callable.
-    ///
-    /// An `async` callee is still an edge, but a masked one: calling an
-    /// `async fn` eagerly creates a Task, which allocates in the caller, while
-    /// the callee's waiting happens on that Task rather than on the caller's
-    /// stack. `report_transitive_lock_effects` installs the mask that drops
-    /// `MAY_SUSPEND | MAY_BLOCK` across such an edge, so the
-    /// graph stays complete without the wait leaking into the caller. For the
-    /// same reason a bare async call is never itself a lock-held wait site.
+    /// Record an ordinary typed call to a local or imported callable.
     pub(in crate::semantic::type_checker) fn record_lock_effect_call(
         &mut self,
         callee: FunctionId,
         span: Span,
     ) {
         let callee = self.effect_index.local_target(callee);
-        let Some(callee_is_async) = self.lock_callee_is_async(&callee) else {
+        if !self.lock_callee_known(&callee) {
             return;
-        };
+        }
         // A lock-held call site does not depend on the caller having a graph
         // node: non-callable contexts have none, and their direct waits are
         // diagnosed the same way (record_direct_lock_effect).
@@ -564,9 +557,6 @@ impl TypeChecker {
                 .or_default()
                 .insert(callee);
         }
-        if callee_is_async {
-            return;
-        }
         if self.local.lock_depth > 0 {
             self.effect_inputs
                 .sites
@@ -574,20 +564,32 @@ impl TypeChecker {
         }
     }
 
-    /// Whether a named callable of this unit or an imported one is `async`;
-    /// `None` when it is neither (a builtin, or an unresolved name).
-    pub(in crate::semantic::type_checker) fn lock_callee_is_async(
-        &self,
-        callee: &FunctionId,
-    ) -> Option<bool> {
-        let callee = &self.effect_index.local_target(*callee);
-        if let Some(is_async) = self.effect_index.callables.get(callee) {
-            return Some(*is_async);
+    /// Spawned invocation effects are attached by `record_resolved_call` with
+    /// an edge mask. Do not add an unmasked duplicate or a lock-held call site.
+    /// Argument expressions have their own ordinary call records.
+    pub(in crate::semantic::type_checker) fn record_spawnable_lock_effect_call(
+        &mut self,
+        callee: FunctionId,
+        span: Span,
+        spawned: bool,
+    ) {
+        if !spawned {
+            self.record_lock_effect_call(callee, span);
         }
-        let (queries, unit) = self.effect_queries.as_ref()?;
-        queries
-            .external_lock_callable(*unit, callee, &self.effect_index.imports)
-            .map(|(_, _, is_async)| is_async)
+    }
+
+    /// Whether a named callable belongs to this unit or an imported one
+    /// (false for a builtin or an unresolved name).
+    pub(in crate::semantic::type_checker) fn lock_callee_known(&self, callee: &FunctionId) -> bool {
+        let callee = &self.effect_index.local_target(*callee);
+        if self.effect_index.callables.contains(callee) {
+            return true;
+        }
+        self.effect_queries.as_ref().is_some_and(|(queries, unit)| {
+            queries
+                .external_lock_callable(*unit, callee, &self.effect_index.imports)
+                .is_some()
+        })
     }
 
     /// Record one direct wait operation in the callable currently being
@@ -712,7 +714,7 @@ impl TypeChecker {
     pub(super) fn finish_effect_analysis(&mut self, program: &Program) {
         use crate::semantic::call_graph::{CallGraph, CallSites};
         let mut graph = CallGraph::default();
-        for &id in self.effect_index.callables.keys() {
+        for &id in &self.effect_index.callables {
             graph.merge(id, CallSites::default());
         }
         for (id, sites) in &self.resolved_calls {
@@ -736,6 +738,7 @@ impl TypeChecker {
                                 virtual_spans: Default::default(),
                                 virtual_calls: Default::default(),
                                 targets: Default::default(),
+                                spawned_only: Default::default(),
                                 has_unknown: self.effect_inputs.edges.get(&id).is_none_or(|targets| targets.is_empty()),
                             },
                         );
@@ -755,6 +758,7 @@ impl TypeChecker {
                     virtual_spans: Default::default(),
                     virtual_calls: Default::default(),
                     targets: targets.iter().copied().collect(),
+                    spawned_only: Default::default(),
                     has_unknown: false,
                 },
             );
@@ -987,7 +991,7 @@ impl TypeChecker {
         }
         // Lambdas are never imported; any other callable outside this unit's
         // index is imported, even when the unit's graph has a node for it.
-        let local = self.effect_index.callables.contains_key(callee)
+        let local = self.effect_index.callables.contains(callee)
             || callee.is_lambda()
             || matches!(
                 callee.synthetic_kind(),

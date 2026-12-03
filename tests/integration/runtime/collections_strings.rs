@@ -571,9 +571,9 @@ fn main() {
 fn test_map_iteration_async_snapshot_and_return() {
     let source = r#"
 import std::collections::Map;
-async fn main() {
+fn main() {
     let m: Map<i64, String> = Map::new(); m.insert(2, "two"); m.insert(1, "one");
-    for entry in m { let (k, v) = entry; m.remove(k); await sleep(1); println(v); }
+    for entry in m { let (k, v) = entry; m.remove(k); sleep(1); println(v); }
     println(m.len());
 }
 "#;

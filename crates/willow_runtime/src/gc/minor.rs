@@ -806,7 +806,7 @@ impl<'a> MinorCollector<'a> {
         {
             return (inline, major);
         }
-        let inline = metadata.type_id != willow_abi::GC_BITMAP_TYPE_ID
+        let inline = !willow_abi::is_bitmap_type(metadata.type_id)
             && !self.registry.trace.contains_key(&metadata.type_id);
         let major = inline
             && self

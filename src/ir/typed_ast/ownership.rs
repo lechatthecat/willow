@@ -212,9 +212,8 @@ fn shallow_expr(source: &HirExpr) -> HirExpr {
             start: Box::new(empty_expr()),
             end: Box::new(empty_expr()),
         },
-        HirExprKind::Await { inner: _, direct } => HirExprKind::Await {
-            inner: Box::new(empty_expr()),
-            direct: *direct,
+        HirExprKind::Spawn { call: _ } => HirExprKind::Spawn {
+            call: Box::new(empty_expr()),
         },
         HirExprKind::TryPropagate { inner: _ } => HirExprKind::TryPropagate {
             inner: Box::new(empty_expr()),
@@ -283,9 +282,14 @@ fn shallow_case(source: &HirSelectCaseKind) -> HirSelectCaseKind {
         HirSelectCaseKind::Timeout { .. } => HirSelectCaseKind::Timeout {
             millis: empty_expr(),
         },
-        HirSelectCaseKind::Join { binding, .. } => HirSelectCaseKind::Join {
+        HirSelectCaseKind::Join {
+            binding,
+            cancel_aware,
+            ..
+        } => HirSelectCaseKind::Join {
             binding: binding.clone(),
             task: empty_expr(),
+            cancel_aware: *cancel_aware,
         },
         HirSelectCaseKind::Default => HirSelectCaseKind::Default,
     }
@@ -561,8 +565,8 @@ pub(crate) fn visit_expr_children_mut<'a>(
             out.expr(start);
             out.expr(end);
         }
-        HirExprKind::Await { inner, .. } => {
-            out.expr(inner);
+        HirExprKind::Spawn { call } => {
+            out.expr(call);
         }
         HirExprKind::TryPropagate { inner } => {
             out.expr(inner);
@@ -646,8 +650,8 @@ fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
             out.push(NodeRef::Expr(start));
             out.push(NodeRef::Expr(end));
         }
-        HirExprKind::Await { inner, .. } => {
-            out.push(NodeRef::Expr(inner));
+        HirExprKind::Spawn { call } => {
+            out.push(NodeRef::Expr(call));
         }
         HirExprKind::TryPropagate { inner } => {
             out.push(NodeRef::Expr(inner));
@@ -970,9 +974,8 @@ mod tests {
                 start: Box::new(leaf()),
                 end: Box::new(child),
             },
-            15 => HirExprKind::Await {
-                inner: Box::new(child),
-                direct: false,
+            15 => HirExprKind::Spawn {
+                call: Box::new(child),
             },
             16 => HirExprKind::TryPropagate {
                 inner: Box::new(child),
@@ -1029,6 +1032,7 @@ mod tests {
                     kind: HirSelectCaseKind::Join {
                         binding: "v".into(),
                         task: child,
+                        cancel_aware: false,
                     },
                     body: vec![],
                     span,

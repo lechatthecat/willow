@@ -1,9 +1,9 @@
 //! Task loans inside blocks, branches and loops.
 //!
-//! These cases use `spawn`: a direct `await f(x)` runs in the same task and
+//! These cases use `spawn`: a direct `f(x)` runs in the same task and
 //! only borrows its arguments for the call instead of taking task loans.
 //!
-//! A loan ends at an `await` that runs unconditionally in the same block
+//! A loan ends at a join that runs unconditionally in the same block
 //! instance as the call that lent the value. Inside a loop only values created
 //! in the current iteration can be lent.
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
@@ -12,12 +12,12 @@ const PRELUDE: &str = "import std::collections::Array;
 class Box { pub n: i64; }
 @sending fn mk() -> Array<i64> { return [1, 2, 3]; }
 fn plain() -> Array<i64> { return [1, 2, 3]; }
-async fn take(xs: Array<i64>) -> i64 { return xs.len(); }
-async fn boxed(b: Box) -> i64 { b.n = 2; return b.n; }
+fn take(xs: Array<i64>) -> i64 { return xs.len(); }
+fn boxed(b: Box) -> i64 { b.n = 2; return b.n; }
 ";
 
 fn errors(body: &str) -> Vec<Diagnostic> {
-    let source = format!("{PRELUDE}\nasync fn main() {{ {body} }}");
+    let source = format!("{PRELUDE}\nfn main() {{ {body} }}");
     let tokens = crate::lexer::Lexer::new(&source).tokenize().expect("lex");
     let (program, parse_errors) = crate::parser::Parser::new(tokens).parse();
     assert!(parse_errors.is_empty(), "{source}: {parse_errors:?}");
@@ -37,60 +37,60 @@ fn task_loans_follow_blocks_and_iterations() {
     for (name, body) in [
         (
             "iteration literal",
-            "for i in 0..2 { let c: Array<i64> = [i]; println(await spawn take(c)); }",
+            "for i in 0..2 { let c: Array<i64> = [i]; println((spawn take(c)).join()); }",
         ),
         (
-            "iteration task awaited later",
-            "for i in 0..2 { let c = [i]; let t = spawn take(c); println(i); println(await t); println(c[0]); }",
+            "iteration task joined later",
+            "for i in 0..2 { let c = [i]; let t = spawn take(c); println(i); println(t.join()); println(c[0]); }",
         ),
         (
             "while iteration",
-            "let mut i = 0; while i < 2 { let c = [i]; await spawn take(c); c.push(1); i += 1; }",
+            "let mut i = 0; while i < 2 { let c = [i]; (spawn take(c)).join(); c.push(1); i += 1; }",
         ),
         (
             "nested loop value",
-            "for i in 0..2 { for j in 0..2 { let c = [i, j]; await spawn take(c); println(c[1]); } }",
+            "for i in 0..2 { for j in 0..2 { let c = [i, j]; (spawn take(c)).join(); println(c[1]); } }",
         ),
         (
             "branch loan",
-            "let a = [1]; if a.len() > 0 { await spawn take(a); } println(a[0]);",
+            "let a = [1]; if a.len() > 0 { (spawn take(a)).join(); } println(a[0]);",
         ),
         (
             "else branch loan",
-            "let a = [1]; if a.len() > 5 { println(0); } else { let t = spawn take(a); await t; } println(a[0]);",
+            "let a = [1]; if a.len() > 5 { println(0); } else { let t = spawn take(a); t.join(); } println(a[0]);",
         ),
         (
             "match arm loan",
-            "let a = [1]; match a.len() { 1 => { await spawn take(a); } _ => {} } println(a[0]);",
+            "let a = [1]; match a.len() { 1 => { (spawn take(a)).join(); } _ => {} } println(a[0]);",
         ),
         (
             "detached iteration task",
-            "let tasks: Array<Task<i64>> = []; for i in 0..3 { let c = [i]; tasks.push(spawn take(c)); } for t in tasks { println(await t); }",
+            "let tasks: Array<Task<i64>> = []; for i in 0..3 { let c = [i]; tasks.push(spawn take(c)); } for t in tasks { println(t.join()); }",
         ),
         (
             "sending result",
-            "let a = mk(); println(await spawn take(a)); println(a[0]);",
+            "let a = mk(); println((spawn take(a)).join()); println(a[0]);",
         ),
-        ("sending argument", "println(await spawn take(mk()));"),
+        ("sending argument", "println((spawn take(mk())).join());"),
         (
             "sending result per iteration",
-            "for i in 0..2 { let a = mk(); await spawn take(a); a.push(i); }",
+            "for i in 0..2 { let a = mk(); (spawn take(a)).join(); a.push(i); }",
         ),
         (
-            "continue before await",
-            "for i in 0..3 { let c = [i]; let t = spawn take(c); if i == 1 { continue; } await t; println(c[0]); }",
+            "continue before join",
+            "for i in 0..3 { let c = [i]; let t = spawn take(c); if i == 1 { continue; } t.join(); println(c[0]); }",
         ),
         (
-            "break after await",
-            "for i in 0..3 { let c = [i]; await spawn take(c); if c[0] == 1 { break; } }",
+            "break after join",
+            "for i in 0..3 { let c = [i]; (spawn take(c)).join(); if c[0] == 1 { break; } }",
         ),
         (
             "class per iteration",
-            "for i in 0..2 { let b = new Box(i); println(await spawn boxed(b)); println(b.n); }",
+            "for i in 0..2 { let b = new Box(i); println((spawn boxed(b)).join()); println(b.n); }",
         ),
         (
             "if-let branch value",
-            "if let Option::Some(n) = Option::Some(1) { let a = [n]; let t = spawn take(a); await t; println(a[0]); }",
+            "if let Option::Some(n) = Option::Some(1) { let a = [n]; let t = spawn take(a); t.join(); println(a[0]); }",
         ),
     ] {
         let found = errors(body);
@@ -103,81 +103,81 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
     for (name, body, message, help) in [
         (
             "outer value in loop",
-            "let a = [1]; for i in 0..2 { await spawn take(a); }",
+            "let a = [1]; for i in 0..2 { (spawn take(a)).join(); }",
             "created outside this loop iteration",
             "inside the loop body",
         ),
         (
             "outer iteration value in inner loop",
-            "for i in 0..2 { let c = [i]; for j in 0..2 { await spawn take(c); } }",
+            "for i in 0..2 { let c = [i]; for j in 0..2 { (spawn take(c)).join(); } }",
             "created outside this loop iteration",
             "inside the loop body",
         ),
         (
             "outer class value in loop",
-            "let b = new Box(0); for i in 0..2 { println(await spawn boxed(b)); }",
+            "let b = new Box(0); for i in 0..2 { println((spawn boxed(b)).join()); }",
             "created outside this loop iteration",
             "inside the loop body",
         ),
         (
             "iteration value joined with outer alias",
-            "let mut o = [0]; for i in 0..2 { let c = [i]; o = c; await spawn take(c); }",
+            "let mut o = [0]; for i in 0..2 { let c = [i]; o = c; (spawn take(c)).join(); }",
             "created outside this loop iteration",
             "inside the loop body",
         ),
         (
-            "await only in nested branch",
-            "for i in 0..2 { let c = [i]; let t = spawn take(c); if i > 0 { await t; } println(c[0]); }",
+            "join only in nested branch",
+            "for i in 0..2 { let c = [i]; let t = spawn take(c); if i > 0 { t.join(); } println(c[0]); }",
             "stays lent",
             "same block",
         ),
         (
-            "branch loan awaited after branch",
-            "let a = [1]; let mut t = spawn take([0]); if a.len() > 0 { t = spawn take(a); } await t; println(a[0]);",
+            "branch loan joined after branch",
+            "let a = [1]; let mut t = spawn take([0]); if a.len() > 0 { t = spawn take(a); } t.join(); println(a[0]);",
             "stays lent",
             "same block",
         ),
         (
-            "lent task variable reassigned before await",
-            "let a = [1]; let mut t = spawn take(a); t = spawn take([0]); await t; a.push(2);",
+            "lent task variable reassigned before join",
+            "let a = [1]; let mut t = spawn take(a); t = spawn take([0]); t.join(); a.push(2);",
             "stays lent",
             "same block",
         ),
         (
-            "await in short-circuit operand",
-            "let a = [1]; let t = spawn take(a); let ok = a.len() > 5 && (await t) > 0; println(a[0]);",
+            "join in short-circuit operand",
+            "let a = [1]; let t = spawn take(a); let ok = a.len() > 5 && (t.join()) > 0; println(a[0]);",
             "",
             "",
         ),
         (
-            "use before await in iteration",
-            "for i in 0..2 { let c = [i]; let t = spawn take(c); println(c[0]); await t; }",
-            "unavailable until its task has been awaited",
-            "await the task",
+            "use before join in iteration",
+            "for i in 0..2 { let c = [i]; let t = spawn take(c); println(c[0]); t.join(); }",
+            "unavailable until its task has been joined",
+            "join the task",
         ),
         (
             "second loan in iteration",
-            "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(c); await t; await u; }",
+            "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(c); t.join(); u.join(); }",
             "outstanding task loan",
-            "await the task",
+            "join the task",
         ),
         (
             "unannotated call result",
-            "let d = plain(); println(await spawn take(d));",
+            "let d = plain(); println((spawn take(d)).join());",
             "cannot lend a borrowed non-Sync value",
             "`@sending`",
         ),
         (
             "unannotated argument",
-            "println(await spawn take(plain()));",
+            "println((spawn take(plain())).join());",
             "cannot lend a borrowed non-Sync value",
             "`@sending`",
         ),
         (
             "escaped alias in branch",
-            "let a = [1]; let h: Array<Array<i64>> = []; if a.len() > 0 { h.push(a); await spawn take(a); }",
+            "let a = [1]; let h: Array<Array<i64>> = []; if a.len() > 0 { h.push(a); (spawn take(a)).join(); }",
             "alias may have escaped",
-            "await the task",
+            "join the task",
         ),
     ] {
         let found = errors(body);
@@ -191,7 +191,7 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
         let helps = hit.helps.join("\n");
         assert!(helps.contains(help), "{name}: {helps}");
         assert!(
-            !helps.contains("use a fresh local Array/Map and await its task"),
+            !helps.contains("use a fresh local Array/Map and join its task"),
             "{name}: help recommends the rejected shape: {helps}"
         );
     }
@@ -200,9 +200,9 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
 #[test]
 fn task_loans_report_one_primary_error_per_value() {
     for body in [
-        "let a = [1]; for i in 0..2 { await spawn take(a); }",
-        "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(c); await t; await u; }",
-        "let d = plain(); for i in 0..2 { await spawn take(d); }",
+        "let a = [1]; for i in 0..2 { (spawn take(a)).join(); }",
+        "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(c); t.join(); u.join(); }",
+        "let d = plain(); for i in 0..2 { (spawn take(d)).join(); }",
     ] {
         let found = errors(body);
         let mut spans: Vec<_> = found
@@ -226,13 +226,13 @@ fn task_loan_flow_scales_linearly() {
         // loop nest `size` deep.
         for i in 0..size {
             body.push_str(&format!(
-                "for k{i} in 0..2 {{ let c{i} = [k{i}]; let t{i} = spawn take(c{i}); await t{i}; if c{i}[0] > 0 {{ await spawn take(c{i}); }} }}"
+                "for k{i} in 0..2 {{ let c{i} = [k{i}]; let t{i} = spawn take(c{i}); t{i}.join(); if c{i}[0] > 0 {{ (spawn take(c{i})).join(); }} }}"
             ));
         }
         for i in 0..size {
             body.push_str(&format!("for d{i} in 0..2 {{ "));
         }
-        body.push_str("let deep = [1]; await spawn take(deep);");
+        body.push_str("let deep = [1]; (spawn take(deep)).join();");
         for _ in 0..size {
             body.push('}');
         }
@@ -253,5 +253,103 @@ fn task_loan_flow_scales_linearly() {
             *ticks <= factor * t0 && *nodes <= factor * n0 && *roots <= factor * r0.max(1),
             "superlinear growth: {per_size:?}"
         );
+    }
+}
+
+#[test]
+fn task_scope_join_discharges_only_completed_local_loans() {
+    for body in [
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); s.finish().join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); let task=s.add(spawn take(a)); task.join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); let finished=s.finish(); finished.join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); s.cancel(); s.finish().join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); println(s.is_cancelled()); s.finish().join(); println(a[0]);",
+        "let s=TaskScope::new(); let m=Mutex::new(s); println(s.is_cancelled());",
+        "let s=TaskScope::new(); let values=[s]; let m=Mutex::new(values); println(s.is_cancelled());",
+        "let a=[1]; let s=TaskScope::new(); let child=s.child(); child.add(spawn take(a)); s.finish().join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); let first=s.finish(); s.finish().join(); println(a[0]);",
+    ] {
+        let found = errors(body);
+        assert!(found.is_empty(), "{body}: {found:?}");
+    }
+    for body in [
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); s.finish(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); s.cancel(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); if true { s.finish().join(); } println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); let child=s.child(); s.add(spawn take(a)); child.finish().join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.finish(); s.add(spawn take(a)); s.finish().join(); println(a[0]);",
+        "let a=[1]; let mut s=TaskScope::new(); s.add(spawn take(a)); s=TaskScope::new(); s.finish().join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); let copy=[s]; s.finish().join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); let child=s.child(); child.add(spawn take(a)); let copy=[s]; child.finish().join(); println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); let finished=spawn s.finish(); finished.join(); println(a[0]);",
+    ] {
+        let found = errors(body);
+        assert!(
+            found.iter().any(|error| error.code == ErrorCode::E2402),
+            "{body}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn scope_identity_tracking_does_not_make_its_container_shareable() {
+    let found = errors(
+        "let scope=TaskScope::new(); let values=[scope]; let owner=Mutex::new(values); println(values.len());",
+    );
+    assert!(
+        found.iter().any(|error| error.code == ErrorCode::E2408),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn task_scope_loan_completion_scales_linearly() {
+    for shape in ["independent", "children", "finishes"] {
+        let mut counts = Vec::new();
+        for size in [8, 32, 128] {
+            let mut body = String::new();
+            if shape == "independent" {
+                for i in 0..size {
+                    body.push_str(&format!(
+                        "let a{i}=[{i}]; let s{i}=TaskScope::new(); s{i}.add(spawn take(a{i}));"
+                    ));
+                }
+                for i in 0..size {
+                    body.push_str(&format!("s{i}.finish().join(); println(a{i}[0]);"));
+                }
+            } else {
+                body.push_str("let a=[1]; let s0=TaskScope::new();");
+                if shape == "children" {
+                    for i in 1..size {
+                        body.push_str(&format!("let s{i}=s{}.child();", i - 1));
+                    }
+                    body.push_str(&format!(
+                        "s{}.add(spawn take(a)); s0.finish().join();",
+                        size - 1
+                    ));
+                } else {
+                    body.push_str("s0.add(spawn take(a));");
+                    for _ in 0..size {
+                        body.push_str("s0.finish().join();");
+                    }
+                }
+                body.push_str("println(a[0]);");
+            }
+            super::transfer_ownership::TOTAL_COUNTS.with(|value| value.set((0, 0, 0)));
+            let found = errors(&body);
+            assert!(found.is_empty(), "{shape}: {found:?}");
+            let measured = super::transfer_ownership::TOTAL_COUNTS.with(|value| value.get());
+            eprintln!("scope loans {shape} n={size}: {measured:?}");
+            counts.push((size, measured));
+        }
+        let [(n0, c0), (n1, c1), (n2, c2)] = counts.as_slice() else {
+            unreachable!()
+        };
+        for (a, b, c) in [(c0.0, c1.0, c2.0), (c0.1, c1.1, c2.1), (c0.2, c1.2, c2.2)] {
+            assert!(
+                (c - b) * (n1 - n0) <= (b - a) * (n2 - n1),
+                "{shape}: {counts:?}"
+            );
+        }
     }
 }

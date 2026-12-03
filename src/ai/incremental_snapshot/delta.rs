@@ -393,7 +393,7 @@ impl VerificationSnapshotState {
     }
 
     /// Effect-only projections reuse their body-local semantic data; only the
-    /// solved effect value and source coordinates are refreshed.
+    /// solved effect value, proof evidence and source coordinates are refreshed.
     pub(super) fn merge_effect_only_projections(
         &self,
         frontend: &crate::Frontend,
@@ -405,6 +405,11 @@ impl VerificationSnapshotState {
                 continue;
             }
             let mut cached = self.current_record(&function.id, true);
+            // The current capture already supplied proof evidence, including
+            // failures caused by a changed callee contract. Unlike body-local
+            // facts, a retained proof is not valid merely because this caller's
+            // source was unchanged. Do not overwrite the fresh evidence.
+            cached.semantic.panic_evidence.clear();
             let body = function.body_id.unwrap();
             let (unit, id) = callable_owner(frontend.db.bodies(), body).expect("callable body");
             if let Some(e) = frontend.db.effects.effect_capabilities(unit, id) {

@@ -124,11 +124,11 @@ import std::collections::Array;
 @effects(no_wait) fn transform(s: String) -> String {
     return json::serialize(json::parse(s).unwrap()).unwrap();
 }
-async fn work() -> String {
-    await yield();
+fn work() -> String {
+    yield();
     return transform("{\"a\":\"\\ud83d\\ude00\"}");
 }
-async fn main() {
+fn main() {
     let data = json::parse("{\"a\":1,\"a\":2,\"b\":[\"é\",null]}").unwrap();
     println(json::serialize(json::get(data, "a").unwrap()).unwrap());
     println(json::serialize(json::at(json::get(data, "b").unwrap(), 0).unwrap()).unwrap());
@@ -139,7 +139,7 @@ async fn main() {
     let value = Value::Object([new Member("x", Value::Array(values))]);
     values.push(Value::Null);
     println(json::serialize(value).unwrap());
-    println(await work());
+    println(work());
 }
 "#;
     let (out, ok) = compile_and_run_gc_stress(source);

@@ -17,7 +17,7 @@ use super::*;
 fn lock_lower_01_mutex_form_runs() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let m = Mutex::new(41);
     lock m as mut value {
         value = value + 1;
@@ -39,12 +39,12 @@ async fn main() {
 fn lock_lower_02_mut_binding_write_is_published() {
     let (out, ok) = compile_and_run(
         r#"
-async fn write_it(m: Mutex<i64>) {
+fn write_it(m: Mutex<i64>) {
     lock m as mut value { value = 7; }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await write_it(m);
+    write_it(m);
     lock m as value { println(value); }
 }
 "#,
@@ -59,7 +59,7 @@ async fn main() {
 fn lock_lower_03_shared_binding_reads_current_value() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let m = Mutex::new(1);
     lock m as mut value { value = 2; }
     lock m as first { println(first); }
@@ -88,7 +88,7 @@ class Holder {
         return self.cell;
     }
 }
-async fn main() {
+fn main() {
     let h = new Holder(Mutex::new(0), BlockingCell::new(0));
     lock h.pick() as mut value { value = value + 1; }
     println(h.calls.get());
@@ -136,16 +136,16 @@ fn lock_lower_07_no_lost_updates_on_sixteen_workers() {
 fn lock_lower_08_return_from_body_releases() {
     let (out, ok) = compile_and_run(
         r#"
-async fn take(m: Mutex<i64>) -> i64 {
+fn take(m: Mutex<i64>) -> i64 {
     lock m as mut value {
         value = value + 1;
         return value;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    println(await take(m));
-    println(await take(m));
+    println(take(m));
+    println(take(m));
 }
 "#,
     );
@@ -159,7 +159,7 @@ async fn main() {
 fn lock_lower_09_break_from_body_releases() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let mut i = 0;
     while i < 10 {
@@ -185,7 +185,7 @@ async fn main() {
 fn lock_lower_10_continue_from_body_releases() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let mut i = 0;
     while i < 5 {
@@ -215,7 +215,7 @@ fn maybe(fail: bool) -> Result<i64, Boom> {
     if fail { return Result::Err(new Boom(9)); }
     return Result::Ok(5);
 }
-async fn bump(m: Mutex<i64>, fail: bool) -> Result<i64, Boom> {
+fn bump(m: Mutex<i64>, fail: bool) -> Result<i64, Boom> {
     lock m as mut value {
         value = value + 1;
         let extra = maybe(fail)?;
@@ -223,13 +223,13 @@ async fn bump(m: Mutex<i64>, fail: bool) -> Result<i64, Boom> {
         return Result::Ok(value);
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    match await bump(m, true) {
+    match bump(m, true) {
         Result::Ok(v) => println(v),
         Result::Err(e) => println(e.code),
     }
-    match await bump(m, false) {
+    match bump(m, false) {
         Result::Ok(v) => println(v),
         Result::Err(e) => println(e.code),
     }
@@ -250,7 +250,7 @@ async fn main() {
 fn lock_lower_12_recovered_panic_from_body_releases() {
     let (out, ok) = compile_and_run(
         r#"
-async fn risky(m: Mutex<i64>, boom: bool) {
+fn risky(m: Mutex<i64>, boom: bool) {
     defer match recover() {
         Some(info) => println("recovered"),
         None => println("clean"),
@@ -262,10 +262,10 @@ async fn risky(m: Mutex<i64>, boom: bool) {
         }
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await risky(m, true);
-    await risky(m, false);
+    risky(m, true);
+    risky(m, false);
     lock m as value { println(value); }
 }
 "#,
@@ -282,7 +282,7 @@ async fn main() {
 fn lock_lower_13_defer_ordering_around_the_section() {
     let (out, ok) = compile_and_run(
         r#"
-async fn traced(m: Mutex<i64>) {
+fn traced(m: Mutex<i64>) {
     defer println("5. outside the section");
     lock m as mut value {
         defer println("3. second defer, still holding");
@@ -292,8 +292,8 @@ async fn traced(m: Mutex<i64>) {
     }
     println("4. released, write published");
 }
-async fn main() {
-    await traced(Mutex::new(0));
+fn main() {
+    traced(Mutex::new(0));
 }
 "#,
     );
@@ -315,17 +315,17 @@ async fn main() {
 fn lock_lower_14_defer_runs_once_on_the_return_edge() {
     let (out, ok) = compile_and_run(
         r#"
-async fn traced(m: Mutex<i64>) -> i64 {
+fn traced(m: Mutex<i64>) -> i64 {
     lock m as mut value {
         defer println("cleanup");
         value = value + 1;
         return value;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    println(await traced(m));
-    println(await traced(m));
+    println(traced(m));
+    println(traced(m));
 }
 "#,
     );
@@ -338,7 +338,7 @@ async fn main() {
 fn lock_lower_15_sequential_sections_on_distinct_mutexes() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let left = Mutex::new(1);
     let right = Mutex::new(2);
     lock left as mut a { a = a + 1; }
@@ -359,7 +359,7 @@ async fn main() {
 fn lock_lower_16_same_mutex_reacquired_sequentially() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     lock m as mut a { a = a + 1; }
     lock m as mut b { b = b + 1; }
@@ -382,17 +382,17 @@ async fn main() {
 fn lock_lower_17_mutex_is_shared_across_tasks_not_copied() {
     let (out, ok) = compile_and_run(
         r#"
-async fn once(m: Mutex<i64>) {
+fn once(m: Mutex<i64>) {
     lock m as mut value { value = value + 1; }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let a = spawn once(m);
     let b = spawn once(m);
     let c = spawn once(m);
-    await a;
-    await b;
-    await c;
+    a.join();
+    b.join();
+    c.join();
     lock m as value { println(value); }
 }
 "#,
@@ -407,24 +407,24 @@ async fn main() {
 fn lock_lower_18_independent_mutexes_do_not_interfere() {
     let (out, ok) = compile_and_run(
         r#"
-async fn bump(m: Mutex<i64>, times: i64) {
+fn bump(m: Mutex<i64>, times: i64) {
     let mut i = 0;
     while i < times {
         lock m as mut value { value = value + 1; }
         i = i + 1;
     }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(0);
     let b = Mutex::new(100);
     let t0 = spawn bump(a, 200);
     let t1 = spawn bump(b, 200);
     let t2 = spawn bump(a, 200);
     let t3 = spawn bump(b, 200);
-    await t0;
-    await t1;
-    await t2;
-    await t3;
+    t0.join();
+    t1.join();
+    t2.join();
+    t3.join();
     lock a as va { println(va); }
     lock b as vb { println(vb); }
 }
@@ -460,7 +460,7 @@ fn lock_lower_20_gc_managed_value_survives_gc_stress() {
 fn lock_lower_21_bool_and_float_values_round_trip() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let flag = Mutex::new(false);
     let ratio = Mutex::new(1.5);
     lock flag as mut f { f = true; }
@@ -480,7 +480,7 @@ async fn main() {
 fn lock_lower_22_empty_body_acquires_and_releases() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let m = Mutex::new(5);
     lock m as value { }
     lock m as mut value { }
@@ -500,7 +500,7 @@ async fn main() {
 fn lock_lower_23_long_body_survives_preemption() {
     let (out, ok) = compile_and_run_with_env(
         r#"
-async fn work(m: Mutex<i64>) {
+fn work(m: Mutex<i64>) {
     lock m as mut value {
         let mut i = 0;
         while i < 2000 {
@@ -509,12 +509,12 @@ async fn work(m: Mutex<i64>) {
         }
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let a = spawn work(m);
     let b = spawn work(m);
-    await a;
-    await b;
+    a.join();
+    b.join();
     lock m as value { println(value); }
 }
 "#,
@@ -531,19 +531,19 @@ async fn main() {
 fn lock_lower_24_cancelled_waiter_does_not_wedge_the_mutex() {
     let (out, ok) = compile_and_run(
         r#"
-async fn bump(m: Mutex<i64>, times: i64) {
+fn bump(m: Mutex<i64>, times: i64) {
     let mut i = 0;
     while i < times {
         lock m as mut value { value = value + 1; }
         i = i + 1;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let doomed = spawn bump(m, 500);
     let keep = spawn bump(m, 100);
     doomed.cancel();
-    await keep;
+    keep.join();
     lock m as value {
         println(value >= 100);
     }
@@ -567,20 +567,20 @@ fn lock_lower_25_mutex_in_a_class_field() {
         r#"
 class Account {
     pub balance: Mutex<i64>;
-    pub async fn deposit(self, amount: i64) {
+    pub fn deposit(self, amount: i64) {
         lock self.balance as mut value { value = value + amount; }
     }
-    pub async fn read_balance(self) -> i64 {
+    pub fn read_balance(self) -> i64 {
         lock self.balance as value { return value; }
     }
 }
-async fn main() {
+fn main() {
     let account = new Account(Mutex::new(100));
     let a = spawn account.deposit(10);
     let b = spawn account.deposit(20);
-    await a;
-    await b;
-    println(await account.read_balance());
+    a.join();
+    b.join();
+    println(account.read_balance());
 }
 "#,
     );
@@ -594,7 +594,7 @@ async fn main() {
 fn lock_lower_26_rwlock_read_and_write_forms_run() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let r = RwLock::new(0);
     lock read r as value { println(value); }
     lock write r as mut value { value = 1; }
@@ -613,7 +613,7 @@ async fn main() {
 fn lock_lower_27_mutex_accessors_are_gone_with_a_migration_help() {
     for method in ["get()", "set(1)"] {
         assert_compile_error_contains(
-            &format!("async fn main() {{ let m = Mutex::new(0); m.{method}; }}\n"),
+            &format!("fn main() {{ let m = Mutex::new(0); m.{method}; }}\n"),
             &[
                 "lock <mutex> as [mut] value",
                 "BlockingCell<T>",

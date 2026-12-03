@@ -398,14 +398,14 @@ fn effect_contract_unannotated_execution_is_unchanged() {
 #[test]
 fn effect_contract_mixed_waits_survive_driver_body_queries() {
     for reverse in [false, true] {
-        for (contract, root) in [("no_suspend", "await"), ("no_block", "BlockingCell.get")] {
+        for (contract, root) in [("no_suspend", "sleep"), ("no_block", "BlockingCell.get")] {
             let body = if reverse {
-                "await sleep(1); c.get();"
+                "sleep(1); c.get();"
             } else {
-                "c.get(); await sleep(1);"
+                "c.get(); sleep(1);"
             };
             let fixture = Fixture::new(&format!(
-                "@effects({contract}) async fn f(c: BlockingCell<i64>) {{ {body} }} fn main() {{}}"
+                "@effects({contract}) fn f(c: BlockingCell<i64>) {{ {body} }} fn main() {{}}"
             ));
             for command in ["check", "check", "build"] {
                 let output = fixture.command(command);
@@ -634,16 +634,16 @@ fn io_contract_driver_imports_builtins_and_cache() {
     for (import, call) in [
         ("import std::fs;", "fs::exists(\"missing\");"),
         ("import std::fs as files;", "files::exists(\"missing\");"),
-        ("import std::fs;", "await fs::exists_async(\"missing\");"),
+        ("import std::fs;", "fs::exists_async(\"missing\").join();"),
         ("import std::net;", "net::bind(\"127.0.0.1:0\");"),
         (
             "import std::net;",
-            "await net::connect_async(\"127.0.0.1:1\");",
+            "net::connect_async(\"127.0.0.1:1\").join();",
         ),
     ] {
         fs::write(
             fixture.0.join("main.wi"),
-            format!("{import} @effects(no_io) async fn guard() {{ {call} }} fn main() {{}}"),
+            format!("{import} @effects(no_io) fn guard() {{ {call} }} fn main() {{}}"),
         )
         .unwrap();
         let output = fixture.command("check");
@@ -1400,18 +1400,15 @@ fn panic_allocation_generic_error_conversion() {
 }
 
 #[test]
-fn no_alloc_async_call_through_dispatch() {
+fn no_alloc_spawn_through_dispatch() {
     for (receiver, overridden) in [("Base", true), ("D", true), ("Base", false)] {
         let (modifier, body) = if overridden {
-            (
-                "open",
-                "pub override async fn run(self) -> i64 { return 2; }",
-            )
+            ("open", "pub override fn run(self) -> i64 { return 2; }")
         } else {
             ("", "")
         };
         let source = format!(
-            "open class Base {{ pub {modifier} async fn run(self) -> i64 {{ return 1; }} }} class D extends Base {{ {body} }} @effects(no_alloc) fn f(x: {receiver}) {{ let _ = x.run(); }} @effects(no_alloc) fn sync_ok(x: {receiver}) {{ }} fn main() {{}}"
+            "open class Base {{ pub {modifier} fn run(self) -> i64 {{ return 1; }} }} class D extends Base {{ {body} }} @effects(no_alloc) fn f(x: {receiver}) {{ let _ = spawn x.run(); }} @effects(no_alloc) fn sync_ok(x: {receiver}) {{ x.run(); }} fn main() {{}}"
         );
         for command in ["check", "build"] {
             let output = Fixture::new(&source).command(command);
@@ -1436,7 +1433,7 @@ fn contract_diagnostics_locate_offset_witnesses() {
             "f -> allocation",
         ),
         (
-            "async fn h() -> i64 { return 1; }\n@effects(no_alloc) fn k() {\n  let _ = spawn h();\n}\nfn main() {}",
+            "fn h() -> i64 { return 1; }\n@effects(no_alloc) fn k() {\n  let _ = spawn h();\n}\nfn main() {}",
             "main.wi:3:",
             "k -> allocation",
         ),

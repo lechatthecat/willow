@@ -106,7 +106,7 @@ fn divguard_12_guard_in_class_method() {
 #[test]
 fn divguard_13_guard_in_async_fn() {
     let out = div_panic_output(
-        "async fn f(a: i64, b: i64) -> i64 { return a / b; }\nasync fn main() { println(await f(1, 0)); }",
+        "fn f(a: i64, b: i64) -> i64 { return a / b; }\nfn main() { println(f(1, 0)); }",
     );
     assert!(out.contains("division by zero"), "{out}");
 }

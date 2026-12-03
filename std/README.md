@@ -413,7 +413,7 @@ TCP with numeric `IP:port` addresses (no DNS lookup).
 | Type | Construct | Methods |
 | --- | --- | --- |
 | `Channel<T>` | `Channel<T>::new()`, `Channel<T>::with_capacity(n)` | `send(v)`, `recv()`, `recv_opt()`, `close()` |
-| `Task<T>`, `JoinHandle<T>` (same type) | calling an `async fn` | `await`, `cancel()`, `is_cancelled()`, `result()` |
+| `Task<T>`, `JoinHandle<T>` (same type) | `spawn f(args)` | `join()`, `join_result()`, `cancel()`, `is_cancelled()` |
 | `TaskScope` | `TaskScope::new()` | `add(task)`, `child()`, `cancel()`, `is_cancelled()`, `finish()` |
 | `CancellationToken` | `CancellationToken::new()` | `cancel()`, `is_cancelled()`, `child()`, `attach(task)` |
 | `Mutex<T>`, `RwLock<T>` | `Mutex::new(v)`, `RwLock::new(v)` | `lock m as mut v { ... }`, `lock read` / `lock write` |

@@ -472,16 +472,16 @@ class FrameDog implements SendGreeter {
     pub name: String;
     pub fn greet(self) -> String { return "dog:" + self.name; }
 }
-async fn exercise() -> String {
+fn exercise() -> String {
     let values: Channel<SendGreeter> = Channel::new();
     let dog = new FrameDog("frame");
-    await yield();
+    yield();
     values.send(dog);
-    await yield();
+    yield();
     gc_minor_collect();
     return values.recv().greet() + ":" + dog.name;
 }
-async fn main() { println(await exercise()); }
+fn main() { println(exercise()); }
 "#;
     let (output, success) = compile_and_run_gc_stress_all(source);
     assert!(success, "{output}");

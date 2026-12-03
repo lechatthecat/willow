@@ -175,8 +175,8 @@ fn main() { exercise(); }
 #[test]
 fn defer_term_20_cooperative_return_does_not_append_ready_after_panic() {
     let source = r#"
-async fn worker() -> i64 {
-    await sleep(0);
+fn worker() -> i64 {
+    sleep(0);
     if true {
         defer match recover() {
             Some(info) => println("async:" + info.message),
@@ -188,7 +188,7 @@ async fn worker() -> i64 {
     return 8;
 }
 
-async fn main() { println(await worker()); }
+fn main() { println(worker()); }
 "#;
     let (out, ok) = compile_and_run_with_env(
         source,

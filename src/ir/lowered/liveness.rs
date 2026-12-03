@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet};
 use super::async_liveness::{clear_local_scratch, instruction_use_def, terminator_uses};
 use super::{LirLocalId, SourceBlock, SourceTerminator};
 
+mod executable;
+pub(crate) use executable::visit_instruction_locals;
+
 #[cfg(test)]
 thread_local! {
     /// Liveness solves on this thread, for duplicate-analysis tests.
@@ -40,11 +43,6 @@ impl BlockSets {
 
     fn row_mut(&mut self, block: usize) -> &mut [u64] {
         &mut self.bits[block * self.words..(block + 1) * self.words]
-    }
-
-    fn push_row(&mut self, row: &[u64]) {
-        self.rows += 1;
-        self.bits.extend_from_slice(row);
     }
 
     pub(crate) fn iter(&self, block: usize) -> impl Iterator<Item = LirLocalId> + '_ {
@@ -145,19 +143,6 @@ impl Liveness {
             }
         }
         solve(uses, defs, &preds)
-    }
-
-    /// Record a block appended after solving whose only successor is
-    /// `target` and which neither reads nor writes a local (an edge block
-    /// holding root clears). Existing rows are unchanged: the predecessor
-    /// edge now reaches an identical live-in set.
-    pub(crate) fn push_forwarding_block(&mut self, target: usize) {
-        let empty = vec![0; self.uses.words];
-        self.uses.push_row(&empty);
-        self.defs.push_row(&empty);
-        let live = self.live_in.row(target).to_vec();
-        self.live_in.push_row(&live);
-        self.live_out.push_row(&live);
     }
 
     #[cfg(test)]
@@ -528,16 +513,6 @@ mod tests {
             }
             graph.check();
         }
-    }
-
-    #[test]
-    fn forwarding_block_reuses_target_live_in() {
-        let mut live = wide(3, 70).solve();
-        live.push_forwarding_block(2);
-        assert_eq!(live.live_in.row(3), live.live_in.row(2));
-        assert_eq!(live.live_out.row(3), live.live_in.row(2));
-        assert!(live.uses.row(3).iter().all(|&word| word == 0));
-        assert_eq!(live.set_bytes(), 4 * 4 * 2 * 8);
     }
 
     #[test]

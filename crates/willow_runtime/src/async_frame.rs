@@ -1,4 +1,4 @@
-// Async future frame — GC-managed heap objects for suspended async fn coroutines.
+// Async future frame — GC-managed heap objects for suspended compiler continuations.
 //
 // An async frame is allocated through the layout-aware GC allocation path.
 // The compiler accesses frame fields directly via Cranelift load/store
@@ -74,7 +74,7 @@ pub const ASYNC_FRAME_STATUS_OFFSET: usize = willow_abi::async_frame::header_wor
 // written the result slot, so an `Acquire` reader that sees a terminal code is
 // guaranteed to see the result too.
 //
-// Language-visible queries (`await task`, `await task.result()`,
+// Language-visible queries (`task.join()`, `task.join_result()`,
 // `is_cancelled`) read this word instead of looking the task up in the
 // scheduler's table, so they neither take the global scheduler lock nor depend
 // on the heavy `RuntimeTask` record still existing.
@@ -339,6 +339,51 @@ pub extern "C" fn willow_async_frame_alloc(slot_count: i64, gc_slot_mask: u64) -
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Allocate a nonmoving task frame with scalable tracing metadata.
+///
+/// # Safety
+/// `descriptor` is immutable, aligned `[word_count, bits...]` storage covering
+/// the entire payload, including three non-reference header words. It must
+/// outlive every frame allocated with it; `layout_id` describes that bitmap.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_async_frame_alloc_bitmap(
+    layout_id: i64,
+    payload_size: i64,
+    descriptor: *const u64,
+) -> *mut u8 {
+    assert!(!descriptor.is_null());
+    assert!(payload_size >= ASYNC_FRAME_HEADER_BYTES as i64 && payload_size % 8 == 0);
+    // SAFETY: the caller supplies immutable aligned descriptor storage.
+    unsafe {
+        assert_eq!(
+            *descriptor as usize,
+            (payload_size as usize / 8).div_ceil(64)
+        );
+        assert_eq!(
+            *descriptor.add(1) & 7,
+            0,
+            "frame header cannot contain references"
+        );
+    }
+    // SAFETY: validated bitmap dimensions and forwarded descriptor lifetime.
+    let frame = unsafe {
+        crate::gc::willow_gc_alloc_layout(
+            layout_id as u64,
+            i64::from(willow_abi::GC_BITMAP_FRAME_TYPE_ID),
+            payload_size,
+            descriptor as u64,
+        )
+    };
+    crate::frame_lifetime::record(
+        crate::frame_lifetime::FrameEventKind::Created,
+        frame as usize,
+        crate::frame_reclaim::current_epoch(),
+        payload_size as u64 + std::mem::size_of::<crate::gc::GcHeader>() as u64,
+    );
+    frame
+}
 
 #[cfg(test)]
 mod tests {
@@ -925,8 +970,8 @@ mod tests {
     // -------------------------------------------------------------------------
     // Frame status word.
     //
-    // Terminal status lives in the fixed header so that `await task`,
-    // `await task.result()` and `is_cancelled` can answer from the frame the
+    // Terminal status lives in the fixed header so that `task.join()`,
+    // `task.join_result()` and `is_cancelled` can answer from the frame the
     // caller already holds, with no scheduler lock and no dependency on the
     // task record still being retained. Perspectives covered here:
     //

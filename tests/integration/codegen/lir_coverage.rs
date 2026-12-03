@@ -154,17 +154,17 @@ fn main() { println(1); }
 fn lirreq_48_async_functions_without_language_suspension_are_lir() {
     let (ok, stderr) = compile_with_compiler_env(
         r#"
-async fn work(n: i64) -> i64 { return n + 1; }
-async fn main() { spawn work(1); }
+fn work(n: i64) -> i64 { return n + 1; }
+fn main() { spawn work(1); }
 "#,
         LIR_LOG,
     );
     assert!(
-        ok && stderr.contains("[lir] compiling async `work` from lowered IR")
+        ok && stderr.contains("[lir] compiling `work` from lowered IR")
             // `main` is the program's first task; its body is an ordinary
             // synchronous entry.
             && stderr.contains("[lir] compiling `main` from lowered IR"),
-        "non-suspending async poll bodies must compile from LIR and report it: {stderr}"
+        "non-suspending native bodies must compile from LIR and report it: {stderr}"
     );
 }
 
@@ -175,10 +175,10 @@ fn lirreq_48b_awaiting_async_bodies_are_lir_too() {
     // suspending body itself is walked, and says so.
     let (ok, stderr) = compile_with_compiler_env(
         r#"
-async fn work(n: i64) -> i64 { return n + 1; }
+fn work(n: i64) -> i64 { yield(); return n + 1; }
 
-async fn main() {
-    let v = await work(1);
+fn main() {
+    let v = work(1);
     println(v);
 }
 "#,

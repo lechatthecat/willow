@@ -4,24 +4,24 @@ use super::*;
 fn async_deadlock_reports_unfinished_main() {
     let cases = [
         r#"
-async fn worker(c: Channel<i64>) -> i64 { return c.recv(); }
-async fn main() {
+fn worker(c: Channel<i64>) -> i64 { return c.recv(); }
+fn main() {
     let c = Channel<i64>::new();
     let t = spawn worker(c);
     println("waiting");
-    println(await t);
+    println(t.join());
     println("UNREACHABLE");
 }
 "#,
         r#"
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     println(c.recv());
     println("UNREACHABLE");
 }
 "#,
         r#"
-async fn main() -> Result<void, String> {
+fn main() -> Result<void, String> {
     let c = Channel<i64>::new();
     println(c.recv());
     println("UNREACHABLE");
@@ -29,7 +29,7 @@ async fn main() -> Result<void, String> {
 }
 "#,
         r#"
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     select { let v = c.recv() => { println(v); } }
     println("UNREACHABLE");
@@ -37,49 +37,49 @@ async fn main() {
 
 "#,
         r#"
-async fn relay(x: Channel<i64>, y: Channel<i64>) { y.send(x.recv()); }
-async fn main() {
+fn relay(x: Channel<i64>, y: Channel<i64>) { y.send(x.recv()); }
+fn main() {
     let x = Channel<i64>::new(); let y = Channel<i64>::new();
     let a = spawn relay(x, y); let b = spawn relay(y, x);
-    await a; await b;
+    a.join(); b.join();
     println("UNREACHABLE");
 }
 "#,
         r#"
-async fn main() {
+fn main() {
     let c = Channel<i64>::with_capacity(1);
     c.send(1); c.send(2);
     println("UNREACHABLE");
 }
 "#,
         r#"
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     c.recv_opt();
     println("UNREACHABLE");
 }
 "#,
         r#"
-async fn receiver(c: Channel<i64>) { c.recv(); }
-async fn middle(c: Channel<i64>) { let t = spawn receiver(c); await t; }
-async fn main() {
-    let c = Channel<i64>::new(); let t = spawn middle(c); await t;
+fn receiver(c: Channel<i64>) { c.recv(); }
+fn middle(c: Channel<i64>) { let t = spawn receiver(c); t.join(); }
+fn main() {
+    let c = Channel<i64>::new(); let t = spawn middle(c); t.join();
     println("UNREACHABLE");
 }
 "#,
         r#"
-async fn main() {
+fn main() {
     let a = Channel<i64>::new(); let b = Channel<i64>::new();
     select { let x = a.recv() => {} let y = b.recv() => {} }
     println("UNREACHABLE");
 }
 "#,
         r#"
-async fn receiver(c: Channel<i64>) { c.recv(); }
-async fn main() {
+fn receiver(c: Channel<i64>) { c.recv(); }
+fn main() {
     let a = Channel<i64>::new(); let b = Channel<i64>::new();
     let t = spawn receiver(a);
-    select { let x = await t => {} let y = b.recv() => {} }
+    select { let x = t.join() => {} let y = b.recv() => {} }
     println("UNREACHABLE");
 }
 "#,
@@ -139,14 +139,14 @@ async fn main() {
 
 #[test]
 fn permanent_wait_compile_witnesses() {
-    let worker = "async fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); await t; }";
+    let worker = "fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); t.join(); }";
     let cases = [
         "fn main() { let ch = Channel<i64>::new(); println(ch.recv()); }".to_string(),
         format!(
-            "{worker} async fn main() {{ let c = Channel<Task<void>>::new(); let t = spawn waiter(c); c.send(t); await t; }}"
+            "{worker} fn main() {{ let c = Channel<Task<void>>::new(); let t = spawn waiter(c); c.send(t); t.join(); }}"
         ),
         format!(
-            "{worker} async fn main() {{ let a = Channel<Task<void>>::new(); let b = Channel<Task<void>>::new(); let x = spawn waiter(a); let y = spawn waiter(b); a.send(y); b.send(x); await x; }}"
+            "{worker} fn main() {{ let a = Channel<Task<void>>::new(); let b = Channel<Task<void>>::new(); let x = spawn waiter(a); let y = spawn waiter(b); a.send(y); b.send(x); x.join(); }}"
         ),
     ];
     for source in cases {
@@ -258,7 +258,7 @@ fn permanent_wait_imported_main_is_not_entry() {
         &[
             (
                 "main.wi",
-                "import worker; async fn wrapper() { worker::main(); } async fn main() { let t = spawn wrapper(); select { let v = await t => {} sleep(1) => {} } }",
+                "import worker; fn wrapper() { worker::main(); } fn main() { let t = spawn wrapper(); select { let v = t.join() => {} sleep(1) => {} } }",
             ),
             (
                 "worker.wi",
@@ -278,49 +278,49 @@ fn permanent_wait_imported_main_is_not_entry() {
 fn async_deadlock_preserves_wake_sources_and_detached_exit() {
     let cases = [
         // Empty main and completed/retired main must not look blocked.
-        ("async fn main() {}", ""),
-        ("async fn main() { await yield(); println(42); }", "42\n"),
+        ("fn main() {}", ""),
+        ("fn main() { yield(); println(42); }", "42\n"),
         (include_str!("../../../example/async_sleep.wi"), "42\n"),
         // Returning main never waits for detached blocked, sleeping, or
         // runnable tasks to finish. Observe the actual peer state before returning.
         (
             r#"
-async fn blocked(c: Channel<i64>, ready: Channel<i64>) { ready.send(test_current_task()); c.recv(); }
-async fn main() {
+fn blocked(c: Channel<i64>, ready: Channel<i64>) { ready.send(test_current_task()); c.recv(); }
+fn main() {
     let c = Channel<i64>::new(); let ready = Channel<i64>::new(); let t = spawn blocked(c, ready);
-    let id = ready.recv(); while !test_task_parked(id) { await yield(); } println(42);
+    let id = ready.recv(); while !test_task_parked(id) { yield(); } println(42);
 }
 "#,
             "42\n",
         ),
         (
             r#"
-async fn later(ready: Channel<i64>) { ready.send(test_current_task()); await sleep(30); println("UNREACHABLE"); }
-async fn main() { test_set_time(0); let ready = Channel<i64>::new(); let t = spawn later(ready); let id = ready.recv(); while !test_task_parked(id) { await yield(); } println(42); }
+fn later(ready: Channel<i64>) { ready.send(test_current_task()); sleep(30); println("UNREACHABLE"); }
+fn main() { test_set_time(0); let ready = Channel<i64>::new(); let t = spawn later(ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } println(42); }
 "#,
             "42\n",
         ),
         (
             r#"
-async fn spin(started: AtomicBool) { started.store(true); while true { await yield(); } }
-async fn main() { let started = AtomicBool::new(false); let _t = spawn spin(started); while !started.load() { await yield(); } println(42); }
+fn spin(started: AtomicBool) { started.store(true); while true { yield(); } }
+fn main() { let started = AtomicBool::new(false); let _t = spawn spin(started); while !started.load() { yield(); } println(42); }
 "#,
             "42\n",
         ),
         // A timer can make another task runnable, which then wakes main.
         (
             r#"
-async fn producer(c: Channel<i64>, caller: i64) { while !test_task_parked(caller) { await yield(); } await sleep(10); c.send(42); }
-async fn main() {
+fn producer(c: Channel<i64>, caller: i64) { while !test_task_parked(caller) { yield(); } sleep(10); c.send(42); }
+fn main() {
     let c = Channel<i64>::new(); let t = spawn producer(c, test_current_task());
-    println(c.recv()); await t;
+    println(c.recv()); t.join();
 }
 "#,
             "42\n",
         ),
         (
             r#"
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     select { let v = c.recv() => { println(v); } sleep(10) => { println(42); } }
 }
@@ -329,7 +329,7 @@ async fn main() {
         ),
         (
             r#"
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     select { let v = c.recv() => { println(v); } default => { println(42); } }
 }

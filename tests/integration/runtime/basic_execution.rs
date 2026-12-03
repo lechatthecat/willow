@@ -208,13 +208,13 @@ fn test_debug_build_embeds_async_stack_metadata_in_binary() {
     let bin_path = temp_path(format!("willow_async_metadata_{}", id));
 
     let source = r#"
-async fn wait_value() -> i64 {
-    await sleep(1);
+fn wait_value() -> i64 {
+    sleep(1);
     return 42;
 }
 
-async fn main() {
-    let value = await wait_value();
+fn main() {
+    let value = wait_value();
     println(value);
 }
 "#;
@@ -241,10 +241,10 @@ async fn main() {
 
     assert!(metadata.contains("function name=wait_value line="));
     assert!(metadata.contains("function name=main line="));
-    assert!(metadata.contains("  async=true"));
-    assert!(metadata.contains("  async_stack_frame name=wait_value"));
-    assert!(metadata.contains("  async_stack_frame name=main"));
-    assert!(metadata.contains("  await line="));
+    assert!(metadata.contains("  suspends=true"));
+    assert!(metadata.contains("  continuation_frame name=wait_value"));
+    assert!(metadata.contains("  continuation_frame name=main"));
+    assert!(metadata.contains("  suspension block="));
 }
 
 #[test]

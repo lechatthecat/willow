@@ -10,7 +10,7 @@ fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }
 // so it never matches the one-parameter calls made under the lock below.
 fn drain(ch: Channel<i64>, extra: i64) -> i64 { return ch.recv() + extra; }
 
-async fn main() {
+fn main() {
     let counter = Mutex::new(40);
     let op = inc;
     lock counter as value {

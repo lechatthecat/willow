@@ -107,21 +107,21 @@ fn main() {
 fn test_mutex_passed_across_async_tasks() {
     let (out, ok) = compile_and_run(
         r#"
-async fn bump(m: Mutex<i64>, n: i64) -> i64 {
+fn bump(m: Mutex<i64>, n: i64) -> i64 {
     let mut i = 0;
     while i < n {
         lock m as mut cell { cell = cell + 1; }
-        await yield();
+        yield();
         i = i + 1;
     }
     return n;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let a = spawn bump(m, 3);
-    await a;
+    a.join();
     let b = spawn bump(m, 4);
-    await b;
+    b.join();
     lock m as cell {
         println(cell);   // 7
     }
@@ -183,32 +183,29 @@ fn test_rwlock_has_no_get() {
     );
 }
 
-// Case A: an async fn already returns Task<ReturnType>, so its
-// declared return type must be the awaited value, not a task handle (E0809).
+// Returning a scalar where an explicit task handle is declared remains a
+// type mismatch; ordinary waiting calls retain their declared result type.
 #[test]
 fn test_async_return_task_handle_rejected_task() {
     assert_compile_error_contains(
-        "async fn f() -> Task<i64> { return 1; }\nfn main() {}\n",
-        &[
-            "error[E0809]",
-            "async fn return type must be the awaited value",
-        ],
+        "fn f() -> Task<i64> { return 1; }\nfn main() {}\n",
+        &["error[E0201]", "mismatched types"],
     );
 }
 
 #[test]
 fn test_async_return_task_handle_rejected_future() {
     assert_compile_error_contains(
-        "async fn f() -> Future<i64> { return 1; }\nfn main() {}\n",
-        &["error[E0809]"],
+        "fn f() -> Future<i64> { return 1; }\nfn main() {}\n",
+        &["error[E0201]", "mismatched types"],
     );
 }
 
 #[test]
 fn test_async_return_task_handle_rejected_join_handle() {
     assert_compile_error_contains(
-        "async fn f() -> JoinHandle<i64> { return 1; }\nfn main() {}\n",
-        &["error[E0809]"],
+        "fn f() -> JoinHandle<i64> { return 1; }\nfn main() {}\n",
+        &["error[E0201]", "mismatched types"],
     );
 }
 
@@ -217,8 +214,8 @@ fn test_async_return_plain_value_allowed() {
     // The awaited-value annotation (`-> i64`) is fine and yields an awaitable task.
     let (out, ok) = compile_and_run(
         r#"
-async fn f() -> i64 { await yield(); return 7; }
-async fn main() { println(await f()); }
+fn f() -> i64 { yield(); return 7; }
+fn main() { println(f()); }
 "#,
     );
     assert!(ok);
@@ -229,10 +226,10 @@ async fn main() { println(await f()); }
 fn test_async_call_is_awaitable_without_spawn() {
     let (out, ok) = compile_and_run(
         r#"
-async fn work(x: i64) -> i64 { await yield(); return x * 2; }
-async fn main() {
+fn work(x: i64) -> i64 { yield(); return x * 2; }
+fn main() {
     let t = spawn work(21);
-    println(await t);
+    println(t.join());
 }
 "#,
     );
@@ -244,16 +241,16 @@ async fn main() {
 fn test_async_call_concurrent_awaits_without_spawn() {
     let (out, ok) = compile_and_run(
         r#"
-async fn work(id: i64, ticks: i64) -> i64 {
+fn work(id: i64, ticks: i64) -> i64 {
     let mut i = 0;
-    while i < ticks { await yield(); i = i + 1; }
+    while i < ticks { yield(); i = i + 1; }
     return id * 100 + i;
 }
-async fn main() {
+fn main() {
     let a = spawn work(1, 2);
     let b = spawn work(2, 3);
-    println(await a);
-    println(await b);
+    println(a.join());
+    println(b.join());
 }
 "#,
     );
@@ -265,9 +262,9 @@ async fn main() {
 fn test_async_call_await_inline_without_spawn() {
     let (out, ok) = compile_and_run(
         r#"
-async fn square(x: i64) -> i64 { await yield(); return x * x; }
-async fn main() {
-    println(await square(5));
+fn square(x: i64) -> i64 { yield(); return x * x; }
+fn main() {
+    println(square(5));
 }
 "#,
     );
@@ -283,16 +280,16 @@ fn test_await_returns_when_target_completes_not_draining_all() {
     // even though b is unrelated and never awaited.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn a_task() -> i64 { return 1; }
-async fn b_task(gate: Channel<i64>, ready: Channel<i64>) -> i64 { println(91); ready.send(test_current_task()); gate.recv(); println(92); return 2; }
-async fn main() {
+fn a_task() -> i64 { return 1; }
+fn b_task(gate: Channel<i64>, ready: Channel<i64>) -> i64 { println(91); ready.send(test_current_task()); gate.recv(); println(92); return 2; }
+fn main() {
     let a = spawn a_task();
     let gate = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let b = spawn b_task(gate, ready);
     let id = ready.recv();
-    while !test_task_parked(id) { await yield(); }
-    println(await a);
+    while !test_task_parked(id) { yield(); }
+    println(a.join());
     println(99);
 }
 "#,
@@ -314,13 +311,13 @@ fn test_unrelated_task_is_still_awaitable_afterwards() {
     // await completes.
     let (out, ok) = compile_and_run(
         r#"
-async fn a_task() -> i64 { return 1; }
-async fn b_task() -> i64 { println(91); await yield(); println(92); return 2; }
-async fn main() {
+fn a_task() -> i64 { return 1; }
+fn b_task() -> i64 { println(91); yield(); println(92); return 2; }
+fn main() {
     let a = spawn a_task();
     let b = spawn b_task();
-    println(await a);
-    println(await b);
+    println(a.join());
+    println(b.join());
     println(99);
 }
 "#,
@@ -345,9 +342,9 @@ fn test_await_drives_target_dependencies() {
     // a awaits c, so awaiting a must still drive c to completion.
     let (out, ok) = compile_and_run(
         r#"
-async fn c_task() -> i64 { await yield(); return 5; }
-async fn a_task() -> i64 { let c = spawn c_task(); return await c + 1; }
-async fn main() { let a = spawn a_task(); println(await a); }
+fn c_task() -> i64 { yield(); return 5; }
+fn a_task() -> i64 { let c = spawn c_task(); return c.join() + 1; }
+fn main() { let a = spawn a_task(); println(a.join()); }
 "#,
     );
     assert!(ok);
@@ -360,19 +357,19 @@ fn test_await_does_not_hang_on_unrelated_long_task() {
     // the target, so completion cannot rely on a long workload finishing.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn quick() -> i64 { await yield(); return 42; }
-async fn slow(gate: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn quick() -> i64 { yield(); return 42; }
+fn slow(gate: Channel<i64>, ready: Channel<i64>) -> i64 {
     ready.send(test_current_task());
     return gate.recv();
 }
-async fn main() {
+fn main() {
     let a = spawn quick();
     let gate = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let b = spawn slow(gate, ready);
     let id = ready.recv();
-    while !test_task_parked(id) { await yield(); }
-    println(await a);
+    while !test_task_parked(id) { yield(); }
+    println(a.join());
     println(777);
 }
 "#,
@@ -402,19 +399,19 @@ fn test_thirty_concurrent_tasks_sum_465() {
     let (out, ok) = compile_and_run(
         r#"
 import std::collections::Array;
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     let mut i = 0;
     let ticks = id % 5 + 1;
-    while i < ticks { await yield(); i = i + 1; }
+    while i < ticks { yield(); i = i + 1; }
     return id;
 }
-async fn main() {
+fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut id = 1;
     while id <= 30 { tasks.push(spawn worker(id)); id = id + 1; }
     let mut total = 0;
     let mut k = 0;
-    while k < tasks.len() { total = total + await tasks[k]; k = k + 1; }
+    while k < tasks.len() { total = total + tasks[k].join(); k = k + 1; }
     println(total);   // 465
 }
 "#,
@@ -429,19 +426,19 @@ fn test_async_suspension_two_concurrent_timers() {
     // executor drives both concurrently to completion.
     let (stdout, ok) = compile_and_run(
         r#"
-async fn worker(id: i64, ticks: i64) -> i64 {
+fn worker(id: i64, ticks: i64) -> i64 {
     let mut i = 0;
     while i < ticks {
-        await sleep(1);
+        sleep(1);
         i = i + 1;
     }
     return id * 100 + i;
 }
-async fn main() {
+fn main() {
     let a = spawn worker(1, 2);
     let b = spawn worker(2, 3);
-    println(await a);
-    println(await b);
+    println(a.join());
+    println(b.join());
 }
 "#,
     );
@@ -453,11 +450,11 @@ async fn main() {
 fn test_async_suspension_locals_live_across_await() {
     let (stdout, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let mut sum = 0;
     let mut i = 1;
     while i <= 3 {
-        await yield();
+        yield();
         sum = sum + i;
         i = i + 1;
     }
@@ -473,17 +470,17 @@ async fn main() {
 fn test_async_suspension_nested_await_passes_values() {
     let (stdout, ok) = compile_and_run(
         r#"
-async fn inner(x: i64) -> i64 {
-    await yield();
+fn inner(x: i64) -> i64 {
+    yield();
     return x + 1;
 }
-async fn outer(x: i64) -> i64 {
-    let a = await inner(x);
-    let b = await inner(a);
+fn outer(x: i64) -> i64 {
+    let a = inner(x);
+    let b = inner(a);
     return b;
 }
-async fn main() {
-    println(await outer(10));
+fn main() {
+    println(outer(10));
 }
 "#,
     );
@@ -498,13 +495,13 @@ fn test_async_suspension_panic_renders_async_chain() {
     // scheduler flattens the OS call stack, so this comes from runtime state.
     let (out, ok) = compile_and_run_check_exit(
         r#"
-async fn inner(x: i64) -> i64 {
-    await yield();
+fn inner(x: i64) -> i64 {
+    yield();
     panic("boom in inner");
     return x;
 }
-async fn main() {
-    let r = await inner(5);
+fn main() {
+    let r = inner(5);
     println(r);
 }
 "#,
@@ -523,13 +520,13 @@ async fn main() {
 fn test_async_sleep_mvp_compiles_and_runs() {
     let (stdout, ok) = compile_and_run(
         r#"
-async fn wait_value() -> i64 {
-    await sleep(0);
+fn wait_value() -> i64 {
+    sleep(0);
     return 42;
 }
 
-async fn main() {
-    let value = await wait_value();
+fn main() {
+    let value = wait_value();
     println(value);
 }
 "#,
@@ -542,29 +539,29 @@ async fn main() {
 fn test_async_task_values_are_awaitable() {
     let (stdout, ok) = compile_and_run(
         r#"
-async fn number() -> i64 {
+fn number() -> i64 {
     return 7;
 }
 
-async fn flag() -> bool {
+fn flag() -> bool {
     return true;
 }
 
-async fn ratio() -> f64 {
+fn ratio() -> f64 {
     return 2.5;
 }
 
-async fn word() -> String {
+fn word() -> String {
     return "ok";
 }
 
-async fn main() {
+fn main() {
     let number_task = spawn number();
-    let value = await number_task;
+    let value = number_task.join();
     println(value);
-    println(await flag());
-    println(await ratio());
-    println(await word());
+    println(flag());
+    println(ratio());
+    println(word());
 }
 "#,
     );
@@ -576,17 +573,19 @@ async fn main() {
 fn test_async_mut_function_pointer_reference_parameter_reports_e1707() {
     assert_compile_error_contains(
         r#"
-async fn update(x: &mut fn(i64) -> i64) {
+fn update(x: &mut fn(i64) -> i64) {
 }
 
 fn main() {
-    println(1);
+    let mut callback = |x:i64| x;
+    let task = spawn update(&callback);
+    task.join();
 }
 "#,
         &[
             "error[E1707]",
-            "reference parameter `x` has an unsupported type for async function",
-            "`&mut` parameter type has no supported async borrow representation",
+            "reference argument has an unsupported type for a spawned call",
+            "`&mut` parameter type has no supported task borrow representation",
         ],
     );
 }
@@ -595,17 +594,19 @@ fn main() {
 fn test_async_function_pointer_reference_parameter_reports_e1707() {
     assert_compile_error_contains(
         r#"
-async fn read(x: & fn(i64) -> i64) {
+fn read(x: & fn(i64) -> i64) {
 }
 
 fn main() {
-    println(1);
+    let callback = |x:i64| x;
+    let task = spawn read(&callback);
+    task.join();
 }
 "#,
         &[
             "error[E1707]",
-            "reference parameter `x` has an unsupported type for async function",
-            "`&` parameter type has no supported async borrow representation",
+            "reference argument has an unsupported type for a spawned call",
+            "`&` parameter type has no supported task borrow representation",
         ],
     );
 }
@@ -614,13 +615,13 @@ fn main() {
 fn test_task_await_mvp_compiles_and_runs() {
     let (stdout, ok) = compile_and_run(
         r#"
-async fn work(x: i64) -> i64 {
+fn work(x: i64) -> i64 {
     return x * 2;
 }
 
-async fn main() {
+fn main() {
     let h = spawn work(21);
-    println(await h);
+    println(h.join());
 }
 "#,
     );
@@ -632,17 +633,17 @@ async fn main() {
 fn test_spawn_multiple_parallel_tasks_compile_and_run() {
     let (stdout, ok) = compile_and_run(
         r#"
-async fn square(x: i64) -> i64 {
+fn square(x: i64) -> i64 {
     return x * x;
 }
 
-async fn main() {
+fn main() {
     let a = spawn square(3);
     let b = spawn square(4);
     let c = spawn square(5);
-    println(await a);
-    println(await b);
-    println(await c);
+    println(a.join());
+    println(b.join());
+    println(c.join());
 }
 "#,
     );
@@ -651,24 +652,11 @@ async fn main() {
 }
 
 #[test]
-fn test_await_outside_async_reports_e0801() {
-    assert_compile_error_contains(
-        r#"
-fn value() -> i64 {
-    return 1;
-}
-
-fn main() {
-    await value();
-}
-"#,
-        &[
-            "error[E0801]",
-            "`await` can only be used inside an async function",
-            "`await` used in a non-async function",
-            "help: make the enclosing function `async`",
-        ],
-    );
+fn test_ordinary_function_may_call_waiting_function() {
+    let (out, ok) =
+        compile_and_run("fn value() -> i64 { yield(); return 1; } fn main() { println(value()); }");
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 #[test]
@@ -691,18 +679,14 @@ fn main() {
 }
 
 #[test]
-fn test_await_non_future_reports_e0803() {
+fn test_removed_await_reports_migration_before_operand_types() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let value = await 1;
 }
 "#,
-        &[
-            "error[E0803]",
-            "cannot await value of type `i64`",
-            "expected an awaitable",
-        ],
+        &["error[E0817]", "`await` has been removed"],
     );
 }
 
@@ -718,12 +702,12 @@ fn heavy(n: i64) -> i64 {
     return i;
 }
 
-async fn run() -> i64 {
+fn run() -> i64 {
     return heavy(10);
 }
 
-async fn main() {
-    await run();
+fn main() {
+    run();
 }
 "#,
         &[

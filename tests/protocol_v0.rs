@@ -345,7 +345,7 @@ fn backend_symbol_errors_are_delivered_to_the_request() {
 fn imported_backend_warning_has_a_resolved_path_and_does_not_fail_build() {
     let f = Fixture::new("import helper; fn main() {}");
     let params: Vec<String> = (0..1020).map(|i| format!("p_{i}: i64")).collect();
-    let source = format!("pub async fn oversized({}) {{ }}\n", params.join(", "));
+    let source = format!("pub fn oversized({}) {{ }}\n", params.join(", "));
     fs::write(f.0.join("helper.wi"), &source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .current_dir(&f.0)

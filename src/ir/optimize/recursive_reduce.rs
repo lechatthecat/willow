@@ -292,8 +292,7 @@ fn add(lhs: LirOperand, rhs: LirOperand) -> LirRvalue {
 }
 
 pub(crate) fn reduce_enum_recursion(f: &mut SourceFunction, checks: OverflowChecks) {
-    if f.is_async
-        || !f.captures.is_empty()
+    if !f.captures.is_empty()
         || f.return_type != Type::I64
         || checks.i64_arithmetic
         || f.params.iter().any(|p| p.by_reference)

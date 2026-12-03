@@ -167,17 +167,17 @@ fn string_methods_dynamic_values_survive_gc_and_await() {
 import std::collections::Array;
 class Text { pub value: String; pub fn pieces(self) -> Array<String> { return self.value.split(","); } }
 fn cut(s: String, start: i64, end: i64) -> String { return s.slice(start, end); }
-async fn process(s: String) -> String {
+fn process(s: String) -> String {
     let parts = new Text(s.trim()).pieces();
-    await sleep(1);
+    sleep(1);
     gc_collect();
     return cut(parts[1], 0, 6).repeat(2);
 }
-async fn main() {
+fn main() {
     let mut total = 0;
     for i in 0..32 {
         let input = " prefix," + "日本語,suffix ";
-        let result = await process(input);
+        let result = process(input);
         gc_collect();
         if result == "日本日本" && result.find("本").unwrap_or(-1) == 3 && result.contains("本日") && result.starts_with("日本") {
             total = total + 1;
@@ -271,10 +271,10 @@ fn array_join_example_and_dynamic_gc() {
         let (out, ok) = run(r#"
 import std::collections::Array;
 fn assemble(parts: Array<String>, sep: String) -> String { return parts.join(sep); }
-async fn process() -> String {
+fn process() -> String {
     let parts = ["日".repeat(2), "😀".repeat(2)];
     let sep = "-".repeat(2);
-    await sleep(1);
+    sleep(1);
     gc_collect();
     let result = assemble(parts, sep);
     parts.push("changed");
@@ -282,7 +282,7 @@ async fn process() -> String {
     gc_collect();
     return result;
 }
-async fn main() { println(await process()); }
+fn main() { println(process()); }
 "#);
         assert!(ok, "{out}");
         assert_eq!(out, "日日--😀😀\n");
@@ -476,14 +476,14 @@ fn string_bytes_example_and_dynamic_gc() {
         let (out, ok) = run(r#"
 fn receiver() -> String { println("receiver"); return "é".repeat(2); }
 fn index() -> i64 { gc_collect(); println("index"); return 3; }
-async fn read(s: String) -> i64 {
-    await sleep(1);
+fn read(s: String) -> i64 {
+    sleep(1);
     gc_collect();
     return s.byte_at(s.len() - 1);
 }
-async fn main() {
+fn main() {
     println(receiver().byte_at(index()) == b'\xa9');
-    println(await read("🌲".repeat(32)) == b'\xb2');
+    println(read("🌲".repeat(32)) == b'\xb2');
     let empty = "";
     let mut sum = 0;
     for i in 0..empty.len() { sum += empty.byte_at(i); }
@@ -605,13 +605,13 @@ fn string_transforms_example_and_dynamic_gc() {
         let (out, ok) = run(r#"
 fn pattern() -> String { gc_collect(); return "Ab".repeat(1); }
 fn replacement() -> String { gc_collect(); return "éZ".repeat(1); }
-async fn transform(s: String) -> String {
-    await sleep(1);
+fn transform(s: String) -> String {
+    sleep(1);
     return s.replace(pattern(), replacement()).trim_start().trim_end().to_lower().to_upper();
 }
-async fn main() {
+fn main() {
     let original = " Ab ".repeat(1024);
-    let result = await transform(original);
+    let result = transform(original);
     gc_collect();
     println(result.ends_with("éZ"));
     println(original.ends_with("Ab "));

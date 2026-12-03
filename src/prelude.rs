@@ -31,7 +31,7 @@ pub enum IoError {
     Failed(String),
 }
 
-// Error type of cancellation-aware Task waiting: `await task.result()` yields
+// Error type of cancellation-aware Task waiting: `task.join_result()` returns
 // `Err(Cancelled)` after the task reaches terminal cancellation.
 pub enum Cancelled {
     Cancelled,

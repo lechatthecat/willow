@@ -215,9 +215,9 @@ pub fn stepped(start: i64, n: i64) -> i64 {
     return new Counter(start).step(Kind::Boxy(n));
 }
 
-pub async fn slow(n: i64) -> i64 {
+pub fn slow(n: i64) -> i64 {
     let doubled = n * 2;
-    await yield();
+    yield();
     return measure(Kind::Boxy(doubled));
 }
 "#;
@@ -416,8 +416,8 @@ fn an_async_module_body_matches_its_own_enum() {
     let entry = r#"
 import kinds;
 
-async fn main() {
-    println(await kinds::slow(3));
+fn main() {
+    println(kinds::slow(3));
 }
 "#;
     assert_project_output(&kinds_project(entry), "main.wi", "6\n");

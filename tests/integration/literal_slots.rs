@@ -6,12 +6,12 @@ fn literal_slots_strings_survive_static_init_lambdas_async_and_gc() {
     let source = r#"
 class Text { pub static value: String = "é水🦀"; }
 fn text() -> String { let f = || "é水🦀"; return f(); }
-async fn worker() -> String { await sleep(1); gc_collect(); return "é水🦀"; }
-async fn main() {
+fn worker() -> String { sleep(1); gc_collect(); return "é水🦀"; }
+fn main() {
     let mut i = 0;
     while i < 32 {
         let task = spawn worker();
-        let value = await task;
+        let value = task.join();
         gc_collect();
         if value != Text::value { println("bad async"); }
         if Text::value != text() { println("bad lambda"); }

@@ -1648,9 +1648,36 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_task_queries_ignore_unrelated_roots() {
+        for count in [1, 32, 128] {
+            let mut source = String::from(
+                "fn read(x: &i64) -> i64 { return x; } fn main() { let x = 1; let _t = spawn read(&x); }",
+            );
+            for index in 0..count {
+                source.push_str(&format!("fn idle{index}() -> i64 {{ return {index}; }}"));
+            }
+            let (program, queries, checker) = prepare(&source, false);
+            for _ in 0..2 {
+                let errors = queries
+                    .check_async_borrows(
+                        &program,
+                        &checker.expr_types,
+                        &checker.reference_arg_modes,
+                        &checker.builtin_calls,
+                    )
+                    .unwrap();
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_eq!(errors[0].code, crate::diagnostics::ErrorCode::E1708);
+            }
+            assert_eq!(queries.borrows.stats().computations, 1, "roots={count}");
+            assert_eq!(queries.borrows.stats().hits, 1, "roots={count}");
+        }
+    }
+
+    #[test]
     fn body_analysis_queries_reuse_results_and_preserve_diagnostics() {
         let (program, queries, checker) = prepare(
-            "async fn read(x: &i64) -> i64 { return x; } async fn main() { let x = 1; let _t = spawn read(&x); }",
+            "fn read(x: &i64) -> i64 { return x; } fn main() { let x = 1; let _t = spawn read(&x); }",
             false,
         );
         let expected = crate::semantic::async_borrows::check(
@@ -1674,8 +1701,8 @@ mod tests {
                 serde_json::to_value(&expected).unwrap()
             );
         }
-        assert_eq!(queries.borrows.stats().computations, 2);
-        assert_eq!(queries.borrows.stats().hits, 6);
+        assert_eq!(queries.borrows.stats().computations, 1);
+        assert_eq!(queries.borrows.stats().hits, 3);
         let (program, queries, _) = prepare(
             "class C { value: i64; pub init(self) { self.value = 42; } }",
             false,
@@ -1739,7 +1766,7 @@ mod tests {
     fn borrow_report_query_order_does_not_change_emission_order() {
         use crate::semantic::async_borrows::{self, BorrowRoot};
         let (program, queries, checker) = prepare(
-            "async fn read(x: &i64) -> i64 { return x; } async fn first() { let x = 1; let _t = spawn read(&x); } async fn second() { let x = 2; let _t = spawn read(&x); }",
+            "fn read(x: &i64) -> i64 { return x; } fn first() { let x = 1; let _t = spawn read(&x); } fn second() { let x = 2; let _t = spawn read(&x); }",
             false,
         );
         let mut reports = Vec::new();
@@ -1774,8 +1801,8 @@ mod tests {
             serde_json::to_value(actual).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
-        assert_eq!(queries.borrows.stats().computations, 3);
-        assert_eq!(queries.borrows.stats().hits, 3);
+        assert_eq!(queries.borrows.stats().computations, 2);
+        assert_eq!(queries.borrows.stats().hits, 2);
     }
 
     #[test]
@@ -1835,17 +1862,19 @@ mod tests {
     }
 
     #[test]
-    fn normalized_body_queries_preserve_nested_lambda_await_ids_and_checked_types() {
+    fn normalized_body_queries_preserve_nested_lambda_wait_spawn_join_ids_and_checked_types() {
         let (program, queries, checker) = prepare(
             r#"
             fn apply(f: fn(i64) -> i64, n: i64) -> i64 { return f(n); }
-            async fn fetch() -> i64 { return 2; }
-            async fn main() {
+            fn fetch() -> i64 { sleep(1); return 2; }
+            fn main() {
                 let extra = 40;
+                let task = spawn fetch();
                 println(apply(|x: i64| {
                     let nested = |y: i64| y + extra;
                     return nested(x);
-                }, await fetch()));
+                }, fetch()));
+                println(task.join());
             }
         "#,
             false,
@@ -1876,15 +1905,29 @@ mod tests {
         assert_eq!(checker.expr_types, rechecked.expr_types);
         assert_eq!(checker.lambda_captures.len(), 2);
         let mut lambdas = 0;
-        let mut awaits = 0;
+        let mut ordinary_fetches = 0;
+        let mut spawned_fetches = 0;
+        let mut joins = 0;
         for event in roots(&normalized).into_iter().flat_map(AstWalk::new) {
             match event {
                 AstEvent::Expr(Expr::Lambda(_)) => lambdas += 1,
-                AstEvent::Expr(Expr::Await(_)) => awaits += 1,
+                AstEvent::Expr(Expr::Call(call)) if call.callee == "fetch" => {
+                    if call.spawn.is_some() {
+                        spawned_fetches += 1;
+                    } else {
+                        ordinary_fetches += 1;
+                    }
+                }
+                AstEvent::Expr(Expr::MethodCall(call)) if call.method.as_str() == "join" => {
+                    joins += 1
+                }
                 _ => {}
             }
         }
-        assert_eq!((lambdas, awaits), (2, 1));
+        assert_eq!(
+            (lambdas, ordinary_fetches, spawned_fetches, joins),
+            (2, 1, 1, 1)
+        );
     }
 
     #[test]

@@ -1,5 +1,18 @@
 use super::*;
 
+fn write_capability(
+    bytes: &mut [u8],
+    offset: u32,
+    value: u64,
+    endian: cranelift_codegen::ir::Endianness,
+) {
+    let value = match endian {
+        cranelift_codegen::ir::Endianness::Little => value.to_le_bytes(),
+        cranelift_codegen::ir::Endianness::Big => value.to_be_bytes(),
+    };
+    bytes[offset as usize..offset as usize + 8].copy_from_slice(&value);
+}
+
 impl UnitCodegenContext<'_> {
     /// Emit a static vtable per `(class, implemented-interface)` pair. Each
     /// vtable is `slot_count` function pointers in the interface's declaration
@@ -107,21 +120,19 @@ impl UnitCodegenContext<'_> {
         let key = (TypeId::from_source_name(class_name), iface.name);
         let data_id = self.vtable_ids[&key];
         let slots = crate::backend::cranelift::vtable_layout::slots(&self.classes(), &iface.name);
-        let method_words = slots.len().max(1);
+        let method_words =
+            slots.len().max(1) * willow_abi::dispatch_layout::CALLABLE_WORDS as usize;
         let slot_count = method_words + iface.extends.len();
         let mut data = DataDescription::new();
         // Explicit zeroed bytes (not `define_zeroinit`, which is BSS and cannot
         // carry the function-address relocations written below).
         let pointer_bytes = reference_type(self.output.module.target_config()).bytes();
         data.set_align(pointer_bytes as u64);
-        data.define(
-            vec![
-                0u8;
-                willow_abi::dispatch_layout::table_slot_offset(slot_count as u32, pointer_bytes)
-                    as usize
-            ]
-            .into_boxed_slice(),
-        );
+        let mut bytes = vec![
+            0u8;
+            willow_abi::dispatch_layout::table_slot_offset(slot_count as u32, pointer_bytes)
+                as usize
+        ];
         // Filled BY NAME, which is what lets one method occupy several slots
         // (a diamond's shared grandparent) without the copies disagreeing.
         for (slot, method_name) in slots.iter().enumerate() {
@@ -168,17 +179,56 @@ impl UnitCodegenContext<'_> {
             let Some(func_id) = func_id else {
                 continue;
             };
-            let entry = match vslot {
-                Some(vslot) => {
-                    self.declare_vtable_thunk(class_name, method_name, vslot, func_id, span)?
-                }
-                None => func_id,
-            };
-            let func_ref = self.output.module.declare_func_in_data(entry, &mut data);
-            data.write_function_addr(
-                willow_abi::dispatch_layout::table_slot_offset(slot as u32, pointer_bytes),
-                func_ref,
+            let capability = vslot.map_or_else(
+                || {
+                    crate::backend::cranelift::flat_control::callable_capability(
+                        &self.output.module,
+                        &self.func_ids,
+                        &self.cooperative_leaves,
+                        func_id,
+                    )
+                },
+                |slot| willow_abi::dispatch_layout::VIRTUAL_SLOT_BASE + slot as u64,
             );
+            write_capability(
+                &mut bytes,
+                willow_abi::dispatch_layout::method_entry_offset(
+                    slot as u32,
+                    willow_abi::dispatch_layout::CAPABILITY_WORD,
+                    pointer_bytes,
+                ),
+                capability,
+                self.output.module.isa().endianness(),
+            );
+            for role in 0..willow_abi::dispatch_layout::CAPABILITY_WORD {
+                let target = if role == 0 {
+                    func_id
+                } else {
+                    let symbol = symbol.as_deref().expect("resolved method");
+                    let suffix = if role == 1 { "init" } else { "spawn" };
+                    self.func_ids[format!("{symbol}${suffix}").as_str()]
+                };
+                let entry = match vslot {
+                    Some(vslot) => self.declare_vtable_thunk(
+                        class_name,
+                        method_name,
+                        vslot,
+                        target,
+                        span,
+                        role,
+                    )?,
+                    None => target,
+                };
+                let func_ref = self.output.module.declare_func_in_data(entry, &mut data);
+                data.write_function_addr(
+                    willow_abi::dispatch_layout::method_entry_offset(
+                        slot as u32,
+                        role,
+                        pointer_bytes,
+                    ),
+                    func_ref,
+                );
+            }
         }
         for (index, sup) in iface.extends.iter().enumerate() {
             let canonical = self
@@ -198,6 +248,7 @@ impl UnitCodegenContext<'_> {
                 );
             }
         }
+        data.define(bytes.into_boxed_slice());
         self.output.module.define_data(data_id, &data)?;
         Ok(())
     }
@@ -222,8 +273,10 @@ impl UnitCodegenContext<'_> {
         vslot: usize,
         target: FuncId,
         span: crate::diagnostics::Span,
+        role: u32,
     ) -> Result<FuncId> {
-        let key = (class_name.to_string(), method_name.to_string());
+        let role_name = format!("{method_name}${role}");
+        let key = (class_name.to_string(), role_name.clone());
         if let Some(&existing) = self.vtable_thunk_ids.get(&key) {
             return Ok(existing);
         }
@@ -243,7 +296,7 @@ impl UnitCodegenContext<'_> {
             // one, but codegen stays total rather than indexing into nothing.
             return Ok(target);
         }
-        let symbol = vtable_thunk_symbol(class_name, method_name);
+        let symbol = vtable_thunk_symbol(class_name, &role_name);
         // Shares the one linker namespace with every other symbol the backend
         // hands out, so it is claimed like the rest (shared compiler infrastructure, item 8).
         self.claim_symbol(
@@ -274,8 +327,8 @@ impl UnitCodegenContext<'_> {
         let descriptor = builder
             .ins()
             .load(ptr_ty, MemFlagsData::new(), self_ptr, 0i32);
-        let offset =
-            willow_abi::dispatch_layout::class_slot_offset(vslot as u32, ptr_ty.bytes()) as i32;
+        let offset = (willow_abi::dispatch_layout::class_slot_offset(vslot as u32, ptr_ty.bytes())
+            + role * ptr_ty.bytes()) as i32;
         let callee = builder
             .ins()
             .load(ptr_ty, MemFlagsData::new(), descriptor, offset);
@@ -369,30 +422,48 @@ impl UnitCodegenContext<'_> {
             cranelift_codegen::ir::Endianness::Big => type_id.to_be_bytes(),
         };
         bytes[..8].copy_from_slice(&type_id_bytes);
-        data.define(bytes.into_boxed_slice());
         for (slot, method_name) in slots.iter().enumerate() {
             // Resolves to an ancestor's body when this class did not redeclare
             // the method, which is exactly what an inherited slot must hold.
             if let Some(func_id) = self.resolve_class_method_func_id(class_name, method_name) {
+                write_capability(
+                    &mut bytes,
+                    willow_abi::dispatch_layout::class_slot_offset(slot as u32, pointer_bytes)
+                        + willow_abi::dispatch_layout::CAPABILITY_WORD * pointer_bytes,
+                    crate::backend::cranelift::flat_control::callable_capability(
+                        &self.output.module,
+                        &self.func_ids,
+                        &self.cooperative_leaves,
+                        func_id,
+                    ),
+                    self.output.module.isa().endianness(),
+                );
                 let func_ref = self.output.module.declare_func_in_data(func_id, &mut data);
                 data.write_function_addr(
                     willow_abi::dispatch_layout::class_slot_offset(slot as u32, pointer_bytes),
                     func_ref,
                 );
-                // An `async` method's synchronous body, entered by a direct
-                // `await` on the caller's stack; null for any other method.
-                if let Some(body) = self.task_body_of(func_id) {
-                    let body_ref = self.output.module.declare_func_in_data(body, &mut data);
+                let symbol = self
+                    .output
+                    .module
+                    .declarations()
+                    .get_function_decl(func_id)
+                    .name
+                    .as_deref()
+                    .expect("method symbol")
+                    .to_owned();
+                for (role, suffix) in [(1, "init"), (2, "spawn")] {
+                    let entry = self.func_ids[format!("{symbol}${suffix}").as_str()];
+                    let entry = self.output.module.declare_func_in_data(entry, &mut data);
                     data.write_function_addr(
-                        willow_abi::dispatch_layout::class_direct_slot_offset(
-                            slot as u32,
-                            pointer_bytes,
-                        ),
-                        body_ref,
+                        willow_abi::dispatch_layout::class_slot_offset(slot as u32, pointer_bytes)
+                            + role * pointer_bytes,
+                        entry,
                     );
                 }
             }
         }
+        data.define(bytes.into_boxed_slice());
         self.output.module.define_data(data_id, &data)?;
         self.class_descriptor_ids
             .insert(class_name.to_string(), data_id);

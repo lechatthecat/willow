@@ -6,7 +6,7 @@ fn positive(box: Box) -> i64 {
     if (box.value > 0) { return box.value; }
     return 0;
 }
-async fn main() {
+fn main() {
     let box = new Box(7);
     println(positive(box));
 }

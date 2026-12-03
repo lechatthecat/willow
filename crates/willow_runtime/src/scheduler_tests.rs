@@ -3581,6 +3581,21 @@ fn t9ha4_23_run_until_returns_when_the_sleeping_target_completes() {
 }
 
 #[test]
+fn compiler_sleep_deadline_respects_exact_ticks_and_saturates() {
+    let _guard = isolated_runtime();
+    let clock = crate::test_sync::SchedulerClock::new();
+    assert_eq!(willow_sched_sleep_start(5), 5);
+    clock.advance(Duration::from_nanos(1));
+    assert_eq!(willow_sched_sleep_start(5), 6);
+    assert_eq!(willow_sched_sleep_start(0), 0);
+    assert_eq!(willow_sched_sleep_start(-1), 0);
+    clock.advance(Duration::from_nanos(999_999));
+    assert_eq!(willow_sched_sleep_start(5), 6);
+    assert_eq!(willow_sched_sleep_start(i64::MAX), i64::MAX);
+    assert_eq!(global_timers().len(), 0, "out-of-task calls arm no timer");
+}
+
+#[test]
 fn t9ha4_24_cancelling_a_sleeper_clears_its_deadline_and_the_drive_terminates() {
     let _guard = isolated_runtime();
     let _watchdog = crate::test_sync::Watchdog::new("scheduler deadline/notification");
@@ -4473,8 +4488,8 @@ fn fanin_09_ten_thousand_fan_in_returns_to_the_metadata_baseline() {
 // Frame-backed terminal status.
 //
 // The scheduler publishes a task's terminal status into its async frame's
-// header, and the language-visible queries (`await task`,
-// `await task.result()`, `is_cancelled`) read it from there. Perspectives
+// header, and the language-visible queries (`task.join()`,
+// `task.join_result()`, `is_cancelled`) read it from there. Perspectives
 // covered here:
 //
 //   FST1  the state -> status mapping is exactly the three terminal states

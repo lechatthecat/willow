@@ -60,12 +60,12 @@ fn total(item: Item) -> i64 {
 
 // The result list is built in this task's young region and handed over to
 // the holder of the task handle when the task returns.
-async fn build(count: i64) -> Item {
+fn build(count: i64) -> Item {
     return chain(count);
 }
 
 // Sends a fresh pair per round: each send publishes the items it carries.
-async fn producer(results: Channel<Item>, rounds: i64) -> i64 {
+fn producer(results: Channel<Item>, rounds: i64) -> i64 {
     let mut i = 0;
     while i < rounds {
         results.send(new Item(i, Option::Some(new Item(100, Option::None))));
@@ -74,12 +74,12 @@ async fn producer(results: Channel<Item>, rounds: i64) -> i64 {
     return rounds;
 }
 
-async fn main() {
+fn main() {
     // Task result handed over: main owns the 1000 items without
     // publishing them. (`await build(1000)` would run on main's own stack
     // and allocate them as main's from the start.)
     let builder = spawn build(1000);
-    let built = await builder;
+    let built = builder.join();
     println(total(built));                      // 499500
 
     // Channel: the consumer reads lists the producer published.
@@ -93,7 +93,7 @@ async fn main() {
         received = received + total(last);
         i = i + 1;
     }
-    await sent;
+    sent.join();
     println(received);                          // 190 + 20 * 100 = 2190
 
     // Lock-protected state: values stored under the lock are published.

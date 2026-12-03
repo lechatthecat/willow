@@ -177,11 +177,18 @@ fn verification_disk_cache_both_workflows(cases: &[(&str, &str, i32)]) {
                 .map(|i| if ty == "declarations" {
                     format!("class C{i} {{ value: i64; }} enum E{i} {{ Value(i64) }} interface I{i} {{ fn get(self) -> i64; }}\n")
                 } else if ty == "borrow" {
-                    format!("fn unrelated{i}() -> i64 {{ return {i}; }}\n")
+                    format!("fn unrelated{i}() -> i64 {{ let x = {i}; let t = spawn borrow(&x); t.join(); return {i}; }}\n")
                 } else { format!("fn unrelated{i}(v: {ty}) -> {ty} {{ return v; }}\n") })
                 .collect::<String>();
             if ty == "borrow" {
-                source += "async fn borrow(x: &i64) -> i64 { return x; } async fn consumer() { let x = 1; let t = spawn borrow(&x); await t; }";
+                source += "fn borrow(x: &i64) -> i64 { return x; } fn consumer() { let x = 1; let t = spawn borrow(&x); t.join(); }";
+                // Every measured body contains a real retained argument. The
+                // per-root gate intentionally skips bodies without a spawn.
+                source = source.replacen(
+                    "pub fn value() -> i64 { return 1; }",
+                    "pub fn value() -> i64 { let x = 1; let t = spawn borrow(&x); t.join(); return 1; }",
+                    1,
+                );
             }
             if import_change == 2 || import_change == -2 {
                 let library = (0..n)
@@ -274,8 +281,13 @@ fn verification_disk_cache_both_workflows(cases: &[(&str, &str, i32)]) {
                 .find(|f| f["name"] == "value")
                 .unwrap()["id"]
                 .clone();
+            let replacement = if ty == "borrow" {
+                "{ let x = 1; let t = spawn borrow(&x); t.join(); return 2; }"
+            } else {
+                "{ return 2; }"
+            };
             fs::write(f.0.join("request.json"), serde_json::to_vec(&json!({
-                "revision": impact["impact"]["revision"], "operations": [{"kind":"replace-body", "function":function, "body":"{ return 2; }"}]
+                "revision": impact["impact"]["revision"], "operations": [{"kind":"replace-body", "function":function, "body":replacement}]
             })).unwrap()).unwrap();
             let (prepared, _) = json_run(
                 &[

@@ -16,27 +16,27 @@ use super::*;
 // already-ready task suspending, or on a fixed sleep draining a loaded runner.
 const LONG_AWAIT_LOOP: &str = r#"
 import std::time;
-async fn make(i: i64) -> i64 { return i; }
-async fn label(i: i64) -> String { return format("v{}", i); }
-async fn batch(start: i64, end: i64) -> i64 {
+fn make(i: i64) -> i64 { return i; }
+fn label(i: i64) -> String { return format("v{}", i); }
+fn batch(start: i64, end: i64) -> i64 {
     let scope = TaskScope::new();
     let mut n = 0;
     let mut i = start;
     while i < end {
-        n = n + await make(i) + (await label(i)).len();
+        n = n + make(i) + (label(i)).len();
         scope.add(spawn make(i));
         i = i + 1;
     }
-    await scope.finish();
+    scope.finish().join();
     return n;
 }
-async fn main() {
+fn main() {
     let mut n = 0;
     let mut i = 0;
     while i < 20000 {
         let end = if i + BATCH < 20000 { i + BATCH } else { 20000 };
-        n = n + await batch(i, end);
-        await yield();
+        n = n + batch(i, end);
+        yield();
         i = end;
     }
     let deadline = time::now_ns() + 30000000000;
@@ -46,7 +46,7 @@ async fn main() {
             gc_task_frame_diagnostics();
             panic("terminal frame reclamation did not complete");
         }
-        await yield();
+        yield();
         gc_collect();
     }
     println(n);
@@ -79,7 +79,7 @@ fn frame_reclaim_int_02_released_frames_survive_minor_gc_stress() {
     // mid-drive: awaited results stay readable and nothing dangles.
     for workers in ["1", "4", "8"] {
         let (out, ok) = compile_and_run_with_env(
-            "async fn make(i: i64) -> i64 { return i; }\nasync fn label(i: i64) -> String { return format(\"v{}\", i); }\nasync fn main() { let mut n = 0; let mut i = 0; while i < 2000 { let a = spawn make(i); let b = spawn label(i); spawn make(i); await yield(); n = n + await a + (await b).len(); i = i + 1; } println(n); }",
+            "fn make(i: i64) -> i64 { return i; }\nfn label(i: i64) -> String { return format(\"v{}\", i); }\nfn main() { let mut n = 0; let mut i = 0; while i < 2000 { let a = spawn make(i); let b = spawn label(i); spawn make(i); yield(); n = n + a.join() + (b.join()).len(); i = i + 1; } println(n); }",
             &[("WILLOW_WORKERS", workers), ("WILLOW_GC_STRESS", "minor")],
         );
         assert!(ok, "{out}");
@@ -89,40 +89,40 @@ fn frame_reclaim_int_02_released_frames_survive_minor_gc_stress() {
 
 const REPEATED_RESULT_AWAIT: &str = r#"
 import std::time;
-async fn value(i: i64) -> i64 { return i; }
-async fn pending(ready: AtomicBool) -> i64 {
+fn value(i: i64) -> i64 { return i; }
+fn pending(ready: AtomicBool) -> i64 {
     ready.store(true);
-    while true { await yield(); }
+    while true { yield(); }
     return 0;
 }
-async fn batch(i: i64) -> i64 {
+fn batch(i: i64) -> i64 {
     let scope = TaskScope::new();
     let task = spawn value(i);
     scope.add(task);
-    await scope.finish();
+    scope.finish().join();
     gc_collect();
     let mut n = 0;
     let mut j = 0;
     while j < 32 {
-        n = n + await task;
-        match await task.result() { Ok(v) => { n = n + v; }, Err(Cancelled) => { n = -99999; }, }
+        n = n + task.join();
+        match task.join_result() { Ok(v) => { n = n + v; }, Err(Cancelled) => { n = -99999; }, }
         j = j + 1;
     }
     let ready = AtomicBool::new(false);
     let stopped = spawn pending(ready);
-    while !ready.load() { await yield(); }
+    while !ready.load() { yield(); }
     stopped.cancel();
     j = 0;
     while j < 32 {
-        match await stopped.result() { Ok(v) => { n = -99999; }, Err(Cancelled) => {}, }
+        match stopped.join_result() { Ok(v) => { n = -99999; }, Err(Cancelled) => {}, }
         j = j + 1;
     }
     return n;
 }
-async fn main() {
+fn main() {
     let mut i = 0;
     let mut n = 0;
-    while i < 128 { n = n + await batch(i); await yield(); i = i + 1; }
+    while i < 128 { n = n + batch(i); yield(); i = i + 1; }
     let deadline = time::now_ns() + 30000000000;
     gc_collect();
     while test_frames_reclaimed() < 3 * 128 {
@@ -130,7 +130,7 @@ async fn main() {
             gc_task_frame_diagnostics();
             panic("terminal result frame reclamation did not complete");
         }
-        await yield();
+        yield();
         gc_collect();
     }
     println(n);
@@ -221,7 +221,7 @@ fn m2_int_reclamation_failure_outputs_process_local_lifecycle_fields() {
             ] {
                 assert!(counter(field) <= counter("frames_created"), "{out}");
             }
-            // `main` carries no task frame; the child's own poll exits show
+            // The stackless root `main` keeps one frame; its poll exits show
             // the snapshot came from the running child process.
             assert!(
                 counter("poll_exits") > 0,
@@ -233,9 +233,9 @@ fn m2_int_reclamation_failure_outputs_process_local_lifecycle_fields() {
             } else {
                 3 * 128
             } as u64;
-            assert_eq!(counter("frames_created"), expected_frames, "{out}");
+            assert_eq!(counter("frames_created"), expected_frames + 1, "{out}");
             assert_eq!(counter("task_frames_reclaimed"), expected_frames, "{out}");
-            assert_eq!(counter("task_frames_rooted"), 0, "{out}");
+            assert_eq!(counter("task_frames_rooted"), 1, "{out}");
             assert_eq!(counter("task_frames_retired"), 0, "{out}");
             assert_eq!(counter("task_frames_terminal"), 0, "{out}");
             assert_eq!(counter("metadata_removed_bytes"), reclaimed, "{out}");

@@ -101,10 +101,10 @@ fn task_effect_dispatch_mixed_candidates_scale_without_cross_products() {
     let path = directory.join("main.wi");
     for n in [8, 32, 128] {
         let mut source = String::from(
-            "interface Reading<T> { fn read(self, ch: Channel<i64>) -> Task<()>; }\nasync fn done() {}\n",
+            "interface Reading<T> { fn read(self, ch: Channel<i64>) -> Task<()>; }\nfn done() {}\n",
         );
         for i in 0..n {
-            source.push_str(&format!("class Sync{i} implements Reading<i64> {{ pub fn read(self, ch: Channel<i64>) -> Task<()> {{ ch.send(10); return spawn done(); }} }}\nclass Async{i} implements Reading<i64> {{ pub async fn read(self, ch: Channel<i64>) {{ ch.send(20); }} }}\n"));
+            source.push_str(&format!("class Sync{i} implements Reading<i64> {{ pub fn read(self, ch: Channel<i64>) -> Task<()> {{ ch.send(10); return spawn done(); }} }}\nclass Async{i} implements Reading<i64> {{ pub fn read(self, ch: Channel<i64>) -> Task<()> {{ return spawn send{i}(ch); }} }}\nfn send{i}(ch: Channel<i64>) {{ ch.send(20); }}\n"));
         }
         source.push_str("fn invoke(r: Reading<i64>, ch: Channel<i64>) -> Task<()> { return r.read(ch); }\nfn main() {}\n");
         std::fs::write(&path, &source).unwrap();
@@ -129,7 +129,7 @@ fn task_effect_dispatch_mixed_candidates_scale_without_cross_products() {
             .values()
             .map(Vec::len)
             .sum::<usize>();
-        assert!(stored <= n + 3, "n={n} stored={stored}");
+        assert!(stored <= 2 * n + 3, "n={n} stored={stored}");
         let snapshot: Snapshot =
             serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
         let revision = snapshot.revision.clone();
@@ -147,12 +147,20 @@ fn task_effect_dispatch_mixed_candidates_scale_without_cross_products() {
             .filter(|fact| fact["task_relationship"]["kind"] == "spawn")
             .collect();
         assert_eq!(spawned.len(), n, "{value}");
-        let start = source.find("r.read(ch)").unwrap() + 2;
-        assert!(
-            spawned
-                .iter()
-                .all(|fact| fact["task_relationship"]["location"]["start"] == start),
-            "{value}"
+        let starts: std::collections::HashSet<_> = spawned
+            .iter()
+            .map(|fact| {
+                let location = &fact["task_relationship"]["location"];
+                let start = location["start"].as_u64().unwrap() as usize;
+                let end = location["end"].as_u64().unwrap() as usize;
+                assert!(source[start..end].starts_with("spawn send"), "{value}");
+                start
+            })
+            .collect();
+        assert_eq!(
+            starts.len(),
+            n,
+            "each spawned implementation has its own boundary"
         );
         assert!(session.effect_edge_visits <= 4 * n + 4);
         println!(
@@ -174,7 +182,7 @@ fn task_effect_evidence_scales_with_sites_and_reachable_edges() {
     let path = directory.join("main.wi");
     for n in [8, 32, 128] {
         let mut source = format!(
-            "async fn leaf(ch: Channel<i64>) {{ {} }}\n",
+            "fn leaf(ch: Channel<i64>) {{ {} }}\n",
             "ch.send(1);".repeat(n)
         );
         for i in 0..n {
@@ -184,7 +192,7 @@ fn task_effect_evidence_scales_with_sites_and_reachable_edges() {
                 format!("relay{}", i - 1)
             };
             source.push_str(&format!(
-                "async fn relay{i}(ch: Channel<i64>) {{ spawn {callee}(ch); spawn {callee}(ch); }}\n"
+                "fn relay{i}(ch: Channel<i64>) {{ spawn {callee}(ch); spawn {callee}(ch); }}\n"
             ));
         }
         source.push_str("fn main() { let ch = Channel<i64>::new();");
@@ -301,6 +309,7 @@ fn await_capture_keeps_summary_scans_bounded() {
                 Span::dummy(),
                 Some(&Type::Generic("Future".into(), vec![Type::Void])),
                 true,
+                false,
             );
         }
         assert_eq!(captured.suspension_sites[&function].len(), n);
@@ -344,7 +353,7 @@ fn channel_capture_keeps_summary_scans_bounded() {
         let function = FunctionId::free("worker");
         for _ in 0..n {
             for operation in ["channel-send", "channel-recv"] {
-                captured.channel_site(function, Span::dummy(), operation);
+                captured.channel_site(function, Span::dummy(), operation, false);
                 captured.capability(
                     function,
                     RuntimeEffects::ALL.bits(),
@@ -750,6 +759,8 @@ fn function_field_effects_header_reflects_remaining_unresolved_site() {
         function.id.clone(),
         vec![UnresolvedCall {
             operation: "receiver.work".into(),
+            target: None,
+            task_site: None,
             location: function.locations[0].clone(),
         }],
     );

@@ -45,9 +45,7 @@ enum ExprWire {
     New(Box<NewExpr>),
     /// `ClassName { field: value, ... }`
     ObjectLiteral(Box<ObjectLiteralExpr>),
-    /// `await expr`
-    Await(Box<AwaitExpr>),
-    /// `select { ... }` placeholder for future async select lowering
+    /// `select { ... }` readiness cases and their executable bodies
     Select(SelectExpr),
     Print(Box<Expr>, bool, Span, ExprId), // bool = newline
     Ternary(Box<TernaryExpr>),
@@ -356,6 +354,7 @@ mod tests {
                         kind: SelectCaseKind::Join {
                             binding: "t".into(),
                             task: leaf(0),
+                            cancel_aware: false,
                         },
                         body: Block {
                             id: crate::parser::ast::BodyId::fresh(),
@@ -412,6 +411,54 @@ mod tests {
             assert!(matches!(flat.nodes[edges[0]].shell, Shell::Expr(_)));
             assert!(matches!(flat.nodes[edges[1]].shell, Shell::Expr(_)));
             assert!(matches!(flat.nodes[edges[2]].shell, Shell::Stmt(_)));
+        }
+    }
+
+    #[test]
+    fn flat_wire_roundtrips_spawn_calls_and_select_completion_modes() {
+        use crate::lexer::Lexer;
+        use crate::parser::Parser;
+        let source = "fn main() { let a = spawn f(task.join()); let b = spawn object.method(argument()); let c = spawn Factory::make(argument()); select { let value = a.join() => {} let result = b.join_result() => {} } }";
+        let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let Item::Function(function) = &program.items[0] else {
+            panic!("expected function")
+        };
+        assert_eq!(function.body.stmts.len(), 4);
+        for original in &function.body.stmts {
+            let wire = serde_json::to_vec(original).unwrap();
+            let restored: Stmt = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(format!("{original:?}"), format!("{restored:?}"));
+            assert_eq!(serde_json::to_vec(&restored).unwrap(), wire);
+            match &restored {
+                Stmt::Let(binding) => {
+                    let spawn = match &binding.init {
+                        Expr::Call(call) => call.spawn,
+                        Expr::MethodCall(call) => call.spawn,
+                        Expr::StaticCall(call) => call.spawn,
+                        other => panic!("wrong task-start shape: {other:?}"),
+                    }
+                    .expect("a task-start span must survive the wire");
+                    assert_eq!(&source[spawn.start..spawn.end], "spawn");
+                }
+                Stmt::Expr(ExprStmt {
+                    expr: Expr::Select(select),
+                    ..
+                }) => {
+                    let modes = select
+                        .cases
+                        .iter()
+                        .map(|case| {
+                            let SelectCaseKind::Join { cancel_aware, .. } = &case.kind else {
+                                panic!("expected task readiness case")
+                            };
+                            *cancel_aware
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(modes, [false, true]);
+                }
+                other => panic!("wrong statement shape: {other:?}"),
+            }
         }
     }
 

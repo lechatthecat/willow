@@ -15,12 +15,12 @@ class Node { pub value: i64; pub next: Option<Node>; }
 
 // Young stores into one frame slot across awaits: the frame is remembered
 // once per minor cycle and every stored value stays reachable.
-async fn repeated_stores() -> i64 {
+fn repeated_stores() -> i64 {
     let mut n = new Node(0, Option::None);
     let mut i = 1;
     while i <= 200 {
         n = new Node(i, Option::Some(n));
-        await sleep(0);
+        sleep(0);
         if i % 50 == 0 {
             gc_minor_collect();
         }
@@ -42,13 +42,13 @@ async fn repeated_stores() -> i64 {
 
 // Frame slots of every reference shape survive minor collections between
 // awaits, including values stored after the frame was remembered.
-async fn shapes() -> i64 {
+fn shapes() -> i64 {
     let mut node = new Node(1, Option::None);
     let mut text = "a";
     let mut shape = new Square(2);
     let mut maybe: Option<Node> = Option::None;
     let items: Array<Node> = [];
-    await sleep(0);
+    sleep(0);
     let mut i = 0;
     while i < 5 {
         node = new Node(node.value + 1, Option::Some(node));
@@ -57,7 +57,7 @@ async fn shapes() -> i64 {
         maybe = Option::Some(new Node(i * 10, Option::None));
         items.push(node);
         gc_minor_collect();
-        await sleep(0);
+        sleep(0);
         i = i + 1;
     }
     let tail = match maybe { Some(m) => m.value, None => -1 };
@@ -66,13 +66,13 @@ async fn shapes() -> i64 {
 
 // Parallel tasks build linked lists through frame locals while the main task
 // runs major collections, so frame stores also run during concurrent marking.
-async fn build(seed: i64, count: i64) -> i64 {
+fn build(seed: i64, count: i64) -> i64 {
     let mut head = new Node(seed, Option::None);
     let mut i = 0;
     while i < count {
         head = new Node(seed + i, Option::Some(head));
         if i % 500 == 0 {
-            await sleep(0);
+            sleep(0);
         }
         i = i + 1;
     }
@@ -92,9 +92,9 @@ async fn build(seed: i64, count: i64) -> i64 {
     return total;
 }
 
-async fn main() {
-    println(await repeated_stores());
-    println(await shapes());
+fn main() {
+    println(repeated_stores());
+    println(shapes());
     let tasks: Array<Task<i64>> = [];
     let mut w = 0;
     while w < 4 {
@@ -104,13 +104,13 @@ async fn main() {
     let mut k = 0;
     while k < 5 {
         gc_collect();
-        await sleep(1);
+        sleep(1);
         k = k + 1;
     }
     let mut sum = 0;
     w = 0;
     while w < 4 {
-        sum = sum + await tasks[w];
+        sum = sum + tasks[w].join();
         w = w + 1;
     }
     println(sum);

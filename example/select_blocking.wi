@@ -14,18 +14,18 @@
 // the program stops with a runtime deadlock report instead of silently
 // skipping the statement.
 
-async fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: Channel<i64>) -> i64 {
     // The value is not available yet, so the select below has nothing to take
     // on its first probe. It must wait for this task rather than give up.
-    await sleep(1);
+    sleep(1);
     ch.send(42);
     return 0;
 }
 
-async fn counter(ch: Channel<i64>, n: i64) -> i64 {
+fn counter(ch: Channel<i64>, n: i64) -> i64 {
     let mut i = 0;
     while i < n {
-        await sleep(1);
+        sleep(1);
         ch.send(i);
         i = i + 1;
     }

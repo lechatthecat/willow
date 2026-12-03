@@ -65,10 +65,10 @@ fn map_inference_works_in_async_body() {
     let (out, ok) = compile_and_run(
         r#"
 import std::collections::Map;
-async fn number() -> i64 { return 3; }
-async fn main() {
+fn number() -> i64 { return 3; }
+fn main() {
     let m = Map::new();
-    m.insert("k", await number());
+    m.insert("k", number());
     println(m.get("k").unwrap());
 }
 "#,
@@ -164,7 +164,7 @@ fn freeze_inference_native() {
     let source = include_str!("../../../tests/regressions/freeze_inference.wi");
     for source in [
         source.to_string(),
-        source.replace("fn main()", "async fn main()"),
+        source.replace("fn main() {", "fn main() { yield();"),
     ] {
         for run in [compile_and_run, compile_and_run_release] {
             let (out, ok) = run(&source);
@@ -183,7 +183,12 @@ fn freeze_inference_allocation_sites_scale_linearly() {
         );
         source.push_str(&"a(Array::new().freeze()); m(Map::new().freeze());".repeat(n));
         source.push('}');
-        let names = compile_and_collect_relocation_targets_all(&source, &[]);
+        let relocations = compile_and_collect_relocations_by_function(&source, &[], false);
+        let names: Vec<_> = relocations
+            .iter()
+            .filter(|(owner, _)| owner != "data" && !owner.ends_with("$init$run"))
+            .map(|(_, name)| name)
+            .collect();
         // Allocation/copy live in shared source specializations. Callsites grow
         // linearly, but neither source body is duplicated per consumer call.
         let shared = ["willow_array_new_literal", "willow_array_copy"]
@@ -196,13 +201,23 @@ fn freeze_inference_allocation_sites_scale_linearly() {
                 .filter(|name| name.contains("Array") && name.ends_with(method))
                 .count();
             assert_eq!(count, n, "Array{method}/{n}");
+            let adapters = relocations
+                .iter()
+                .filter(|(owner, name)| {
+                    owner.ends_with("$init$run") && name.contains("Array") && name.ends_with(method)
+                })
+                .count();
+            assert_eq!(
+                adapters, 0,
+                "unused Array{method} task adapter must not be emitted"
+            );
         }
         for symbol in ["willow_map_new", "willow_map_copy"] {
             let count = names
                 .iter()
                 .filter(|name| {
-                    *name == symbol
-                        || (symbol == "willow_map_new" && *name == "willow_map_new_local")
+                    name.as_str() == symbol
+                        || (symbol == "willow_map_new" && name.as_str() == "willow_map_new_local")
                 })
                 .count();
             assert_eq!(count, n, "{symbol}/{n}");
@@ -219,11 +234,11 @@ fn empty_array_binding_task_class_string_annotations() {
     let source = r#"
 import std::collections::Array;
 class Item { pub value: i64; }
-async fn worker() -> i64 { return 7; }
-async fn main() {
+fn worker() -> i64 { return 7; }
+fn main() {
     let mut tasks: Array<Task<i64>> = [];
     tasks.push(spawn worker());
-    for task in tasks { println(await task); }
+    for task in tasks { println(task.join()); }
     let mut items: Array<Item> = [];
     items.push(new Item(9));
     for item in items { println(item.value); }

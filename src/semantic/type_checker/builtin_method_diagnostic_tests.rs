@@ -104,17 +104,9 @@ fn declared_join_checks_enum_payload_calls_once() {
             METHOD_LOOKUPS.with(|c| c.set(0));
             RECEIVER_LOOKUPS.with(|c| c.set(0));
             let diagnostics = check_source(&source);
-            let expected_errors = if wrap == "Some(EXPR)" { depth } else { 0 };
-            assert_eq!(
-                diagnostics.len(),
-                expected_errors,
-                "{wrap} at {depth}: {diagnostics:?}"
-            );
-            assert!(
-                diagnostics
-                    .iter()
-                    .all(|d| d.message == "shorthand `Some` needs an expected `Option` type")
-            );
+            // `join` is an ordinary declared method here. Its Option
+            // parameter supplies the same context as every other method.
+            assert!(diagnostics.is_empty(), "{wrap} at {depth}: {diagnostics:?}");
             assert_eq!(
                 RECEIVER_LOOKUPS.with(|c| c.get()),
                 depth + 1,
@@ -479,7 +471,7 @@ fn dispatch_copies_only_payloads_owned_by_the_result() {
 }
 
 #[test]
-fn channel_send_copies_the_element_only_for_async_retention() {
+fn channel_send_adds_no_caller_context_type_retention() {
     let mut checker = TypeChecker::new();
     checker.symbols.push_scope();
     let mut call = method_call("send");
@@ -501,7 +493,6 @@ fn channel_send_copies_the_element_only_for_async_retention() {
             },
         );
         for calls in [1, 8, 64] {
-            checker.local.current_async_context = false;
             let checking_value = rebuilt_nodes(
                 || {
                     let got = checker.check_expr_expecting(&call.args[0].expr, &item);
@@ -510,29 +501,66 @@ fn channel_send_copies_the_element_only_for_async_retention() {
                 },
                 calls,
             );
-            for asynchronous in [false, true] {
-                checker.local.current_async_context = asynchronous;
-                let before = checker.local.async_local_types.len();
-                let send = rebuilt_nodes(
-                    || {
-                        assert_eq!(
-                            checker.check_receiver_method_call(&channel, &call),
-                            Type::Void
-                        );
-                    },
-                    calls,
-                );
-                let retained = checker.local.async_local_types.len() - before;
-                assert_eq!(retained, if asynchronous { calls } else { 0 });
-                assert_eq!(
-                    send,
-                    checking_value + retained * (depth + 1),
-                    "depth {depth}, calls {calls}"
-                );
-            }
+            let send = rebuilt_nodes(
+                || {
+                    assert_eq!(
+                        checker.check_receiver_method_call(&channel, &call),
+                        Type::Void
+                    );
+                },
+                calls,
+            );
+            assert_eq!(send, checking_value, "depth {depth}, calls {calls}");
         }
     }
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+}
+
+#[test]
+fn channel_send_marks_only_explicit_spawn_as_a_task_start() {
+    for spawned in [false, true] {
+        for count in [1, 8, 64] {
+            let mut checker = TypeChecker::new();
+            checker.set_enforce_send_sync(true);
+            checker.symbols.push_scope();
+            let span = Span::dummy();
+            checker.symbols.define_var(
+                "receiver".into(),
+                crate::semantic::symbols::VarInfo {
+                    ty: B::Channel.apply(vec![Type::I64]),
+                    mutable: false,
+                    is_param: true,
+                    declaration_span: span,
+                },
+            );
+            for _ in 0..count {
+                let mut call = method_call("send");
+                call.spawn = spawned.then_some(span);
+                call.args
+                    .push(CallArg::value(Expr::Integer(1, span, ExprId::fresh())));
+                let id = call.id;
+                let ty = checker.check_expr(&Expr::MethodCall(Box::new(call)));
+                assert_eq!(
+                    ty,
+                    if spawned {
+                        B::Task.apply(vec![Type::Void])
+                    } else {
+                        Type::Void
+                    }
+                );
+                assert_eq!(checker.local.spawned_calls.contains(&id), spawned);
+                assert_eq!(
+                    checker.builtin_calls.get(&id),
+                    Some(&crate::semantic::intrinsics::Intrinsic::ChannelSend)
+                );
+            }
+            assert_eq!(
+                checker.local.spawned_calls.len(),
+                if spawned { count } else { 0 }
+            );
+            assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        }
+    }
 }
 
 #[test]
@@ -577,7 +605,6 @@ fn array_method_dispatch_adds_no_element_copies_to_specialization() {
                                 &class,
                                 &call,
                                 &call.method,
-                                false,
                                 Some((call.method.kind(), None))
                             ),
                             Type::I64

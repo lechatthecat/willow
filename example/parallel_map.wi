@@ -11,11 +11,11 @@ fn square(value: i64) -> i64 {
     return value * value;
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [5, 1, 4, 2, 3];
     let squared = parallel::map(values.freeze(), square);
-    println((await squared).to_string());
+    println((squared.join()).to_string());
 
     let doubled = parallel::map(values.freeze(), |value| value * 2);
-    println((await doubled).to_string());
+    println((doubled.join()).to_string());
 }

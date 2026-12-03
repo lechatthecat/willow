@@ -24,10 +24,10 @@ fn parse_cascade_regressions() {
         "fn broken() { if (true { return; } let a = 1; println(a); } fn main() {}",
         "fn broken() { if true {{ println(1); } } fn main() {}",
         "fn broken() { println(1);",
-        "class Missing { fn while(self) {} } async fn main() { let x: Missing = new Missing(); }",
-        "fn broken(x: Task<i64) {} async fn main() {}",
+        "class Missing { fn while(self) {} } fn main() { let x: Missing = new Missing(); }",
+        "fn broken(x: Task<i64) {} fn main() {}",
         "fn broken() { let x = 1 +; println(absent); } fn main() {}",
-        "fn broken() { let x = ; } async fn main() { let x: Unit = absent; }",
+        "fn broken() { let x = ; } fn main() { let x: Unit = absent; }",
         "fn broken() { if true { println(1); } pub class Later {} fn main() {}",
     ]
     .iter()
@@ -36,7 +36,7 @@ fn parse_cascade_regressions() {
         for imported in [false, true] {
             let entry = if imported {
                 fs::write(root.join("broken.wi"), source).unwrap();
-                "import broken; async fn main() { let x: broken::Missing = absent; }"
+                "import broken; fn main() { let x: broken::Missing = absent; }"
             } else {
                 source
             };
@@ -73,7 +73,7 @@ fn parse_cascade_regressions() {
         fs::write(root.join("broken.wi"), source).unwrap();
         fs::write(
             root.join("main.wi"),
-            "import broken; async fn main() { let x: Unit = absent; }",
+            "import broken; fn main() { let x: Unit = absent; }",
         )
         .unwrap();
         let mut capture = Capture::default();
@@ -112,7 +112,7 @@ fn parse_cascade_regressions() {
     // A valid program still receives real semantic errors.
     fs::write(
         root.join("main.wi"),
-        "async fn main() { let x: Missing = absent; }",
+        "fn main() { let x: Missing = absent; }",
     )
     .unwrap();
     let mut capture = Capture::default();

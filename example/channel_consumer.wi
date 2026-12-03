@@ -8,22 +8,22 @@ fn log_done(tag: i64) {
     println(format("consumer {} done", tag));
 }
 
-async fn consume(ch: Channel<i64>, tag: i64) -> i64 {
+fn consume(ch: Channel<i64>, tag: i64) -> i64 {
     defer log_done(tag);
     return ch.recv();
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
 
     let served = spawn consume(ch, 1);
-    await sleep(20);
+    sleep(20);
     ch.send(40);
-    println(await served + 2);
+    println(served.join() + 2);
 
     let starved = spawn consume(ch, 2);
-    await sleep(20);
+    sleep(20);
     starved.cancel();
-    await sleep(40);
+    sleep(40);
     println(starved.is_cancelled());
 }

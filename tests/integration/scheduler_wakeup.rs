@@ -77,8 +77,8 @@ fn assert_every_run(outputs: &[String], expected: &str) {
 fn sched_wake_21_sync_select_without_default_blocks_for_a_producer() {
     let (out, ok) = compile_and_run(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn producer(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(99);
     return 0;
 }
@@ -208,7 +208,7 @@ fn main() {
 fn sched_wake_26_timeout_case_still_fires() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     select {
         let v = ch.recv() => { println(v); }
@@ -247,8 +247,8 @@ fn main() {
 fn sched_wake_28_blocking_select_binds_the_produced_value() {
     let (out, ok) = compile_and_run(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn producer(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(7);
     return 0;
 }
@@ -271,10 +271,10 @@ fn main() {
 fn sched_wake_29_blocking_select_in_a_loop_drains_a_producer() {
     let (out, ok) = compile_and_run(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: Channel<i64>) -> i64 {
     let mut i = 0;
     while i < 5 {
-        await sleep(1);
+        sleep(1);
         ch.send(i);
         i = i + 1;
     }
@@ -304,8 +304,8 @@ fn main() {
 fn sched_wake_30_sync_recv_waits_for_a_sleeping_producer() {
     let (out, ok) = compile_and_run(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(5);
+fn producer(ch: Channel<i64>) -> i64 {
+    sleep(5);
     ch.send(11);
     return 0;
 }
@@ -374,18 +374,18 @@ fn main() {
 fn sched_wake_33_async_main_select_is_stable_across_runs() {
     let outputs = compile_and_run_repeatedly(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn producer(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(99);
     return 0;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }
-    await p;
+    p.join();
 }
 "#,
         REPEATS,
@@ -401,18 +401,18 @@ async fn main() {
 fn sched_wake_34_interleaved_awaits_complete_on_every_run() {
     let outputs = compile_and_run_repeatedly(
         r#"
-async fn worker(id: i64) -> i64 {
-    await sleep(1);
+fn worker(id: i64) -> i64 {
+    sleep(1);
     let s = "worker-" + id.to_string();
-    await sleep(1);
+    sleep(1);
     return id * 10;
 }
-async fn main() {
+fn main() {
     let a = spawn worker(1);
     let b = spawn worker(2);
-    let x = await a;
+    let x = a.join();
     println(x);
-    let y = await b;
+    let y = b.join();
     println(y);
     println(x + y);
     println("done");
@@ -429,16 +429,16 @@ async fn main() {
 #[test]
 fn sched_wake_35_worker_count_does_not_change_the_result() {
     let source = r#"
-async fn producer(ch: Channel<i64>, n: i64) -> i64 {
+fn producer(ch: Channel<i64>, n: i64) -> i64 {
     let mut i = 0;
     while i < n {
-        await sleep(1);
+        sleep(1);
         ch.send(i);
         i = i + 1;
     }
     return 0;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let p = spawn producer(ch, 4);
     let mut seen = 0;
@@ -448,7 +448,7 @@ async fn main() {
         }
         seen = seen + 1;
     }
-    await p;
+    p.join();
 }
 "#;
     for workers in ["1", "5", "16"] {
@@ -469,8 +469,8 @@ async fn main() {
 fn sched_wake_36_blocking_select_holds_in_release_builds() {
     let (out, ok) = compile_and_run_release(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn producer(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(5);
     return 0;
 }
@@ -494,18 +494,18 @@ fn main() {
 fn sched_wake_37_cooperative_select_resumes_under_gc_stress() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn producer(ch: Channel<String>) -> i64 {
-    await sleep(1);
+fn producer(ch: Channel<String>) -> i64 {
+    sleep(1);
     ch.send("payload");
     return 0;
 }
-async fn main() {
+fn main() {
     let ch = Channel<String>::new();
     let p = spawn producer(ch);
     select {
         let v = ch.recv() => { println(v); }
     }
-    await p;
+    p.join();
 }
 "#,
     );
@@ -519,8 +519,8 @@ async fn main() {
 fn sched_wake_38_blocking_select_does_not_hang() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
-    await sleep(50);
+fn producer(ch: Channel<i64>) -> i64 {
+    sleep(50);
     ch.send(1);
     return 0;
 }

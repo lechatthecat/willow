@@ -5,7 +5,7 @@
 // backpressure: a fast producer cannot outrun a slow consumer and grow the
 // queue without bound.
 
-async fn produce(ch: Channel<i64>, count: i64) {
+fn produce(ch: Channel<i64>, count: i64) {
     let mut i = 0;
     while i < count {
         // Parks here whenever the two-slot buffer is full.
@@ -15,14 +15,14 @@ async fn produce(ch: Channel<i64>, count: i64) {
     ch.close();
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::with_capacity(2);
 
     let producer = spawn produce(ch, 5);
 
     // Give the producer a head start. It can only ever get 2 values ahead of
     // us, so it is parked on a full buffer by the time we start draining.
-    await sleep(20);
+    sleep(20);
 
     let mut total = 0;
     let mut received = 0;
@@ -30,11 +30,11 @@ async fn main() {
         total = total + ch.recv();
         received = received + 1;
         // Slow consumer: the producer parks again on every iteration.
-        await sleep(5);
+        sleep(5);
     }
     println(total); // 0 + 1 + 2 + 3 + 4
 
-    await producer;
+    producer.join();
 
     // An unbounded channel keeps accepting sends, so nothing ever parks.
     let unbounded = Channel<i64>::new();

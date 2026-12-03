@@ -29,15 +29,15 @@ use super::*;
 fn frame_status_33_finished_status_is_stable() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn work(n: i64) -> i64 {
-    await yield();
+fn work(n: i64) -> i64 {
+    yield();
     return n + 1;
 }
 
-async fn main() {
+fn main() {
     let t = spawn work(1);
     println(t.is_cancelled());
-    println(await t);
+    println(t.join());
     println(t.is_cancelled());
     println(t.is_cancelled());
     println(t.is_cancelled());
@@ -57,18 +57,18 @@ async fn main() {
 fn frame_status_34_repeated_await_does_not_rerun() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn work(runs: Channel<i64>) -> i64 {
-    await yield();
+fn work(runs: Channel<i64>) -> i64 {
+    yield();
     runs.send(1);
     return 7;
 }
 
-async fn main() {
+fn main() {
     let runs = Channel<i64>::with_capacity(8);
     let t = spawn work(runs);
-    println(await t);
-    println(await t);
-    println(await t);
+    println(t.join());
+    println(t.join());
+    println(t.join());
     // Exactly one body execution, so exactly one value is queued: the first
     // recv takes it and the second case finds the channel empty.
     println(runs.recv());
@@ -92,13 +92,13 @@ async fn main() {
 fn frame_status_35_cancel_is_visible_immediately() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn slow() -> i64 {
+fn slow() -> i64 {
     let gate = Channel<i64>::new();
     gate.recv();
     return 1;
 }
 
-async fn main() {
+fn main() {
     let t = spawn slow();
     println(t.is_cancelled());
     t.cancel();
@@ -119,16 +119,16 @@ async fn main() {
 fn frame_status_36_cancel_after_completion_is_ignored() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn work() -> i64 {
+fn work() -> i64 {
     return 5;
 }
 
-async fn main() {
+fn main() {
     let t = spawn work();
-    println(await t);
+    println(t.join());
     t.cancel();
     println(t.is_cancelled());
-    println(await t);
+    println(t.join());
 }
 "#,
         &[("WILLOW_WORKERS", "5")],
@@ -145,21 +145,21 @@ async fn main() {
 fn frame_status_37_task_result_reads_the_terminal_code() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn work(n: i64) -> i64 {
+fn work(n: i64) -> i64 {
     if n == 5000 { let gate = Channel<i64>::new(); gate.recv(); }
-    await yield();
+    yield();
     return n;
 }
 
-async fn main() {
+fn main() {
     let fine = spawn work(2);
     let stopped = spawn work(5000);
     stopped.cancel();
-    match await fine.result() {
+    match fine.join_result() {
         Ok(v) => println(v),
         Err(e) => println(-1),
     }
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(v) => println(v),
         Err(e) => println(-1),
     }
@@ -179,13 +179,13 @@ async fn main() {
 fn frame_status_38_statuses_are_independent_per_handle() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn work(n: i64) -> i64 {
+fn work(n: i64) -> i64 {
     if n % 2 == 0 { let gate = Channel<i64>::new(); gate.recv(); }
-    await yield();
+    yield();
     return n;
 }
 
-async fn main() {
+fn main() {
     let mut spawned = 0;
     let mut cancelled_count = 0;
     let mut sum = 0;
@@ -197,7 +197,7 @@ async fn main() {
                 cancelled_count = cancelled_count + 1;
             }
         } else {
-            sum = sum + await t;
+            sum = sum + t.join();
             if t.is_cancelled() {
                 cancelled_count = cancelled_count + 100;
             }
@@ -224,23 +224,23 @@ async fn main() {
 fn frame_status_39_status_survives_task_churn() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn work(n: i64) -> i64 {
-    await yield();
+fn work(n: i64) -> i64 {
+    yield();
     return n;
 }
 
-async fn main() {
+fn main() {
     let early = spawn work(99);
-    println(await early);
+    println(early.join());
 
     let mut spawned = 0;
     while spawned < 300 {
         let t = spawn work(spawned);
-        let _ = await t;
+        let _ = t.join();
         spawned = spawned + 1;
     }
 
-    println(await early);
+    println(early.join());
     println(early.is_cancelled());
 }
 "#,
@@ -258,15 +258,15 @@ async fn main() {
 fn frame_status_40_status_is_stable_under_gc_stress() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn work(n: i64, pending: bool) -> i64 {
+fn work(n: i64, pending: bool) -> i64 {
     if pending { let gate = Channel<i64>::new(); gate.recv(); }
-    await yield();
+    yield();
     return n * 2;
 }
 
-async fn main() {
+fn main() {
     let done = spawn work(4, false);
-    println(await done);
+    println(done.join());
 
     let stopped = spawn work(5000, true);
     stopped.cancel();
@@ -275,12 +275,12 @@ async fn main() {
     let mut sum = 0;
     while spawned < 20 {
         let t = spawn work(spawned, false);
-        sum = sum + await t;
+        sum = sum + t.join();
         spawned = spawned + 1;
     }
 
     println(sum);
-    println(await done);
+    println(done.join());
     println(stopped.is_cancelled());
     println(done.is_cancelled());
 }
@@ -300,16 +300,16 @@ async fn main() {
 fn frame_status_41_eager_await_of_cancelled_task_aborts() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-async fn slow() -> i64 {
+fn slow() -> i64 {
     let gate = Channel<i64>::new();
     gate.recv();
     return 7;
 }
 
-async fn main() {
+fn main() {
     let stopped = spawn slow();
     stopped.cancel();
-    println(await stopped);
+    println(stopped.join());
 }
 "#,
     );
@@ -327,16 +327,16 @@ async fn main() {
 fn frame_status_42_cooperative_await_of_cancelled_task_aborts() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-async fn slow() -> i64 {
+fn slow() -> i64 {
     let gate = Channel<i64>::new();
     gate.recv();
     return 7;
 }
 
-async fn main() {
+fn main() {
     let stopped = spawn slow();
     stopped.cancel();
-    let value = await stopped;
+    let value = stopped.join();
     println(value);
 }
 "#,

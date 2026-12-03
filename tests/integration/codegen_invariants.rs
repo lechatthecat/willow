@@ -102,7 +102,7 @@ fn main() {
 fn channel_unknown_method_never_reaches_codegen() {
     assert_rejected_before_codegen(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.flush();
 }
@@ -115,7 +115,7 @@ async fn main() {
 fn channel_send_wrong_arity_never_reaches_codegen() {
     assert_rejected_before_codegen(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.send();
 }
@@ -129,7 +129,7 @@ async fn main() {
 fn channel_send_wrong_element_type_never_reaches_codegen() {
     assert_rejected_before_codegen(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.send("not a number");
 }

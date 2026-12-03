@@ -49,7 +49,7 @@ fn generic_interface_extends_rejection_perspectives() {
 fn generic_interface_extends_preserves_following_items_and_errors() {
     for next in [
         "pub fn after() {}",
-        "async fn after() {}",
+        "fn after() {}",
         "class After {}",
         "interface After {}",
         "enum After { Value }",

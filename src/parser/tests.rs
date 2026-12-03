@@ -1557,12 +1557,30 @@ fn ternary_q9_heuristic_matches_exhaustive_classifier() {
 
 // Behavior checks for the newly classified expression-start tokens.
 #[test]
-fn ternary_q10_await_branches_parse() {
+fn ternary_q10_spawn_branches_parse_and_await_branches_migrate() {
     let p = parse_ok(
-        "async fn g() -> i64 { return 1; } \
-             async fn f(c: bool) -> i64 { return c ? await g() : await g(); }",
+        "fn g() -> i64 { return 1; } fn f(c: bool) { let t = c ? spawn g() : spawn g(); }",
     );
-    assert!(p.items.len() == 2);
+    let Item::Function(f) = &p.items[1] else {
+        panic!("expected function")
+    };
+    let Stmt::Let(binding) = &f.body.stmts[0] else {
+        panic!("expected let")
+    };
+    let Expr::Ternary(branches) = &binding.init else {
+        panic!("expected ternary")
+    };
+    assert!(matches!(&branches.then_expr, Expr::Call(call) if call.spawn.is_some()));
+    assert!(matches!(&branches.else_expr, Expr::Call(call) if call.spawn.is_some()));
+    let source = "fn f(c: bool) -> i64 { return c ? await g() : await g(); }";
+    let errors = parse_errors(source);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for error in errors {
+        assert_eq!(error.code, ErrorCode::E0817);
+        assert_eq!(error.message, "`await` has been removed");
+        let span = error.labels[0].span;
+        assert_eq!(&source[span.start..span.end], "await");
+    }
 }
 
 #[test]
@@ -1767,8 +1785,8 @@ fn fuzz_sources() -> Vec<&'static str> {
         "interface Animal { fn speak(self) -> i64; } \
              class Dog implements Animal { pub fn speak(self) -> i64 { return 7; } } \
              fn main() { let d = new Dog(); println(d.speak()); }",
-        "async fn compute(n: i64) -> i64 { await sleep(1); return n * n; } \
-             async fn main() { let t = spawn compute(6); println(await t); }",
+        "fn compute(n: i64) -> i64 { sleep(1); return n * n; } \
+             fn main() { let t = spawn compute(6); println(t.join()); }",
         "fn apply(f: fn(i64) -> i64, v: i64) -> i64 { return f(v); } \
              fn main() { let mut t = 0; for i in 0..4 { t = t + i; } \
              println(apply(|x: i64| x * 2, t)); println(t > 2 ? \"big\" : \"small\"); }",
@@ -1969,10 +1987,14 @@ fn shape(e: &Expr) -> String {
             };
             format!("({op}{})", shape(&u.expr))
         }
-        Expr::Await(a) => format!("(await {})", shape(&a.expr)),
         Expr::Call(c) => {
             let args: Vec<String> = c.args.iter().map(|a| shape(&a.expr)).collect();
-            format!("{}({})", c.callee, args.join(", "))
+            let call = format!("{}({})", c.callee, args.join(", "));
+            if c.spawn.is_some() {
+                format!("(spawn {call})")
+            } else {
+                call
+            }
         }
         Expr::MethodCall(m) => {
             let args: Vec<String> = m.args.iter().map(|a| shape(&a.expr)).collect();
@@ -1994,18 +2016,32 @@ fn expr_shape(expr: &str) -> String {
     shape(&let_stmt.init)
 }
 
-/// The same, but inside an `async fn` so `await` is allowed.
-fn async_expr_shape(expr: &str) -> String {
-    let program = parse_ok(&format!(
-        "async fn run() {{ let x = {expr}; }}\nfn main() {{}}"
-    ));
-    let Item::Function(function) = &program.items[0] else {
-        panic!("expected a function");
+/// Apply the exact legacy-await migration, then check the supported syntax's
+/// precedence. The parser must emit one migration, never silently accept it.
+fn migrated_await_expr_shape(expr: &str) -> String {
+    let mut source = format!("fn main() {{ let x = {expr}; }}");
+    let mut errors = parse_errors(&source);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = errors.pop().unwrap();
+    assert_eq!(error.code, ErrorCode::E0817);
+    assert_eq!(error.message, "`await` has been removed");
+    let span = error.labels[0].span;
+    assert_eq!(&source[span.start..span.end], "await");
+    let mut fixes = error.fix_suggestions;
+    assert_eq!(
+        fixes.len(),
+        2,
+        "handle migration removes await and appends join"
+    );
+    fixes.sort_by_key(|fix| std::cmp::Reverse(fix.span.start));
+    for fix in fixes {
+        source.replace_range(fix.span.start..fix.span.end, &fix.replacement);
+    }
+    let program = parse_ok(&source);
+    let Stmt::Let(binding) = &first_function(&program).body.stmts[0] else {
+        panic!("expected let")
     };
-    let Stmt::Let(let_stmt) = &function.body.stmts[0] else {
-        panic!("expected a let statement");
-    };
-    shape(&let_stmt.init)
+    shape(&binding.init)
 }
 
 // ── Bitwise and shift precedence ────────────────────────
@@ -2261,17 +2297,22 @@ fn pow_16_inside_call_arguments() {
     assert_eq!(expr_shape("f(2 ** 3, 4)"), "f((2 ** 3), 4)");
 }
 
-// Perspective 17: prefix `await` binds tighter than `**`, so
-// `await t ** 2` raises the awaited value rather than awaiting a power.
+// Perspective 17: joining the base binds tighter than exponentiation;
+// the legacy-await migration must preserve that same operand boundary.
 #[test]
-fn pow_17_await_binds_tighter_than_pow() {
-    assert_eq!(async_expr_shape("await t ** 2"), "((await t) ** 2)");
+fn pow_17_join_binds_tighter_than_pow_and_await_migrates() {
+    assert_eq!(expr_shape("t.join() ** 2"), "(t.join() ** 2)");
+    assert_eq!(migrated_await_expr_shape("await t ** 2"), "(t.join() ** 2)");
+    assert_eq!(expr_shape("spawn f() ** 2"), "((spawn f()) ** 2)");
 }
 
-// Perspective 18: `await` on the exponent side is also the operand of `**`.
+// Perspective 18: joining the exponent keeps the wait inside the right
+// operand; migrating the removed spelling preserves this precedence.
 #[test]
-fn pow_18_await_as_exponent() {
-    assert_eq!(async_expr_shape("2 ** await t"), "(2 ** (await t))");
+fn pow_18_join_as_exponent_and_await_migrates() {
+    assert_eq!(expr_shape("2 ** t.join()"), "(2 ** t.join())");
+    assert_eq!(migrated_await_expr_shape("2 ** await t"), "(2 ** t.join())");
+    assert_eq!(expr_shape("2 ** spawn f()"), "(2 ** (spawn f()))");
 }
 
 // Perspective 19: float operands parse identically — the operator is not
@@ -2362,7 +2403,7 @@ fn first_stmt_lock(source: &str) -> LockStmt {
 // Perspective 1: `lock <target> as <binding> { .. }` is the Mutex form.
 #[test]
 fn lock_parse_01_mutex_form() {
-    let lock = first_stmt_lock("async fn main() { lock m as value { println(value); } }");
+    let lock = first_stmt_lock("fn main() { lock m as value { println(value); } }");
     assert_eq!(lock.mode, LockMode::Mutex);
     assert!(matches!(&lock.target, Expr::Var(name, _, _) if name == "m"));
     assert_eq!(lock.binding, "value");
@@ -2373,7 +2414,7 @@ fn lock_parse_01_mutex_form() {
 // Perspective 2: the Mutex form takes a `mut` binding.
 #[test]
 fn lock_parse_02_mutex_mut_binding() {
-    let lock = first_stmt_lock("async fn main() { lock m as mut value { value = 1; } }");
+    let lock = first_stmt_lock("fn main() { lock m as mut value { value = 1; } }");
     assert_eq!(lock.mode, LockMode::Mutex);
     assert!(lock.mutable);
 }
@@ -2381,7 +2422,7 @@ fn lock_parse_02_mutex_mut_binding() {
 // Perspective 3: `lock read <target> as <binding>` is the shared form.
 #[test]
 fn lock_parse_03_read_form() {
-    let lock = first_stmt_lock("async fn main() { lock read r as value { println(value); } }");
+    let lock = first_stmt_lock("fn main() { lock read r as value { println(value); } }");
     assert_eq!(lock.mode, LockMode::Read);
     assert!(matches!(&lock.target, Expr::Var(name, _, _) if name == "r"));
     assert!(!lock.mutable);
@@ -2390,7 +2431,7 @@ fn lock_parse_03_read_form() {
 // Perspective 4: `lock write <target> as mut <binding>` is the exclusive form.
 #[test]
 fn lock_parse_04_write_form_with_mut() {
-    let lock = first_stmt_lock("async fn main() { lock write r as mut value { value = 1; } }");
+    let lock = first_stmt_lock("fn main() { lock write r as mut value { value = 1; } }");
     assert_eq!(lock.mode, LockMode::Write);
     assert!(lock.mutable);
 }
@@ -2399,7 +2440,7 @@ fn lock_parse_04_write_form_with_mut() {
 // shared view is never writable, so the mistake is caught at the grammar.
 #[test]
 fn lock_parse_05_read_rejects_mut_binding() {
-    let errors = parse_errors("async fn main() { lock read r as mut value { } }");
+    let errors = parse_errors("fn main() { lock read r as mut value { } }");
     assert!(
         errors
             .iter()
@@ -2412,7 +2453,7 @@ fn lock_parse_05_read_rejects_mut_binding() {
 // an exclusive lock does not force a mutable binding.
 #[test]
 fn lock_parse_06_write_without_mut() {
-    let lock = first_stmt_lock("async fn main() { lock write r as value { println(value); } }");
+    let lock = first_stmt_lock("fn main() { lock write r as value { println(value); } }");
     assert_eq!(lock.mode, LockMode::Write);
     assert!(!lock.mutable);
 }
@@ -2474,7 +2515,7 @@ fn lock_parse_12_read_and_write_are_identifiers() {
 // the `as` right after the word proves it was the target, not the mode.
 #[test]
 fn lock_parse_13_target_named_read() {
-    let lock = first_stmt_lock("async fn main() { lock read as value { println(value); } }");
+    let lock = first_stmt_lock("fn main() { lock read as value { println(value); } }");
     assert_eq!(lock.mode, LockMode::Mutex);
     assert!(matches!(&lock.target, Expr::Var(name, _, _) if name == "read"));
 }
@@ -2484,7 +2525,7 @@ fn lock_parse_13_target_named_read() {
 // that the target, not the mode, is what changed).
 #[test]
 fn lock_parse_14_target_named_write() {
-    let lock = first_stmt_lock("async fn main() { lock write as mut value { value = 1; } }");
+    let lock = first_stmt_lock("fn main() { lock write as mut value { value = 1; } }");
     assert_eq!(lock.mode, LockMode::Mutex);
     assert!(matches!(&lock.target, Expr::Var(name, _, _) if name == "write"));
     assert!(lock.mutable);
@@ -2494,13 +2535,13 @@ fn lock_parse_14_target_named_write() {
 // identifier — a field, an index, a call.
 #[test]
 fn lock_parse_15_complex_targets() {
-    let field = first_stmt_lock("async fn main() { lock registry.mutex as value { } }");
+    let field = first_stmt_lock("fn main() { lock registry.mutex as value { } }");
     assert!(matches!(&field.target, Expr::FieldAccess(_, name, _, _) if name == "mutex"));
 
-    let indexed = first_stmt_lock("async fn main() { lock registry.locks[0] as value { } }");
+    let indexed = first_stmt_lock("fn main() { lock registry.locks[0] as value { } }");
     assert!(matches!(&indexed.target, Expr::Index(..)));
 
-    let call = first_stmt_lock("async fn main() { lock mutex_for(1) as value { } }");
+    let call = first_stmt_lock("fn main() { lock mutex_for(1) as value { } }");
     assert!(matches!(&call.target, Expr::Call(_)));
 }
 
@@ -2508,9 +2549,8 @@ fn lock_parse_15_complex_targets() {
 // so the lookahead has to accept it as a target start.
 #[test]
 fn lock_parse_16_self_target() {
-    let program = parse_ok(
-        "class Counter { async fn bump(self) { lock self.mutex as mut value { value = 1; } } }",
-    );
+    let program =
+        parse_ok("class Counter { fn bump(self) { lock self.mutex as mut value { value = 1; } } }");
     let Item::Class(class) = &program.items[0] else {
         panic!("expected a class");
     };
@@ -2521,14 +2561,14 @@ fn lock_parse_16_self_target() {
 // reinterpretation of the statement.
 #[test]
 fn lock_parse_17_missing_as_is_an_error() {
-    assert!(!parse_errors("async fn main() { lock m value { } }").is_empty());
+    assert!(!parse_errors("fn main() { lock m value { } }").is_empty());
 }
 
 // Perspective 18: the statement span covers `lock` through the closing
 // brace, so diagnostics can underline the whole critical section.
 #[test]
 fn lock_parse_18_span_covers_keyword_through_body() {
-    let source = "async fn main() { lock m as value { println(value); } }";
+    let source = "fn main() { lock m as value { println(value); } }";
     let lock = first_stmt_lock(source);
     assert_eq!(
         &source[lock.span.start..lock.span.end],
@@ -2540,7 +2580,7 @@ fn lock_parse_18_span_covers_keyword_through_body() {
 // parser, is what rejects an unordered nested acquisition).
 #[test]
 fn lock_parse_19_nested_locks_parse() {
-    let outer = first_stmt_lock("async fn main() { lock a as x { lock b as y { } } }");
+    let outer = first_stmt_lock("fn main() { lock a as x { lock b as y { } } }");
     assert!(matches!(&outer.body.stmts[0], Stmt::Lock(_)));
 }
 
@@ -2563,14 +2603,14 @@ fn lock_parse_20_mode_metadata() {
 // Perspective 21: a missing binding identifier is a parse error.
 #[test]
 fn lock_parse_21_missing_binding_is_an_error() {
-    assert!(!parse_errors("async fn main() { lock m as { } }").is_empty());
-    assert!(!parse_errors("async fn main() { lock m as mut { } }").is_empty());
+    assert!(!parse_errors("fn main() { lock m as { } }").is_empty());
+    assert!(!parse_errors("fn main() { lock m as mut { } }").is_empty());
 }
 
 // Perspective 22: a missing body block is a parse error.
 #[test]
 fn lock_parse_22_missing_block_is_an_error() {
-    assert!(!parse_errors("async fn main() { lock m as value; }").is_empty());
+    assert!(!parse_errors("fn main() { lock m as value; }").is_empty());
 }
 
 // Perspective 23: `read` and `write` still work as METHOD names — the
@@ -2598,7 +2638,7 @@ fn lock_parse_24_read_and_write_as_field_names() {
     let function = first_function(&program);
     assert!(matches!(&function.body.stmts[0], Stmt::FieldAssign(f) if f.field == "write"));
 
-    let lock = first_stmt_lock("async fn main() { lock config.read as value { } }");
+    let lock = first_stmt_lock("fn main() { lock config.read as value { } }");
     assert!(matches!(&lock.target, Expr::FieldAccess(_, name, _, _) if name == "read"));
 }
 
@@ -2606,7 +2646,7 @@ fn lock_parse_24_read_and_write_as_field_names() {
 // later stage can accidentally re-evaluate it by walking two copies.
 #[test]
 fn lock_parse_25_target_is_stored_once() {
-    let lock = first_stmt_lock("async fn main() { lock next_mutex() as value { } }");
+    let lock = first_stmt_lock("fn main() { lock next_mutex() as value { } }");
     let Expr::Call(call) = &lock.target else {
         panic!("expected a call target");
     };
@@ -2627,25 +2667,22 @@ fn lock_parse_25_target_is_stored_once() {
 #[test]
 fn lock_parse_26_target_span_covers_the_whole_operand() {
     for (source, operand) in [
-        ("async fn main() { lock m as value { } }", "m"),
+        ("fn main() { lock m as value { } }", "m"),
         (
-            "async fn main() { lock read self.cache as value { } }",
+            "fn main() { lock read self.cache as value { } }",
             "self.cache",
         ),
+        ("fn main() { lock write a.b.c as mut value { } }", "a.b.c"),
         (
-            "async fn main() { lock write a.b.c as mut value { } }",
-            "a.b.c",
-        ),
-        (
-            "async fn main() { lock next_mutex() as value { } }",
+            "fn main() { lock next_mutex() as value { } }",
             "next_mutex()",
         ),
-        ("async fn main() { lock read as value { } }", "read"),
+        ("fn main() { lock read as value { } }", "read"),
         (
-            "async fn main() { lock h\n        .cache as value { } }",
+            "fn main() { lock h\n        .cache as value { } }",
             "h\n        .cache",
         ),
-        ("async fn main() { lock items[0] as value { } }", "items[0]"),
+        ("fn main() { lock items[0] as value { } }", "items[0]"),
     ] {
         let lock = first_stmt_lock(source);
         let span = lock.target_span;

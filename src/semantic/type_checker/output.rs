@@ -39,6 +39,7 @@ impl TypeChecker {
     }
 
     pub(super) fn check_output_call(&mut self, expr: &Expr, newline: bool) -> Type {
+        self.note_spawned_call(expr.id(), expr.spawn_keyword());
         let (args, types) = match expr {
             Expr::Call(call) => (&call.args, &call.type_args),
             Expr::StaticCall(call) => (&call.args, &call.type_args),
@@ -64,6 +65,11 @@ impl TypeChecker {
                 );
             }
             self.check_print_expr(&arg.expr, &newline);
+            if expr.spawn_keyword().is_some()
+                && let Some(ty) = self.expr_types.get(&arg.expr.id()).cloned()
+            {
+                self.check_spawn_operand(&ty, &arg.expr, false);
+            }
         }
         self.analysis_calls.insert(
             expr.id(),

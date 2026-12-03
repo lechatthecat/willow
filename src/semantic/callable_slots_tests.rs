@@ -92,21 +92,25 @@ fn task_local_stores_make_a_plain_field_task_local() {
         "let f = make(); let s = Stage { run: f };",
         "let fs = [inc]; let s = new Stage(fs[0]);",
     ] {
-        let source =
-            format!("{STAGE}fn make() -> fn(i64) -> i64 {{ return inc; }}\nfn main() {{ {body} }}");
+        let source = format!(
+            "{STAGE}fn make() -> fn(i64) -> i64 {{ let mut n = 0; return |x: i64| {{ n += x; return n; }}; }}\nfn main() {{ {body} }}"
+        );
         assert!(!field(&source, "Stage", "run"), "{body}");
     }
 }
 
 #[test]
 fn parameters_and_awaited_results_follow_their_signatures() {
-    // A plain function's parameter may be task-local; an async one's is not.
+    // Ordinary call signatures carry no sharing promise. A joined spawn
+    // result does: its callable value has crossed a checked task boundary.
     let source = format!("{STAGE}fn keep(f: fn(i64) -> i64) {{ let s = new Stage(f); }}");
     assert!(!field(&source, "Stage", "run"));
-    let source = format!("{STAGE}async fn keep(f: fn(i64) -> i64) {{ let s = new Stage(f); }}");
-    assert!(field(&source, "Stage", "run"));
     let source = format!(
-        "{STAGE}async fn get() -> fn(i64) -> i64 {{ return inc; }}\nasync fn main() {{ let s = new Stage(await get()); }}"
+        "{STAGE}fn get(f: fn(i64) -> i64) -> fn(i64) -> i64 {{ return f; }}\nfn main() {{ let s = new Stage(get(inc)); }}"
+    );
+    assert!(!field(&source, "Stage", "run"));
+    let source = format!(
+        "{STAGE}fn get() -> fn(i64) -> i64 {{ return inc; }}\nfn main() {{ let s = new Stage((spawn get()).join()); }}"
     );
     assert!(field(&source, "Stage", "run"));
     // A method capturing `self` in a stored lambda.
@@ -513,5 +517,104 @@ fn construction_scan_indexes_arity_and_shared_inherited_layouts() {
             index.graph.stats.constructor_steps,
             index.graph.stats.constructor_arity_lookups
         );
+    }
+}
+
+#[test]
+fn joined_callable_provenance_requires_an_actual_spawn() {
+    for body in [
+        "let f = (spawn get()).join(); let s = new Stage(f);",
+        "let t = spawn get(); let s = new Stage(t.join());",
+        "let t = spawn get(); let alias = t; let s = new Stage(alias.join());",
+        "let t = spawn get(); let t = t; let s = new Stage(t.join());",
+    ] {
+        let source =
+            format!("{STAGE} fn get() -> fn(i64) -> i64 {{ return inc; }} fn main() {{ {body} }}");
+        assert!(field(&source, "Stage", "run"), "{body}");
+    }
+    // The spelling alone must not turn an arbitrary method result shareable.
+    let source = format!(
+        "{STAGE} class Local {{ pub fn join(self) -> fn(i64) -> i64 {{ let mut n = 0; return |x: i64| {{ n += x; return n; }}; }} }} fn main() {{ let t = new Local(); let s = new Stage(t.join()); }}"
+    );
+    assert!(!field(&source, "Stage", "run"));
+}
+
+#[test]
+fn callable_result_proofs_propagate_without_crossing_nested_lambda_returns() {
+    for body in [
+        "return inc;",
+        "let f = inc; return f;",
+        "return true ? inc : inc;",
+        "return |x: i64| x + 1;",
+    ] {
+        let source = format!(
+            "{STAGE} fn get() -> fn(i64) -> i64 {{ {body} }} fn main() {{ let s = new Stage(get()); }}"
+        );
+        assert!(field(&source, "Stage", "run"), "{body}");
+    }
+    for body in [
+        "let mut n = 0; return |x: i64| { n += x; return n; };",
+        "let a = [1]; return |x: i64| x + a[0];",
+    ] {
+        let source = format!(
+            "{STAGE} fn get() -> fn(i64) -> i64 {{ {body} }} fn main() {{ let s = new Stage(get()); }}"
+        );
+        assert!(!field(&source, "Stage", "run"), "{body}");
+    }
+    for call in ["Factory::make()", "new Factory().get()"] {
+        let source = format!(
+            "{STAGE} class Factory {{ pub static fn make() -> fn(i64) -> i64 {{ return inc; }} pub fn get(self) -> fn(i64) -> i64 {{ return inc; }} }} fn main() {{ let s = new Stage({call}); }}"
+        );
+        assert!(field(&source, "Stage", "run"), "{call}");
+    }
+}
+
+#[test]
+fn callable_result_chains_have_linear_work_and_propagate_taint() {
+    for count in [1, 8, 64, 256] {
+        for task_local in [false, true] {
+            let leaf = if task_local {
+                "let mut n = 0; return |x: i64| { n += x; return n; };"
+            } else {
+                "return inc;"
+            };
+            let mut source = format!("{STAGE} fn chain0() -> fn(i64) -> i64 {{ {leaf} }}");
+            for i in 1..count {
+                source.push_str(&format!(
+                    "fn chain{i}() -> fn(i64) -> i64 {{ return chain{}(); }}",
+                    i - 1
+                ));
+            }
+            source.push_str(&format!(
+                "fn main() {{ let s = new Stage(chain{}()); }}",
+                count - 1
+            ));
+            let mut program = parse(&source);
+            let stats = apply_program(&mut program);
+            assert_eq!(stats.stores, count + 1);
+            assert_eq!(stats.nodes, count + 1);
+            assert_eq!(stats.edges, count);
+            assert_eq!(stats.visits, if task_local { count + 1 } else { 0 });
+            assert_eq!(
+                shareable(&class(&program, "Stage").fields[0].ty),
+                !task_local
+            );
+        }
+    }
+}
+
+#[test]
+fn callable_result_captures_local_callees_in_expression_and_block_lambdas() {
+    for body in [
+        "return |x: i64| f(x);",
+        "return |x: i64| { return f(x); };",
+        "return |x: i64| { let nested = |y: i64| f(y); return nested(x); };",
+    ] {
+        let source = format!(
+            "{STAGE} fn wrap(f: fn(i64) -> i64) -> fn(i64) -> i64 {{ {body} }} fn main() {{ let s = new Stage(wrap(inc)); }}"
+        );
+        assert!(!field(&source, "Stage", "run"), "{body}");
+        let named = source.replace("f(x)", "inc(x)").replace("f(y)", "inc(y)");
+        assert!(field(&named, "Stage", "run"), "{named}");
     }
 }

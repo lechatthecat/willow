@@ -192,7 +192,9 @@ fn p03_a_for_body_over_an_array_is_dropped() {
         i = i + 1;
     }}
     gc_collect();
-    return gc_allocated_bytes() - before;
+    let delta = gc_allocated_bytes() - before;
+    if seeds.len() != 4 {{ panic(\"lost seeds\"); }}
+    return delta;
 }}
 fn main() {{
     println(run(3));
@@ -685,22 +687,7 @@ fn main() {{
 #[test]
 fn p22_an_async_bodys_frame_locals_are_left_alone() {
     let source = format!(
-        "{CELL}async fn work(rounds: i64) -> i64 {{
-    let mut i = 0;
-    let mut total = 0;
-    while i < rounds {{
-        let cell = new Cell(i);
-        await sleep(1);
-        total = total + cell.id();
-        i = i + 1;
-    }}
-    gc_collect();
-    return total;
-}}
-async fn main() {{
-    println(await work(4));
-}}
-"
+        "{CELL}fn work(rounds: i64) -> i64 {{\n    let mut i = 0;\n    let mut total = 0;\n    while i < rounds {{\n        let cell = new Cell(i);\n        sleep(1);\n        total = total + cell.id();\n        i = i + 1;\n    }}\n    gc_collect();\n    return total;\n}}\nfn main() {{\n    println(work(4));\n}}\n"
     );
     assert_project_output(&source, "6\n");
 }
@@ -710,25 +697,7 @@ async fn main() {{
 #[test]
 fn p23_a_lock_section_in_a_loop_is_dropped() {
     let source = format!(
-        "{CELL}async fn run(m: Mutex<i64>, rounds: i64) -> i64 {{
-    let mut total = 0;
-    let mut i = 0;
-    while i < rounds {{
-        lock m as mut value {{
-            let cell = new Cell(i);
-            value = value + cell.id();
-            total = value;
-        }}
-        i = i + 1;
-    }}
-    gc_collect();
-    return total;
-}}
-async fn main() {{
-    let m: Mutex<i64> = Mutex::new(0);
-    println(await run(m, 5));
-}}
-"
+        "{CELL}fn run(m: Mutex<i64>, rounds: i64) -> i64 {{\n    let mut total = 0;\n    let mut i = 0;\n    while i < rounds {{\n        lock m as mut value {{\n            let cell = new Cell(i);\n            value = value + cell.id();\n            total = value;\n        }}\n        i = i + 1;\n    }}\n    gc_collect();\n    return total;\n}}\nfn main() {{\n    let m: Mutex<i64> = Mutex::new(0);\n    println(run(m, 5));\n}}\n"
     );
     assert_project_output(&source, "10\n");
 }
@@ -1125,24 +1094,7 @@ fn main() {{
 #[test]
 fn p37_an_async_frame_local_is_dropped_at_the_scope_end() {
     let source = format!(
-        "{CELL}async fn run(rounds: i64) -> i64 {{
-    gc_collect();
-    let before = gc_allocated_bytes();
-    let mut i = 0;
-    let mut total = 0;
-    while i < rounds {{
-        let cell = new Cell(i);
-        await sleep(1);
-        total = total + cell.id();
-        i = i + 1;
-    }}
-    gc_collect();
-    return gc_allocated_bytes() - before + total - total;
-}}
-async fn main() {{
-    println(await run(6));
-}}
-"
+        "{CELL}fn run(rounds: i64) -> i64 {{\n    gc_collect();\n    let before = gc_allocated_bytes();\n    let mut i = 0;\n    let mut total = 0;\n    while i < rounds {{\n        let cell = new Cell(i);\n        sleep(1);\n        total = total + cell.id();\n        i = i + 1;\n    }}\n    gc_collect();\n    return gc_allocated_bytes() - before + total - total;\n}}\nfn main() {{\n    println(run(6));\n}}\n"
     );
     let (out, ok) = compile_and_run_with_env(&source, &PLAIN);
     assert!(ok, "run failed under the walker: {out}");
@@ -1202,14 +1154,14 @@ fn main() {{
 fn async_last_use_releases_frame_root_before_next_await() {
     let source = r#"
 class Payload { pub value: i64; }
-async fn main() {
+fn main() {
     gc_minor_collect();
     let promotions = gc_promoted_objects();
     let p = new Payload(42);
-    await yield();
+    yield();
     println(p.value);
     let before = gc_allocated_bytes();
-    await yield();
+    yield();
     gc_minor_collect();
     gc_minor_collect();
     println(gc_allocated_bytes() < before);
@@ -1223,15 +1175,15 @@ async fn main() {
 fn async_last_use_preserves_loop_branches_and_cleanup() {
     let source = r#"
 class Payload { pub value: i64; }
-async fn probe(flag: bool) {
+fn probe(flag: bool) {
     let kept = new Payload(7);
     defer { println(kept.value); }
     let mut i = 0;
     while i < 3 {
         let p = new Payload(i);
-        await yield();
+        yield();
         if flag { println(p.value); } else { println(p.value + 10); }
-        await yield();
+        yield();
         gc_minor_collect();
         i = i + 1;
     }
@@ -1241,11 +1193,11 @@ async fn probe(flag: bool) {
             Some(info) => println(recovered.value),
             None => {}
         }
-        await yield();
+        yield();
         panic("expected");
     }
 }
-async fn main() { await probe(true); await probe(false); }
+fn main() { probe(true); probe(false); }
 "#;
     for mode in ["alloc", "minor"] {
         let (out, ok) = compile_and_run_gc_stress_mode(source, mode);
@@ -1258,18 +1210,18 @@ async fn main() { await probe(true); await probe(false); }
 fn async_last_use_clears_branch_that_never_reads_local() {
     let source = r#"
 class Payload { pub value: i64; }
-async fn probe(flag: bool) {
+fn probe(flag: bool) {
     gc_minor_collect();
     let promotions = gc_promoted_objects();
     let p = new Payload(42);
-    await yield();
+    yield();
     if flag { println(p.value); } else {
-        await yield();
+        yield();
         gc_minor_collect();
         println(gc_promoted_objects() - promotions);
     }
 }
-async fn main() { await probe(false); await probe(true); }
+fn main() { probe(false); probe(true); }
 "#;
     assert_project_output(source, "0\n42\n");
 }
@@ -1279,10 +1231,10 @@ fn async_last_use_preserves_value_before_panicking_overwrite() {
     let source = r#"
 class Payload { pub value: i64; }
 fn divide(a: i64, b: i64) -> i64 { return a / b; }
-async fn main() {
+fn main() {
     let mut p = new Payload(7);
     let replacement = new Payload(8);
-    await yield();
+    yield();
     if true {
         defer match recover() {
             Some(info) => {},

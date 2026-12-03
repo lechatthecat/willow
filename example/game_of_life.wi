@@ -15,7 +15,7 @@
 
 import std::collections::Array;
 
-async fn board_from_args(
+fn board_from_args(
     args: FrozenArray<String>,
     width: i64,
     height: i64,
@@ -46,7 +46,7 @@ async fn board_from_args(
     return cells.freeze();
 }
 
-async fn live_neighbours(
+fn live_neighbours(
     cells: FrozenArray<i64>,
     width: i64,
     height: i64,
@@ -72,7 +72,7 @@ async fn live_neighbours(
     return count;
 }
 
-async fn next_generation(
+fn next_generation(
     cells: FrozenArray<i64>,
     width: i64,
     height: i64,
@@ -83,7 +83,7 @@ async fn next_generation(
         let mut x = 0;
         while x < width {
             let alive = cells[y * width + x] == 1;
-            let neighbours = await live_neighbours(cells, width, height, x, y);
+            let neighbours = live_neighbours(cells, width, height, x, y);
             let survives = alive && (neighbours == 2 || neighbours == 3);
             let is_born = !alive && neighbours == 3;
 
@@ -99,7 +99,7 @@ async fn next_generation(
     return next.freeze();
 }
 
-async fn render(cells: FrozenArray<i64>, width: i64, height: i64, generation: i64) {
+fn render(cells: FrozenArray<i64>, width: i64, height: i64, generation: i64) {
     // The first frame establishes 12 fixed terminal lines: one title, ten board
     // rows, and one status line. Later frames move back to the title and
     // overwrite those same lines without adding to the scrollback.
@@ -124,7 +124,7 @@ async fn render(cells: FrozenArray<i64>, width: i64, height: i64, generation: i6
     print("Press Ctrl+C to stop.");
 }
 
-async fn main(args: Array<String>) {
+fn main(args: Array<String>) {
     let width = 12;
     let height = 10;
     if args.len() == 0 {
@@ -133,12 +133,12 @@ async fn main(args: Array<String>) {
         return;
     }
 
-    let mut cells = await board_from_args(args.freeze(), width, height);
+    let mut cells = board_from_args(args.freeze(), width, height);
     let mut generation = 0;
     while true {
-        await render(cells, width, height, generation);
-        cells = await next_generation(cells, width, height);
+        render(cells, width, height, generation);
+        cells = next_generation(cells, width, height);
         generation = generation + 1;
-        await sleep(250);
+        sleep(250);
     }
 }

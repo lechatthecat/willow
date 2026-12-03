@@ -98,7 +98,7 @@ fn stmtmatch_09_in_class_method() {
 #[test]
 fn stmtmatch_10_in_async_fn() {
     let (out, ok) = compile_and_run(
-        "async fn f(o: Option<i64>) -> i64 { match o { Some(v) => return v, None => return -1, } }\nasync fn main() { println(await f(Some(9))); }",
+        "fn f(o: Option<i64>) -> i64 { match o { Some(v) => return v, None => return -1, } }\nfn main() { println(f(Some(9))); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "9\n");

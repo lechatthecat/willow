@@ -8,11 +8,11 @@ fn queue_of(capacity: i64) -> Channel<String> {
     return Channel<String>::with_capacity(capacity);
 }
 
-async fn drain(ch: Channel<String>, done: Channel<i64>) {
+fn drain(ch: Channel<String>, done: Channel<i64>) {
     let mut n = 0;
     while n < 3 {
         // Slow consumer: the producer parks on the full buffer every time.
-        await sleep(5);
+        sleep(5);
         println(ch.recv());
         n = n + 1;
     }

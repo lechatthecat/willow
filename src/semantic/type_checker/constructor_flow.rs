@@ -569,7 +569,6 @@ impl<'a, 'f> Graph<'a, 'f> {
                         }
                         Expr::Unary(u) => self.expr(&u.expr, next, flow),
                         Expr::FieldAccess(e, ..) | Expr::Print(e, ..) => self.expr(e, next, flow),
-                        Expr::Await(a) => self.expr(&a.expr, next, flow),
                         // Constructors return void, so ? is already rejected by
                         // E1807. Retain its success path for useful E0842s;
                         // a failed propagation never constructs an object.
@@ -620,8 +619,8 @@ impl<'a, 'f> Graph<'a, 'f> {
                             let fork = self.fork(arms);
                             self.expr(&m.scrutinee, fork, flow)
                         }
-                        // select/await are invalid in synchronous constructors;
-                        // still model their evaluation and branches faithfully.
+                        // Constructor waiting and select arms participate in the same
+                        // initialization flow as ordinary calls and branches.
                         Expr::Select(s) => {
                             let mut arms = Vec::with_capacity(s.cases.len());
                             for case in &s.cases {
@@ -818,7 +817,6 @@ impl Graph<'_, '_> {
             | Expr::FieldAccess(..)
             | Expr::ArrayLiteral(..)
             | Expr::ObjectLiteral(_)
-            | Expr::Await(_)
             | Expr::Select(_) => true,
             _ => false,
         }

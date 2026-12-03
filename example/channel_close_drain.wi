@@ -4,15 +4,15 @@
 // channel" once the channel is closed and drained. `ch.recv_opt()` returns
 // `Option<T>` instead: `Some(v)` while values remain (including values sent
 // before `close`), and `None` once the channel is closed AND empty. While the
-// channel is open and empty it waits like `recv` (suspending in an async fn).
+// channel is open and empty it waits like `recv` (parking the current task).
 //
 // In `select`, `let v = ch.recv_opt() =>` binds `v: Option<T>`; the case is
 // ready when a value is available or the channel is closed.
 
-async fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: Channel<i64>) -> i64 {
     let mut i = 1;
     while i <= 3 {
-        await sleep(1);
+        sleep(1);
         ch.send(i * 10);
         i = i + 1;
     }
@@ -20,7 +20,7 @@ async fn producer(ch: Channel<i64>) -> i64 {
     return 0;
 }
 
-async fn main() {
+fn main() {
     // Drain until the producer closes the channel — no sentinel value needed.
     let ch = Channel<i64>::new();
     let p = spawn producer(ch);
@@ -31,7 +31,7 @@ async fn main() {
             None => { break; }
         }
     }
-    await p;
+    p.join();
     println(total);
 
     // Values buffered before `close` are still delivered, then `None` repeats.

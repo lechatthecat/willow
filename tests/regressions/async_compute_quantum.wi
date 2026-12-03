@@ -8,6 +8,6 @@ fn heavy() -> i64 {
     }
     return x;
 }
-async fn main() {
+fn main() {
     println(heavy());
 }

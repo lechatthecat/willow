@@ -30,6 +30,10 @@ pub(crate) struct FunctionValue {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IndirectCall {
     pub(crate) caller: FunctionId,
+    /// The invocation executes in a new task; evaluation of its operands
+    /// remains in the caller and is recorded at their own call sites.
+    #[serde(default)]
+    pub(crate) spawned: bool,
     pub(crate) bit: u64,
     /// Full invariant function signature keyed by declaration identities.
     /// An unresolved signature matches every value of the arity.

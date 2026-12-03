@@ -46,8 +46,8 @@ fn early(x: i64) -> i64 { if x == 0 { return 10; } x + 1 }
 fn cleanup() -> i64 { defer println("defer"); 4 }
 fn tuple() -> i64 { let (a, b) = (2, 3); a + b }
 fn generic<T>(v: T) -> T { v }
-async fn task() -> i64 { 6 }
-async fn main() {
+fn task() -> i64 { 6 }
+fn main() {
     println(new Box(3).value);
     println(new Box<i64>(4).value);
     let empty: Empty<i64> = new Empty();
@@ -56,7 +56,7 @@ async fn main() {
     println(new Default().value());
     println(early(0)); println(early(2));
     println(cleanup()); println(tuple()); println(generic(8));
-    println(await task());
+    println(task());
     let f = || -> i64 { if true { 9 } else { 10 } };
     println(f());
     let xs = [1];
@@ -268,13 +268,13 @@ fn concise_surface_scalar_output_in_async_cleanup() {
         r#"
 import std::io::println as line;
 import std::io as out;
-async fn work() {
+fn work() {
     let mut op: fn(i64) -> i64 = |x| x;
     defer { std::io::println(op(1)); }
     defer { println(1); out::print(2.0); line(true); op = |x| x + 1; }
-    await sleep(0);
+    sleep(0);
 }
-async fn main() { await work(); }
+fn main() { work(); }
 "#,
     );
     assert!(ok, "{out}");

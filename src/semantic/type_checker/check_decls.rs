@@ -158,7 +158,6 @@ impl TypeChecker {
             .local
             .current_effect_callable
             .replace(interface_default_effect_id(iface_name, &m.name));
-        let previous_async = self.local.current_async_context;
         let previous_static = self.local.in_static_method;
         let previous_return = std::mem::replace(&mut self.local.current_return_type, return_type);
         // `self` is the receiver, opaque here: `Self`, which converts to the
@@ -183,7 +182,6 @@ impl TypeChecker {
                         )
                     }
                 }));
-        self.local.current_async_context = false;
         self.local.in_static_method = false;
         self.symbols.push_scope();
         self.define_var(
@@ -221,7 +219,6 @@ impl TypeChecker {
         self.local.current_class = previous_class;
         self.local.self_interface = previous_self;
         self.local.current_effect_callable = previous_effect_callable;
-        self.local.current_async_context = previous_async;
         self.local.in_static_method = previous_static;
         self.local.current_return_type = previous_return;
     }
@@ -873,7 +870,7 @@ impl TypeChecker {
                 m.span,
             );
         }
-        self.resolve_method(&receiver, m, &m.method, false, None)
+        self.resolve_method(&receiver, m, &m.method, None)
     }
 
     /// The one body `super.method(...)` runs, for the call graph; `None` when
@@ -1185,7 +1182,7 @@ impl TypeChecker {
                         "static mut restricts task execution to a single worker",
                     )
                     .with_label(Label::primary(field.span, "unsynchronized shared storage"))
-                    .with_help("set WILLOW_WORKERS=1 when running tasks, or use an immutable static Atomic/Mutex value; read-modify-write across await is not atomic"),
+                    .with_help("set WILLOW_WORKERS=1 when running tasks, or use an immutable static Atomic/Mutex value; read-modify-write across a waiting call is not atomic"),
                 );
             }
             let Some(init) = &field.initializer else {
@@ -1525,11 +1522,10 @@ impl TypeChecker {
                 );
             }
 
-            // Return type must match the callable surface exactly. For an
-            // `async` method, that surface is `Task<T>` even though the method
-            // declaration writes the awaited value `T`.
+            // A proven shareable function result may satisfy an ordinary
+            // function result, but the converse cannot supply that guarantee.
             let actual_return_type = method_call_return_type(&method);
-            if !self.same_type_identity(&req.return_type, &actual_return_type) {
+            if !self.same_return_contract(&req.return_type, &actual_return_type) {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
@@ -1811,11 +1807,7 @@ impl TypeChecker {
                         method_params.push(self.normalize_type(&param.ty, param.type_span));
                     }
                     let method_return_type = self.normalize_type(&method.return_type, method.span);
-                    let actual_call_return_type = if method.is_async() {
-                        Type::Generic("Task".to_string(), vec![method_return_type.clone()])
-                    } else {
-                        method_return_type.clone()
-                    };
+                    let actual_call_return_type = method_return_type.clone();
                     let base_call_return_type = method_call_return_type(&base_method);
                     // Identity, not spelling: an imported base class's signature
                     // names types as its provider resolved them.
@@ -1866,22 +1858,6 @@ impl TypeChecker {
         for (param, ty) in m.params.iter().zip(param_types.iter()) {
             self.validate_type(ty, param.type_span);
         }
-        if m.is_async() && is_task_handle_type(&return_type) {
-            self.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0809,
-                    "async method return type must be the awaited value, not a task handle",
-                )
-                .with_label(Label::primary(
-                    m.span,
-                    format!("`{}` is a task handle", self.diagnostic_type_name(&return_type)),
-                ))
-                .with_help(
-                    "an async method returns `Task<T>` automatically — annotate `T` (e.g. `-> i64`)",
-                ),
-            );
-        }
         // Keep private/protected ownership aligned with the receiver binding.
         let owner = match receiver_ty {
             Type::Named(name) => name,
@@ -1895,13 +1871,10 @@ impl TypeChecker {
                     TypeId::local(class_name),
                     m.name.as_str(),
                 ));
-        let previous_async_context = self.local.current_async_context;
         let previous_static_method = self.local.in_static_method;
-        self.local.current_async_context = m.is_async();
         self.local.in_static_method = m.is_static();
         self.local.current_return_type = return_type.clone();
         self.symbols.push_scope();
-        let async_locals_before = self.local.async_local_types.len();
 
         // Instance methods bind `self` to the enclosing class — implicitly, whether
         // or not the (legacy) explicit `self` parameter was written (static member support
@@ -1941,32 +1914,9 @@ impl TypeChecker {
                 name: m.name.as_str(),
             },
         );
-        let locals = self.local.async_local_types.split_off(async_locals_before);
-        if m.is_async() {
-            let mut task_params =
-                Vec::with_capacity(param_types.len() + usize::from(!m.is_static()));
-            if !m.is_static() {
-                task_params.push((receiver_ty, m.span));
-            }
-            task_params.extend(
-                param_types
-                    .iter()
-                    .zip(&m.params)
-                    .map(|(ty, p)| (ty, p.span)),
-            );
-            self.check_async_task_send(
-                m.span,
-                &m.body,
-                &return_type,
-                &task_params,
-                &locals,
-                async_locals_before,
-            );
-        }
         self.symbols.pop_scope();
         self.local.current_class = previous_class;
         self.local.current_effect_callable = previous_effect_callable;
-        self.local.current_async_context = previous_async_context;
         self.local.in_static_method = previous_static_method;
     }
 
@@ -1990,38 +1940,12 @@ impl TypeChecker {
         for (param, ty) in f.params.iter().zip(param_types.iter()) {
             self.validate_type(ty, param.type_span);
         }
-        // An async fn already returns `Task<ReturnType>`, so its declared return
-        // type must be the awaited value, not a task handle — otherwise the call
-        // would be a confusing nested `Task<Task<T>>` (async task unification, case A → E0809).
-        if f.is_async() && is_task_handle_type(&return_type) {
-            self.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0809,
-                    "async fn return type must be the awaited value, not a task handle",
-                )
-                .with_label(Label::primary(
-                    f.span,
-                    format!(
-                        "`{}` is a task handle",
-                        self.diagnostic_type_name(&return_type)
-                    ),
-                ))
-                .with_help(
-                    "an async fn returns `Task<T>` automatically — annotate `T` (e.g. `-> i64`); \
-                     use a `Channel<T>` to pass tasks",
-                ),
-            );
-        }
-        let previous_async_context = self.local.current_async_context;
         let previous_effect_callable = self
             .local
             .current_effect_callable
             .replace(FunctionId::free(f.name.as_str()));
-        self.local.current_async_context = f.is_async();
         self.local.current_return_type = return_type.clone();
         self.symbols.push_scope();
-        let async_locals_before = self.local.async_local_types.len();
         for (param, ty) in f.params.iter().zip(param_types.iter()) {
             self.define_var(
                 param.name.clone(),
@@ -2061,25 +1985,7 @@ impl TypeChecker {
             ReturnSite::Function(f.name.as_str())
         };
         self.check_all_paths_return(&f.body, &return_type, f.span, site);
-        let locals = self.local.async_local_types.split_off(async_locals_before);
-        // A compiler-generated join only holds `Task<T>` handles, and every
-        // task result type already passed this check at its own async fn.
-        if f.is_async() && !crate::parser::joins::is_join(&f.name) {
-            self.check_async_task_send(
-                f.span,
-                &f.body,
-                &return_type,
-                &param_types
-                    .iter()
-                    .zip(&f.params)
-                    .map(|(ty, p)| (ty, p.span))
-                    .collect::<Vec<_>>(),
-                &locals,
-                async_locals_before,
-            );
-        }
         self.symbols.pop_scope();
         self.local.current_effect_callable = previous_effect_callable;
-        self.local.current_async_context = previous_async_context;
     }
 }

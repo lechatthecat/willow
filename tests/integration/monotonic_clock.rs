@@ -60,10 +60,10 @@ fn monotonic_clock_language_paths() {
 fn monotonic_clock_across_await_and_gc() {
     let source = r#"
 import std::time as clock;
-async fn main() {
+fn main() {
     let start = clock::now_ns();
     let text = "still alive";
-    await sleep(2);
+    sleep(2);
     println(clock::now_ns() - start >= 2000000);
     println(text);
 }

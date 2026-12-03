@@ -1,7 +1,7 @@
 // Every select arm uses a block, including a single call or assignment.
 import std::collections::Array;
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.send(7);
     let mut total = 0;

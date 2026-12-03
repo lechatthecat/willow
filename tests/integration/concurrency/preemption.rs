@@ -20,7 +20,7 @@ class Work {
     }
 }
 
-async fn run(w: Work) -> i64 {
+fn run(w: Work) -> i64 {
     return w.heavy(10);
 }
 "#,
@@ -49,7 +49,7 @@ class Work {
     }
 }
 
-async fn run(w: Work) -> i64 {
+fn run(w: Work) -> i64 {
     return w.wrapper(10);
 }
 "#,
@@ -75,7 +75,7 @@ class Work {
     }
 }
 
-async fn run() -> i64 {
+fn run() -> i64 {
     let w = new Work();
     return w.heavy(10);
 }
@@ -97,12 +97,12 @@ class Work {
     }
 }
 
-async fn run(w: Work) -> i64 {
+fn run(w: Work) -> i64 {
     return w.light(41);
 }
 
-async fn main() {
-    println(await run(new Work()));
+fn main() {
+    println(run(new Work()));
 }
 "#,
     );
@@ -169,7 +169,7 @@ class Work {
         }
         return i;
     }
-    pub async fn run(self) -> i64 {
+    pub fn run(self) -> i64 {
         return self.heavy(10);
     }
 }
@@ -201,7 +201,7 @@ open class Base {
 class Derived extends Base {
 }
 
-async fn run(d: Derived) -> i64 {
+fn run(d: Derived) -> i64 {
     return d.heavy(10);
 }
 "#,
@@ -234,12 +234,12 @@ class Derived extends Base {
     }
 }
 
-async fn run(d: Derived) -> i64 {
+fn run(d: Derived) -> i64 {
     return d.heavy(41);
 }
 
-async fn main() {
-    println(await run(new Derived()));
+fn main() {
+    println(run(new Derived()));
 }
 "#,
     );
@@ -280,7 +280,7 @@ pub class Work {
     let main = r#"
 import m::Work;
 
-async fn run(w: Work) -> i64 {
+fn run(w: Work) -> i64 {
     return w.heavy(10);
 }
 
@@ -330,7 +330,7 @@ pub class Work {
     let main = r#"
 import m;
 
-async fn run(w: m::Work) -> i64 {
+fn run(w: m::Work) -> i64 {
     return w.heavy(10);
 }
 
@@ -360,12 +360,12 @@ pub class Work {
     let main = r#"
 import m::Work;
 
-async fn run(w: Work) -> i64 {
+fn run(w: Work) -> i64 {
     return w.light(41);
 }
 
-async fn main() {
-    println(await run(new Work()));
+fn main() {
+    println(run(new Work()));
 }
 "#;
     let (out, ok) = compile_temp_project_and_run(&[("m.wi", m), ("main.wi", main)], "main.wi");

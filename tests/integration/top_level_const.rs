@@ -184,12 +184,12 @@ class Box {
     pub v: i64;
     pub fn bump(self) -> i64 { return self.v + BASE; }
 }
-async fn later() -> i64 { return BASE + 1; }
-async fn main() {
+fn later() -> i64 { return BASE + 1; }
+fn main() {
     let b = new Box(1);
     println(b.bump());
     println(Box::start);
-    println(await later());
+    println(later());
 }
 "#,
         "5\n40\n5\n",

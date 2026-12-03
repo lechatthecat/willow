@@ -335,7 +335,7 @@ fn private_imported_class_stays_private() {
 #[test]
 fn async_receiver_return() {
     one(
-        "class Cell<T> { pub value: i64; pub async fn me(self) -> Cell<T> { return self; } } async fn main() { let c = await new Cell<i64>(17).me(); println(c.value); }",
+        "class Cell<T> { pub value: i64; pub fn me(self) -> Cell<T> { return self; } } fn main() { let c = new Cell<i64>(17).me(); println(c.value); }",
         "17\n",
     );
 }
@@ -360,7 +360,7 @@ fn imported_explicit_receiver_return() {
 #[test]
 fn async_receiver_preserves_send_validation() {
     let errors = compile_error_stderr(
-        "class Cell<T> { pub value: T; pub async fn me(self) -> Cell<T> { return self; } } async fn main() { let c = await new Cell<i64>(17).me(); }",
+        "class Cell<T> { pub value: T; pub fn me(self) -> Cell<T> { return self; } } fn main() { let mut n = 0; let callback = || { n = n + 1; return n; }; let cell = new Cell<fn() -> i64>(callback); let c = spawn cell.me(); }",
     );
     assert!(errors.contains("E2402"), "{errors}");
     assert!(!errors.contains("E0704"), "{errors}");

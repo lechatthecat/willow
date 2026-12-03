@@ -204,20 +204,20 @@ fn alias_6_async_entries_through_an_alias() {
         r#"
 import std::fs as files;
 
-async fn roundtrip(path: String, text: String) -> Result<String, IoError> {
-    (await files::write_string_async(path, text))?;
-    let back = (await files::read_to_string_async(path))?;
-    (await files::remove_file_async(path))?;
+fn roundtrip(path: String, text: String) -> Result<String, IoError> {
+    (files::write_string_async(path, text).join())?;
+    let back = (files::read_to_string_async(path).join())?;
+    (files::remove_file_async(path).join())?;
     return Ok(back);
 }
 
-async fn main() {
+fn main() {
     let path = files::temp_path("willow_alias_6");
-    match await roundtrip(path, "written asynchronously") {
+    match roundtrip(path, "written asynchronously") {
         Ok(text) => println(text),
         Err(error) => println("failed"),
     }
-    println(await files::exists_async(path));
+    println(files::exists_async(path).join());
 }
 "#,
         "written asynchronously\nfalse\n",
@@ -299,14 +299,14 @@ fn square(value: i64) -> i64 {
     return value * value;
 }
 
-async fn squares(values: FrozenArray<i64>) -> String {
-    let mapped = await par::map(values, square);
+fn squares(values: FrozenArray<i64>) -> String {
+    let mapped = par::map(values, square).join();
     return mapped.to_string();
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [4, 2, 3];
-    println(await squares(values.freeze()));
+    println(squares(values.freeze()));
 }
 "#,
         "[16, 4, 9]\n",
@@ -513,23 +513,23 @@ fn alias_19_an_aliased_result_across_an_await() {
         r#"
 import std::fs as files;
 
-async fn keep(path: String, text: String) -> String {
-    (await files::write_string_async(path, text));
-    let back = match await files::read_to_string_async(path) {
+fn keep(path: String, text: String) -> String {
+    (files::write_string_async(path, text).join());
+    let back = match files::read_to_string_async(path).join() {
         Ok(loaded) => loaded,
         Err(error) => "unreadable",
     };
-    (await files::remove_file_async(path));
-    let gone = await files::exists_async(path);
+    (files::remove_file_async(path).join());
+    let gone = files::exists_async(path).join();
     if gone {
         return "still there";
     }
     return back;
 }
 
-async fn main() {
+fn main() {
     let path = files::temp_path("willow_alias_19");
-    println(await keep(path, "survived the park"));
+    println(keep(path, "survived the park"));
 }
 "#,
         "survived the park\n",
@@ -628,16 +628,16 @@ fn bound() -> Result<bool, IoError> {
     return Ok(address != "");
 }
 
-async fn squares(values: FrozenArray<i64>) -> String {
-    let mapped = await par::map(values, square);
+fn squares(values: FrozenArray<i64>) -> String {
+    let mapped = par::map(values, square).join();
     return mapped.to_string();
 }
 
-async fn main() {
+fn main() {
     println(missing("willow-no-such-file-alias-22"));
     println(count().to_string());
     let values: Array<i64> = [1];
-    println(await squares(values.freeze()));
+    println(squares(values.freeze()));
     match bound() {
         Ok(reachable) => println(reachable),
         Err(error) => println("failed"),

@@ -1791,7 +1791,7 @@ impl TypeChecker {
             for method in &interface.methods {
                 if method.default_body.is_some() {
                     let id = interface_default_effect_id(&interface.name, &method.name);
-                    checker.effect_index.callables.insert(id, false);
+                    checker.effect_index.callables.insert(id);
                     checker
                         .effect_inputs
                         .edges
@@ -1813,7 +1813,7 @@ impl TypeChecker {
         if contracts {
             use crate::semantic::call_graph::{CallGraph, CallSites};
             let mut graph = CallGraph::default();
-            for &id in checker.effect_index.callables.keys() {
+            for &id in &checker.effect_index.callables {
                 graph.merge(id, CallSites::default());
             }
             for (&id, sites) in &checker.resolved_calls {
@@ -1918,7 +1918,6 @@ impl TypeChecker {
                         param_infos,
                         return_type,
                         public: f.public(),
-                        is_async: f.is_async(),
                         declaration_span: f.span,
                         module_path: None,
                         constant: None,
@@ -2345,7 +2344,6 @@ fn fresh_expr(e: &mut Expr, ids: &mut FreshIds) {
         Expr::StaticField(v) => &mut v.id,
         Expr::New(v) => &mut v.id,
         Expr::ObjectLiteral(v) => &mut v.id,
-        Expr::Await(v) => &mut v.id,
         Expr::Ternary(v) => &mut v.id,
         Expr::Range(v) => &mut v.id,
         Expr::Lambda(v) => &mut v.id,

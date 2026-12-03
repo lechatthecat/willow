@@ -2,8 +2,8 @@
 import first;
 import second;
 
-async fn main() {
+fn main() {
     let left = first::run();
-    await yield();
+    yield();
     println(left + second::run());
 }

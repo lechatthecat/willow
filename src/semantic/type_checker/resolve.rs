@@ -478,12 +478,10 @@ impl TypeChecker {
         obj_ty: &Type,
         call: &MethodCallExpr,
         method_name: &str,
-        virtual_dispatch: bool,
         builtin: Option<(MethodName, Option<ResolvedMethod>)>,
     ) -> Type {
         let args = call.args.as_slice();
         let classified = builtin.as_ref().map(|(name, _)| *name);
-        let retired_wait = classified.is_some_and(MethodName::is_retired_wait);
         let span = call.span;
         let receiver = &call.object;
         let abi_debug = matches!(builtin, Some((MethodName::AbiDebug, _)));
@@ -589,7 +587,7 @@ impl TypeChecker {
                 diagnostic
             };
             self.label_receiver_call_origin(&mut diagnostic, receiver, obj_ty);
-            self.report_missing_method_with_args(diagnostic, args, retired_wait);
+            self.report_missing_method_with_args(diagnostic, args);
             return Self::error_type();
         }
         // A receiver typed as a generic interface instantiation (`Box<String>`):
@@ -599,22 +597,13 @@ impl TypeChecker {
             && let Some(iface) = self.symbols.lookup_interface(name).cloned()
         {
             if let Some(error) = self.unknown_self_error(&iface, method_name, obj_ty, span) {
-                if retired_wait {
-                    self.check_discarded_builtin_args(args);
-                }
                 self.push(error);
                 return Self::error_type();
             }
             // `Self` in a method called through the interface is the full
             // receiver instantiation (`Box<i64>`), not bare `Box`.
             let instantiated = self.instantiate_interface(&iface, type_args, obj_ty);
-            return self.resolve_interface_method(
-                &instantiated,
-                method_name,
-                args,
-                span,
-                retired_wait,
-            );
+            return self.resolve_interface_method(&instantiated, call.id, method_name, args, span);
         }
         // An interface default's opaque receiver reaches its interface's
         // methods, whose `Self` stays the receiver.
@@ -631,7 +620,7 @@ impl TypeChecker {
             } else {
                 self.instantiate_interface(&iface, &type_args, obj_ty)
             };
-            return self.resolve_interface_method(&iface, method_name, args, span, retired_wait);
+            return self.resolve_interface_method(&iface, call.id, method_name, args, span);
         }
         let class_name = match obj_ty {
             Type::Named(n) => n.clone(),
@@ -665,9 +654,6 @@ impl TypeChecker {
                     diagnostic = diagnostic.with_help(format!("available methods: {methods}"));
                 }
                 self.label_receiver_call_origin(&mut diagnostic, receiver, obj_ty);
-                if retired_wait {
-                    self.check_discarded_builtin_args(args);
-                }
                 self.push(diagnostic);
                 return Type::Void;
             }
@@ -676,9 +662,6 @@ impl TypeChecker {
         // callable, and the call dispatches through the interface vtable.
         if let Some(mut iface) = self.symbols.lookup_interface(&class_name).cloned() {
             if let Some(error) = self.unknown_self_error(&iface, method_name, obj_ty, span) {
-                if retired_wait {
-                    self.check_discarded_builtin_args(args);
-                }
                 self.push(error);
                 return Self::error_type();
             }
@@ -691,12 +674,9 @@ impl TypeChecker {
             {
                 method.return_type = obj_ty.clone();
             }
-            return self.resolve_interface_method(&iface, method_name, args, span, retired_wait);
+            return self.resolve_interface_method(&iface, call.id, method_name, args, span);
         }
         if self.symbols.lookup_class(&class_name).is_none() {
-            if retired_wait {
-                self.check_discarded_builtin_args(args);
-            }
             self.push(
                 Diagnostic::new(
                     Severity::Error,
@@ -828,25 +808,13 @@ impl TypeChecker {
                         );
                     }
                 }
-                let checked = retired_wait && !virtual_dispatch;
-                if checked {
-                    self.check_discarded_builtin_args(args);
-                }
                 if let Some(arity) =
                     Self::method_arity_error(method_name, mi.params.len(), args.len(), span)
                 {
                     self.push(arity);
                 }
-                self.check_call_args_against_param_infos(&mi.param_infos, args, checked);
-                let retains = mi.is_async
-                    || (virtual_dispatch
-                        && matches!(&mi.return_type, Type::Generic(name, _) if Builtin::from_name(name) == Some(Builtin::Task))
-                        && self
-                            .symbols
-                            .dispatch_may_start_task(&class_name, method_name));
-                let direct = self.is_direct_await(call.id, mi.is_async);
-                self.check_async_call_captures(&mi.param_infos, args, retains, direct);
-                self.note_async_call(call.id, mi.is_async);
+                self.check_call_args_against_param_infos(&mi.param_infos, args, false);
+                self.check_spawn_captures(call.id, &mi.param_infos, args);
                 method_call_return_type(&mi)
             }
         }
@@ -875,10 +843,10 @@ impl TypeChecker {
     pub(super) fn resolve_interface_method(
         &mut self,
         iface: &InterfaceInfo,
+        call: ExprId,
         method_name: &str,
         args: &[CallArg],
         span: Span,
-        retired_wait: bool,
     ) -> Type {
         let Some(m) = iface.methods.get(method_name) else {
             let mut diag = Diagnostic::new(
@@ -896,7 +864,7 @@ impl TypeChecker {
                 diag = diag
                     .with_help("only methods declared in the interface are callable on its values");
             }
-            self.report_missing_method_with_args(diag, args, retired_wait);
+            self.report_missing_method_with_args(diag, args);
             return Type::Void;
         };
 
@@ -908,13 +876,7 @@ impl TypeChecker {
             args,
             Some((&m.params, &m.return_type)),
         );
-        if retired_wait {
-            self.check_discarded_builtin_args(args);
-        }
-        if let Some(arity) = Self::method_arity_error(method_name, m.params.len(), args.len(), span)
-        {
-            self.push(arity);
-        }
+        let arity = Self::method_arity_error(method_name, m.params.len(), args.len(), span);
         for (idx, arg) in args.iter().enumerate() {
             // A `&`/`&mut` parameter is passed as a pointer, so an interface
             // call has to obey the same argument-mode rules as a direct call:
@@ -926,12 +888,11 @@ impl TypeChecker {
                 && (matches!(param.mode, ParamMode::Reference { .. })
                     || matches!(arg.mode, CallArgMode::Reference { .. }))
             {
-                self.check_call_arg_against_param(param, arg, retired_wait);
+                self.check_call_arg_against_param(param, arg, false);
                 continue;
             }
             let arg_ty = match m.params.get(idx) {
-                Some(param_ty) => self.check_argument_expecting(&arg.expr, param_ty, retired_wait),
-                None if retired_wait => continue,
+                Some(param_ty) => self.check_argument_expecting(&arg.expr, param_ty, false),
                 None => self.check_expr(&arg.expr),
             };
             if let Some(param_ty) = m.params.get(idx)
@@ -960,15 +921,13 @@ impl TypeChecker {
                 );
             }
         }
+        if let Some(arity) = arity {
+            self.push(arity);
+        }
         // Two `&mut` arguments naming the same place alias through the call,
         // exactly as they would on a direct call.
         self.check_mut_reference_aliases(&m.param_infos, args);
-        let retains = matches!(&m.return_type, Type::Generic(name, _) if Builtin::from_name(name) == Some(Builtin::Task))
-            && self
-                .symbols
-                .dispatch_may_start_task(&iface.name, method_name);
-        // A synchronous interface method returning a task: never a direct await.
-        self.check_async_call_captures(&m.param_infos, args, retains, false);
+        self.check_spawn_captures(call, &m.param_infos, args);
         m.return_type.clone()
     }
 
@@ -1649,7 +1608,7 @@ impl TypeChecker {
             return self.reject_constant_call(&qualified, &fi, args, span);
         }
         if fi.foreign {
-            self.check_foreign_call(span, fi.is_async);
+            self.check_foreign_call(call.id, span);
         }
         self.record_method_use(method_name, "function", span, fi.declaration_span, args);
         // `m::f(..)` is a call, unlike a `m::CONST` member read.
@@ -1671,13 +1630,10 @@ impl TypeChecker {
             );
         }
         self.check_call_args_against_param_infos(&fi.param_infos, args, call.context.checked);
-        let direct = self.is_direct_await(call.id, fi.is_async);
-        self.check_async_call_captures(&fi.param_infos, args, fi.is_async, direct);
-        self.note_async_call(call.id, fi.is_async);
+        self.check_spawn_captures(call.id, &fi.param_infos, args);
         self.record_sending_call(call.id, &fi, args);
-        // A module-qualified call to an async fn yields `Task<T>`,
-        // just like a local async call — without this the call site
-        // types as the bare `T` and `await` rejects it.
+        // Module-qualified ordinary calls return the declared value, just like
+        // local calls. Explicit spawn wraps this result at its own boundary.
         function_call_return_type(&fi)
     }
 
@@ -1758,9 +1714,7 @@ impl TypeChecker {
             );
         }
         self.check_call_args_against_param_infos(&mi.param_infos, args, call.context.checked);
-        let direct = self.is_direct_await(call.id, mi.is_async);
-        self.check_async_call_captures(&mi.param_infos, args, mi.is_async, direct);
-        self.note_async_call(call.id, mi.is_async);
+        self.check_spawn_captures(call.id, &mi.param_infos, args);
         method_call_return_type(&mi)
     }
 
@@ -2125,32 +2079,30 @@ impl TypeChecker {
             if !info.public {
                 self.push_private_module_function(field, &info, span);
             }
-            let result = if info.is_async {
-                self.push(Diagnostic::new(Severity::Error, ErrorCode::E1012,
-                    format!("`{class_name}::{field}` is an async function and cannot be used as a function value"))
-                    .with_label(Label::primary(span, "named here as a value"))
-                    .with_help(format!("wrap the call in a lambda that starts it: `|...| spawn {class_name}::{field}(...)`")));
-                Type::Generic("Task".into(), vec![info.return_type])
-            } else {
-                info.return_type
-            };
+            if info
+                .param_infos
+                .iter()
+                .any(|param| matches!(param.mode, ParamMode::Reference { .. }))
+            {
+                self.reject_reference_function_value(&format!("{class_name}::{field}"), span);
+                return Self::error_type();
+            }
+            let result = info.return_type;
             let arity = info.params.len();
             let ty = Type::Fn(info.params, Box::new(result));
-            if !info.is_async {
-                self.record_function_value(
-                    Some(
-                        self.symbols
-                            .lookup_module(class_name)
-                            .unwrap()
-                            .functions
-                            .scope()
-                            .lookup_id(field),
-                    ),
-                    arity,
-                    span,
-                    &ty,
-                );
-            }
+            self.record_function_value(
+                Some(
+                    self.symbols
+                        .lookup_module(class_name)
+                        .unwrap()
+                        .functions
+                        .scope()
+                        .lookup_id(field),
+                ),
+                arity,
+                span,
+                &ty,
+            );
             return ty;
         }
         let Some(resolved) = self.resolve_static_call_class_name(class_name, span) else {

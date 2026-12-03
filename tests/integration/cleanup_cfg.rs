@@ -217,44 +217,44 @@ fn cleanup_cfg_async_emission_orders() {
     // Registration both before and after a completed suspension, then LIFO return.
     check_orders(
         "await_before_and_after_registration",
-        "fn c(n: i64) { println(n); }\nasync fn w() -> i64 { await sleep(1); defer c(1); await sleep(1); defer c(2); await sleep(1); return 7; }\nasync fn main() { println(await w()); }",
+        "fn c(n: i64) { println(n); }\nfn w() -> i64 { sleep(1); defer c(1); sleep(1); defer c(2); sleep(1); return 7; }\nfn main() { println(w()); }",
         "2\n1\n7\n",
     );
 
     // adfr_03_return_position_await_flushes
     check_orders(
         "adfr_03_return_position_await_flushes",
-        "fn c() { println(5); }\nasync fn inner() -> i64 { await sleep(1); return 4; }\nasync fn w() -> i64 { defer c(); return await inner(); }\nasync fn main() { println(await w()); }",
+        "fn c() { println(5); }\nfn inner() -> i64 { sleep(1); return 4; }\nfn w() -> i64 { defer c(); return inner(); }\nfn main() { println(w()); }",
         "5\n4\n",
     );
     // adfr_05_cancel_only_registered_sites
     check_orders(
         "adfr_05_cancel_only_registered_sites",
-        "fn c(n: i64) { println(n); }\nasync fn w(ready: AtomicBool) { defer c(10); ready.store(true); await sleep(5000); defer c(20); await sleep(1); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn c(n: i64) { println(n); }\nfn w(ready: AtomicBool) { defer c(10); ready.store(true); sleep(5000); defer c(20); sleep(1); }\nfn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(0); }",
         "10\n0\n",
     );
     // adfr_06_cancel_before_registration
     check_orders(
         "adfr_06_cancel_before_registration",
-        "fn c() { println(99); }\nasync fn w(ready: AtomicBool, proceed: AtomicBool) { ready.store(true); while !proceed.load() { await yield(); } defer c(); }\nasync fn main() { let ready = AtomicBool::new(false); let proceed = AtomicBool::new(false); let h = spawn w(ready, proceed); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(0); }",
+        "fn c() { println(99); }\nfn w(ready: AtomicBool, proceed: AtomicBool) { ready.store(true); while !proceed.load() { yield(); } defer c(); }\nfn main() { let ready = AtomicBool::new(false); let proceed = AtomicBool::new(false); let h = spawn w(ready, proceed); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(0); }",
         "0\n",
     );
     // adfr_11_string_operand_gc_stress_cancel
     check_orders(
         "adfr_11_string_operand_gc_stress_cancel",
-        "fn c(s: String) { println(s); }\nasync fn w(ready: AtomicBool) { let name = \"a\" + \"b\"; defer c(name + \"!\"); ready.store(true); await sleep(5000); }\nasync fn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { await yield(); } h.cancel(); await h.result(); println(\"end\"); }",
+        "fn c(s: String) { println(s); }\nfn w(ready: AtomicBool) { let name = \"a\" + \"b\"; defer c(name + \"!\"); ready.store(true); sleep(5000); }\nfn main() { let ready = AtomicBool::new(false); let h = spawn w(ready); while !ready.load() { yield(); } h.cancel(); h.join_result(); println(\"end\"); }",
         "ab!\nend\n",
     );
     // adfr_30_return_unwinds_nested_scopes
     check_orders(
         "adfr_30_return_unwinds_nested_scopes",
-        "async fn w() -> i64 { defer println(9); if true { defer println(1); await sleep(1); return 7; } return 0; }\nasync fn main() { println(await w()); }",
+        "fn w() -> i64 { defer println(9); if true { defer println(1); sleep(1); return 7; } return 0; }\nfn main() { println(w()); }",
         "1\n9\n7\n",
     );
     // adfr_31_nested_await_return_is_fixed_before_defer
     check_orders(
         "adfr_31_nested_await_return_is_fixed_before_defer",
-        "async fn one() -> i64 { return 1; }\nasync fn w() -> i64 { let mut x = 1; defer { x = 9; println(x); } return (await one()) + x; }\nasync fn main() { println(await w()); }",
+        "fn one() -> i64 { return 1; }\nfn w() -> i64 { let mut x = 1; defer { x = 9; println(x); } return (one()) + x; }\nfn main() { println(w()); }",
         "9\n2\n",
     );
 }
@@ -281,19 +281,19 @@ fn victim(entered: AtomicBool, released: AtomicBool, finished: AtomicBool) {
     if true { panic("begin cleanup"); }
     defer println("future");
 }
-async fn worker(entered: AtomicBool, released: AtomicBool, finished: AtomicBool) {
+fn worker(entered: AtomicBool, released: AtomicBool, finished: AtomicBool) {
     victim(entered, released, finished);
 }
-async fn main() {
+fn main() {
     let entered = AtomicBool::new(false);
     let released = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
     let task = spawn worker(entered, released, finished);
-    while !entered.load() { await yield(); }
+    while !entered.load() { yield(); }
     task.cancel();
-    while !finished.load() { await yield(); }
+    while !finished.load() { yield(); }
     released.store(true);
-    await task.result();
+    task.join_result();
     println(task.is_cancelled());
 }
 "#,
@@ -307,7 +307,7 @@ fn cleanup_cfg_lock_emission_orders() {
     check_orders(
         "lir_locks_03_return_out_of_the_section_commits_and_releases",
         r#"
-async fn take(m: Mutex<i64>, amount: i64) -> bool {
+fn take(m: Mutex<i64>, amount: i64) -> bool {
     lock m as mut value {
         if value < amount {
             return false;
@@ -316,10 +316,10 @@ async fn take(m: Mutex<i64>, amount: i64) -> bool {
         return true;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(10);
-    println(await take(m, 3));
-    println(await take(m, 100));
+    println(take(m, 3));
+    println(take(m, 100));
     lock m as value { println(value); }
 }
 "#,
@@ -329,7 +329,7 @@ async fn main() {
     check_orders(
         "lir_locks_07_defers_run_inside_then_the_lock_goes_back",
         r#"
-async fn traced(m: Mutex<i64>) {
+fn traced(m: Mutex<i64>) {
     defer println("4. outside the section");
     lock m as mut value {
         defer println("2. still holding the lock");
@@ -338,9 +338,9 @@ async fn traced(m: Mutex<i64>) {
     }
     println("3. lock released");
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await traced(m);
+    traced(m);
     lock m as value { println(value); }
 }
 "#,
@@ -351,7 +351,7 @@ async fn main() {
     check_orders(
         "lir_locks_08_panic_recovered_outside_the_section_releases",
         r#"
-async fn risky(m: Mutex<i64>, boom: bool) {
+fn risky(m: Mutex<i64>, boom: bool) {
     defer match recover() {
         Some(info) => println("recovered"),
         None => println("clean"),
@@ -363,10 +363,10 @@ async fn risky(m: Mutex<i64>, boom: bool) {
         }
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await risky(m, true);
-    await risky(m, false);
+    risky(m, true);
+    risky(m, false);
     lock m as value { println(value); }
 }
 "#,
@@ -376,14 +376,14 @@ async fn main() {
     check_orders(
         "lir_locks_12_rwlock_write_section_commits",
         r#"
-async fn publish(l: RwLock<i64>, next: i64) {
+fn publish(l: RwLock<i64>, next: i64) {
     lock write l as mut value {
         value = value + next;
     }
 }
-async fn main() {
+fn main() {
     let l = RwLock::new(1);
-    await publish(l, 41);
+    publish(l, 41);
     lock read l as value { println(value); }
 }
 "#,
@@ -393,14 +393,14 @@ async fn main() {
     check_orders(
         "lir_locks_17_gc_managed_protected_value_survives_collection",
         r#"
-async fn rename(l: RwLock<String>, name: String) {
+fn rename(l: RwLock<String>, name: String) {
     lock write l as mut value {
         value = name + "!";
     }
 }
-async fn main() {
+fn main() {
     let l = RwLock::new("draft");
-    await rename(l, "published");
+    rename(l, "published");
     gc_collect();
     lock read l as value { println(value); }
 }
@@ -411,7 +411,7 @@ async fn main() {
     check_orders(
         "lir_locks_20_cancelled_holder_commits_then_releases_then_defers",
         r#"
-async fn victim(m: Mutex<i64>, entered: AtomicBool) {
+fn victim(m: Mutex<i64>, entered: AtomicBool) {
     defer println("outer");
     lock m as mut value {
         defer {
@@ -425,25 +425,25 @@ async fn victim(m: Mutex<i64>, entered: AtomicBool) {
         }
     }
 }
-async fn contender(m: Mutex<i64>) {
+fn contender(m: Mutex<i64>) {
     lock m as mut value {
         value = value + 1;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let victim_entered = AtomicBool::new(false);
     let stopped = spawn victim(m, victim_entered);
     while !victim_entered.load() {
-        await yield();
+        yield();
     }
     let next = spawn contender(m);
     stopped.cancel();
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(_) => println("unexpected completion"),
         Err(Cancelled) => { }
     }
-    await next;
+    next.join();
     lock m as value { println(value); }
 }
 "#,

@@ -35,7 +35,7 @@ fn function_flow_storing_callback_is_not_calling() {
 }
 fn source(extra: &str, before: &str, body: &str) -> String {
     format!(
-        "import std::collections::Array; {PRELUDE} {extra} async fn main() {{ let unused=slow; {before} let m=Mutex::new(0); lock m as v {{ {body} }} }}"
+        "import std::collections::Array; {PRELUDE} {extra} fn main() {{ let unused=slow; {before} let m=Mutex::new(0); lock m as v {{ {body} }} }}"
     )
 }
 fn accept(extra: &str, before: &str, body: &str) {
@@ -227,7 +227,7 @@ fn function_flow_explicit_constructor_safe() {
 #[test]
 fn function_flow_full_type_fallback() {
     let errors = check(
-        "fn safe(x:i64)->i64 { return x; } fn slow(x:Channel<i64>)->i64 { return x.recv(); } pub fn apply(f:fn(i64)->i64)->i64 { return f(1); } async fn main() { let unused=slow; let m=Mutex::new(0); lock m as v { apply(safe); } }",
+        "fn safe(x:i64)->i64 { return x; } fn slow(x:Channel<i64>)->i64 { return x.recv(); } pub fn apply(f:fn(i64)->i64)->i64 { return f(1); } fn main() { let unused=slow; let m=Mutex::new(0); lock m as v { apply(safe); } }",
     );
     assert!(
         !errors.iter().any(|d| d.severity == Severity::Error),

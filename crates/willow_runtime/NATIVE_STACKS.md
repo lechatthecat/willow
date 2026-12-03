@@ -1,27 +1,29 @@
 # Native recursion depth
 
-Willow synchronous calls consume native stack space, including when called from
-an async function. There is no fixed Result/enum recursion-depth limit. Stack
+Willow native calls consume native stack space. Inferred waiting calls use
+compiler continuation frames instead, and ordinary waits do not retain a native
+stack. There is no fixed Result/enum recursion-depth limit. Stack
 exhaustion is fatal: it is not a recoverable language panic and does not run
 `recover` or `defer` on the exhausted stack.
 
 ## Stack budgets
 
-A synchronous `main` uses the process main-thread stack. On Linux, inspect the
+Native code outside the task driver uses the process main-thread stack. On Linux, inspect the
 soft limit with `ulimit -s` (KiB), and change it before launching the executable,
 for example `(ulimit -s 16384; ./program)`, subject to the OS hard limit. This
 changes the process stack, not task stacks. Other OS main-thread limits depend
 on their executable/linker and OS configuration; Willow has no portable CLI
 option to set them.
 
-Synchronous call chains entered from async tasks run on runtime-owned native
-stacks. `native_stack.rs::NativeStack::new` requests 8 MiB from corosensei per
+Native call chains that need stackful preemption or foreign suspension run on
+runtime-owned native stacks lent to the task for that region. `native_stack.rs::NativeStack::new` requests 8 MiB from corosensei per
 stack, with platform guard/entry overhead. This size is currently fixed in the
 runtime: there is no environment variable or Willow CLI option to change it.
-`RUST_MIN_STACK` and a shell's stack limit do not resize these task stacks.
+`RUST_MIN_STACK` and a shell's stack limit do not resize these lent native stacks.
 Changing this constant requires rebuilding the runtime. Increasing stack size
-increases potential per-task memory consumption; use iteration for unbounded
-input nesting.
+increases the reservation for each active lent stack. Ordinary suspended tasks
+retain compiler frames instead of an 8 MiB native stack. Use iteration for
+unbounded native input nesting.
 
 ## Compare source depth with physical frames
 

@@ -3,7 +3,7 @@ import native::unknown;
 import native::blocking;
 
 
-async fn progress() {
+fn progress() {
     gc_minor_collect();
     gc_collect();
     println(42);

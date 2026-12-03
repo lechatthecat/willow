@@ -1,4 +1,4 @@
-async fn producer(out: Channel<i64>) -> i64 {
+fn producer(out: Channel<i64>) -> i64 {
     let mut sent = 0;
     while true {
         out.send(1);
@@ -16,7 +16,7 @@ fn benchmark_count() -> i64 {
     return 1000;
 }
 
-async fn main() {
+fn main() {
     let count = benchmark_count();
     let c0 = Channel<i64>::with_capacity(1);
     let c1 = Channel<i64>::with_capacity(1);
@@ -42,19 +42,19 @@ async fn main() {
     p2.cancel();
     p3.cancel();
     let mut stopped = 0;
-    match await p0.result() {
+    match p0.join_result() {
         Ok(number) => { stopped = stopped + 0; }
         Err(e) => { stopped = stopped + 1; }
     }
-    match await p1.result() {
+    match p1.join_result() {
         Ok(number) => { stopped = stopped + 0; }
         Err(e) => { stopped = stopped + 1; }
     }
-    match await p2.result() {
+    match p2.join_result() {
         Ok(number) => { stopped = stopped + 0; }
         Err(e) => { stopped = stopped + 1; }
     }
-    match await p3.result() {
+    match p3.join_result() {
         Ok(number) => { stopped = stopped + 0; }
         Err(e) => { stopped = stopped + 1; }
     }

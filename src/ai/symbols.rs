@@ -322,7 +322,6 @@ pub(super) fn details_of<'a>(
                         parameter_modes: modes(&f.params),
                         constant_value: f.constant.clone(),
                         type_params: f.type_params.clone(),
-                        is_async: f.is_async(),
                         is_const: f.constant.is_some(),
                         ..Default::default()
                     },
@@ -406,7 +405,6 @@ pub(super) fn details_of<'a>(
                                     .as_ref()
                                     .map(|c| c.alternatives.clone())
                                     .unwrap_or_default(),
-                                is_async: m.is_async(),
                                 owner_type_params: owner_params.clone(),
                                 ..Default::default()
                             },

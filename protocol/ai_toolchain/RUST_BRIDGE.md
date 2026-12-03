@@ -168,9 +168,9 @@ adapter-owned dedicated thread and expose a `Send + Sync` proxy exchanging owned
 messages. Keep waiting proxy operations unreviewed. `#[willow::assume(no_block)]`
 doesn't keep separate calls on the same thread.
 
-Parallel calls use ordinary eager task creation: wrap a synchronous Rust call in
-an `async fn`, call it several times, then await the returned tasks. Willow has
-no separate `spawn` keyword or blocking declaration syntax. Bind owned handles
+Parallel calls use explicit task creation: wrap a synchronous Rust call in
+a Willow function, use `spawn` to start each call, then `join` the returned tasks.
+Willow has no separate blocking declaration syntax. Bind owned handles
 with `use` to close them on scope exit, including errors and cancellation. See [rust_blocking_pool](../../example/rust_blocking_pool).
 
 ### When a direct-call review is worthwhile
@@ -229,8 +229,9 @@ new expansion mechanisms from silently adding unreviewed inputs.
 This is a developer assertion that the complete call, including conversion and
 native destructors, is short and bounded, fits the available native stack, and
 never calls back into Willow. It permits direct execution on a scheduler worker;
-it does not move work to a blocking pool or add preemption inside Rust. Task
-native stacks reserve 8 MiB with platform guard protection; this is a total stack
+it does not move work to a blocking pool or add preemption inside Rust. Native
+boundaries use lent stacks that reserve 8 MiB with platform guard protection;
+ordinary parked tasks do not reserve a native stack. This is a total stack
 budget, not a promise that all 8 MiB remain at a particular call site. Long or
 blocking operations must remain undeclared. Foreign bodies retain GC idle regions,
 pinned inputs and panic containment. Aggregate conversion still costs time
@@ -261,7 +262,7 @@ query and review the resolved graph before updating any review record.
 ## Remaining interop directions
 
 The current [async bridge](../../README.md#async-calls-willow-task-awaits-rust-future)
-supports Willow Tasks awaiting Rust Futures through explicit adapters. Reverse
+supports Willow tasks waiting for Rust futures through explicit adapters. Reverse
 Rust-to-Willow callbacks, Rust awaiting Willow Tasks, and automatic bindings for
 arbitrary generic or trait APIs are not supported. Callbacks and a limited form
 of automatic bindings may come later; for now, write concrete adapters using the

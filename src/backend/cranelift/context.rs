@@ -51,6 +51,8 @@ impl<'a> UnitCodegenContext<'a> {
             visible_modules: Default::default(),
             builtin_module_aliases: Default::default(),
             lambda_names: Default::default(),
+            generated_lambda_names: Default::default(),
+            generated_lir: Default::default(),
             leaf_lambdas: Default::default(),
             indirect_leaves: Default::default(),
             effect_queries: Default::default(),
@@ -101,6 +103,8 @@ impl<'a> UnitCodegenContext<'a> {
             visible_modules: Default::default(),
             builtin_module_aliases: Default::default(),
             lambda_names: Default::default(),
+            generated_lambda_names: Default::default(),
+            generated_lir: Default::default(),
             leaf_lambdas: Default::default(),
             indirect_leaves: Default::default(),
             effect_queries: Default::default(),
@@ -224,13 +228,21 @@ impl Codegen {
         &'a mut self,
         unit: &DeclaredModule,
         checked: &'a crate::compiler_db::CheckedUnit,
+        generated_parents: &[(crate::module::UnitId, BodyId)],
         bare: &std::collections::BTreeSet<crate::semantic::ids::TypeId>,
         methods: &[(crate::semantic::ids::TypeId, &str)],
         emit: impl FnOnce(&mut UnitCodegenContext<'_>) -> Result<()>,
     ) -> Result<()> {
+        // Only compiler-owned private helpers may be appended after source
+        // metadata freezes. No prior symbol/signature can be overwritten.
+        let generated = UnitCodegenContext::declaring(&mut self.db, &mut self.output)
+            .declare_foreign_generated(unit, generated_parents)?;
         let mut context = self.emission_context();
         context.checked = Some(checked.tables());
-        context.emit_foreign_bodies(unit, bare, methods, emit)
+        context.emit_foreign_bodies(unit, bare, methods, |context| {
+            context.compile_generated_callables(&generated)?;
+            emit(context)
+        })
     }
     pub fn with_program_bodies<'a>(
         &'a mut self,
@@ -249,12 +261,16 @@ impl Codegen {
         input: StandaloneUnitInput,
     ) -> Result<()> {
         let StandaloneUnitInput { expr_types, lir } = input;
-        let unit = self.declaration_context().declare_program_with_types(
+        let mut unit = self.declaration_context().declare_program_with_types(
             program,
             source,
             &expr_types,
             Default::default(),
         )?;
+        if let Some(lir) = &lir {
+            self.declaration_context()
+                .declare_standalone_generated(&mut unit, lir)?;
+        }
         drop(expr_types);
         let mut context = self.emission_context();
         let plan = context.program_body_plan(&unit);

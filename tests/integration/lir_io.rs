@@ -283,16 +283,16 @@ fn lir_io_09_async_write_read_remove() {
     let source = r#"
 import std::fs;
 
-async fn roundtrip(path: String, text: String) -> Result<String, IoError> {
-    (await fs::write_string_async(path, text))?;
-    let back = (await fs::read_to_string_async(path))?;
-    (await fs::remove_file_async(path))?;
+fn roundtrip(path: String, text: String) -> Result<String, IoError> {
+    (fs::write_string_async(path, text).join())?;
+    let back = (fs::read_to_string_async(path).join())?;
+    (fs::remove_file_async(path).join())?;
     return Ok(back);
 }
 
-async fn main() {
+fn main() {
     let path = fs::temp_path("willow_lir_io_09");
-    match await roundtrip(path, "from a task") {
+    match roundtrip(path, "from a task") {
         Ok(text) => println(text),
         Err(error) => println("io failed"),
     }
@@ -308,18 +308,18 @@ fn lir_io_10_exists_async_across_a_park() {
     let source = r#"
 import std::fs;
 
-async fn probe(path: String) -> Result<i64, IoError> {
-    println(await fs::exists_async(path));
-    (await fs::write_string_async(path, "here"))?;
-    println(await fs::exists_async(path));
-    (await fs::remove_file_async(path))?;
-    println(await fs::exists_async(path));
+fn probe(path: String) -> Result<i64, IoError> {
+    println(fs::exists_async(path).join());
+    (fs::write_string_async(path, "here").join())?;
+    println(fs::exists_async(path).join());
+    (fs::remove_file_async(path).join())?;
+    println(fs::exists_async(path).join());
     return Ok(0);
 }
 
-async fn main() {
+fn main() {
     let path = fs::temp_path("willow_lir_io_10");
-    match await probe(path) {
+    match probe(path) {
         Ok(n) => println(n),
         Err(error) => println(-1),
     }
@@ -444,19 +444,19 @@ fn lir_io_15_loopback_exchange() {
     let source = r#"
 import std::net;
 
-async fn exchange(message: String) -> Result<String, IoError> {
+fn exchange(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    (await net::write_async(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    let client = (net::connect_async(address).join())?;
+    (net::write_async(client, message).join())?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     return Ok(got);
 }
 
-async fn main() {
-    match await exchange("over loopback") {
+fn main() {
+    match exchange("over loopback") {
         Ok(text) => println(text),
         Err(error) => println("net failed"),
     }
@@ -472,21 +472,21 @@ fn lir_io_16_shutdown_both_ends() {
     let source = r#"
 import std::net;
 
-async fn exchange(message: String) -> Result<String, IoError> {
+fn exchange(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    (await net::write_async(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    let client = (net::connect_async(address).join())?;
+    (net::write_async(client, message).join())?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     net::shutdown(client)?;
     net::shutdown(server)?;
     return Ok(got);
 }
 
-async fn main() {
-    match await exchange("closed cleanly") {
+fn main() {
+    match exchange("closed cleanly") {
         Ok(text) => println(text),
         Err(error) => println("net failed"),
     }
@@ -502,25 +502,25 @@ fn lir_io_17_stream_in_and_out_of_a_function() {
     let source = r#"
 import std::net;
 
-async fn greet(stream: TcpStream, message: String) -> Result<TcpStream, IoError> {
-    (await net::write_async(stream, message))?;
+fn greet(stream: TcpStream, message: String) -> Result<TcpStream, IoError> {
+    (net::write_async(stream, message).join())?;
     return Ok(stream);
 }
 
-async fn exchange(message: String) -> Result<String, IoError> {
+fn exchange(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    let sent = (await greet(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    let client = (net::connect_async(address).join())?;
+    let sent = (greet(client, message))?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     net::shutdown(sent)?;
     return Ok(got);
 }
 
-async fn main() {
-    match await exchange("passed along") {
+fn main() {
+    match exchange("passed along") {
         Ok(text) => println(text),
         Err(error) => println("net failed"),
     }
@@ -542,25 +542,25 @@ class Endpoint {
     pub address: String;
 }
 
-async fn serve(endpoint: Endpoint, message: String) -> Result<String, IoError> {
+fn serve(endpoint: Endpoint, message: String) -> Result<String, IoError> {
     let accepting = net::accept_async(endpoint.listener);
-    let client = (await net::connect_async(endpoint.address))?;
-    (await net::write_async(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    let client = (net::connect_async(endpoint.address).join())?;
+    (net::write_async(client, message).join())?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     return Ok(got);
 }
 
-async fn run(message: String) -> Result<String, IoError> {
+fn run(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let endpoint = new Endpoint(listener, address);
-    let got = (await serve(endpoint, message))?;
+    let got = (serve(endpoint, message))?;
     return Ok(got);
 }
 
-async fn main() {
-    let outcome = await run("through a field");
+fn main() {
+    let outcome = run("through a field");
     match outcome {
         Ok(text) => println(text),
         Err(error) => println("net failed"),
@@ -577,23 +577,23 @@ fn lir_io_19_handles_in_an_array() {
     let source = r#"
 import std::net;
 
-async fn exchange(message: String) -> Result<String, IoError> {
+fn exchange(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
+    let client = (net::connect_async(address).join())?;
     let server_pending = accepting;
-    (await net::write_async(client, message))?;
-    let server = (await server_pending)?;
+    (net::write_async(client, message).join())?;
+    let server = (server_pending.join())?;
     let streams = [client, server];
-    let got = (await net::read_async(streams[1], 4096))?;
+    let got = (net::read_async(streams[1], 4096).join())?;
     net::shutdown(streams[0])?;
     net::shutdown(streams[1])?;
     return Ok(got);
 }
 
-async fn main() {
-    match await exchange("indexed") {
+fn main() {
+    match exchange("indexed") {
         Ok(text) => println(text),
         Err(error) => println("net failed"),
     }
@@ -609,29 +609,29 @@ fn lir_io_20_two_tasks_two_exchanges() {
     let source = r#"
 import std::net;
 
-async fn exchange(message: String) -> String {
-    match await attempt(message) {
+fn exchange(message: String) -> String {
+    match attempt(message) {
         Ok(text) => return text,
         Err(error) => return "net failed",
     }
 }
 
-async fn attempt(message: String) -> Result<String, IoError> {
+fn attempt(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    (await net::write_async(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    let client = (net::connect_async(address).join())?;
+    (net::write_async(client, message).join())?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     return Ok(got);
 }
 
-async fn main() {
+fn main() {
     let first = spawn exchange("first");
     let second = spawn exchange("second");
-    println(await first);
-    println(await second);
+    println(first.join());
+    println(second.join());
 }
 "#;
     assert_io(source, "first\nsecond\n", &["exchange", "attempt", "main"]);
@@ -645,25 +645,25 @@ fn lir_io_21_handles_under_gc_stress() {
     let source = r#"
 import std::net;
 
-async fn exchange(message: String) -> Result<String, IoError> {
+fn exchange(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
+    let client = (net::connect_async(address).join())?;
     let mut noise = [0];
     let mut i = 0;
     while i < 64 {
         noise = [i, i + 1, i + 2];
         i = i + 1;
     }
-    (await net::write_async(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    (net::write_async(client, message).join())?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     return Ok(got + " " + noise[0].to_string());
 }
 
-async fn main() {
-    match await exchange("survived") {
+fn main() {
+    match exchange("survived") {
         Ok(text) => println(text),
         Err(error) => println("net failed"),
     }
@@ -679,21 +679,21 @@ fn lir_io_22_handle_survives_a_suspension() {
     let source = r#"
 import std::net;
 
-async fn exchange(message: String) -> Result<String, IoError> {
+fn exchange(message: String) -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
-    await sleep(1);
+    sleep(1);
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    await sleep(1);
-    (await net::write_async(client, message))?;
-    let server = (await accepting)?;
-    let got = (await net::read_async(server, 4096))?;
+    let client = (net::connect_async(address).join())?;
+    sleep(1);
+    (net::write_async(client, message).join())?;
+    let server = (accepting.join())?;
+    let got = (net::read_async(server, 4096).join())?;
     return Ok(got);
 }
 
-async fn main() {
-    match await exchange("after parking") {
+fn main() {
+    match exchange("after parking") {
         Ok(text) => println(text),
         Err(error) => println("net failed"),
     }
@@ -709,18 +709,18 @@ fn lir_io_23_void_propagation_before_a_suspension() {
     let source = r#"
 import std::fs;
 
-async fn write_then_park(path: String) -> Result<String, IoError> {
-    (await fs::write_string_async(path, "parked"))?;
-    await sleep(1);
-    let back = (await fs::read_to_string_async(path))?;
-    await yield();
-    (await fs::remove_file_async(path))?;
+fn write_then_park(path: String) -> Result<String, IoError> {
+    (fs::write_string_async(path, "parked").join())?;
+    sleep(1);
+    let back = (fs::read_to_string_async(path).join())?;
+    yield();
+    (fs::remove_file_async(path).join())?;
     return Ok(back);
 }
 
-async fn main() {
+fn main() {
     let path = fs::temp_path("willow_lir_io_23");
-    match await write_then_park(path) {
+    match write_then_park(path) {
         Ok(text) => println(text),
         Err(error) => println("io failed"),
     }

@@ -1,5 +1,6 @@
 //! Interface boxes remain `[object | vtable]`. Each vtable stores composed
-//! method pointers once, followed by pointers to its direct-super tables.
+//! method entries once (native, same-task init, spawn), followed by pointers
+//! to its direct-super tables.
 //! Widening follows a statically resolved sequence of supertable pointer loads.
 //! Shared ancestors are shared data symbols, so diamonds use O(methods + edges)
 //! table words per class rather than one copy per inheritance path. This trades
@@ -57,7 +58,8 @@ pub(super) fn super_path<
     let mut seen = HashSet::from([source]);
     let mut work = vec![source];
     while let Some(current) = work.pop() {
-        let base = shapes.method_count(&current).max(1);
+        let base = shapes.method_count(&current).max(1)
+            * willow_abi::dispatch_layout::CALLABLE_WORDS as usize;
         for (index, sup) in shapes.supers(&current).into_iter().enumerate() {
             let sup = shapes.canonical(&sup);
             if !seen.insert(sup) {
@@ -89,13 +91,13 @@ mod tests {
     // Layout perspectives. 1 leaf interface exposes only its
     // own method slots, 2 `slot_of` finds a declared method and rejects an
     // undeclared one, 3 an unknown interface has no slots and no supers,
-    // 4 a chain hop lands at `methods.max(1) + super index`, 5 a widening path
+    // 4 a chain hop lands at `4 * methods.max(1) + super index`, 5 a widening path
     // is the sequence of those hops, 6 two direct supers get distinct adjacent
     // pointer slots, 7 three supers extend that run, 8 a diamond reaches its
     // shared ancestor through one recorded path, 9 that path is bounded by the
     // graph depth rather than the number of paths, 10 narrowing is not a
     // widening, 11 identity widening is the empty path, 12 a methodless
-    // interface still reserves one word before its super pointers, 13 an
+    // interface still reserves one callable before its super pointers, 13 an
     // `extends` cycle terminates, 14 a self-extending interface terminates,
     // 15 an unknown super name is skipped rather than fatal, 16 a disconnected
     // interface is unreachable, 17 aliases are canonicalized on the source,
@@ -126,11 +128,11 @@ mod tests {
             self
         }
 
-        /// Table words one vtable occupies: composed methods (at least one
-        /// reserved word) plus one pointer per direct super.
+        /// Table words one vtable occupies: three entries plus capability per composed method
+        /// (at least one reserved callable) plus one pointer per direct super.
         fn words(&self, iface: &'static str) -> usize {
             let (supers, methods) = &self.rows[iface];
-            methods.len().max(1) + supers.len()
+            4 * methods.len().max(1) + supers.len()
         }
     }
 
@@ -187,7 +189,7 @@ mod tests {
         }
         assert_eq!(slot_of(&Indexed, "Child", "last"), Some(4095));
         assert_eq!(slot_of(&Indexed, "Child", "absent"), None);
-        assert_eq!(super_path(&Indexed, "Child", "Base"), Some(vec![4096]));
+        assert_eq!(super_path(&Indexed, "Child", "Base"), Some(vec![16384]));
     }
 
     fn diamond() -> Table {
@@ -205,10 +207,10 @@ mod tests {
         assert_eq!(slots(&t, "C"), ["x", "a", "b", "c"]);
         assert_eq!(slot_of(&t, "C", "b"), Some(2));
         assert_eq!(slot_of(&t, "C", "missing"), None);
-        assert_eq!(super_path(&t, "C", "A"), Some(vec![4]));
-        assert_eq!(super_path(&t, "C", "B"), Some(vec![5]));
-        assert_eq!(super_path(&t, "C", "X"), Some(vec![5, 2]));
-        assert_eq!(super_path(&t, "A", "X"), Some(vec![2]));
+        assert_eq!(super_path(&t, "C", "A"), Some(vec![16]));
+        assert_eq!(super_path(&t, "C", "B"), Some(vec![17]));
+        assert_eq!(super_path(&t, "C", "X"), Some(vec![17, 8]));
+        assert_eq!(super_path(&t, "A", "X"), Some(vec![8]));
         assert_eq!(super_path(&t, "C", "C"), Some(vec![]));
         assert_eq!(super_path(&t, "A", "C"), None);
     }
@@ -232,10 +234,10 @@ mod tests {
             ("Mid", &["Base"], &["b", "m1", "m2"]),
             ("Top", &["Mid"], &["b", "m1", "m2", "t"]),
         ]);
-        // Base pointer slot of `Top` is 4 (four methods), of `Mid` is 3.
-        assert_eq!(super_path(&t, "Top", "Mid"), Some(vec![4]));
-        assert_eq!(super_path(&t, "Mid", "Base"), Some(vec![3]));
-        assert_eq!(super_path(&t, "Top", "Base"), Some(vec![4, 3]));
+        // Super pointer word of `Top` is 16 (four callables), of `Mid` is 12.
+        assert_eq!(super_path(&t, "Top", "Mid"), Some(vec![16]));
+        assert_eq!(super_path(&t, "Mid", "Base"), Some(vec![12]));
+        assert_eq!(super_path(&t, "Top", "Base"), Some(vec![16, 12]));
         // Widening is directional.
         assert_eq!(super_path(&t, "Base", "Top"), None);
         assert_eq!(super_path(&t, "Base", "Mid"), None);
@@ -249,26 +251,26 @@ mod tests {
             ("R", &[], &["r"]),
             ("S", &["P", "Q", "R"], &["p", "q", "r"]),
         ]);
-        assert_eq!(super_path(&t, "S", "P"), Some(vec![3]));
-        assert_eq!(super_path(&t, "S", "Q"), Some(vec![4]));
-        assert_eq!(super_path(&t, "S", "R"), Some(vec![5]));
-        assert_eq!(t.words("S"), 6);
+        assert_eq!(super_path(&t, "S", "P"), Some(vec![12]));
+        assert_eq!(super_path(&t, "S", "Q"), Some(vec![13]));
+        assert_eq!(super_path(&t, "S", "R"), Some(vec![14]));
+        assert_eq!(t.words("S"), 15);
     }
 
     #[test]
-    fn methodless_interfaces_reserve_one_word_before_super_pointers() {
+    fn methodless_interfaces_reserve_one_callable_before_super_pointers() {
         let t = Table::new(&[("E", &[], &[]), ("F", &["E"], &[])]);
         assert!(slots(&t, "F").is_empty());
-        assert_eq!(super_path(&t, "F", "E"), Some(vec![1]));
-        assert_eq!(t.words("E"), 1);
-        assert_eq!(t.words("F"), 2);
+        assert_eq!(super_path(&t, "F", "E"), Some(vec![4]));
+        assert_eq!(t.words("E"), 4);
+        assert_eq!(t.words("F"), 5);
     }
 
     #[test]
     fn cyclic_and_empty_layouts_are_bounded() {
         let t = Table::new(&[("A", &["B"], &[]), ("B", &["A"], &["b"])]);
         assert!(slots(&t, "A").is_empty());
-        assert_eq!(super_path(&t, "A", "B"), Some(vec![1]));
+        assert_eq!(super_path(&t, "A", "B"), Some(vec![4]));
         assert_eq!(super_path(&t, "A", "Missing"), None);
     }
 
@@ -282,7 +284,7 @@ mod tests {
         assert_eq!(super_path(&t, "Ghosted", "Loop"), None);
         // The unknown super is still a slot, so a later declaration of it
         // cannot move the ones already laid out.
-        assert_eq!(super_path(&t, "Ghosted", "NotDeclared"), Some(vec![1]));
+        assert_eq!(super_path(&t, "Ghosted", "NotDeclared"), Some(vec![4]));
     }
 
     #[test]
@@ -294,7 +296,7 @@ mod tests {
         ]);
         assert_eq!(super_path(&t, "LeftChild", "Right"), None);
         assert_eq!(super_path(&t, "Left", "Right"), None);
-        assert_eq!(super_path(&t, "LeftChild", "Left"), Some(vec![2]));
+        assert_eq!(super_path(&t, "LeftChild", "Left"), Some(vec![8]));
     }
 
     #[test]
@@ -302,12 +304,12 @@ mod tests {
         let t = diamond().alias("CAlias", "C").alias("XAlias", "X");
         assert_eq!(super_path(&t, "CAlias", "X"), super_path(&t, "C", "X"));
         assert_eq!(super_path(&t, "C", "XAlias"), super_path(&t, "C", "X"));
-        assert_eq!(super_path(&t, "CAlias", "XAlias"), Some(vec![5, 2]));
+        assert_eq!(super_path(&t, "CAlias", "XAlias"), Some(vec![17, 8]));
         assert_eq!(super_path(&t, "CAlias", "CAlias"), Some(vec![]));
         assert_eq!(slots(&t, "CAlias"), ["x", "a", "b", "c"]);
         let aliased_edge = Table::new(&[("Sub", &["SuperAlias"], &["s"]), ("Super", &[], &["s"])])
             .alias("SuperAlias", "Super");
-        assert_eq!(super_path(&aliased_edge, "Sub", "Super"), Some(vec![1]));
+        assert_eq!(super_path(&aliased_edge, "Sub", "Super"), Some(vec![4]));
     }
 
     #[test]
@@ -333,14 +335,14 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let path = super_path(&table, leaked[9], leaked[0]).expect("chain widening");
-        assert_eq!(path, vec![1; 9]);
+        assert_eq!(path, vec![4; 9]);
         assert_eq!(
             super_path(&table, leaked[9], leaked[5]),
-            Some(vec![1, 1, 1, 1])
+            Some(vec![4, 4, 4, 4])
         );
-        // Each vtable stores its method plus one super pointer regardless of
+        // Each vtable stores three method entries, capability and one super pointer regardless of
         // how deep the chain is.
-        assert!(leaked.iter().skip(1).all(|name| table.words(name) == 2));
+        assert!(leaked.iter().skip(1).all(|name| table.words(name) == 5));
     }
 
     #[test]
@@ -370,11 +372,11 @@ mod tests {
                 .map(|(n, s, m)| (*n, s.as_slice(), m.as_slice()))
                 .collect::<Vec<_>>(),
         );
-        // Two root tables of one method word each, then two tables per level
-        // holding that method word plus one pointer per direct super.
+        // Two root tables of four callable words each, then two tables per level
+        // holding those method words plus one pointer per direct super.
         let total: usize = names.iter().map(|name| table.words(name)).sum();
-        assert_eq!(total, 2 + (LEVELS - 1) * 2 * (1 + 2));
-        assert!(total <= 4 * names.len());
+        assert_eq!(total, 8 + (LEVELS - 1) * 2 * (4 + 2));
+        assert!(total <= 6 * names.len());
         // Widening from the deepest table to either root is one pointer load
         // per level, not one per inheritance path.
         let deepest = names[names.len() - 1];
@@ -399,6 +401,6 @@ mod tests {
         assert_eq!(slot_of(&t, "Sup", "x"), Some(0));
         assert_eq!(slot_of(&t, "Sub", "z"), Some(2));
         assert_eq!(slot_of(&t, "Sup", "z"), None);
-        assert_eq!(super_path(&t, "Sub", "Sup"), Some(vec![3]));
+        assert_eq!(super_path(&t, "Sub", "Sup"), Some(vec![12]));
     }
 }

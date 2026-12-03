@@ -52,20 +52,10 @@ impl<'de> Deserialize<'de> for Key {
     }
 }
 
-/// Symbol changes since the preceding dispatch, followed by its observed result.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct DispatchEvent {
-    pub writes: Vec<(Key, Value)>,
-    pub read: Value,
-    pub result: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct Journal {
     pub reads: HashMap<Key, Value>,
     pub touched: HashSet<Key>,
-    pub dispatch: Vec<DispatchEvent>,
-    dirty_symbols: HashSet<Key>,
     // Only overwritten entries are retained. A whole-map read can then recover
     // its entry state without an O(map size) snapshot around every mutation.
     before: HashMap<Key, Value>,
@@ -200,33 +190,6 @@ pub(crate) fn write(key: Key, before: Value) {
                 journal.before.entry(key.clone()).or_insert(before);
             }
             journal.touched.insert(key.clone());
-            if key.field == "symbols" {
-                journal.dirty_symbols.insert(key.clone());
-            }
-        }
-    });
-}
-
-/// Drain only changes since this capture's previous dispatch checkpoint.
-pub(crate) fn take_dirty_symbols() -> Vec<Key> {
-    JOURNALS.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        let Some((_, journal)) = stack.last_mut() else {
-            return Vec::new();
-        };
-        let mut keys: Vec<_> = journal.dirty_symbols.drain().collect();
-        keys.sort_by(|a, b| {
-            a.field
-                .cmp(&b.field)
-                .then_with(|| a.encoded.cmp(&b.encoded))
-        });
-        keys
-    })
-}
-pub(crate) fn record_dispatch(event: DispatchEvent) {
-    JOURNALS.with(|stack| {
-        if let Some((_, journal)) = stack.borrow_mut().last_mut() {
-            journal.dispatch.push(event);
         }
     });
 }
@@ -848,49 +811,6 @@ mod tests {
             set.validate_key(&Key::new("names", Some(Value::Bool(true))))
                 .is_err()
         );
-    }
-    #[test]
-    fn precheck_journal_dispatch_delta_entries_scale_with_writes() {
-        for count in [8, 32, 128] {
-            let capture = begin();
-            for index in 0..count {
-                let key = Key::new("symbols", Some(Value::String(format!("C{index}"))));
-                write(key.clone(), Value::Null);
-                let dirty = take_dirty_symbols();
-                assert_eq!(dirty, vec![key]);
-                record_dispatch(DispatchEvent {
-                    writes: dirty
-                        .into_iter()
-                        .map(|key| (key, Value::Bool(true)))
-                        .collect(),
-                    read: Value::String(format!("C{index}.method")),
-                    result: true,
-                });
-                // Repeated reads share the previous overlay without another
-                // cumulative snapshot of all earlier class declarations.
-                record_dispatch(DispatchEvent {
-                    writes: take_dirty_symbols()
-                        .into_iter()
-                        .map(|key| (key, Value::Null))
-                        .collect(),
-                    read: Value::String(format!("C{index}.method")),
-                    result: true,
-                });
-            }
-            let journal = capture.finish();
-            assert_eq!(journal.dispatch.len(), count * 2);
-            assert_eq!(
-                journal
-                    .dispatch
-                    .iter()
-                    .map(|event| event.writes.len())
-                    .sum::<usize>(),
-                count
-            );
-            let wire = serde_json::to_value(&journal.dispatch).unwrap();
-            let decoded: Vec<DispatchEvent> = serde_json::from_value(wire).unwrap();
-            assert_eq!(decoded.len(), count * 2);
-        }
     }
     #[derive(Clone, Deserialize)]
     struct CountedValue(Vec<u64>);

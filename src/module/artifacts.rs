@@ -952,7 +952,10 @@ mod tests {
                 "interface I { fn x(self) -> i64 { return 3; } }",
             ),
             ("required interface", "interface I { fn x(self) -> i64; }"),
-            ("async await", "async fn f() { await run(); }"),
+            (
+                "spawn and join",
+                "fn f() { let task = spawn run(); task.join(); }",
+            ),
             (
                 "object and receiver call",
                 "fn f() { let c = new C(3); println(c.value()); }",

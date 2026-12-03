@@ -129,19 +129,7 @@ fn private_long_lived_container_promotes_nothing() {
 /// runs `setup` once and then `body` `sites` times on it.
 fn shared_store_program(setup: &str, body: &str, sites: usize) -> String {
     format!(
-        "class Item {{ pub value: i64; pub next: Option<Item>; }} \
-         async fn source(results: Channel<Item>) -> i64 {{ \
-             results.send(new Item(1, Option::None)); return 0; }} \
-         async fn main() {{ \
-             let results = Channel<Item>::new(); \
-             let done = spawn source(results); \
-             let shared = results.recv(); \
-             await done; \
-             let kept = new Item(5, Option::None); \
-             {setup} {} \
-             gc_minor_collect(); \
-             println(shared.value); \
-         }}",
+        "class Item {{ pub value: i64; pub next: Option<Item>; }} fn source(results: Channel<Item>) -> i64 {{ results.send(new Item(1, Option::None)); return 0; }} fn main() {{ let results = Channel<Item>::new(); let done = spawn source(results); let shared = results.recv(); done.join(); let kept = new Item(5, Option::None); {setup} {} gc_minor_collect(); println(shared.value); }}",
         body.repeat(sites)
     )
 }
@@ -235,27 +223,7 @@ fn deep_task_result_is_handed_over_then_publishes_without_stack_exhaustion() {
     // A 200k-node list returned by a task is handed over to the awaiting
     // task in O(1); sending it on then publishes it with the iterative
     // traversal on the worker's ordinary stack.
-    let source = "class Item { pub value: i64; pub next: Option<Item>; } \
-        async fn build(count: i64) -> Item { \
-            let mut head = new Item(0, Option::None); \
-            let mut i = 1; \
-            while i < count { head = new Item(i, Option::Some(head)); i = i + 1; } \
-            return head; \
-        } \
-        async fn count(ch: Channel<Item>) -> i64 { \
-            let mut n = 0; \
-            let mut cursor = Option::Some(ch.recv()); \
-            while true { match cursor { Some(item) => { n = n + 1; cursor = item.next; } None => { break; } } } \
-            return n; \
-        } \
-        async fn main() { \
-            let builder = spawn build(200000); \
-            let head = await builder; \
-            let ch = Channel<Item>::new(); \
-            let counter = spawn count(ch); \
-            ch.send(head); \
-            println(await counter); \
-        }";
+    let source = "class Item { pub value: i64; pub next: Option<Item>; } fn build(count: i64) -> Item { let mut head = new Item(0, Option::None); let mut i = 1; while i < count { head = new Item(i, Option::Some(head)); i = i + 1; } return head; } fn count(ch: Channel<Item>) -> i64 { let mut n = 0; let mut cursor = Option::Some(ch.recv()); while true { match cursor { Some(item) => { n = n + 1; cursor = item.next; } None => { break; } } } return n; } fn main() { let builder = spawn build(200000); let head = builder.join(); let ch = Channel<Item>::new(); let counter = spawn count(ch); ch.send(head); println(counter.join()); }";
     for env in [
         &[VERIFY][..],
         &[VERIFY, ("WILLOW_WORKERS", "4")][..],
@@ -280,26 +248,7 @@ fn blocking_send_of_shared_values_survives_moving_minors() {
     // (a GC point; the allocating consumer triggers minors under stress)
     // while it holds the channel and the published value. Shared values move
     // like any young object, so the send reloads both from runtime roots.
-    let source = "class Item { pub value: i64; pub next: Option<Item>; } \
-        async fn consume(ch: Channel<Item>, done: Channel<i64>, rounds: i64) { \
-            let mut sum = 0; \
-            let mut i = 0; \
-            while i < rounds { \
-                let item = ch.recv(); \
-                let pad = new Item(i, Option::None); \
-                match item.next { Some(inner) => { sum = sum + item.value + inner.value + pad.value - i; } None => {} } \
-                i = i + 1; \
-            } \
-            done.send(sum); \
-        } \
-        fn main() { \
-            let ch = Channel<Item>::with_capacity(1); \
-            let done = Channel<i64>::new(); \
-            let _consumer = spawn consume(ch, done, 2000); \
-            let mut i = 0; \
-            while i < 2000 { ch.send(new Item(i, Option::Some(new Item(i, Option::None)))); i = i + 1; } \
-            println(done.recv()); \
-        }";
+    let source = "class Item { pub value: i64; pub next: Option<Item>; } fn consume(ch: Channel<Item>, done: Channel<i64>, rounds: i64) { let mut sum = 0; let mut i = 0; while i < rounds { let item = ch.recv(); let pad = new Item(i, Option::None); match item.next { Some(inner) => { sum = sum + item.value + inner.value + pad.value - i; } None => {} } i = i + 1; } done.send(sum); } fn main() { let ch = Channel<Item>::with_capacity(1); let done = Channel<i64>::new(); let _consumer = spawn consume(ch, done, 2000); let mut i = 0; while i < 2000 { ch.send(new Item(i, Option::Some(new Item(i, Option::None)))); i = i + 1; } println(done.recv()); }";
     for env in [
         &[VERIFY][..],
         &[VERIFY, ("WILLOW_GC_STRESS", "minor")][..],

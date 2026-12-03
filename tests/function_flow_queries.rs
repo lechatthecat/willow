@@ -200,7 +200,7 @@ fn function_flow_storage_writes_lock_rejections_and_safe_controls() {
     }
     for (label, helper, body) in STORAGE_CASES {
         for target in ["safe", "slow"] {
-            let source = format!("fn safe(x:i64)->i64 {{ return x; }} fn slow(x:i64)->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} {helper} fn run()->i64 {{ let unused=slow; {body} return f(1); }} async fn main() {{ let m=Mutex::new(0); lock m as v {{ run(); }} }}").replace("TARGET",target);
+            let source = format!("fn safe(x:i64)->i64 {{ return x; }} fn slow(x:i64)->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} {helper} fn run()->i64 {{ let unused=slow; {body} return f(1); }} fn main() {{ let m=Mutex::new(0); lock m as v {{ run(); }} }}").replace("TARGET",target);
             let directory = std::env::temp_dir().join(format!(
                 "willow-flow-lock-{}-{label}-{target}",
                 std::process::id()
@@ -238,7 +238,7 @@ fn function_flow_storage_writes_lock_rejections_and_safe_controls() {
 
 #[test]
 fn function_flow_query_collection_storage_is_not_invocation() {
-    let source = "fn safe(x:i64)->i64 { return x; } fn slow(x:i64)->i64 { let c=Channel<i64>::new(); return c.recv(); } fn run()->i64 { let a=[safe]; a.push(slow); return 1; } async fn main() { let m=Mutex::new(0); lock m as v { run(); } }";
+    let source = "fn safe(x:i64)->i64 { return x; } fn slow(x:i64)->i64 { let c=Channel<i64>::new(); return c.recv(); } fn run()->i64 { let a=[safe]; a.push(slow); return 1; } fn main() { let m=Mutex::new(0); lock m as v { run(); } }";
     let result = effects(source, "store-only", "run");
     assert_eq!(
         result["bounds"]["runtime"].as_u64().unwrap() & 6,

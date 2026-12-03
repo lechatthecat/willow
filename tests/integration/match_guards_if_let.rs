@@ -195,29 +195,29 @@ fn bump(b: Boxed) -> i64 {
         Boxed::Empty => { return 0; }
     }
 }
-async fn half(x: i64) -> i64 { await sleep(1); return x / 2; }
-async fn pick(o: Option<i64>) -> i64 {
+fn half(x: i64) -> i64 { sleep(1); return x / 2; }
+fn pick(o: Option<i64>) -> i64 {
     match o {
-        Some(v) if await half(v) > 2 => { return v; }
+        Some(v) if half(v) > 2 => { return v; }
         Some(v) => { return 0 - v; }
         None => { return 0; }
     }
 }
-async fn step(k: i64) -> Option<i64> {
-    if k > 0 { return Some(await half(k * 2)); }
+fn step(k: i64) -> Option<i64> {
+    if k > 0 { return Some(half(k * 2)); }
     return None;
 }
-async fn drain(n: i64) -> i64 {
+fn drain(n: i64) -> i64 {
     let mut k = n;
     let mut total = 0;
-    while let Some(v) = await step(k) {
+    while let Some(v) = step(k) {
         total = total + v;
         k = k - 1;
     }
-    if let Some(w) = await step(10) { total = total + w; }
+    if let Some(w) = step(10) { total = total + w; }
     return total;
 }
-async fn main() {
+fn main() {
     let mut i = 0;
     let mut acc = 0;
     while i < 200 {
@@ -232,10 +232,10 @@ async fn main() {
     println(label(Note::Num(0)));
     println(bump(Boxed::One(new Node(4))));
     println(bump(Boxed::Empty));
-    println(await pick(Some(10)));
-    println(await pick(Some(3)));
-    println(await pick(None));
-    println(await drain(3));
+    println(pick(Some(10)));
+    println(pick(Some(3)));
+    println(pick(None));
+    println(drain(3));
 }
 "#;
 const HEAP_ASYNC_OUT: &str = "800\nabcd+\nab-\npos\nnonpos\n5\n0\n10\n-3\n0\n16\n";

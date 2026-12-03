@@ -4,30 +4,30 @@ class Box {
     pub value: String;
 }
 
-async fn update(text: &mut String) {
-    await yield();
+fn update(text: &mut String) {
+    yield();
     text = "moved " + "string";
     gc_minor_collect();
-    await yield();
+    yield();
     gc_collect();
 }
 
-async fn replace(box: &mut Box) {
-    await yield();
+fn replace(box: &mut Box) {
+    yield();
     box = new Box("replacement");
     gc_collect();
 }
 
-async fn main() {
+fn main() {
     let mut text = "original";
-    await update(&text);
+    update(&text);
     println(text);
     let values: Array<String> = ["element"];
-    await update(&values[0]);
+    update(&values[0]);
     println(values[0]);
     let mut box = new Box("old alias");
     let alias = box;
-    await replace(&box);
+    replace(&box);
     println(box.value);
     println(alias.value);
 }

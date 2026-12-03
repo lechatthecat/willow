@@ -196,7 +196,7 @@ impl TypeChecker {
                 && let Some(owner) = self.array_storage_method_class(obj_ty).cloned()
             {
                 self.record_array_method_owner(m, spelling, &owner);
-                return self.resolve_method(&Type::Named(owner), m, spelling, false, builtin);
+                return self.resolve_method(&Type::Named(owner), m, spelling, builtin);
             }
             if let Some((access, template)) = template {
                 let Some(declared) = template
@@ -223,11 +223,7 @@ impl TypeChecker {
                     .with_label(Label::primary(m.span, "unknown method"))
                     .with_help(format!("available methods: {methods}"));
                     self.label_receiver_call_origin(&mut diagnostic, &m.object, obj_ty);
-                    self.report_missing_method_with_args(
-                        diagnostic,
-                        &m.args,
-                        lookup.is_retired_wait(),
-                    );
+                    self.report_missing_method_with_args(diagnostic, &m.args);
                     return Self::error_type();
                 };
                 if *elem == Type::Void {
@@ -246,9 +242,6 @@ impl TypeChecker {
                             .iter()
                             .any(|parameter| depends(&parameter.ty))
                     {
-                        if lookup.is_retired_wait() {
-                            self.check_discarded_builtin_args(&m.args);
-                        }
                         self.generic_error(m.span, "array method requires a known element type");
                         return Self::error_type();
                     }
@@ -284,11 +277,7 @@ impl TypeChecker {
                         ),
                     )
                     .with_label(Label::primary(m.span, "method constraint is not satisfied"));
-                    self.report_missing_method_with_args(
-                        diagnostic,
-                        &m.args,
-                        lookup.is_retired_wait(),
-                    );
+                    self.report_missing_method_with_args(diagnostic, &m.args);
                     return Self::error_type();
                 }
                 if let Some(receiver) =
@@ -299,7 +288,7 @@ impl TypeChecker {
                     {
                         self.record_array_method_owner(m, spelling, owner);
                     }
-                    return self.resolve_method(&receiver, m, spelling, false, builtin);
+                    return self.resolve_method(&receiver, m, spelling, builtin);
                 }
                 self.generic_error(
                     template.span,
@@ -334,7 +323,11 @@ impl TypeChecker {
     fn record_array_method_owner(&mut self, call: &MethodCallExpr, spelling: &str, owner: &str) {
         let owner = TypeId::from_source_name(owner);
         self.static_call_classes.insert(call.id, owner);
-        self.record_lock_effect_call(FunctionId::method(owner, spelling), call.span);
+        self.record_spawnable_lock_effect_call(
+            FunctionId::method(owner, spelling),
+            call.span,
+            call.spawn.is_some(),
+        );
     }
 
     pub(super) fn check_frozen_array_method_call(
@@ -363,9 +356,6 @@ impl TypeChecker {
                 Type::Void
             }
             _ => {
-                if lookup.is_retired_wait() {
-                    self.check_discarded_builtin_args(&m.args);
-                }
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
@@ -394,7 +384,6 @@ impl TypeChecker {
         lookup: MethodLookup<String>,
     ) -> Type {
         let (key_ty, val_ty) = payloads;
-        let retired_wait = lookup.is_retired_wait();
         let signature = lookup.into_signature();
         let intrinsic = signature.as_ref().map(|s| s.intrinsic);
 
@@ -410,13 +399,10 @@ impl TypeChecker {
             let value = self.check_expr(&m.args[1].expr);
             if key != Type::Void && value != Type::Void {
                 let ty = B::Map.apply(vec![key, value]);
-                let (uses, async_slot) = self.local.inferred_maps.remove(&declaration).unwrap();
+                let uses = self.local.inferred_maps.remove(&declaration).unwrap();
                 for id in uses {
                     self.local.pending_map_uses.remove(&id);
                     self.expr_types.insert(id, ty.clone());
-                }
-                if let Some(slot) = async_slot {
-                    self.local.async_local_types[slot] = ty.clone();
                 }
                 self.symbols.lookup_var_mut(name).unwrap().ty = ty;
             }
@@ -520,9 +506,6 @@ impl TypeChecker {
             }
             Some(sig) => sig.return_type(|_| None),
             None => {
-                if retired_wait {
-                    self.check_discarded_builtin_args(&m.args);
-                }
                 let other = spelling;
                 let mut diagnostic = Diagnostic::new(
                     Severity::Error,
@@ -561,11 +544,8 @@ impl TypeChecker {
         lookup: MethodLookup<String>,
     ) -> Type {
         let (key_ty, val_ty) = payloads;
-        if lookup.is_retired_wait() {
-            self.check_discarded_builtin_args(&m.args);
-        }
         if let Some(arg) = m.args.first() {
-            let k = self.check_argument_expecting(&arg.expr, key_ty, lookup.is_retired_wait());
+            let k = self.check_argument_expecting(&arg.expr, key_ty, false);
             if matches!(
                 &lookup,
                 MethodLookup::Intrinsic(ResolvedMethod {

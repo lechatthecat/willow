@@ -1,5 +1,5 @@
 //! Conservative lexical discharge proof for tasks holding reference arguments.
-//! Direct awaits and locally tracked TaskScope joins discharge captured loans.
+//! Resolved joins and locally tracked TaskScope joins discharge captured loans.
 //! Shared and mutable scalar declarations are supported; this pass still rejects task
 //! escape independently of the declaration restrictions for other references.
 use std::collections::{HashMap, HashSet};
@@ -90,6 +90,9 @@ pub(crate) fn check_with(
     };
     let mut reports = Vec::new();
     for (initializer, boundary) in initializers {
+        if !has_retained_argument(AstEvent::Expr(initializer), modes) {
+            continue;
+        }
         // Field initializers report escapes at the whole initializer, as
         // before the single-walk rewrite; bodies report at the call itself.
         let id = initializer.id();
@@ -104,6 +107,9 @@ pub(crate) fn check_with(
         })?);
     }
     for block in blocks {
+        if !has_retained_argument(AstEvent::Block(block), modes) {
+            continue;
+        }
         reports.extend(evaluate(BorrowRoot::Block(block.id), &mut || {
             checker.reported = HashSet::new();
             checker.walk(AstEvent::Block(block), block.span, None);
@@ -115,6 +121,16 @@ pub(crate) fn check_with(
         .into_iter()
         .filter_map(|(id, diagnostic)| reported.insert(id).then_some(diagnostic))
         .collect())
+}
+
+/// Keep the query inventory local to roots containing an actual task loan.
+/// Otherwise removing the last spawn drops every root's cached empty report,
+/// and adding it back needlessly rechecks all unrelated functions. Walking
+/// each top-level root once is linear in syntax size, including lambdas.
+fn has_retained_argument(root: AstEvent<'_>, modes: &HashMap<ExprId, ReferenceArgMode>) -> bool {
+    AstWalk::new(root).any(|event| {
+        matches!(event, AstEvent::Expr(expr) if modes.get(&expr.id()).is_some_and(|mode| mode.retained))
+    })
 }
 
 pub(crate) type BorrowReport = Vec<(ExprId, Diagnostic)>;
@@ -152,18 +168,27 @@ impl Checker<'_> {
         })
     }
 
-    /// The task an `await` waits for: `await t.result()` waits for `t`.
-    fn await_operand<'e>(&self, wait: &'e AwaitExpr) -> &'e Expr {
-        match &wait.expr {
+    /// The tasks a join waits for: `t.join()` and `t.join_result()` wait
+    /// for `t`.
+    fn joined_tasks<'e>(&self, expr: &'e Expr) -> Vec<&'e Expr> {
+        match expr {
             Expr::MethodCall(c)
-                if self.calls.get(&c.id) == Some(&Intrinsic::TaskResult)
+                if matches!(
+                    self.calls.get(&c.id),
+                    Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult)
+                ) && c.spawn.is_none()
                     && self.types.get(&c.object.id()).is_some_and(|ty| {
                         builtin_types::unary_arg(ty, BuiltinTypeId::Task).is_some()
                     }) =>
             {
-                &c.object
+                vec![&c.object]
             }
-            operand => operand,
+            Expr::Call(c)
+                if c.spawn.is_none() && self.calls.get(&c.id) == Some(&Intrinsic::TaskJoin) =>
+            {
+                c.args.iter().map(|argument| &argument.expr).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -173,11 +198,11 @@ impl Checker<'_> {
         }
         let mut diagnostic = Diagnostic::new(
             Severity::Error, ErrorCode::E1708,
-            "async reference borrow escapes its discharge block",
-        ).with_label(Label::primary(span, "task must be awaited or joined by its scope in its originating block"))
+            "task reference borrow escapes its discharge block",
+        ).with_label(Label::primary(span, "task must be joined directly or by its scope in its originating block"))
          .with_label(Label::secondary(task.origin, "task captures reference arguments here"))
          .with_label(Label::secondary(task.block, "borrow discharge block"))
-         .with_help("await the task or its owning TaskScope.finish() in the same block before any transfer or exit");
+         .with_help("join the task or join its owning TaskScope.finish() result in the same block before any transfer or exit");
         for &(reference, mutable) in &task.references {
             diagnostic = diagnostic.with_label(Label::secondary(
                 reference,
@@ -206,6 +231,10 @@ impl Checker<'_> {
         let mut loops = 0usize;
         let mut deferred = 0usize;
         let mut awaited = HashSet::new();
+        let mut joined_pending = HashMap::new();
+        let mut reference_arguments = HashMap::new();
+        let mut conditional = HashSet::new();
+        let mut conditional_depth = 0usize;
         for event in AstWalk::new(root) {
             count_event();
             match event {
@@ -218,6 +247,8 @@ impl Checker<'_> {
                             scope: state.scopes.len(),
                             pending: HashMap::new(),
                             scoped: Vec::new(),
+                            conditional_depth,
+                            deferred,
                         });
                     }
                 }
@@ -258,29 +289,23 @@ impl Checker<'_> {
                     };
                     if matches!(stmt, Stmt::Defer(_)) {
                         deferred += 1;
+                        callable += 1;
                     }
                     let block_span = state.blocks.last().map_or(boundary, |b| b.span);
-                    if let Stmt::Let(binding) = stmt {
-                        let old = state
-                            .blocks
-                            .last_mut()
-                            .and_then(|b| b.pending.remove(binding.name.as_str()));
-                        if let Some(call) = old {
-                            state.escape(self, call, binding.span);
-                        }
-                        if let Some(task) = self.borrowed_call(&binding.init, block_span) {
-                            statement.allowed_call = Some(task.call);
-                            let keys = task
-                                .places
-                                .iter()
-                                .map(|(name, _, _)| state.place_key(name))
-                                .collect();
-                            statement.new_binding = Some(PendingBinding {
-                                name: Some(binding.name.as_str()),
-                                task,
-                                keys,
-                            });
-                        }
+                    if let Stmt::Let(binding) = stmt
+                        && let Some(task) = self.borrowed_call(&binding.init, block_span)
+                    {
+                        statement.allowed_call = Some(task.call);
+                        let keys = task
+                            .places
+                            .iter()
+                            .map(|(name, _, _)| state.place_key(name))
+                            .collect();
+                        statement.new_binding = Some(PendingBinding {
+                            name: Some(binding.name.as_str()),
+                            task,
+                            keys,
+                        });
                     }
                     let root = match stmt {
                         Stmt::Let(s) => Some(&s.init),
@@ -301,20 +326,6 @@ impl Checker<'_> {
                             },
                         );
                     }
-                    if let Some(Expr::Await(wait)) = root {
-                        let operand = self.await_operand(wait);
-                        if let Some(task) = self.borrowed_call(operand, block_span) {
-                            statement.allowed_call = Some(task.call);
-                        } else if let Expr::Var(name, _, _) = operand {
-                            let call = state
-                                .blocks
-                                .last_mut()
-                                .and_then(|b| b.pending.remove(name.as_str()));
-                            if let Some(call) = call {
-                                state.remove(call);
-                            }
-                        }
-                    }
                     statements.push(statement);
                     match stmt {
                         Stmt::While(_) | Stmt::For(_) => loops += 1,
@@ -322,7 +333,6 @@ impl Checker<'_> {
                             state.invalidate_scope(self, &assign.name, assign.span);
                             state.use_name(self, &assign.name, assign.span);
                         }
-                        Stmt::Return(ret) => state.exit(self, callable, None, ret.span),
                         Stmt::Break(span) | Stmt::Continue(span) => {
                             state.exit(self, callable, Some(loops), *span)
                         }
@@ -330,11 +340,28 @@ impl Checker<'_> {
                     }
                 }
                 AstEvent::ExitStmt(stmt) => {
+                    if let Stmt::Let(binding) = stmt {
+                        // Initializers see the previous binding. A join there
+                        // may discharge it before the new name shadows it.
+                        let old = state
+                            .blocks
+                            .last_mut()
+                            .and_then(|block| block.pending.remove(binding.name.as_str()));
+                        if let Some(call) = old {
+                            state.escape(self, call, binding.span);
+                        }
+                    }
+                    if let Stmt::Return(ret) = stmt {
+                        // The returned expression, including nested joins, runs
+                        // before control leaves this callable.
+                        state.exit(self, callable, None, ret.span);
+                    }
                     if matches!(stmt, Stmt::While(_) | Stmt::For(_)) {
                         loops -= 1;
                     }
                     if matches!(stmt, Stmt::Defer(_)) {
                         deferred -= 1;
+                        callable -= 1;
                     }
                     let statement = statements.pop().unwrap();
                     if let Some((name, scope)) = statement.scope_binding {
@@ -366,38 +393,121 @@ impl Checker<'_> {
                     }
                 }
                 AstEvent::Expr(expr) => {
+                    if conditional.contains(&expr.id()) {
+                        conditional_depth += 1;
+                    }
+                    if let Some(args) = reference_call_args(expr) {
+                        for argument in args {
+                            if self.modes.contains_key(&argument.expr.id()) {
+                                reference_arguments
+                                    .insert(argument.expr.id(), (expr.id(), argument));
+                            }
+                        }
+                    }
+                    let joined_operand = awaited.remove(&expr.id());
                     match expr {
                         Expr::Lambda(_) => callable += 1,
-                        // An awaited call finishes before the enclosing
+                        // A joined task finishes before the enclosing
                         // expression continues, so its borrows end with it
-                        // wherever the await is nested.
-                        Expr::Await(wait) => {
-                            awaited.insert(self.await_operand(wait).id());
+                        // wherever the join is nested.
+                        Expr::MethodCall(_) | Expr::Call(_) => {
+                            awaited.extend(self.joined_tasks(expr).into_iter().map(Expr::id));
                         }
                         Expr::Var(name, span, id) => {
                             let statement = statements.last();
                             if statement.and_then(|s| s.scope_receiver) != Some(*id) {
                                 state.invalidate_scope(self, name, *span);
                             }
-                            if statement.and_then(|s| s.transferred) != Some(*id) {
+                            // A join only reads its handle. Deferred/captured
+                            // reads still escape the originating execution.
+                            let local_join = joined_operand
+                                && state.join_in_callable(name, callable)
+                                && state
+                                    .blocks
+                                    .last()
+                                    .is_some_and(|block| block.deferred == deferred);
+                            if !local_join && statement.and_then(|s| s.transferred) != Some(*id) {
                                 state.use_name(self, name, *span);
                             }
                         }
-                        Expr::TryPropagate(_, span, _) => state.exit(self, callable, None, *span),
+                        Expr::Binary(binary) if matches!(binary.op, BinOp::And | BinOp::Or) => {
+                            conditional.insert(binary.rhs.id());
+                        }
+                        Expr::Ternary(ternary) => {
+                            conditional.extend([ternary.then_expr.id(), ternary.else_expr.id()]);
+                        }
+                        Expr::Match(matched) => {
+                            for arm in &matched.arms {
+                                conditional.extend(arm.guard.iter().map(|guard| guard.expr().id()));
+                                if let MatchBody::Expr(body) = &arm.body {
+                                    conditional.insert(body.id());
+                                }
+                            }
+                        }
                         _ => {}
                     }
                     let span = state.blocks.last().map_or(boundary, |b| b.span);
-                    if let Some(args) = reference_call_args(expr) {
-                        state.check_overlap(self, expr.id(), args);
-                    }
-                    if Some(expr.id()) != statements.last().and_then(|s| s.allowed_call)
-                        && !awaited.remove(&expr.id())
-                        && let Some(task) = self.borrowed_call(expr, span)
-                    {
-                        self.escape(&task, escape_label.unwrap_or_else(|| expr.span()));
+                    if let Some(task) = self.borrowed_call(expr, span) {
+                        if joined_operand {
+                            // Publication occurs after its arguments. Keep an
+                            // immediately joined task's loans until the join
+                            // itself executes, including other join operands.
+                            let keys = task
+                                .places
+                                .iter()
+                                .map(|(name, _, _)| state.place_key(name))
+                                .collect();
+                            joined_pending.insert(expr.id(), (task, keys));
+                        } else if Some(expr.id()) != statements.last().and_then(|s| s.allowed_call)
+                        {
+                            self.escape(&task, escape_label.unwrap_or_else(|| expr.span()));
+                        }
                     }
                 }
-                AstEvent::ExitExpr(Expr::Lambda(_)) => callable -= 1,
+                AstEvent::ExitExpr(expr) => {
+                    // Form the loan after this argument's place expression
+                    // and all earlier arguments have been evaluated, before
+                    // evaluating any later argument.
+                    if let Some((call, argument)) = reference_arguments.remove(&expr.id()) {
+                        state.check_overlap(self, call, std::slice::from_ref(argument));
+                    }
+                    if let Some((task, keys)) = joined_pending.remove(&expr.id()) {
+                        let call = task.call;
+                        state.by_callable.entry(callable).or_default().insert(call);
+                        state
+                            .by_loop
+                            .entry((callable, loops))
+                            .or_default()
+                            .insert(call);
+                        state.retain_places(&task, keys);
+                        state.active.insert(call, (task, callable, loops));
+                    }
+                    // Only execution of the join ends a loan. A conditional
+                    // expression does not establish discharge on the other
+                    // path, and a nested callable cannot discharge its parent.
+                    for operand in self.joined_tasks(expr) {
+                        if let Expr::Var(name, _, _) = operand {
+                            if state.join_in_callable(name, callable)
+                                && let Some(block) = state.blocks.last_mut()
+                                && block.conditional_depth == conditional_depth
+                                && block.deferred == deferred
+                                && let Some(call) = block.pending.remove(name.as_str())
+                            {
+                                state.remove(call);
+                            }
+                        } else {
+                            state.remove(operand.id());
+                        }
+                    }
+                    match expr {
+                        Expr::Lambda(_) => callable -= 1,
+                        Expr::TryPropagate(_, span, _) => state.exit(self, callable, None, *span),
+                        _ => {}
+                    }
+                    if conditional.remove(&expr.id()) {
+                        conditional_depth -= 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -430,6 +540,8 @@ struct BlockState<'a> {
     scope: usize,
     pending: HashMap<&'a str, ExprId>,
     scoped: Vec<ExprId>,
+    conditional_depth: usize,
+    deferred: usize,
 }
 struct StatementState<'a> {
     allowed_call: Option<ExprId>,
@@ -507,6 +619,15 @@ struct ScopePosition {
 }
 
 impl<'a> WalkState<'a> {
+    fn join_in_callable(&self, name: &str, callable: usize) -> bool {
+        let Some((_, Some(call))) = self.names.get(name).and_then(|names| names.last()) else {
+            return true;
+        };
+        self.active
+            .get(call)
+            .is_none_or(|(_, owner, _)| *owner == callable)
+    }
+
     fn scope_named(&self, name: &str) -> Option<usize> {
         let binding = self.names.get(name)?.last()?.0;
         self.scope_bindings.get(&binding).copied()
@@ -589,7 +710,7 @@ impl<'a> WalkState<'a> {
             return;
         };
         if let Some(name) = binding
-            && matches!(root, Expr::StaticCall(c) if BuiltinTypeId::from_name(&c.class) == Some(BuiltinTypeId::TaskScope) && c.method == "new" && c.args.is_empty())
+            && matches!(root, Expr::StaticCall(c) if c.spawn.is_none() && BuiltinTypeId::from_name(&c.class) == Some(BuiltinTypeId::TaskScope) && c.method == "new" && c.args.is_empty())
         {
             let scope = self.task_scopes.len();
             self.task_scopes.push(TaskScopeState {
@@ -602,15 +723,15 @@ impl<'a> WalkState<'a> {
             statement.scope_binding = Some((name, scope));
             return;
         }
-        let awaited = match root {
-            Expr::Await(wait) => Some(&wait.expr),
-            Expr::Match(m) => match &*m.scrutinee {
-                Expr::Await(wait) => Some(&wait.expr),
-                _ => None,
-            },
-            _ => None,
+        let finished = match root {
+            Expr::Match(m) => &*m.scrutinee,
+            root => root,
         };
-        if let Some(Expr::MethodCall(call)) = awaited
+        // Creating the finish task does not discharge scope loans. Only its
+        // resolved join proves that every child and cleanup has completed.
+        let joined = checker.joined_tasks(finished);
+        if let [Expr::MethodCall(call)] = joined.as_slice()
+            && call.spawn.is_none()
             && checker.calls.get(&call.id) == Some(&Intrinsic::ScopeFinish)
             && let Some(scope) = self.scope_receiver(checker, &call.object, callable, loops)
         {
@@ -621,13 +742,18 @@ impl<'a> WalkState<'a> {
         let Expr::MethodCall(call) = root else {
             return;
         };
+        // Only operations executed here can register or complete this scope's
+        // loans. The operands of a spawned operation are still walked normally.
+        if call.spawn.is_some() {
+            return;
+        }
         let Some(scope) = self.scope_receiver(checker, &call.object, callable, loops) else {
             return;
         };
         let intrinsic = checker.calls.get(&call.id).copied();
         if intrinsic == Some(Intrinsic::ScopeCancel) {
             // Requesting cancellation preserves membership and every loan.
-            // Only awaiting finish proves that all observing defers have run.
+            // Only joining finish proves that all observing defers have run.
             statement.scope_receiver = Some(call.object.id());
         } else if intrinsic == Some(Intrinsic::ScopeChild)
             && let Some(name) = binding
@@ -704,13 +830,13 @@ impl<'a> WalkState<'a> {
                     )
                     .with_label(Label::primary(
                         span,
-                        "same place aliases an outstanding async borrow",
+                        "same place aliases an outstanding task borrow",
                     ))
                     .with_label(Label::secondary(
                         *previous,
-                        "task borrowing this place has not been awaited",
+                        "task borrowing this place has not been joined",
                     ))
-                    .with_help("await the earlier task before borrowing this place again"),
+                    .with_help("join the earlier task before borrowing this place again"),
                 ));
                 break;
             }
@@ -815,7 +941,7 @@ mod tests {
 
     fn analyze(body: &str) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
         let source = format!(
-            "async fn borrow(x: &i64) -> i64 {{ return x; }} async fn other() -> i64 {{ return 0; }} fn consume(task: Task<i64>) {{}} async fn test() {{ let x = 1; {body} }} fn main() {{}}"
+            "fn borrow(x: &i64) -> i64 {{ return x; }} fn other() -> i64 {{ return 0; }} fn consume(task: Task<i64>) {{}} fn test() {{ let x = 1; {body} }} fn main() {{}}"
         );
         analyze_source(&source)
     }
@@ -836,6 +962,63 @@ mod tests {
     }
 
     #[test]
+    fn nested_join_borrow_work_is_linear() {
+        for count in [1, 8, 64, 128] {
+            for nested in [false, true] {
+                let mut source = String::from(
+                    "fn read(x: &i64) -> i64 { yield(); return x; } fn id(x: i64) -> i64 { return x; } fn main() { let x = 1;",
+                );
+                if nested {
+                    source.push_str("let t = spawn read(&x); println(");
+                    source.push_str(&"id(".repeat(count));
+                    source.push_str("t.join()");
+                    source.push_str(&")".repeat(count));
+                    source.push_str(");");
+                } else {
+                    for i in 0..count {
+                        source
+                            .push_str(&format!("let t{i} = spawn read(&x); println(t{i}.join());"));
+                    }
+                }
+                source.push('}');
+                let (program, errors) =
+                    Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+                assert!(errors.is_empty(), "{errors:?}");
+                let mut checker = TypeChecker::new();
+                checker.check_module_program(&program);
+                assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+                let expected: usize = program
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Function(function) if function.name == "main" => {
+                            Some(AstWalk::new(AstEvent::Block(&function.body)).count())
+                        }
+                        _ => None,
+                    })
+                    .sum();
+                AST_EVENTS.set(0);
+                PLACE_LOOKUPS.set(0);
+                let errors = check(
+                    &program,
+                    &checker.expr_types,
+                    &checker.reference_arg_modes,
+                    &checker.builtin_calls,
+                );
+                assert!(errors.is_empty(), "{errors:?}");
+                let events = AST_EVENTS.get();
+                let lookups = PLACE_LOOKUPS.get();
+                assert_eq!(events, expected);
+                assert!(events <= 40 * count + 100, "{events}");
+                assert_eq!(lookups, if nested { 1 } else { count });
+                println!(
+                    "join_count_or_depth={count}, nested={nested}, events={events}, reference_lookups={lookups}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn scoped_borrow_many_registrations_fragmented_and_repeated() {
         for n in [1, 8, 64, 128] {
             for repeated in [false, true] {
@@ -852,10 +1035,10 @@ mod tests {
                 }
                 if !repeated {
                     for i in (0..n).step_by(2) {
-                        body.push_str(&format!("await t{i};"));
+                        body.push_str(&format!("t{i}.join();"));
                     }
                 }
-                body.push_str("await s.finish();");
+                body.push_str("s.finish().join();");
                 SCOPE_WORK.with(|count| count.set(0));
                 let (borrows, errors) = analyze(&body);
                 assert!(errors.is_empty(), "{errors:?}");
@@ -882,10 +1065,10 @@ mod tests {
                     }
                     if separate {
                         for i in (0..n).rev() {
-                            body.push_str(&format!("await s{i}.finish();"));
+                            body.push_str(&format!("s{i}.finish().join();"));
                         }
                     } else {
-                        body.push_str("await s0.finish();");
+                        body.push_str("s0.finish().join();");
                     }
                     SCOPE_WORK.with(|count| count.set(0));
                     let (borrows, errors) = analyze(&body);
@@ -904,21 +1087,23 @@ mod tests {
     #[test]
     fn scoped_borrow_discharge_accepts_proven_paths() {
         for body in [
-            "s.add(spawn borrow(&x)); await s.finish();",
-            "let t = s.add(spawn borrow(&x)); await s.finish(); let y = await t;",
-            "let t = spawn borrow(&x); s.add(t); await s.finish();",
-            "let t = spawn borrow(&x); let h = s.add(t); await s.finish(); let y = await h;",
-            "let t = s.add(spawn borrow(&x)); await t;",
-            "s.add(spawn borrow(&x)); let done = await s.finish();",
-            "s.add(spawn borrow(&x)); match await s.finish() { _ => {} }",
-            "let c = s.child(); c.add(spawn borrow(&x)); await s.finish();",
-            "let c = s.child(); c.add(spawn borrow(&x)); await c.finish(); await s.finish();",
-            "let c = s.child(); let d = c.child(); d.add(spawn borrow(&x)); await s.finish();",
-            "let c = s.child(); s.add(spawn borrow(&x)); c.add(spawn borrow(&x)); await s.finish();",
-            "if true { let c = s.child(); let y = 2; c.add(spawn borrow(&y)); await c.finish(); } await s.finish();",
-            "if true { let s = TaskScope::new(); s.add(spawn borrow(&x)); await s.finish(); }",
-            "while false { let c = TaskScope::new(); c.add(spawn borrow(&x)); await c.finish(); }",
-            "let t = s.add(spawn borrow(&x)); await t.result();",
+            "s.add(spawn borrow(&x)); s.finish().join();",
+            "s.add(spawn borrow(&x)); join(s.finish());",
+            "s.add(spawn borrow(&x)); s.finish().join_result();",
+            "let t = s.add(spawn borrow(&x)); s.finish().join(); let y = t.join();",
+            "let t = spawn borrow(&x); s.add(t); s.finish().join();",
+            "let t = spawn borrow(&x); let h = s.add(t); s.finish().join(); let y = h.join();",
+            "let t = s.add(spawn borrow(&x)); t.join();",
+            "s.add(spawn borrow(&x)); let done = s.finish().join();",
+            "s.add(spawn borrow(&x)); match s.finish().join() { _ => {} }",
+            "let c = s.child(); c.add(spawn borrow(&x)); s.finish().join();",
+            "let c = s.child(); c.add(spawn borrow(&x)); c.finish().join(); s.finish().join();",
+            "let c = s.child(); let d = c.child(); d.add(spawn borrow(&x)); s.finish().join();",
+            "let c = s.child(); s.add(spawn borrow(&x)); c.add(spawn borrow(&x)); s.finish().join();",
+            "if true { let c = s.child(); let y = 2; c.add(spawn borrow(&y)); c.finish().join(); } s.finish().join();",
+            "if true { let s = TaskScope::new(); s.add(spawn borrow(&x)); s.finish().join(); }",
+            "while false { let c = TaskScope::new(); c.add(spawn borrow(&x)); c.finish().join(); }",
+            "let t = s.add(spawn borrow(&x)); t.join_result();",
         ] {
             let (borrows, errors) = analyze(&format!("let s = TaskScope::new(); {body}"));
             assert!(errors.is_empty(), "{body}: {errors:?}");
@@ -931,26 +1116,26 @@ mod tests {
         for body in [
             "s.add(spawn borrow(&x));",
             "s.add(spawn borrow(&x)); s.finish();",
-            "s.add(spawn borrow(&x)); if true { await s.finish(); }",
-            "s.add(spawn borrow(&x)); while false { await s.finish(); }",
-            "s.add(spawn borrow(&x)); return; await s.finish();",
-            "s.add(spawn borrow(&x)); if true { return; } await s.finish();",
-            "let c = s.child(); c.add(spawn borrow(&x)); await c.finish(); s.add(spawn borrow(&x));",
-            "if true { let y = 2; s.add(spawn borrow(&y)); } await s.finish();",
-            "let c = s.child(); if true { let y = 2; c.add(spawn borrow(&y)); } await s.finish();",
-            "s.add(spawn borrow(&x)); let c = s.child(); await c.finish();",
-            "let alias = s; s.add(spawn borrow(&x)); await s.finish();",
-            "s.add(spawn borrow(&x)); let alias = s; await s.finish();",
-            "await s.finish(); s.add(spawn borrow(&x)); await s.finish();",
-            "let c = s.child(); await s.finish(); c.add(spawn borrow(&x)); await c.finish();",
-            "s.add(spawn borrow(&x)); let f = || { await s.finish(); };",
-            "s.add(spawn borrow(&x)); defer { await s.finish(); }",
-            "let t = s.add(spawn borrow(&x)); consume(t); await s.finish();",
+            "s.add(spawn borrow(&x)); if true { s.finish().join(); }",
+            "s.add(spawn borrow(&x)); while false { s.finish().join(); }",
+            "s.add(spawn borrow(&x)); return; s.finish().join();",
+            "s.add(spawn borrow(&x)); if true { return; } s.finish().join();",
+            "let c = s.child(); c.add(spawn borrow(&x)); c.finish().join(); s.add(spawn borrow(&x));",
+            "if true { let y = 2; s.add(spawn borrow(&y)); } s.finish().join();",
+            "let c = s.child(); if true { let y = 2; c.add(spawn borrow(&y)); } s.finish().join();",
+            "s.add(spawn borrow(&x)); let c = s.child(); c.finish().join();",
+            "let alias = s; s.add(spawn borrow(&x)); s.finish().join();",
+            "s.add(spawn borrow(&x)); let alias = s; s.finish().join();",
+            "s.finish().join(); s.add(spawn borrow(&x)); s.finish().join();",
+            "let c = s.child(); s.finish().join(); c.add(spawn borrow(&x)); c.finish().join();",
+            "s.add(spawn borrow(&x)); let f = || { s.finish().join(); };",
+            "s.add(spawn borrow(&x)); defer { s.finish().join(); }",
+            "let t = s.add(spawn borrow(&x)); consume(t); s.finish().join();",
             "return s.add(spawn borrow(&x));",
             "let t = s.add(spawn borrow(&x)); return t;",
-            "let t = spawn borrow(&x); if true { s.add(t); } await s.finish();",
-            "while false { s.add(spawn borrow(&x)); await s.finish(); }",
-            "s.add(spawn borrow(&x)); let s = TaskScope::new(); await s.finish();",
+            "let t = spawn borrow(&x); if true { s.add(t); } s.finish().join();",
+            "while false { s.add(spawn borrow(&x)); s.finish().join(); }",
+            "s.add(spawn borrow(&x)); let s = TaskScope::new(); s.finish().join();",
         ] {
             let (borrows, _) = analyze(&format!("let s = TaskScope::new(); {body}"));
             assert!(
@@ -963,15 +1148,15 @@ mod tests {
     #[test]
     fn scoped_mutable_loans_last_until_finish() {
         for (middle, conflict) in [
-            ("write(&x); await s.finish();", true),
-            ("await s.finish(); write(&x);", false),
+            ("write(&x); s.finish().join();", true),
+            ("s.finish().join(); write(&x);", false),
             (
-                "let c = s.child(); await c.finish(); write(&x); await s.finish();",
+                "let c = s.child(); c.finish().join(); write(&x); s.finish().join();",
                 true,
             ),
         ] {
             let source = format!(
-                "async fn borrow(x: &mut i64) {{ await sleep(1); }} fn write(x: &mut i64) {{}} async fn main() {{ let mut x = 1; let s = TaskScope::new(); s.add(spawn borrow(&x)); {middle} }}"
+                "fn borrow(x: &mut i64) {{ sleep(1); }} fn write(x: &mut i64) {{}} fn main() {{ let mut x = 1; let s = TaskScope::new(); s.add(spawn borrow(&x)); {middle} }}"
             );
             let (borrows, errors) = analyze_source(&source);
             assert!(errors.is_empty(), "{errors:?}");
@@ -1002,20 +1187,20 @@ mod tests {
                 ("&", "&", false),
             ] {
                 for (body, outstanding_same_place) in [
-                    ("let t = spawn borrow(&x); use_ref(&x); await t;", true),
-                    ("let t = spawn borrow(&x); await t; use_ref(&x);", false),
+                    ("let t = spawn borrow(&x); use_ref(&x); t.join();", true),
+                    ("let t = spawn borrow(&x); t.join(); use_ref(&x);", false),
                     (
-                        "let t = spawn borrow(&x); await t.result(); use_ref(&x);",
+                        "let t = spawn borrow(&x); t.join_result(); use_ref(&x);",
                         false,
                     ),
-                    ("let t = spawn borrow(&x); use_ref(&y); await t;", false),
+                    ("let t = spawn borrow(&x); use_ref(&y); t.join();", false),
                     (
-                        "let t = spawn borrow(&x); if true { use_ref(&x); } await t;",
+                        "let t = spawn borrow(&x); if true { use_ref(&x); } t.join();",
                         true,
                     ),
                 ] {
                     let source = format!(
-                        "async fn borrow(x: {async_mode} {ty}) {{ await sleep(1); }} fn use_ref(x: {sync_mode} {ty}) {{}} async fn main() {{ let mut x = {initial}; let mut y = {initial}; {body} }}"
+                        "fn borrow(x: {async_mode} {ty}) {{ sleep(1); }} fn use_ref(x: {sync_mode} {ty}) {{}} fn main() {{ let mut x = {initial}; let mut y = {initial}; {body} }}"
                     );
                     let (borrows, errors) = analyze_source(&source);
                     assert!(errors.is_empty(), "{source}: {errors:?}");
@@ -1057,12 +1242,12 @@ mod tests {
         ] {
             for pending in [true, false] {
                 let body = if pending {
-                    format!("let t = spawn borrow(&x); {call} await t;")
+                    format!("let t = spawn borrow(&x); {call} t.join();")
                 } else {
-                    format!("let t = spawn borrow(&x); await t; {call}")
+                    format!("let t = spawn borrow(&x); t.join(); {call}")
                 };
                 let source = format!(
-                    "async fn other() -> i64 {{ return 1; }} async fn borrow(x: &mut i64) {{ await sleep(1); }} {declaration} async fn main() {{ let mut x = 1; {body} }}"
+                    "fn other() -> i64 {{ return 1; }} fn borrow(x: &mut i64) {{ sleep(1); }} {declaration} fn main() {{ let mut x = 1; {body} }}"
                 );
                 let (borrows, errors) = analyze_source(&source);
                 assert!(errors.is_empty(), "{source}: {errors:?}");
@@ -1083,14 +1268,14 @@ mod tests {
     fn synchronous_overlap_lookups_scale_with_arguments() {
         for count in [1, 8, 64, 128] {
             let mut source = String::from(
-                "async fn read(x: &i64) {} fn sync_read(x: &i64) {} fn sync_write(x: &mut i64) {} async fn main() { let mut x = 1;",
+                "fn read(x: &i64) {} fn sync_read(x: &i64) {} fn sync_write(x: &mut i64) {} fn main() { let mut x = 1;",
             );
             for i in 0..count {
                 source.push_str(&format!("let t{i} = spawn read(&x);"));
             }
             for parity in 0..2 {
                 for i in (parity..count).step_by(2) {
-                    source.push_str(&format!("sync_read(&x); await t{i};"));
+                    source.push_str(&format!("sync_read(&x); t{i}.join();"));
                 }
             }
             source.push_str("sync_write(&x); }");
@@ -1110,16 +1295,16 @@ mod tests {
     #[test]
     fn mutable_async_loans_conflict_until_discharge() {
         for body in [
-            "let a = spawn write(&x); let b = spawn write(&x); await a; await b;",
-            "let a = spawn read(&x); let b = spawn write(&x); await a; await b;",
-            "let a = spawn write(&x); let b = spawn read(&x); await a; await b;",
-            "let a = spawn write(&x); await write(&x); await a;",
-            "let a = spawn write(&x); if true { await write(&x); } await a;",
-            "let a = spawn read(&x); let b = spawn read(&x); await a; await write(&x); await b;",
-            "let a = spawn read(&x); let b = spawn read(&x); await b; await write(&x); await a;",
+            "let a = spawn write(&x); let b = spawn write(&x); a.join(); b.join();",
+            "let a = spawn read(&x); let b = spawn write(&x); a.join(); b.join();",
+            "let a = spawn write(&x); let b = spawn read(&x); a.join(); b.join();",
+            "let a = spawn write(&x); write(&x); a.join();",
+            "let a = spawn write(&x); if true { write(&x); } a.join();",
+            "let a = spawn read(&x); let b = spawn read(&x); a.join(); write(&x); b.join();",
+            "let a = spawn read(&x); let b = spawn read(&x); b.join(); write(&x); a.join();",
         ] {
             let source = format!(
-                "async fn write(x: &mut i64) {{ await sleep(1); x = 2; }} async fn read(x: &i64) {{ await sleep(1); }} async fn main() {{ let mut x = 1; {body} }}"
+                "fn write(x: &mut i64) {{ sleep(1); x = 2; }} fn read(x: &i64) {{ sleep(1); }} fn main() {{ let mut x = 1; {body} }}"
             );
             let (borrows, errors) = analyze_source(&source);
             assert!(errors.is_empty(), "{errors:?}");
@@ -1129,16 +1314,16 @@ mod tests {
             );
         }
         for body in [
-            "let a = spawn write(&x); await a; await write(&x);",
-            "let a = spawn write(&x); await a.result(); await write(&x);",
-            "let a = spawn read(&x); let b = spawn read(&x); await a; await b; await write(&x);",
-            "let a = spawn write(&x); if true { let mut x = 3; await write(&x); } await a;",
-            "let a = spawn write(&x); let mut y = 3; await write(&y); await a;",
+            "let a = spawn write(&x); a.join(); write(&x);",
+            "let a = spawn write(&x); a.join_result(); write(&x);",
+            "let a = spawn read(&x); let b = spawn read(&x); a.join(); b.join(); write(&x);",
+            "let a = spawn write(&x); if true { let mut x = 3; write(&x); } a.join();",
+            "let a = spawn write(&x); let mut y = 3; write(&y); a.join();",
             // Borrow identity is captured before the task binding shadows x.
-            "if true { let x = spawn write(&x); await x; }",
+            "if true { let x = spawn write(&x); x.join(); }",
         ] {
             let source = format!(
-                "async fn write(x: &mut i64) {{ await sleep(1); x = 2; }} async fn read(x: &i64) {{ await sleep(1); }} async fn main() {{ let mut x = 1; {body} }}"
+                "fn write(x: &mut i64) {{ sleep(1); x = 2; }} fn read(x: &i64) {{ sleep(1); }} fn main() {{ let mut x = 1; {body} }}"
             );
             let (borrows, errors) = analyze_source(&source);
             assert!(errors.is_empty(), "{errors:?}");
@@ -1151,7 +1336,7 @@ mod tests {
         for count in [1, 8, 64, 128] {
             for shared in [false, true] {
                 let mut source = String::from(
-                    "async fn write(x: &mut i64) {} async fn read(x: &i64) {} async fn main() { let mut x = 1;",
+                    "fn write(x: &mut i64) {} fn read(x: &i64) {} fn main() { let mut x = 1;",
                 );
                 for i in 0..count {
                     if shared {
@@ -1164,10 +1349,10 @@ mod tests {
                 // Fragment the active set, then discharge the remaining half.
                 for parity in 0..2 {
                     for i in (parity..count).step_by(2) {
-                        source.push_str(&format!("await t{i};"));
+                        source.push_str(&format!("t{i}.join();"));
                     }
                 }
-                source.push_str("await write(&x); }");
+                source.push_str("write(&x); }");
                 PLACE_LOOKUPS.with(|n| n.set(0));
                 let (borrows, errors) = analyze_source(&source);
                 assert!(errors.is_empty(), "{errors:?}");
@@ -1189,12 +1374,12 @@ mod tests {
                     "}".repeat(depth)
                 );
                 let body = if pending {
-                    format!("let x = 1; let task = spawn borrow(&x); {nested} await task;")
+                    format!("let x = 1; let task = spawn borrow(&x); {nested} task.join();")
                 } else {
                     nested
                 };
                 let source = format!(
-                    "async fn borrow(x: &i64) -> i64 {{ return x; }} async fn other() {{ let x = 1; await borrow(&x); }} async fn main() {{ {body} }}"
+                    "fn borrow(x: &i64) -> i64 {{ return x; }} fn other() {{ let x = 1; (spawn borrow(&x)).join(); }} fn main() {{ {body} }}"
                 );
                 let (program, errors) =
                     Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
@@ -1206,7 +1391,9 @@ mod tests {
                     .items
                     .iter()
                     .filter_map(|item| match item {
-                        Item::Function(f) => Some(AstWalk::new(AstEvent::Block(&f.body)).count()),
+                        Item::Function(f) if f.name == "other" || (pending && f.name == "main") => {
+                            Some(AstWalk::new(AstEvent::Block(&f.body)).count())
+                        }
                         _ => None,
                     })
                     .sum();
@@ -1242,22 +1429,22 @@ mod tests {
     fn awaits_nested_in_expressions_discharge_their_borrows() {
         let source = |body: &str| {
             format!(
-                "async fn borrow(x: &i64) -> i64 {{ return x; }} fn consume(task: Task<i64>) {{}} fn take(v: i64) {{}} async fn test() {{ let x = 1; {body} }} fn main() {{}}"
+                "fn borrow(x: &i64) -> i64 {{ return x; }} fn consume(task: Task<i64>) {{}} fn take(v: i64) {{}} fn test() {{ let x = 1; {body} }} fn main() {{}}"
             )
         };
         for body in [
-            "let n = 1 + await borrow(&x);",
-            "take(await borrow(&x));",
-            "if await borrow(&x) == 1 { return; }",
-            "let n = (await borrow(&x)) + (await borrow(&x));",
-            "let n = 1 + await spawn borrow(&x);",
-            "take(await borrow(&x) + await spawn borrow(&x));",
+            "let n = 1 + borrow(&x);",
+            "take(borrow(&x));",
+            "if borrow(&x) == 1 { return; }",
+            "let n = (borrow(&x)) + (borrow(&x));",
+            "let n = 1 + (spawn borrow(&x)).join();",
+            "take(borrow(&x) + (spawn borrow(&x)).join());",
         ] {
             let (borrows, errors) = analyze_source(&source(body));
             assert!(errors.is_empty(), "{body}: {errors:?}");
             assert!(borrows.is_empty(), "{body}: {borrows:?}");
         }
-        // A spawned task nested in an expression without an await still escapes.
+        // A spawned task nested in an expression without a join still escapes.
         for body in [
             "consume(spawn borrow(&x));",
             "take(1); consume(spawn borrow(&x));",
@@ -1274,12 +1461,12 @@ mod tests {
     #[test]
     fn nested_pending_tasks_and_repeated_exits_report_once_each() {
         let (borrows, errors) = analyze(
-            "let outer = spawn borrow(&x); if true { let inner = spawn borrow(&x); if true { return; } await inner; } if true { return; } await outer;",
+            "let outer = spawn borrow(&x); if true { let inner = spawn borrow(&x); if true { return; } inner.join(); } if true { return; } outer.join();",
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(borrows.len(), 2, "{borrows:?}");
         let (borrows, errors) = analyze(
-            "let task = spawn borrow(&x); let f = || { let _inner = spawn borrow(&x); return; }; await task;",
+            "let task = spawn borrow(&x); let f = || { let _inner = spawn borrow(&x); return; }; task.join();",
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(borrows.len(), 1, "{borrows:?}");
@@ -1288,9 +1475,7 @@ mod tests {
     #[test]
     fn constructor_borrowed_task_escape_is_checked() {
         let (borrows, type_errors) = analyze_source(
-            "async fn borrow(x: &i64) -> i64 { return x; } \
-             class Owner { init(self) { let x = 1; let _task = spawn borrow(&x); } } \
-             fn main() {}",
+            "fn borrow(x: &i64) -> i64 { return x; } class Owner { init(self) { let x = 1; let _task = spawn borrow(&x); } } fn main() {}",
         );
         assert!(type_errors.is_empty(), "{type_errors:?}");
         assert_eq!(borrows.len(), 1, "{borrows:?}");
@@ -1300,9 +1485,7 @@ mod tests {
     #[test]
     fn interface_default_body_borrowed_task_escape_is_checked() {
         let (borrows, type_errors) = analyze_source(
-            "async fn borrow(x: &i64) -> i64 { return x; } \
-             interface Owner { fn run(self) { let x = 1; let _task = spawn borrow(&x); } } \
-             fn main() {}",
+            "fn borrow(x: &i64) -> i64 { return x; } interface Owner { fn run(self) { let x = 1; let _task = spawn borrow(&x); } } fn main() {}",
         );
         assert!(type_errors.is_empty(), "{type_errors:?}");
         assert_eq!(borrows.len(), 1, "{borrows:?}");
@@ -1312,10 +1495,7 @@ mod tests {
     #[test]
     fn static_initializer_borrowed_task_escape_is_checked() {
         let (borrows, type_errors) = analyze_source(
-            "import std::collections::Array; \
-             async fn borrow(x: &i64) -> i64 { return x; } \
-             class Owner { static values: Array<i64> = [1]; \
-             static task: Task<i64> = spawn borrow(&Owner::values[0]); } fn main() {}",
+            "import std::collections::Array; fn borrow(x: &i64) -> i64 { return x; } class Owner { static values: Array<i64> = [1]; static task: Task<i64> = spawn borrow(&Owner::values[0]); } fn main() {}",
         );
         assert!(type_errors.is_empty(), "{type_errors:?}");
         assert_eq!(borrows.len(), 1, "{borrows:?}");
@@ -1339,9 +1519,7 @@ mod tests {
             ),
         ] {
             let source = format!(
-                "async fn other() -> i64 {{ return 42; }} {declaration} \
-                 fn consume(task: Task<i64>) {{}} \
-                 fn main() {{ let x = 1; let task = {call}; consume(task); }}"
+                "fn other() -> i64 {{ return 42; }} {declaration} fn consume(task: Task<i64>) {{}} fn main() {{ let x = 1; let task = {call}; consume(task); }}"
             );
             let (borrows, type_errors) = analyze_source(&source);
             assert!(type_errors.is_empty(), "{source}: {type_errors:?}");
@@ -1352,16 +1530,13 @@ mod tests {
     #[test]
     fn asynchronous_reference_call_variants_still_reject_escape() {
         for (declaration, call) in [
+            ("fn make(x: &i64) -> i64 { return x; }", "spawn make(&x)"),
             (
-                "async fn make(x: &i64) -> i64 { return x; }",
-                "spawn make(&x)",
-            ),
-            (
-                "class Factory { pub async fn make(self, x: &i64) -> i64 { return x; } }",
+                "class Factory { pub fn make(self, x: &i64) -> i64 { return x; } }",
                 "spawn new Factory().make(&x)",
             ),
             (
-                "class Factory { pub static async fn make(x: &i64) -> i64 { return x; } }",
+                "class Factory { pub static fn make(x: &i64) -> i64 { return x; } }",
                 "spawn Factory::make(&x)",
             ),
         ] {
@@ -1383,7 +1558,7 @@ mod tests {
             for _ in 0..n {
                 body.push_str("s.add(spawn borrow(&x)); s.cancel();");
             }
-            body.push_str("await s.finish();");
+            body.push_str("s.finish().join();");
             SCOPE_WORK.with(|count| count.set(0));
             let (borrows, errors) = analyze(&body);
             assert!(errors.is_empty(), "{errors:?}");
@@ -1398,15 +1573,15 @@ mod tests {
     fn scoped_borrow_cancel_requires_finish() {
         for (body, rejected) in [
             (
-                "let s = TaskScope::new(); s.add(spawn borrow(&x)); s.cancel(); await s.finish();",
+                "let s = TaskScope::new(); s.add(spawn borrow(&x)); s.cancel(); s.finish().join();",
                 false,
             ),
             (
-                "let s = TaskScope::new(); let c = s.child(); c.add(spawn borrow(&x)); s.cancel(); await s.finish();",
+                "let s = TaskScope::new(); let c = s.child(); c.add(spawn borrow(&x)); s.cancel(); s.finish().join();",
                 false,
             ),
             (
-                "let s = TaskScope::new(); s.add(spawn borrow(&x)); s.cancel(); s.cancel(); await s.finish();",
+                "let s = TaskScope::new(); s.add(spawn borrow(&x)); s.cancel(); s.cancel(); s.finish().join();",
                 false,
             ),
             (
@@ -1418,7 +1593,7 @@ mod tests {
                 true,
             ),
             (
-                "let s = TaskScope::new(); s.add(spawn borrow(&x)); s.cancel(); if true { await s.finish(); }",
+                "let s = TaskScope::new(); s.add(spawn borrow(&x)); s.cancel(); if true { s.finish().join(); }",
                 true,
             ),
         ] {
@@ -1428,9 +1603,7 @@ mod tests {
             assert!(borrows.iter().all(|d| d.code == ErrorCode::E1708));
         }
         let (borrows, errors) = analyze_source(
-            "async fn write(x: &mut i64) { await sleep(1); } async fn main() {
-                let mut x = 0; let s = TaskScope::new(); s.add(spawn write(&x));
-                s.cancel(); await write(&x); await s.finish(); }",
+            "fn write(x: &mut i64) { sleep(1); } fn main() {\n                let mut x = 0; let s = TaskScope::new(); s.add(spawn write(&x));\n                s.cancel(); write(&x); s.finish().join(); }",
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert!(
@@ -1442,24 +1615,24 @@ mod tests {
     #[test]
     fn narrow_discharge_shapes_do_not_emit_e1708() {
         for body in [
-            "await borrow(&x);",
-            "let value = await borrow(&x);",
-            "let task = spawn borrow(&x); await task;",
-            "let task = spawn borrow(&x); let value = await task;",
-            "let task = spawn borrow(&x); await task.result();",
-            "let task = spawn borrow(&x); let value = await task.result();",
-            "let first = spawn borrow(&x); let second = spawn borrow(&x); await first; await second;",
-            "let first = spawn borrow(&x); let second = spawn borrow(&x); await second; await first;",
-            "if true { let task = spawn borrow(&x); await task; }",
-            "while false { let task = spawn borrow(&x); await task; }",
-            "let task = spawn borrow(&x); await task; let alias = task;",
+            "borrow(&x);",
+            "let value = borrow(&x);",
+            "let task = spawn borrow(&x); task.join();",
+            "let task = spawn borrow(&x); let value = task.join();",
+            "let task = spawn borrow(&x); task.join_result();",
+            "let task = spawn borrow(&x); let value = task.join_result();",
+            "let first = spawn borrow(&x); let second = spawn borrow(&x); first.join(); second.join();",
+            "let first = spawn borrow(&x); let second = spawn borrow(&x); second.join(); first.join();",
+            "if true { let task = spawn borrow(&x); task.join(); }",
+            "while false { let task = spawn borrow(&x); task.join(); }",
+            "let task = spawn borrow(&x); task.join(); let alias = task;",
             "let task = spawn other(); let alias = task;",
-            "let task = spawn borrow(&x); if true { let task = 1; println(task); } await task;",
-            "let task = spawn borrow(&x); if true { let mut task = 1; task = 2; } await task;",
-            "let task = spawn borrow(&x); let f = || { return 1; }; await task;",
-            "let task = spawn borrow(&x); let f = |task: i64| { return task; }; await task;",
-            "let task = spawn borrow(&x); while true { break; } await task;",
-            "let task = spawn borrow(&x); while false { continue; } await task;",
+            "let task = spawn borrow(&x); if true { let task = 1; println(task); } task.join();",
+            "let task = spawn borrow(&x); if true { let mut task = 1; task = 2; } task.join();",
+            "let task = spawn borrow(&x); let f = || { return 1; }; task.join();",
+            "let task = spawn borrow(&x); let f = |task: i64| { return task; }; task.join();",
+            "let task = spawn borrow(&x); while true { break; } task.join();",
+            "let task = spawn borrow(&x); while false { continue; } task.join();",
         ] {
             let (borrows, type_errors) = analyze(body);
             assert!(type_errors.is_empty(), "{body}: {type_errors:?}");
@@ -1474,29 +1647,29 @@ mod tests {
             "let task = spawn borrow(&x);",
             "return spawn borrow(&x);",
             "let task = spawn borrow(&x); return task;",
-            "let task = spawn borrow(&x); let alias = task; await task;",
-            "let task = spawn borrow(&x); let tasks = [task]; await task;",
+            "let task = spawn borrow(&x); let alias = task; task.join();",
+            "let task = spawn borrow(&x); let tasks = [task]; task.join();",
             "let tasks = [spawn borrow(&x)];",
-            "let task = spawn borrow(&x); consume(task); await task;",
+            "let task = spawn borrow(&x); consume(task); task.join();",
             "consume(spawn borrow(&x));",
-            "let task = spawn borrow(&x); task.cancel(); await task;",
-            "let task = spawn borrow(&x); task = spawn other(); await task;",
-            "let task = spawn borrow(&x); if true { return; } await task;",
-            "let task = spawn borrow(&x); if true { await task; }",
-            "let task = spawn borrow(&x); while false { await task; }",
+            "let task = spawn borrow(&x); task.cancel(); task.join();",
+            "let task = spawn borrow(&x); task = spawn other(); task.join();",
+            "let task = spawn borrow(&x); if true { return; } task.join();",
+            "let task = spawn borrow(&x); if true { task.join(); }",
+            "let task = spawn borrow(&x); while false { task.join(); }",
             "while true { let task = spawn borrow(&x); break; }",
             "while true { let task = spawn borrow(&x); continue; }",
-            "let task = spawn borrow(&x); return; await task;",
-            "let task = spawn borrow(&x); object.field = task; await task;",
-            "let task = spawn borrow(&x); tasks[0] = task; await task;",
-            "let task = spawn borrow(&x); Holder::saved = task; await task;",
-            "while true { let task = spawn borrow(&x); if true { break; } await task; }",
-            "while true { let task = spawn borrow(&x); if true { continue; } await task; }",
-            "let mut task = spawn borrow(&x); if true { task = spawn other(); } await task;",
-            "let task = spawn borrow(&x); if true { let result: Result<i64, String> = Result::Err(\"stop\"); result?; } await task;",
-            "let task = spawn borrow(&x); let f = || { return task; }; await task;",
-            "let task = spawn borrow(&x); let f = || task; await task;",
-            "let task = spawn borrow(&x); if true { let alias = task; } await task;",
+            "let task = spawn borrow(&x); return; task.join();",
+            "let task = spawn borrow(&x); object.field = task; task.join();",
+            "let task = spawn borrow(&x); tasks[0] = task; task.join();",
+            "let task = spawn borrow(&x); Holder::saved = task; task.join();",
+            "while true { let task = spawn borrow(&x); if true { break; } task.join(); }",
+            "while true { let task = spawn borrow(&x); if true { continue; } task.join(); }",
+            "let mut task = spawn borrow(&x); if true { task = spawn other(); } task.join();",
+            "let task = spawn borrow(&x); if true { let result: Result<i64, String> = Result::Err(\"stop\"); result?; } task.join();",
+            "let task = spawn borrow(&x); let f = || { return task; }; task.join();",
+            "let task = spawn borrow(&x); let f = || task; task.join();",
+            "let task = spawn borrow(&x); if true { let alias = task; } task.join();",
         ] {
             assert!(
                 analyze(body)

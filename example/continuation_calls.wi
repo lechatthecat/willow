@@ -1,0 +1,16 @@
+fn delayed(value: i64) -> i64 {
+    sleep(1);
+    yield();
+    return value + 1;
+}
+
+fn nested(value: i64) -> i64 {
+    return delayed(value) + 1;
+}
+
+fn main() {
+    let child = spawn nested(40);
+    let ordinary = nested(10);
+    println(ordinary);
+    println(child.join());
+}

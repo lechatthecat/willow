@@ -1,22 +1,23 @@
-// Cancellation fan-out and explicit structured Task ownership.
-// All task waiting remains `await`; `finish()` closes a TaskScope and returns
-// one Task that completes after every owned Task and nested scope is terminal.
+// Cancellation fan-out and explicit structured task ownership.
+// finish() closes a TaskScope and returns a Task that becomes terminal after
+// all owned tasks and nested scopes finish. Join that handle before relying
+// on completion; requesting cancellation alone does not finish cleanup.
 
-async fn slow() -> i64 {
-    await sleep(10000);
+fn slow() -> i64 {
+    sleep(10000);
     return 1;
 }
 
-async fn value(number: i64, delay: i64) -> i64 {
-    await sleep(delay);
+fn value(number: i64, delay: i64) -> i64 {
+    sleep(delay);
     return number;
 }
 
-async fn main() {
+fn main() {
     let token = CancellationToken::new();
     let stopped = token.attach(spawn slow());
     token.cancel();
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(number) => println("unexpected completion"),
         Err(Cancelled) => println("token cancelled"),
     }
@@ -25,9 +26,9 @@ async fn main() {
     let nested = scope.child();
     let first = scope.add(spawn value(10, 5));
     let second = nested.add(spawn value(20, 1));
-    match await scope.finish() {
+    match scope.finish().join() {
         Ok(done) => println("scope complete"),
         Err(Cancelled) => println("scope cancelled"),
     }
-    println(await first + await second);
+    println(first.join() + second.join());
 }

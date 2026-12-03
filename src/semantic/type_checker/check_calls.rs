@@ -61,39 +61,45 @@ impl TypeChecker {
         self.check_call_args_against_param_infos(&param_infos, args, false);
     }
 
-    /// Check value sharing and record reference retention for resolved calls.
-    /// A call that may dispatch to an async callee retains reference arguments
-    /// after returning, even when its static declaration is synchronous.
-    /// A synchronous function may return an independent Task without borrowing
-    /// its caller's storage for the lifetime of that Task.
-    pub(super) fn check_async_call_captures(
+    /// Check the arguments of a call written with `spawn`: each one is
+    /// handed to a task that may run on another worker, and a reference
+    /// argument stays borrowed for the task's lifetime. Any other call runs
+    /// in the current task and is an ordinary call.
+    pub(super) fn check_spawn_captures(
         &mut self,
+        call: ExprId,
         params: &[ParamInfo],
         args: &[CallArg],
-        is_async: bool,
-        direct_await: bool,
     ) {
-        if !is_async {
+        if !self.local.spawned_calls.contains(&call) {
             return;
         }
-        // A spawned call hands its value arguments to a task that may run on
-        // another worker. A direct await runs the callee inside the current
-        // task, so no value crosses a task boundary there.
-        if !direct_await {
-            self.check_async_capture(params, args);
-        }
+        self.local.checked_spawn_captures.insert(call);
+        self.check_async_capture(params, args);
         for (param, arg) in params.iter().zip(args) {
-            // Same payload rule as a spawn loan that is awaited at once.
-            if direct_await
-                && !param.sending
-                && matches!(param.mode, ParamMode::Value)
-                && self.task_loan_candidate(&param.ty)
-            {
-                self.local.direct_await_args.insert(arg.expr.id());
-            }
             if matches!(param.mode, ParamMode::Reference { .. })
                 && matches!(arg.mode, CallArgMode::Reference { .. })
             {
+                // Keep the existing cross-task borrow representation boundary;
+                // ordinary same-task calls have no such restriction.
+                let supported = matches!(
+                    param.ty,
+                    Type::I64
+                        | Type::F64
+                        | Type::Bool
+                        | Type::String
+                        | Type::Array(_)
+                        | Type::FixedArray(..)
+                ) || matches!(&param.ty, Type::Named(name) if self.symbols.lookup_class(name).is_some())
+                    || matches!(&param.ty, Type::Generic(name, _) if builtin_types::BuiltinTypeId::from_name(name) == Some(builtin_types::BuiltinTypeId::Array) || self.symbols.lookup_class(name).is_some());
+                if !supported {
+                    let mutable = matches!(param.mode, ParamMode::Reference { mutable: true, .. });
+                    let mode = if mutable { "&mut" } else { "&" };
+                    self.push(Diagnostic::new(Severity::Error, ErrorCode::E1707,
+                        "reference argument has an unsupported type for a spawned call")
+                        .with_label(Label::primary(arg.span, format!("`{mode}` parameter type has no supported task borrow representation")))
+                        .with_help("call the function in the current task, or pass a supported scalar, String, array slot or class slot and join before its storage expires"));
+                }
                 // Place checking already records mutability for every call.
                 if let Some(mode) = self.reference_arg_modes.get_mut(&arg.expr.id()) {
                     mode.retained = true;
@@ -255,7 +261,7 @@ impl TypeChecker {
                 format!("expected `{}`", self.diagnostic_type_name(param_ty)),
             ));
             let diagnostic = self.with_callable_kind_help(diagnostic, param_ty, &arg_ty);
-            self.push(self.with_task_await_help(diagnostic, param_ty, &arg_ty, &arg.expr));
+            self.push(self.with_task_join_help(diagnostic, param_ty, &arg_ty, &arg.expr));
         }
     }
 
@@ -293,7 +299,7 @@ impl TypeChecker {
         // The shapes agree, so the only problem is crossing a task boundary:
         // report it as one, with a message that names the actual difference.
         let mut diagnostic = diagnostic.with_help(
-            "this function value may capture task-local state (a mutable binding or a value that is not Send + Sync), but this position requires one that can be shared across tasks; a `fn(...)` written outside an async signature accepts any function value, and a declared field, constructor parameter or enum payload becomes task-local once the program stores a task-local value into it, so pass the shareable value itself (a named function, or a lambda capturing only immutable Send + Sync bindings)",
+            "this function value may capture task-local state (a mutable binding or a value that is not Send + Sync), but this position requires one that can be shared across tasks; a task-local callable position accepts any function value, and a declared field, constructor parameter or enum payload becomes task-local once the program stores a task-local value into it, so pass the shareable value itself (a named function, or a lambda capturing only immutable Send + Sync bindings)",
         );
         diagnostic.code = ErrorCode::E2402;
         diagnostic.message = format!(
@@ -473,11 +479,24 @@ impl TypeChecker {
         // Unqualified enum-variant construction resolved by the expected type: `Ok(42)`
         // (payload) and `Closed`/`None` (fieldless), for
         // both non-generic enums and generic ones (`Result<i64, String>`, ...).
+        let enum_context = if expr.spawn_keyword().is_some() {
+            builtin_types::unary_arg(expected, B::Task).unwrap_or(expected)
+        } else {
+            expected
+        };
         if let Expr::Call(c) = expr
             && self.prelude_variant_name_is_unshadowed(&c.callee)
-            && let Some((enum_name, payloads, result)) = self.expected_variant(&c.callee, expected)
+            && let Some((enum_name, payloads, result)) =
+                self.expected_variant(&c.callee, enum_context)
         {
-            return self.construct_variant_call(c, &enum_name, &payloads, result, checked);
+            let generation = self.error_generation;
+            self.note_spawned_call(c.id, c.spawn);
+            let ty = self.construct_variant_call(c, &enum_name, &payloads, result, checked);
+            return if c.spawn.is_some() {
+                self.finish_checked_expr(expr, ty, generation)
+            } else {
+                ty
+            };
         }
         // Qualified construction uses the same payload context. In
         // `Option::Some(Option::None)` expected as
@@ -485,11 +504,18 @@ impl TypeChecker {
         // `Option<i64>` instead of independently inferring `Option<Void>`.
         if let Expr::StaticCall(call) = expr
             && let Some((enum_name, payloads, result)) =
-                self.expected_qualified_variant(&call.method, expected)
-            && self.static_variant_matches_expected_enum(call, &enum_name, expected)
+                self.expected_qualified_variant(&call.method, enum_context)
+            && self.static_variant_matches_expected_enum(call, &enum_name, enum_context)
         {
-            return self
-                .construct_static_variant_call(call, &enum_name, &payloads, result, checked);
+            let generation = self.error_generation;
+            self.note_spawned_call(call.id, call.spawn);
+            let ty =
+                self.construct_static_variant_call(call, &enum_name, &payloads, result, checked);
+            return if call.spawn.is_some() {
+                self.finish_checked_expr(expr, ty, generation)
+            } else {
+                ty
+            };
         }
         if let Expr::Var(name, _span, _) = expr {
             // A bare identifier resolves to a fieldless variant only when no
@@ -545,6 +571,37 @@ impl TypeChecker {
             && call.method == "new"
             && matches!(&actual, Type::Array(element) if **element == Type::Void)
             && matches!(expected, Type::Array(_))
+        {
+            return expected.clone();
+        }
+        // Builtin combinators lower their selected and bypassed arms into the
+        // result's contextual representation. Fill only uninhabited/inferred
+        // payloads here; ordinary method results keep their declared ABI.
+        if let Expr::MethodCall(call) = expr
+            && matches!(
+                call.method.as_str(),
+                "map" | "map_err" | "and_then" | "or_else"
+            )
+            && let Some(receiver) = self.expr_types.get(&call.object.id())
+            && let Some(receiver) = builtin_types::resolve(receiver)
+            && matches!(receiver.id, B::Option | B::Result)
+            && let Some(actual_adt) = builtin_types::resolve(&actual)
+            && let Some(expected_adt) = builtin_types::resolve(expected)
+            && actual_adt.id == receiver.id
+            && expected_adt.id == receiver.id
+            && actual_adt.args.len() == expected_adt.args.len()
+            && actual_adt
+                .args
+                .iter()
+                .any(|arg| matches!(arg, Type::Void | Type::Never))
+            && actual_adt
+                .args
+                .iter()
+                .zip(expected_adt.args)
+                .all(|(actual, expected)| {
+                    matches!(actual, Type::Void | Type::Never)
+                        || self.same_type_identity(actual, expected)
+                })
         {
             return expected.clone();
         }
@@ -714,7 +771,7 @@ impl TypeChecker {
                 )
                 .with_label(Label::primary(arg.expr.span(), "wrong argument type"));
                 let diagnostic = self.with_callable_kind_help(diagnostic, param_ty, &arg_ty);
-                self.push(self.with_task_await_help(diagnostic, param_ty, &arg_ty, &arg.expr));
+                self.push(self.with_task_join_help(diagnostic, param_ty, &arg_ty, &arg.expr));
             }
         }
         self.record_variant_use(enum_name, &c.callee, c.span);
@@ -920,8 +977,8 @@ impl TypeChecker {
         self.symbols.resolved_method_class(class_name, method)
     }
 
-    /// E0810 for a looping method reached through a typed NON-`self` receiver in
-    /// a task context (`obj.heavy()` where `obj: Work` and `Work::heavy` loops).
+    /// E0810 for a spawned looping method reached through a typed NON-`self`
+    /// receiver (`spawn obj.heavy()` where `obj: Work` and `Work::heavy` loops).
     /// `self.heavy()`, free-function, and static-method calls are handled by the
     /// AST-level `ConcurrencyAnalyzer`; this covers the typed-receiver case it
     /// cannot resolve, so the two never overlap.
@@ -931,7 +988,7 @@ impl TypeChecker {
         m: &MethodCallExpr,
         spelling: &str,
     ) {
-        if self.task_sync_preemption || !self.local.current_async_context {
+        if self.task_sync_preemption || m.spawn.is_none() {
             return;
         }
         if matches!(&m.object, Expr::Var(name, _, _) if name == "self") {
@@ -956,10 +1013,141 @@ impl TypeChecker {
                 callee: key,
                 span: m.span,
                 diagnostic_index: self.errors.len(),
+                loan: None,
             });
     }
 
+    /// Resolve which of this unit's callables may retain a non-Sync argument
+    /// and publish the result for importing units. A callable retains if its
+    /// body does, or if it passes such an argument to a callee that retains
+    /// one; unknown and dynamic callees retain. One reverse-edge propagation:
+    /// linear in callables plus retention edges, recursion included.
+    fn resolve_loan_retention(&mut self) -> HashMap<FunctionId, Span> {
+        let facts = std::mem::take(&mut self.loan_retention);
+        let mut retained: HashMap<FunctionId, Span> = HashMap::new();
+        let mut callers: HashMap<FunctionId, Vec<(FunctionId, Span)>> = HashMap::new();
+        let mut external = HashMap::new();
+        let mut queue = Vec::new();
+        for (callable, fact) in &facts {
+            let callable = self.effect_index.local_target(*callable);
+            let mut first = fact.span;
+            for (callee, span) in &fact.via {
+                let target = self.effect_index.local_target(*callee);
+                if self.effect_index.callables.contains(&target) {
+                    callers.entry(target).or_default().push((callable, *span));
+                    continue;
+                }
+                let retains = *external.entry(target).or_insert_with(|| {
+                    self.external_loan_retention(&target)
+                        .is_none_or(|r| r.is_some())
+                });
+                if retains && first.is_none_or(|old: Span| span.start < old.start) {
+                    first = Some(*span);
+                }
+            }
+            if let Some(span) = first
+                && retained.insert(callable, span).is_none()
+            {
+                queue.push(callable);
+            }
+        }
+        while let Some(callee) = queue.pop() {
+            for (caller, span) in callers.remove(&callee).into_iter().flatten() {
+                if let std::collections::hash_map::Entry::Vacant(entry) = retained.entry(caller) {
+                    entry.insert(span);
+                    queue.push(caller);
+                }
+            }
+        }
+        // Reachability is independent of traversal order; its first witness
+        // is not. Select the earliest local retaining operation once all
+        // callees are solved, without sorting or revisiting the worklist.
+        for (callable, fact) in &facts {
+            let callable = self.effect_index.local_target(*callable);
+            if !retained.contains_key(&callable) {
+                continue;
+            }
+            let witness = fact
+                .span
+                .into_iter()
+                .chain(fact.via.iter().filter_map(|(callee, span)| {
+                    let target = self.effect_index.local_target(*callee);
+                    let retains = if self.effect_index.callables.contains(&target) {
+                        retained.contains_key(&target)
+                    } else {
+                        external.get(&target).copied().unwrap_or(true)
+                    };
+                    retains.then_some(*span)
+                }))
+                .min();
+            if let Some(witness) = witness {
+                let current = retained.get_mut(&callable).expect("retaining callable");
+                *current = (*current).min(witness);
+            }
+        }
+        if let Some((queries, unit)) = &self.effect_queries {
+            let published = self
+                .effect_index
+                .callables
+                .iter()
+                .map(|id| (*id, retained.get(id).copied()))
+                .collect();
+            queries
+                .loan_retention_facts
+                .borrow_mut()
+                .insert(*unit, published);
+        }
+        // One target-set query per alias component; diagnostics reuse that
+        // result rather than rescanning callees for each ownership operation.
+        let mut diagnostics = Vec::new();
+        for (callable, fact) in facts {
+            for (component, pending) in fact.pending_escapes.into_iter().enumerate() {
+                let escapes = pending.callees.into_iter().any(|callee| {
+                    let target = self.effect_index.local_target(callee);
+                    if self.effect_index.callables.contains(&target) {
+                        retained.contains_key(&target)
+                    } else {
+                        *external.entry(target).or_insert_with(|| {
+                            self.external_loan_retention(&target)
+                                .is_none_or(|r| r.is_some())
+                        })
+                    }
+                });
+                if escapes {
+                    for (index, diagnostic) in pending.diagnostics.into_iter().enumerate() {
+                        diagnostics.push((
+                            (diagnostic.primary_span(), callable, component, index),
+                            diagnostic,
+                        ));
+                    }
+                }
+            }
+        }
+        // Bodies and alias components need not arrive in source order,
+        // particularly after cache replay. Sort only emitted diagnostics;
+        // component/index retain their original order at equal source sites.
+        diagnostics.sort_unstable_by_key(|(left, _)| *left);
+        for (_, diagnostic) in diagnostics {
+            self.push(diagnostic);
+        }
+        retained
+    }
+
+    /// An imported callable's retention: `Some(span)` retains, `None` is
+    /// proven not to retain, and an outer `None` is unknown.
+    fn external_loan_retention(&self, target: &FunctionId) -> Option<Option<Span>> {
+        let (queries, unit) = self.effect_queries.as_ref()?;
+        let (provider, id) = queries.external_target(*unit, target, &self.effect_index.imports)?;
+        queries
+            .loan_retention_facts
+            .borrow()
+            .get(&provider)?
+            .get(&id)
+            .copied()
+    }
+
     pub(super) fn report_task_method_calls(&mut self) {
+        let retained = self.resolve_loan_retention();
         let sites = std::mem::take(&mut self.task_method_calls);
         let original = std::mem::take(&mut self.errors);
         let mut sites = sites.into_iter().peekable();
@@ -974,12 +1162,62 @@ impl TypeChecker {
                 .is_some_and(|site| site.diagnostic_index == index)
             {
                 let site = sites.next().unwrap();
-                self.report_task_method_call(site.callee, site.span);
+                match site.loan {
+                    Some(ty) => self.report_task_loan(&retained, site.callee, &ty, site.span),
+                    None => self.report_task_method_call(site.callee, site.span),
+                }
             }
             if let Some(diagnostic) = diagnostic {
                 self.errors.push(diagnostic);
             }
         }
+    }
+
+    /// A value lent to a spawned callee stays the caller's: the callee must
+    /// not keep it past the task's completion.
+    fn report_task_loan(
+        &mut self,
+        retained: &HashMap<FunctionId, Span>,
+        callee: FunctionId,
+        ty: &Type,
+        span: Span,
+    ) {
+        let target = self.effect_index.local_target(callee);
+        let witness = if self.effect_index.callables.contains(&target) {
+            match retained.get(&target) {
+                Some(witness) => Some(*witness),
+                None => return,
+            }
+        } else {
+            match self.external_loan_retention(&target) {
+                Some(None) => return,
+                Some(Some(witness)) => Some(witness),
+                None => None,
+            }
+        };
+        let reason = "the spawned function may keep this value after its task ends";
+        let mut diagnostic = self
+            .task_loan_failure(ty, span, reason)
+            .with_help("lend only to a function that does not store, return, transfer or capture the value, or pass a fresh `@sending` value, a FrozenArray/FrozenMap snapshot or a Mutex instead");
+        match witness {
+            Some(witness) if witness.file_id == span.file_id => {
+                diagnostic = diagnostic.with_label(Label::secondary(
+                    witness,
+                    format!("`{callee}` can keep its argument here"),
+                ));
+            }
+            Some(_) => {
+                diagnostic = diagnostic.with_note(format!(
+                    "`{callee}` is defined in another module and can keep its argument"
+                ));
+            }
+            None => {
+                diagnostic = diagnostic.with_note(format!(
+                    "`{callee}` has no body this checker can prove does not keep its argument"
+                ));
+            }
+        }
+        self.push(diagnostic);
     }
 
     fn report_task_method_call(&mut self, key: FunctionId, span: Span) {
@@ -1714,7 +1952,7 @@ mod printable_tests {
 
     #[test]
     fn pr17_task_rejected() {
-        print_err("async fn g() -> i64 { return 1; } fn main() { let t = spawn g(); println(t); }");
+        print_err("fn g() -> i64 { return 1; } fn main() { let t = spawn g(); println(t); }");
     }
 
     #[test]
@@ -1880,148 +2118,82 @@ impl TypeChecker {
         }
     }
 
-    /// Whether an async `call` runs inside the current task: everything but
-    /// `spawn f(args)`. A direct await (`await f(args)`) runs the callee in
-    /// place; any other unspawned async call is already E0814, whose fixes
-    /// are `await` (no task boundary) or `spawn` (checked when written).
-    pub(super) fn is_direct_await(&self, call: ExprId, callee_is_async: bool) -> bool {
-        callee_is_async && !self.local.spawned_calls.contains(&call)
-    }
-
-    /// Remember that `call` resolved to an async callee, for the task-start
-    /// check when the call's type is recorded.
-    pub(super) fn note_async_call(&mut self, call: ExprId, is_async: bool) {
-        if is_async {
-            self.local.async_calls.insert(call);
-        }
-    }
-
-    /// An async call starts a task only where it says so: `spawn f(args)`
-    /// starts one, `await f(args)` waits for it directly (E0814). `spawn`
-    /// in front of a call of a synchronous callee is rejected (E0815).
-    /// Constant work per call node: one set removal and two id compares.
-    pub(super) fn check_task_start_site(&mut self, expr: &Expr, generation: usize) {
-        let (id, spawn, start, callee) = match expr {
-            Expr::Call(c) => (c.id, c.spawn, Some(c.span), c.callee.as_str()),
-            Expr::MethodCall(m) => (m.id, m.spawn, m.chain_start, m.method.as_str()),
-            Expr::StaticCall(s) => (s.id, s.spawn, Some(s.span), s.method.as_str()),
-            _ => return,
+    /// A call written with `spawn` starts one task running it and has type
+    /// `Task<T>` for the call's own result `T`; a `Task` result is not
+    /// flattened. The receiver or callee value crosses the task boundary like
+    /// an argument. Constant work per call node.
+    pub(super) fn finish_spawn_site(&mut self, expr: &Expr, ty: Type, generation: usize) -> Type {
+        let id = match expr {
+            Expr::Call(c) => c.id,
+            Expr::MethodCall(m) => m.id,
+            Expr::StaticCall(s) => s.id,
+            _ => return ty,
         };
-        let is_async = self.local.async_calls.remove(&id);
-        match spawn {
-            Some(keyword) if !is_async => {
-                self.local.rejected_spawns.insert(id);
-                if self.error_generation != generation {
-                    // The call itself failed to resolve; its own error says why.
-                    return;
-                }
-                let mut diagnostic = Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0815,
-                    format!(
-                        "`spawn` needs a call of an async function, but `{callee}` is not async"
+        if !self.local.spawned_calls.contains(&id) {
+            return ty;
+        }
+        if self.error_generation != generation {
+            // The call itself failed; its own error says why.
+            return Self::error_type();
+        }
+        if !self.local.checked_spawn_captures.contains(&id) {
+            use crate::semantic::builtin_types::BuiltinTypeId as B;
+            let (args, transfers) = match expr {
+                Expr::Call(c) => (c.args.as_slice(), false),
+                Expr::MethodCall(m) => (
+                    m.args.as_slice(),
+                    matches!(
+                        self.builtin_calls.candidate(&m.id),
+                        Some(Intrinsic::ChannelSend | Intrinsic::CellSet | Intrinsic::RwCellWrite)
                     ),
-                )
-                .with_label(Label::primary(keyword, "`spawn` needs an async call"))
-                .with_label(Label::secondary(
-                    expr.span(),
-                    "this call runs synchronously",
-                ))
-                .with_help("call it without `spawn`, or make the callee an `async fn`");
-                if let Some(start) = start {
-                    diagnostic = diagnostic.with_fix(FixSuggestion::new(
-                        Span {
-                            end: start.start,
-                            ..keyword
-                        },
-                        "",
-                        "remove `spawn`",
-                    ));
+                ),
+                Expr::StaticCall(s) => (
+                    s.args.as_slice(),
+                    s.method == "new"
+                        && self
+                            .resolve_static_call_class_quiet(&s.class)
+                            .as_deref()
+                            .and_then(B::from_name)
+                            .is_some_and(|kind| {
+                                matches!(
+                                    kind,
+                                    B::Mutex | B::RwLock | B::BlockingCell | B::BlockingRwCell
+                                )
+                            }),
+                ),
+                _ => unreachable!(),
+            };
+            // Dedicated builtin/constructor checkers can bypass ParamInfo.
+            // Every such argument still crosses the task boundary. Transfer
+            // operations need Send plus the ownership walk's exclusive proof;
+            // all other shared captures need Sync, without an unproven loan.
+            self.check_spawn_special_args(args, transfers);
+        }
+        match expr {
+            Expr::MethodCall(m) => {
+                if let Some(receiver) = self.expr_types.get(&m.object.id()).cloned() {
+                    // Only a statically known method body is checked not to
+                    // retain a lent receiver.
+                    let loanable = matches!(&receiver, Type::Named(class)
+                        if self
+                            .lookup_method_in_hierarchy(class, &m.method)
+                            .is_some_and(|(_, method)| !method.is_open));
+                    self.check_spawn_operand(&receiver, &m.object, loanable);
                 }
-                self.push(diagnostic);
             }
-            None if is_async && self.local.select_join_operand == Some(id) => {
-                let mut diagnostic = Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0814,
-                    format!("a `select` case needs a task, but `{callee}` is called directly"),
-                )
-                .with_label(Label::primary(
-                    expr.span(),
-                    "direct call in a `select` task case",
-                ))
-                .with_note(
-                    "the cases of a `select` race each other, so a task case waits for a task \
-                     that runs on its own; a direct call cannot race",
-                )
-                .with_help("start the call as a task: `await spawn f(args) => ...`");
-                if let Some(start) = start {
-                    diagnostic = diagnostic.with_fix(FixSuggestion::insertion(
-                        Span {
-                            end: start.start,
-                            ..start
-                        },
-                        "spawn ",
-                        "start the call as a task with `spawn`",
-                    ));
+            Expr::Call(c) => {
+                if let Some(info) = self.symbols.lookup_var(&c.callee) {
+                    let callee = info.ty.clone();
+                    let value = Expr::Var(c.callee.clone(), c.span, c.id);
+                    self.check_spawn_operand(&callee, &value, false);
                 }
-                self.push(diagnostic);
-            }
-            None if is_async
-                && self.local.awaited_operand != Some(id)
-                && crate::parser::joins::is_join(callee) =>
-            {
-                // `join` waits for tasks that already run; it is awaited, never
-                // spawned (its task arguments are not `Sync`).
-                let mut diagnostic =
-                    Diagnostic::new(Severity::Error, ErrorCode::E0814, "`join` must be awaited")
-                        .with_label(Label::primary(expr.span(), "`join` is not awaited"))
-                        .with_help("write `await join(spawn f(), spawn g())`");
-                if let Some(start) = start {
-                    diagnostic = diagnostic.with_fix(FixSuggestion::insertion(
-                        Span {
-                            end: start.start,
-                            ..start
-                        },
-                        "await ",
-                        "wait for the tasks with `await`",
-                    ));
-                }
-                self.push(diagnostic);
-            }
-            None if is_async && self.local.awaited_operand != Some(id) => {
-                let mut diagnostic = Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0814,
-                    format!(
-                        "call of async function `{callee}` must be started with `spawn` or awaited"
-                    ),
-                )
-                .with_label(Label::primary(
-                    expr.span(),
-                    "async call neither spawned nor awaited",
-                ))
-                .with_help(
-                    "write `spawn f(args)` to start a task, or `await f(args)` to wait for it",
-                );
-                if self.local.receiver_operand == Some(id) {
-                    diagnostic = diagnostic.with_note(
-                        "to call a method on the task, parenthesize it: `(spawn f(args)).method()`",
-                    );
-                } else if let Some(start) = start {
-                    diagnostic = diagnostic.with_fix(FixSuggestion::insertion(
-                        Span {
-                            end: start.start,
-                            ..start
-                        },
-                        "spawn ",
-                        "start the call as a task with `spawn`",
-                    ));
-                }
-                self.push(diagnostic);
             }
             _ => {}
         }
+        if ty != Type::Void {
+            self.check_spawn_result(&ty, expr.span());
+        }
+        crate::semantic::builtin_types::BuiltinTypeId::Task.apply(vec![ty])
     }
 }
 
@@ -2078,7 +2250,10 @@ impl TypeChecker {
                     let spawned = armed.take().filter(|stmt| {
                         stmt.init.spawn_keyword().is_some()
                             && !name.starts_with('_')
-                            && !self.local.rejected_spawns.contains(&stmt.init.id())
+                            && !self
+                                .local
+                                .failed_checks
+                                .contains(&super::body::FailedCheck::Value(stmt.init.id()))
                     });
                     visible.entry(name).or_default().push(bindings.len());
                     bindings.push(Binding {
@@ -2112,10 +2287,101 @@ impl TypeChecker {
                 )
                 .with_label(Label::primary(stmt.span, "task bound here and never read"))
                 .with_help(format!(
-                    "await it with `await {}`, or write `spawn f(args);` without `let` to detach it on purpose",
+                    "join it with `{}.join()`, or write `spawn f(args);` without `let` to detach it on purpose",
                     stmt.name
                 )),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod loan_retention_order_tests {
+    use super::*;
+    use crate::compiler_db::effects::{ConditionalOwnership, LoanRetention};
+
+    fn span(start: usize) -> Span {
+        Span::new(start, start + 1, 1, start + 1)
+    }
+
+    #[test]
+    fn loan_retention_witness_uses_earliest_solved_local_edge() {
+        let mut checker = TypeChecker::new();
+        let caller = FunctionId::free("caller");
+        let helper = FunctionId::free("helper");
+        let unknown = FunctionId::free("external");
+        checker.effect_index.callables.extend([caller, helper]);
+        checker.loan_retention.insert(
+            caller,
+            LoanRetention {
+                via: vec![(unknown, span(90)), (helper, span(20))],
+                ..Default::default()
+            },
+        );
+        checker.loan_retention.insert(
+            helper,
+            LoanRetention {
+                span: Some(span(100)),
+                ..Default::default()
+            },
+        );
+        // The unknown external edge seeds caller before helper propagation.
+        // Once helper is solved, its earlier call site must be the witness.
+        let retained = checker.resolve_loan_retention();
+        assert_eq!(retained.get(&caller), Some(&span(20)));
+        assert_eq!(retained.get(&helper), Some(&span(100)));
+    }
+
+    #[test]
+    fn loan_retention_pending_diagnostics_follow_source_order() {
+        let mut checker = TypeChecker::new();
+        let retaining = FunctionId::free("retaining");
+        let harmless = FunctionId::free("harmless");
+        checker.effect_index.callables.extend([retaining, harmless]);
+        checker.loan_retention.insert(
+            retaining,
+            LoanRetention {
+                span: Some(span(200)),
+                ..Default::default()
+            },
+        );
+        for (name, starts, callee) in [
+            ("last", vec![90, 70], retaining),
+            ("first", vec![30, 10], retaining),
+            ("safe", vec![40], harmless),
+        ] {
+            let callable = FunctionId::free(name);
+            checker.effect_index.callables.insert(callable);
+            checker.loan_retention.insert(
+                callable,
+                LoanRetention {
+                    pending_escapes: starts
+                        .into_iter()
+                        .map(|start| ConditionalOwnership {
+                            callees: vec![callee],
+                            diagnostics: vec![
+                                Diagnostic::new(
+                                    Severity::Error,
+                                    ErrorCode::E2408,
+                                    "conditional ownership",
+                                )
+                                .with_label(Label::primary(span(start), "escape")),
+                            ],
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        checker.resolve_loan_retention();
+        assert_eq!(
+            checker
+                .errors
+                .iter()
+                .map(|d| d.primary_span().unwrap().start)
+                .collect::<Vec<_>>(),
+            vec![10, 30, 70, 90]
+        );
+        assert!(checker.errors.iter().all(|d| d.code == ErrorCode::E2408));
     }
 }

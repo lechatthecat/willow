@@ -17,7 +17,7 @@ interface Named extends Send { fn label(self) -> String; }
 class Name implements Named { pub fn label(self) -> String { return "safe"; } }
 enum Error { Bad(i64) }
 fn failure() -> Result<i64, Error> { return Err(Error::Bad(3)); }
-async fn main() {
+fn main() {
     let r = new Registry(Map::new(), []);
     r.names.insert("one", 1);
     println(r.names.len());
@@ -33,7 +33,7 @@ async fn main() {
     println(ys.len());
     let named: Named = new Name();
     let names: Array<Named> = [new Name()];
-    await sleep(0);
+    sleep(0);
     println(named.label());
     println(names[0].label());
     match failure() {

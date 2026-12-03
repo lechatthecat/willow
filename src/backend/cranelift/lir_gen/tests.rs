@@ -63,10 +63,9 @@ struct TestTables {
     /// from the lowered IR's own lambda list, so a test's symbol table and
     /// its lambda bodies cannot describe different signatures.
     lambdas: HashMap<ExprId, String>,
-    /// Cooperative leaf async functions, standing in for the backend's
-    /// `cooperative_leaves`. Registered from every
-    /// `async fn` the test program declares, which is what
-    /// `compile_program` compiles as a cooperative leaf.
+    /// Functions admitted by a backend continuation plan. Source-lowering
+    /// fixtures start empty: ordinary calls are split by suspension planning,
+    /// not by a source modifier or the declared result type.
     cooperative_leaves: HashSet<FunctionId>,
 }
 
@@ -201,10 +200,6 @@ impl TestTables {
                     t.fn_types
                         .insert(&f.name, sig(&f.params, &f.return_type, false));
                     t.param_modes.insert(&f.name, modes(&f.params, false));
-                    if f.is_async() {
-                        t.cooperative_leaves
-                            .insert(FunctionId::free_from_source_name(&f.name));
-                    }
                 }
                 Item::Interface(i) => {
                     t.interfaces.insert(i.name.clone());
@@ -734,8 +729,7 @@ fn flat_rvalues_reject_unknown_layouts_and_invalid_coercions() {
                 receiver: O::Int(0),
                 receiver_ty: point.clone(),
                 method: "get".into(),
-                is_async: false,
-                direct: false,
+                spawn: false,
                 args: vec![],
                 arg_types: vec![],
                 result: Type::String,
@@ -1038,15 +1032,20 @@ fn local_maps_confinement_twenty_perspectives() {
         "fn probe() -> Map<i64,i64> { return Map::new(); }",
         "fn consume(m: Map<i64,i64>) {} fn probe() { let m: Map<i64,i64> = Map::new(); consume(m); }",
         "fn probe() { let m: Map<i64,String> = Map::new(); m.insert(1,\"x\"); }",
-        "async fn probe() { let m: Map<i64,i64> = Map::new(); m.insert(1,2); }",
+        "fn probe() { let m: Map<i64,i64> = Map::new(); yield(); m.insert(1,2); }",
     ] {
         let source = format!("import std::collections::Map; {source}");
-        let (program, _) = checked_lowering(&source, &[]);
+        let (mut program, _) = checked_lowering(&source, &[]);
         let f = program
             .functions
-            .iter()
+            .iter_mut()
             .find(|f| f.name.to_string() == "probe")
             .unwrap();
+        // Confinement consumes final IR after ordinary waits become explicit
+        // suspension edges, just as the production function emitter does.
+        let mut backend =
+            super::super::Codegen::for_tests(&crate::CompilerOptions::debug()).unwrap();
+        backend.declaration_context().prepare_suspension_lir(f);
         assert!(
             !super::super::local_maps::confined_scalar_maps(f),
             "{source}"
@@ -1102,15 +1101,20 @@ fn local_string_maps_confinement_twenty_perspectives() {
         "fn probe() -> Map<String,i64> { return Map::new(); }",
         "fn consume(m: Map<String,i64>) {} fn probe() { let m: Map<String,i64> = Map::new(); consume(m); }",
         r#"fn probe() { let m: Map<String,String> = Map::new(); m.insert("x","y"); }"#,
-        r#"async fn probe() { let m: Map<String,i64> = Map::new(); m.insert("x",2); }"#,
+        r#"fn probe() { let m: Map<String,i64> = Map::new(); yield(); m.insert("x",2); }"#,
     ] {
         let source = format!("import std::collections::Map; {source}");
-        let (program, _) = checked_lowering(&source, &[]);
+        let (mut program, _) = checked_lowering(&source, &[]);
         let f = program
             .functions
-            .iter()
+            .iter_mut()
             .find(|f| f.name.to_string() == "probe")
             .unwrap();
+        // Confinement consumes final IR after ordinary waits become explicit
+        // suspension edges, just as the production function emitter does.
+        let mut backend =
+            super::super::Codegen::for_tests(&crate::CompilerOptions::debug()).unwrap();
+        backend.declaration_context().prepare_suspension_lir(f);
         assert!(
             !super::super::local_maps::confined_scalar_maps(f),
             "{source}"
@@ -5999,7 +6003,6 @@ fn r11h_unbalanced_defer_scopes_across_a_join_are_rejected() {
         name: "f".to_string().into(),
         params: Vec::new(),
         return_type: Type::Void,
-        is_async: false,
         locals: Vec::new(),
         captures: Vec::new(),
         blocks: vec![
@@ -8008,43 +8011,61 @@ fn s8_break_is_a_forward_edge() {
     assert_eq!(edges.len(), 1, "only the loop itself closes: {edges:?}");
 }
 
-// Calls move out of return expressions into flat instructions. Async
-// functions still have the explicit preemption edge inserted before them.
+// Return-position calls retain their typed operation before suspension
+// planning. Both an ordinary call and a spawned task preserve their result.
 #[test]
-fn s9_a_call_in_return_still_asks_for_a_safepoint() {
-    for asynchronous in [false, true] {
-        let source = format!(
-            "fn g(x: i64) -> i64 {{ return 1 / x; }} {}fn f() -> i64 {{ return g(1); }}",
-            if asynchronous { "async " } else { "" }
-        );
+fn s9_a_call_in_return_retains_its_boundary() {
+    use crate::ir::lowered::LirRvalue as V;
+    for spawned in [false, true] {
+        let call = if spawned {
+            "(spawn g(1)).join()"
+        } else {
+            "g(1)"
+        };
+        let source =
+            format!("fn g(x: i64) -> i64 {{ return 1 / x; }} fn f() -> i64 {{ return {call}; }}");
         let (program, _) = checked_lowering(&source, &["f", "g"]);
         let function = program
             .functions
             .iter()
             .find(|f| f.name.is_free_named("f"))
             .unwrap();
+        let mut counts = [0; 3];
+        for inst in function.blocks.iter().flat_map(|block| &block.instrs) {
+            match inst {
+                LirInst::Compute {
+                    value: V::DirectCall { callee, result, .. },
+                    ..
+                } if callee.is_free_named("g") && *result == Type::I64 => counts[0] += 1,
+                LirInst::Compute {
+                    value: V::StartTask { callee, output, .. },
+                    ..
+                } if callee.is_free_named("g") && *output == Type::I64 => counts[1] += 1,
+                LirInst::Compute {
+                    value:
+                        V::JoinTask {
+                            result_ty,
+                            result,
+                            cancel_aware: false,
+                            ..
+                        },
+                    ..
+                } if *result_ty == Type::I64 && *result == Type::I64 => counts[2] += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            counts,
+            if spawned { [0, 1, 1] } else { [1, 0, 0] },
+            "spawned={spawned}"
+        );
         assert!(
             function
                 .blocks
                 .iter()
-                .flat_map(|block| &block.instrs)
-                .any(|inst| matches!(
-                    inst,
-                    LirInst::Compute {
-                        value: crate::ir::lowered::LirRvalue::DirectCall { .. },
-                        ..
-                    }
-                ))
+                .any(|block| matches!(&block.terminator,
+            Terminator::Return(Some(value)) if value.ty(&function.locals) == Some(Type::I64)))
         );
-        if asynchronous {
-            assert!(function.blocks.iter().any(|block| matches!(
-                block.terminator,
-                Terminator::Suspend {
-                    operation: SuspendOp::Preempt,
-                    ..
-                }
-            )));
-        }
     }
 }
 
@@ -8055,13 +8076,432 @@ fn s10_a_valueless_return_asks_for_no_safepoint() {
     assert!(terminator_safepoints(src, "f", &["f"]).is_empty());
 }
 
-// -- splitting an await out of value position ---------
+fn planned_fixture(source: &str) -> (LirFunction, LirFunction) {
+    super::super::suspension_plan::checked_planned_fixture(source, "probe")
+}
+
+fn planned_operations(function: &LirFunction) -> Vec<&crate::ir::lowered::SuspendOp> {
+    function
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
+            Terminator::Suspend { operation, .. } => Some(operation),
+            _ => None,
+        })
+        .collect()
+}
+
+fn planned_value_count(
+    function: &LirFunction,
+    predicate: impl Fn(&crate::ir::lowered::LirRvalue) -> bool,
+) -> usize {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter(
+            |instruction| matches!(instruction, LirInst::Compute { value, .. } if predicate(value)),
+        )
+        .count()
+}
+
+#[test]
+fn planned_dynamic_array_loops_keep_one_preemption_and_exact_read_counts() {
+    use crate::ir::lowered::LirRvalue as V;
+    for collection in ["Array", "FrozenArray"] {
+        for reads in [1, 4, 16, 64] {
+            let body = "total = total + xs[i];".repeat(reads);
+            let source = format!(
+                "import std::collections::{collection};
+fn probe(xs: {collection}<i64>, n: i64) -> i64 {{
+                    let mut total = 0; let mut i = 0;
+                    while i < n {{ {body} i = i + 1; }}
+                    return total;
+                }}"
+            );
+            let (before, planned) = planned_fixture(&source);
+            for function in [&before, &planned] {
+                assert_eq!(
+                    planned_value_count(function, |value| matches!(value, V::Index { .. })),
+                    reads,
+                    "{collection}, reads={reads}"
+                );
+                let back = lir_back_edges(function);
+                assert_eq!(back.len(), 1, "{collection}, reads={reads}");
+                assert_eq!(
+                    function
+                        .blocks
+                        .iter()
+                        .filter(|block| lir_terminator_needs_preempt_safepoint(block, &back))
+                        .count(),
+                    1,
+                    "{collection}, reads={reads}"
+                );
+                assert_eq!(planned_value_count(function, task_stack_boundary), 0);
+                assert!(planned_operations(function).is_empty());
+            }
+            assert_eq!(before.blocks.len(), planned.blocks.len());
+        }
+    }
+}
+
+#[test]
+fn planned_noninlined_operand_call_and_loop_keep_two_boundaries() {
+    use crate::ir::lowered::LirRvalue as V;
+    let (before, planned) = planned_fixture(
+        "import std::collections::Array;
+fn operand(n: i64) -> i64 { println(n); return n; }
+         fn probe(xs: Array<i64>, n: i64) -> i64 {
+             let mut total = 0; let mut i = 0;
+             while i < n { total = total + operand(xs[i]); i = i + 1; }
+             return total;
+         }",
+    );
+    for function in [&before, &planned] {
+        assert_eq!(
+            planned_value_count(function, |value| matches!(
+                value, V::DirectCall { callee, .. } if callee.is_free_named("operand")
+            )),
+            1,
+            "the operand call must actually survive frontend lowering"
+        );
+        assert_eq!(
+            planned_value_count(function, |value| matches!(value, V::Index { .. })),
+            1
+        );
+        let back = lir_back_edges(function);
+        assert_eq!(back.len(), 1);
+        let polls = function
+            .blocks
+            .iter()
+            .filter(|block| lir_terminator_needs_preempt_safepoint(block, &back))
+            .count();
+        let calls = planned_value_count(function, task_stack_boundary);
+        assert_eq!((calls, polls), (1, 1));
+        assert_eq!(calls + polls + planned_operations(function).len(), 2);
+    }
+}
+
+#[test]
+fn planned_ordinary_sleep_has_exactly_one_continuation() {
+    use crate::ir::lowered::{LirRvalue as V, SuspendOp as S};
+    let (before, planned) = planned_fixture("fn probe(milliseconds: i64) { sleep(milliseconds); }");
+    assert_eq!(
+        planned_value_count(&before, |value| matches!(
+            value, V::BuiltinCall { callee, .. } if callee.is_free_named("sleep")
+        )),
+        1
+    );
+    assert!(matches!(
+        planned_operations(&planned).as_slice(),
+        [S::Sleep { .. }]
+    ));
+    assert_eq!(planned_value_count(&planned, task_stack_boundary), 0);
+    assert_eq!(planned.blocks.len(), before.blocks.len() + 1);
+}
+
+#[test]
+fn planned_two_arm_select_has_one_wait_and_one_explicit_yield() {
+    use crate::ir::lowered::{LirRvalue as V, SuspendOp as S};
+    let (before, planned) = planned_fixture(
+        "fn probe(left: Channel<i64>, right: Channel<i64>) {
+            select {
+                let first = left.recv() => {}
+                let second = right.recv() => {}
+            }
+            yield();
+         }",
+    );
+    assert_eq!(
+        planned_value_count(&before, |value| matches!(value, V::SelectIdleWait { .. })),
+        1
+    );
+    let operations = planned_operations(&planned);
+    assert_eq!(operations.len(), 2);
+    assert_eq!(
+        operations
+            .iter()
+            .filter(|operation| matches!(operation, S::SelectWait { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        operations
+            .iter()
+            .filter(|operation| matches!(operation, S::Yield))
+            .count(),
+        1
+    );
+    assert_eq!(planned_value_count(&planned, task_stack_boundary), 0);
+    assert_eq!(planned.blocks.len(), before.blocks.len() + 2);
+    for function in [&before, &planned] {
+        let probes: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .filter_map(|instruction| match instruction {
+                LirInst::SelectProbe { operations, .. } => Some(operations),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            probes.len(),
+            1,
+            "one registration/probe site for the select"
+        );
+        assert_eq!(probes[0].len(), 2, "both receive arms remain registered");
+    }
+}
+
+#[test]
+fn planned_match_arms_preserve_two_distinct_spawn_joins() {
+    use crate::ir::lowered::{LirRvalue as V, SuspendOp as S};
+    let (before, planned) = planned_fixture(
+        "fn leaf(n: i64) -> i64 { return n; }
+         fn probe(n: i64) -> i64 {
+             return match n { 0 => (spawn leaf(4)).join(), _ => (spawn leaf(7)).join(), };
+         }",
+    );
+    for function in [&before, &planned] {
+        assert_eq!(
+            planned_value_count(function, |value| matches!(
+                value, V::StartTask { callee, .. } if callee.is_free_named("leaf")
+            )),
+            2
+        );
+    }
+    let operations = planned_operations(&planned);
+    assert_eq!(operations.len(), 2);
+    assert!(operations.iter().all(|operation| matches!(
+        operation,
+        S::AwaitTask {
+            drive: None,
+            result: Some(_),
+            result_ty: Type::I64,
+            ..
+        }
+    )));
+    assert_eq!(planned_value_count(&planned, task_stack_boundary), 0);
+    assert_eq!(planned.blocks.len(), before.blocks.len() + 2);
+}
+
+#[test]
+fn planned_return_of_ordinary_waiting_call_has_one_same_task_edge() {
+    use crate::ir::lowered::{LirRvalue as V, SuspendOp as S};
+    let (before, planned) = planned_fixture(
+        "fn waiting(n: i64) -> i64 { yield(); return n; }
+         fn probe(n: i64) -> i64 { return waiting(n); }",
+    );
+    assert_eq!(
+        planned_value_count(&before, |value| matches!(
+            value, V::DirectCall { callee, .. } if callee.is_free_named("waiting")
+        )),
+        1
+    );
+    assert!(matches!(
+        planned_operations(&planned).as_slice(),
+        [S::AwaitTask {
+            drive: Some(_),
+            result: Some(_),
+            result_ty: Type::I64,
+            ..
+        }]
+    ));
+    assert_eq!(planned_value_count(&planned, task_stack_boundary), 0);
+    assert_eq!(planned.blocks.len(), before.blocks.len() + 1);
+}
+
+#[test]
+fn planned_waiting_constructor_uses_existing_receiver_and_one_same_task_edge() {
+    use crate::ir::lowered::{LirRvalue as V, SuspendOp as S};
+    for waiting in [false, true] {
+        let wait = if waiting { "yield();" } else { "" };
+        let source = format!(
+            "class Item {{
+                pub value: i64;
+                pub init(self, n: i64) {{ {wait} self.value = n; }}
+             }}
+             fn probe(n: i64) -> Item {{ return new Item(n); }}"
+        );
+        let (before, planned) = planned_fixture(&source);
+        assert_eq!(
+            planned_value_count(&before, |value| matches!(value, V::ConstructorCall { .. })),
+            1
+        );
+        for function in [&before, &planned] {
+            assert!(lir_call_frame_entries(function, |_| true).is_some());
+            assert!(lir_reference_scope_entries(function).is_some());
+            assert_eq!(
+                planned_value_count(function, |value| matches!(value, V::ObjectAlloc { .. })),
+                1
+            );
+        }
+        assert_eq!(
+            planned_value_count(&before, |value| matches!(value, V::PrepareMethod { .. })),
+            0
+        );
+        assert_eq!(
+            planned_value_count(&planned, |value| matches!(value, V::PrepareMethod { .. })),
+            usize::from(waiting)
+        );
+        if waiting {
+            let mut pairs = 0;
+            for block in &planned.blocks {
+                for pair in block.instrs.windows(2) {
+                    if let [
+                        LirInst::Compute {
+                            local: prepared,
+                            value:
+                                V::PrepareMethod {
+                                    receiver: original,
+                                    method: prepare_method,
+                                    ..
+                                },
+                            span: prepare_span,
+                        },
+                        LirInst::Compute {
+                            value:
+                                V::MethodCall {
+                                    receiver, method, ..
+                                },
+                            span: call_span,
+                            ..
+                        },
+                    ] = pair
+                    {
+                        assert_eq!(prepare_method, "init");
+                        assert_eq!(method, prepare_method);
+                        assert_eq!(receiver, &crate::ir::lowered::LirOperand::Local(*prepared));
+                        assert_ne!(receiver, original);
+                        assert_eq!(prepare_span, call_span);
+                        pairs += 1;
+                    }
+                }
+            }
+            assert_eq!(pairs, 1);
+            let mut missing_preparation = planned.clone();
+            for block in &mut missing_preparation.blocks {
+                block.instrs.retain(|instruction| {
+                    !matches!(
+                        instruction,
+                        LirInst::Compute {
+                            value: V::PrepareMethod { .. },
+                            ..
+                        }
+                    )
+                });
+            }
+            assert!(lir_call_frame_entries(&missing_preparation, |_| true).is_none());
+            assert!(matches!(
+                planned_operations(&planned).as_slice(),
+                [S::AwaitTask {
+                    drive: Some(_),
+                    result: None,
+                    result_ty: Type::Void,
+                    ..
+                }]
+            ));
+            assert_eq!(
+                planned_value_count(&planned, |value| matches!(
+                    value, V::MethodCall { receiver, receiver_ty: Type::Named(class),
+                        method, spawn: true, result: Type::Void, super_class: Some(target), .. }
+                        if method == "init" && class == target
+                            && receiver.ty(&planned.locals) == Some(Type::Named(*class))
+                )),
+                1
+            );
+            assert_eq!(
+                planned_value_count(&planned, |value| matches!(value, V::ConstructorCall { .. })),
+                0
+            );
+        } else {
+            assert!(planned_operations(&planned).is_empty());
+            assert_eq!(
+                planned_value_count(&planned, |value| matches!(value, V::ConstructorCall { .. })),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn planned_waiting_constructor_prepares_after_waiting_arguments() {
+    use crate::ir::lowered::{LirOperand as O, LirRvalue as V, SuspendOp as S};
+    let source = "class Item {
+        pub value: i64;
+        pub init(self, n: i64) { self.value = n; yield(); }
+    }
+    fn argument(n: i64) -> i64 { yield(); return n; }
+    fn probe(n: i64) -> Item { return new Item(argument(n)); }";
+    let (_, planned) = planned_fixture(source);
+    assert!(lir_call_frame_entries(&planned, |_| true).is_some());
+    assert!(lir_reference_scope_entries(&planned).is_some());
+    assert_eq!(planned_operations(&planned).len(), 2);
+    assert_eq!(
+        planned_value_count(&planned, |value| matches!(value, V::ObjectAlloc { .. })),
+        1
+    );
+    assert_eq!(
+        planned_value_count(&planned, |value| matches!(value, V::PrepareMethod { .. })),
+        1
+    );
+    assert_eq!(
+        planned_value_count(&planned, |value| matches!(value,
+        V::StartTask { callee, .. } if callee.is_free_named("argument"))),
+        1
+    );
+    let (argument, resumed) = planned
+        .blocks
+        .iter()
+        .find_map(|block| match &block.terminator {
+            Terminator::Suspend {
+                operation:
+                    S::AwaitTask {
+                        result: Some(result),
+                        result_ty: Type::I64,
+                        drive: Some(_),
+                        ..
+                    },
+                resume,
+            } => {
+                assert!(!block.instrs.iter().any(|instruction| matches!(
+                    instruction,
+                    LirInst::Compute {
+                        value: V::PrepareMethod { .. },
+                        ..
+                    }
+                )));
+                Some((*result, *resume))
+            }
+            _ => None,
+        })
+        .expect("argument completes before constructor preparation");
+    let block = &planned.blocks[resumed.0];
+    assert!(block.instrs.windows(2).any(|pair| matches!(pair,
+        [LirInst::Compute { local, value: V::PrepareMethod { method, .. }, .. },
+         LirInst::Compute { value: V::MethodCall { receiver: O::Local(receiver), args, spawn: true, .. }, .. }]
+            if method == "init" && local == receiver && args.as_slice() == [O::Local(argument)])));
+    assert!(matches!(
+        &block.terminator,
+        Terminator::Suspend {
+            operation: S::AwaitTask {
+                result: None,
+                result_ty: Type::Void,
+                drive: Some(_),
+                ..
+            },
+            ..
+        }
+    ));
+}
+
+// -- classifying a join in value position ---------
 //
-// The walker emits a value-position await BEFORE the rest of its statement,
+// The walker emits a value-position join BEFORE the rest of its statement,
 // because a Cranelift value computed ahead of the park does not survive the
 // poll return. That reorder is legal only when everything the statement
 // would have evaluated first can be evaluated again afterwards, and when
-// the await is reached unconditionally. `lir_hoistable_around` is the
+// the join is reached unconditionally. `lir_hoistable_around` is the
 // predicate that decides both.
 
 /// The value returned by `name`, which must be `return <expr>;`.
@@ -8095,7 +8535,7 @@ fn hoistable_in_main(src: &str) -> bool {
     lir_hoistable_around(&value, found[0], &mut seen)
 }
 
-const LEAF: &str = "async fn g() -> i64 { return 1; }\n";
+const LEAF: &str = "fn one() -> i64 { return 1; } fn g() -> Task<i64> { return spawn one(); }\n";
 
 // v1. only values the emitter can produce twice with the same result are
 // rematerializable, so they can be re-read after a suspension.
@@ -8109,63 +8549,67 @@ fn v1_literals_and_variables_are_rematerializable() {
     assert!(!lir_rematerializable(&returned_expr_of(src, "call")));
 }
 
-// v2. the collector finds the await nested in an operand.
+// v2. the collector finds the join nested in an operand.
 #[test]
-fn v2_a_nested_await_is_found() {
-    let src = format!("{LEAF}async fn main() -> i64 {{ return 1 + await g(); }}");
+fn v2_a_nested_join_is_found() {
+    let src = format!("{LEAF}fn main() -> i64 {{ return 1 + g().join(); }}");
     let value = returned_expr_of(&src, "main");
     let mut found = Vec::new();
     lir_collect_suspensions(&value, &mut found);
     assert_eq!(found.len(), 1);
-    assert!(matches!(found[0].kind, HirExprKind::Await { .. }));
+    assert!(
+        matches!(&found[0].kind, HirExprKind::MethodCall { object, method, args, .. } if method.as_str() == "join" && args.is_empty() && builtin_types::unary_arg(&object.ty, B::Task) == Some(&Type::I64))
+    );
 }
 
-// v3. a lambda body is a separate function, so its awaits are not this
+// v3. a lambda body is a separate function, so its waits are not this
 // statement's suspensions and must not be counted.
 #[test]
 fn v3_a_lambda_body_is_not_searched() {
-    let src = "fn main() -> i64 { let f = |x: i64| -> i64 { return x; }; return f(1); }";
+    let src = "fn main() -> fn(i64) -> i64 { return |x: i64| -> i64 { yield(); return x; }; }";
     let value = returned_expr_of(src, "main");
+    assert!(matches!(value.kind, HirExprKind::Lambda { .. }));
+    assert!(value.walk_postorder(true).any(|node| matches!(&node.kind, HirExprKind::Call { callee, .. } if callee.is_free_named("yield"))));
     let mut found = Vec::new();
     lir_collect_suspensions(&value, &mut found);
     assert!(found.is_empty());
 }
 
-// v4. a variable read before the await can simply be read again.
+// v4. a variable read before the join can simply be read again.
 #[test]
-fn v4_a_variable_operand_before_the_await_is_hoistable() {
-    let src = format!("{LEAF}async fn main(n: i64) -> i64 {{ return n + await g(); }}");
+fn v4_a_variable_operand_before_the_join_is_hoistable() {
+    let src = format!("{LEAF}fn main(n: i64) -> i64 {{ return n + g().join(); }}");
     assert!(hoistable_in_main(&src));
 }
 
-// v5. a synchronous call before the await may have side effects, so
+// v5. a synchronous call before the join may have side effects, so
 // re-running it after the park would change the program.
 #[test]
-fn v5_a_call_before_the_await_is_not_hoistable() {
+fn v5_a_call_before_the_join_is_not_hoistable() {
     let src = format!(
         "{LEAF}fn side() -> i64 {{ return 2; }}
-                   async fn main() -> i64 {{ return side() + await g(); }}"
+                   fn main() -> i64 {{ return side() + g().join(); }}"
     );
     assert!(!hoistable_in_main(&src));
 }
 
-// v6. everything AFTER the await already runs on the resume path, so it
+// v6. everything AFTER the join already runs on the resume path, so it
 // places no restriction at all.
 #[test]
-fn v6_a_call_after_the_await_is_hoistable() {
+fn v6_a_call_after_the_join_is_hoistable() {
     let src = format!(
         "{LEAF}fn side() -> i64 {{ return 2; }}
-                   async fn main() -> i64 {{ return await g() + side(); }}"
+                   fn main() -> i64 {{ return g().join() + side(); }}"
     );
     assert!(hoistable_in_main(&src));
 }
 
-// v7. `&&` may never evaluate its right operand, so lifting an await out of
+// v7. `&&` may never evaluate its right operand, so lifting a join out of
 // it would suspend on a path that does not run.
 #[test]
 fn v7_a_short_circuit_operand_is_not_hoistable() {
-    let src = "async fn g() -> bool { return true; }
-                   async fn main(c: bool) -> bool { return c && await g(); }";
+    let src = "fn ready() -> bool { return true; } fn g() -> Task<bool> { return spawn ready(); }
+                   fn main(c: bool) -> bool { return c && g().join(); }";
     assert!(!hoistable_in_main(src));
 }
 
@@ -8173,10 +8617,10 @@ fn v7_a_short_circuit_operand_is_not_hoistable() {
 // conservatively rather than reasoning about position.
 #[test]
 fn v8_a_ternary_operand_is_not_hoistable() {
-    let arm = format!("{LEAF}async fn main(c: bool) -> i64 {{ return c ? await g() : 0; }}");
+    let arm = format!("{LEAF}fn main(c: bool) -> i64 {{ return c ? g().join() : 0; }}");
     assert!(!hoistable_in_main(&arm));
-    let cond = "async fn g() -> bool { return true; }
-                    async fn main() -> i64 { return await g() ? 1 : 0; }";
+    let cond = "fn ready() -> bool { return true; } fn g() -> Task<bool> { return spawn ready(); }
+                    fn main() -> i64 { return g().join() ? 1 : 0; }";
     assert!(!hoistable_in_main(cond));
 }
 
@@ -8185,23 +8629,23 @@ fn v8_a_ternary_operand_is_not_hoistable() {
 #[test]
 fn v9_a_match_operand_is_not_hoistable() {
     let src = format!(
-        "{LEAF}async fn main(n: i64) -> i64 {{
-                 return match n {{ 0 => await g(), _ => 1, }};
+        "{LEAF}fn main(n: i64) -> i64 {{
+                 return match n {{ 0 => g().join(), _ => 1, }};
              }}"
     );
     assert!(!hoistable_in_main(&src));
 }
 
-// v10. the await itself is the boundary: an operand to its RIGHT in the
+// v10. the join itself is the boundary: an operand to its RIGHT in the
 // same expression is fine, one to its left is judged on rematerializability
 // alone, so a literal passes where a call does not.
 #[test]
-fn v10_the_boundary_is_the_await_not_the_expression() {
-    let ok = format!("{LEAF}async fn main() -> i64 {{ return 1 + await g(); }}");
+fn v10_the_boundary_is_the_join_not_the_expression() {
+    let ok = format!("{LEAF}fn main() -> i64 {{ return 1 + g().join(); }}");
     assert!(hoistable_in_main(&ok));
     let no = format!(
         "{LEAF}fn side() -> i64 {{ return 2; }}
-                   async fn main() -> i64 {{ return 1 + side() + await g(); }}"
+                   fn main() -> i64 {{ return 1 + side() + g().join(); }}"
     );
     assert!(!hoistable_in_main(&no));
 }
@@ -8444,7 +8888,7 @@ fn nonnegative_induction_adverse_shapes() {
 }
 
 #[test]
-fn nonnegative_induction_rejects_async_capture_and_unrolled_definitions() {
+fn nonnegative_induction_rejects_suspension_capture_and_unrolled_definitions() {
     let source =
         "fn f(n: i64) -> i64 { let mut i = 0; while i < n { println(i); i = i + 1; } return i; }";
     let (mut f, _) = lir_fn_and_tables(source, "f", &["f"]);
@@ -8454,14 +8898,27 @@ fn nonnegative_induction_rejects_async_capture_and_unrolled_definitions() {
             .iter()
             .any(|v| *v)
     );
-    f.is_async = true;
+    let resume = BlockId(f.blocks.len());
+    let original = std::mem::replace(
+        &mut f.blocks[0].terminator,
+        Terminator::Suspend {
+            operation: SuspendOp::Yield,
+            resume,
+        },
+    );
+    f.blocks.push(LirBlock {
+        id: resume,
+        instrs: Vec::new(),
+        terminator: original,
+        recovery: Vec::new(),
+    });
     assert!(
         super::super::nonnegative::analyze(&f)
             .locals
             .iter()
             .all(|v| !v)
     );
-    f.is_async = false;
+    f.blocks[0].terminator = f.blocks.pop().unwrap().terminator;
     f.captures.push(crate::ir::lowered::LirCapture {
         name: "i".into(),
         source: "i".into(),
@@ -8502,9 +8959,13 @@ fn native_enum_emission_borrows_predicate_and_callback_types() {
                 fn probe(o: Option<{payload}>, r: Result<{payload},{payload}>) {{ {} }} fn main() {{}}", calls.repeat(count));
             ENUM_EMISSION_WORK.set((0, 0));
             compile_fixture_with(&source, &crate::CompilerOptions::debug());
+            // Two explicit predicates, five Option tag/payload operations,
+            // and twelve Result tag/payload operations. Callbacks now use
+            // ordinary CFG calls; primitive enum emission still owns zero
+            // type copies at every payload depth and group count.
             assert_eq!(
                 ENUM_EMISSION_WORK.get(),
-                (9 * count, 0),
+                (19 * count, 0),
                 "{count} groups at depth {depth}"
             );
         }

@@ -2,6 +2,7 @@
 //! backend. The build coordinator constructs a fresh context for each unit;
 //! the methods here operate only within that context.
 
+mod lambdas;
 mod vtables;
 
 use crate::diagnostics::Span;
@@ -12,7 +13,6 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 use willow_abi::runtime_symbols::names as rt;
 
-use super::async_codegen::{sync_function_decl, sync_method_decl, task_entry_stub};
 use super::*;
 use crate::ir::lowered::LirFunction;
 use anyhow::Context;
@@ -173,6 +173,17 @@ impl BodyTarget<'_> {
 /// program's class hierarchy. Compiling each module completely in turn made a
 /// module body devirtualize an `open` call against only the classes declared so
 /// far, silently ignoring an override the entry file had not yet contributed.
+/// A compiler-owned callable uses source coordinates for cache relocation, but
+/// its executable body lives in the LIR artifact store rather than the AST.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct GeneratedCallable {
+    unit: crate::module::UnitId,
+    parent: BodyId,
+    id: ExprId,
+    name: String,
+    lambda: LambdaExpr,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct DeclaredModule {
     init_unit: InitUnitId,
@@ -191,6 +202,7 @@ pub struct DeclaredModule {
     /// same symbols; the collector numbers from zero per unit, so the names
     /// cannot be re-derived later without renumbering.
     lambdas: Vec<(String, LambdaExpr)>,
+    generated_callables: Vec<GeneratedCallable>,
     /// The semantic body of each entry in `lambdas`, same order, walked once by
     /// the declaration phase. Empty on the standalone path.
     lambda_bodies: Vec<crate::parser::ast::BodyId>,
@@ -221,6 +233,7 @@ pub struct DeclaredProgram {
     /// compiles these same symbols, so they are not re-collected (the collector
     /// numbers them by traversal order).
     lambdas: Vec<(String, LambdaExpr)>,
+    generated_callables: Vec<GeneratedCallable>,
     /// The semantic body of each entry in `lambdas`, same order.
     lambda_bodies: Vec<crate::parser::ast::BodyId>,
     source_file: String,
@@ -396,6 +409,15 @@ impl BodyPlanner {
     pub fn module_body_plan<'a>(&self, unit: &'a DeclaredModule) -> Vec<UnitBody<'a>> {
         let mut plan = Vec::new();
         self.push_lambda_targets(&unit.lambdas, &unit.lambda_bodies, &mut plan);
+        for generated in &unit.generated_callables {
+            plan.push(UnitBody {
+                body: None,
+                target: BodyTarget::Lambda {
+                    name: &generated.name,
+                    lambda: &generated.lambda,
+                },
+            });
+        }
         for item in &unit.program.items {
             if let Item::Function(f) = item {
                 if f.rust_bridge.is_some() {
@@ -422,6 +444,15 @@ impl BodyPlanner {
     pub fn program_body_plan<'a>(&self, unit: &'a DeclaredProgram) -> Vec<UnitBody<'a>> {
         let mut plan = Vec::new();
         self.push_lambda_targets(&unit.lambdas, &unit.lambda_bodies, &mut plan);
+        for generated in &unit.generated_callables {
+            plan.push(UnitBody {
+                body: None,
+                target: BodyTarget::Lambda {
+                    name: &generated.name,
+                    lambda: &generated.lambda,
+                },
+            });
+        }
         for item in &unit.program.items {
             match item {
                 Item::Function(f) if f.rust_bridge.is_some() => {}
@@ -758,11 +789,16 @@ impl UnitCodegenContext<'_> {
             self.register_class_layout(c)?;
         }
         self.finalize_class_layouts()?;
-        for (_, c) in &module_classes {
-            self.declare_class_methods(c)?;
+        for (local_name, c) in &module_classes {
+            self.declare_class_methods_for(c, TypeId::local(local_name))?;
             // Static-property storage for imported modules (replayed by
             // `__willow_static_init`, compiled in the entry's compile_program).
-            self.declare_static_storage_for_class(&c.name, c, init_unit)?;
+            self.declare_static_storage_for_class(
+                &c.name,
+                c,
+                init_unit,
+                TypeId::local(local_name),
+            )?;
         }
 
         // Forward-declare all functions in this module. The declaration records
@@ -826,12 +862,13 @@ impl UnitCodegenContext<'_> {
             .enumerate()
             .map(|(index, (_, lambda))| (module_lambda_symbol(&module_prefix, index), lambda))
             .collect();
+        let lambda_bodies = self.unit_lambda_bodies(program, &lambdas)?;
         for (index, (name, lambda)) in lambdas.iter().enumerate() {
             self.func_ids.scope().declare(
                 name,
                 FunctionId::free(lambda_symbol(index)).in_namespace(canonical_path),
             );
-            self.declare_lambda(name, lambda, expr_types)?;
+            self.declare_lambda(name, lambda, expr_types, lambda_bodies.get(index).copied())?;
             self.lambda_names
                 .insert(lambda.id, self.func_ids.scope().lookup_id(name));
         }
@@ -839,7 +876,6 @@ impl UnitCodegenContext<'_> {
         // Analyze under canonical backend names before installing the module's
         // temporary local aliases. Imported/unknown callees remain conservative
         // unless an earlier module already published an explicit summary.
-        let lambda_bodies = self.unit_lambda_bodies(program, &lambdas)?;
         self.bind_lambda_body_names(&lambda_bodies, &lambdas);
         self.analyze_and_register_panic_effects(
             program,
@@ -851,7 +887,10 @@ impl UnitCodegenContext<'_> {
             expr_types,
         )?;
 
+        let generated_callables =
+            self.declare_generated_callables(program, expr_types, Some(&module_prefix))?;
         Ok(DeclaredModule {
+            generated_callables,
             init_unit,
             mod_name: mod_name.to_string(),
             program: normalized_program,
@@ -979,6 +1018,7 @@ impl UnitCodegenContext<'_> {
         emit: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         self.install_module_scope(unit);
+        self.install_generated_callables(&unit.generated_callables);
         self.prepare_indirect_leaves(&self.module_body_plan(unit))?;
         emit(self)?;
         // Inside the alias scope, for the reason the bodies are.
@@ -1234,7 +1274,12 @@ impl UnitCodegenContext<'_> {
             match item {
                 Item::Class(c) => {
                     self.declare_class_methods(c)?;
-                    self.declare_static_storage_for_class(&c.name, c, InitUnitId::Entry)?;
+                    self.declare_static_storage_for_class(
+                        &c.name,
+                        c,
+                        InitUnitId::Entry,
+                        TypeId::local(&c.name),
+                    )?;
                 }
                 Item::Enum(_) => {} // enum infos are registered via register_enum_info before compile
                 _ => {}
@@ -1261,13 +1306,13 @@ impl UnitCodegenContext<'_> {
 
         // Collect and declare all lambdas (they may call user functions already declared above).
         let lambdas = collect_lambdas_in_program(program);
-        for (name, lambda) in &lambdas {
-            self.declare_lambda(name, lambda, expr_types)?;
+        let lambda_bodies = self.unit_lambda_bodies(program, &lambdas)?;
+        for (index, (name, lambda)) in lambdas.iter().enumerate() {
+            self.declare_lambda(name, lambda, expr_types, lambda_bodies.get(index).copied())?;
             self.lambda_names
                 .insert(lambda.id, self.func_ids.scope().lookup_id(name));
         }
 
-        let lambda_bodies = self.unit_lambda_bodies(program, &lambdas)?;
         self.bind_lambda_body_names(&lambda_bodies, &lambdas);
         self.analyze_and_register_panic_effects(
             program,
@@ -1285,7 +1330,9 @@ impl UnitCodegenContext<'_> {
         // keeps the runtime call path uniform regardless of the `main` lowering.
         self.declare_static_init()?;
 
+        let generated_callables = self.declare_generated_callables(program, expr_types, None)?;
         Ok(DeclaredProgram {
+            generated_callables,
             program: normalized_program,
             normalized_expr_types: expr_types
                 .iter()
@@ -1323,6 +1370,7 @@ impl UnitCodegenContext<'_> {
         self.alias_item_import_types(&unit.item_imports);
         self.alias_unit_module_spellings(&unit.module_spellings);
 
+        self.install_generated_callables(&unit.generated_callables);
         self.prepare_indirect_leaves(&self.program_body_plan(unit))?;
         emit(self)?;
         // Compile the static-init function body after all symbols are defined.
@@ -1344,183 +1392,171 @@ impl UnitCodegenContext<'_> {
         Ok(())
     }
 
-    /// Declare the signature for a lambda private function.
-    pub(super) fn declare_lambda(
+    fn declare_generated_callables(
         &mut self,
-        name: &str,
-        l: &LambdaExpr,
-        expr_types: &HashMap<ExprId, Type>,
-    ) -> Result<()> {
-        // LIR normalizes imported type spellings to their declaration identities.
-        // Keep the lifted signature in that same form while this unit's aliases
-        // are installed; later units may reuse those aliases for other classes.
-        // Imported generic calls can leave specialization-private nominal
-        // aliases in contextual lambda signatures. Only the owning checker
-        // knows those aliases; resolve them as HIR lowering does before using
-        // the backend's declaration scope.
-        let checked_type = self.checked.as_ref().and_then(|checked| {
-            checked
-                .expr_types
-                .get(&l.id)
-                .map(|ty| Type::from(checked.normalize(ty)))
-        });
-        let lambda_type = checked_type
-            .as_ref()
-            .or_else(|| Self::lambda_value_type(l, expr_types))
-            .map(|ty| self.canonical_declared_type(ty));
-        let (param_types, ast_ret) = match &lambda_type {
-            Some(Type::Fn(params, ret) | Type::Closure(params, ret)) => {
-                (params.clone(), *ret.clone())
-            }
-            _ => anyhow::bail!(
-                "lambda `{name}` at {:?} has no checked callable type",
-                l.span
-            ),
+        program: &Program,
+        _expr_types: &HashMap<ExprId, Type>,
+        prefix: Option<&str>,
+    ) -> Result<Vec<GeneratedCallable>> {
+        let Some((_, unit)) = self.effect_queries.as_ref() else {
+            return Ok(Vec::new());
         };
-        // A lambda's lifted body takes the function value it was called
-        // through as a hidden TRAILING argument. It is declared here, in the
-        // signature and in every per-parameter table, so the index a caller
-        // counts from and the index the body binds from stay the same one.
-        let mut sig = self.output.module.make_signature();
-        for ty in &param_types {
-            sig.params.push(AbiParam::new(self.clif_type(ty)));
+        let unit = *unit;
+        let Some(lir) = self.lir_queries.clone() else {
+            return Ok(Vec::new());
+        };
+        let Some(bodies) = self.body_queries.clone() else {
+            return Ok(Vec::new());
+        };
+        let Some(tables) = self.checked.as_ref() else {
+            return Ok(Vec::new());
+        };
+        lir.lower_unit(unit, program, bodies.index(), tables)?;
+        let mut generated = Vec::new();
+        for (index, (parent, id, span)) in lir.generated_callables(unit).into_iter().enumerate() {
+            let function = lir.generated_body(unit, parent, id)?;
+            anyhow::ensure!(
+                function.captures.is_empty(),
+                "builtin task wrapper unexpectedly captures storage"
+            );
+            let local = format!("$spawn_builtin.{index}");
+            let name = prefix.map_or_else(
+                || local.clone(),
+                |prefix| module_item_symbol(prefix, &local),
+            );
+            generated
+                .push(self.declare_generated_callable(unit, parent, id, span, name, &function)?);
         }
-        sig.params.push(AbiParam::new(reference_type(
-            self.output.module.target_config(),
-        )));
-        sig.returns.push(AbiParam::new(self.clif_type(&ast_ret)));
-        let id = self
-            .output
-            .module
-            .declare_function(name, Linkage::Local, &sig)?;
-        self.func_ids.insert(name, id);
-        self.func_return_types.insert(name, ast_ret.clone());
-        self.func_param_modes.insert(
-            name,
-            l.params
-                .iter()
-                .map(|_| ParamMode::Value)
-                .chain(std::iter::once(ParamMode::Value))
-                .collect(),
+        Ok(generated)
+    }
+
+    fn declare_generated_callable(
+        &mut self,
+        unit: crate::module::UnitId,
+        parent: BodyId,
+        id: ExprId,
+        span: crate::diagnostics::Span,
+        name: String,
+        function: &LirFunction,
+    ) -> Result<GeneratedCallable> {
+        let ty = Type::Fn(
+            function.params.iter().map(|p| p.ty.clone()).collect(),
+            Box::new(function.return_type.clone()),
         );
-        let env_ty = lambda_type.clone().expect("lambda type checked above");
-        self.func_param_debug.insert(
-            name,
-            l.params
+        let lambda = LambdaExpr {
+            id,
+            span,
+            params: function
+                .params
                 .iter()
-                .zip(param_types.iter())
-                .map(|p| ParamDebug {
-                    name: p.0.name.clone(),
-                    ty: p.1.clone(),
-                    mode: ParamMode::Value,
+                .map(|p| LambdaParam {
+                    name: p.name.clone(),
+                    ty: Some(p.ty.to_source()),
+                    span: p.span,
                 })
-                .chain(std::iter::once(ParamDebug {
-                    name: CLOSURE_ENV_PARAM.to_string(),
-                    ty: env_ty,
-                    mode: ParamMode::Value,
-                }))
                 .collect(),
-        );
-        // The VALUE type, without the hidden environment parameter: this is
-        // what an expression of this lambda's type is, and eligibility compares
-        // the two directly.
-        self.fn_types.insert(
+            return_type: Some(function.return_type.to_source()),
+            body: LambdaBody::Block(Block {
+                id: parent,
+                stmts: Vec::new(),
+                span,
+            }),
+        };
+        self.declare_typed_lambda(&name, &lambda, Some(ty), None)?;
+        Ok(GeneratedCallable {
+            unit,
+            parent,
+            id,
             name,
-            match lambda_type {
-                Some(Type::Closure(..)) => Type::Closure(param_types, Box::new(ast_ret)),
-                _ => Type::Fn(param_types, Box::new(ast_ret)),
-            },
-        );
+            lambda,
+        })
+    }
+
+    pub(super) fn declare_standalone_generated(
+        &mut self,
+        unit: &mut DeclaredProgram,
+        lir: &crate::ir::lowered::LirProgram,
+    ) -> Result<()> {
+        let source: HashSet<_> = unit.lambdas.iter().map(|(_, l)| l.id).collect();
+        for lambda in &lir.lambdas {
+            if source.contains(&lambda.id) {
+                continue;
+            }
+            let name = format!("$spawn_builtin.{}", unit.generated_callables.len());
+            // Standalone clients supply owned IR and have no semantic body
+            // index. This shell identity is never used for artifact lookup.
+            let parent = BodyId::fresh();
+            unit.generated_callables
+                .push(self.declare_generated_callable(
+                    crate::module::UnitId::ENTRY,
+                    parent,
+                    lambda.id,
+                    lambda.span,
+                    name,
+                    &lambda.function,
+                )?);
+        }
         Ok(())
     }
 
-    /// The checker's callable type for a lambda expression, if it recorded one.
-    fn lambda_value_type<'a>(
-        l: &LambdaExpr,
-        expr_types: &'a HashMap<ExprId, Type>,
-    ) -> Option<&'a Type> {
-        match expr_types.get(&l.id) {
-            Some(ty @ (Type::Fn(..) | Type::Closure(..))) => Some(ty),
-            _ => None,
+    /// Foreign defaults are lowered in their provider's scope after source
+    /// declarations. Append only new private helpers; existing signatures and
+    /// semantic bodies are immutable throughout this operation.
+    pub(super) fn declare_foreign_generated(
+        &mut self,
+        scope: &DeclaredModule,
+        parents: &[(crate::module::UnitId, BodyId)],
+    ) -> Result<Vec<GeneratedCallable>> {
+        self.install_module_scope(scope);
+        let lir = self
+            .lir_queries
+            .clone()
+            .expect("foreign generated LIR session");
+        let mut generated = Vec::new();
+        for &(unit, parent) in parents {
+            for (id, span) in lir.generated_in_body(unit, parent) {
+                let name = module_item_symbol(
+                    &scope.module_prefix,
+                    &format!("$spawn_default.{parent}.{id}"),
+                );
+                anyhow::ensure!(
+                    !self.func_ids.contains_key(&name),
+                    "generated callable declared twice"
+                );
+                let function = lir.generated_body(unit, parent, id)?;
+                generated.push(
+                    self.declare_generated_callable(unit, parent, id, span, name, &function)?,
+                );
+            }
         }
+        Ok(generated)
     }
 
-    /// Compile a lambda as a private function.
-    pub(super) fn compile_lambda(
+    pub(super) fn compile_generated_callables(
         &mut self,
-        name: &str,
-        l: &LambdaExpr,
-        semantic_body: Option<crate::parser::ast::BodyId>,
+        generated: &[GeneratedCallable],
     ) -> Result<()> {
-        let lambda_type = self.fn_types.get(name).cloned();
-        let (param_types, return_type) = match &lambda_type {
-            Some(Type::Fn(params, ret) | Type::Closure(params, ret)) => {
-                (params.clone(), *ret.clone())
+        self.install_generated_callables(generated);
+        for callable in generated {
+            self.compile_lambda(&callable.name, &callable.lambda, None)?;
+        }
+        Ok(())
+    }
+
+    fn install_generated_callables(&mut self, generated: &[GeneratedCallable]) {
+        for callable in generated {
+            let name = self.func_ids.scope().lookup_id(&callable.name);
+            self.generated_lambda_names
+                .entry(callable.parent)
+                .or_default()
+                .push((callable.id, name));
+            if self.lir_queries.is_some() {
+                self.generated_lir
+                    .insert(name, (callable.unit, callable.parent, callable.id));
+            } else {
+                self.lambda_names.insert(callable.id, name);
             }
-            _ => anyhow::bail!(
-                "lambda `{name}` at {:?} has no checked callable type",
-                l.span
-            ),
-        };
-        // Same trailing environment parameter `declare_lambda` put in the
-        // signature; the two are built from the same
-        // checker type, so they cannot disagree.
-        let env_param = closure_env_param(
-            lambda_type.as_ref().expect("lambda type checked above"),
-            l.span,
-        );
-        let params: Vec<Param> = l
-            .params
-            .iter()
-            .zip(param_types.iter())
-            .map(|(p, ty)| Param {
-                name: p.name.clone(),
-                ty: (ty.clone()).to_source(),
-                mode: ParamMode::Value,
-                sending: false,
-                span: p.span,
-                type_span: p.span,
-            })
-            .chain(std::iter::once(env_param))
-            .collect();
-        let body = match &l.body {
-            LambdaBody::Block(b) => b.clone(),
-            // A `void` body is a STATEMENT, not a returned value: synthesising
-            // `return println(x);` would emit a `return` with an operand
-            // against a signature that has no result slot.
-            LambdaBody::Expr(e) if return_type == Type::Void => Block {
-                id: crate::parser::ast::BodyId::fresh(),
-                stmts: vec![Stmt::Expr(ExprStmt {
-                    expr: *e.clone(),
-                    span: e.span(),
-                })],
-                span: l.span,
-            },
-            LambdaBody::Expr(e) => Block {
-                id: crate::parser::ast::BodyId::fresh(),
-                stmts: vec![Stmt::Return(ReturnStmt {
-                    value: Some(*e.clone()),
-                    span: e.span(),
-                })],
-                span: l.span,
-            },
-        };
-        let f = FunctionDecl {
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            effect_contracts: Vec::new(),
-            return_type_span: None,
-            type_params: Vec::new(),
-            name: name.to_string(),
-            modifiers: Default::default(),
-            params,
-            return_type: return_type.to_source(),
-            body,
-            span: l.span,
-            rust_bridge: None,
-            constant: None,
-        };
-        self.compile_function_named(name, &f, semantic_body)
+        }
     }
 
     pub(super) fn declare_runtime(&mut self) -> Result<()> {
@@ -1542,7 +1578,7 @@ impl UnitCodegenContext<'_> {
             self.func_ids.insert(symbol.name, id);
         }
         self.output.runtime_declared = true;
-        Ok(())
+        self.declare_pow_task_entries()
     }
 
     pub(super) fn declare_string_literals(&mut self, program: &Program) -> Result<()> {
@@ -1615,11 +1651,17 @@ impl UnitCodegenContext<'_> {
                 .declare(&f.name, FunctionId::free_from_source_name(&f.name));
         }
         let symbol_name = user_function_symbol(&f.name);
-        self.declare_function_symbol(&f.name, &symbol_name, f, f.name == "main")
+        self.declare_function_symbol(
+            &f.name,
+            &symbol_name,
+            f,
+            FunctionId::free(&f.name),
+            f.name == "main",
+        )
     }
 
     pub(super) fn declare_function_named(&mut self, name: &str, f: &FunctionDecl) -> Result<()> {
-        self.declare_function_symbol(name, name, f, false)
+        self.declare_function_symbol(name, name, f, FunctionId::free(&f.name), false)
     }
 
     pub(super) fn declare_function_symbol(
@@ -1627,18 +1669,10 @@ impl UnitCodegenContext<'_> {
         lookup_name: &str,
         symbol_name: &str,
         f: &FunctionDecl,
+        effect_identity: FunctionId,
         export: bool,
     ) -> Result<()> {
         *self.dispatch_cache.get_mut() = Default::default();
-        // `main` always runs as the program's first task; its own body is an
-        // ordinary synchronous entry whether or not it is declared `async`.
-        let sync_main;
-        let f = if symbol_name == USER_MAIN_SYMBOL && f.is_async() {
-            sync_main = sync_function_decl(f);
-            &sync_main
-        } else {
-            f
-        };
         let mut sig = self.output.module.make_signature();
         let ptr_ty = reference_type(self.output.module.target_config());
         // `willow_user_main` is parameterless even when `fn main(args:
@@ -1664,6 +1698,21 @@ impl UnitCodegenContext<'_> {
                 sig.params
                     .push(AbiParam::new(param_abi_type(param, ptr_ty, self.classes())));
             }
+        }
+        let identity = self.func_ids.scope().lookup_id(lookup_name);
+        let cooperative = f.rust_bridge.is_none()
+            && f.constant.is_none()
+            && self.effect_queries.as_ref().is_none_or(|(effects, unit)| {
+                effects
+                    .effect_capabilities(*unit, effect_identity)
+                    .is_none_or(|facts| {
+                        facts
+                            .runtime
+                            .intersects(willow_abi::RuntimeEffects::MAY_SUSPEND)
+                    })
+            });
+        if cooperative {
+            self.cooperative_leaves.insert(identity);
         }
         let call_return_type = self.canonical_enum_type(&function_call_return_type(f));
         // A `Result<void, E>` main lowers to a VOID `willow_user_main` (it
@@ -1766,18 +1815,38 @@ impl UnitCodegenContext<'_> {
         } else {
             id
         };
-        self.func_ids.insert(lookup_name, id);
-        // Task constructors are global declarations. Unit aliases resolve to
-        // these canonical identities, including calls within another module.
-        if f.is_async() && symbol_name != USER_MAIN_SYMBOL {
-            self.cooperative_leaves
-                .insert(self.func_ids.scope().lookup_id(lookup_name));
-            // An async Rust bridge function is an imported task producer with
-            // no Willow body: a direct call starts and joins its native task.
-            if f.rust_bridge.is_none() {
-                self.declare_task_body(id, &f.return_type.clone().into())?;
+        if symbol_name != USER_MAIN_SYMBOL {
+            let native = self.output.module.declarations().get_function_decl(id);
+            let native_name = native.name.as_deref().expect("named callable").to_owned();
+            let mut frame_signature = native.signature.clone();
+            frame_signature.returns = vec![AbiParam::new(ptr_ty)];
+            for role in ["init", "spawn"] {
+                let symbol = format!("{native_name}${role}");
+                let entry = if cooperative && role == "init" {
+                    self.output.module.declare_function(
+                        &symbol,
+                        Linkage::Local,
+                        &frame_signature,
+                    )?
+                } else {
+                    self.output
+                        .module
+                        .declare_optional_function(&symbol, &frame_signature)?
+                };
+                self.func_ids.insert(symbol, entry);
+            }
+            if cooperative {
+                frame_signature.params.push(AbiParam::new(ptr_ty));
+                let symbol = format!("{native_name}$init_nested");
+                let entry = self.output.module.declare_function(
+                    &symbol,
+                    Linkage::Local,
+                    &frame_signature,
+                )?;
+                self.func_ids.insert(symbol, entry);
             }
         }
+        self.func_ids.insert(lookup_name, id);
         self.func_return_types
             .insert(lookup_name, call_return_type.clone());
         self.func_param_modes.insert(
@@ -1794,8 +1863,70 @@ impl UnitCodegenContext<'_> {
             .collect();
         self.fn_types.insert(
             lookup_name,
-            Type::Fn(param_types, Box::new(call_return_type)),
+            Type::Fn(param_types, Box::new(call_return_type.clone())),
         );
+        if (f.rust_bridge.is_some() || f.constant.is_some())
+            && !self.output.frame_plans.contains_key(&id)
+        {
+            self.compile_external_task_entries(lookup_name, f, id, &call_return_type)?;
+        }
+        Ok(())
+    }
+
+    fn compile_external_task_entries(
+        &mut self,
+        lookup_name: &str,
+        f: &FunctionDecl,
+        id: FuncId,
+        call_return_type: &Type,
+    ) -> Result<()> {
+        let identity = self.func_ids.scope().lookup_id(lookup_name);
+        let native_name = self
+            .output
+            .module
+            .declarations()
+            .get_function_decl(id)
+            .name
+            .as_deref()
+            .expect("named native callable")
+            .to_owned();
+        let ctor = self.func_ids[format!("{native_name}$init").as_str()];
+        let stub = LirFunction {
+            name: identity,
+            return_type: call_return_type.clone(),
+            blocks: Vec::new(),
+            captures: Vec::new(),
+            params: Vec::new(),
+            locals: f
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, p)| crate::ir::lowered::LirLocal {
+                    id: crate::ir::lowered::LirLocalId(index as u32),
+                    name: p.name.clone(),
+                    ty: p.ty.clone().into(),
+                    storage_kind: if matches!(p.mode, ParamMode::Reference { .. }) {
+                        crate::ir::lowered::LirStorageKind::ReferenceCell
+                    } else {
+                        crate::ir::lowered::LirStorageKind::Value
+                    },
+                    source_span: Some(p.span),
+                    synthetic: false,
+                    parameter: true,
+                })
+                .collect(),
+        };
+        self.compile_task_entry(super::async_codegen::TaskEntry {
+            ctor,
+            body: id,
+            params: &f.params,
+            returns: call_return_type,
+            stub: &stub,
+            method: None,
+            span: f.span,
+            display_name: &f.name,
+        })?;
+        self.compile_frame_spawn_wrapper(lookup_name, ctor)?;
         Ok(())
     }
 
@@ -1941,7 +2072,29 @@ impl UnitCodegenContext<'_> {
                 call_args.push(b.ins().stack_addr(ptr, metadata, 0));
             }
             b.ins().call(callee, &call_args);
-            if return_type == Type::Void {
+            if bridge.is_async {
+                // The foreign ABI publishes a task handle. Willow's callable ABI
+                // returns the completed value, including through function values
+                // and explicit spawn adapters. Only this foreign boundary borrows
+                // a native stack while the executor owns and polls the Rust future.
+                let task = b.ins().stack_load(ptr, ptr, output, 0);
+                let panic_return = b.create_block();
+                let mut fg = FuncGen::new(&mut b, self);
+                fg.cleanup.panic_return_block = Some(panic_return);
+                let value = fg.emit_task_join_with(
+                    task,
+                    &return_type,
+                    false,
+                    rt::willow_rust_bridge_async_join,
+                );
+                if return_type == Type::Void {
+                    fg.builder.ins().return_(&[]);
+                } else {
+                    fg.builder.ins().return_(&[value]);
+                }
+                fg.emit_panic_return(&return_type, false);
+                fg.builder.seal_all_blocks();
+            } else if return_type == Type::Void {
                 b.ins().return_(&[]);
             } else {
                 let ty = b.func.signature.returns[0].value_type;
@@ -2000,7 +2153,33 @@ impl UnitCodegenContext<'_> {
                 "function `{name}` has no valid lowered body: `main` must return `void` or `Result<void, E>`"
             );
         }
-        let lir_fn = self.take_lir_body(body, self.func_ids.scope().lookup_id(name))?;
+        let mut lir_fn = self.take_lir_body(body, self.func_ids.scope().lookup_id(name))?;
+        if let Some(env) = f.params.last().filter(|p| p.name == CLOSURE_ENV_PARAM)
+            && !lir_fn
+                .locals
+                .iter()
+                .any(|local| local.name == CLOSURE_ENV_PARAM)
+        {
+            // Lifted HIR binds captures directly. The callable ABI additionally
+            // passes their owning environment; retain it like every other
+            // argument in an initialized task frame.
+            lir_fn.locals.push(crate::ir::lowered::LirLocal {
+                id: crate::ir::lowered::LirLocalId(lir_fn.locals.len() as u32),
+                name: env.name.clone(),
+                ty: env.ty.clone().into(),
+                storage_kind: crate::ir::lowered::LirStorageKind::Value,
+                source_span: Some(env.span),
+                synthetic: true,
+                parameter: true,
+            });
+        }
+
+        let cooperative = self
+            .cooperative_leaves
+            .contains(&self.func_ids.scope().lookup_id(name));
+        if cooperative {
+            self.prepare_suspension_lir(&mut lir_fn);
+        }
         let ctx = lir_type_ctx!(
             self,
             &crate::semantic::ids::SemanticType::from(&f.return_type)
@@ -2009,45 +2188,41 @@ impl UnitCodegenContext<'_> {
             anyhow::bail!("function `{name}` has invalid lowered IR: {reason}");
         }
 
-        // An async function is an ordinary synchronous body (`{symbol}$body`)
-        // plus a task entry: its public symbol starts a scheduler task that
-        // runs the body on its own native stack.
-        if f.is_async() && !is_main {
-            if *crate::diagnostic_settings::LIR_LOG {
-                eprintln!("[lir] compiling async `{name}` from lowered IR");
-            }
-            let ctor_fid = func_id;
-            let body_fid = self.task_body_id(ctor_fid);
-            let sync = sync_function_decl(f);
-            let stub = task_entry_stub(&lir_fn);
-            self.compile_sync_function_lir(
-                body_fid,
-                name,
-                &sync,
-                lir_fn,
-                false,
-                diagnostic_function,
-            )?;
-            let display_name = self.runtime_name(&f.name);
-            return self.compile_task_entry(super::async_codegen::TaskEntry {
-                ctor: ctor_fid,
-                body: body_fid,
+        if cooperative {
+            return if is_main {
+                self.compile_cooperative_main(name, f, lir_fn)
+            } else {
+                self.compile_cooperative_leaf(name, f, lir_fn)
+            };
+        }
+        if is_main {
+            return self.compile_native_main(name, f, lir_fn, diagnostic_function);
+        }
+        let stub = super::async_codegen::task_entry_stub(&lir_fn);
+        self.compile_sync_function_lir(func_id, name, f, lir_fn, is_main, diagnostic_function)?;
+        if !self.output.frame_plans.contains_key(&func_id) {
+            let symbol = self
+                .output
+                .module
+                .declarations()
+                .get_function_decl(func_id)
+                .name
+                .as_deref()
+                .unwrap();
+            let ctor = self.func_ids[format!("{symbol}$init").as_str()];
+            self.compile_task_entry(super::async_codegen::TaskEntry {
+                ctor,
+                body: func_id,
                 params: &f.params,
                 returns: &f.return_type.clone().into(),
                 stub: &stub,
                 method: None,
                 span: f.span,
-                display_name: &display_name,
-            });
+                display_name: &f.name,
+            })?;
+            self.compile_frame_spawn_wrapper(name, ctor)?;
         }
-        let sync;
-        let f = if f.is_async() {
-            sync = sync_function_decl(f);
-            &sync
-        } else {
-            f
-        };
-        self.compile_sync_function_lir(func_id, name, f, lir_fn, is_main, diagnostic_function)
+        Ok(())
     }
 
     /// Emit one synchronous function body from its lowered IR into `func_id`.
@@ -2101,9 +2276,10 @@ impl UnitCodegenContext<'_> {
         builder.append_block_params_for_function_params(entry_block);
         builder.switch_to_block(entry_block);
         builder.seal_block(entry_block);
-        // Native task cancellation also uses the neutral synchronous ABI return.
-        // Main has no generated caller to finish an unhandled panic.
-        let panic_return_block = (!is_main).then(|| builder.create_block());
+        // Every native body, including main, returns through a generated task
+        // adapter or caller that observes panic/cancellation. Share its abnormal
+        // return so cold paths do not duplicate cleanup at each call site.
+        let panic_return_block = Some(builder.create_block());
 
         let mut fg = FuncGen::new(&mut builder, self);
         fg.cleanup.panic_return_block = panic_return_block;
@@ -2178,7 +2354,7 @@ impl UnitCodegenContext<'_> {
         if !lir_fn.captures.is_empty() {
             let env = fg.locals.vars[CLOSURE_ENV_PARAM].clone();
             let env = fg.load_var(&env);
-            let mut capture_word = 1;
+            let mut capture_word = willow_abi::dispatch_layout::CALLABLE_WORDS as i32;
             for capture in &lir_fn.captures {
                 let val = fg.builder.ins().load(
                     fg.classes
@@ -2235,6 +2411,10 @@ impl UnitCodegenContext<'_> {
     }
 
     pub(super) fn declare_class_methods(&mut self, c: &ClassDecl) -> Result<()> {
+        self.declare_class_methods_for(c, TypeId::local(&c.name))
+    }
+
+    fn declare_class_methods_for(&mut self, c: &ClassDecl, effect_owner: TypeId) -> Result<()> {
         *self.dispatch_cache.get_mut() = Default::default();
         // Constructors lower to an ordinary `init` method (self receiver, void
         // return) so they reuse the method machinery.
@@ -2246,10 +2426,6 @@ impl UnitCodegenContext<'_> {
             let mangled = self.class_method_symbol(&c.name, &m.name);
             let id = FunctionId::method(TypeId::from_source_name(&c.name), &m.name);
             self.func_ids.scope().declare(&mangled, id);
-            if m.is_async() {
-                self.async_methods
-                    .insert(self.func_ids.scope().lookup_id(&mangled));
-            }
             self.claim_symbol(&mangled, format!("method `{}::{}`", c.name, m.name), m.span)?;
             let mut sig = self.output.module.make_signature();
             let ptr_ty = reference_type(self.output.module.target_config());
@@ -2270,8 +2446,46 @@ impl UnitCodegenContext<'_> {
                 .module
                 .declare_function(&mangled, Linkage::Local, &sig)?;
             self.func_ids.insert(mangled.clone(), id);
-            if m.is_async() {
-                self.declare_task_body(id, &m.return_type.clone().into())?;
+            let identity = self.func_ids.scope().lookup_id(&mangled);
+            let cooperative = self.effect_queries.as_ref().is_none_or(|(effects, unit)| {
+                effects
+                    .effect_capabilities(*unit, FunctionId::method(effect_owner, &m.name))
+                    .is_none_or(|facts| {
+                        facts
+                            .runtime
+                            .intersects(willow_abi::RuntimeEffects::MAY_SUSPEND)
+                    })
+            });
+            if cooperative {
+                self.cooperative_leaves.insert(identity);
+                self.async_methods.insert(identity);
+            }
+            let mut frame_signature = sig.clone();
+            frame_signature.returns = vec![AbiParam::new(ptr_ty)];
+            for role in ["init", "spawn"] {
+                let symbol = format!("{mangled}${role}");
+                let entry = if cooperative && role == "init" {
+                    self.output.module.declare_function(
+                        &symbol,
+                        Linkage::Local,
+                        &frame_signature,
+                    )?
+                } else {
+                    self.output
+                        .module
+                        .declare_optional_function(&symbol, &frame_signature)?
+                };
+                self.func_ids.insert(symbol, entry);
+            }
+            if cooperative {
+                frame_signature.params.push(AbiParam::new(ptr_ty));
+                let symbol = format!("{mangled}$init_nested");
+                let entry = self.output.module.declare_function(
+                    &symbol,
+                    Linkage::Local,
+                    &frame_signature,
+                )?;
+                self.func_ids.insert(symbol, entry);
             }
             self.method_functions
                 .entry(TypeId::from_source_name(&c.name))
@@ -2301,6 +2515,7 @@ impl UnitCodegenContext<'_> {
         class_key: &str,
         c: &ClassDecl,
         owner: InitUnitId,
+        effect_owner: TypeId,
     ) -> Result<()> {
         for field in &c.fields {
             if !field.is_static() {
@@ -2379,7 +2594,13 @@ impl UnitCodegenContext<'_> {
             );
             self.func_ids.scope().declare(&initializer_name, identity);
             self.func_ids.scope().declare(&symbol, identity);
-            self.declare_function_symbol(&initializer_name, &symbol, &initializer, false)?;
+            self.declare_function_symbol(
+                &initializer_name,
+                &symbol,
+                &initializer,
+                FunctionId::method(effect_owner, format!("$static_init.{}", field.name)),
+                false,
+            )?;
             self.output
                 .unit_static_inits
                 .entry(owner)
@@ -2558,7 +2779,13 @@ impl UnitCodegenContext<'_> {
         // list, exactly where the method ABI passes it. So the receiver and
         // parameter bindings below are what the walker's body reads.
         let lir_name = FunctionId::method(TypeId::from_source_name(class_name), &m.name);
-        let lir_fn = self.take_lir_body(body, lir_name)?;
+        let mut lir_fn = self.take_lir_body(body, lir_name)?;
+        let cooperative = self
+            .cooperative_leaves
+            .contains(&self.func_ids.scope().lookup_id(&mangled));
+        if cooperative {
+            self.prepare_suspension_lir(&mut lir_fn);
+        }
         let ctx = lir_type_ctx!(
             self,
             &crate::semantic::ids::SemanticType::from(&m.return_type)
@@ -2566,27 +2793,11 @@ impl UnitCodegenContext<'_> {
         if let Some(reason) = super::lir_gen::lir_rejection_reason(&lir_fn, &ctx) {
             anyhow::bail!("method `{lir_name}` has invalid lowered IR: {reason}");
         }
-        // An async method is a synchronous body (`{symbol}$body`) plus a task
-        // entry under the method's own symbol; see `compile_task_entry`.
-        let ctor_fid = self.func_ids[&mangled];
-        let task = m.is_async().then(|| {
-            if *crate::diagnostic_settings::LIR_LOG {
-                let display = crate::diagnostics::diagnostic::source_names(
-                    lir_name.to_string(),
-                    &Default::default(),
-                );
-                eprintln!("[lir] compiling async `{display}` from lowered IR");
-            }
-            (self.task_body_id(ctor_fid), task_entry_stub(&lir_fn))
-        });
-        let sync_method;
-        let m = if m.is_async() {
-            sync_method = sync_method_decl(m);
-            &sync_method
-        } else {
-            m
-        };
-        let func_id = task.as_ref().map_or(ctor_fid, |(body, _)| *body);
+        if cooperative {
+            return self.compile_cooperative_method(class_name, &mangled, m, lir_fn);
+        }
+        let stub = super::async_codegen::task_entry_stub(&lir_fn);
+        let func_id = self.func_ids[&mangled];
 
         let mut sig = self.output.module.make_signature();
         let ptr_ty = reference_type(self.output.module.target_config());
@@ -2710,19 +2921,18 @@ impl UnitCodegenContext<'_> {
         builder.finalize(self.output.module.target_config());
         super::block_layout::sink_cold_regions(&mut ctx.func);
         self.define_with_diagnostics(func_id, &mut ctx)?;
-        if let Some((body, stub)) = task {
-            let display_name = self.runtime_name(&QualifiedName::join(class_name, &m.name));
-            self.compile_task_entry(super::async_codegen::TaskEntry {
-                ctor: ctor_fid,
-                body,
-                params: &m.params,
-                returns: &m.return_type.clone().into(),
-                stub: &stub,
-                method: Some((class_name, m.is_static())),
-                span: m.span,
-                display_name: &display_name,
-            })?;
-        }
+        let init = self.func_ids[format!("{mangled}$init").as_str()];
+        self.compile_task_entry(super::async_codegen::TaskEntry {
+            ctor: init,
+            body: func_id,
+            params: &m.params,
+            returns: &m.return_type.clone().into(),
+            stub: &stub,
+            method: Some((class_name, m.is_static())),
+            span: m.span,
+            display_name: &QualifiedName::join(class_name, &m.name),
+        })?;
+        self.compile_frame_spawn_wrapper(&mangled, init)?;
         Ok(())
     }
 }

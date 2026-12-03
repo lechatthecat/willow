@@ -74,7 +74,6 @@ impl TypeChecker {
         loop {
             expr = match expr {
                 Expr::TryPropagate(inner, ..) => inner,
-                Expr::Await(awaited) => &awaited.expr,
                 _ => break,
             };
         }
@@ -311,15 +310,17 @@ impl TypeChecker {
         for arg in args.iter().skip(params.len()) {
             self.check_expr(&arg.expr);
         }
-        let direct = self.is_direct_await(id, info.is_async);
-        self.check_async_call_captures(params, args, info.is_async, direct);
-        self.note_async_call(id, info.is_async);
+        self.check_spawn_captures(id, params, args);
         if info.foreign {
-            self.check_foreign_call(span, info.is_async);
+            self.check_foreign_call(id, span);
         }
         let target = FunctionId::free_from_source_name(&name);
         self.analysis_calls.insert(id, Some(target));
-        self.record_lock_effect_call(target, span);
+        self.record_spawnable_lock_effect_call(
+            target,
+            span,
+            self.local.spawned_calls.contains(&id),
+        );
         function_call_return_type(&info)
     }
 }

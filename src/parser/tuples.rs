@@ -229,9 +229,9 @@ mod tests {
             "let (x,) = (1,); let (y,) = (x,);",
             "let (x,): (i64,) = (1,);",
         ] {
-            for function in ["fn", "async fn"] {
+            for wait in ["", "yield();"] {
                 let source = format!(
-                    "{function} value() -> i64 {{ {prefix} defer match recover() {{ Some(_) => {{}}, None => {{}} }} panic(\"boom\"); }} fn main() {{}}"
+                    "fn value() -> i64 {{ {wait} {prefix} defer match recover() {{ Some(_) => {{}}, None => {{}} }} panic(\"boom\"); }} fn main() {{}}"
                 );
                 let diagnostics = errors(&source);
                 assert!(
@@ -242,7 +242,7 @@ mod tests {
                     "{source}: {diagnostics:?}"
                 );
                 let source = format!(
-                    "{function} value() -> i64 {{ if true {{ {prefix} defer match recover() {{ Some(_) => {{}}, None => {{}} }} panic(\"boom\"); }} return 9; }} fn main() {{}}"
+                    "fn value() -> i64 {{ {wait} if true {{ {prefix} defer match recover() {{ Some(_) => {{}}, None => {{}} }} panic(\"boom\"); }} return 9; }} fn main() {{}}"
                 );
                 assert!(
                     errors(&source).is_empty(),

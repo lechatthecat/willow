@@ -2,12 +2,12 @@
 import std::collections::Array;
 interface Value extends Send { fn get() -> i64; }
 class Box implements Value { pub n: i64; pub fn get() -> i64 { return self.n; } }
-async fn main() {
+fn main() {
     let xs: Array<i64> = [];
     let floats: Array<f64> = [];
     let flags: Array<bool> = [];
     let refs: Array<Value> = [];
-    await sleep(1);
+    sleep(1);
     let mut i = 0;
     while i < 129 {
         xs.push(i);

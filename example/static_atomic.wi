@@ -2,13 +2,13 @@
 class Counter {
     pub static value: AtomicI64 = AtomicI64::new(0);
 }
-async fn bump() {
+fn bump() {
     Counter::value.add(1);
 }
-async fn main() {
+fn main() {
     let a = spawn bump();
     let b = spawn bump();
-    await a;
-    await b;
+    a.join();
+    b.join();
     println(Counter::value.load()); // 2
 }

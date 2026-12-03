@@ -573,28 +573,7 @@ fn main() {{ println(chain(Signal::Step(1))); }}
 fn lir_bodies_16_arm_bodies_in_a_poll_function() {
     assert_bodies(
         &format!(
-            "{SIGNAL}
-async fn describe(signal: Signal) -> String {{
-    await yield();
-    let mut out = \"\";
-    match signal {{
-        Step(n) => {{
-            let doubled = n + n;
-            out = \"async step \" + doubled.to_string();
-        }},
-        Halt => {{ out = \"async halt\"; }},
-        Label(name) => {{ out = \"async \" + name; }},
-    }}
-    await yield();
-    return out;
-}}
-async fn main() {{
-    let a = await describe(Signal::Step(6));
-    println(a);
-    let b = await describe(Signal::Halt);
-    println(b);
-}}
-"
+            "{SIGNAL}\nfn describe(signal: Signal) -> String {{\n    yield();\n    let mut out = \"\";\n    match signal {{\n        Step(n) => {{\n            let doubled = n + n;\n            out = \"async step \" + doubled.to_string();\n        }},\n        Halt => {{ out = \"async halt\"; }},\n        Label(name) => {{ out = \"async \" + name; }},\n    }}\n    yield();\n    return out;\n}}\nfn main() {{\n    let a = describe(Signal::Step(6));\n    println(a);\n    let b = describe(Signal::Halt);\n    println(b);\n}}\n"
         ),
         "async step 12\nasync halt\n",
         &["describe", "main"],
@@ -671,27 +650,7 @@ fn main() { println(serve()); }
 #[test]
 fn lir_bodies_19_let_in_a_select_case_admitted() {
     assert_bodies(
-        "fn drain(ch: Channel<i64>) -> String {
-    let mut label = \"empty\";
-    select {
-        let v = ch.recv() => {
-            let tag = \"got \" + v.to_string();
-            label = tag;
-        }
-        default => {
-            let idle = \"nothing \" + \"queued\";
-            label = idle;
-        }
-    }
-    return label;
-}
-async fn main() {
-    let ch = Channel<i64>::new();
-    println(drain(ch));
-    ch.send(21);
-    println(drain(ch));
-}
-",
+        "fn drain(ch: Channel<i64>) -> String {\n    let mut label = \"empty\";\n    select {\n        let v = ch.recv() => {\n            let tag = \"got \" + v.to_string();\n            label = tag;\n        }\n        default => {\n            let idle = \"nothing \" + \"queued\";\n            label = idle;\n        }\n    }\n    return label;\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    println(drain(ch));\n    ch.send(21);\n    println(drain(ch));\n}\n",
         "nothing queued\ngot 21\n",
         &["drain", "main"],
     );
@@ -703,21 +662,7 @@ async fn main() {
 #[test]
 fn lir_bodies_20_select_case_assigns_outward() {
     assert_bodies(
-        "fn drain(ch: Channel<i64>) -> i64 {
-    let mut seen = 0;
-    select {
-        let v = ch.recv() => { seen = v * 2; }
-        default => { seen = 0 - 1; }
-    }
-    return seen;
-}
-async fn main() {
-    let ch = Channel<i64>::new();
-    println(drain(ch).to_string());
-    ch.send(21);
-    println(drain(ch).to_string());
-}
-",
+        "fn drain(ch: Channel<i64>) -> i64 {\n    let mut seen = 0;\n    select {\n        let v = ch.recv() => { seen = v * 2; }\n        default => { seen = 0 - 1; }\n    }\n    return seen;\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    println(drain(ch).to_string());\n    ch.send(21);\n    println(drain(ch).to_string());\n}\n",
         "-1\n42\n",
         &["drain", "main"],
     );

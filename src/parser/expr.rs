@@ -5,6 +5,13 @@ use crate::diagnostics::{Diagnostic, ErrorCode, FixSuggestion, Label, Severity, 
 use crate::lexer::token::TokenKind;
 use crate::semantic::intrinsics::MethodName;
 
+#[derive(Clone, Copy)]
+enum TaskPrefix {
+    Spawn,
+    Await,
+    Async,
+}
+
 #[willow_continuations::parser]
 impl Parser {
     pub(super) fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
@@ -454,15 +461,15 @@ impl Parser {
 
     /// `**`, right-associative.
     ///
-    /// The left operand is [`Self::parse_await`], not `parse_unary`: prefix
-    /// `await` binds tighter than `**`, so `await task ** 2` is
-    /// `(await task) ** 2` and a task never reaches the exponent operator. The
+    /// The left operand is [`Self::parse_spawn`], not `parse_unary`: prefix
+    /// `spawn` binds tighter than `**`, so task creation is parsed before
+    /// the exponent operator; task arithmetic is then rejected by typing. The
     /// right operand is `parse_unary`, which both gives right associativity
     /// (`2 ** 3 ** 2` == `2 ** (3 ** 2)`) and lets the exponent carry a sign
     /// (`2.0 ** -3.0`).
     pub(super) fn parse_pow(&mut self) -> Result<Expr, Diagnostic> {
         let mut operands = Vec::new();
-        let mut lhs = self.parse_await()?;
+        let mut lhs = self.parse_spawn()?;
         while self.check(TokenKind::StarStar) {
             let span = self.current_span();
             self.advance();
@@ -476,7 +483,7 @@ impl Parser {
                 self.advance();
             }
             operands.push((lhs, span, prefix, prefix_span));
-            lhs = self.parse_await()?;
+            lhs = self.parse_spawn()?;
         }
         while let Some((base, span, prefix, prefix_span)) = operands.pop() {
             if let Some(op) = prefix {
@@ -498,41 +505,142 @@ impl Parser {
         Ok(lhs)
     }
 
-    /// Prefix `await` and `spawn`, which bind tighter than `**` and looser
-    /// than postfix. `spawn` marks the call it prefixes as a task start; it
-    /// accepts only a call, so `spawn x` or `spawn await t` is reported here
-    /// and parsing continues with the operand.
-    pub(super) fn parse_await(&mut self) -> Result<Expr, Diagnostic> {
+    /// Prefix `spawn`, which binds tighter than `**` and looser than
+    /// postfix. `spawn` starts the call it prefixes as a task and accepts only
+    /// a call, so `spawn x` is reported here and parsing continues with the
+    /// operand. The removed `await` and call-site `async` prefixes get their
+    /// migration diagnostics here too; the operand is kept unchanged.
+    pub(super) fn parse_spawn(&mut self) -> Result<Expr, Diagnostic> {
         let mut prefixes = Vec::new();
         loop {
-            let spawn = if self.check(TokenKind::Await) {
-                false
-            } else if self.check(TokenKind::Spawn) {
-                true
-            } else {
-                break;
+            let prefix = match self.peek_kind() {
+                TokenKind::Spawn => TaskPrefix::Spawn,
+                TokenKind::Await => TaskPrefix::Await,
+                TokenKind::Async => TaskPrefix::Async,
+                _ => break,
             };
-            prefixes.push((spawn, self.current_span()));
+            let keyword = self.current_span();
             self.advance();
+            prefixes.push((prefix, keyword, self.current_span()));
         }
         let mut expr = self.parse_postfix()?;
-        for (spawn, span) in prefixes.into_iter().rev() {
-            if spawn {
-                self.mark_spawn(&mut expr, span);
-                continue;
+        let operand_end = self.previous_span();
+        for (prefix, span, next) in prefixes.into_iter().rev() {
+            match prefix {
+                TaskPrefix::Spawn => self.mark_spawn(&mut expr, span),
+                TaskPrefix::Await => self.removed_await(&expr, span, next, operand_end),
+                TaskPrefix::Async => self.removed_call_async(&expr, span),
             }
-            expr = Expr::Await(Box::new(AwaitExpr {
-                expr,
-                span,
-                id: ExprId::fresh(),
-            }));
         }
         Ok(expr)
+    }
+
+    /// `await` was removed: a call already runs to completion in the current
+    /// task, and a started task is waited for with `.join()`.
+    fn removed_await(&mut self, operand: &Expr, keyword: Span, next: Span, operand_end: Span) {
+        let remove_keyword = Span {
+            end: next.start,
+            ..keyword
+        };
+        let after_operand = Span {
+            start: operand_end.end,
+            ..operand_end
+        };
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            ErrorCode::E0817,
+            "`await` has been removed",
+        )
+        .with_label(Label::primary(keyword, "removed keyword"));
+        let call_spawn = match operand {
+            Expr::Call(call) => Some(call.spawn),
+            Expr::MethodCall(call) => Some(call.spawn),
+            Expr::StaticCall(call) if !call.is_bare_member() => Some(call.spawn),
+            _ => None,
+        };
+        diagnostic = match (operand, call_spawn) {
+            (Expr::MethodCall(call), Some(None))
+                if call.method.kind() == MethodName::Result && call.args.is_empty() =>
+            {
+                diagnostic
+                    .with_help("wait for a task's result or cancellation with `t.join_result()`")
+                    .with_fix(FixSuggestion::new(
+                        remove_keyword,
+                        "",
+                        "remove `await`",
+                    ))
+                    .with_fix(FixSuggestion::new(
+                        call.span,
+                        "join_result",
+                        "use `join_result()`",
+                    ))
+            }
+            (_, Some(Some(_))) => diagnostic
+                .with_help("wait for a spawned task with `.join()`: `(spawn f(args)).join()`, or call `f(args)` directly")
+                .with_fix(FixSuggestion::new(
+                    remove_keyword,
+                    "(",
+                    "parenthesize the spawn",
+                ))
+                .with_fix(FixSuggestion::insertion(
+                    after_operand,
+                    ").join()",
+                    "wait for the task with `.join()`",
+                )),
+            (_, Some(None)) => diagnostic
+                .with_note("an ordinary call runs in the current task and returns its result; it may wait without a keyword")
+                .with_help("if the call returns a `Task<T>`, wait for the task with `.join()`")
+                .with_fix(FixSuggestion::new(
+                    remove_keyword,
+                    "",
+                    "remove `await`",
+                )),
+            (_, None) => diagnostic
+                .with_help("wait for a started `Task<T>` with `.join()`, or for all of several tasks with `join(a, b)`")
+                .with_fix(FixSuggestion::new(
+                    remove_keyword,
+                    "",
+                    "remove `await`",
+                ))
+                .with_fix(FixSuggestion::insertion(
+                    after_operand,
+                    ".join()",
+                    "wait for the task with `.join()`",
+                )),
+        };
+        self.recovered_errors.push(diagnostic);
+    }
+
+    /// Call-site `async f()` is not Willow syntax: a call runs in the current
+    /// task, and `spawn f()` starts a new one.
+    fn removed_call_async(&mut self, operand: &Expr, keyword: Span) {
+        self.recovered_errors.push(
+            Diagnostic::new(
+                Severity::Error,
+                ErrorCode::E0816,
+                "`async` has been removed",
+            )
+            .with_label(Label::primary(keyword, "removed keyword"))
+            .with_label(Label::secondary(operand.span(), "this expression"))
+            .with_help(
+                "call `f(args)` to run it in the current task, or write `spawn f(args)` to start a task",
+            ),
+        );
     }
 
     /// Attach a `spawn` keyword to the call it prefixes.
     fn mark_spawn(&mut self, expr: &mut Expr, keyword: Span) {
         let slot = match expr {
+            Expr::Match(capture)
+                if capture.arms.len() == 1
+                    && matches!(&capture.arms[0].pattern, Pattern::Binding { name, .. } if name == "$field_callable") =>
+            {
+                if let MatchBody::Expr(body) = &mut capture.arms[0].body {
+                    self.mark_spawn(body, keyword);
+                    return;
+                }
+                unreachable!("computed callable binding has an expression body")
+            }
             Expr::Call(call) => &mut call.spawn,
             Expr::MethodCall(call) => &mut call.spawn,
             Expr::StaticCall(call) if !call.is_bare_member() => &mut call.spawn,
@@ -541,12 +649,14 @@ impl Parser {
                 self.recovered_errors.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0815,
-                        "`spawn` must be followed by a call of an async function",
+                        ErrorCode::E0818,
+                        "`spawn` must be followed by a call",
                     )
-                    .with_label(Label::primary(keyword, "`spawn` needs an async call"))
+                    .with_label(Label::primary(keyword, "`spawn` needs a call"))
                     .with_label(Label::secondary(operand, "this is not a call"))
-                    .with_help("write `spawn f(args)` where `f` is an `async fn`"),
+                    .with_help(
+                        "write `spawn f(args)`, `spawn obj.method(args)` or `spawn value(args)`",
+                    ),
                 );
                 return;
             }
@@ -555,7 +665,7 @@ impl Parser {
             self.recovered_errors.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0815,
+                    ErrorCode::E0818,
                     "this call is already started with `spawn`",
                 )
                 .with_label(Label::primary(keyword, "repeated `spawn`"))
@@ -612,7 +722,15 @@ impl Parser {
                 self.expect(TokenKind::RBracket)?;
                 lhs = Expr::Index(Box::new(lhs), Box::new(index), span, ExprId::fresh());
             } else if matches!(self.peek_kind(), TokenKind::LParen)
-                && matches!(lhs, Expr::Var(..) | Expr::FieldAccess(..))
+                && matches!(
+                    lhs,
+                    Expr::Var(..)
+                        | Expr::FieldAccess(..)
+                        | Expr::Ternary(..)
+                        | Expr::Index(..)
+                        | Expr::Lambda(..)
+                        | Expr::Match(..)
+                )
             {
                 // A field reaching this branch was separated from its arguments
                 // by parentheses; direct `.method(args)` is handled above.
@@ -622,12 +740,12 @@ impl Parser {
                     Expr::Var(callee, span, _) => Expr::Call(Box::new(CallExpr {
                         spawn: None,
                         type_args: vec![],
-                        callee: self.join_callee(std::mem::take(callee), args.len()),
+                        callee: self.call_callee(std::mem::take(callee), args.len()),
                         args,
                         span: *span,
                         id: ExprId::fresh(),
                     })),
-                    Expr::FieldAccess(..) => {
+                    _ => {
                         // Reuse the existing scoped binding/call lowering. The
                         // receiver is moved once, and `$` cannot occur in a
                         // source identifier, so arguments cannot capture this
@@ -659,7 +777,6 @@ impl Parser {
                             source: MatchSource::Match,
                         }))
                     }
-                    _ => unreachable!(),
                 };
             } else if matches!(self.peek_kind(), TokenKind::LParen)
                 && matches!(
@@ -893,7 +1010,7 @@ impl Parser {
                     Ok(Expr::Call(Box::new(CallExpr {
                         spawn: None,
                         type_args: Vec::new(),
-                        callee: self.join_callee(name, args.len()),
+                        callee: self.call_callee(name, args.len()),
                         args,
                         span,
                         id: ExprId::fresh(),
@@ -1231,7 +1348,9 @@ impl Parser {
                             closed_aware: m.method.kind() == MethodName::RecvOpt,
                         }
                     }
-                    Expr::Await(a) => Self::select_await_case(binding, a.expr.take()),
+                    Expr::MethodCall(m) if Self::is_select_join(m) => {
+                        Self::select_join_case(binding, m)
+                    }
                     other => return Err(self.select_let_case_error(other)),
                 }
             } else if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "default") {
@@ -1250,7 +1369,9 @@ impl Parser {
                             closed_aware: m.method.kind() == MethodName::RecvOpt,
                         }
                     }
-                    Expr::Await(a) => Self::select_await_case("_".to_string(), a.expr.take()),
+                    Expr::MethodCall(m) if Self::is_select_join(m) => {
+                        Self::select_join_case("_".to_string(), m)
+                    }
                     // The select case forms drop the `CallArgMode`, so a
                     // reference argument would be silently downgraded to a value
                     // one — rejected here with the same code a plain
@@ -1271,7 +1392,9 @@ impl Parser {
                             value: arg.expr,
                         }
                     }
-                    Expr::Call(c) if c.callee == "sleep" && c.args.len() == 1 => {
+                    Expr::Call(c)
+                        if c.spawn.is_none() && c.callee == "sleep" && c.args.len() == 1 =>
+                    {
                         let arg = c.args.remove(0);
                         if let CallArgMode::Reference { ampersand_span } = arg.mode {
                             return Err(self.err_at(
@@ -1320,62 +1443,43 @@ impl Parser {
         }))
     }
 
-    /// Build the task-completion case behind `await <expr>` inside a `select`. Keep the
-    /// expression intact: cancellation-awareness is a
-    /// property of its checked type, not of whether the parser happens to see
-    /// an inline method named `result`.
-    fn select_await_case(binding: String, awaited: Expr) -> SelectCaseKind {
+    /// `t.join()` / `t.join_result()` written as a select case. The parser
+    /// only records the shape; the checker requires `t` to be a task, so a
+    /// user method named `join` is never mistaken for a task wait.
+    fn is_select_join(call: &MethodCallExpr) -> bool {
+        call.args.is_empty()
+            && call.spawn.is_none()
+            && matches!(
+                call.method.kind(),
+                MethodName::Join | MethodName::JoinResult
+            )
+    }
+
+    /// Build the task-completion case behind `t.join()` / `t.join_result()`
+    /// in a `select`: the case waits for the task and binds its result only
+    /// when it wins; it is not an eager call.
+    fn select_join_case(binding: String, call: &mut MethodCallExpr) -> SelectCaseKind {
         SelectCaseKind::Join {
             binding,
-            task: awaited,
+            cancel_aware: call.method.kind() == MethodName::JoinResult,
+            task: call.object.take(),
         }
     }
 
-    /// Error for a `select` `let` case that binds something unsupported. A
-    /// Removed Task completion methods get dedicated migration diagnostics.
-    fn select_let_case_error(&self, bound: &Expr) -> Diagnostic {
-        if let Some(d) = self.select_removed_wait_error(bound) {
-            return d;
-        }
+    /// Error for a `select` `let` case that binds something unsupported.
+    fn select_let_case_error(&self, _bound: &Expr) -> Diagnostic {
         self.err(
             ErrorCode::E0103,
-            "select `let` case must bind a `ch.recv()`, a `ch.recv_opt()` or an `await` (`let v = await t`, `let r = await t.result()`)",
+            "select `let` case must bind a `ch.recv()`, a `ch.recv_opt()`, a `t.join()` or a `t.join_result()`",
         )
     }
 
     /// Error for a `select` case that is not a recognised wait condition.
-    fn select_case_error(&self, case: &Expr) -> Diagnostic {
-        if let Some(d) = self.select_removed_wait_error(case) {
-            return d;
-        }
+    fn select_case_error(&self, _case: &Expr) -> Diagnostic {
         self.err(
             ErrorCode::E0103,
-            "select case must be `let v = ch.recv()`, `let v = ch.recv_opt()`, `ch.recv()`, `ch.send(x)`, `let v = await t`, `let r = await t.result()`, `sleep(ms)`, or `default`",
+            "select case must be `let v = ch.recv()`, `let v = ch.recv_opt()`, `ch.recv()`, `ch.send(x)`, `let v = t.join()`, `let r = t.join_result()`, `sleep(ms)`, or `default`",
         )
-    }
-
-    /// The two removed Task-waiting shapes, reported with their own migration
-    /// text.
-    fn select_removed_wait_error(&self, expr: &Expr) -> Option<Diagnostic> {
-        let Expr::MethodCall(m) = expr else {
-            return None;
-        };
-        if !m.args.is_empty() {
-            return None;
-        }
-        match m.method.kind() {
-            MethodName::Join => Some(
-                self.err(
-                    ErrorCode::E0812,
-                    "`join()` has been removed: a select task case is now `let v = await t => { ... }`",
-                ),
-            ),
-            MethodName::TryJoin => Some(self.err(
-                ErrorCode::E0813,
-                "`try_join()` has been removed: use `let v = await t` or `let r = await t.result()`",
-            )),
-            _ => None,
-        }
     }
 
     pub(super) fn parse_lambda(&mut self) -> Result<Expr, Diagnostic> {
@@ -1568,5 +1672,16 @@ impl Parser {
             id: ExprId::fresh(),
             source: MatchSource::Match,
         })))
+    }
+}
+
+impl super::Parser {
+    // Reserve only the aggregate shape. Binding and builtin identity are
+    // resolved by the checker, independently at every call site.
+    fn call_callee(&mut self, callee: String, arity: usize) -> String {
+        if callee == "join" && arity > 1 {
+            self.tuple_arities.insert(arity);
+        }
+        callee
     }
 }

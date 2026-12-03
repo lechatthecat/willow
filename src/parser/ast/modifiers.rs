@@ -4,7 +4,6 @@ bitflags::bitflags! {
     pub struct Modifiers: u8 {
         const PUBLIC = 1;
         const PROTECTED = 1 << 1;
-        const ASYNC = 1 << 2;
         const OPEN = 1 << 3;
         const OVERRIDE = 1 << 4;
         /// A class-level method or property, without an instance receiver.

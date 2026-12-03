@@ -66,8 +66,8 @@ fn require(value: Option<i64>) -> i64 {
     return result;
 }
 
-async fn produce(channel: Channel<i64>) -> i64 {
-    await sleep(1);
+fn produce(channel: Channel<i64>) -> i64 {
+    sleep(1);
     channel.send(99);
     return 0;
 }

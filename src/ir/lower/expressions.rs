@@ -3,7 +3,6 @@ use super::*;
 
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -65,13 +64,31 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
             Expr::StaticCall(c) => &c.args,
             _ => unreachable!(),
         };
-        return lower_print_expr(
+        let spawned = expr.spawn_keyword().is_some();
+        let call = lower_print_expr(
             &args[0].expr,
             target.name().as_ref() == "println",
             expr.span(),
-            checked_type,
+            if spawned {
+                Some(Type::Void)
+            } else {
+                checked_type.clone()
+            },
             ctx,
-        );
+        )?;
+        return if spawned {
+            Ok(HirExpr {
+                kind: HirExprKind::Spawn {
+                    call: Box::new(spawned_builtin_thunk(call, expr.id(), ctx)),
+                },
+                ty: ctx
+                    .normalize(checked_type.as_ref().expect("checked output task type"))
+                    .into(),
+                span: expr.span(),
+            })
+        } else {
+            Ok(call)
+        };
     }
     // The public standalone lowering API has no checker facts. Respect its
     // lexical/function scopes before recognizing prelude output.
@@ -108,7 +125,6 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
 
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -135,6 +151,27 @@ fn lower_expr_inner(
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
+    if let Some(spawn) = expr.spawn_keyword() {
+        // `spawn call` is typed `Task<T>`; the started call itself is `T`.
+        let call_type = checked_type
+            .as_ref()
+            .and_then(|ty| builtin_types::unary_arg(ty, B::Task).cloned());
+        let call = match expr {
+            Expr::Call(c) => lower_call_expr(c, call_type, ctx)?,
+            Expr::MethodCall(m) => lower_method_call_expr(m, call_type, ctx)?,
+            Expr::StaticCall(s) => lower_static_call_expr(s, call_type, ctx)?,
+            _ => unreachable!("only calls carry a spawn keyword"),
+        };
+        let call = spawned_builtin_thunk(call, expr.id(), ctx);
+        let ty = ctx.result_type(checked_type, || B::Task.apply(vec![call.ty.to_source()]));
+        return Ok(HirExpr {
+            kind: HirExprKind::Spawn {
+                call: Box::new(call),
+            },
+            ty,
+            span: spawn.to(expr.span()),
+        });
+    }
     match expr {
         Expr::Integer(n, span, _) => Ok(lit(
             HirExprKind::Int(*n as i64),
@@ -184,12 +221,121 @@ fn lower_expr_inner(
         Expr::StaticCall(s) => lower_static_call_expr(s, checked_type, ctx),
         Expr::Range(r) => lower_range_expr(r, checked_type, ctx),
         Expr::Select(select) => lower_select_expr(select, checked_type, ctx),
-        Expr::Await(a) => lower_await_expr(a, checked_type, ctx),
         Expr::TryPropagate(inner, span, _) => {
             lower_try_propagate_expr(inner, *span, checked_type, ctx)
         }
         Expr::Lambda(l) => lower_lambda_expr(l, checked_type, ctx),
         Expr::Match(m) => lower_match(m, checked_type, ctx),
+    }
+}
+
+/// Builtins have no user-function task entry. Lift just their operation into
+/// a capture-free callable, passing already evaluated receiver/arguments as
+/// explicit parameters. This keeps evaluation and errors in the parent and
+/// sends only the checked operation across the publication boundary.
+fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirExpr {
+    let join =
+        ctx.tables.builtin_calls.and_then(|calls| calls.get(&id)) == Some(&Intrinsic::TaskJoin);
+    let builtin = match &call.kind {
+        HirExprKind::MethodCall {
+            builtin: Some(_), ..
+        } => true,
+        HirExprKind::Call {
+            callee,
+            binding: HirCallBinding::Function,
+            ..
+        } => ctx
+            .tables
+            .symbols
+            .and_then(|symbols| symbols.functions.get(callee))
+            .is_some_and(|info| {
+                info.declaration_span == Span::dummy() && info.module_path.is_none()
+            }),
+        HirExprKind::Match { .. } => join,
+        HirExprKind::Print { .. } => true,
+        HirExprKind::StaticCall { class, method, .. } => {
+            builtin_types::resolve(&crate::semantic::ids::SemanticType::Named(*class)).is_some()
+                || ctx
+                    .enums
+                    .map
+                    .get(&class.to_string())
+                    .is_some_and(|info| info.variants.contains_key(method))
+        }
+        _ => false,
+    };
+    if !builtin {
+        return call;
+    }
+    let span = call.span;
+    let result = call.ty.clone();
+    let mut params = Vec::new();
+    let mut args = Vec::new();
+    let mut parameterize = |value: &mut HirExpr| {
+        let name = format!("$spawn_{id}_{}", params.len());
+        let ty = value.ty.clone();
+        let replacement = HirExpr {
+            kind: HirExprKind::Var(name.clone()),
+            ty: ty.clone(),
+            span: value.span,
+        };
+        args.push(std::mem::replace(value, replacement));
+        params.push(HirParam {
+            name,
+            ty,
+            by_reference: false,
+            span,
+        });
+    };
+    match &mut call.kind {
+        HirExprKind::Call { args, .. } | HirExprKind::StaticCall { args, .. } => {
+            args.iter_mut().for_each(&mut parameterize)
+        }
+        HirExprKind::Print { value, .. } => parameterize(value),
+        HirExprKind::MethodCall { object, args, .. } => {
+            parameterize(object);
+            args.iter_mut().for_each(&mut parameterize);
+        }
+        HirExprKind::Match { arms, .. } if join => {
+            // Free join lowering first binds every operand, then performs the
+            // joins. Move those initializer evaluations into the parent call;
+            // the thunk retains only its local bindings and join operations.
+            for statement in &mut arms[0].body {
+                if let HirStmt::Let { value, .. } = statement {
+                    parameterize(value);
+                }
+            }
+        }
+        _ => unreachable!("classified builtin spawn"),
+    }
+    let callable = Type::Fn(
+        params.iter().map(|param| param.ty.to_source()).collect(),
+        Box::new(result.to_source()),
+    );
+    let body = if result == crate::semantic::ids::SemanticType::Void {
+        vec![HirStmt::Expr(call), HirStmt::Return { value: None, span }]
+    } else {
+        vec![HirStmt::Return {
+            value: Some(call),
+            span,
+        }]
+    };
+    HirExpr {
+        kind: HirExprKind::Invoke {
+            name: format!("$spawn_builtin@{id}").as_str().into(),
+            callee: Box::new(HirExpr {
+                kind: HirExprKind::Lambda {
+                    id,
+                    params,
+                    captures: Vec::new(),
+                    body,
+                },
+                ty: callable.into(),
+                span,
+            }),
+            args,
+        },
+        ty: result,
+        span,
     }
 }
 
@@ -308,7 +454,6 @@ fn lower_var_expr(
 /// on the heap, delegating other syntax to its context-sensitive lowering.
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -432,7 +577,6 @@ fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagn
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -459,6 +603,67 @@ fn lower_call_expr(
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
+    if ctx.tables.builtin_calls.and_then(|calls| calls.get(&c.id)) == Some(&Intrinsic::TaskJoin) {
+        let arguments = lower_value_args(&c.args, ctx)?;
+        let result = ctx.normalize(checked_type.as_ref().expect("checked join result"));
+        let mut body = Vec::with_capacity(arguments.len() + 1);
+        let mut joined = Vec::with_capacity(arguments.len());
+        ctx.push_scope();
+        for (index, task) in arguments.into_iter().enumerate() {
+            let output = builtin_types::unary_arg(&task.ty, B::Task)
+                .expect("checked join operand")
+                .clone();
+            let task_type = task.ty.clone();
+            let name = ctx.bind(format!("$join_{}_{}", c.id, index), task_type.to_source());
+            body.push(HirStmt::Let {
+                name: name.clone(),
+                mutable: false,
+                ty: task_type.clone(),
+                value: task,
+                span: c.span,
+            });
+            joined.push(HirExpr {
+                kind: HirExprKind::MethodCall {
+                    object: Box::new(lit(HirExprKind::Var(name), task_type.to_source(), c.span)),
+                    method: "join".into(),
+                    args: Vec::new(),
+                    builtin: Some(BuiltinMethod::Intrinsic(Intrinsic::TaskJoin)),
+                    super_class: None,
+                },
+                ty: output,
+                span: c.span,
+            });
+        }
+        ctx.pop_scope();
+        let value = if joined.len() == 1 {
+            joined.pop().unwrap()
+        } else {
+            HirExpr {
+                kind: HirExprKind::StaticCall {
+                    class: crate::parser::tuples::name(joined.len()).as_str().into(),
+                    method: crate::parser::tuples::VARIANT.into(),
+                    args: joined,
+                },
+                ty: result.clone().into(),
+                span: c.span,
+            }
+        };
+        body.push(HirStmt::Expr(value));
+        return Ok(lit(
+            HirExprKind::Match {
+                scrutinee: Box::new(lit(HirExprKind::Bool(true), Type::Bool, c.span)),
+                arms: vec![HirMatchArm {
+                    pattern: HirPattern::Wildcard,
+                    guard: Vec::new(),
+                    body,
+                    ty: result.clone().into(),
+                    span: c.span,
+                }],
+            },
+            result,
+            c.span,
+        ));
+    }
     if matches!(c.callee.as_str(), "forall" | "exists") {
         if c.args.len() != 3 || !c.type_args.is_empty() {
             return Err(unsupported(c.span, "malformed quantified expression"));
@@ -667,7 +872,6 @@ fn lower_call_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -710,7 +914,6 @@ fn lower_print_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -764,7 +967,6 @@ fn lower_array_literal_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -820,7 +1022,6 @@ fn lower_index_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -880,7 +1081,6 @@ fn lower_ternary_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -919,7 +1119,6 @@ fn lower_new_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -968,7 +1167,6 @@ fn lower_field_access_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -1121,7 +1319,6 @@ fn lower_method_call_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -1220,7 +1417,6 @@ fn lower_static_field_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -1328,7 +1524,6 @@ fn lower_static_call_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -1370,7 +1565,6 @@ fn lower_range_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -1441,19 +1635,24 @@ fn lower_select_expr(
             SelectCaseKind::Timeout { millis } => HirSelectCaseKind::Timeout {
                 millis: lower_expr(millis, ctx)?,
             },
-            SelectCaseKind::Join { binding, task } => {
+            SelectCaseKind::Join {
+                binding,
+                task,
+                cancel_aware,
+            } => {
                 let task = lower_expr(task, ctx)?;
-                // What awaiting the operand YIELDS: `T` for `Task<T>`,
-                // but `Result<T, Cancelled>` for `TaskResult<T>`. Taken
-                // from the type checker's own definition so the HIR
-                // binding cannot disagree with what the checker typed
-                // the case body against.
-                let binding_ty = await_output_type(&task.ty).ok_or_else(|| {
-                    internal(
-                        task.span,
-                        "select join operand has no checked await output type".to_string(),
-                    )
-                })?;
+                // `t.join()` binds `T`; `t.join_result()` binds
+                // `Result<T, Cancelled>`.
+                let result_ty = builtin_types::unary_arg(&task.ty, B::Task)
+                    .cloned()
+                    .ok_or_else(|| {
+                        internal(task.span, "select join operand is not a Task".to_string())
+                    })?;
+                let binding_ty = if *cancel_aware {
+                    B::Result.apply(vec![result_ty, B::Cancelled.apply(vec![])])
+                } else {
+                    result_ty
+                };
                 ctx.push_scope();
                 let binding = ctx.bind(binding.clone(), (binding_ty).to_source());
                 let enclosing_skipped = ctx.deferred_callees.skipped;
@@ -1464,7 +1663,11 @@ fn lower_select_expr(
                 ctx.deferred_callees.skipped = enclosing_skipped;
                 ctx.pop_scope();
                 cases.push(HirSelectCase {
-                    kind: HirSelectCaseKind::Join { binding, task },
+                    kind: HirSelectCaseKind::Join {
+                        binding,
+                        task,
+                        cancel_aware: *cancel_aware,
+                    },
                     body,
                     span: case.span,
                 });
@@ -1489,70 +1692,6 @@ fn lower_select_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
-    lower_block,
-    lower_call_expr,
-    lower_expr,
-    lower_expr_inner,
-    lower_field_access_expr,
-    lower_index_expr,
-    lower_lambda_expr,
-    lower_match,
-    lower_method_call_expr,
-    lower_new_expr,
-    lower_object_literal_expr,
-    lower_operator_tree,
-    lower_print_expr,
-    lower_range_expr,
-    lower_select_expr,
-    lower_static_call_expr,
-    lower_stmt,
-    lower_ternary_expr,
-    lower_try_propagate_expr,
-    lower_value_args
-)]
-fn lower_await_expr(
-    a: &AwaitExpr,
-    checked_type: Option<Type>,
-    ctx: &mut LowerCtx,
-) -> Result<HirExpr, Diagnostic> {
-    // A call the program did not start with `spawn` runs inside this task.
-    let direct = match &a.expr {
-        Expr::Call(call) => call.spawn.is_none(),
-        Expr::MethodCall(call) => call.spawn.is_none(),
-        Expr::StaticCall(call) => call.spawn.is_none(),
-        _ => false,
-    };
-    let inner = lower_expr(&a.expr, ctx)?;
-    let resolved = builtin_types::resolve(&inner.ty)
-        .filter(|resolved| resolved.args.len() == 1)
-        .ok_or_else(|| unsupported(a.span, "await of a non-Task/Future value"))?;
-    let ty = match resolved.id {
-        B::Task | B::Future | B::JoinHandle => {
-            ctx.result_type(checked_type, || resolved.args[0].to_source())
-        }
-        B::TaskResult => ctx.result_type(checked_type, || {
-            B::Result.apply(vec![
-                resolved.args[0].to_source(),
-                B::Cancelled.apply(vec![]),
-            ])
-        }),
-        _ => return Err(unsupported(a.span, "await of a non-Task/Future value")),
-    };
-    Ok(HirExpr {
-        kind: HirExprKind::Await {
-            inner: Box::new(inner),
-            direct,
-        },
-        ty,
-        span: a.span,
-    })
-}
-
-#[inline(never)]
-#[willow_continuations::function(
-    lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -1598,7 +1737,6 @@ fn lower_try_propagate_expr(
 #[inline(never)]
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,
@@ -1829,7 +1967,6 @@ fn enum_variant_value_type(
 /// is the first arm type that is not `Never` (`Void` for block-bodied arms).
 #[willow_continuations::function(
     lower_array_literal_expr,
-    lower_await_expr,
     lower_block,
     lower_call_expr,
     lower_expr,

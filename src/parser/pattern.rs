@@ -334,7 +334,7 @@ mod tests {
                 format!("if let {literal} = value {{ println(1); }}"),
                 format!("while let {literal} = value {{ break; }}"),
             ] {
-                let source = format!("fn f() {{ {body} }}\nasync fn main() {{ await sleep(0); }}");
+                let source = format!("fn f() {{ {body} }}\nfn main() {{ sleep(0); }}");
                 let (program, errors) =
                     Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
                 assert_eq!(errors.len(), 1, "{source}: {errors:?}");
@@ -350,7 +350,9 @@ mod tests {
                 let span = error.primary_span().unwrap();
                 assert_eq!(span.start, source.find(literal).unwrap());
                 assert_eq!(span.end - span.start, literal.len());
-                assert!(program.items.iter().any(|item| matches!(item, crate::parser::ast::Item::Function(f) if f.name == "main" && f.is_async())));
+                assert!(program.items.iter().any(
+                    |item| matches!(item, crate::parser::ast::Item::Function(f) if f.name == "main")
+                ));
             }
         }
     }
@@ -426,7 +428,7 @@ mod tests {
             for literal in ["1.5", "-1.5", "\"text\"", "nil"] {
                 for prefix in ["", "first, "] {
                     let source = format!(
-                        "fn f() {{ match value {{\n{outer}({prefix}{literal}) => println(1),\n}} }}\nasync fn main() {{ await sleep(0); }}"
+                        "fn f() {{ match value {{\n{outer}({prefix}{literal}) => println(1),\n}} }}\nfn main() {{ sleep(0); }}"
                     );
                     let (program, errors) =
                         Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
@@ -444,7 +446,7 @@ mod tests {
                         error.primary_span().unwrap().start,
                         source.find(&format!("{literal})")).unwrap()
                     );
-                    assert!(program.items.iter().any(|item| matches!(item, crate::parser::ast::Item::Function(f) if f.name == "main" && f.is_async())));
+                    assert!(program.items.iter().any(|item| matches!(item, crate::parser::ast::Item::Function(f) if f.name == "main")));
                 }
             }
             // `bool` and integer literals are ordinary nested patterns.
@@ -475,11 +477,11 @@ mod tests {
                 "E::Bad(E::Bad(n))",
             ] {
                 let source = format!(
-                    "fn f() {{ match value {{\n{outer}({inner}) => println(1),\n}} }}\nasync fn main() {{ await sleep(0); }}"
+                    "fn f() {{ match value {{\n{outer}({inner}) => println(1),\n}} }}\nfn main() {{ sleep(0); }}"
                 );
                 let (program, errors) =
                     Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
-                assert!(program.items.iter().any(|item| matches!(item, crate::parser::ast::Item::Function(f) if f.name == "main" && f.is_async())), "{outer}/{inner}: following async modifier was lost");
+                assert!(program.items.iter().any(|item| matches!(item, crate::parser::ast::Item::Function(f) if f.name == "main")), "{outer}/{inner}: following function was lost");
                 assert!(errors.is_empty(), "{source}: {errors:?}");
                 let pattern = first_arm_pattern(&program);
                 assert!(pattern.is_nested(), "{outer}/{inner}");

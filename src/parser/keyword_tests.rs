@@ -52,7 +52,7 @@ fn keyword_open_contextual_positions() {
         "fn f() { let g = |open: i64| open; }",
         "class C { pub static mut open: i64 = 1; }",
         "open class C { pub open fn open(self) {} }",
-        "open class C { pub open async fn open(self) {} }",
+        "open class C { pub open fn open(self) {} }",
         "fn f() { let open = 1; if true { let open = 2; println(open); } println(open); }",
     ] {
         parse_ok(source);

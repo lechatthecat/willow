@@ -7,4 +7,4 @@ fn foo() -> String {
     return value;
 }
 
-async fn main() { println(foo()); }
+fn main() { println(foo()); }

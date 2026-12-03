@@ -16,12 +16,12 @@ fn first(values: FrozenArray<i64>) -> i64 {
     for value in values { return value; }
     return 0;
 }
-async fn total(values: FrozenArray<i64>) -> i64 {
+fn total(values: FrozenArray<i64>) -> i64 {
     let mut sum = 0;
-    for value in values { await sleep(1); sum += value; }
+    for value in values { sleep(1); sum += value; }
     return sum;
 }
-async fn main() {
+fn main() {
     let shelf = new Shelf();
     for value in shelf.values { println(value); }
     println(shelf.sum());
@@ -29,10 +29,10 @@ async fn main() {
     println(first(shelf.values));
     // The temporary frozen array is the sole owner of these objects.
     for item in [new Shelf(), new Shelf()].freeze() {
-        await sleep(1);
+        sleep(1);
         println(item.values[1]);
         break;
     }
     for item in [new Shelf()].freeze() { println(item.values[2]); }
-    println(await total(shelf.values));
+    println(total(shelf.values));
 }

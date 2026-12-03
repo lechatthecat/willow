@@ -369,20 +369,20 @@ fn build(seed: i64) -> i64 {
     }
     return total;
 }
-async fn held(seed: i64) -> i64 {
+fn held(seed: i64) -> i64 {
     let keep = new Node(seed, Option::None);
     let mut i = 0;
     while i < 20 {
         let garbage = new Node(i, Option::None);
-        await sleep(1);
+        sleep(1);
         gc_minor_collect();
         i = i + 1 + garbage.value - garbage.value;
     }
     return keep.value;
 }
-async fn main() {
+fn main() {
     let seeds: Array<i64> = [1, 2, 3, 4, 5, 6, 7, 8];
-    let sums = await parallel::map(seeds.freeze(), build);
+    let sums = parallel::map(seeds.freeze(), build).join();
     let mut total = 0;
     let mut i = 0;
     while i < sums.len() {
@@ -392,8 +392,8 @@ async fn main() {
     println(total);
     let a = spawn held(10);
     let b = spawn held(20);
-    let x = await a;
-    let y = await b;
+    let x = a.join();
+    let y = b.join();
     println(x + y);
 }
 "#;
@@ -624,7 +624,7 @@ class Number implements Value {
     pub fn get(self) -> i64 { return self.n; }
 }
 
-async fn main() {
+fn main() {
     let ch: Channel<Value> = Channel::new();
     ch.send(new Number(3));
     let fresh: Value = new Number(4);
@@ -890,30 +890,30 @@ fn replace(node: &mut Node, v: i64) {
     node = new Node(v);
     churn(2);
 }
-async fn step(base: i64) -> i64 {
+fn step(base: i64) -> i64 {
     // Frame locals of an async function live in its heap frame.
     let mut local = base;
     let holder = new Node(base);
     let mut slot = new Node(1);
     bump(&local, 1);
-    await sleep(0);
+    sleep(0);
     bump(&holder.value, 2);
     replace(&slot, base * 3);
-    await sleep(0);
+    sleep(0);
     return local + holder.value + slot.value;
 }
-async fn main() {
+fn main() {
     let mut n = 10;
     bump(&n, 5);
-    await sleep(0);
+    sleep(0);
     println(n);
     let a = spawn step(1);
     let b = spawn step(100);
-    println(await a);
-    println(await b);
+    println(a.join());
+    println(b.join());
     let mut kept = new Node(7);
     replace(&kept, 70);
-    await sleep(0);
+    sleep(0);
     println(kept.value);
 }
 "#;
@@ -931,9 +931,9 @@ fn async_main_args_survive_frame_allocation_collection() {
     let source = r#"
 import std::collections::Array;
 class Node { pub value: i64; }
-async fn main(args: Array<String>) {
+fn main(args: Array<String>) {
     let node = new Node(args.len() + 7);
-    await sleep(0);
+    sleep(0);
     println(node.value);
 }
 "#;
@@ -1133,5 +1133,114 @@ fn inline_shadow_roots_reserve_peak_depth_not_total_sites() {
             previous = Some(peak);
             eprintln!("inline-root-peak release={release} sites={sites} capacity={peak}");
         }
+    }
+}
+
+#[test]
+fn inline_poll_roots_share_resume_restoration_and_reserve_once() {
+    for release in [false, true] {
+        for roots in [1, 8, 64] {
+            let mut previous = None;
+            for suspensions in [1, 8, 64] {
+                let mut source = String::from("class Root { pub n: i64; } fn work() -> i64 {");
+                source.push_str(&"yield();".repeat(suspensions));
+                for i in 0..roots {
+                    source.push_str(&format!("let r{i} = new Root({i});"));
+                }
+                source.push_str("gc_minor_collect(); return ");
+                source.push_str(
+                    &(0..roots)
+                        .map(|i| format!("r{i}.n"))
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                );
+                source.push_str(";} fn main() { println(work()); }");
+                let relocations =
+                    compile_and_collect_relocations_by_function(&source, &[], release);
+                let poll_names: Vec<_> = relocations
+                    .iter()
+                    .filter(|(owner, _)| owner.contains("$coop_poll"))
+                    .map(|(_, target)| target)
+                    .collect();
+                assert!(
+                    !poll_names.is_empty(),
+                    "poll-symbol attribution must find code"
+                );
+                assert!(
+                    !poll_names.iter().any(|name| *name == "willow_push_root"),
+                    "poll entry and resume must use the reserved root window"
+                );
+                // The native dual-entry adapter still roots its child frame
+                // across the driver call; that is a different mandatory root.
+                assert!(
+                    relocations
+                        .iter()
+                        .any(|(owner, target)| !owner.contains("$coop_poll")
+                            && target == "willow_push_root")
+                );
+                let names: Vec<_> = relocations.iter().map(|(_, target)| target).collect();
+                let cold = names
+                    .iter()
+                    .filter(|name| name.as_str() == "willow_reserve_roots")
+                    .count();
+                assert!(cold > 0);
+                let events = compile_and_collect_panic_events_mode(&source, &[], release);
+                let pushes = events.iter().filter(|event| *event == "root_push").count();
+                assert!(pushes >= roots);
+                if let Some(before) = previous {
+                    assert_eq!(
+                        (cold, pushes),
+                        before,
+                        "resume sites share root restoration"
+                    );
+                }
+                previous = Some((cold, pushes));
+                let bytes = compile_and_measure_text_bytes(&source, release);
+                assert!(bytes < 16384 + 2048 * (roots + suspensions) as u64);
+                eprintln!(
+                    "inline-poll-root-scaling release={release} roots={roots} suspensions={suspensions} reserve_calls={cold} root_pushes={pushes} text_bytes={bytes}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_poll_roots_relocate_after_each_resume() {
+    assert_relocating_modes(
+        "inline_poll_roots",
+        r#"
+class Root { pub n: i64; }
+fn work() -> i64 {
+    let mut total = 0;
+    for i in 0..16 {
+        yield();
+        let a = new Root(i);
+        let b = new Root(i + 1);
+        gc_minor_collect();
+        total = total + a.n + b.n;
+    }
+    return total;
+}
+fn main() {
+    let task = spawn work();
+    println(task.join());
+    println(work());
+}
+"#,
+        "256\n256\n",
+    );
+}
+
+#[test]
+fn rootless_poll_has_no_root_reservation_call() {
+    for release in [false, true] {
+        let names = compile_and_collect_relocation_targets_mode(
+            "fn main() { for i in 0..16 { yield(); } }",
+            &[],
+            release,
+        );
+        assert!(!names.iter().any(|name| name == "willow_reserve_roots"));
+        assert!(!names.iter().any(|name| name == "willow_push_root"));
     }
 }

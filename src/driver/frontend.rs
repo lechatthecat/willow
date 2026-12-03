@@ -2240,7 +2240,7 @@ mod frontend_phase_tests {
             ("import worker::Work as Job;", "Job"),
         ] {
             let body = parse_source(&format!(
-                "{import} pub async fn run() {{ let w: {class} = new {class}(); w.heavy(); }}"
+                "{import} pub fn run() {{ let w: {class} = new {class}(); spawn w.heavy(); }}"
             ));
             let mut checker = semantic::TypeChecker::new().with_sync_stack_preemption(false);
             register_prelude(&mut checker).unwrap();
@@ -2270,14 +2270,18 @@ mod frontend_phase_tests {
 
     #[test]
     fn concurrency_phase_reports_entry_errors_without_rendering() {
-        let program = parse_source("async fn update(x: &mut fn(i64) -> i64) {} fn main() {}");
+        let program =
+            parse_source("fn update() { while true {} } fn run() { spawn update(); } fn main() {}");
+        let helpers = semantic::concurrency::compute_nonpreemptible_helpers(&program);
+        let mut target = compiler_db::inputs::TargetCapabilities::native();
+        target.sync_stack_preemption = false;
         let phase = check_unit_concurrency(
             &program,
             &Default::default(),
             &[],
             &ModuleDependencies::new(&[]),
             &compiler_db::effects::EffectQueries::default(),
-            None,
+            Some((&helpers, target)),
             None,
         );
         assert!(diagnostic_error_count(&phase) > 0);

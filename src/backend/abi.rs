@@ -283,6 +283,7 @@ mod tests {
         // cancellation through the generated unwind check.
         for wait in [
             rt::willow_task_join,
+            rt::willow_rust_bridge_async_join,
             rt::willow_task_sleep,
             rt::willow_task_yield,
             rt::willow_select_park,
@@ -656,9 +657,19 @@ mod alloc_effects_tests {
         rt::willow_int_overflow_panic,
         rt::willow_panic_raise,
         rt::willow_async_frame_alloc,
+        rt::willow_async_frame_alloc_bitmap,
+        rt::willow_compiler_frame_alloc,
+        rt::willow_compiler_frame_prepare,
+        // Continuation polls and cleanup invoke generated code and can collect.
+        rt::willow_frame_call,
+        rt::willow_frame_enter,
+        rt::willow_frame_resume,
+        rt::willow_frame_unwind,
+        rt::willow_frame_spawn,
         // Task waits: a park can run a collection while this task is off-CPU.
         rt::willow_select_park,
         rt::willow_task_join,
+        rt::willow_rust_bridge_async_join,
         rt::willow_task_lock_park,
         rt::willow_task_sleep,
         rt::willow_task_yield,

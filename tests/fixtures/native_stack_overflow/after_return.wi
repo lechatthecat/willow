@@ -7,4 +7,4 @@ fn foo() {
     println(count);
 }
 
-async fn main() { foo(); }
+fn main() { foo(); }

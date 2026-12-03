@@ -29,7 +29,7 @@ pub extern "C" fn willow_sched_run_until(target: u64) -> i64 {
     let target = target as RuntimeTaskId;
     let mut completed = sched_run_with_mutator(Some(target), None);
     // An unbounded drive that returns while its target is still RUNNABLE has
-    // not honoured its contract: the caller (`await handle`, and the program
+    // not honoured its contract: the caller (`handle.join()`, and the program
     // entry point that drives `main`) reads the target's result from its frame
     // and would observe an uninitialized one. The scheduler stops the worker
     // pool on an idleness snapshot, and any residual race in that snapshot
@@ -1887,13 +1887,20 @@ pub(super) fn scheduler_run_loop_in(
         ))]
         let (result, native_cancelled, suspended) = {
             if work.direct_poll {
-                (
-                    // SAFETY: The claimed task retains its frame and pairs it with the installed
-                    // callback for this execution.
-                    unsafe { crate::generated_context::invoke(poll as *const (), frame) },
-                    false,
-                    false,
-                )
+                // SAFETY: The claimed task retains its frame and pairs it with the installed
+                // callback for this execution.
+                let result = unsafe { crate::generated_context::invoke(poll as *const (), frame) };
+                // A cooperative poll can lend a native stack for a callback
+                // or cleanup. Its parked registers retain the current epoch.
+                let (cancelled, suspended) = CURRENT_EXECUTION.with(|slot| {
+                    slot.borrow()
+                        .stack
+                        .as_ref()
+                        .map_or((false, false), |stack| {
+                            (stack.is_cancelled(), stack.is_suspended())
+                        })
+                });
+                (result, cancelled, suspended)
             } else {
                 let mut stack = CURRENT_EXECUTION
                     .with(|slot| slot.borrow_mut().stack.take())

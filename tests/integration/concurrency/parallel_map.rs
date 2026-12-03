@@ -13,9 +13,9 @@ fn parallel_map_01_named_mapper_preserves_input_order() {
 import std::collections::Array;
 import std::parallel;
 fn square(value: i64) -> i64 { return value * value; }
-async fn main() {
+fn main() {
     let values: Array<i64> = [5, 1, 4, 2, 3];
-    println((await parallel::map(values.freeze(), square)).to_string());
+    println((parallel::map(values.freeze(), square).join()).to_string());
 }
 "#,
     );
@@ -29,9 +29,9 @@ fn parallel_map_02_contextual_lambda_and_module_alias_work() {
         r#"
 import std::collections::Array;
 import std::parallel as par;
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 2, 3];
-    println((await par::map(values.freeze(), |value| value * 2)).to_string());
+    println((par::map(values.freeze(), |value| value * 2).join()).to_string());
 }
 "#,
     );
@@ -46,11 +46,11 @@ fn parallel_map_03_empty_and_singleton_inputs_complete() {
 import std::collections::Array;
 import std::parallel;
 fn increment(value: i64) -> i64 { return value + 1; }
-async fn main() {
+fn main() {
     let empty: Array<i64> = [];
     let one: Array<i64> = [41];
-    println((await parallel::map(empty.freeze(), increment)).to_string());
-    println((await parallel::map(one.freeze(), increment)).to_string());
+    println((parallel::map(empty.freeze(), increment).join()).to_string());
+    println((parallel::map(one.freeze(), increment).join()).to_string());
 }
 "#,
     );
@@ -66,19 +66,19 @@ import std::collections::Array;
 import std::parallel;
 fn twice(value: i64) -> i64 { return value * 2; }
 fn plus_ten(value: i64) -> i64 { return value + 10; }
-async fn nested_twice(values: FrozenArray<i64>) -> Array<i64> {
-    return await parallel::map(values, twice);
+fn nested_twice(values: FrozenArray<i64>) -> Array<i64> {
+    return parallel::map(values, twice).join();
 }
-async fn nested_plus_ten(values: FrozenArray<i64>) -> Array<i64> {
-    return await parallel::map(values, plus_ten);
+fn nested_plus_ten(values: FrozenArray<i64>) -> Array<i64> {
+    return parallel::map(values, plus_ten).join();
 }
-async fn main() {
+fn main() {
     let left: Array<i64> = [1, 2, 3, 4];
     let right: Array<i64> = [9, 8, 7];
     let first = spawn nested_twice(left.freeze());
     let second = spawn nested_plus_ten(right.freeze());
-    println((await second).to_string());
-    println((await first).to_string());
+    println((second.join()).to_string());
+    println((first.join()).to_string());
 }
 "#,
         &[("WILLOW_WORKERS", "5"), ("WILLOW_TASK_BUDGET", "1")],
@@ -94,11 +94,11 @@ fn parallel_map_05_gc_stress_and_high_worker_count_keep_results_rooted() {
 import std::collections::Array;
 import std::parallel;
 fn transform(value: i64) -> i64 { return value * 3 - 1; }
-async fn main() {
+fn main() {
     let mut values: Array<i64> = [];
     let mut i = 0;
     while i < 1000 { values.push(i); i = i + 1; }
-    let result = await parallel::map(values.freeze(), transform);
+    let result = parallel::map(values.freeze(), transform).join();
     gc_collect();
     println(result.len());
     println(result[0]);
@@ -123,7 +123,7 @@ fn parallel_map_06_cancellation_has_no_partial_success_result() {
 import std::collections::Array;
 import std::parallel;
 fn identity(value: i64) -> i64 { return value; }
-async fn main() {
+fn main() {
     let mut values: Array<i64> = [];
     let mut i = 0;
     while i < 50000 { values.push(i); i = i + 1; }
@@ -131,7 +131,7 @@ async fn main() {
     mapping.cancel();
     // Chunks may all finish before the cancel request lands; cancelling a
     // completed Task is a no-op. Success is then only acceptable in full.
-    match await mapping.result() {
+    match mapping.join_result() {
         Ok(result) => {
             let mut complete = result.len() == 50000;
             let mut j = 0;
@@ -160,9 +160,9 @@ fn parallel_map_07_mutable_array_input_is_rejected() {
 import std::collections::Array;
 import std::parallel;
 fn identity(value: i64) -> i64 { return value; }
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 2];
-    let result = await parallel::map(values, identity);
+    let result = parallel::map(values, identity);
 }
 "#,
         &["error[E0201]", "FrozenArray<i64>"],
@@ -176,9 +176,9 @@ fn parallel_map_08_wrong_mapper_signature_is_rejected() {
 import std::collections::Array;
 import std::parallel;
 fn stringify(value: i64) -> String { return value.to_string(); }
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 2];
-    let result = await parallel::map(values.freeze(), stringify);
+    let result = parallel::map(values.freeze(), stringify);
 }
 "#,
         &["error[E0201]", "fn(i64) -> i64"],
@@ -198,10 +198,10 @@ fn parallel_map_09_only_a_shareable_mapper_is_accepted() {
         r#"
 import std::collections::Array;
 import std::parallel;
-async fn main() {
+fn main() {
     let offset = 10;
     let values: Array<i64> = [1, 2];
-    println((await parallel::map(values.freeze(), |value| value + offset)).to_string());
+    println((parallel::map(values.freeze(), |value| value + offset).join()).to_string());
 }
 "#,
     );
@@ -212,10 +212,10 @@ async fn main() {
         r#"
 import std::collections::Array;
 import std::parallel;
-async fn main() {
+fn main() {
     let mut seen = 0;
     let values: Array<i64> = [1, 2];
-    let result = await parallel::map(values.freeze(), |value| { seen = seen + 1; return value; });
+    let result = parallel::map(values.freeze(), |value| { seen = seen + 1; return value; });
 }
 "#,
         &["error[E2402]", "task-local", "seen"],
@@ -232,9 +232,9 @@ fn checked(value: i64) -> i64 {
     if value == 2 { panic("parallel mapper failed"); }
     return value;
 }
-async fn main() {
+fn main() {
     let values: Array<i64> = [1, 2, 3];
-    println((await parallel::map(values.freeze(), checked)).to_string());
+    println((parallel::map(values.freeze(), checked).join()).to_string());
 }
 "#,
     );

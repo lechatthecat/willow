@@ -79,13 +79,7 @@ fn assert_maps(source: &str, expected: &str, functions: &[&str]) {
 fn lir_parallel_01_named_mapper_keeps_source_order() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn square(value: i64) -> i64 {{ return value * value; }}
-async fn main() {{
-    let values: Array<i64> = [5, 1, 4, 2, 3];
-    println((await parallel::map(values.freeze(), square)).to_string());
-}}
-"
+            "{IMPORTS}\nfn square(value: i64) -> i64 {{ return value * value; }}\nfn main() {{\n    let values: Array<i64> = [5, 1, 4, 2, 3];\n    println((parallel::map(values.freeze(), square).join()).to_string());\n}}\n"
         ),
         "[25, 1, 16, 4, 9]\n",
         &["square", "main"],
@@ -98,12 +92,7 @@ async fn main() {{
 fn lir_parallel_02_a_lambda_is_a_mapper_too() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-async fn main() {{
-    let values: Array<i64> = [1, 2, 3, 4];
-    println((await parallel::map(values.freeze(), |value| value * 2)).to_string());
-}}
-"
+            "{IMPORTS}\nfn main() {{\n    let values: Array<i64> = [1, 2, 3, 4];\n    println((parallel::map(values.freeze(), |value| value * 2).join()).to_string());\n}}\n"
         ),
         "[2, 4, 6, 8]\n",
         &["$lambda.0", "main"],
@@ -116,15 +105,7 @@ async fn main() {{
 fn lir_parallel_03_empty_and_singleton_inputs_complete() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn increment(value: i64) -> i64 {{ return value + 1; }}
-async fn main() {{
-    let empty: Array<i64> = [];
-    let one: Array<i64> = [41];
-    println((await parallel::map(empty.freeze(), increment)).to_string());
-    println((await parallel::map(one.freeze(), increment)).to_string());
-}}
-"
+            "{IMPORTS}\nfn increment(value: i64) -> i64 {{ return value + 1; }}\nfn main() {{\n    let empty: Array<i64> = [];\n    let one: Array<i64> = [41];\n    println((parallel::map(empty.freeze(), increment).join()).to_string());\n    println((parallel::map(one.freeze(), increment).join()).to_string());\n}}\n"
         ),
         "[]\n[42]\n",
         &["increment", "main"],
@@ -139,16 +120,7 @@ async fn main() {{
 fn lir_parallel_04_a_sync_helper_returns_the_task() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn plus_ten(value: i64) -> i64 {{ return value + 10; }}
-fn start(values: FrozenArray<i64>) -> Task<Array<i64>> {{
-    return parallel::map(values, plus_ten);
-}}
-async fn main() {{
-    let values: Array<i64> = [1, 2, 3];
-    println((await start(values.freeze())).to_string());
-}}
-"
+            "{IMPORTS}\nfn plus_ten(value: i64) -> i64 {{ return value + 10; }}\nfn start(values: FrozenArray<i64>) -> Task<Array<i64>> {{\n    return parallel::map(values, plus_ten);\n}}\nfn main() {{\n    let values: Array<i64> = [1, 2, 3];\n    println((start(values.freeze()).join()).to_string());\n}}\n"
         ),
         "[11, 12, 13]\n",
         &["plus_ten", "start", "main"],
@@ -161,16 +133,7 @@ async fn main() {{
 fn lir_parallel_05_a_mapped_array_is_mapped_again() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn twice(value: i64) -> i64 {{ return value * 2; }}
-fn plus_one(value: i64) -> i64 {{ return value + 1; }}
-async fn main() {{
-    let values: Array<i64> = [1, 2, 3];
-    let once = await parallel::map(values.freeze(), twice);
-    let again = await parallel::map(once.freeze(), plus_one);
-    println(again.to_string());
-}}
-"
+            "{IMPORTS}\nfn twice(value: i64) -> i64 {{ return value * 2; }}\nfn plus_one(value: i64) -> i64 {{ return value + 1; }}\nfn main() {{\n    let values: Array<i64> = [1, 2, 3];\n    let once = parallel::map(values.freeze(), twice).join();\n    let again = parallel::map(once.freeze(), plus_one).join();\n    println(again.to_string());\n}}\n"
         ),
         "[3, 5, 7]\n",
         &["twice", "plus_one", "main"],
@@ -183,21 +146,7 @@ async fn main() {{
 fn lir_parallel_06_the_same_input_mapped_in_a_loop() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn square(value: i64) -> i64 {{ return value * value; }}
-async fn main() {{
-    let values: Array<i64> = [5, 1, 4, 2, 3];
-    let frozen = values.freeze();
-    let mut total = 0;
-    let mut i = 0;
-    while i < 5 {{
-        let mapped = await parallel::map(frozen, square);
-        total = total + mapped[i];
-        i = i + 1;
-    }}
-    println(total.to_string());
-}}
-"
+            "{IMPORTS}\nfn square(value: i64) -> i64 {{ return value * value; }}\nfn main() {{\n    let values: Array<i64> = [5, 1, 4, 2, 3];\n    let frozen = values.freeze();\n    let mut total = 0;\n    let mut i = 0;\n    while i < 5 {{\n        let mapped = parallel::map(frozen, square).join();\n        total = total + mapped[i];\n        i = i + 1;\n    }}\n    println(total.to_string());\n}}\n"
         ),
         "55\n",
         &["square", "main"],
@@ -210,18 +159,7 @@ async fn main() {{
 fn lir_parallel_07_two_maps_joined_out_of_order() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn twice(value: i64) -> i64 {{ return value * 2; }}
-fn plus_ten(value: i64) -> i64 {{ return value + 10; }}
-async fn main() {{
-    let left: Array<i64> = [1, 2, 3, 4];
-    let right: Array<i64> = [9, 8, 7];
-    let first = parallel::map(left.freeze(), twice);
-    let second = parallel::map(right.freeze(), plus_ten);
-    println((await second).to_string());
-    println((await first).to_string());
-}}
-"
+            "{IMPORTS}\nfn twice(value: i64) -> i64 {{ return value * 2; }}\nfn plus_ten(value: i64) -> i64 {{ return value + 10; }}\nfn main() {{\n    let left: Array<i64> = [1, 2, 3, 4];\n    let right: Array<i64> = [9, 8, 7];\n    let first = parallel::map(left.freeze(), twice);\n    let second = parallel::map(right.freeze(), plus_ten);\n    println((second.join()).to_string());\n    println((first.join()).to_string());\n}}\n"
         ),
         "[19, 18, 17]\n[2, 4, 6, 8]\n",
         &["twice", "plus_ten", "main"],
@@ -235,16 +173,7 @@ async fn main() {{
 fn lir_parallel_08_an_async_helper_returns_the_array() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn twice(value: i64) -> i64 {{ return value * 2; }}
-async fn doubled(values: FrozenArray<i64>) -> Array<i64> {{
-    return await parallel::map(values, twice);
-}}
-async fn main() {{
-    let values: Array<i64> = [1, 2, 3, 4];
-    println((await doubled(values.freeze())).to_string());
-}}
-"
+            "{IMPORTS}\nfn twice(value: i64) -> i64 {{ return value * 2; }}\nfn doubled(values: FrozenArray<i64>) -> Array<i64> {{\n    return parallel::map(values, twice).join();\n}}\nfn main() {{\n    let values: Array<i64> = [1, 2, 3, 4];\n    println((doubled(values.freeze())).to_string());\n}}\n"
         ),
         "[2, 4, 6, 8]\n",
         &["twice", "doubled", "main"],
@@ -258,18 +187,7 @@ async fn main() {{
 fn lir_parallel_09_the_result_survives_gc_collect() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn square(value: i64) -> i64 {{ return value * value; }}
-async fn main() {{
-    let values: Array<i64> = [3, 4, 5];
-    let mapped = await parallel::map(values.freeze(), square);
-    let mut junk = \"\";
-    let mut i = 0;
-    while i < 200 {{ junk = junk + \"x\"; i = i + 1; }}
-    gc_collect();
-    println(mapped.to_string());
-}}
-"
+            "{IMPORTS}\nfn square(value: i64) -> i64 {{ return value * value; }}\nfn main() {{\n    let values: Array<i64> = [3, 4, 5];\n    let mapped = parallel::map(values.freeze(), square).join();\n    let mut junk = \"\";\n    let mut i = 0;\n    while i < 200 {{ junk = junk + \"x\"; i = i + 1; }}\n    gc_collect();\n    println(mapped.to_string());\n}}\n"
         ),
         "[9, 16, 25]\n",
         &["square", "main"],
@@ -286,18 +204,7 @@ async fn main() {{
 fn lir_parallel_10_the_input_is_a_rooted_temporary() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn square(value: i64) -> i64 {{ return value * value; }}
-async fn main() {{
-    let mut values: Array<i64> = [];
-    let mut i = 0;
-    while i < 64 {{ values.push(i); i = i + 1; }}
-    let mapped = await parallel::map(values.freeze(), square);
-    gc_collect();
-    println(mapped.len().to_string());
-    println(mapped[63].to_string());
-}}
-"
+            "{IMPORTS}\nfn square(value: i64) -> i64 {{ return value * value; }}\nfn main() {{\n    let mut values: Array<i64> = [];\n    let mut i = 0;\n    while i < 64 {{ values.push(i); i = i + 1; }}\n    let mapped = parallel::map(values.freeze(), square).join();\n    gc_collect();\n    println(mapped.len().to_string());\n    println(mapped[63].to_string());\n}}\n"
         ),
         "64\n3969\n",
         &["square", "main"],
@@ -310,20 +217,7 @@ async fn main() {{
 #[test]
 fn lir_parallel_11_cancellation_has_no_partial_result() {
     let source = format!(
-        "{IMPORTS}
-fn identity(value: i64) -> i64 {{ return value; }}
-async fn main() {{
-    let mut values: Array<i64> = [];
-    let mut i = 0;
-    while i < 50000 {{ values.push(i); i = i + 1; }}
-    let mapping = parallel::map(values.freeze(), identity);
-    mapping.cancel();
-    match await mapping.result() {{
-        Ok(mapped) => println(\"unexpected success\"),
-        Err(Cancelled) => println(\"cancelled\"),
-    }}
-}}
-"
+        "{IMPORTS}\nfn identity(value: i64) -> i64 {{ return value; }}\nfn main() {{\n    let mut values: Array<i64> = [];\n    let mut i = 0;\n    while i < 50000 {{ values.push(i); i = i + 1; }}\n    let mapping = parallel::map(values.freeze(), identity);\n    mapping.cancel();\n    match mapping.join_result() {{\n        Ok(mapped) => println(\"unexpected success\"),\n        Err(Cancelled) => println(\"cancelled\"),\n    }}\n}}\n"
     );
     let (out, ok, timed_out) =
         compile_and_run_with_env_timeout(&source, &PLAIN, Duration::from_secs(30));
@@ -339,18 +233,7 @@ async fn main() {{
 fn lir_parallel_12_a_task_scope_owns_the_task() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn twice(value: i64) -> i64 {{ return value * 2; }}
-async fn main() {{
-    let values: Array<i64> = [4, 5];
-    let scope = TaskScope::new();
-    scope.add(parallel::map(values.freeze(), twice));
-    match await scope.finish() {{
-        Ok(done) => println(\"joined\"),
-        Err(Cancelled) => println(\"cancelled\"),
-    }}
-}}
-"
+            "{IMPORTS}\nfn twice(value: i64) -> i64 {{ return value * 2; }}\nfn main() {{\n    let values: Array<i64> = [4, 5];\n    let scope = TaskScope::new();\n    scope.add(parallel::map(values.freeze(), twice));\n    match scope.finish().join() {{\n        Ok(done) => println(\"joined\"),\n        Err(Cancelled) => println(\"cancelled\"),\n    }}\n}}\n"
         ),
         "joined\n",
         &["twice", "main"],
@@ -363,16 +246,7 @@ async fn main() {{
 fn lir_parallel_13_the_handle_lives_in_a_class_field() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn twice(value: i64) -> i64 {{ return value * 2; }}
-class Job {{ pub work: Task<Array<i64>>; }}
-async fn main() {{
-    let values: Array<i64> = [7, 8];
-    let job = new Job(parallel::map(values.freeze(), twice));
-    gc_collect();
-    println((await job.work).to_string());
-}}
-"
+            "{IMPORTS}\nfn twice(value: i64) -> i64 {{ return value * 2; }}\nclass Job {{ pub work: Task<Array<i64>>; }}\nfn main() {{\n    let values: Array<i64> = [7, 8];\n    let job = new Job(parallel::map(values.freeze(), twice));\n    gc_collect();\n    println((job.work.join()).to_string());\n}}\n"
         ),
         "[14, 16]\n",
         &["twice", "main"],
@@ -387,20 +261,7 @@ async fn main() {{
 fn lir_parallel_14_the_task_starts_in_a_match_arm() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn twice(value: i64) -> i64 {{ return value * 2; }}
-fn thrice(value: i64) -> i64 {{ return value * 3; }}
-async fn main() {{
-    let values: Array<i64> = [1, 2, 3];
-    let frozen = values.freeze();
-    let mut task = parallel::map(frozen, twice);
-    match false {{
-        true => {{ task = parallel::map(frozen, thrice); }},
-        false => {{ task = parallel::map(frozen, twice); }},
-    }}
-    println((await task).to_string());
-}}
-"
+            "{IMPORTS}\nfn twice(value: i64) -> i64 {{ return value * 2; }}\nfn thrice(value: i64) -> i64 {{ return value * 3; }}\nfn main() {{\n    let values: Array<i64> = [1, 2, 3];\n    let frozen = values.freeze();\n    let mut task = parallel::map(frozen, twice);\n    match false {{\n        true => {{ task = parallel::map(frozen, thrice); }},\n        false => {{ task = parallel::map(frozen, twice); }},\n    }}\n    println((task.join()).to_string());\n}}\n"
         ),
         "[2, 4, 6]\n",
         &["twice", "thrice", "main"],
@@ -412,20 +273,7 @@ async fn main() {{
 #[test]
 fn lir_parallel_15_many_workers_and_a_one_poll_budget() {
     let source = format!(
-        "{IMPORTS}
-fn transform(value: i64) -> i64 {{ return value * 3 - 1; }}
-async fn main() {{
-    let mut values: Array<i64> = [];
-    let mut i = 0;
-    while i < 1000 {{ values.push(i); i = i + 1; }}
-    let mapped = await parallel::map(values.freeze(), transform);
-    gc_collect();
-    println(mapped.len().to_string());
-    println(mapped[0].to_string());
-    println(mapped[511].to_string());
-    println(mapped[999].to_string());
-}}
-"
+        "{IMPORTS}\nfn transform(value: i64) -> i64 {{ return value * 3 - 1; }}\nfn main() {{\n    let mut values: Array<i64> = [];\n    let mut i = 0;\n    while i < 1000 {{ values.push(i); i = i + 1; }}\n    let mapped = parallel::map(values.freeze(), transform).join();\n    gc_collect();\n    println(mapped.len().to_string());\n    println(mapped[0].to_string());\n    println(mapped[511].to_string());\n    println(mapped[999].to_string());\n}}\n"
     );
     let expected = "1000\n-1\n1532\n2996\n";
     for env in [
@@ -447,16 +295,7 @@ async fn main() {{
 fn lir_parallel_16_len_and_indexing_read_the_result() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn square(value: i64) -> i64 {{ return value * value; }}
-async fn main() {{
-    let values: Array<i64> = [6, 7, 8];
-    let mapped = await parallel::map(values.freeze(), square);
-    println(mapped.len().to_string());
-    println(mapped[0].to_string());
-    println(mapped[2].to_string());
-}}
-"
+            "{IMPORTS}\nfn square(value: i64) -> i64 {{ return value * value; }}\nfn main() {{\n    let values: Array<i64> = [6, 7, 8];\n    let mapped = parallel::map(values.freeze(), square).join();\n    println(mapped.len().to_string());\n    println(mapped[0].to_string());\n    println(mapped[2].to_string());\n}}\n"
         ),
         "3\n36\n64\n",
         &["square", "main"],
@@ -469,15 +308,7 @@ async fn main() {{
 fn lir_parallel_17_one_mapper_serves_two_maps() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn square(value: i64) -> i64 {{ return value * value; }}
-async fn main() {{
-    let left: Array<i64> = [1, 2];
-    let right: Array<i64> = [3, 4];
-    println((await parallel::map(left.freeze(), square)).to_string());
-    println((await parallel::map(right.freeze(), square)).to_string());
-}}
-"
+            "{IMPORTS}\nfn square(value: i64) -> i64 {{ return value * value; }}\nfn main() {{\n    let left: Array<i64> = [1, 2];\n    let right: Array<i64> = [3, 4];\n    println((parallel::map(left.freeze(), square).join()).to_string());\n    println((parallel::map(right.freeze(), square).join()).to_string());\n}}\n"
         ),
         "[1, 4]\n[9, 16]\n",
         &["square", "main"],
@@ -490,14 +321,7 @@ async fn main() {{
 fn lir_parallel_18_a_mapper_calls_another_function() {
     assert_maps(
         &format!(
-            "{IMPORTS}
-fn triple(value: i64) -> i64 {{ return value * 3; }}
-fn shifted(value: i64) -> i64 {{ return triple(value) + 1; }}
-async fn main() {{
-    let values: Array<i64> = [1, 2, 3];
-    println((await parallel::map(values.freeze(), shifted)).to_string());
-}}
-"
+            "{IMPORTS}\nfn triple(value: i64) -> i64 {{ return value * 3; }}\nfn shifted(value: i64) -> i64 {{ return triple(value) + 1; }}\nfn main() {{\n    let values: Array<i64> = [1, 2, 3];\n    println((parallel::map(values.freeze(), shifted).join()).to_string());\n}}\n"
         ),
         "[4, 7, 10]\n",
         &["triple", "shifted", "main"],
@@ -509,16 +333,7 @@ async fn main() {{
 #[test]
 fn lir_parallel_19_a_mapper_panic_still_aborts() {
     let source = format!(
-        "{IMPORTS}
-fn checked(value: i64) -> i64 {{
-    if value == 2 {{ panic(\"parallel mapper failed\"); }}
-    return value;
-}}
-async fn main() {{
-    let values: Array<i64> = [1, 2, 3];
-    println((await parallel::map(values.freeze(), checked)).to_string());
-}}
-"
+        "{IMPORTS}\nfn checked(value: i64) -> i64 {{\n    if value == 2 {{ panic(\"parallel mapper failed\"); }}\n    return value;\n}}\nfn main() {{\n    let values: Array<i64> = [1, 2, 3];\n    println((parallel::map(values.freeze(), checked).join()).to_string());\n}}\n"
     );
     let (out, ok) = compile_and_run_with_env(&source, &PLAIN);
     assert!(!ok, "a mapper panic must abort: {out}");

@@ -52,7 +52,7 @@ pub(super) fn analyze(f: &LirFunction) -> Proof {
         work: n,
     };
     // Cleanup/resume can introduce entries not described by normal CFG edges.
-    if f.is_async
+    if f.has_suspension()
         || !f.captures.is_empty()
         || f.blocks.iter().any(|b| {
             !b.recovery.is_empty()

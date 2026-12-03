@@ -374,6 +374,9 @@ impl TypeChecker {
         c: &CallExpr,
         context: CallContext<'_>,
     ) -> Option<Type> {
+        // Contextual inference can reach this entry without check_named_call.
+        // Mark the boundary before checking captures and finalizing its type.
+        self.note_spawned_call(c.id, c.spawn);
         self.check_generic_call_parts(&c.callee, &c.type_args, &c.args, c.span, c.id, context)
     }
 
@@ -387,14 +390,29 @@ impl TypeChecker {
         context: CallContext<'_>,
     ) -> Option<Type> {
         let template = self.generics.functions.get(callee)?.clone();
+        let spawned = self.local.spawned_calls.contains(&id);
+        let result_context = if spawned {
+            context.expected.and_then(|expected| {
+                crate::semantic::builtin_types::unary_arg(
+                    expected,
+                    crate::semantic::builtin_types::BuiltinTypeId::Task,
+                )
+            })
+        } else {
+            context.expected
+        };
         if context.checked
             && let Some(expected) = context.expected
             && self.checked_as(id, expected)
         {
-            // All type parameters are already bound, including any inferred
-            // from a callback body. The identical result adds no constraints.
-            return Some(expected.clone());
+            // The cached expression includes the task wrapper. This layer
+            // returns the callee result; record_checked_expr adds one wrapper.
+            return Some(result_context.unwrap_or(expected).clone());
         }
+        let context = CallContext {
+            expected: result_context,
+            checked: context.checked,
+        };
         #[cfg(test)]
         GENERIC_CALL_CHECKS.with(|count| count.set(count.get() + 1));
         if !template.public() && template.span.file_id != span.file_id {
@@ -483,9 +501,7 @@ impl TypeChecker {
             }
         }
         self.check_mut_reference_aliases(&param_infos, call_args);
-        let direct = self.is_direct_await(id, template.is_async());
-        self.check_async_call_captures(&param_infos, call_args, template.is_async(), direct);
-        self.note_async_call(id, template.is_async());
+        self.check_spawn_captures(id, &param_infos, call_args);
         let result = imported
             .as_ref()
             .map_or(&template.return_type, |info| &info.return_type)
@@ -506,11 +522,7 @@ impl TypeChecker {
                     false,
                 );
             }
-            return Some(if template.is_async() {
-                Type::Generic("Task".into(), vec![result])
-            } else {
-                result
-            });
+            return Some(result);
         }
         let args: Vec<_> = template
             .type_params
@@ -568,11 +580,7 @@ impl TypeChecker {
         });
         let target = path.map_or(name.clone(), |path| QualifiedName::join(path, &name));
         self.generics.calls.insert(id, target);
-        Some(if template.is_async() {
-            Type::Generic("Task".into(), vec![result])
-        } else {
-            result
-        })
+        Some(result)
     }
 
     fn prepare_generic_call_arguments(
@@ -637,8 +645,7 @@ impl TypeChecker {
         // checking context: inference still binds from the checked arguments,
         // so an ordinary value keeps its own type.
         let hinted_params = match context.expected {
-            // An async call yields `Task<R>` and has no generic form to match.
-            Some(expected) if !fully_explicit && !template.is_async() => {
+            Some(expected) if !fully_explicit => {
                 let declared = imported
                     .as_ref()
                     .map_or(&template.return_type, |info| &info.return_type);

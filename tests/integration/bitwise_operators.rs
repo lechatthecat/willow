@@ -386,15 +386,15 @@ class Mask {
     }
 }
 
-async fn mix(a: i64, b: i64) -> i64 {
+fn mix(a: i64, b: i64) -> i64 {
     return (a << 8) | (b & 255);
 }
 
-async fn main() {
+fn main() {
     let m = new Mask(5);
     println(m.has(4));
     println(m.has(2));
-    println(await mix(1, 511));
+    println(mix(1, 511));
 }
 "#;
     let (debug, release) = run_both(source);

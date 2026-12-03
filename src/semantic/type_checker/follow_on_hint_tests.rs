@@ -1,16 +1,16 @@
 //! An operator type error leaves its result untyped, so later uses of it do
-//! not report again. A task used where its result fits gets an `await` hint,
+//! not report again. A task used where its result fits gets a join hint,
 //! and a call through a callable field shows the binding to write.
 use crate::diagnostics::{Diagnostic, Severity};
 
 const PRELUDE: &str = "import std::collections::Array;
-async fn f() -> i64 { return 1; }
-async fn opt() -> Option<i64> { return Some(1); }
-async fn nums() -> Array<i64> { return [1]; }
+fn f() -> i64 { return 1; }
+fn opt() -> Option<i64> { return Some(1); }
+fn nums() -> Array<i64> { return [1]; }
 fn take(n: i64) -> i64 { return n; }
 fn pick(xs: Array<i64>) -> i64 { return xs[0]; }
-async fn later(xs: Array<i64>) -> i64 { return xs[0]; }
-class Store { pub n: i64; pub static async fn load() -> i64 { return 2; } }
+fn later(xs: Array<i64>) -> i64 { return xs[0]; }
+class Store { pub n: i64; pub static fn load() -> i64 { return 2; } }
 class Inner { pub before: fn(i64, i64) -> bool; }
 class Heap { pub before: fn(i64, i64) -> bool; pub inner: Inner; }
 fn make() -> Heap { let lt = |a: i64, b: i64| -> bool { return a < b; }; return new Heap(lt, new Inner(lt)); }
@@ -36,7 +36,7 @@ fn in_main(body: &str) -> Vec<Diagnostic> {
 }
 
 fn in_async(body: &str) -> Vec<Diagnostic> {
-    check(&format!("async fn main() {{ {body} }}"))
+    check(&format!("fn main() {{ {body} }}"))
 }
 
 #[test]
@@ -120,37 +120,37 @@ fn task_where_its_result_fits_suggests_await_in_async_code() {
         (
             "let",
             "let x: i64 = spawn f(); println(x);",
-            "`spawn f()` is an async call that gives `Task<i64>`; write `await f()` to wait for its `i64` result",
+            "`spawn f()` starts a task and gives `Task<i64>`; call `f()` directly for its `i64` result, or join the task with `.join()`",
         ),
         (
             "assignment",
             "let mut y = 0; y = spawn f(); println(y);",
-            "write `await f()`",
+            "call `f()` directly",
         ),
         (
             "call argument",
             "println(take(spawn f()));",
-            "write `await f()`",
+            "call `f()` directly",
         ),
         (
             "static async method",
             "let s = new Store(0); s.n = spawn Store::load(); println(s.n);",
-            "`spawn Store::load()` is an async call that gives `Task<i64>`; write `await Store::load()`",
+            "`spawn Store::load()` starts a task and gives `Task<i64>`; call `Store::load()` directly",
         ),
         (
             "task variable",
             "let t = spawn f(); let a: i64 = t; println(a);",
-            "`t` is a `Task<i64>`; write `await t` to wait for its `i64` result",
+            "`t` is a `Task<i64>`; write `t.join()` to wait for its `i64` result",
         ),
         (
             "option result",
             "let o: Option<i64> = spawn opt(); println(o.unwrap_or(0));",
-            "write `await opt()` to wait for its `Option<i64>` result",
+            "call `opt()` directly for its `Option<i64>` result",
         ),
         (
             "argument too complex to quote",
             "let n: i64 = spawn later([1, 2]); println(n);",
-            "this is an async call that gives `Task<i64>`; `await` it to wait for its `i64` result",
+            "this value is a `Task<i64>`; call `.join()` on it to wait for its `i64` result",
         ),
     ] {
         let help_text = await_help(&in_async(body));
@@ -160,10 +160,9 @@ fn task_where_its_result_fits_suggests_await_in_async_code() {
 
 #[test]
 fn task_return_suggests_await() {
-    let errors =
-        check("async fn g() -> i64 { return spawn f(); } async fn main() { println(await g()); }");
+    let errors = check("fn g() -> i64 { return spawn f(); } fn main() { println(g()); }");
     assert!(
-        await_help(&errors).contains("write `await f()`"),
+        await_help(&errors).contains("call `f()` directly"),
         "{errors:?}"
     );
 }
@@ -177,9 +176,8 @@ fn task_in_sync_code_explains_the_call_is_async() {
     ] {
         let help = await_help(&check(items));
         assert!(
-            help.contains(
-                "`spawn f()` is an async call that gives `Task<i64>`, not its `i64` result"
-            ) && help.contains("mark this function `async` and write `await f()`"),
+            help.contains("`spawn f()` starts a task and gives `Task<i64>`")
+                && help.contains("call `f()` directly"),
             "{items}: {help}"
         );
     }
@@ -196,7 +194,7 @@ fn task_whose_result_does_not_fit_gets_no_await_hint() {
         let errors = in_async(body);
         assert_eq!(errors.len(), 1, "{body}: {errors:?}");
         assert!(
-            !errors[0].helps.iter().any(|h| h.contains("await")),
+            !errors[0].helps.iter().any(|h| h.contains(".join()")),
             "{body}: {errors:?}"
         );
     }

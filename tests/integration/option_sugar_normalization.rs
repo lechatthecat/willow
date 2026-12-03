@@ -167,7 +167,7 @@ fn option_sugar_16_none_in_contextual_ternary() {
 fn option_sugar_17_async_frame_uses_canonical_option() {
     assert_eq!(
         run(
-            r#"async fn make() -> String? { await sleep(1); return None; } async fn main() { let v: Option<String> = await make(); println(v.is_none()); }"#
+            r#"fn make() -> String? { sleep(1); return None; } fn main() { let v: Option<String> = make(); println(v.is_none()); }"#
         ),
         "true\n"
     );

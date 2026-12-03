@@ -1079,7 +1079,7 @@ mod tests {
                 "class",
                 "class Counter { pub value: i64; pub fn get(self) -> i64 { return self.value; } } fn main() { println(new Counter(42).get()); }",
             ),
-            ("async", "async fn main() { await yield(); println(42); }"),
+            ("suspension", "fn main() { yield(); println(42); }"),
         ] {
             let mut warm = AnalysisRevision::default();
             let _symbols = warm.symbols.enter();
@@ -1114,32 +1114,30 @@ mod tests {
         for interface in [false, true] {
             let f = Fixture::new();
             let mut warm = AnalysisRevision::default();
-            for (asynchronous, joined) in [
-                (false, true),
-                (true, true),
-                (true, false),
-                (false, false),
-                (false, true),
+            for (waiting, spawned, joined) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, true),
+                (true, true, false),
+                (false, true, false),
+                (false, true, true),
             ] {
                 let declaration = if interface {
-                    "pub interface Reading extends Sync { fn read(self, x: &mut String) -> Task<String>; }"
+                    "pub interface Reading extends Sync { fn read(self, x: &mut String) -> String; }"
                 } else {
-                    "pub open class Reading { pub open fn read(self, x: &mut String) -> Task<String> { return spawn value(); } }"
+                    "pub open class Reading { pub open fn read(self, x: &mut String) -> String { return x; } }"
                 };
-                let join = if joined { "await task;" } else { "" };
-                f.write("api.wi", &format!("module api; async fn value() -> String {{ return \"v\"; }} {declaration} pub async fn use_reader(reader: Reading) {{ let mut text = \"local\"; let task = reader.read(&text); {join} }}"));
+                let start = if spawned { "spawn " } else { "" };
+                let join = if joined { "task.join();" } else { "" };
+                f.write("api.wi", &format!("module api; {declaration} pub fn use_reader(reader: Reading) {{ let mut text = \"local\"; let task = {start}reader.read(&text); {join} }}"));
                 let relation = if interface { "implements" } else { "extends" };
                 let modifier = if interface { "" } else { "override" };
-                let method = if asynchronous {
-                    "async fn read(self, x: &mut String) -> String { return x; }"
-                } else {
-                    "fn read(self, x: &mut String) -> Task<String> { return spawn value(); }"
-                };
-                f.write("main.wi", &format!("import api::Reading; import api::use_reader; async fn value() -> String {{ return \"v\"; }} class Reader {relation} Reading {{ pub {modifier} {method} }} async fn main() {{ await use_reader(new Reader()); }}"));
+                let wait = if waiting { "yield();" } else { "" };
+                f.write("main.wi", &format!("import api::Reading; import api::use_reader; class Reader {relation} Reading {{ pub {modifier} fn read(self, x: &mut String) -> String {{ {wait} return x; }} }} fn main() {{ use_reader(new Reader()); }}"));
                 assert_eq!(
                     f.compare(&mut warm),
-                    joined,
-                    "interface={interface} async={asynchronous} joined={joined}"
+                    !spawned || joined,
+                    "interface={interface} waiting={waiting} spawned={spawned} joined={joined}"
                 );
             }
         }
@@ -1150,24 +1148,21 @@ mod tests {
         for interface in [false, true] {
             let f = Fixture::new();
             let mut warm = AnalysisRevision::default();
-            for asynchronous in [false, true, false, true] {
+            for (spawned, waiting) in [(false, false), (true, false), (false, true), (true, true)] {
                 let declaration = if interface {
-                    "interface Base extends Sync { fn read(self, x: &mut String) -> Task<String>; }"
+                    "interface Base extends Sync { fn read(self, x: &mut String) -> String; }"
                 } else {
-                    "open class Base { pub open fn read(self, x: &mut String) -> Task<String> { return spawn value(); } }"
+                    "open class Base { pub open fn read(self, x: &mut String) -> String { return x; } }"
                 };
                 let relation = if interface { "implements" } else { "extends" };
                 let override_kw = if interface { "" } else { "override" };
-                let signature = if asynchronous {
-                    "async fn read(self, x: &mut String) -> String { return x; }"
-                } else {
-                    "fn read(self, x: &mut String) -> Task<String> { return spawn value(); }"
-                };
-                f.write("main.wi", &format!("async fn value() -> String {{ return \"v\"; }} {declaration} class Child {relation} Base {{ pub {override_kw} {signature} }} fn use_base(c: Base) {{ let mut text = \"local\"; let task = c.read(&text); }} fn main() {{ use_base(new Child()); }}"));
+                let start = if spawned { "spawn " } else { "" };
+                let wait = if waiting { "yield();" } else { "" };
+                f.write("main.wi", &format!("{declaration} class Child {relation} Base {{ pub {override_kw} fn read(self, x: &mut String) -> String {{ {wait} return x; }} }} fn use_base(c: Base) {{ let mut text = \"local\"; let task = {start}c.read(&text); }} fn main() {{ use_base(new Child()); }}"));
                 assert_eq!(
                     f.compare(&mut warm),
-                    !asynchronous,
-                    "interface={interface} async={asynchronous}"
+                    !spawned,
+                    "interface={interface} spawned={spawned} waiting={waiting}"
                 );
             }
         }
@@ -1740,17 +1735,28 @@ mod tests {
         f.write("lib.wi", "pub interface I extends Sync { fn get(self)->i64; } pub fn read(i:I)->i64{return i.get();} pub fn apply(f:fn(i64)->i64)->i64{return f(41);}");
         let prefix = "import lib; class Box implements lib::I { pub fn get(self)->i64{return 42;} } fn add(x:i64)->i64{return x+1;}";
         let good = format!(
-            "{prefix} async fn main(){{println(lib::read(new Box()));println(lib::apply(add));}}"
+            "{prefix} fn main(){{println((spawn lib::read(new Box())).join());println((spawn lib::apply(add)).join());}}"
         );
         f.write("main.wi", &good);
         let mut warm = AnalysisRevision::default();
         let _symbols = warm.symbols.enter();
-        assert!(f.compare(&mut warm));
+        let accepted = f.compare(&mut warm);
+        if !accepted {
+            let mut diagnostics = Diagnostics::default();
+            let _ = CompilerSession::new(
+                f.0.join("main.wi").to_str().unwrap(),
+                "",
+                &crate::CompilerOptions::debug(),
+                None,
+            )
+            .analysis_with_emitter(&mut diagnostics);
+            panic!("known implementation source rejected: {:?}", diagnostics.0);
+        }
         assert!(f.compare(&mut warm));
         assert_eq!(warm.typechecks, 0);
         f.write(
             "main.wi",
-            "import lib; async fn run(i:lib::I)->i64{return lib::read(i);} fn main(){}",
+            "import lib; fn run(i:lib::I)->i64{return (spawn lib::read(i)).join();} fn main(){}",
         );
         assert!(!f.compare(&mut warm));
         f.write("main.wi", &good);
@@ -2228,6 +2234,81 @@ mod tests {
     }
 
     #[test]
+    fn revision_imported_loan_retention_and_pending_labels_match_cold() {
+        for retained_operation in ["sink(value);", "let saved = || value[0];"] {
+            for (boundary, code) in [
+                ("let owned = Mutex::new(value);", "E2408"),
+                ("let task = spawn consume(value); task.join();", "E2402"),
+            ] {
+                let f = Fixture::new();
+                let mut warm = AnalysisRevision::default();
+                let _symbols = warm.symbols.enter();
+                let entry = f.0.join("main.wi");
+                let mut options = crate::CompilerOptions::debug();
+                options.enforce_send_sync = true;
+                for (retaining, prefix) in [
+                    (false, ""),
+                    (false, "// moved importer\n"),
+                    (true, "// moved importer\n"),
+                    (true, "\n// moved importer again\n"),
+                    (false, "\n// moved importer again\n"),
+                ] {
+                    let operation = if retaining {
+                        retained_operation
+                    } else {
+                        "println(value[0]);"
+                    };
+                    f.write("worker.wi", &format!("import std::collections::Array; pub fn touch(value: Array<i64>, sink: fn(Array<i64>)) {{ {operation} }}"));
+                    let body =
+                        format!("let value = [1]; worker::touch(value, consume); {boundary}");
+                    let extra = (0..3)
+                        .map(|i| format!("fn pending{i}() {{ {body} }}"))
+                        .collect::<String>();
+                    f.write("main.wi", &format!("{prefix}import std::collections::Array; import worker; fn consume(value: Array<i64>) {{ println(value[0]); }} {extra} fn main() {{ {body} }}"));
+                    for _ in 0..2 {
+                        let session =
+                            || CompilerSession::new(entry.to_str().unwrap(), "", &options, None);
+                        let mut incremental_diagnostics = Diagnostics::default();
+                        let mut cold_diagnostics = Diagnostics::default();
+                        let incremental = warm.analyze(session(), &mut incremental_diagnostics);
+                        let cold = session().analysis_with_emitter(&mut cold_diagnostics);
+                        assert_eq!(
+                            incremental_diagnostics.0, cold_diagnostics.0,
+                            "retaining={retaining}, boundary={boundary}, prefix={prefix:?}"
+                        );
+                        assert_eq!(
+                            incremental.is_ok(),
+                            !retaining,
+                            "{:?}",
+                            incremental_diagnostics.0
+                        );
+                        assert_eq!(cold.is_ok(), !retaining, "{:?}", cold_diagnostics.0);
+                        if retaining {
+                            assert_eq!(
+                                incremental_diagnostics
+                                    .0
+                                    .iter()
+                                    .filter(|diagnostic| diagnostic["code"] == code)
+                                    .count(),
+                                4,
+                                "missing {code}: {:?}",
+                                incremental_diagnostics.0
+                            );
+                        }
+                    }
+                    if !retaining {
+                        assert_eq!(
+                            warm.typechecks, 0,
+                            "unchanged successful revision reuses all bodies"
+                        );
+                        assert!(warm.reused_bodies > 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn revision_imported_interface_waits_match_cold_after_body_edits() {
         let f = Fixture::new();
         f.write(
@@ -2247,7 +2328,7 @@ mod tests {
     #[test]
     fn revision_imported_lock_default_edits_match_cold() {
         let f = Fixture::new();
-        f.write("main.wi", "import impls; async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let runner = new impls::Runner(); lock m as value { runner.run(ch); } }");
+        f.write("main.wi", "import impls; fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let runner = new impls::Runner(); lock m as value { runner.run(ch); } }");
         f.write(
             "impls.wi",
             "import proto; pub class Runner implements proto::Receiver {}",
@@ -2268,30 +2349,25 @@ mod tests {
 
     #[test]
     fn revision_imported_lock_wait_async_and_witness_edits_match_cold() {
-        // `main.wi` stays fixed per call form; only the imported signature
-        // changes, so every flip must invalidate main through the import.
-        // A bare call accepts only a sync callee (async is E0814); a spawned
-        // call accepts only an async callee (sync is E0815).
-        for (start, sync_ok, async_ok) in [("", None, false), ("spawn ", Some(false), true)] {
+        // The consumer stays fixed per call form. Imported waiting-effect and
+        // witness-coordinate edits must invalidate ordinary lock-held calls.
+        // Spawn publishes a child; its waiting body runs outside this lock.
+        for start in ["", "spawn "] {
             let f = Fixture::new();
             let mut warm = AnalysisRevision::default();
             let _symbols = warm.symbols.enter();
-            f.write("main.wi", &format!("import worker; async fn main() {{ let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); lock m as value {{ {start}worker::run(ch); }} }}"));
+            f.write("main.wi", &format!("import worker; fn main() {{ let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); lock m as value {{ {start}worker::run(ch); }} }}"));
             for (body, sync_allowed) in [
                 ("pub fn run(ch: Channel<i64>) {}", true),
                 ("pub fn run(ch: Channel<i64>) { ch.recv(); }", false),
                 ("\n\n pub fn run(ch: Channel<i64>) { ch.recv(); }", false),
-                // Keep body offsets identical across sync/async signature edits.
+                // Move the witness without changing the declaration contract.
                 ("pub       fn run(ch: Channel<i64>) { ch.recv(); }", false),
-                ("pub async fn run(ch: Channel<i64>) { ch.recv(); }", true),
+                ("pub fn run(ch: Channel<i64>) { yield(); }", false),
                 ("pub       fn run(ch: Channel<i64>) { ch.recv(); }", false),
                 ("pub fn run(ch: Channel<i64>) {}", true),
             ] {
-                let allowed = if body.contains("async") {
-                    async_ok
-                } else {
-                    sync_ok.unwrap_or(sync_allowed)
-                };
+                let allowed = !start.is_empty() || sync_allowed;
                 f.write("worker.wi", body);
                 assert_eq!(f.compare(&mut warm), allowed, "{start}{body}");
                 assert_eq!(f.compare(&mut warm), allowed, "{start}{body}");
@@ -2302,7 +2378,7 @@ mod tests {
     #[test]
     fn revision_effect_changes_recheck_lock_effects() {
         let f = Fixture::new();
-        f.write("main.wi", "import value; import independent; async fn main() { let mutex = Mutex::new(0); let ch: Channel<i64> = Channel::new(); lock mutex as n { let v = value::get(ch); } }");
+        f.write("main.wi", "import value; import independent; fn main() { let mutex = Mutex::new(0); let ch: Channel<i64> = Channel::new(); lock mutex as n { let v = value::get(ch); } }");
         f.write("independent.wi", "pub fn untouched() {}");
         f.write(
             "value.wi",

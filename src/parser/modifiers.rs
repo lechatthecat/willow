@@ -45,9 +45,41 @@ impl Parser {
         }
     }
 
-    pub(super) fn parse_async_modifier(&mut self, mut modifiers: Modifiers) -> Modifiers {
-        modifiers.set(Modifiers::ASYNC, self.eat(TokenKind::Async));
-        modifiers
+    /// `async` was a function modifier. Every function may now wait, so it
+    /// is reported with a removal fix and the declaration parses on as `fn`.
+    pub(super) fn reject_async_modifier(&mut self) {
+        if !self.check(TokenKind::Async) {
+            return;
+        }
+        let keyword = self.current_span();
+        self.advance();
+        let next = self.current_span();
+        if !self.check(TokenKind::Fn) {
+            self.recovered_errors.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0105,
+                    "`async` cannot modify this declaration",
+                )
+                .with_label(Label::primary(keyword, "invalid modifier")),
+            );
+            return;
+        }
+        self.recovered_errors.push(
+            Diagnostic::new(Severity::Error, ErrorCode::E0816, "`async fn` has been removed")
+                .with_label(Label::primary(keyword, "removed modifier"))
+                .with_note(
+                    "every function may wait; a call runs in the current task and `spawn f(args)` starts a new task",
+                )
+                .with_fix(crate::diagnostics::FixSuggestion::new(
+                    crate::diagnostics::Span {
+                        end: next.start,
+                        ..keyword
+                    },
+                    "",
+                    "remove `async`",
+                )),
+        );
     }
 
     fn callable_modifiers(&mut self, mut modifiers: Modifiers, site: Site) -> Modifiers {
@@ -55,7 +87,8 @@ impl Parser {
         if matches!(site, Site::Member) {
             modifiers.set(Modifiers::OVERRIDE, self.eat(TokenKind::Override));
         }
-        self.parse_async_modifier(modifiers)
+        self.reject_async_modifier();
+        modifiers
     }
 
     pub(super) fn parse_item_modifiers(&mut self) -> Modifiers {
@@ -109,10 +142,10 @@ impl Parser {
         if !contracts.is_empty() {
             return Err(self.err(ErrorCode::E0105, "effect contracts require a method"));
         }
-        if modifiers.intersects(Modifiers::OPEN | Modifiers::OVERRIDE | Modifiers::ASYNC) {
+        if modifiers.intersects(Modifiers::OPEN | Modifiers::OVERRIDE) {
             return Err(self.err(
                 ErrorCode::E0105,
-                "`open`, `override`, and `async` can only be used on methods",
+                "`open` and `override` can only be used on methods",
             ));
         }
         if self.eat(TokenKind::Mut) {
@@ -138,8 +171,8 @@ mod tests {
     fn declaration_modifiers_preserve_flat_artifact_fields() {
         let source = "pub open class C {
             prot init(self) {} pub static mut open: i64 = 1;
-            prot static open override async fn work() {}
-        } pub open async fn f() {}";
+            prot static open override fn work() {}
+        } pub open fn f() {}";
         let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
         assert!(errors.is_empty(), "{errors:?}");
         let wire = serde_json::to_value(&program).unwrap();
@@ -157,9 +190,9 @@ mod tests {
             ),
             (
                 &class["methods"][0],
-                json!({"public": false, "protected": true, "is_async": true, "is_open": true, "is_override": true, "is_static": true}),
+                json!({"public": false, "protected": true, "is_open": true, "is_override": true, "is_static": true}),
             ),
-            (function, json!({"public": true, "is_async": true})),
+            (function, json!({"public": true})),
         ] {
             let actual: serde_json::Map<_, _> = decl
                 .as_object()
@@ -171,7 +204,6 @@ mod tests {
                         "public"
                             | "protected"
                             | "is_static"
-                            | "is_async"
                             | "is_open"
                             | "is_override"
                             | "is_mut"

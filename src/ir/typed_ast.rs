@@ -160,7 +160,6 @@ pub struct HirSignature {
     pub param_modes: Vec<crate::parser::ast::ParamMode>,
     pub return_type: Type,
     pub is_static: bool,
-    pub is_async: bool,
 }
 
 impl HirResolution {
@@ -239,8 +238,6 @@ pub struct HirFunction {
     pub requires: Vec<HirExpr>,
     pub ensures: Vec<HirExpr>,
     pub name: FunctionId,
-    /// Whether this body is compiled as a cooperative poll state machine.
-    pub is_async: bool,
     pub params: Vec<HirParam>,
     pub return_type: Type,
     pub body: Vec<HirStmt>,
@@ -421,6 +418,7 @@ impl HirExpr {
 
     /// The physical ancestor path to one borrowed node, including both ends.
     /// Pointer identity distinguishes repeated expressions with equal spans.
+    #[cfg(test)]
     pub(crate) fn path_to(&self, target: &HirExpr) -> Option<Vec<&HirExpr>> {
         let mut pending = vec![(self, false)];
         let mut path = Vec::new();
@@ -491,7 +489,7 @@ impl HirExpr {
             HirExprKind::ObjectLiteral { fields, .. } => fields.iter().map(|(_, e)| e).collect(),
             HirExprKind::ReferenceArg { place } => vec![place],
             HirExprKind::Range { start, end } => vec![start, end],
-            HirExprKind::Await { inner, .. } | HirExprKind::TryPropagate { inner } => vec![inner],
+            HirExprKind::Spawn { call: inner } | HirExprKind::TryPropagate { inner } => vec![inner],
             HirExprKind::Lambda { body, .. } => nested_exprs(body),
             HirExprKind::Match { scrutinee, arms } => {
                 let mut out = vec![&**scrutinee];
@@ -804,12 +802,12 @@ pub enum HirExprKind {
         start: Box<HirExpr>,
         end: Box<HirExpr>,
     },
-    /// `await task`; `ty` is the `T` of the awaited `Task<T>`/`Future<T>`.
-    Await {
-        inner: Box<HirExpr>,
-        /// `await f(args)` of a call not started with `spawn`: the callee runs
-        /// inside the awaiting task instead of as a scheduler task.
-        direct: bool,
+    /// `spawn call`; `ty` is `Task<T>` and `call` is the started call
+    /// (`Call`, `MethodCall` or `StaticCall`) typed `T`. The callee, receiver
+    /// and arguments are evaluated once in the parent; the call body runs as
+    /// a new scheduler task.
+    Spawn {
+        call: Box<HirExpr>,
     },
     /// `expr?`; `ty` is the success `T` of the inner `Result<T, E>`/`Option<T>`.
     TryPropagate {
@@ -859,9 +857,12 @@ pub enum HirSelectCaseKind {
     Timeout {
         millis: HirExpr,
     },
+    /// `let v = t.join()` binds `T`; `t.join_result()` (`cancel_aware`)
+    /// binds `Result<T, Cancelled>`.
     Join {
         binding: String,
         task: HirExpr,
+        cancel_aware: bool,
     },
     Default,
 }

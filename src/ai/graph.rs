@@ -203,7 +203,10 @@ impl<'a> Index<'a> {
     }
 }
 
-pub(super) fn propagate(functions: &mut [Function]) -> usize {
+pub(super) fn propagate(
+    functions: &mut [Function],
+    spawn_only_edges: &std::collections::HashSet<(usize, usize)>,
+) -> usize {
     let mut edge_visits = 0;
     let callers = Index::new(functions).callers;
     let mut queue: VecDeque<_> = (0..functions.len()).collect();
@@ -212,7 +215,12 @@ pub(super) fn propagate(functions: &mut [Function]) -> usize {
         queued[i] = false;
         for &j in &callers[i] {
             edge_visits += 1;
-            let bits = functions[j].runtime_effects | functions[i].runtime_effects;
+            let transmitted = if spawn_only_edges.contains(&(j, i)) {
+                functions[i].runtime_effects & !RuntimeEffects::MAY_SUSPEND.bits()
+            } else {
+                functions[i].runtime_effects
+            };
+            let bits = functions[j].runtime_effects | transmitted;
             let unknown = functions[j].unknown | functions[i].unknown;
             if bits != functions[j].runtime_effects || unknown != functions[j].unknown {
                 functions[j].runtime_effects = bits;
@@ -528,7 +536,7 @@ mod tests {
                         end: 2,
                     });
                 }
-                propagate(&mut functions);
+                propagate(&mut functions, &Default::default());
                 let snapshot = Snapshot {
                     edit_context: None,
                     semantic: Default::default(),
@@ -726,7 +734,7 @@ mod tests {
             }
             functions[n / 2].runtime_effects = RuntimeEffects::ALL.bits();
             functions[n / 2].unknown = true;
-            let visits = propagate(&mut functions);
+            let visits = propagate(&mut functions, &Default::default());
             assert!(
                 functions
                     .iter()
@@ -735,5 +743,44 @@ mod tests {
             assert!(visits <= 2 * n);
             println!("effect-cycle nodes={n} edge_visits={visits}");
         }
+    }
+
+    #[test]
+    fn spawned_edges_mask_unknown_child_suspension_through_cycles() {
+        for n in [16, 64, 256, 1024] {
+            let mut functions: Vec<_> = (0..n).map(node).collect();
+            for (i, f) in functions.iter_mut().enumerate().skip(1) {
+                f.callees = vec![format!("f{}", if i + 1 == n { 1 } else { i + 1 })];
+            }
+            functions[0].callees = vec!["f1".into()];
+            functions[n - 1].runtime_effects = RuntimeEffects::ALL.bits();
+            functions[n - 1].unknown = true;
+            let visits = propagate(&mut functions, &[(0, 1)].into());
+            assert_eq!(
+                functions[0].runtime_effects,
+                RuntimeEffects::ALL
+                    .difference(RuntimeEffects::MAY_SUSPEND)
+                    .bits()
+            );
+            assert!(functions.iter().all(|function| function.unknown));
+            assert!(
+                functions[1..]
+                    .iter()
+                    .all(|function| function.runtime_effects == RuntimeEffects::ALL.bits())
+            );
+            assert!(visits <= 3 * n, "n={n} visits={visits}");
+        }
+    }
+
+    #[test]
+    fn ordinary_path_restores_suspension_beside_a_spawn_edge() {
+        let mut functions: Vec<_> = (0..3).map(node).collect();
+        functions[0].callees = vec!["f1".into(), "f2".into()];
+        functions[2].callees = vec!["f1".into()];
+        functions[1].runtime_effects = RuntimeEffects::ALL.bits();
+        functions[1].unknown = true;
+        propagate(&mut functions, &[(0, 1)].into());
+        assert_eq!(functions[0].runtime_effects, RuntimeEffects::ALL.bits());
+        assert!(functions[0].unknown);
     }
 }

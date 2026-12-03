@@ -299,31 +299,31 @@ fn main() {
 fn async_let_chains_and_guards_with_nested_patterns_run() {
     assert_runs(
         r#"
-async fn lookup(n: i64) -> Option<i64> {
-    await sleep(1);
+fn lookup(n: i64) -> Option<i64> {
+    sleep(1);
     if n > 0 { return Some(n * 2); }
     return None;
 }
 
-async fn pipeline(o: Option<Result<i64, String>>) -> i64 {
-    if let Some(Ok(n)) = o && let Some(doubled) = await lookup(n) && doubled > 4 {
-        await sleep(1);
+fn pipeline(o: Option<Result<i64, String>>) -> i64 {
+    if let Some(Ok(n)) = o && let Some(doubled) = lookup(n) && doubled > 4 {
+        sleep(1);
         return doubled + n;
     }
     return match o {
-        Some(Err(msg)) if let Some(6) = await lookup(msg.len()) => 100,
+        Some(Err(msg)) if let Some(6) = lookup(msg.len()) => 100,
         Some(Err(msg)) => msg.len(),
         Some(Ok(_)) => -1,
         None => -2,
     };
 }
 
-async fn main() {
-    println(await pipeline(Some(Ok(5))));
-    println(await pipeline(Some(Ok(1))));
-    println(await pipeline(Some(Err("abc"))));
-    println(await pipeline(Some(Err("ab"))));
-    println(await pipeline(None));
+fn main() {
+    println(pipeline(Some(Ok(5))));
+    println(pipeline(Some(Ok(1))));
+    println(pipeline(Some(Err("abc"))));
+    println(pipeline(Some(Err("ab"))));
+    println(pipeline(None));
 }
 "#,
         "15\n-1\n100\n2\n-2\n",

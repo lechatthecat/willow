@@ -3,16 +3,16 @@
 // return read(&value);
 // let tasks = [read(&value)];
 // let task = read(&value); save(task);
-// let task = read(&value); // leaving this block without await
+// let task = spawn read(&value); // leaving this block without joining
 //
 // E1707 is reserved for unsupported reference types (for example fn pointers).
-async fn read(value: &i64) -> i64 {
-    await yield();
+fn read(value: &i64) -> i64 {
+    yield();
     return value;
 }
-async fn main() {
+fn main() {
     let value = 42;
     let task = spawn read(&value);
-    let result = await task;
+    let result = task.join();
     println(result);
 }

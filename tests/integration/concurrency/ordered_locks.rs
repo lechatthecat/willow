@@ -12,17 +12,17 @@ fn assert_ordered_run(source: &str, expected: &str) {
 fn ordered_locks_same_class_parameters_preserve_source_bindings() {
     assert_ordered_run(
         r#"
-async fn combine(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
+fn combine(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
     lock b as mut right, a as mut left {
         right = right + 2;
         left = left + 1;
         return left * 100 + right;
     }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(10);
     let b = Mutex::new(20);
-    println(await combine(a, b));
+    println(combine(a, b));
     lock a as left, b as right { println(left * 100 + right); }
 }
 "#,
@@ -34,7 +34,7 @@ async fn main() {
 fn ordered_locks_heterogeneous_mutex_and_rwlock_modes() {
     assert_ordered_run(
         r#"
-async fn main() {
+fn main() {
     let number = Mutex::new(10);
     let flag = Mutex::new(false);
     let source = RwLock::new(4);
@@ -64,7 +64,7 @@ fn pick(m: Mutex<i64>, calls: BlockingCell<i64>, digit: i64) -> Mutex<i64> {
     calls.set(calls.get() * 10 + digit);
     return m;
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(10);
     let b = Mutex::new(20);
     let calls = BlockingCell::new(0);
@@ -83,7 +83,7 @@ async fn main() {
 fn ordered_locks_break_and_continue_commit_all_bindings() {
     assert_ordered_run(
         r#"
-async fn main() {
+fn main() {
     let a = Mutex::new(0);
     let b = Mutex::new(0);
     let mut n = 0;
@@ -107,7 +107,7 @@ async fn main() {
 fn ordered_locks_recovered_panic_commits_and_releases_all() {
     assert_ordered_run(
         r#"
-async fn risky(a: Mutex<i64>, b: Mutex<i64>, fail: bool) {
+fn risky(a: Mutex<i64>, b: Mutex<i64>, fail: bool) {
     defer match recover() {
         Some(_) => println("recovered"),
         None => { }
@@ -118,11 +118,11 @@ async fn risky(a: Mutex<i64>, b: Mutex<i64>, fail: bool) {
         if fail { panic("group body"); }
     }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(0);
     let b = Mutex::new(0);
-    await risky(a, b, true);
-    await risky(a, b, false);
+    risky(a, b, true);
+    risky(a, b, false);
     lock a as x, b as y { println(x); println(y); }
 }
 "#,
@@ -134,14 +134,14 @@ async fn main() {
 fn ordered_locks_distinct_nested_acquisitions_commit_on_return() {
     assert_ordered_run(
         r#"
-async fn nested() -> i64 {
+fn nested() -> i64 {
     let a = Mutex::new(10);
     let b = Mutex::new(20);
     lock a as x {
         lock b as y { return x + y; }
     }
 }
-async fn main() { println(await nested()); }
+fn main() { println(nested()); }
 "#,
         "30\n",
     );
@@ -151,7 +151,7 @@ async fn main() { println(await nested()); }
 fn ordered_locks_static_alias_is_rejected() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
     let alias = a;
     lock a as x, alias as y { println(x + y); }
@@ -165,17 +165,17 @@ async fn main() {
 fn ordered_locks_unknown_duplicate_recovers_without_leaking_prefix() {
     assert_ordered_run(
         r#"
-async fn duplicate(prefix: Mutex<i64>, a: Mutex<i64>, b: Mutex<i64>) {
+fn duplicate(prefix: Mutex<i64>, a: Mutex<i64>, b: Mutex<i64>) {
     defer match recover() {
         Some(_) => println("duplicate rejected"),
         None => println("unexpected success"),
     }
     lock prefix as p, a as x, b as y { println("unexpected entry"); }
 }
-async fn main() {
+fn main() {
     let prefix = Mutex::new(1);
     let a = Mutex::new(2);
-    await duplicate(prefix, a, a);
+    duplicate(prefix, a, a);
     lock prefix as p, a as x { println(p + x); }
 }
 "#,
@@ -187,10 +187,10 @@ async fn main() {
 fn ordered_locks_wait_in_group_remains_rejected() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
     let b = Mutex::new(2);
-    lock a as x, b as y { await sleep(1); }
+    lock a as x, b as y { sleep(1); }
 }
 "#,
         &["E2604"],
@@ -201,10 +201,10 @@ async fn main() {
 fn ordered_locks_wait_in_nested_section_remains_rejected() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
     let b = Mutex::new(2);
-    lock a as x { lock b as y { await yield(); } }
+    lock a as x { lock b as y { yield(); } }
 }
 "#,
         &["E2604"],
@@ -215,7 +215,7 @@ async fn main() {
 fn ordered_locks_held_cancellation_commits_before_outer_cleanup() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn victim(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool,
+fn victim(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool,
                 next_entered: AtomicBool) {
     defer {
         while !next_entered.load() { }
@@ -229,23 +229,23 @@ async fn victim(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool,
         while true { x = x; }
     }
 }
-async fn contender(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool) {
+fn contender(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool) {
     lock a as x, b as y { entered.store(true); }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(0);
     let b = Mutex::new(0);
     let entered = AtomicBool::new(false);
     let next_entered = AtomicBool::new(false);
     let stopped = spawn victim(a, b, entered, next_entered);
-    while !entered.load() { await yield(); }
+    while !entered.load() { yield(); }
     let next = spawn contender(a, b, next_entered);
     stopped.cancel();
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(_) => println("unexpected completion"),
         Err(Cancelled) => { }
     }
-    await next;
+    next.join();
     lock a as x, b as y { println(x); println(y); }
 }
 "#,
@@ -267,17 +267,17 @@ class Add implements Step {
 }
 fn helper(n: i64) -> i64 { return n * 2; }
 fn twice(n: i64) -> i64 { return n * 2; }
-async fn update(m: Mutex<i64>, flag: AtomicBool, s: Step, f: fn(i64) -> i64) {
+fn update(m: Mutex<i64>, flag: AtomicBool, s: Step, f: fn(i64) -> i64) {
     lock m as mut x {
         flag.store(true);
         x = f(s.step(helper(x)));
     }
 }
-async fn main() {
+fn main() {
     let text = Mutex::new("abc");
     let number = Mutex::new(1);
     let flag = AtomicBool::new(false);
-    await update(number, flag, new Add(), twice);
+    update(number, flag, new Add(), twice);
     lock text as t, number as n {
         println(t.len());
         println(n);
@@ -293,7 +293,7 @@ async fn main() {
 fn ordered_locks_panic_commits_live_gc_member_value() {
     assert_ordered_run(
         r#"
-async fn risky(a: Mutex<i64>, b: Mutex<String>, fail: bool) {
+fn risky(a: Mutex<i64>, b: Mutex<String>, fail: bool) {
     defer match recover() {
         Some(_) => println("recovered"),
         None => { }
@@ -304,12 +304,12 @@ async fn risky(a: Mutex<i64>, b: Mutex<String>, fail: bool) {
         y = "new";
     }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
     let b = Mutex::new("old");
-    await risky(a, b, true);
+    risky(a, b, true);
     lock b as y { println(y); }
-    await risky(a, b, false);
+    risky(a, b, false);
     lock b as y { println(y); }
 }
 "#,
@@ -322,7 +322,7 @@ fn ordered_locks_factory_locks_are_told_to_use_a_group() {
     assert_compile_error_contains(
         r#"
 fn make(value: i64) -> Mutex<i64> { return Mutex::new(value); }
-async fn main() {
+fn main() {
     let a = make(1);
     let b = make(2);
     lock a as x { lock b as y { println(x + y); } }
@@ -337,7 +337,7 @@ async fn main() {
     assert_ordered_run(
         r#"
 fn make(value: i64) -> Mutex<i64> { return Mutex::new(value); }
-async fn main() {
+fn main() {
     let a = make(1);
     let b = make(2);
     lock a as x, b as y { println(x + y); }
@@ -355,8 +355,7 @@ fn ordered_locks_known_and_unknown_locks_of_one_type_get_the_group_help() {
     ] {
         assert_compile_error_contains(
             &format!(
-                "async fn f(a: Mutex<i64>) {{ let own = Mutex::new(1); {nest} }} \
-                 async fn main() {{ await f(Mutex::new(2)); }}"
+                "fn f(a: Mutex<i64>) {{ let own = Mutex::new(1); {nest} }} fn main() {{ f(Mutex::new(2)); }}"
             ),
             &[
                 "E2605",
@@ -377,9 +376,7 @@ fn ordered_locks_two_known_locks_under_an_unknown_lock_get_the_group_help() {
     ] {
         assert_compile_error_contains(
             &format!(
-                "async fn f(u: Mutex<i64>) {{ \
-                 let a = Mutex::new(1); let b = Mutex::new(2); {body} }} \
-                 async fn main() {{ await f(Mutex::new(3)); }}"
+                "fn f(u: Mutex<i64>) {{ let a = Mutex::new(1); let b = Mutex::new(2); {body} }} fn main() {{ f(Mutex::new(3)); }}"
             ),
             &[
                 "E2605",
@@ -394,14 +391,14 @@ fn ordered_locks_two_known_locks_under_an_unknown_lock_get_the_group_help() {
 fn ordered_locks_reverse_known_locks_beside_an_unknown_lock_get_both_helps() {
     assert_compile_error_contains(
         r#"
-async fn f(u: Mutex<i64>) {
+fn f(u: Mutex<i64>) {
     let a = Mutex::new(1);
     let b = Mutex::new(2);
     lock a as x { lock b as y { println(x + y); } }
     lock b as y { lock a as x { println(x + y); } }
     lock a as x { lock u as y { println(x + y); } }
 }
-async fn main() { await f(Mutex::new(3)); }
+fn main() { f(Mutex::new(3)); }
 "#,
         &[
             "E2605",
@@ -416,13 +413,13 @@ async fn main() { await f(Mutex::new(3)); }
 fn ordered_locks_reverse_known_locks_keep_the_order_help() {
     let stderr = compile_error_stderr(
         r#"
-async fn typed(x: Mutex<i64>) { lock x as v { println(v); } }
-async fn main() {
+fn typed(x: Mutex<i64>) { lock x as v { println(v); } }
+fn main() {
     let a = Mutex::new(1);
     let b = Mutex::new(2);
     lock a as x { lock b as y { println(x + y); } }
     lock b as y { lock a as x { println(x + y); } }
-    await typed(a);
+    typed(a);
 }
 "#,
     );
@@ -439,11 +436,11 @@ async fn main() {
 fn ordered_locks_reverse_type_classes_keep_the_unknown_origin_note() {
     let stderr = compile_error_stderr(
         r#"
-async fn f(a: Mutex<i64>, b: Mutex<bool>) {
+fn f(a: Mutex<i64>, b: Mutex<bool>) {
     lock a as x { lock b as y { println(x); println(y); } }
     lock b as y { lock a as x { println(x); println(y); } }
 }
-async fn main() { await f(Mutex::new(1), Mutex::new(true)); }
+fn main() { f(Mutex::new(1), Mutex::new(true)); }
 "#,
     );
     assert!(
@@ -458,7 +455,7 @@ async fn main() { await f(Mutex::new(1), Mutex::new(true)); }
 fn ordered_locks_parent_and_child_allocation_nest() {
     assert_ordered_run(
         r#"
-async fn main() {
+fn main() {
     let parent = Mutex::new(Mutex::new(7));
     lock parent as child {
         lock child as mut value { value = value + 1; }
@@ -474,7 +471,7 @@ async fn main() {
 fn ordered_locks_parent_and_child_parameter_nest() {
     assert_ordered_run(
         r#"
-async fn bump(parent: Mutex<Mutex<i64>>) -> i64 {
+fn bump(parent: Mutex<Mutex<i64>>) -> i64 {
     lock parent as child {
         lock child as mut value {
             value = value + 1;
@@ -482,10 +479,10 @@ async fn bump(parent: Mutex<Mutex<i64>>) -> i64 {
         }
     }
 }
-async fn main() {
+fn main() {
     let parent = Mutex::new(Mutex::new(7));
-    println(await bump(parent));
-    println(await bump(parent));
+    println(bump(parent));
+    println(bump(parent));
 }
 "#,
         "8\n9\n",
@@ -496,7 +493,7 @@ async fn main() {
 fn ordered_locks_replaced_child_stays_in_its_type_class() {
     assert_ordered_run(
         r#"
-async fn main() {
+fn main() {
     let parent = Mutex::new(Mutex::new(1));
     lock parent as mut child {
         child = Mutex::new(5);
@@ -512,7 +509,7 @@ async fn main() {
 fn ordered_locks_child_then_parent_is_a_cycle() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let child = Mutex::new(1);
     let parent = Mutex::new(child);
     lock parent as held { lock held as value { println(value); } }
@@ -527,7 +524,7 @@ async fn main() {
 fn ordered_locks_child_and_known_lock_of_its_type_are_rejected() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let child = Mutex::new(1);
     let parent = Mutex::new(child);
     lock parent as held {
@@ -545,19 +542,19 @@ async fn main() {
 fn ordered_locks_same_type_parameters_need_a_group() {
     assert_compile_error_contains(
         r#"
-async fn f(a: Mutex<i64>, b: Mutex<i64>) {
+fn f(a: Mutex<i64>, b: Mutex<i64>) {
     lock a as x { lock b as y { println(x + y); } }
 }
-async fn main() { await f(Mutex::new(1), Mutex::new(2)); }
+fn main() { f(Mutex::new(1), Mutex::new(2)); }
 "#,
         &["E2605", "cannot be told apart", "acquire them together"],
     );
     assert_ordered_run(
         r#"
-async fn f(a: Mutex<i64>, b: Mutex<i64>) {
+fn f(a: Mutex<i64>, b: Mutex<i64>) {
     lock a as x, b as y { println(x + y); }
 }
-async fn main() { await f(Mutex::new(1), Mutex::new(2)); }
+fn main() { f(Mutex::new(1), Mutex::new(2)); }
 "#,
         "3\n",
     );
@@ -567,26 +564,26 @@ async fn main() { await f(Mutex::new(1), Mutex::new(2)); }
 fn ordered_locks_distinct_type_parameters_nest_in_one_order() {
     assert_ordered_run(
         r#"
-async fn f(a: Mutex<i64>, b: Mutex<String>) {
+fn f(a: Mutex<i64>, b: Mutex<String>) {
     lock a as x { lock b as y { println(x); println(y); } }
 }
-async fn main() { await f(Mutex::new(1), Mutex::new("two")); }
+fn main() { f(Mutex::new(1), Mutex::new("two")); }
 "#,
         "1\ntwo\n",
     );
     assert_compile_error_contains(
         r#"
-async fn f(a: Mutex<i64>, b: Mutex<String>) {
+fn f(a: Mutex<i64>, b: Mutex<String>) {
     lock a as x { lock b as y { println(x); } }
 }
-async fn g(a: Mutex<i64>, b: Mutex<String>) {
+fn g(a: Mutex<i64>, b: Mutex<String>) {
     lock b as y { lock a as x { println(x); } }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
     let b = Mutex::new("two");
-    await f(a, b);
-    await g(a, b);
+    f(a, b);
+    g(a, b);
 }
 "#,
         &["E2605", "cycle"],
@@ -601,12 +598,12 @@ class Node {
     pub value: i64;
     pub next: Mutex<Node>;
 }
-async fn walk(head: Mutex<Node>) {
+fn walk(head: Mutex<Node>) {
     lock head as node {
         lock node.next as following { println(following.value); }
     }
 }
-async fn main() { }
+fn main() { }
 "#,
         &["E2605", "reached only through another held lock"],
     );
@@ -624,11 +621,11 @@ fn ordered_locks_parent_child_example_runs_with_its_list_walk() {
 fn ordered_locks_collection_elements_of_one_type_are_rejected() {
     assert_compile_error_contains(
         r#"
-async fn f(a: Mutex<i64>, b: Mutex<i64>) {
+fn f(a: Mutex<i64>, b: Mutex<i64>) {
     let locks = [a, b];
     lock locks[0] as x { lock locks[1] as y { println(x + y); } }
 }
-async fn main() { await f(Mutex::new(1), Mutex::new(2)); }
+fn main() { f(Mutex::new(1), Mutex::new(2)); }
 "#,
         &["E2605"],
     );
@@ -638,10 +635,10 @@ async fn main() { await f(Mutex::new(1), Mutex::new(2)); }
 fn ordered_locks_type_parameter_has_no_type_class() {
     assert_compile_error_contains(
         r#"
-async fn f<T>(a: Mutex<T>, b: Mutex<i64>) {
+fn f<T>(a: Mutex<T>, b: Mutex<i64>) {
     lock a as x { lock b as y { println(y); } }
 }
-async fn main() { await f(Mutex::new("x"), Mutex::new(2)); }
+fn main() { f(Mutex::new("x"), Mutex::new(2)); }
 "#,
         &["E2605", "lock identity or ordering is unknown"],
     );
@@ -651,20 +648,20 @@ async fn main() { await f(Mutex::new("x"), Mutex::new(2)); }
 fn ordered_locks_known_locks_in_generic_bodies_stay_conservative() {
     assert_compile_error_contains(
         r#"
-async fn typed(x: Mutex<String>, y: Mutex<i64>) {
+fn typed(x: Mutex<String>, y: Mutex<i64>) {
     lock x as s { lock y as v { println(v); } }
 }
 class Holder<T> {
     pub v: i64;
     pub init(self) { self.v = 1; }
-    pub async fn run(self) {
+    pub fn run(self) {
         let n = Mutex::new(1);
         let s = Mutex::new("one");
         lock n as a { lock s as b { println(a); } }
-        await typed(s, n);
+        typed(s, n);
     }
 }
-async fn main() { let holder = new Holder<i64>(); await holder.run(); }
+fn main() { let holder = new Holder<i64>(); holder.run(); }
 "#,
         &["E2605", "lock identity or ordering is unknown"],
     );
@@ -673,14 +670,14 @@ async fn main() { let holder = new Holder<i64>(); await holder.run(); }
 class Holder<T> {
     pub v: i64;
     pub init(self) { self.v = 1; }
-    pub async fn run(self) {
+    pub fn run(self) {
         let n = Mutex::new(1);
         let s = Mutex::new("one");
         lock n as a, s as b { println(a); println(b); }
         lock n as a { println(a); }
     }
 }
-async fn main() { let holder = new Holder<i64>(); await holder.run(); }
+fn main() { let holder = new Holder<i64>(); holder.run(); }
 "#,
         "1\none\n1\n",
     );
@@ -690,14 +687,14 @@ async fn main() { let holder = new Holder<i64>(); await holder.run(); }
 fn ordered_locks_unnested_parameter_does_not_merge_known_locks() {
     assert_ordered_run(
         r#"
-async fn read(m: Mutex<i64>) -> i64 {
+fn read(m: Mutex<i64>) -> i64 {
     lock m as value { return value; }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
     let b = Mutex::new(2);
     lock a as x { lock b as y { println(x + y); } }
-    println(await read(a));
+    println(read(a));
 }
 "#,
         "3\n1\n",
@@ -708,10 +705,10 @@ async fn main() {
 fn ordered_locks_unrelated_type_nesting_keeps_known_locks_distinct() {
     assert_ordered_run(
         r#"
-async fn unrelated(x: Mutex<String>, y: Mutex<i64>) {
+fn unrelated(x: Mutex<String>, y: Mutex<i64>) {
     lock x as s { lock y as v { println(s); println(v); } }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
     let b = Mutex::new(2);
     lock a as x { lock b as y { println(x + y); } }
@@ -725,14 +722,14 @@ async fn main() {
 fn ordered_locks_type_order_applies_to_each_known_lock() {
     assert_compile_error_contains(
         r#"
-async fn typed(x: Mutex<String>, y: Mutex<i64>) {
+fn typed(x: Mutex<String>, y: Mutex<i64>) {
     lock x as s { lock y as v { println(s); println(v); } }
 }
-async fn main() {
+fn main() {
     let number = Mutex::new(1);
     let text = Mutex::new("one");
     lock number as n { lock text as s { println(n); println(s); } }
-    await typed(text, number);
+    typed(text, number);
 }
 "#,
         &["E2605", "cycle"],
@@ -758,10 +755,7 @@ fn ordered_locks_same_named_types_of_two_modules_stay_distinct() {
             ),
             (
                 "src/main.wi",
-                "import left; import right; \
-                 async fn f(a: Mutex<left::Item>, b: Mutex<right::Item>) { \
-                     lock a as x { lock b as y { println(x.n + y.n); } } \
-                 } async fn main() { }",
+                "import left; import right; fn f(a: Mutex<left::Item>, b: Mutex<right::Item>) { lock a as x { lock b as y { println(x.n + y.n); } } } fn main() { }",
             ),
         ],
     );
@@ -772,10 +766,7 @@ fn ordered_locks_same_named_types_of_two_modules_stay_distinct() {
 
 #[test]
 fn ordered_locks_type_classes_agree_across_project_units() {
-    let provider = "pub class Item { pub n: i64; pub init(self, n: i64) { self.n = n; } } \
-        pub async fn forward(a: Mutex<Item>, b: Mutex<i64>) { \
-            lock a as x { lock b as y { println(y); } } \
-        }";
+    let provider = "pub class Item { pub n: i64; pub init(self, n: i64) { self.n = n; } } pub fn forward(a: Mutex<Item>, b: Mutex<i64>) { lock a as x { lock b as y { println(y); } } }";
     for (import, item, body, rejected) in [
         (
             "import provider;",
@@ -797,7 +788,7 @@ fn ordered_locks_type_classes_agree_across_project_units() {
         ),
     ] {
         let main = format!(
-            "{import} async fn backward(a: Mutex<{item}>, b: Mutex<i64>) {{ {body} }} async fn main() {{ }}"
+            "{import} fn backward(a: Mutex<{item}>, b: Mutex<i64>) {{ {body} }} fn main() {{ }}"
         );
         let project = TestProject::new(
             "ordered_lock_type_classes",

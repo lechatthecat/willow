@@ -28,7 +28,7 @@ fn fib(n: i64) -> i64 {
     if n <= 1 { return n; }
     return fib(n - 1) + fib(n - 2);
 }
-async fn main() { println(fib(15)); }
+fn main() { println(fib(15)); }
 "#,
         &[("WILLOW_TASK_BUDGET", "3")],
         Duration::from_secs(20),
@@ -42,14 +42,16 @@ fn native_sync_stack_more_busy_helpers_than_workers_do_not_starve_timers() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
 fn busy() { while true {} }
-async fn worker() { busy(); }
-async fn main() {
-    let a = spawn worker(); let b = spawn worker(); let c = spawn worker();
-    let d = spawn worker(); let e = spawn worker(); let f = spawn worker();
-    await sleep(20);
+fn worker(started: AtomicI64) { started.add(1); busy(); }
+fn main() {
+    let started = AtomicI64::new(0);
+    let a = spawn worker(started); let b = spawn worker(started); let c = spawn worker(started);
+    let d = spawn worker(started); let e = spawn worker(started); let f = spawn worker(started);
+    while started.load() < 6 { yield(); }
+    sleep(20);
     println(42);
     a.cancel(); b.cancel(); c.cancel(); d.cancel(); e.cancel(); f.cancel();
-    await sleep(20);
+    a.join_result(); b.join_result(); c.join_result(); d.join_result(); e.join_result(); f.join_result();
 }
 "#,
         &[("WILLOW_WORKERS", "5"), ("WILLOW_TASK_BUDGET", "3")],
@@ -63,16 +65,17 @@ async fn main() {
 fn native_sync_stack_cancellation_runs_sync_and_async_defers_once() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-fn helper() {
+fn helper(ready: AtomicBool) {
     defer { println(1); }
-    while true {}
+    ready.store(true); while true {}
 }
-async fn worker() { defer { println(2); } helper(); }
-async fn main() {
-    let task = spawn worker();
-    await sleep(20);
+fn worker(ready: AtomicBool) { defer { println(2); } helper(ready); }
+fn main() {
+    let ready = AtomicBool::new(false);
+    let task = spawn worker(ready);
+    while !ready.load() { yield(); }
     task.cancel();
-    let _ = await task.result();
+    let _ = task.join_result();
     println(3);
 }
 "#,
@@ -94,7 +97,7 @@ fn recurse(n: i64) -> i64 {
     if text == "alive!" { return result + 6; }
     return 0;
 }
-async fn main() { println(recurse(50)); }
+fn main() { println(recurse(50)); }
 "#,
         &[
             ("WILLOW_TASK_BUDGET", "3"),
@@ -110,10 +113,10 @@ async fn main() { println(recurse(50)); }
 fn native_sync_stack_panic_in_cancellation_defer_is_fatal() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-fn helper() { defer { panic("cancel-cleanup-panic"); } while true {} }
-async fn worker() { helper(); }
-async fn main() {
-    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result();
+fn helper(ready: AtomicBool) { defer { panic("cancel-cleanup-panic"); } ready.store(true); while true {} }
+fn worker(ready: AtomicBool) { helper(ready); }
+fn main() {
+    let ready = AtomicBool::new(false); let task = spawn worker(ready); while !ready.load() { yield(); } task.cancel(); let _ = task.join_result();
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "3")],
@@ -135,10 +138,10 @@ fn cleanup() {
     }
     panic("recovered-cleanup");
 }
-fn helper() { defer { cleanup(); } while true {} }
-async fn worker() { helper(); println("must not resume"); }
-async fn main() {
-    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
+fn helper(ready: AtomicBool) { defer { cleanup(); } ready.store(true); while true {} }
+fn worker(ready: AtomicBool) { helper(ready); println("must not resume"); }
+fn main() {
+    let ready = AtomicBool::new(false); let task = spawn worker(ready); while !ready.load() { yield(); } task.cancel(); let _ = task.join_result(); println(9);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "3")],
@@ -169,8 +172,8 @@ pub class Work {
                 "main.wi",
                 r#"
 import worker::Work;
-async fn run(work: Work) -> i64 { return work.heavy(100); }
-async fn main() { let work = new Work(); println(await run(work)); }
+fn run(work: Work) -> i64 { return work.heavy(100); }
+fn main() { let work = new Work(); println(run(work)); }
 "#,
             ),
         ],
@@ -184,23 +187,23 @@ async fn main() { let work = new Work(); println(await run(work)); }
 fn native_sync_stack_cancellation_inside_normal_defer_preserves_outer_cleanup() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-fn lengthy_cleanup() {
+fn lengthy_cleanup(ready: AtomicBool) {
     println("cleanup-start");
-    let mut i = 0;
-    while i < 1000000000 { i = i + 1; }
+    ready.store(true);
+    while true {}
     println("must not finish cleanup");
 }
-fn normal_return() { defer { lengthy_cleanup(); } }
-async fn worker() {
+fn normal_return(ready: AtomicBool) { defer { lengthy_cleanup(ready); } }
+fn worker(ready: AtomicBool) {
     defer match recover() {
         Some(info) => println(info.message),
         None => println("no panic")
     }
-    normal_return();
+    normal_return(ready);
     println("must not resume");
 }
-async fn main() {
-    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
+fn main() {
+    let ready = AtomicBool::new(false); let task = spawn worker(ready); while !ready.load() { yield(); } task.cancel(); let _ = task.join_result(); println(9);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -215,11 +218,11 @@ fn prepared_method_frame_survives_await_and_ternary_argument_panic() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
 class Sink { pub init(self) {} pub fn consume(self, value: i64) -> i64 { return value; } }
-async fn number() -> i64 { await yield(); return 1; }
+fn number() -> i64 { yield(); return 1; }
 fn explode() -> i64 { panic("prepared-argument"); return 0; }
-async fn main() {
+fn main() {
     let sink = new Sink();
-    println(sink.consume((await number()) == 1 ? explode() : 0));
+    println(sink.consume((number()) == 1 ? explode() : 0));
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -230,8 +233,8 @@ async fn main() {
     assert!(out.contains("runtime panic: prepared-argument"), "{out}");
     assert!(out.contains("0: explode at "), "{out}");
     // `consume` has not started while its argument is evaluated: the
-    // prepared frame stays balanced across the await but is not shown.
-    assert!(out.contains(":7:50"), "{out}");
+    // prepared frame stays balanced across suspension but is not shown.
+    assert!(out.contains(":7:44"), "{out}");
     assert!(out.contains("1: main at "), "{out}");
     assert!(!out.contains(": consume"), "{out}");
 }
@@ -241,10 +244,10 @@ fn prepared_method_frame_does_not_leak_from_suspended_task() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
 class Sink { pub init(self) {} pub fn waiting_method(self, value: i64) -> i64 { return value; } }
-async fn slow() -> i64 { await sleep(10000); return 1; }
-async fn parked() { let sink = new Sink(); println(sink.waiting_method(await slow())); }
+fn slow(ready: AtomicBool) -> i64 { ready.store(true); sleep(10000); return 1; }
+fn parked(ready: AtomicBool) { let sink = new Sink(); println(sink.waiting_method(slow(ready))); }
 fn unrelated_failure() { panic("separate-task"); }
-async fn main() { let _task = spawn parked(); await sleep(20); unrelated_failure(); }
+fn main() { let ready = AtomicBool::new(false); let _task = spawn parked(ready); while !ready.load() { yield(); } unrelated_failure(); }
 "#,
         &[("WILLOW_WORKERS", "1"), ("WILLOW_TASK_BUDGET", "1")],
         Duration::from_secs(20),
@@ -269,13 +272,13 @@ fn run(ready: Channel<i64>) {
     ready.send(1);
     println(fib(40));
 }
-async fn worker(ready: Channel<i64>) { defer { println("async cleanup"); } run(ready); }
-async fn main() {
+fn worker(ready: Channel<i64>) { defer { println("async cleanup"); } run(ready); }
+fn main() {
     let ready = Channel<i64>::new();
     let task = spawn worker(ready);
     ready.recv();
     task.cancel();
-    await task.result();
+    task.join_result();
     println("done");
 }
 "#,
@@ -293,43 +296,43 @@ fn native_sync_stack_boundary_value_shapes() {
     // and a call after a cooperative suspension.
     for (source, expected) in [
         (
-            "fn plus(x: i64) -> i64 { return x + 1; } async fn main() { println(plus(41)); }",
+            "fn plus(x: i64) -> i64 { return x + 1; } fn main() { println(plus(41)); }",
             "42\n",
         ),
         (
-            "fn plus(x: f64) -> f64 { return x + 0.5; } async fn main() { println(plus(1.5)); }",
+            "fn plus(x: f64) -> f64 { return x + 0.5; } fn main() { println(plus(1.5)); }",
             "2.0\n",
         ),
         (
-            "fn suffix(x: String) -> String { return x + \"!\"; } async fn main() { println(suffix(\"hello\")); }",
+            "fn suffix(x: String) -> String { return x + \"!\"; } fn main() { println(suffix(\"hello\")); }",
             "hello!\n",
         ),
         (
-            "fn capture(base: i64) -> i64 { let add = |x: i64| base + x; return add(2); } async fn main() { println(capture(40)); }",
+            "fn capture(base: i64) -> i64 { let add = |x: i64| base + x; return add(2); } fn main() { println(capture(40)); }",
             "42\n",
         ),
         (
-            "fn add(x: i64) -> i64 { return x + 1; } fn invoke() -> i64 { let callback: fn(i64) -> i64 = add; return callback(41); } async fn main() { println(invoke()); }",
+            "fn add(x: i64) -> i64 { return x + 1; } fn invoke() -> i64 { let callback: fn(i64) -> i64 = add; return callback(41); } fn main() { println(invoke()); }",
             "42\n",
         ),
         (
-            "class Box { pub value: i64; pub fn get(self) -> i64 { return self.value; } } async fn main() { let b = new Box(42); println(b.get()); }",
+            "class Box { pub value: i64; pub fn get(self) -> i64 { return self.value; } } fn main() { let b = new Box(42); println(b.get()); }",
             "42\n",
         ),
         (
-            "interface Value { fn get(self) -> i64; } class Box implements Value { pub value: i64; pub fn get(self) -> i64 { return self.value; } } fn invoke() -> i64 { let b: Value = new Box(42); return b.get(); } async fn main() { println(invoke()); }",
+            "interface Value { fn get(self) -> i64; } class Box implements Value { pub value: i64; pub fn get(self) -> i64 { return self.value; } } fn invoke() -> i64 { let b: Value = new Box(42); return b.get(); } fn main() { println(invoke()); }",
             "42\n",
         ),
         (
-            "fn update(x: &mut i64) { x = x + 1; } async fn main() { let mut x = 41; update(&x); println(x); }",
+            "fn update(x: &mut i64) { x = x + 1; } fn main() { let mut x = 41; update(&x); println(x); }",
             "42\n",
         ),
         (
-            "fn add(x: i64) -> i64 { return x + 1; } async fn main() { let a = add(40); println(add(a)); }",
+            "fn add(x: i64) -> i64 { return x + 1; } fn main() { let a = add(40); println(add(a)); }",
             "42\n",
         ),
         (
-            "fn add(x: i64) -> i64 { return x + 1; } async fn main() { let x = 41; await sleep(1); println(add(x)); }",
+            "fn add(x: i64) -> i64 { return x + 1; } fn main() { let x = 41; sleep(1); println(add(x)); }",
             "42\n",
         ),
     ] {
@@ -348,12 +351,12 @@ fn native_sync_stack_async_normal_defer_is_cancellable() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
 fn busy() { while true {} }
-async fn worker() {
+fn worker(ready: AtomicBool) {
     defer { println("outer cleanup"); }
-    defer { println("cleanup start"); busy(); println("must not resume"); }
+    defer { println("cleanup start"); ready.store(true); busy(); println("must not resume"); }
 }
-async fn main() {
-    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(9);
+fn main() {
+    let ready = AtomicBool::new(false); let task = spawn worker(ready); while !ready.load() { yield(); } task.cancel(); let _ = task.join_result(); println(9);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -369,11 +372,11 @@ fn native_sync_stack_async_defer_captures_and_recovery() {
         (
             r#"
 fn add(value: i64) -> i64 { return value + 1; }
-async fn main() {
+fn main() {
     let mut value = 40;
     defer { println(value); }
     defer { value = add(value); }
-    await yield();
+    yield();
 }
 "#,
             "41\n",
@@ -381,7 +384,7 @@ async fn main() {
         (
             r#"
 fn explode() { panic("cleanup failure"); }
-async fn main() {
+fn main() {
     defer match recover() { Some(info) => println(info.message), None => println("missing") }
     defer { explode(); }
 }
@@ -391,7 +394,7 @@ async fn main() {
         (
             r#"
 fn add(value: i64) -> i64 { return value + 1; }
-async fn main() {
+fn main() {
     defer { defer { println(add(40)); } println(add(41)); }
 }
 "#,
@@ -416,7 +419,7 @@ fn explode() -> i64 {
     defer { let mut n = 0; while n < 100 { n = n + 1; } }
     panic("suspended panic"); return 7;
 }
-async fn main() {
+fn main() {
     defer match recover() { Some(info) => println(info.message), None => println("missing") }
     println(explode());
     println("must not resume");
@@ -433,10 +436,10 @@ async fn main() {
 fn native_sync_stack_option_callback_is_cancellable() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-fn busy(n: i64) -> i64 { while true {} return n; }
-async fn worker() { let value: Option<i64> = Some(1); value.map(busy); }
-async fn main() {
-    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
+fn busy(n: i64, ready: AtomicBool) -> i64 { ready.store(true); while true {} return n; }
+fn worker(ready: AtomicBool) { let value: Option<i64> = Some(1); value.map(|n| busy(n, ready)); }
+fn main() {
+    let ready = AtomicBool::new(false); let task = spawn worker(ready); while !ready.load() { yield(); } task.cancel(); let _ = task.join_result(); println(42);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -453,15 +456,16 @@ fn native_sync_stack_error_conversion_is_cancellable() {
 class Converted { pub code: i64; }
 class Original implements Into<Converted> {
     pub code: i64;
-    pub fn into(self) -> Converted { while true {} return new Converted(self.code); }
+    pub ready: AtomicBool;
+    pub fn into(self) -> Converted { self.ready.store(true); while true {} return new Converted(self.code); }
 }
-async fn worker() -> Result<i64, Converted> {
-    let value: Result<i64, Original> = Err(new Original(7));
+fn worker(ready: AtomicBool) -> Result<i64, Converted> {
+    let value: Result<i64, Original> = Err(new Original(7, ready));
     let number = value?;
     return Ok(number);
 }
-async fn main() {
-    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
+fn main() {
+    let ready = AtomicBool::new(false); let task = spawn worker(ready); while !ready.load() { yield(); } task.cancel(); let _ = task.join_result(); println(42);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -475,12 +479,12 @@ async fn main() {
 fn native_sync_stack_async_cleanup_loop_is_cancellable() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-async fn worker() {
+fn worker(ready: AtomicBool) {
     defer { println("outer cleanup"); }
-    defer { println("cleanup start"); while true {} }
+    defer { println("cleanup start"); ready.store(true); while true {} }
 }
-async fn main() {
-    let task = spawn worker(); await sleep(20); task.cancel(); let _ = await task.result(); println(42);
+fn main() {
+    let ready = AtomicBool::new(false); let task = spawn worker(ready); while !ready.load() { yield(); } task.cancel(); let _ = task.join_result(); println(42);
 }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
@@ -519,30 +523,30 @@ fn task_sync_preemption_control_flow_and_recursive_scc() {
     for (name, helper) in [
         (
             "continue",
-            "fn busy(done: AtomicBool) { while true { if done.load() { break; } continue; } }",
+            "fn busy(done: AtomicBool, started: AtomicBool) { started.store(true); while true { if done.load() { break; } continue; } }",
         ),
         (
             "nested loops",
-            "fn busy(done: AtomicBool) { while !done.load() { for i in 0..100 { if done.load() { return; } } } }",
+            "fn busy(done: AtomicBool, started: AtomicBool) { started.store(true); while !done.load() { for i in 0..100 { if done.load() { return; } } } }",
         ),
         (
             "self recursion",
-            "fn recurse(done: AtomicBool, n: i64) -> i64 { if done.load() || n < 2 { return n; } return recurse(done, n-1) + recurse(done, n-2); } fn busy(done: AtomicBool) { recurse(done, 45); }",
+            "fn recurse(done: AtomicBool, n: i64) -> i64 { if done.load() || n < 2 { return n; } return recurse(done, n-1) + recurse(done, n-2); } fn busy(done: AtomicBool, started: AtomicBool) { started.store(true); recurse(done, 45); }",
         ),
         (
             "mutual recursion",
-            "fn left(done: AtomicBool, n: i64) -> i64 { if done.load() || n < 2 { return n; } return right(done, n-1) + right(done, n-2); } fn right(done: AtomicBool, n: i64) -> i64 { if done.load() || n < 2 { return n; } return left(done, n-1) + left(done, n-2); } fn busy(done: AtomicBool) { left(done, 45); }",
+            "fn left(done: AtomicBool, n: i64) -> i64 { if done.load() || n < 2 { return n; } return right(done, n-1) + right(done, n-2); } fn right(done: AtomicBool, n: i64) -> i64 { if done.load() || n < 2 { return n; } return left(done, n-1) + left(done, n-2); } fn busy(done: AtomicBool, started: AtomicBool) { started.store(true); left(done, 45); }",
         ),
     ] {
         let source = format!(
             r#"{helper}
-fn start(done: AtomicBool, started: AtomicBool) {{ started.store(true); busy(done); }}
-async fn worker(done: AtomicBool, started: AtomicBool) {{ start(done, started); }}
-async fn main() {{
+fn start(done: AtomicBool, started: AtomicBool) {{ busy(done, started); }}
+fn worker(done: AtomicBool, started: AtomicBool) {{ start(done, started); }}
+fn main() {{
     let done = AtomicBool::new(false); let started = AtomicBool::new(false);
     let task = spawn worker(done, started);
-    while !started.load() {{ await yield(); }}
-    await sleep(1); done.store(true); await task; println(42);
+    while !started.load() {{ yield(); }}
+    done.store(true); task.join(); println(42);
 }}
 "#
         );

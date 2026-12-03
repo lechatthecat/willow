@@ -9,13 +9,13 @@
 // RwLock has no `read()` / `write()` accessors. Code that intentionally needs
 // a native-blocking, one-operation cell must name `BlockingRwCell<T>`.
 
-async fn observe(settings: RwLock<i64>) -> i64 {
+fn observe(settings: RwLock<i64>) -> i64 {
     lock read settings as value {
         return value;
     }
 }
 
-async fn publish(settings: RwLock<i64>, next: i64) -> bool {
+fn publish(settings: RwLock<i64>, next: i64) -> bool {
     lock write settings as mut value {
         if next == value {
             return false;
@@ -25,7 +25,7 @@ async fn publish(settings: RwLock<i64>, next: i64) -> bool {
     }
 }
 
-async fn add_many(counter: RwLock<i64>, count: i64) {
+fn add_many(counter: RwLock<i64>, count: i64) {
     let mut i = 0;
     while i < count {
         lock write counter as mut value {
@@ -35,22 +35,22 @@ async fn add_many(counter: RwLock<i64>, count: i64) {
     }
 }
 
-async fn main() {
+fn main() {
     let settings = RwLock::new(1);
-    println(await publish(settings, 7));
-    println(await publish(settings, 7));
-    println(await observe(settings));
+    println(publish(settings, 7));
+    println(publish(settings, 7));
+    println(observe(settings));
 
     let counter = RwLock::new(0);
     let a = spawn add_many(counter, 250);
     let b = spawn add_many(counter, 250);
     let c = spawn add_many(counter, 250);
     let d = spawn add_many(counter, 250);
-    await a;
-    await b;
-    await c;
-    await d;
-    println(await observe(counter));
+    a.join();
+    b.join();
+    c.join();
+    d.join();
+    println(observe(counter));
 
     let name = RwLock::new("");
     lock write name as mut value {

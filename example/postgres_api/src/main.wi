@@ -11,157 +11,157 @@ import native::Http;
 import native::Pg;
 import native::Params;
 
-async fn receive(stream: TcpStream, tls: Tls) -> Result<bool, String> {
-    let bytes = match await net::read_bytes_async(stream, 16384) {
+fn receive(stream: TcpStream, tls: Tls) -> Result<bool, String> {
+    let bytes = match net::read_bytes_async(stream, 16384).join() {
         Ok(value) => value, Err(_) => return Err("socket read failed"),
     };
     if bytes.len() == 0 { return Err("connection ended before application message completed"); }
     let output = (tls).step(bytes)?;
-    match await net::write_bytes_async(stream, output) { Ok(_) => {}, Err(_) => return Err("socket write failed"), }
+    match net::write_bytes_async(stream, output).join() { Ok(_) => {}, Err(_) => return Err("socket write failed"), }
     return Ok(true);
 }
-async fn handshake(stream: TcpStream, tls: Tls) -> Result<bool, String> {
+fn handshake(stream: TcpStream, tls: Tls) -> Result<bool, String> {
     let empty: Array<u8> = [];
     let output = (tls).step(empty)?;
-    match await net::write_bytes_async(stream, output) { Ok(_) => {}, Err(_) => return Err("socket write failed"), }
-    while !(tls).ready()? { (await receive(stream, tls))?; }
+    match net::write_bytes_async(stream, output).join() { Ok(_) => {}, Err(_) => return Err("socket write failed"), }
+    while !(tls).ready()? { (receive(stream, tls))?; }
     return Ok(true);
 }
-async fn read_http(stream: TcpStream, tls: Tls, http: Http, response: bool) -> Result<String, String> {
+fn read_http(stream: TcpStream, tls: Tls, http: Http, response: bool) -> Result<String, String> {
     while true {
         let bytes = (tls).plain()?;
         if (http).feed(bytes, response)? { return (http).body(); }
-        (await receive(stream, tls))?;
+        (receive(stream, tls))?;
     }
     return Err("unreachable");
 }
-async fn pump_db(stream: TcpStream, tls: Tls, pg: Pg, user: String, password: String) -> Result<i64, String> {
+fn pump_db(stream: TcpStream, tls: Tls, pg: Pg, user: String, password: String) -> Result<i64, String> {
     while !(pg).ready()? {
         let bytes = (tls).plain()?;
-        if bytes.len() == 0 { (await receive(stream, tls))?; }
+        if bytes.len() == 0 { (receive(stream, tls))?; }
         else {
             let reply = (pg).feed(bytes, user, password)?;
             let wire = (tls).send_bytes(reply)?;
-            match await net::write_bytes_async(stream, wire) { Ok(_) => {}, Err(_) => return Err("database write failed"), }
+            match net::write_bytes_async(stream, wire).join() { Ok(_) => {}, Err(_) => return Err("database write failed"), }
         }
     }
     return (pg).result();
 }
-async fn query_db(stream: TcpStream, tls: Tls, pg: Pg, sql: String, params: Params) -> Result<i64, String> {
+fn query_db(stream: TcpStream, tls: Tls, pg: Pg, sql: String, params: Params) -> Result<i64, String> {
     let wire = (tls).send_bytes((pg).query(sql, params)?)?;
-    match await net::write_bytes_async(stream, wire) { Ok(_) => {}, Err(_) => return Err("database write failed"), }
-    return await pump_db(stream, tls, pg, "", "");
+    match net::write_bytes_async(stream, wire).join() { Ok(_) => {}, Err(_) => return Err("database write failed"), }
+    return pump_db(stream, tls, pg, "", "");
 }
 // One Task owns one connection and its complete transaction. No session escapes
 // this scope: errors and Task cancellation close TLS, codec and socket together.
-async fn database(address: String, cert: String, user: String, password: String, db: String, value: String, mode: String, waiting: Option<Channel<bool>>) -> Result<String, String> {
-    let stream = match await net::connect_async(address) { Ok(s) => s, Err(_) => return Err("database connect failed"), };
+fn database(address: String, cert: String, user: String, password: String, db: String, value: String, mode: String, waiting: Option<Channel<bool>>) -> Result<String, String> {
+    let stream = match net::connect_async(address).join() { Ok(s) => s, Err(_) => return Err("database connect failed"), };
     defer { net::shutdown(stream); }
-    match await net::write_bytes_async(stream, Pg::ssl_request()) { Ok(_) => {}, Err(_) => return Err("SSLRequest write failed"), }
-    let ssl = match await net::read_bytes_async(stream, 1) { Ok(b) => b, Err(_) => return Err("SSLRequest read failed"), };
+    match net::write_bytes_async(stream, Pg::ssl_request()).join() { Ok(_) => {}, Err(_) => return Err("SSLRequest write failed"), }
+    let ssl = match net::read_bytes_async(stream, 1).join() { Ok(b) => b, Err(_) => return Err("SSLRequest read failed"), };
     if ssl.len() != 1 { return Err("database disconnected during SSLRequest"); }
     if ssl[0] != 83 { return Err("database refused TLS"); }
     let name = if mode == "tls-failure" { "wrong.example" } else { "localhost" };
     use tls = Tls::client(cert, name)?;
-    (await handshake(stream, tls))?;
+    (handshake(stream, tls))?;
     use pg = Pg::new();
     let wire = (tls).send_bytes(Pg::start(user, db)?)?;
-    match await net::write_bytes_async(stream, wire) { Ok(_) => {}, Err(_) => return Err("database write failed"), }
-    (await pump_db(stream, tls, pg, user, password))?;
+    match net::write_bytes_async(stream, wire).join() { Ok(_) => {}, Err(_) => return Err("database write failed"), }
+    (pump_db(stream, tls, pg, user, password))?;
     use empty = Params::new();
-    (await query_db(stream, tls, pg, "BEGIN", empty))?;
+    (query_db(stream, tls, pg, "BEGIN", empty))?;
     if (pg).status()? != 84 { return Err("BEGIN did not enter transaction"); }
     if mode == "cancel" {
         // The task owning the native handles also owns this wait loop. No
         // child task can resume with TLS/codec handles after cancellation.
         let wire = tls.send_bytes(pg.query("SELECT pg_sleep(60)", empty)?)?;
-        match await net::write_bytes_async(stream, wire) { Ok(_) => {}, Err(_) => return Err("database write failed"), }
+        match net::write_bytes_async(stream, wire).join() { Ok(_) => {}, Err(_) => return Err("database write failed"), }
         while !pg.ready()? {
             let bytes = tls.plain()?;
             if bytes.len() == 0 {
                 if let Some(signal) = waiting { signal.send(true); }
-                let input = match await net::read_bytes_async(stream, 16384) {
+                let input = match net::read_bytes_async(stream, 16384).join() {
                     Ok(value) => value, Err(_) => return Err("socket read failed"),
                 };
                 if input.len() == 0 { return Err("connection ended before application message completed"); }
                 let output = tls.step(input)?;
-                match await net::write_bytes_async(stream, output) { Ok(_) => {}, Err(_) => return Err("socket write failed"), }
+                match net::write_bytes_async(stream, output).join() { Ok(_) => {}, Err(_) => return Err("socket write failed"), }
             } else {
                 let reply = pg.feed(bytes, "", "")?;
                 let output = tls.send_bytes(reply)?;
-                match await net::write_bytes_async(stream, output) { Ok(_) => {}, Err(_) => return Err("database write failed"), }
+                match net::write_bytes_async(stream, output).join() { Ok(_) => {}, Err(_) => return Err("database write failed"), }
             }
         }
         pg.result()?;
     }
     if mode == "sql-error" {
-        let failure = await query_db(stream, tls, pg, "SELECT 1 / 0", empty);
+        let failure = query_db(stream, tls, pg, "SELECT 1 / 0", empty);
         if !failure.is_err() { return Err("expected SQL error"); }
         if (pg).status()? != 69 { return Err("expected failed transaction"); }
-        (await query_db(stream, tls, pg, "ROLLBACK", empty))?;
-        (await query_db(stream, tls, pg, "SELECT 42", empty))?;
+        (query_db(stream, tls, pg, "ROLLBACK", empty))?;
+        (query_db(stream, tls, pg, "SELECT 42", empty))?;
         return Ok((pg).cell(0, 0)?.unwrap_or("NULL"));
     }
     use params = Params::new();
     (params).add(Some(value))?;
     if mode == "transactions" {
-        (await query_db(stream, tls, pg, "CREATE TEMP TABLE willow_items (value text)", empty))?;
-        (await query_db(stream, tls, pg, "COMMIT", empty))?;
-        (await query_db(stream, tls, pg, "BEGIN", empty))?;
-        (await query_db(stream, tls, pg, "INSERT INTO willow_items VALUES ($1)", params))?;
-        (await query_db(stream, tls, pg, "ROLLBACK", empty))?;
-        (await query_db(stream, tls, pg, "SELECT count(*) FROM willow_items", empty))?;
+        (query_db(stream, tls, pg, "CREATE TEMP TABLE willow_items (value text)", empty))?;
+        (query_db(stream, tls, pg, "COMMIT", empty))?;
+        (query_db(stream, tls, pg, "BEGIN", empty))?;
+        (query_db(stream, tls, pg, "INSERT INTO willow_items VALUES ($1)", params))?;
+        (query_db(stream, tls, pg, "ROLLBACK", empty))?;
+        (query_db(stream, tls, pg, "SELECT count(*) FROM willow_items", empty))?;
         if (pg).cell(0, 0)?.unwrap_or("") != "0" { return Err("rollback retained row"); }
-        (await query_db(stream, tls, pg, "BEGIN", empty))?;
-        (await query_db(stream, tls, pg, "INSERT INTO willow_items VALUES ($1)", params))?;
-        (await query_db(stream, tls, pg, "COMMIT", empty))?;
-        (await query_db(stream, tls, pg, "SELECT value FROM willow_items", empty))?;
+        (query_db(stream, tls, pg, "BEGIN", empty))?;
+        (query_db(stream, tls, pg, "INSERT INTO willow_items VALUES ($1)", params))?;
+        (query_db(stream, tls, pg, "COMMIT", empty))?;
+        (query_db(stream, tls, pg, "SELECT value FROM willow_items", empty))?;
         if (pg).cell(0, 0)?.unwrap_or("") != value { return Err("commit lost row"); }
         use nulls = Params::new();
         (nulls).add(None)?;
-        (await query_db(stream, tls, pg, "SELECT $1::text", nulls))?;
+        (query_db(stream, tls, pg, "SELECT $1::text", nulls))?;
         if (pg).cell(0, 0)?.is_some() { return Err("NULL changed"); }
-        let rows = (await query_db(stream, tls, pg, "SELECT n FROM generate_series(1, 2048) AS n", empty))?;
+        let rows = (query_db(stream, tls, pg, "SELECT n FROM generate_series(1, 2048) AS n", empty))?;
         if rows != 2048 { return Err("missing result rows"); }
         if (pg).cell(2047, 0)?.unwrap_or("") != "2048" { return Err("wrong final row"); }
         return Ok("commit rollback NULL 2048 rows verified");
     }
-    let count = (await query_db(stream, tls, pg, "SELECT $1::text", params))?;
+    let count = (query_db(stream, tls, pg, "SELECT $1::text", params))?;
     if count != 1 { return Err("expected one row"); }
     let result = (pg).cell(0, 0)?.unwrap_or("NULL");
-    (await query_db(stream, tls, pg, "COMMIT", empty))?;
+    (query_db(stream, tls, pg, "COMMIT", empty))?;
     if (pg).status()? != 73 { return Err("COMMIT did not leave transaction"); }
     return Ok(result);
 }
-async fn serve_db(listener: TcpListener, cert: String, key: String, address: String, user: String, password: String, db: String) -> Result<String, String> {
-    let stream = match await net::accept_async(listener) { Ok(s) => s, Err(_) => return Err("accept failed"), };
+fn serve_db(listener: TcpListener, cert: String, key: String, address: String, user: String, password: String, db: String) -> Result<String, String> {
+    let stream = match net::accept_async(listener).join() { Ok(s) => s, Err(_) => return Err("accept failed"), };
     defer { net::shutdown(stream); }
     use tls = Tls::server(cert, key)?;
-    (await handshake(stream, tls))?;
+    (handshake(stream, tls))?;
     use http = Http::new();
-    let body = (await read_http(stream, tls, http, false))?;
+    let body = (read_http(stream, tls, http, false))?;
     if (http).route()? != "POST /echo" { return Err("route not found"); }
-    let result = (await database(address, cert, user, password, db, body, "", None))?;
+    let result = (database(address, cert, user, password, db, body, "", None))?;
     let output = (tls).send(Http::encode(result, true)?)?;
-    match await net::write_bytes_async(stream, output) { Ok(_) => {}, Err(_) => return Err("HTTP write failed"), }
+    match net::write_bytes_async(stream, output).join() { Ok(_) => {}, Err(_) => return Err("HTTP write failed"), }
     return Ok("served PostgreSQL result over HTTPS");
 }
-async fn client(address: String, cert: String, value: String) -> Result<String, String> {
-    let stream = match await net::connect_async(address) { Ok(s) => s, Err(_) => return Err("connect failed"), };
+fn client(address: String, cert: String, value: String) -> Result<String, String> {
+    let stream = match net::connect_async(address).join() { Ok(s) => s, Err(_) => return Err("connect failed"), };
     defer { net::shutdown(stream); }
     use tls = Tls::client(cert, "localhost")?;
-    (await handshake(stream, tls))?;
+    (handshake(stream, tls))?;
     let output = (tls).send(Http::encode(value, false)?)?;
-    match await net::write_bytes_async(stream, output) { Ok(_) => {}, Err(_) => return Err("HTTP write failed"), }
+    match net::write_bytes_async(stream, output).join() { Ok(_) => {}, Err(_) => return Err("HTTP write failed"), }
     use http = Http::new();
-    return await read_http(stream, tls, http, true);
+    return read_http(stream, tls, http, true);
 }
-async fn main() {
-    let cert = (await fs::read_to_string_async(env::arg(0).unwrap())).unwrap();
-    let key = (await fs::read_to_string_async(env::arg(1).unwrap())).unwrap();
+fn main() {
+    let cert = (fs::read_to_string_async(env::arg(0).unwrap()).join()).unwrap();
+    let key = (fs::read_to_string_async(env::arg(1).unwrap()).join()).unwrap();
     let address = env::arg(2).unwrap();
     let user = env::arg(3).unwrap();
-    let password = (await fs::read_to_string_async(env::arg(4).unwrap())).unwrap();
+    let password = (fs::read_to_string_async(env::arg(4).unwrap()).join()).unwrap();
     let db = env::arg(5).unwrap();
     let mode = env::arg(6).unwrap_or("");
     if mode == "cancel" {
@@ -172,7 +172,7 @@ async fn main() {
         let task = spawn database(address, cert, user, password, db, "", mode, Some(waiting));
         select {
             let ready = waiting.recv() => {}
-            let result = await task => {
+            let result = task.join() => {
                 match result {
                     Err(error) => panic(error),
                     Ok(_) => panic("connection finished before cancellation wait"),
@@ -181,15 +181,15 @@ async fn main() {
         }
         println("other task progressed during database wait");
         task.cancel();
-        println((await task.result()).is_err());
+        println((task.join_result()).is_err());
         println(tls_drops() == before + 1);
         println(pg_drops() == pg_before + 1);
         println(param_drops() == params_before + 1);
-        println((await database(address, cert, user, password, db, "after cancel", "", None)).unwrap());
+        println((database(address, cert, user, password, db, "after cancel", "", None)).unwrap());
         return;
     }
     if mode != "" {
-        let result = await database(address, cert, user, password, db, "hello", mode, None);
+        let result = database(address, cert, user, password, db, "hello", mode, None);
         if mode == "sql-error" || mode == "transactions" { println(result.unwrap()); }
         else { println(result.is_err()); }
         return;
@@ -197,6 +197,6 @@ async fn main() {
     let listener = net::bind("127.0.0.1:0").unwrap();
     let server = spawn serve_db(listener, cert, key, address, user, password, db);
     let value = "{\"message\":\"quote: '; DROP TABLE users; -- 日本語\"}";
-    println((await client(net::local_addr(listener).unwrap(), cert, value)).unwrap());
-    println((await server).unwrap());
+    println((client(net::local_addr(listener).unwrap(), cert, value)).unwrap());
+    println((server.join()).unwrap());
 }

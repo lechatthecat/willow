@@ -4,36 +4,66 @@
 use super::*;
 use crate::ir::typed_ast::{HirCallBinding, HirGuard};
 
-/// Does this expression suspend the running task where it stands? `await`,
-/// `select`, and a channel `send`/`recv` all return control to the scheduler.
-/// A lambda body is a separate function, so its contents do not count.
+/// Compiler-known waiting operations in this HIR oracle. Production call
+/// effects and continuation splitting operate on resolved lowered LIR.
+/// A lambda body and a spawned call body belong to a different callable.
 fn lir_suspends_here(expr: &HirExpr) -> bool {
     match &expr.kind {
-        HirExprKind::Await { inner, .. }
-            if builtin_types::unary_arg(&inner.ty, B::Future).is_some()
-                && !matches!(&inner.kind, HirExprKind::Call { callee, binding: HirCallBinding::Function, .. } if matches!(callee.unqualified_name().as_deref().unwrap_or(""), "sleep" | "yield")) =>
-        {
-            false
-        }
-        HirExprKind::Await { .. } | HirExprKind::Select { .. } => true,
-        HirExprKind::MethodCall { object, method, .. } => {
-            builtin_types::unary_arg(&object.ty, B::Channel).is_some()
-                && matches!(method.as_str(), "send" | "recv" | "recv_opt")
-        }
+        HirExprKind::Select { .. } => true,
+        HirExprKind::Call {
+            callee,
+            binding: HirCallBinding::Function,
+            ..
+        } => callee.is_free_named("sleep") || callee.is_free_named("yield"),
+        HirExprKind::MethodCall {
+            object,
+            method,
+            args,
+            ..
+        } => intrinsics::resolve(&object.ty, method, args.len()).is_some_and(|resolved| {
+            matches!(
+                resolved.intrinsic,
+                Intrinsic::TaskJoin
+                    | Intrinsic::TaskJoinResult
+                    | Intrinsic::ChannelSend
+                    | Intrinsic::ChannelRecv
+                    | Intrinsic::ChannelRecvOpt
+            )
+        }),
         _ => false,
     }
 }
 
-/// Every suspension point inside `expr`, in evaluation order. An `await`'s own
-/// operands are walked too: `await f(ch.recv)` holds two.
+/// Known waiting operations in evaluation order. Spawn evaluates the callee
+/// and arguments in the caller, but does not execute the call body there.
 pub(super) fn lir_collect_suspensions<'e>(expr: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
-    let mut pending = vec![expr];
-    while let Some(expr) = pending.pop() {
-        if lir_suspends_here(expr) {
-            out.push(expr);
+    let mut pending = vec![(expr, false)];
+    while let Some((expr, visited)) = pending.pop() {
+        if visited {
+            if lir_suspends_here(expr) {
+                out.push(expr);
+            }
+            continue;
         }
-        if !matches!(expr.kind, HirExprKind::Lambda { .. }) {
-            pending.extend(expr.children().into_iter().rev());
+        match &expr.kind {
+            HirExprKind::Lambda { .. } => {}
+            HirExprKind::Spawn { call } => {
+                pending.extend(
+                    call.children()
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, false)),
+                );
+            }
+            _ => {
+                pending.push((expr, true));
+                pending.extend(
+                    expr.children()
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, false)),
+                );
+            }
         }
     }
 }
@@ -102,83 +132,6 @@ pub(super) fn lir_hoistable_around(node: &HirExpr, target: &HirExpr, seen: &mut 
         pending.extend(node.children().into_iter().rev());
     }
     true
-}
-
-/// An `await` the cooperative LIR path can split into a suspension
-///. Classified once, by the function both eligibility and
-/// emission call, so an admitted await is always an emittable one.
-pub(super) enum LirAwaitSite<'a> {
-    /// `await sleep(millis)`: a timer registration, no awaited frame.
-    Sleep(&'a HirExpr),
-    /// `await yield`: an unconditional reschedule.
-    Yield,
-    /// `await f(..)` where `f` is a cooperative leaf. The callee's constructor
-    /// runs here and hands back the frame this task waits on.
-    LeafCall {
-        callee: &'a FunctionId,
-        args: &'a [HirExpr],
-    },
-}
-
-/// The await forms this splitter takes — the ones that are still ordinary
-/// expressions when the walker reaches them. `await <task value>` and
-/// `await t.result` are absent because lowering already turned them into a
-/// [`Terminator::Suspend`] carrying [`crate::ir::lowered::SuspendOp::AwaitTask`],
-/// which delivers its result into a LIR local, so nothing is left inside the
-/// expression for this to find.
-fn lir_await_site<'e>(
-    expr: &'e HirExpr,
-    cooperative_leaves: &std::collections::HashSet<FunctionId>,
-) -> Option<LirAwaitSite<'e>> {
-    if let Some(builtin) = lir_builtin_await(expr) {
-        return Some(builtin);
-    }
-    let HirExprKind::Await { inner, .. } = &expr.kind else {
-        return None;
-    };
-    let HirExprKind::Call {
-        callee,
-        binding: HirCallBinding::Function,
-        args,
-    } = &inner.kind
-    else {
-        return None;
-    };
-    if !cooperative_leaves.contains(&callee.clone()) {
-        return None;
-    }
-    Some(LirAwaitSite::LeafCall { callee, args })
-}
-
-/// Recognise the two scheduler builtins whose await result is `void`. Keeping
-/// this structural predicate beside LIR eligibility/emission gives both sides
-/// exactly the same accepted shape.
-fn lir_builtin_await(expr: &HirExpr) -> Option<LirAwaitSite<'_>> {
-    let HirExprKind::Await { inner, .. } = &expr.kind else {
-        return None;
-    };
-    let HirExprKind::Call {
-        callee,
-        binding: HirCallBinding::Function,
-        args,
-    } = &inner.kind
-    else {
-        return None;
-    };
-    if expr.ty != Type::Void
-        || !builtin_types::unary_arg(&inner.ty, B::Future)
-            .is_some_and(|output| *output == Type::Void)
-    {
-        return None;
-    }
-    match (
-        callee.unqualified_name().as_deref().unwrap_or(""),
-        args.as_slice(),
-    ) {
-        ("sleep", [millis]) if millis.ty == Type::I64 => Some(LirAwaitSite::Sleep(millis)),
-        ("yield", []) => Some(LirAwaitSite::Yield),
-        _ => None,
-    }
 }
 
 pub(super) fn expr_rejection<'e>(
@@ -312,7 +265,7 @@ fn describe_expr(e: &HirExpr) -> String {
         }
         HirExprKind::ReferenceArg { .. } => "a reference argument".to_string(),
         HirExprKind::Range { .. } => "a range".to_string(),
-        HirExprKind::Await { .. } => "an `await`".to_string(),
+        HirExprKind::Spawn { .. } => "a `spawn`".to_string(),
         HirExprKind::TryPropagate { .. } => "a `?` propagation".to_string(),
         HirExprKind::Lambda { .. } => "a lambda".to_string(),
         HirExprKind::Match { scrutinee, .. } => {
@@ -531,7 +484,7 @@ pub(super) fn scalar_to_string(recv: &Type, method: &str, args: &[HirExpr]) -> O
     .then(|| resolved.return_type(|i| args.get(i).map(|a| a.ty.clone())))
 }
 
-/// The result type of a `Task<T>`/`JoinHandle<T>` cancellation method, or
+/// The result type of a `Task<T>`/`JoinHandle<T>` completion or cancellation method, or
 /// `None` when this receiver and method are not one.
 ///
 /// Matched by INTRINSIC rather than by name, for the same reason
@@ -541,7 +494,10 @@ fn task_handle_method(recv: &Type, method: &str, arity: usize) -> Option<Type> {
     let resolved = intrinsics::resolve(recv, method, arity)?;
     matches!(
         resolved.intrinsic,
-        Intrinsic::TaskCancel | Intrinsic::TaskIsCancelled | Intrinsic::TaskResult
+        Intrinsic::TaskCancel
+            | Intrinsic::TaskIsCancelled
+            | Intrinsic::TaskJoin
+            | Intrinsic::TaskJoinResult
     )
     .then(|| resolved.return_type(|_| None))
 }
@@ -750,7 +706,7 @@ pub(super) enum BodyScope {
 /// an `if` inside one have nowhere else to be decided.
 ///
 /// Suspension is refused for both binding forms. An arm body has no cooperative
-/// await split of its own, so an `await` in an initialiser would reach the
+/// continuation split of its own, so a waiting initializer would reach the
 /// emitter unhoisted; and a binding held in a Cranelift variable does not
 /// survive a park. The enclosing statement's own check
 /// ([`lir_async_rejection_reason`]) already rejects a suspending `match` arm,
@@ -1002,12 +958,23 @@ fn supported_select<'n>(
                 HirSelectCaseKind::Timeout { millis } => {
                     millis.ty == Type::I64 && supported_expr(millis, ctx, names)
                 }
-                HirSelectCaseKind::Join { binding, task } => {
-                    let Some(bound) = await_output_type(&task.ty) else {
+                HirSelectCaseKind::Join {
+                    binding,
+                    task,
+                    cancel_aware,
+                } => {
+                    let Some(output) =
+                        crate::semantic::type_checker::types::join_handle_result_type(&task.ty)
+                    else {
                         return false;
                     };
-                    // `await t.result` binds `Result<T, Cancelled>`, a type no
-                    // HIR node in this case holds, so the map owns its values.
+                    // The operation determines cancellation handling, independently
+                    // of aliases of the same task handle.
+                    let bound = if *cancel_aware {
+                        B::Result.apply(vec![output, Type::Named(TypeId::local("Cancelled"))])
+                    } else {
+                        output
+                    };
                     if !ctx.supported_type(&bound) {
                         return false;
                     }
@@ -1144,7 +1111,7 @@ pub(super) fn supported_expr<'n>(
 }
 
 /// Cache results by node address for this borrowed tree and this lexical scope.
-/// A rule may inspect a grandchild (await constructors and reference places),
+/// A rule may inspect a grandchild (spawn calls and reference places),
 /// or deliberately ignore a structural child (namespace receivers). Evaluating
 /// the original rules against cached results preserves both cases; blindly
 /// requiring every structural child to pass would change the accepted subset.
@@ -1338,7 +1305,7 @@ fn supported_expr_node<'n>(
                 callee.unqualified_name().as_deref().unwrap_or(""),
                 "sleep" | "yield"
             ) {
-                return builtin_types::unary_arg(&e.ty, B::Future) == Some(&Type::Void)
+                return e.ty == Type::Void
                     && match (
                         callee.unqualified_name().as_deref().unwrap_or(""),
                         args.as_slice(),
@@ -1548,9 +1515,9 @@ fn supported_expr_node<'n>(
                 };
                 shape_ok && child_supported(object) && args.iter().all(child_supported)
             }
-            // `Task<T>`/`JoinHandle<T>` cancellation. Both
-            // read only the frame header the handle already points at, so
-            // there is nothing to vet beyond the receiver and the result type.
+            // Task completion/cancellation operations keep the handle and
+            // output types. Production lowering turns joins into JoinTask
+            // rvalues before the continuation planner splits them.
             Type::Generic(_, _)
                 if builtin_types::resolve(&object.ty)
                     .is_some_and(|resolved| matches!(resolved.id, B::Task | B::JoinHandle))
@@ -1977,29 +1944,17 @@ fn supported_expr_node<'n>(
                 })
                 && child_supported(inner)
         }
-        HirExprKind::Await { inner, .. }
-            if builtin_types::unary_arg(&inner.ty, B::Future).is_some()
-                && !lir_suspends_here(e) =>
-        {
-            builtin_types::unary_arg(&inner.ty, B::Future) == Some(&e.ty)
-                && ctx.supported_type(&e.ty)
-                && child_supported(inner)
+        HirExprKind::Spawn { call } => {
+            builtin_types::unary_arg(&e.ty, B::Task) == Some(&call.ty)
+                && matches!(
+                    call.kind,
+                    HirExprKind::Call { .. }
+                        | HirExprKind::Invoke { .. }
+                        | HirExprKind::MethodCall { .. }
+                        | HirExprKind::StaticCall { .. }
+                )
+                && child_supported(call)
         }
-        HirExprKind::Await { .. } => match lir_await_site(e, ctx.cooperative_leaves) {
-            Some(LirAwaitSite::Sleep(millis)) => child_supported(millis),
-            Some(LirAwaitSite::Yield) => true,
-            // `await f(..)` on a cooperative leaf. The constructor call is
-            // vetted exactly as a synchronous call to `f` would be — same
-            // parameter table, same argument rules — and the awaited value is
-            // read back out of the callee frame's RESULT slot at this node's
-            // own type.
-            Some(LirAwaitSite::LeafCall { callee, args, .. }) => {
-                ctx.callable(&callee.to_string(), args, false)
-                    && ctx.supported_type(&e.ty)
-                    && args.iter().all(child_supported)
-            }
-            None => false,
-        },
         HirExprKind::Select { cases } => e.ty == Type::Void && supported_select(cases, ctx, names),
     }
 }
@@ -2071,5 +2026,88 @@ fn supported_reference_place<'n>(
                 && child_supported(index)
         }
         _ => false,
+    }
+}
+
+#[test]
+fn suspension_oracle_keeps_spawn_operands_in_parent_evaluation_order() {
+    let join = |name: &str, line: usize| HirExpr {
+        kind: HirExprKind::MethodCall {
+            object: Box::new(HirExpr {
+                kind: HirExprKind::Var(name.into()),
+                ty: B::Task.apply(vec![Type::I64]),
+                span: Span::new(0, 1, line, 1),
+            }),
+            builtin: Some(crate::semantic::intrinsics::BuiltinMethod::Intrinsic(
+                crate::semantic::intrinsics::Intrinsic::TaskJoin,
+            )),
+            method: "join".into(),
+            args: vec![],
+            super_class: None,
+        },
+        ty: Type::I64,
+        span: Span::new(0, 1, line, 1),
+    };
+    let expr = HirExpr {
+        kind: HirExprKind::Spawn {
+            call: Box::new(HirExpr {
+                kind: HirExprKind::Call {
+                    callee: "work".into(),
+                    binding: HirCallBinding::Function,
+                    args: vec![join("first", 1), join("second", 2)],
+                },
+                ty: Type::I64,
+                span: Span::new(0, 1, 3, 1),
+            }),
+        },
+        ty: B::Task.apply(vec![Type::I64]),
+        span: Span::new(0, 1, 3, 1),
+    };
+    let mut sites = Vec::new();
+    lir_collect_suspensions(&expr, &mut sites);
+    assert_eq!(
+        sites.iter().map(|site| site.span.line).collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[test]
+fn suspension_oracle_uses_resolved_channel_and_task_operations() {
+    for (receiver, method, waits) in [
+        (B::Task.apply(vec![Type::I64]), "join", true),
+        (B::Task.apply(vec![Type::I64]), "join_result", true),
+        (B::Channel.apply(vec![Type::I64]), "recv", true),
+        (B::Channel.apply(vec![Type::I64]), "recv_opt", true),
+        (Type::Named(TypeId::local("User")), "join", false),
+        (Type::Named(TypeId::local("User")), "recv", false),
+    ] {
+        let expr = HirExpr {
+            kind: HirExprKind::MethodCall {
+                object: Box::new(HirExpr {
+                    kind: HirExprKind::Var("receiver".into()),
+                    ty: receiver,
+                    span: Span::dummy(),
+                }),
+                builtin: if waits {
+                    Some(crate::semantic::intrinsics::BuiltinMethod::Intrinsic(
+                        match method {
+                            "join" => crate::semantic::intrinsics::Intrinsic::TaskJoin,
+                            "join_result" => crate::semantic::intrinsics::Intrinsic::TaskJoinResult,
+                            "recv" => crate::semantic::intrinsics::Intrinsic::ChannelRecv,
+                            "recv_opt" => crate::semantic::intrinsics::Intrinsic::ChannelRecvOpt,
+                            _ => unreachable!(),
+                        },
+                    ))
+                } else {
+                    None
+                },
+                method: method.into(),
+                args: vec![],
+                super_class: None,
+            },
+            ty: Type::I64,
+            span: Span::dummy(),
+        };
+        assert_eq!(lir_suspends_here(&expr), waits, "{method}");
     }
 }

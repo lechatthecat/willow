@@ -2,34 +2,34 @@ import std::collections::Array;
 
 class Buffer {
     pub values: Array<i64>;
-    pub async fn add(self, amount: i64) {
-        await sleep(1);
+    pub fn add(self, amount: i64) {
+        sleep(1);
         self.values[0] = self.values[0] + amount;
     }
 }
 
-async fn add(buffer: Buffer, amount: i64) {
-    await sleep(1);
+fn add(buffer: Buffer, amount: i64) {
+    sleep(1);
     buffer.values[0] = buffer.values[0] + amount;
 }
 
-async fn increment(values: Array<i64>) {
-    await sleep(1);
+fn increment(values: Array<i64>) {
+    sleep(1);
     values[0] = values[0] + 1;
 }
 
-async fn main() {
+fn main() {
     let first = new Buffer([10]);
     let alias = first.values;
-    await add(first, 1);
+    add(first, 1);
     println(alias[0]);
     let second = new Buffer([20]);
     let left = spawn first.add(2);
     let right = spawn add(second, 3);
-    await left;
+    left.join();
     println(first.values[0]);
-    await right;
+    right.join();
     println(second.values[0]);
-    await increment(first.values);
+    increment(first.values);
     println(alias[0]);
 }

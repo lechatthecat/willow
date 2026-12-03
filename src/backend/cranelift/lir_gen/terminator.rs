@@ -22,7 +22,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     }
                 }
             }
-            LirInst::SelectProbe { operations, ready } => {
+            LirInst::SelectProbe {
+                operations, ready, ..
+            } => {
+                self.emit_fault_site();
                 for (operation, ready_local) in operations.iter().zip(ready) {
                     let Some(ready_local) = ready_local else {
                         continue;
@@ -296,6 +299,262 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
     }
 
+    /// A `recv` suspension: one fused runtime take, parking only when the
+    /// channel is empty and open.
+    fn emit_lir_channel_recv(
+        &mut self,
+        function: &LirFunction,
+        operation: &SuspendOp,
+        suspends: &mut CoopSuspendPoints,
+        frame: cranelift_codegen::ir::Value,
+    ) {
+        let &SuspendOp::ChannelRecv {
+            channel,
+            result,
+            ref elem_ty,
+            closed_aware,
+        } = operation
+        else {
+            unreachable!("only a channel receive suspension is emitted here");
+        };
+        let check = self.builder.create_block();
+        self.builder.ins().jump(check, &[]);
+        let state = (suspends.len() + 1) as i64;
+        self.record_coop_suspend(suspends, check);
+        self.builder.switch_to_block(check);
+        let channel_value = self.load_lir_local(function, channel);
+        // One runtime call takes the value under one channel lock;
+        // only a closed, drained channel falls back to the ordinary
+        // receive, which raises or answers `None`.
+        let (status, slot) = self.emit_channel_recv_take(channel_value);
+        let taken = self.builder.create_block();
+        let not_taken = self.builder.create_block();
+        let closed = self.builder.create_block();
+        let park = self.builder.create_block();
+        let done = self.builder.create_block();
+        let is_taken = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+        self.builder
+            .ins()
+            .brif(is_taken, taken, &[], not_taken, &[]);
+        self.builder.switch_to_block(not_taken);
+        self.builder.ins().brif(status, closed, &[], park, &[]);
+        self.builder.switch_to_block(park);
+        let state = self.builder.ins().iconst(types::I64, state);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), state, frame, 0);
+        self.emit_coop_unwind_poll_roots();
+        let pending = self.builder.ins().iconst(types::I32, 0);
+        self.builder.ins().return_(&[pending]);
+        self.builder.switch_to_block(taken);
+        let value = self.emit_channel_taken_value(slot, elem_ty, closed_aware);
+        if let Some(result) = result {
+            self.store_lir_local(function, result, value);
+        }
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(closed);
+        let channel_value = self.load_lir_local(function, channel);
+        let value = self.emit_channel_recv(channel_value, elem_ty, closed_aware);
+        if let Some(result) = result {
+            self.store_lir_local(function, result, value);
+        }
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+    }
+
+    fn emit_lir_suspend(
+        &mut self,
+        function: &LirFunction,
+        operation: &SuspendOp,
+        resume: BlockId,
+        blocks: &[cranelift_codegen::ir::Block],
+        suspends: &mut CoopSuspendPoints,
+        frame: cranelift_codegen::ir::Value,
+    ) {
+        match operation {
+            SuspendOp::Sleep { millis } => {
+                let deadline_slot = self.suspension.lir_frame_offsets[millis];
+                let millis = self.load_lir_local(function, *millis);
+                self.emit_coop_sleep_value(millis, deadline_slot, suspends, frame);
+            }
+            SuspendOp::Yield => self.emit_coop_yield(suspends, frame),
+            SuspendOp::Preempt => self.emit_coop_statement_safepoint(suspends, frame),
+            SuspendOp::LockAcquire { slots, span } => {
+                // All four slots are frame-backed by construction: the
+                // operation reports them to LIR liveness, which is what makes a
+                // local framed. Nothing here may live on the
+                // native stack, because a contended acquisition returns out of
+                // the poll function entirely.
+                let offsets = self.lir_lock_offsets(slots);
+                self.emit_lir_lock_acquire(
+                    slots,
+                    offsets,
+                    &self.lir_lock_group_members(slots),
+                    *span,
+                    suspends,
+                    frame,
+                );
+            }
+            SuspendOp::LockHandoff { slots, next, span } => {
+                self.emit_lir_lock_handoff(function, slots, *next, *span, frame);
+                self.emit_coop_statement_safepoint(suspends, frame);
+            }
+            SuspendOp::AwaitTask {
+                task,
+                result,
+                result_ty,
+                cancel_aware,
+                drive,
+            } => {
+                let task_slot = self.suspension.lir_frame_offsets[task];
+                match drive {
+                    Some(drive) => self.emit_coop_direct_await(
+                        task_slot,
+                        self.suspension.lir_frame_offsets[drive],
+                        suspends,
+                        frame,
+                    ),
+                    None => self.emit_coop_frame_await(task_slot, suspends, frame),
+                }
+                let task_frame = self.load_lir_local(function, *task);
+                if let Some(result) = result {
+                    let value = self
+                        .emit_coop_awaited_result(task_frame, Some(result_ty), *cancel_aware)
+                        .expect("value-producing await has a result");
+                    if let Some(span) = function.locals[result.0 as usize].source_span {
+                        self.emit_handle_debug_site(value, result_ty, span);
+                    }
+                    self.store_lir_local(function, *result, value);
+                } else {
+                    self.emit_coop_awaited_result(task_frame, None, *cancel_aware);
+                }
+                if drive.is_some() {
+                    self.emit_void_runtime_call(rt::willow_compiler_frame_retire, &[task_frame]);
+                }
+            }
+            SuspendOp::ChannelRecv { .. } => {
+                self.emit_lir_channel_recv(function, operation, suspends, frame);
+            }
+            SuspendOp::ChannelSend {
+                channel,
+                value,
+                elem_ty,
+            } => {
+                let scratch = self.suspension.lir_send_offsets.get(value).copied();
+                if let Some(offset) = scratch {
+                    let raw = self.load_lir_local(function, *value);
+                    let from_ty = &function.locals[value.0 as usize].ty;
+                    let sent_value = self.coerce_to_target(raw, from_ty, elem_ty);
+                    let word = self.emit_to_storage_word(sent_value, elem_ty);
+                    self.emit_gc_heap_store_classified(
+                        frame,
+                        offset,
+                        word,
+                        true,
+                        GcStoreDestination::AsyncFrameSlot,
+                    );
+                }
+                let check = self.builder.create_block();
+                self.builder.ins().jump(check, &[]);
+                let state = (suspends.len() + 1) as i64;
+                self.record_coop_suspend(suspends, check);
+                self.builder.switch_to_block(check);
+                let channel_value = self.load_lir_local(function, *channel);
+                let sent_value = if let Some(offset) = scratch {
+                    self.builder.ins().load(
+                        reference_type(self.module.target_config()),
+                        MemFlagsData::new(),
+                        frame,
+                        offset,
+                    )
+                } else {
+                    let raw = self.load_lir_local(function, *value);
+                    let from_ty = &function.locals[value.0 as usize].ty;
+                    self.coerce_to_target(raw, from_ty, elem_ty)
+                };
+                let runtime = channel_runtime_symbol(
+                    elem_ty,
+                    [
+                        rt::willow_channel_try_send_i64,
+                        rt::willow_channel_try_send_bool,
+                        rt::willow_channel_try_send_f64,
+                        rt::willow_channel_try_send_ptr,
+                    ],
+                );
+                let sent_value = self.widen_integer(sent_value, elem_ty);
+                let sent = self.emit_value_runtime_call(runtime, &[channel_value, sent_value]);
+                let done = self.builder.create_block();
+                let park = self.builder.create_block();
+                let sent = self.builder.ins().icmp_imm_s(IntCC::NotEqual, sent, 0);
+                self.builder.ins().brif(sent, done, &[], park, &[]);
+                self.builder.switch_to_block(park);
+                let state = self.builder.ins().iconst(types::I64, state);
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), state, frame, 0);
+                self.emit_coop_unwind_poll_roots();
+                let pending = self.builder.ins().iconst(types::I32, 0);
+                self.builder.ins().return_(&[pending]);
+                self.builder.switch_to_block(done);
+                if let Some(offset) = scratch {
+                    let null = self
+                        .builder
+                        .ins()
+                        .iconst(reference_type(self.module.target_config()), 0);
+                    self.emit_gc_heap_store_classified(
+                        frame,
+                        offset,
+                        null,
+                        true,
+                        GcStoreDestination::AsyncFrameSlot,
+                    );
+                }
+            }
+            SuspendOp::SelectWait { operations } => {
+                let mut minimum = None;
+                for operation in operations {
+                    if let LirSelectWaitOp::Timeout { deadline } = operation {
+                        let deadline = self.load_lir_local(function, *deadline);
+                        minimum = Some(match minimum {
+                            None => deadline,
+                            Some(current) => {
+                                let before = self.builder.ins().icmp(
+                                    IntCC::SignedLessThan,
+                                    deadline,
+                                    current,
+                                );
+                                self.builder.ins().select(before, deadline, current)
+                            }
+                        });
+                    }
+                }
+                if let Some(deadline) = minimum {
+                    let now = self.emit_value_runtime_call(rt::willow_monotonic_millis, &[]);
+                    let remaining = self.builder.ins().isub(deadline, now);
+                    let zero = self.builder.ins().iconst(types::I64, 0);
+                    let negative = self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::SignedLessThan, remaining, zero);
+                    let remaining = self.builder.ins().select(negative, zero, remaining);
+                    self.emit_void_runtime_call(rt::willow_sched_sleep, &[remaining]);
+                }
+                let state = (suspends.len() + 1) as i64;
+                let state = self.builder.ins().iconst(types::I64, state);
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), state, frame, 0);
+                self.emit_coop_unwind_poll_roots();
+                let pending = self.builder.ins().iconst(types::I32, 0);
+                self.builder.ins().return_(&[pending]);
+                let wake = self.builder.create_block();
+                self.record_coop_suspend(suspends, wake);
+                self.builder.switch_to_block(wake);
+            }
+        }
+        self.builder.ins().jump(blocks[resume.0], &[]);
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "one LIR block walk coordinates fault sites, GC cache invalidation, suspension and defer state before its terminator; keeping the dispatch together exposes per-instruction ordering"
@@ -304,6 +563,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         &mut self,
         layout: LirBlockLayout<'_>,
         block: &LirBlock,
+        mut coop: Option<(&mut CoopSuspendPoints, cranelift_codegen::ir::Value)>,
         sync_poll: Option<(crate::backend::cranelift::emit_stmt::SyncPoll, bool)>,
         then_fallthrough: bool,
         defers: &mut LirBlockDeferCtx<'_>,
@@ -333,14 +593,55 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.diagnostics.fault_site_span = Some(span);
             }
             // A GC point ends the run of reusable loads.
-            if !crate::backend::cranelift::transient_roots::gc_free(function, inst) {
+            if coop.is_some()
+                || !crate::backend::cranelift::transient_roots::gc_free(function, inst)
+            {
                 self.reuse.lir_reuse = None;
             } else if self.reuse.lir_reuse.is_none() {
                 self.reuse.lir_reuse = Some(Default::default());
             }
             match inst {
                 LirInst::Compute { local, value, span } => {
+                    if let Some((_, resume)) =
+                        crate::backend::cranelift::native_dispatch::native_dispatch(
+                            block,
+                            *local,
+                            value,
+                            &self.classes,
+                        )
+                        && let Some((suspends, frame)) = coop.as_mut()
+                    {
+                        let native = self.emit_native_dispatch_guard(function, value);
+                        let fast = self.builder.create_block();
+                        let resumable = self.builder.create_block();
+                        self.builder.ins().brif(native, fast, &[], resumable, &[]);
+                        self.builder.switch_to_block(fast);
+                        let frames = self.diagnostics.lir_call_frames.clone();
+                        let references = self.diagnostics.lir_reference_scopes.clone();
+                        let depth = self.diagnostics.callstack_frame_depth;
+                        let symbol = task_boundary_symbol(function, block.id.0, inst_index);
+                        let ordinary =
+                            crate::backend::cranelift::native_dispatch::ordinary_call(value);
+                        self.emit_task_boundary(Some(&ordinary), &symbol, suspends, *frame);
+                        self.builder.ins().jump(blocks[resume.0], &[]);
+                        self.builder.switch_to_block(resumable);
+                        self.builder.seal_block(fast);
+                        self.builder.seal_block(resumable);
+                        self.diagnostics.lir_call_frames = frames;
+                        self.diagnostics.lir_reference_scopes = references;
+                        self.diagnostics.callstack_frame_depth = depth;
+                    }
+                    if task_stack_boundary(value)
+                        && let Some((suspends, frame)) = coop.as_mut()
+                    {
+                        let symbol = task_boundary_symbol(function, block.id.0, inst_index);
+                        self.emit_task_boundary(Some(value), &symbol, suspends, *frame);
+                        continue;
+                    }
+                    self.suspension.initializing_callee =
+                        self.suspension.direct_await_tasks.contains(local);
                     let result = self.emit_lir_rvalue(function, value, *span);
+                    self.suspension.initializing_callee = false;
                     if !self.locals.terminated
                         && (function.locals[local.0 as usize].is_gc_owner()
                             || !matches!(
@@ -370,8 +671,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     let scope = &mut defers.bindings.scopes[id.0];
                     scope.call_frames_at_entry = self.diagnostics.lir_call_frames.clone();
                     scope.reference_scopes_at_entry = self.diagnostics.lir_reference_scopes.clone();
+                    if let crate::backend::cranelift::RootDepth::Variable(var) =
+                        scope.root_depth_at_entry
                     {
-                        let var = scope.root_depth_at_entry;
                         let depth = self.emit_value_runtime_call(rt::willow_root_depth, &[]);
                         self.builder.def_var(var, depth);
                         for (site, _) in sites {
@@ -389,8 +691,18 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     else {
                         unreachable!()
                     };
-                    let one = self.builder.ins().iconst(types::I64, 1);
-                    self.stack_store(one, self.cleanup.sync_defer_flags[&id]);
+                    if let Some(frame) = self.suspension.coop_frame.filter(|_| coop.is_some()) {
+                        let one = self.builder.ins().iconst(types::I64, 1);
+                        self.builder.ins().store(
+                            MemFlagsData::new(),
+                            one,
+                            frame,
+                            self.suspension.lir_defer_offsets[&id],
+                        );
+                    } else {
+                        let one = self.builder.ins().iconst(types::I64, 1);
+                        self.stack_store(one, self.cleanup.sync_defer_flags[&id]);
+                    }
                     self.install_lir_cleanup(defers.bindings.state(state));
                 }
                 LirInst::LeaveDeferScope { .. } | LirInst::FlushDefers { .. } => {
@@ -424,7 +736,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         };
                         self.emit_lir_shared_normal_cleanup(depth, defers.bindings, protocol);
                     }
-                    if !self.locals.terminated {
+                    if coop.is_none() && !self.locals.terminated {
                         let roots = self.roots.gc_root_count - defers.bindings.roots;
                         if roots > 0 {
                             self.emit_pop_roots_n(roots);
@@ -454,12 +766,18 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 LirInst::Let {
                     local, ty, value, ..
                 } => {
+                    self.suspension.initializing_callee =
+                        self.suspension.direct_await_tasks.contains(local);
                     let val = self.emit_lir_operand_store(function, value, ty);
+                    self.suspension.initializing_callee = false;
                     self.store_lir_local(function, *local, val);
                 }
                 LirInst::Assign { local, value, .. } => {
                     let target = function.locals[local.0 as usize].ty.clone();
+                    self.suspension.initializing_callee =
+                        self.suspension.direct_await_tasks.contains(local);
                     let val = self.emit_lir_operand_store(function, value, &target);
+                    self.suspension.initializing_callee = false;
                     self.store_lir_local(function, *local, val);
                 }
                 LirInst::Unsupported { reason, .. } => {
@@ -559,9 +877,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.emit_lir_operand_return(function, v.as_ref(), return_type);
             }
             Terminator::Suspend { operation, resume } => {
-                self.emit_fault_site();
-                self.emit_native_lock_suspend(function, operation);
-                self.builder.ins().jump(blocks[resume.0], &[]);
+                let Some((suspends, frame)) = coop.as_mut() else {
+                    unreachable!("explicit LIR suspension reached the synchronous emitter")
+                };
+                if !matches!(operation, SuspendOp::Preempt) {
+                    self.emit_fault_site();
+                }
+                self.emit_lir_suspend(function, operation, *resume, blocks, suspends, *frame);
             }
         }
     }
@@ -593,34 +915,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 value_ty: member.value_ty.clone(),
             })
             .collect()
-    }
-
-    /// A lock suspension in a body that runs on a native task stack. Only
-    /// lock acquisition and walk handoff stay suspension edges there: both
-    /// keep their state in the function's lock frame (see
-    /// [`Self::emit_lock_frame`]), and a contended acquisition parks the stack
-    /// in place instead of returning to a poll loop.
-    fn emit_native_lock_suspend(&mut self, function: &LirFunction, operation: &SuspendOp) {
-        let frame = self
-            .suspension
-            .async_frame
-            .expect("a lock suspension has its function's lock frame");
-        match operation {
-            SuspendOp::LockAcquire { slots, span } => {
-                let offsets = self.lir_lock_offsets(slots);
-                self.emit_lir_lock_acquire(
-                    slots,
-                    offsets,
-                    &self.lir_lock_group_members(slots),
-                    *span,
-                    frame,
-                );
-            }
-            SuspendOp::LockHandoff { slots, next, span } => {
-                self.emit_lir_lock_handoff(function, slots, *next, *span, frame);
-            }
-            other => unreachable!("suspension {other:?} reached the native-stack emitter"),
-        }
     }
 
     pub(super) fn lir_lock_offsets(&self, slots: &LirLockSlots) -> [i32; 4] {
@@ -685,15 +979,25 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
     pub(super) fn load_cleanup_control(
         &mut self,
-        slot: cranelift_codegen::ir::StackSlot,
+        slot: Option<cranelift_codegen::ir::StackSlot>,
+        frame_offset: Option<i32>,
         word: i32,
     ) -> cranelift_codegen::ir::Value {
-        self.builder.ins().stack_load(
-            reference_type(self.module.target_config()),
-            types::I32,
-            slot,
-            word * 4,
-        )
+        if let Some(offset) = frame_offset {
+            self.builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                self.suspension.async_frame.unwrap(),
+                offset + word * 4,
+            )
+        } else {
+            self.builder.ins().stack_load(
+                reference_type(self.module.target_config()),
+                types::I32,
+                slot.unwrap(),
+                word * 4,
+            )
+        }
     }
 
     fn emit_lir_shared_normal_cleanup(
@@ -714,11 +1018,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             native_active: self.cleanup.sync_native_active.is_some(),
         };
         if !ledger.normal.contains_key(&key) {
-            let slots = self.builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                8,
-                2,
-            ));
+            let selector_offset = self.suspension.cleanup_selector_offset;
+            let slots = selector_offset.is_none().then(|| {
+                self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    2,
+                ))
+            });
             let dispatch = self.builder.create_block();
             ledger.normal.insert(
                 key.clone(),
@@ -726,21 +1033,31 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     entries: HashMap::new(),
                     dispatch,
                     slots,
+                    selector_offset,
                     continuations: Vec::new(),
                 },
             );
         }
         let control = &ledger.normal[&key];
-        let (slots, dispatch) = (control.slots, control.dispatch);
+        let (slots, offset, dispatch) = (control.slots, control.selector_offset, control.dispatch);
         let index = control.continuations.len();
         for (word, value) in [(0, index), (1, depth)] {
             let value = self.builder.ins().iconst(types::I32, value as i64);
-            self.builder.ins().stack_store(
-                reference_type(self.module.target_config()),
-                value,
-                slots,
-                word * 4,
-            );
+            if let Some(offset) = offset {
+                self.builder.ins().store(
+                    MemFlagsData::new(),
+                    value,
+                    self.suspension.async_frame.unwrap(),
+                    offset + word * 4,
+                );
+            } else {
+                self.builder.ins().stack_store(
+                    reference_type(self.module.target_config()),
+                    value,
+                    slots.unwrap(),
+                    word * 4,
+                );
+            }
         }
         let original = LirCleanupState {
             entries: self.cleanup.defer_stack.clone(),
@@ -784,7 +1101,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             let parent_depth = self.cleanup.defer_stack.len() - 1;
             // One body per lexical scope. Descendant exits join this same
             // suffix; neither bindings nor actions are copied per exit/depth.
+            let selector = self.suspension.cleanup_selector_offset.take();
             self.emit_flush_defers_from(parent_depth);
+            self.suspension.cleanup_selector_offset = selector;
             if self.locals.terminated {
                 break;
             }
@@ -792,7 +1111,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().jump(dispatch, &[]);
                 break;
             }
-            let stop = self.load_cleanup_control(slots, 1);
+            let stop = self.load_cleanup_control(slots, offset, 1);
             let done = self
                 .builder
                 .ins()
@@ -815,6 +1134,36 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         value: Option<&crate::ir::lowered::LirOperand>,
         return_type: &Type,
     ) {
+        if let Some(frame) = self.suspension.coop_frame {
+            if let (Some(value), Some(offset)) = (value, self.suspension.coop_result_offset) {
+                let result = self.emit_lir_operand_store(function, value, return_type);
+                self.emit_gc_heap_store(
+                    frame,
+                    offset,
+                    result,
+                    return_type,
+                    GcStoreDestination::AsyncFrameSlot,
+                );
+            } else if let Some(value) = value {
+                // Async main is `void`, but preserve source evaluation if a
+                // future front-end shape carries a value with no result slot.
+                self.emit_lir_operand(function, value);
+            }
+            self.emit_flush_defers_from(0);
+            if !self.locals.terminated {
+                // A return nested inside a LIR expression (notably a
+                // statement-position `match` arm) may still hold temporary
+                // roots owned by that expression. They do not survive this
+                // poll return, so pop the complete runtime depth here; keep
+                // the compile-time count intact for sibling CFG paths.
+                self.emit_callstack_unwind_edge();
+                self.emit_pop_roots_n(self.roots.gc_root_count);
+                let ready = self.builder.ins().iconst(types::I32, 1);
+                self.builder.ins().return_(&[ready]);
+                self.locals.terminated = true;
+            }
+            return;
+        }
         // `fn main -> Result<void, E>`: `willow_user_main` is void, so a
         // `return` is an EXIT rather than a value handed back -- `Err` reports
         // its payload and exits non-zero, `Ok` exits 0.

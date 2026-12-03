@@ -56,24 +56,23 @@ its bases) lets `self` escape, for example by calling an overridable method,
 because that method may read the subclass fields. See
 `constructor_self_use.wi`.
 
-## Awaiting and spawning
+## Calls and spawning
 
-`await f()` runs an async function inside the current task: it gets no task ID
-of its own, and arguments are only borrowed for the call. `spawn f()` starts a
-separate task and returns a `Task<T>`. `await join(a, b)` waits for several
-tasks and returns their results as a tuple. Calling an async function without
-`await` or `spawn` is an error (E0814). See
-[same_task_await.wi](same_task_await.wi).
+`f()` runs in the current task, including any waits inside the call.
+`spawn f()` starts a separate task and returns `Task<T>`.
+`t.join()` waits for one task; `join(a, b)` evaluates both operands before
+waiting and returns their results as a tuple. No `async` or `await` keyword is
+needed or supported. See [same_task_await.wi](same_task_await.wi).
 
 ```willow
-let n = await depth(10);
-let (sum, name) = await join(spawn total([10, 20]), spawn label(7));
+let n = depth(10);
+let (sum, name) = join(spawn total([10, 20]), spawn label(7));
 ```
 
 ## Sharing mutable objects
 
 For safe shared mutation, see [shared_object_safety.wi](shared_object_safety.wi):
-share a mutex, transfer a channel payload, or await an exclusive local loan.
+share a mutex, transfer a channel payload, or join an exclusive local loan.
 If a program receives E2402/E2408, follow the
 [ownership migration guidance](../README.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values).
 The boundary-witness diagnostics do not change which programs are accepted.
@@ -90,7 +89,7 @@ stack. See `parallel_tasks.wi`, `task_sync_preemption.wi`,
 E0810 still rejects calls whose preemptibility cannot be proven (for example,
 unresolved callbacks or foreign functions without a preemption contract).
 Targets without native sync-stack support also reject synchronous loops and
-recursion from tasks; making the looping helper async fixes this.
+recursion from tasks; an explicit cooperative wait gives the compiler a suspension boundary.
 
 ## Optional values
 
@@ -161,16 +160,16 @@ whose else block falls through is E1212, and a refutable tuple `let` is E1213.
 
 The unsuffixed `fs::read_to_string`, `fs::write_string`, `fs::exists`, and
 `fs::remove_file` functions are synchronous compatibility APIs. They return
-their result immediately and therefore cannot be awaited.
+their result directly.
 
-Inside an `async fn`, use the blocking-pool variants so the scheduler worker is
+Use the blocking-pool variants so the scheduler worker is
 free to run other Tasks:
 
 ```willow
-let text = await fs::read_to_string_async(path);
-let written = await fs::write_string_async(path, contents);
-let present = await fs::exists_async(path);
-let removed = await fs::remove_file_async(path);
+let text = fs::read_to_string_async(path).join();
+let written = fs::write_string_async(path, contents).join();
+let present = fs::exists_async(path).join();
+let removed = fs::remove_file_async(path).join();
 ```
 
 See `file_io.wi` for synchronous and asynchronous forms in one program.
@@ -185,10 +184,10 @@ operations return eagerly scheduled Tasks:
 let listener = net::bind("127.0.0.1:0")?;
 let address = net::local_addr(listener)?;
 let accepting = net::accept_async(listener);
-let client = (await net::connect_async(address))?;
-(await net::write_async(client, "hello"))?;
-let server = (await accepting)?;
-let text = (await net::read_async(server, 4096))?;
+let client = (net::connect_async(address).join())?;
+(net::write_async(client, "hello").join())?;
+let server = accepting.join()?;
+let text = (net::read_async(server, 4096).join())?;
 ```
 
 `connect_async`, `accept_async`, `read_async`, and `write_async` park their Task
@@ -216,7 +215,7 @@ owned child:
 ```willow
 let scope = TaskScope::new();
 let task = scope.add(spawn work());
-match await scope.finish() {
+match scope.finish().join() {
     Ok(done) => println("all children completed"),
     Err(Cancelled) => println("a child was cancelled"),
 }
@@ -224,7 +223,7 @@ match await scope.finish() {
 
 Call `scope.cancel()` before `finish()` to cancel all descendants. Task panic
 still aborts the process; ordinary cancellation is observed through
-`await task.result()` or the `finish()` result. See `structured_tasks.wi`.
+`task.join_result()` or the `finish()` result. See `structured_tasks.wi`.
 
 ## Bounded parallel mapping
 
@@ -235,8 +234,8 @@ ordering:
 
 ```willow
 let values: Array<i64> = [5, 1, 4, 2, 3];
-let squared = parallel::map(values.freeze(), |value| value * value);
-println((await squared).to_string());
+let squared = parallel::map(values.freeze(), |value| value * value).join();
+println(squared.join().to_string());
 ```
 
 The v1 mapper is `fn(i64) -> i64` — a bare code address with no environment, so

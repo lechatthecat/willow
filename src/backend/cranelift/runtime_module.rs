@@ -1,6 +1,8 @@
 //! Shared runtime import policy for the statically linked executable backend.
 use cranelift_codegen::ir::{FuncRef, Function, Signature};
-use cranelift_module::{FuncId, Linkage, Module, ModuleResult};
+use cranelift_module::{
+    DataDescription, DataId, FuncId, Linkage, Module, ModuleRelocTarget, ModuleResult,
+};
 use cranelift_object::{ObjectBuilder, ObjectModule, ObjectProduct};
 use std::ops::{Deref, DerefMut};
 use target_lexicon::{
@@ -14,6 +16,12 @@ pub(super) struct RuntimeObjectModule {
     inner: ObjectModule,
     runtime: Vec<bool>,
     direct: bool,
+    /// Native-callable task adapters are needed only by a spawn or an erased
+    /// callable slot. Keep their IR until all code/data references are known.
+    optional: std::collections::HashMap<FuncId, Function>,
+    required: Vec<bool>,
+    pending: Vec<FuncId>,
+    optional_declarations: std::collections::HashSet<FuncId>,
 }
 
 /// These native executable link paths statically link the runtime archive.
@@ -57,6 +65,10 @@ impl RuntimeObjectModule {
             inner,
             runtime: Vec::new(),
             direct,
+            optional: Default::default(),
+            required: Vec::new(),
+            pending: Vec::new(),
+            optional_declarations: Default::default(),
         }
     }
 
@@ -79,16 +91,100 @@ impl RuntimeObjectModule {
 
     pub(super) fn declare_func_in_func(&mut self, id: FuncId, function: &mut Function) -> FuncRef {
         let reference = self.inner.declare_func_in_func(id, function);
-        if self.direct
-            && self
-                .runtime
-                .get(id.as_u32() as usize)
-                .copied()
-                .unwrap_or(false)
+        if self.optional_declarations.contains(&id)
+            || (self.direct
+                && self
+                    .runtime
+                    .get(id.as_u32() as usize)
+                    .copied()
+                    .unwrap_or(false))
         {
             function.dfg.ext_funcs[reference].colocated = true;
         }
         reference
+    }
+
+    pub(super) fn declare_optional_function(
+        &mut self,
+        name: &str,
+        signature: &Signature,
+    ) -> ModuleResult<FuncId> {
+        // An unused declaration must not require a definition. A reachable
+        // adapter is upgraded to local linkage before it is emitted.
+        let id = self
+            .inner
+            .declare_function(name, Linkage::Import, signature)?;
+        self.optional_declarations.insert(id);
+        Ok(id)
+    }
+
+    fn require_function(&mut self, id: FuncId) {
+        let index = id.as_u32() as usize;
+        if self.required.len() <= index {
+            self.required.resize(index + 1, false);
+        }
+        if !std::mem::replace(&mut self.required[index], true) {
+            self.pending.push(id);
+        }
+    }
+
+    fn require_callees(&mut self, function: &Function) {
+        for name in function.params.user_named_funcs().values() {
+            if name.namespace == 0 {
+                self.require_function(FuncId::from_u32(name.index));
+            }
+        }
+    }
+
+    pub(super) fn define_function(
+        &mut self,
+        id: FuncId,
+        context: &mut cranelift_codegen::Context,
+    ) -> ModuleResult<()> {
+        self.require_callees(&context.func);
+        self.inner.define_function(id, context)
+    }
+
+    pub(super) fn define_data(&mut self, id: DataId, data: &DataDescription) -> ModuleResult<()> {
+        for &(_, reference) in &data.function_relocs {
+            if let ModuleRelocTarget::User {
+                namespace: 0,
+                index,
+            } = data.function_decls[reference]
+            {
+                self.require_function(FuncId::from_u32(index));
+            }
+        }
+        self.inner.define_data(id, data)
+    }
+
+    pub(super) fn defer_function(&mut self, id: FuncId, context: &mut cranelift_codegen::Context) {
+        assert!(self.optional_declarations.contains(&id));
+        let function = std::mem::replace(&mut context.func, Function::new());
+        assert!(
+            self.optional.insert(id, function).is_none(),
+            "duplicate optional entry"
+        );
+        self.inner.clear_context(context);
+    }
+
+    /// Each required entry and each of its imports is visited once. Unused
+    /// adapters never reach machine-code generation or add runtime relocations.
+    pub(super) fn finish_optional_functions(&mut self) -> ModuleResult<()> {
+        while let Some(id) = self.pending.pop() {
+            if let Some(function) = self.optional.remove(&id) {
+                self.require_callees(&function);
+                let declaration = self.inner.declarations().get_function_decl(id);
+                let name = declaration.name.clone().expect("named adapter");
+                self.inner
+                    .declare_function(&name, Linkage::Local, &function.signature)?;
+                let mut context = self.inner.make_context();
+                context.func = function;
+                self.inner.define_function(id, &mut context)?;
+            }
+        }
+        self.optional.clear();
+        Ok(())
     }
 
     pub(super) fn finish(self) -> ObjectProduct {
@@ -112,6 +208,117 @@ impl DerefMut for RuntimeObjectModule {
 mod tests {
     use super::*;
     use cranelift_codegen::settings;
+
+    #[test]
+    fn optional_entries_keep_only_reachable_code_and_scale_linearly() {
+        use cranelift_codegen::ir::{InstBuilder, UserFuncName};
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        use object::{Object, ObjectSymbol};
+
+        for count in [1, 8, 64, 256] {
+            for data_root in [false, true] {
+                let isa = cranelift_native::builder()
+                    .unwrap()
+                    .finish(settings::Flags::new(settings::builder()))
+                    .unwrap();
+                let mut module = RuntimeObjectModule::new(
+                    ObjectBuilder::new(
+                        isa,
+                        "optional_entries",
+                        cranelift_module::default_libcall_names(),
+                    )
+                    .unwrap(),
+                    true,
+                );
+                let signature = module.make_signature();
+                let live: Vec<_> = (0..count)
+                    .map(|i| {
+                        module
+                            .declare_optional_function(&format!("live{i}"), &signature)
+                            .unwrap()
+                    })
+                    .collect();
+                let dead: Vec<_> = (0..count)
+                    .map(|i| {
+                        module
+                            .declare_optional_function(&format!("dead{i}"), &signature)
+                            .unwrap()
+                    })
+                    .collect();
+                let root = module
+                    .declare_function("root", Linkage::Export, &signature)
+                    .unwrap();
+                // Both graphs are cyclic. Only the rooted cycle may be emitted;
+                // duplicate fan-out edges must not schedule a body twice.
+                for group in [&live, &dead] {
+                    for (i, &id) in group.iter().enumerate() {
+                        let mut context = module.make_context();
+                        context.func.signature = signature.clone();
+                        context.func.name = UserFuncName::user(0, id.as_u32());
+                        let next =
+                            module.declare_func_in_func(group[(i + 1) % count], &mut context.func);
+                        let mut builder_context = FunctionBuilderContext::new();
+                        let mut builder =
+                            FunctionBuilder::new(&mut context.func, &mut builder_context);
+                        let block = builder.create_block();
+                        builder.switch_to_block(block);
+                        builder.ins().call(next, &[]);
+                        builder.ins().call(next, &[]);
+                        builder.ins().return_(&[]);
+                        builder.seal_all_blocks();
+                        builder.finalize(module.target_config());
+                        module.defer_function(id, &mut context);
+                    }
+                }
+                let mut context = module.make_context();
+                context.func.signature = signature;
+                context.func.name = UserFuncName::user(0, root.as_u32());
+                let target =
+                    (!data_root).then(|| module.declare_func_in_func(live[0], &mut context.func));
+                let mut builder_context = FunctionBuilderContext::new();
+                let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+                let block = builder.create_block();
+                builder.switch_to_block(block);
+                if let Some(target) = target {
+                    builder.ins().call(target, &[]);
+                }
+                builder.ins().return_(&[]);
+                builder.seal_all_blocks();
+                builder.finalize(module.target_config());
+                module.define_function(root, &mut context).unwrap();
+                if data_root {
+                    let id = module
+                        .declare_data("slot", Linkage::Export, false, false)
+                        .unwrap();
+                    let mut data = DataDescription::new();
+                    data.define_zeroinit(8);
+                    let target = module.declare_func_in_data(live[0], &mut data);
+                    data.write_function_addr(0, target);
+                    module.define_data(id, &data).unwrap();
+                }
+                module.finish_optional_functions().unwrap();
+                assert_eq!(
+                    module.required.iter().filter(|&&required| required).count(),
+                    count
+                );
+                let bytes = module.finish().emit().unwrap();
+                let object = object::File::parse(bytes.as_slice()).unwrap();
+                let names: Vec<_> = object
+                    .symbols()
+                    .filter(|s| s.is_definition())
+                    .filter_map(|s| s.name().ok())
+                    .collect();
+                assert_eq!(
+                    names.iter().filter(|name| name.starts_with("live")).count(),
+                    count
+                );
+                assert_eq!(
+                    names.iter().filter(|name| name.starts_with("dead")).count(),
+                    0
+                );
+            }
+        }
+    }
 
     #[test]
     fn runtime_target_policy() {

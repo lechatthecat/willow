@@ -15,17 +15,16 @@ pub(super) fn lower(
     locals: &mut Vec<LirLocal>,
     names: &HashMap<String, LirLocalId>,
     callables: &Callables,
-    is_async: bool,
 ) {
     if !needs_lowering(expr) {
         return;
     }
     let mut plan = ScalarPlan::default();
-    let valid = scalar(expr, names, locals, callables, is_async, &mut plan);
+    let valid = scalar(expr, names, locals, callables, &mut plan);
     if !valid {
         return;
     }
-    let result = lower_validated(expr, emitted, locals, names, callables, is_async, &mut plan);
+    let result = lower_validated(expr, emitted, locals, names, callables, &mut plan);
     drop(plan);
     let local = match result {
         Ok(local) => local,
@@ -44,7 +43,7 @@ pub(super) fn needs_lowering(expr: &HirExpr) -> bool {
             | HirExprKind::Binary { .. }
             | HirExprKind::Invoke { .. }
             | HirExprKind::Call { .. }
-            | HirExprKind::Await { .. }
+            | HirExprKind::Spawn { .. }
             | HirExprKind::New { .. }
             | HirExprKind::ObjectLiteral { .. }
             | HirExprKind::StaticField { .. }
@@ -67,7 +66,6 @@ pub(super) fn lower_validated<'d>(
     locals: &mut Vec<LirLocal>,
     names: &HashMap<String, LirLocalId>,
     callables: &'d Callables,
-    is_async: bool,
     plan: &mut ScalarPlan<'d>,
 ) -> Result<LirLocalId, LirLocalId> {
     let mut context = ScalarLowering {
@@ -75,7 +73,6 @@ pub(super) fn lower_validated<'d>(
         locals,
         names,
         callables,
-        is_async,
         snapshots: plan.snapshots,
         plan,
         values: HashMap::new(),
@@ -164,7 +161,7 @@ enum Work<'a> {
 }
 
 enum Finish<'a> {
-    Await(&'a HirExpr),
+    Spawn(&'a HirExpr),
     StaticCall {
         class: TypeId,
         method: &'a str,
@@ -250,7 +247,6 @@ struct ScalarLowering<'a, 'e, 'r> {
     locals: &'a mut Vec<LirLocal>,
     names: &'a HashMap<String, LirLocalId>,
     callables: &'e Callables<'e, 'r>,
-    is_async: bool,
     snapshots: bool,
     plan: &'a mut ScalarPlan<'e>,
     values: HashMap<*const HirExpr, LirOperand>,
@@ -263,78 +259,45 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         emit(value, ty, span, self.emitted, self.locals, self.names)
     }
 
-    fn finish_await(&mut self, node: &HirExpr, inner: &HirExpr) -> LirOperand {
-        use crate::semantic::type_checker::types::awaitable_task_type;
-        let task = self.values[&std::ptr::from_ref(inner)].clone();
-        let Some((result_ty, cancel_aware)) = awaitable_task_type(&inner.ty) else {
-            return LirOperand::Local(self.emit(
-                LirRvalue::AwaitFuture {
-                    future: task,
-                    result: node.ty.clone(),
-                },
-                node.ty.clone(),
-                node.span,
-            ));
+    /// `spawn call`: the call just emitted starts a task instead of running
+    /// here. Its callee, receiver and arguments were evaluated in this task;
+    /// the compute keeps the call's own result type `T` and its local becomes
+    /// the `Task<T>`.
+    fn finish_spawn(&mut self, node: &HirExpr, call: &HirExpr) -> LirOperand {
+        let LirOperand::Local(id) = self.values[&std::ptr::from_ref(call)] else {
+            unreachable!("a lowered call is stored in a result local")
         };
-        // `await f(...)` runs the callee on the awaiting task's own stack: the
-        // task start just emitted for the call becomes a plain direct call.
-        if matches!(node.kind, HirExprKind::Await { direct: true, .. })
-            && !cancel_aware
-            && let LirOperand::Local(id) = task
-            && let Some(SourceInst::Compute {
-                local,
-                value: value @ LirRvalue::StartTask { .. },
-                ..
-            }) = self.emitted.last_mut()
-            && *local == id
-        {
-            let LirRvalue::StartTask {
-                callee,
-                args,
-                params,
-                output,
-            } = std::mem::replace(value, LirRvalue::Recover)
-            else {
-                unreachable!()
-            };
-            *value = LirRvalue::DirectCall {
-                callee,
-                args,
-                params,
-                result: output,
-            };
-            self.locals[id.0 as usize].ty = node.ty.clone();
-            return LirOperand::Local(id);
-        }
-        // A method or static call awaited without `spawn` is resolved at the
-        // call: a declared-async target runs on this task's stack, any other
-        // Task-returning target is joined right after it returns.
-        if matches!(node.kind, HirExprKind::Await { direct: true, .. })
-            && !cancel_aware
-            && let LirOperand::Local(id) = task
-            && let Some(SourceInst::Compute {
-                local,
-                value: value @ (LirRvalue::MethodCall { .. } | LirRvalue::StaticCall { .. }),
-                ..
-            }) = self.emitted.last_mut()
-            && *local == id
-        {
-            if let LirRvalue::StaticCall { class, method, .. } = value
-                && !user_static_callee(self.callables.resolution, *class, method)
-            {
-                return self.join_awaited(node, task, result_ty, cancel_aware);
+        let Some(value) = self.emitted.iter_mut().rev().find_map(|inst| match inst {
+            SourceInst::Compute { local, value, .. } if *local == id => Some(value),
+            _ => None,
+        }) else {
+            unreachable!("a spawned call emits its compute")
+        };
+        match value {
+            LirRvalue::DirectCall { .. } => {
+                let LirRvalue::DirectCall {
+                    callee,
+                    args,
+                    params,
+                    result,
+                } = std::mem::replace(value, LirRvalue::Recover)
+                else {
+                    unreachable!()
+                };
+                *value = LirRvalue::StartTask {
+                    callee,
+                    args,
+                    params,
+                    output: result,
+                };
             }
-            let (LirRvalue::MethodCall { direct, result, .. }
-            | LirRvalue::StaticCall { direct, result, .. }) = value
-            else {
-                unreachable!()
-            };
-            *direct = true;
-            *result = node.ty.clone();
-            self.locals[id.0 as usize].ty = node.ty.clone();
-            return LirOperand::Local(id);
+            LirRvalue::MethodCall { spawn, .. }
+            | LirRvalue::StaticCall { spawn, .. }
+            | LirRvalue::IndirectCall { spawn, .. } => *spawn = true,
+            _ => unreachable!("the checker admits only user callables to spawn"),
         }
-        self.join_awaited(node, task, result_ty, cancel_aware)
+        self.locals[id.0 as usize].ty = node.ty.clone();
+        LirOperand::Local(id)
     }
 
     fn join_awaited(
@@ -368,8 +331,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 LirRvalue::StaticCall {
                     class,
                     method: method.to_owned(),
-                    is_async: false,
-                    direct: false,
+                    spawn: false,
                     args: args
                         .iter()
                         .map(|arg| self.values[&std::ptr::from_ref(arg)].clone())
@@ -520,6 +482,19 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
             })
             .collect();
         let value = match builtin {
+            Some(BuiltinMethod::Intrinsic(
+                id @ (crate::semantic::intrinsics::Intrinsic::TaskJoin
+                | crate::semantic::intrinsics::Intrinsic::TaskJoinResult),
+            )) => {
+                let result_ty = crate::semantic::builtin_types::unary_arg(
+                    &call.object.ty,
+                    crate::semantic::builtin_types::BuiltinTypeId::Task,
+                )
+                .cloned()
+                .expect("a checked join receiver is a Task");
+                let cancel_aware = id == crate::semantic::intrinsics::Intrinsic::TaskJoinResult;
+                return self.join_awaited(node, receiver, result_ty, cancel_aware);
+            }
             Some(BuiltinMethod::Intrinsic(id)) => LirRvalue::IntrinsicCall {
                 intrinsic: id,
                 method: call.method.clone(),
@@ -541,9 +516,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 receiver,
                 receiver_ty: call.object.ty.clone(),
                 method: call.method.to_string(),
-                // Filled in the common final call walk below.
-                is_async: false,
-                direct: false,
+                spawn: false,
                 args: operands,
                 arg_types,
                 result: node.ty.clone(),
@@ -564,6 +537,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         let value = LirRvalue::IndirectCall {
             callee,
             name,
+            spawn: false,
             args: args
                 .iter()
                 .map(|arg| self.values[&std::ptr::from_ref(arg)].clone())
@@ -580,21 +554,11 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
             .map(|arg| self.values[&std::ptr::from_ref(arg)].clone())
             .collect();
         let value = if let Some(signature) = self.callables.signatures.get(&callee) {
-            let params = signature.params.iter().cloned().collect();
-            if signature.is_async {
-                LirRvalue::StartTask {
-                    callee,
-                    args: operands,
-                    params,
-                    output: signature.output.clone(),
-                }
-            } else {
-                LirRvalue::DirectCall {
-                    callee,
-                    args: operands,
-                    params,
-                    result: signature.output.clone(),
-                }
+            LirRvalue::DirectCall {
+                callee,
+                args: operands,
+                params: signature.params.iter().cloned().collect(),
+                result: signature.output.clone(),
             }
         } else if callee.is_free_named("recover") {
             LirRvalue::Recover
@@ -644,7 +608,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
 
     fn finish(&mut self, node: &HirExpr, action: Finish<'e>) {
         let operand = match action {
-            Finish::Await(inner) => self.finish_await(node, inner),
+            Finish::Spawn(call) => self.finish_spawn(node, call),
             Finish::StaticCall {
                 class,
                 method,
@@ -718,7 +682,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 }
             }
             ir_variants!(HirExprKind; Int, Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
-                New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range, Await, TryPropagate, Lambda, Match, Select) =>
+                New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select) =>
             {
                 unreachable!("a validated reference place is a variable, field or array element")
             }
@@ -1032,29 +996,6 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         self.work.push(Work::Enter(call.object));
     }
 
-    fn enter_await(&mut self, node: &'e HirExpr, inner: &'e HirExpr) {
-        if !self.is_async
-            && let HirExprKind::Call {
-                callee,
-                args,
-                binding: HirCallBinding::Function,
-            } = &inner.kind
-            && (callee.is_free_named("sleep") || callee.is_free_named("yield"))
-            && !self.callables.signatures.contains_key(callee)
-        {
-            self.work.push(Work::AwaitBuiltin {
-                node,
-                call_span: &inner.span,
-                callee: *callee,
-                args,
-            });
-            self.work.extend(args.iter().rev().map(Work::Enter));
-        } else {
-            self.work.push(Work::Finish(node, Finish::Await(inner)));
-            self.work.push(Work::Enter(inner));
-        }
-    }
-
     fn enter_binary(
         &mut self,
         node: &'e HirExpr,
@@ -1087,6 +1028,23 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
 
     fn enter(&mut self, node: &'e HirExpr) -> Option<LirLocalId> {
         match &node.kind {
+            HirExprKind::Call {
+                callee,
+                binding,
+                args,
+            } if matches!(binding, HirCallBinding::Function)
+                && (callee.is_free_named("sleep") || callee.is_free_named("yield"))
+                && !self.callables.signatures.contains_key(callee) =>
+            {
+                // Keep the resolved wait operation explicit for suspension planning.
+                self.work.push(Work::AwaitBuiltin {
+                    node,
+                    call_span: &node.span,
+                    callee: *callee,
+                    args,
+                });
+                self.work.extend(args.iter().rev().map(Work::Enter));
+            }
             HirExprKind::Call {
                 callee,
                 binding,
@@ -1159,7 +1117,10 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 },
                 *builtin,
             ),
-            HirExprKind::Await { inner, .. } => self.enter_await(node, inner),
+            HirExprKind::Spawn { call } => {
+                self.work.push(Work::Finish(node, Finish::Spawn(call)));
+                self.work.push(Work::Enter(call));
+            }
             HirExprKind::ReferenceArg { place } => self.enter_reference_arg(node, place),
             HirExprKind::Array { elements } => self.enter_array(node, elements),
             HirExprKind::ObjectLiteral { class, fields } => {
@@ -1276,8 +1237,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         callee: FunctionId,
         args: &[HirExpr],
     ) {
-        let future_type = Type::Generic(TypeId::local("Future"), vec![Type::Void]);
-        let future = self.emit(
+        let result = self.emit(
             LirRvalue::BuiltinCall {
                 callee,
                 args: args
@@ -1285,18 +1245,10 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                     .map(|arg| self.values[&std::ptr::from_ref(arg)].clone())
                     .collect(),
                 params: args.iter().map(|arg| arg.ty.clone()).collect(),
-                result: future_type.clone(),
-            },
-            future_type,
-            call_span,
-        );
-        let result = self.emit(
-            LirRvalue::AwaitFuture {
-                future: LirOperand::Local(future),
                 result: Type::Void,
             },
             Type::Void,
-            node.span,
+            call_span,
         );
         self.values
             .insert(std::ptr::from_ref(node), LirOperand::Local(result));
@@ -1559,15 +1511,3 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
 
 #[cfg(test)]
 mod tests;
-
-/// Whether a static call resolves to user code, whose task-returning
-/// callees can be entered directly or joined by the backend. Builtin
-/// namespace and builtin-class calls keep an explicit join.
-fn user_static_callee(resolution: &LoweringDeclarations<'_>, class: TypeId, method: &str) -> bool {
-    !resolution.namespaces.contains_key(&class)
-        && (resolution
-            .modules
-            .get(&class)
-            .is_some_and(|module| module.contains_key(method))
-            || resolution.declared_method(class, method).is_some())
-}

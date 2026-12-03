@@ -396,7 +396,7 @@ fn p11_an_async_function_matches_an_imported_enum() {
         r#"
 import palette;
 
-async fn code(c: palette::Color) -> i64 {
+fn code(c: palette::Color) -> i64 {
     return match c {
         palette::Color::Red => 11,
         palette::Color::Green => 12,
@@ -404,9 +404,9 @@ async fn code(c: palette::Color) -> i64 {
     };
 }
 
-async fn main() {
-    println(await code(palette::Color::Green));
-    println(await code(palette::Color::Custom(4)));
+fn main() {
+    println(code(palette::Color::Green));
+    println(code(palette::Color::Custom(4)));
 }
 "#,
         "12\n4\n",

@@ -355,15 +355,15 @@ fn main() { println(drop_tail(Boxed::One(new Node(1)))); }
 #[test]
 fn binding_roots_11_a_binding_held_across_two_awaits() {
     assert_binding(
-        r#"async fn later(v: i64) -> i64 {
+        r#"fn later(v: i64) -> i64 {
     // Built inside the task: a mutable `Node` is not `Sync`, so it cannot be
     // passed into an async call.
     let x = Boxed::One(new Node(v));
     match x {
         Boxed::One(n) => {
-            await yield();
+            yield();
             gc_minor_collect();
-            await yield();
+            yield();
             bump(n, 88);
             return peek(x);
         }
@@ -371,7 +371,7 @@ fn binding_roots_11_a_binding_held_across_two_awaits() {
         Boxed::Empty => { return -1; }
     }
 }
-async fn main() { println(await later(4)); }
+fn main() { println(later(4)); }
 "#,
         "88\n",
         &["later", "main"],

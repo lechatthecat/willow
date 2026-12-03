@@ -527,18 +527,7 @@ fn main() {
 #[test]
 fn gc_enum_payload_19_construction_in_an_async_function() {
     assert_rooted(
-        "enum Note { Text(String), None }
-async fn build(i: i64) -> Note { return Note::Text(\"a\" + i.to_string()); }
-async fn main() {
-    let mut i = 0;
-    let mut last = \"\";
-    while i < 200 {
-        last = match await build(i) { Note::Text(s) => s, Note::None => \"none\" };
-        i = i + 1;
-    }
-    println(last);
-}
-",
+        "enum Note { Text(String), None }\nfn build(i: i64) -> Note { return Note::Text(\"a\" + i.to_string()); }\nfn main() {\n    let mut i = 0;\n    let mut last = \"\";\n    while i < 200 {\n        last = match build(i) { Note::Text(s) => s, Note::None => \"none\" };\n        i = i + 1;\n    }\n    println(last);\n}\n",
         "a199\n",
     );
 }

@@ -20,7 +20,7 @@ fn lock_coupling_linked_list_example() {
 fn lock_coupling_captured_cursor_compiles_with_immediate_break() {
     // Even an unreachable handoff must lower the cursor's capture-cell read.
     let source = r#"
-async fn main() {
+fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2);
     let mut cursor = a;
     if true { let advance = || { cursor = b; }; advance(); }
@@ -37,7 +37,7 @@ async fn main() {
 fn lock_coupling_captured_cursor_reloads_after_continue_and_defers() {
     run(
         r#"
-async fn main() {
+fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2); let c = Mutex::new(3);
     let mut cursor = a;
     if true { let advance = || { cursor = b; }; advance(); }
@@ -60,7 +60,7 @@ async fn main() {
 #[test]
 fn lock_coupling_captured_cursor_is_rooted_across_pair_boxing_and_gc() {
     let source = r#"
-async fn main() {
+fn main() {
     let a: Mutex<Option<i64>> = Mutex::new(Some(1));
     let b: Mutex<Option<i64>> = Mutex::new(None);
     let mut cursor = a;
@@ -88,7 +88,7 @@ async fn main() {
 fn lock_coupling_scalar_continue_break_and_iteration_defers() {
     run(
         r#"
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
     let b = Mutex::new(2);
     let mut cursor = a;
@@ -111,7 +111,7 @@ async fn main() {
 fn lock_coupling_return_releases_current_node() {
     run(
         r#"
-async fn visit(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
+fn visit(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
     let mut cursor = a;
     lock walk cursor as mut n {
         if n == 2 { n = 22; return n; }
@@ -120,9 +120,9 @@ async fn visit(a: Mutex<i64>, b: Mutex<i64>) -> i64 {
     }
     return 0;
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2);
-    println(await visit(a, b));
+    println(visit(a, b));
     lock a as x, b as y { println(x); println(y); }
 }
 "#,
@@ -134,14 +134,14 @@ async fn main() {
 fn lock_coupling_self_link_recovers_and_commits() {
     run(
         r#"
-async fn visit(a: Mutex<i64>) {
+fn visit(a: Mutex<i64>) {
     defer match recover() { Some(_) => println("caught"), None => {} };
     let cursor = a;
     lock walk cursor as mut n { n += 1; }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1);
-    await visit(a);
+    visit(a);
     lock a as n { println(n); }
 }
 "#,
@@ -153,7 +153,7 @@ async fn main() {
 fn lock_coupling_panic_after_handoff_releases_new_node() {
     run(
         r#"
-async fn visit(a: Mutex<i64>, b: Mutex<i64>) {
+fn visit(a: Mutex<i64>, b: Mutex<i64>) {
     defer match recover() { Some(_) => println("caught"), None => {} };
     let mut cursor = a;
     lock walk cursor as mut n {
@@ -162,9 +162,9 @@ async fn visit(a: Mutex<i64>, b: Mutex<i64>) {
         cursor = b;
     }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2);
-    await visit(a, b);
+    visit(a, b);
     lock a as x, b as y { println(x); println(y); }
 }
 "#,
@@ -175,7 +175,7 @@ async fn main() {
 #[test]
 fn lock_coupling_static_restrictions_preserve_wait_order_and_loans() {
     for (body, code) in [
-        ("lock walk a as n { await yield(); }", "E2604"),
+        ("lock walk a as n { yield(); }", "E2604"),
         ("lock walk a as n { helper(); }", "E2604"),
         ("lock walk a as n { lock b as m {} }", "E2605"),
         ("lock b as m { lock walk a as n { break; } }", "E2605"),
@@ -189,7 +189,7 @@ fn lock_coupling_static_restrictions_preserve_wait_order_and_loans() {
             r#"
 fn helper() {{ let c = BlockingCell::new(0); c.get(); }}
 fn pick(m: Mutex<i64>) -> Mutex<i64> {{ return m; }}
-async fn main() {{
+fn main() {{
     let a = Mutex::new(1); let b = Mutex::new(2); let r = RwLock::new(3);
     {body}
 }}
@@ -206,7 +206,7 @@ async fn main() {{
     assert_eq!(out, "walked\n");
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let a = Mutex::new([1]); let mut escaped = [0];
     lock walk a as n { escaped = n; break; }
     println(escaped[0]);
@@ -220,7 +220,7 @@ async fn main() {
 fn lock_coupling_opposing_walks_fail_safely() {
     run(
         r#"
-async fn walk(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicI64, failures: AtomicI64) {
+fn walk(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicI64, failures: AtomicI64) {
     defer match recover() { Some(_) => { failures.add(1); }, None => {} };
     let mut cursor = a;
     let mut visits = 0;
@@ -232,12 +232,12 @@ async fn walk(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicI64, failures: Atomic
         cursor = b;
     }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2);
     let entered = AtomicI64::new(0); let failures = AtomicI64::new(0);
     let forward = spawn walk(a, b, entered, failures);
     let backward = spawn walk(b, a, entered, failures);
-    await forward; await backward;
+    forward.join(); backward.join();
     println(failures.load() >= 1);
     lock a as x, b as y { println(x + y); }
 }
@@ -250,7 +250,7 @@ async fn main() {
 fn lock_coupling_cancel_after_transfer_commits_and_releases() {
     run(
         r#"
-async fn victim(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool) {
+fn victim(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool) {
     let mut cursor = a;
     lock walk cursor as mut value {
         if value == 2 {
@@ -263,13 +263,13 @@ async fn victim(a: Mutex<i64>, b: Mutex<i64>, entered: AtomicBool) {
         cursor = b;
     }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2);
     let entered = AtomicBool::new(false);
     let stopped = spawn victim(a, b, entered);
-    while !entered.load() { await yield(); }
+    while !entered.load() { yield(); }
     stopped.cancel();
-    match await stopped.result() { Ok(_) => println("bad"), Err(Cancelled) => {} }
+    match stopped.join_result() { Ok(_) => println("bad"), Err(Cancelled) => {} }
     lock a as x, b as y { println(x); println(y); }
 }
 "#,
@@ -281,7 +281,7 @@ async fn main() {
 fn lock_coupling_cycle_revisits_released_nodes_and_nested_loops_stay_local() {
     run(
         r#"
-async fn main() {
+fn main() {
     let a = Mutex::new(0); let b = Mutex::new(0);
     let mut cursor = a; let mut count = 0;
     lock walk cursor as mut n {
@@ -303,7 +303,7 @@ async fn main() {
 fn lock_coupling_pairs_reference_words_and_gc_survive_transfer() {
     let source = r#"
 class Node { pub value: String; pub next: Option<Mutex<Node>>; }
-async fn main() {
+fn main() {
     let tail = Mutex::new(new Node("tail", None));
     let mut head = tail;
     for i in 0..32 { head = Mutex::new(new Node("node", Some(head))); }
@@ -355,12 +355,12 @@ fn lock_coupling_release_build_and_shared_handoff_codegen() {
             .collect::<String>();
         let source = format!(
             r#"
-async fn visit(a: Mutex<i64>, b: Mutex<i64>) {{
+fn visit(a: Mutex<i64>, b: Mutex<i64>) {{
     let mut cursor = a;
     {capture}
     lock walk cursor as n {{ {branches} break; }}
 }}
-async fn main() {{ await visit(Mutex::new(0), Mutex::new(100)); }}
+fn main() {{ visit(Mutex::new(0), Mutex::new(100)); }}
 "#
         );
         let symbols =
@@ -383,7 +383,7 @@ fn lock_coupling_keyword_preserves_function_and_field_targets() {
         r#"
 class Holder { pub cell: Mutex<i64>; }
 fn walk() -> Mutex<i64> { return Mutex::new(7); }
-async fn main() {
+fn main() {
     lock walk() as n { println(n); }
     let walk = new Holder(Mutex::new(8));
     lock walk.cell as n { println(n); }
@@ -397,7 +397,7 @@ async fn main() {
 fn lock_coupling_recovery_in_iteration_and_outer_scopes() {
     run(
         r#"
-async fn visit(a: Mutex<i64>, b: Mutex<i64>) {
+fn visit(a: Mutex<i64>, b: Mutex<i64>) {
     let mut cursor = a;
     lock walk cursor as mut n {
         defer match recover() { Some(_) => println("iteration"), None => {} };
@@ -405,9 +405,9 @@ async fn visit(a: Mutex<i64>, b: Mutex<i64>) {
         n = 22; break;
     }
 }
-async fn main() {
+fn main() {
     let a = Mutex::new(1); let b = Mutex::new(2);
-    await visit(a, b);
+    visit(a, b);
     lock a as x, b as y { println(x); println(y); }
 }
 "#,

@@ -359,10 +359,9 @@ pub(in crate::backend::cranelift) struct LirTypeCtx<'x> {
     /// misses and the function is refused (`E0800`), rather than the walker
     /// guessing.
     pub self_class: Option<&'x str>,
-    /// The async functions compiled as cooperative LEAVES in this module.
-    /// `await f(..)` on one of them is a direct constructor call plus a
-    /// suspension, so it needs neither a `Task` value nor a `Task`-typed local
-    ///.
+    /// Functions inferred to suspend in this module. An ordinary call uses
+    /// explicit callee initialization and the same-task continuation driver.
+    /// It does not construct a language Task value.
     pub cooperative_leaves: &'x std::collections::HashSet<FunctionId>,
 }
 
@@ -690,7 +689,7 @@ impl LirTypeCtx<'_> {
                 params
                     .iter()
                     .all(|p| !matches!(p, Type::Void) && self.supported_type_inner(p, open))
-                    && self.supported_type_inner(ret, open)
+                    && (**ret == Type::Never || self.supported_type_inner(ret, open))
             }
             _ => scalar(ty) || matches!(ty, Type::Void | Type::String),
         }

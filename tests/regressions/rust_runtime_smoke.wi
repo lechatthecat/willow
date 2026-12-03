@@ -6,12 +6,12 @@ class Box {
     }
 }
 
-async fn producer(ch: Channel<i64>) {
+fn producer(ch: Channel<i64>) {
     ch.send(21);
     ch.close();
 }
 
-async fn main() {
+fn main() {
     println("rust runtime");
     let holder = new Box(42);
     gc_collect();
@@ -22,7 +22,7 @@ async fn main() {
     let ch = Channel<i64>::new();
     let h = spawn producer(ch);
     println(ch.recv());
-    await h;
+    h.join();
 
     println(env::args_len());
 }

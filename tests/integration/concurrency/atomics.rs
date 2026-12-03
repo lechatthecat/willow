@@ -93,17 +93,17 @@ fn main() {
 fn test_atomic_shared_across_async_tasks() {
     let (out, ok) = compile_and_run(
         r#"
-async fn bump(c: AtomicI64, n: i64) -> i64 {
+fn bump(c: AtomicI64, n: i64) -> i64 {
     let mut i = 0;
-    while i < n { c.add(1); await sleep(1); i = i + 1; }
+    while i < n { c.add(1); sleep(1); i = i + 1; }
     return n;
 }
-async fn main() {
+fn main() {
     let c = AtomicI64::new(0);
     let a = spawn bump(c, 2);
     let b = spawn bump(c, 5);
-    await a;
-    await b;
+    a.join();
+    b.join();
     println(c.load());   // 7
 }
 "#,

@@ -60,6 +60,12 @@ pub(crate) fn can_park() -> bool {
 /// worker.
 #[inline(never)]
 pub(crate) fn park(result: i32) -> bool {
+    // This is a language wait, distinct from generated native-stack
+    // preemption. Cleanup cannot suspend while its panic is unrecovered.
+    // Recovery restores parking permission within the same deferred body.
+    if crate::panic_context::panic_cleanup_suspension_forbidden() {
+        crate::panic_context::fatal_invariant("suspension attempted from panic-unwinding defer");
+    }
     #[cfg(any(
         all(
             target_os = "linux",

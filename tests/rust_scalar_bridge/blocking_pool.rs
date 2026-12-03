@@ -8,7 +8,7 @@ fn blocking_pool_values_close_and_function_values() {
         import std::collections::Array;
         import native::Resource; import native::resource; import native::value; import native::drops; import native::add; import native::echo; import native::bytes; import native::nested; import native::floats; import native::Resource_close;
         fn relay()->i64 { let f=add; return f(20,22); }
-        async fn main() {
+        fn main() {
             println(relay());
             println(echo("owned input"));
             let b=bytes([1,2]); println(b[1] == 2);
@@ -74,9 +74,9 @@ fn blocking_pool_one_worker_progress_pins_gc_and_reviewed_affinity() {
     f.reviewed_sources(
         r#"
         import native::hold; import native::started; import native::release; import native::direct;
-        async fn held()->String { return hold("survives collection"); }
-        async fn other() { while !started() { await yield(); } println(direct()); release(); }
-        async fn main() { let h=spawn held(); let o=spawn other(); await o; println(await h); }
+        fn held()->String { return hold("survives collection"); }
+        fn other() { while !started() { yield(); } println(direct()); release(); }
+        fn main() { let h=spawn held(); let o=spawn other(); o.join(); println(h.join()); }
     "#,
         &rust,
     );
@@ -101,7 +101,7 @@ fn blocking_pool_panic_recovers_and_pool_is_reused() {
     f.sources(r#"
         import native::fail; import native::answer;
         fn caught() { defer match recover() { Some(info)=>println(info.message), None=>{} } fail(); println("unreachable"); }
-        async fn main() { caught(); println(answer()); caught(); println(answer()); }
+        fn main() { caught(); println(answer()); caught(); println(answer()); }
     "#,r#"pub fn fail() { panic!("pool panic"); } pub fn answer()->i64 {42}"#);
     let output = f.command_env(
         &["run", "--offline"],
@@ -123,7 +123,7 @@ fn blocking_pool_contracts_and_lock_diagnostics() {
     let f = Fixture::new();
     for (body, accepted) in [
         (
-            "@effects(no_block) fn relay() { touch(); } async fn main() {relay();}",
+            "@effects(no_block) fn relay() { touch(); } fn main() {relay();}",
             true,
         ),
         (
@@ -139,11 +139,11 @@ fn blocking_pool_contracts_and_lock_diagnostics() {
             false,
         ),
         (
-            "async fn main() { let m=Mutex::new(0); lock m as x {touch();} }",
+            "fn main() { let m=Mutex::new(0); lock m as x {touch();} }",
             false,
         ),
         (
-            "fn relay() { touch(); } async fn main() { let m=Mutex::new(0); lock m as x {relay();} }",
+            "fn relay() { touch(); } fn main() { let m=Mutex::new(0); lock m as x {relay();} }",
             false,
         ),
     ] {
@@ -167,7 +167,7 @@ fn blocking_pool_rejects_thread_local_opaque_types() {
         "pub struct Local(std::rc::Rc<i64>); pub fn local()->Box<Local> {Box::new(Local(std::rc::Rc::new(42)))}",
         "pub struct Local(std::cell::Cell<i64>); pub fn local()->Box<Local> {Box::new(Local(std::cell::Cell::new(42)))}",
     ] {
-        f.sources("import native::Local; import native::local; import native::Local_close; async fn main() {let x=local(); defer Local_close(x);}",native);
+        f.sources("import native::Local; import native::local; import native::Local_close; fn main() {let x=local(); defer Local_close(x);}",native);
         let output = f.command(&["build", "--offline"]);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "non-transferable type accepted");
@@ -241,16 +241,16 @@ fn blocking_pool_native_modules_records_and_qualified_defer_capture() {
         f.root.join("src/main.wi"),
         r#"
         import native;
-        async fn scoped() {
+        fn scoped() {
             let r=native::resource(); defer native::Resource_close(r);
             println(native::value(r));
             let mut n=1; defer native::store(n); n=2;
-            await yield();
+            yield();
             println(n);
         }
-        async fn main() {
+        fn main() {
             println(native::echo(native::make("雪🙂")).text);
-            await scoped(); println(native::stored()); println(native::drops());
+            scoped(); println(native::stored()); println(native::drops());
         }
     "#,
     )
@@ -295,8 +295,8 @@ fn blocking_pool_cancel_runs_unreviewed_close_and_destructor_gc_region() {
     );
     f.reviewed_sources(r#"
         import native::Resource; import native::resource; import native::created; import native::mark; import native::drops; import native::Resource_close;
-        async fn hold() { let r=resource(); defer Resource_close(r); mark(); while true {await yield();} }
-        async fn main() { let h=spawn hold(); while !created() {await yield();} h.cancel(); await h.result(); println(drops()); }
+        fn hold() { let r=resource(); defer Resource_close(r); mark(); while true {yield();} }
+        fn main() { let h=spawn hold(); while !created() {yield();} h.cancel(); h.join_result(); println(drops()); }
     "#,&rust);
     let output = f.command_env(&["run", "--offline"], &[("WILLOW_WORKERS", "1")]);
     assert!(
@@ -314,7 +314,7 @@ fn blocking_pool_aggregate_and_destructor_panics_release_then_recover() {
         import native::Resource; import native::resource; import native::fail; import native::drops; import native::Resource_close;
         fn aggregate() { defer match recover() {Some(info)=>println(info.message),None=>{}} fail("owned"); println("unreachable"); }
         fn close() { let r=resource(); defer match recover() {Some(info)=>println(info.message),None=>{}} Resource_close(r); println("unreachable"); }
-        async fn main() { aggregate(); close(); println(drops()); aggregate(); }
+        fn main() { aggregate(); close(); println(drops()); aggregate(); }
     "#,r#"
         use std::sync::atomic::{AtomicI64,Ordering};
         static DROPS:AtomicI64=AtomicI64::new(0);
@@ -369,7 +369,7 @@ fn blocking_pool_panic_payload_destructor_stays_in_gc_region() {
     f.sources(r#"
         import native::fail; import native::drops;
         fn caught() { defer match recover() {Some(info)=>println(info.message),None=>{}} fail(); println("unreachable"); }
-        async fn main() { caught(); println(drops()); caught(); println(drops()); }
+        fn main() { caught(); println(drops()); caught(); println(drops()); }
     "#, &native);
     let output = f.command_env(
         &["run", "--offline"],

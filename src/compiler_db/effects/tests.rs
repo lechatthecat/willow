@@ -110,7 +110,7 @@ fn memberwise_constructor_facts_scale_without_local_uses() {
                 &graph,
                 &HashMap::<ExprId, Type>::new(),
                 None,
-                &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 |_| panic!("local constructor treated as external"),
             );
@@ -149,14 +149,14 @@ fn complete_dispatch_effects_scale_and_incomplete_slots_fail_closed() {
     for chain in [false, true] {
         for size in [1, 8, 64, 256] {
             let mut graph = CallGraph::default();
-            let mut callables = HashMap::new();
+            let mut callables = HashSet::new();
             graph.merge(leaf, CallSites::default());
             let mut targets = Vec::new();
             for i in 0..size {
                 let id = FunctionId::method(TypeId::local(format!("I{i}")), "run");
                 let target = if chain && i > 0 { targets[i - 1] } else { leaf };
                 graph.merge(id, target_sites([target].into()));
-                callables.insert(id, false);
+                callables.insert(id);
                 targets.push(id);
             }
             graph.merge(caller, target_sites(targets.into_iter().collect()));
@@ -202,9 +202,9 @@ fn complete_dispatch_effects_scale_and_incomplete_slots_fail_closed() {
             },
         );
         let callables = if registered {
-            [(target, false)].into()
+            [target].into()
         } else {
-            HashMap::new()
+            HashSet::new()
         };
         let effects = solve_unit(
             &program,
@@ -248,39 +248,68 @@ fn deep_read_only_scans_use_a_one_megabyte_stack() {
     std::thread::Builder::new()
         .stack_size(1024 * 1024)
         .spawn(|| {
-            let tokens = crate::lexer::Lexer::new("async fn f() { await sleep(1); }")
-                .tokenize()
-                .unwrap();
-            let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
-            assert!(errors.is_empty());
-            let Item::Function(function) = &mut program.items[0] else {
-                unreachable!()
-            };
-            let Stmt::Expr(expr) = &mut function.body.stmts[0] else {
-                unreachable!()
-            };
-            let span = crate::diagnostics::Span::new(0, 0, 1, 1);
-            let mut expr =
-                std::mem::replace(&mut expr.expr, crate::parser::ownership::placeholder_expr());
-            for _ in 0..50_000 {
-                expr =
-                    Expr::TryPropagate(Box::new(expr), span, crate::parser::ast::ExprId::fresh());
+            for (leaf, direct_panic, propagated_panic) in [
+                ("panic(\"scan leaf\")", false, true),
+                ("1 / divisor", true, true),
+                ("0", false, false),
+            ] {
+                let mut program = program(&format!("fn f(divisor: i64) {{ {leaf}; }}"));
+                // Calls are classified by resolved edges, not raw spelling in
+                // HazardVisitor. Resolve the shallow leaf before exercising
+                // the depth-independent read-only scans and destruction.
+                let graph = crate::semantic::TypeChecker::resolved_effect_graph(&program);
+                let Item::Function(function) = &mut program.items[0] else {
+                    unreachable!()
+                };
+                let Stmt::Expr(statement) = &mut function.body.stmts[0] else {
+                    unreachable!()
+                };
+                let span = crate::diagnostics::Span::new(0, 0, 1, 1);
+                let mut expr = std::mem::replace(
+                    &mut statement.expr,
+                    crate::parser::ownership::placeholder_expr(),
+                );
+                let leaf_span = expr.span();
+                for _ in 0..50_000 {
+                    expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
+                }
+                statement.expr = expr;
+                let types = HashMap::<ExprId, Type<TypeId>>::new();
+                let mut hazards = HazardVisitor {
+                    panics: false,
+                    checked_panics: false,
+                    checked_span: None,
+                    panic_span: None,
+                    expr_types: &types,
+                    overflow_checks: true.into(),
+                };
+                hazards.visit_block(&function.body);
+                assert_eq!(hazards.panics, direct_panic, "{leaf}");
+                assert_eq!(
+                    hazards.panic_span,
+                    direct_panic.then_some(leaf_span),
+                    "{leaf}"
+                );
+                let effects = solve_unit(
+                    &program,
+                    &graph,
+                    &types,
+                    None,
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    |target| intrinsic_effects(target).expect("resolved builtin panic edge"),
+                );
+                assert_eq!(
+                    effects
+                        .facts
+                        .get(&FunctionId::free("f"))
+                        .unwrap()
+                        .contains(PANIC),
+                    propagated_panic,
+                    "{leaf}"
+                );
+                drop(program);
             }
-            function
-                .body
-                .stmts
-                .push(Stmt::Expr(crate::parser::ast::ExprStmt { expr, span }));
-            let mut hazards = HazardVisitor {
-                panics: false,
-                checked_panics: false,
-                checked_span: None,
-                panic_span: None,
-                expr_types: &HashMap::<ExprId, Type<TypeId>>::new(),
-                overflow_checks: true.into(),
-            };
-            hazards.visit_block(&function.body);
-            assert!(hazards.panics);
-            drop(program);
         })
         .unwrap()
         .join()
@@ -446,9 +475,9 @@ fn float_exponent_has_no_guard_but_untyped_power_stays_conservative() {
 fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
     use crate::semantic::call_graph::CallSites;
     for mode in ["", "read ", "write "] {
-        for prefix in ["", "await sleep(0); "] {
+        for prefix in ["", "sleep(0); "] {
             let source = format!(
-                "async fn acquire() {{ {prefix}lock {mode}cell as value {{ }} }} fn relay() {{ }}"
+                "fn acquire() {{ {prefix}lock {mode}cell as value {{ }} }} fn relay() {{ }}"
             );
             let program = program(&source);
             let acquire = FunctionId::free("acquire");
@@ -464,6 +493,7 @@ fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
                     virtual_spans: Default::default(),
                     virtual_calls: Default::default(),
                     targets: [acquire].into(),
+                    spawned_only: Default::default(),
                     has_unknown: false,
                 },
             );
@@ -484,7 +514,7 @@ fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
                 &graph,
                 &HashMap::<ExprId, Type>::new(),
                 None,
-                &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 |_| PANIC,
             );
@@ -497,7 +527,7 @@ fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
                 &graph,
                 &HashMap::<ExprId, Type>::new(),
                 None,
-                &HashMap::new(),
+                &HashSet::new(),
                 &direct,
                 |_| PANIC,
             );
@@ -527,7 +557,7 @@ fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
 
 #[test]
 fn lock_scan_isolates_lambda_and_roundtrips_cached_evidence() {
-    let program = program("async fn outer() { let f = || { lock cell as value {} }; }");
+    let program = program("fn outer() { let f = || { lock cell as value {} }; }");
     let Item::Function(function) = &program.items[0] else {
         panic!("function")
     };
@@ -548,10 +578,53 @@ fn lock_scan_isolates_lambda_and_roundtrips_cached_evidence() {
 }
 
 #[test]
+fn cached_conditional_ownership_relocates_nested_diagnostic_labels() {
+    use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity};
+    let before = program("fn acquire() { let value = 1; consume(value); }");
+    let mut after = program("\n// moved body\nfn acquire() { let value = 1; consume(value); }");
+    let Item::Function(old) = &before.items[0] else {
+        panic!("function");
+    };
+    let old_primary = old.body.stmts[1].span();
+    let old_witness = old.body.stmts[0].span();
+    let target = FunctionId::free("consume");
+    let cached = LoanRetention {
+        span: Some(old_witness),
+        via: vec![(target, old_primary)],
+        pending_escapes: vec![ConditionalOwnership {
+            callees: vec![target],
+            diagnostics: vec![
+                Diagnostic::new(Severity::Error, ErrorCode::E2408, "escaped alias")
+                    .with_label(Label::primary(old_primary, "ownership boundary"))
+                    .with_label(Label::secondary(old_witness, "earlier alias")),
+            ],
+        }],
+    };
+    let wire = serde_json::to_vec(&cached).unwrap();
+    let restored: LoanRetention = serde_json::from_slice(&wire).unwrap();
+    let mut correspondence = super::super::syntax::Correspondence::default();
+    correspondence.reconcile(&before, &mut after).unwrap();
+    let relocated: LoanRetention = correspondence.remap(&restored).unwrap();
+    let Item::Function(new) = &after.items[0] else {
+        panic!("function");
+    };
+    assert_eq!(new.body.id, old.body.id, "body identity is retained");
+    let new_primary = new.body.stmts[1].span();
+    let new_witness = new.body.stmts[0].span();
+    assert_ne!(new_primary, old_primary);
+    assert_eq!(relocated.span, Some(new_witness));
+    assert_eq!(relocated.via, [(target, new_primary)]);
+    assert_eq!(relocated.pending_escapes[0].callees, [target]);
+    let labels = &relocated.pending_escapes[0].diagnostics[0].labels;
+    assert_eq!(labels[0].span, new_primary);
+    assert_eq!(labels[1].span, new_witness);
+    assert_eq!(labels[0].span.line, 3);
+}
+
+#[test]
 fn cached_lock_evidence_relocates_after_coordinate_only_edit() {
-    let before = program("async fn acquire() { lock cell as value {} }");
-    let mut after =
-        program("\n// shifted declaration\nasync fn acquire() { lock cell as value {} }");
+    let before = program("fn acquire() { lock cell as value {} }");
+    let mut after = program("\n// shifted declaration\nfn acquire() { lock cell as value {} }");
     let Item::Function(old) = &before.items[0] else {
         panic!("function");
     };
@@ -591,7 +664,7 @@ fn lock_scan_records_operand_mode_range_and_checked_type() {
         ("write ", "lock write", "RwLock"),
     ] {
         let source = format!(
-            "async fn f(h: Holder) {{ lock {mode}h\n  .cache as value {{}} lock {mode}other as v {{}} }}"
+            "fn f(h: Holder) {{ lock {mode}h\n  .cache as value {{}} lock {mode}other as v {{}} }}"
         );
         let program = program(&source);
         let Item::Function(function) = &program.items[0] else {
@@ -632,7 +705,7 @@ fn lock_scan_records_operand_mode_range_and_checked_type() {
         );
     }
     // An untyped operand still names its range; the type is omitted.
-    let program = program("async fn f() { lock m as v {} }");
+    let program = program("fn f() { lock m as v {} }");
     let Item::Function(function) = &program.items[0] else {
         panic!("function");
     };
@@ -692,7 +765,7 @@ fn buildgraph_cached_loop_evidence_relocates() {
 fn combined_masks_keep_lock_helper_and_panic_contracts_distinct() {
     use crate::semantic::call_graph::CallSites;
     let program = program(
-        "fn leaf() { while true {} let n = 1 / 0; } async fn task() {} fn async_only() {} fn constructor_only() {} fn lambda_only() {} fn union_only() {} fn helper_only() {} class C { init(self) {} }",
+        "fn leaf() { while true {} let n = 1 / 0; } fn native() { while true {} } fn task() {} fn spawned_only() {} fn direct_task() {} fn mixed_task() {} fn constructor_only() {} fn lambda_only() {} fn union_only() {} fn helper_only() {} class C { init(self) {} }",
     );
     let leaf = FunctionId::free("leaf");
     let task = FunctionId::free("task");
@@ -700,32 +773,30 @@ fn combined_masks_keep_lock_helper_and_panic_contracts_distinct() {
     let lambda = FunctionId::lambda(BodyId::fresh());
     let dispatch = FunctionId::method(TypeId::local("I"), "run");
     let mut graph = CallGraph::default();
-    graph.merge(leaf, CallSites::default());
+    let native = FunctionId::free("native");
+    graph.merge(native, CallSites::default());
+    graph.merge(leaf, target_sites([native].into()));
     for (caller, target) in [
         (task, leaf),
         (constructor, leaf),
         (lambda, leaf),
         (dispatch, leaf),
-        (FunctionId::free("async_only"), task),
+        (FunctionId::free("spawned_only"), task),
+        (FunctionId::free("direct_task"), task),
+        (FunctionId::free("mixed_task"), task),
         (FunctionId::free("constructor_only"), constructor),
         (FunctionId::free("lambda_only"), lambda),
         (FunctionId::free("union_only"), dispatch),
         (FunctionId::free("helper_only"), leaf),
     ] {
-        graph.merge(
-            caller,
-            CallSites {
-                unsupported_initialization: Default::default(),
-                call_spans: Default::default(),
-                indirect_spans: Default::default(),
-                unknown_span: None,
-                virtual_spans: Default::default(),
-                virtual_calls: Default::default(),
-                targets: [target].into(),
-                has_unknown: false,
-            },
+        let mut sites = CallSites::default();
+        sites.record_target(
+            target,
+            caller == FunctionId::free("spawned_only") || caller == FunctionId::free("mixed_task"),
         );
+        graph.merge(caller, sites);
     }
+    graph.merge(FunctionId::free("mixed_task"), target_sites([task].into()));
     let direct = HashMap::from([(
         leaf,
         DirectLockEffects {
@@ -733,7 +804,7 @@ fn combined_masks_keep_lock_helper_and_panic_contracts_distinct() {
                 is_conservative: false,
                 span: Span::dummy(),
                 operation: "wait".into(),
-                kind: LockEffectKind::Block,
+                kind: LockEffectKind::SuspendOrBlock,
                 lock: None,
             }],
         },
@@ -743,12 +814,14 @@ fn combined_masks_keep_lock_helper_and_panic_contracts_distinct() {
         &graph,
         &HashMap::<ExprId, Type>::new(),
         None,
-        &HashMap::from([(task, true)]),
+        &HashSet::from([task]),
         &direct,
         |_| PANIC,
     );
     for name in [
-        "async_only",
+        "spawned_only",
+        "direct_task",
+        "mixed_task",
         "constructor_only",
         "lambda_only",
         "union_only",
@@ -757,17 +830,28 @@ fn combined_masks_keep_lock_helper_and_panic_contracts_distinct() {
         let id = FunctionId::free(name);
         assert!(effects.facts.intersects(&id, PANIC), "{name}");
         assert_eq!(
-            effects.facts.intersects(&id, LOCK_EFFECT_WAIT),
-            name != "async_only",
+            effects.facts.intersects(&id, RuntimeEffects::MAY_SUSPEND),
+            name != "spawned_only",
+            "{name}"
+        );
+        assert!(
+            effects.facts.intersects(&id, RuntimeEffects::MAY_BLOCK),
             "{name}"
         );
         assert_eq!(
             effects.helpers.contains_key(&id),
-            name == "helper_only",
+            matches!(
+                name,
+                "helper_only" | "spawned_only" | "direct_task" | "mixed_task"
+            ),
             "{name}"
         );
     }
     assert!(effects.facts.intersects(&task, LOCK_EFFECT_WAIT));
+    assert!(matches!(
+        effects.facts.get(&leaf).unwrap().witness(NO_PREEMPT),
+        Some(EffectWitness::Helper { owner, .. }) if *owner == native
+    ));
     assert!(
         effects
             .facts
@@ -778,6 +862,265 @@ fn combined_masks_keep_lock_helper_and_panic_contracts_distinct() {
             .lock()
             .is_some()
     );
+}
+
+#[test]
+fn stackless_loops_and_recursive_calls_keep_native_descendant_regions() {
+    use crate::semantic::call_graph::CallSites;
+    let source = program(
+        "fn waiting_loop() { while true {} } fn wait_leaf() {} fn cycle_a() {} fn cycle_b() {} fn relay() {} fn native() { while true {} } fn mixed() { while true {} } fn spawned_loop() { while true {} } fn unknown_loop() { while true {} }",
+    );
+    let id = FunctionId::free;
+    let mut graph = CallGraph::default();
+    for (caller, targets) in [
+        ("waiting_loop", vec!["wait_leaf"]),
+        ("wait_leaf", vec![]),
+        ("cycle_a", vec!["cycle_b"]),
+        ("cycle_b", vec!["cycle_a", "wait_leaf"]),
+        ("relay", vec!["waiting_loop"]),
+        ("native", vec![]),
+        ("mixed", vec!["wait_leaf", "native"]),
+    ] {
+        graph.merge(
+            id(caller),
+            target_sites(targets.into_iter().map(id).collect()),
+        );
+    }
+    let mut spawned = CallSites::default();
+    spawned.record_target(id("wait_leaf"), true);
+    graph.merge(id("spawned_loop"), spawned);
+    // Unknown graph edges carry panic; the checker's opaque-call refinement
+    // separately supplies conservative wait facts (as reproduced below).
+    graph.merge(
+        id("unknown_loop"),
+        CallSites {
+            has_unknown: true,
+            ..Default::default()
+        },
+    );
+    let direct = [
+        ("wait_leaf", "sleep", LockEffectKind::Suspend, false),
+        (
+            "unknown_loop",
+            "opaque function value",
+            LockEffectKind::SuspendOrBlock,
+            true,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, operation, kind, is_conservative)| {
+        (
+            id(name),
+            DirectLockEffects {
+                causes: vec![LockEffectCause {
+                    is_conservative,
+                    span: Span::dummy(),
+                    operation: operation.into(),
+                    kind,
+                    lock: None,
+                }],
+            },
+        )
+    })
+    .collect();
+    let result = solve_unit(
+        &source,
+        &graph,
+        &HashMap::<ExprId, Type>::new(),
+        None,
+        &HashSet::new(),
+        &direct,
+        |_| PANIC,
+    );
+    for name in [
+        "waiting_loop",
+        "cycle_a",
+        "cycle_b",
+        "relay",
+        "unknown_loop",
+    ] {
+        assert!(
+            result
+                .facts
+                .intersects(&id(name), RuntimeEffects::MAY_SUSPEND),
+            "{name}"
+        );
+        assert!(!result.facts.intersects(&id(name), NO_PREEMPT), "{name}");
+        assert!(!result.helpers.contains_key(&id(name)), "{name}");
+    }
+    for name in ["native", "spawned_loop"] {
+        assert!(
+            !result
+                .facts
+                .intersects(&id(name), RuntimeEffects::MAY_SUSPEND),
+            "{name}"
+        );
+        assert!(result.facts.intersects(&id(name), NO_PREEMPT), "{name}");
+    }
+    assert!(
+        result
+            .facts
+            .intersects(&id("mixed"), RuntimeEffects::MAY_SUSPEND)
+    );
+    assert!(matches!(
+        result.facts.get(&id("mixed")).unwrap().witness(NO_PREEMPT),
+        Some(EffectWitness::Helper { owner, .. }) if *owner == id("native")
+    ));
+    assert!(
+        result
+            .facts
+            .intersects(&id("unknown_loop"), RuntimeEffects::MAY_BLOCK)
+    );
+    // The compiler retains conservative bounds without inventing an operation
+    // witness for unseen code (lock_cause_witness deliberately returns None).
+    assert!(
+        result
+            .facts
+            .get(&id("unknown_loop"))
+            .unwrap()
+            .witness(RuntimeEffects::MAY_SUSPEND)
+            .is_none()
+    );
+}
+
+#[test]
+fn stackless_helper_seed_delta_preserves_accounting_and_scales() {
+    use crate::semantic::effects::{EffectEquation, EffectSummary};
+    for size in [1, 16, 64, 256] {
+        let ids: Vec<_> = (0..size)
+            .map(|i| FunctionId::free(format!("loop{i}")))
+            .collect();
+        let seed = |id, waiting| {
+            let mut seed = EffectSummary::new(
+                NO_PREEMPT,
+                Some(EffectWitness::Helper {
+                    owner: id,
+                    reason: NonpreemptibleReason::Loop,
+                    source: (0, 0, 1),
+                }),
+            );
+            if waiting {
+                seed.add_effect(RuntimeEffects::MAY_SUSPEND, None);
+            }
+            seed
+        };
+        let mut solution = EffectProblem::<EffectWitness>::new()
+            .external_callee(RuntimeEffects::NONE)
+            .unknown_callee(RuntimeEffects::NONE)
+            .missing_body(RuntimeEffects::NONE)
+            .solve_incremental(&CallGraph::default(), None);
+        for waiting in [true, false, true] {
+            let updates = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| {
+                    (
+                        id,
+                        Some(EffectEquation {
+                            seed: seed(id, waiting && i + 1 == size),
+                            edges: ids
+                                .get(i + 1)
+                                .map(|&next| vec![(next, RuntimeEffects::ALL)])
+                                .unwrap_or_default(),
+                        }),
+                    )
+                })
+                .collect();
+            solution.apply_delta(updates);
+            let before = solution.recomputed;
+            let compared =
+                delta::suppress_stackless_helper_seeds(&mut solution, ids.iter().copied());
+            assert_eq!(compared, size);
+            assert_eq!(solution.compared, 2 * size);
+            assert_eq!(solution.affected.len(), size);
+            assert!(solution.recomputed >= before && solution.recomputed <= 2 * size);
+            for &id in &ids {
+                assert_eq!(
+                    solution.facts.intersects(&id, RuntimeEffects::MAY_SUSPEND),
+                    waiting
+                );
+                assert_eq!(solution.facts.intersects(&id, NO_PREEMPT), !waiting);
+                assert_eq!(
+                    solution.equation(id).unwrap().seed.intersects(NO_PREEMPT),
+                    !waiting
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stackless_helper_source_edits_match_cold_loops_recursion_and_native_regions() {
+    use crate::compiler_db::revision::AnalysisRevision;
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[derive(Default)]
+    struct Diagnostics(Vec<serde_json::Value>);
+    impl crate::diagnostics::DiagnosticEmitter for Diagnostics {
+        fn emit(
+            &mut self,
+            diagnostic: &crate::diagnostics::Diagnostic,
+            _: &dyn crate::diagnostics::source_map::SourceLookup,
+        ) -> std::io::Result<()> {
+            self.0.push(serde_json::to_value(diagnostic).unwrap());
+            Ok(())
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let fixture = loop {
+        let root = std::env::temp_dir().join(format!(
+            "willow-stackless-helper-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&root) {
+            Ok(()) => break Fixture(root),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create helper fixture: {error}"),
+        }
+    };
+    let path = fixture.0.join("main.wi");
+    let options = crate::CompilerOptions::debug();
+    let session = || crate::CompilerSession::new(path.to_str().unwrap(), "", &options, None);
+    let mut warm = AnalysisRevision::default();
+    for wait in ["", "yield();", "yield();", "", "sleep(0);", ""] {
+        let source = format!(
+            "fn leaf() {{ {wait} }} fn looping() {{ for i in 0..3 {{ leaf(); }} }} fn rec_a(n:i64) {{ if n > 0 {{ rec_b(n - 1); }} else {{ leaf(); }} }} fn rec_b(n:i64) {{ rec_a(n); }} fn native() {{ for i in 0..3 {{}} }} fn mixed() {{ looping(); native(); }} fn main() {{}}"
+        );
+        std::fs::write(&path, source).unwrap();
+        let mut incremental_errors = Diagnostics::default();
+        let mut cold_errors = Diagnostics::default();
+        let incremental = warm.analyze(session(), &mut incremental_errors).unwrap();
+        let cold = session().analysis_with_emitter(&mut cold_errors).unwrap();
+        assert_eq!(incremental_errors.0, cold_errors.0);
+        for name in ["looping", "rec_a", "rec_b", "mixed", "native"] {
+            let select = |snapshot: &crate::ai::Snapshot| {
+                snapshot
+                    .functions
+                    .iter()
+                    .find(|f| f.name == name)
+                    .unwrap()
+                    .runtime_effects
+            };
+            let bits = select(&incremental);
+            assert_eq!(bits, select(&cold), "{name}, wait={wait}");
+            let waiting = !wait.is_empty() && name != "native";
+            assert_eq!(
+                bits & RuntimeEffects::MAY_SUSPEND.bits() != 0,
+                waiting,
+                "{name}, wait={wait}"
+            );
+            assert_eq!(
+                bits & NO_PREEMPT.bits() != 0,
+                !waiting || name == "mixed",
+                "{name}, wait={wait}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -819,7 +1162,7 @@ fn inventory_counts_scale_with_syntax_and_edges_and_classify_shared_targets_once
                 &graph,
                 &HashMap::<ExprId, Type>::new(),
                 None,
-                &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 |_| {
                     calls.set(calls.get() + 1);
@@ -899,7 +1242,7 @@ fn tracked_capabilities_backdate_and_gate_real_solver() {
                     &graph,
                     &HashMap::<ExprId, Type>::new(),
                     None,
-                    &HashMap::new(),
+                    &HashSet::new(),
                     &HashMap::new(),
                     |_| PANIC,
                 )
@@ -1016,7 +1359,7 @@ fn callable_capabilities_separate_io_and_evidence() {
                     &graph,
                     &HashMap::<ExprId, Type>::new(),
                     None,
-                    &HashMap::new(),
+                    &HashSet::new(),
                     &HashMap::new(),
                     |_| PANIC,
                 )
@@ -1069,7 +1412,7 @@ fn imported_interface_missing_facts_keep_waits_without_fabricated_witnesses() {
         let mut checker = crate::semantic::TypeChecker::new();
         checker.register_module("alias", "dependency", "dependency", &worker);
         checker.set_effect_queries(queries.clone(), UnitId::ENTRY);
-        checker.check_program(&program("import dependency as alias; fn invoke(p: alias::Player) { p.choose(); } async fn main(p: alias::Player) { let m = Mutex::new(0); lock m as n { invoke(p); } }"));
+        checker.check_program(&program("import dependency as alias; fn invoke(p: alias::Player) { p.choose(); } fn main(p: alias::Player) { let m = Mutex::new(0); lock m as n { invoke(p); } }"));
         assert_eq!(
             checker.errors.len(),
             usize::from(!available),
@@ -1171,7 +1514,7 @@ fn imported_lock_unavailable_evidence_fails_closed() {
         .insert("dependency".to_owned(), crate::module::ModuleId(7));
     let worker = program("pub fn run() {}");
     let main = program(
-        "import dependency as alias; async fn main() { let m = Mutex::new(0); lock m as value { alias::run(); } }",
+        "import dependency as alias; fn main() { let m = Mutex::new(0); lock m as value { alias::run(); } }",
     );
     let mut checker = crate::semantic::TypeChecker::new();
     checker.register_module("alias", "dependency", "dependency", &worker);
@@ -1186,25 +1529,25 @@ fn imported_lock_unavailable_evidence_fails_closed() {
 }
 
 #[test]
-fn imported_lock_callable_asyncness_unknown_and_dependency_deduplication() {
+fn imported_lock_callable_unknown_and_dependency_deduplication() {
     use std::{cell::RefCell, rc::Rc};
     let mut queries = EffectQueries::default();
     let dependency = crate::module::ModuleId(7);
     queries.names.insert("dependency".to_owned(), dependency);
     let imports = HashMap::from([("alias".to_owned(), "dependency".to_owned())]);
     let target = FunctionId::method(TypeId::local("alias"), "run");
-    // A resolvable but unavailable declaring unit is synchronous/unknown,
+    // A resolvable but unavailable declaring unit has unknown effects,
     // so the consumer must record a site and fail closed on absent evidence.
     assert_eq!(
         queries.external_lock_callable(UnitId::ENTRY, &target, &imports),
-        Some((dependency, FunctionId::free("run"), false))
+        Some((dependency, FunctionId::free("run")))
     );
     assert!(
         queries
             .effect_evidence(dependency, FunctionId::free("run"))
             .is_none()
     );
-    let source = program("pub async fn run() {}");
+    let source = program("pub fn run() {}");
     let graph = crate::semantic::TypeChecker::resolved_effect_graph(&source);
     queries
         .complete(dependency, || {
@@ -1213,7 +1556,7 @@ fn imported_lock_callable_asyncness_unknown_and_dependency_deduplication() {
                 &graph,
                 &HashMap::<ExprId, Type>::new(),
                 None,
-                &HashMap::from([(FunctionId::free("run"), true)]),
+                &HashSet::from([FunctionId::free("run")]),
                 &HashMap::new(),
                 |_| PANIC,
             )
@@ -1228,7 +1571,7 @@ fn imported_lock_callable_asyncness_unknown_and_dependency_deduplication() {
         for _ in 0..count {
             assert_eq!(
                 queries.external_lock_callable(UnitId::ENTRY, &target, &imports),
-                Some((dependency, FunctionId::free("run"), true))
+                Some((dependency, FunctionId::free("run")))
             );
         }
         assert_eq!(queries.source_reads.borrow()[&UnitId::ENTRY].len(), 1);
@@ -1259,7 +1602,7 @@ fn imported_capabilities_resolve_aliases_and_keep_unknown_units_conservative() {
                 &graph,
                 &HashMap::<ExprId, Type>::new(),
                 None,
-                &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 |_| PANIC,
             )
@@ -1350,7 +1693,7 @@ fn pure() { pow(2, 3); }
                 &graph,
                 &HashMap::<ExprId, Type>::new(),
                 None,
-                &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 |target| intrinsic_effects(target).unwrap_or(PANIC),
             )
@@ -1401,7 +1744,7 @@ fn io_propagates_through_cycles_and_unknown_calls() {
                 &graph,
                 &HashMap::<ExprId, Type>::new(),
                 None,
-                &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 |_| PANIC,
             )
@@ -1522,7 +1865,7 @@ fn output_capability_shared_target_classification_is_bounded() {
             &graph,
             &HashMap::<ExprId, Type>::new(),
             None,
-            &HashMap::new(),
+            &HashSet::new(),
             &HashMap::new(),
             |target| {
                 classifications.set(classifications.get() + 1);
@@ -1561,7 +1904,7 @@ fn unified_query_reuses_all_facts_and_isolates_units() {
                     &graph,
                     &HashMap::<ExprId, Type<TypeId>>::new(),
                     None,
-                    &HashMap::new(),
+                    &HashSet::new(),
                     &HashMap::new(),
                     |_| PANIC,
                 )
@@ -1655,5 +1998,41 @@ fn function_field_expression_lambda_inventory_is_linear_and_owned() {
                 direct.len()
             );
         }
+    }
+}
+
+#[test]
+fn proven_wait_witness_precedes_conservative_owner_without_losing_bound() {
+    let symbols = crate::semantic::ids::SymbolInterner::new();
+    let _scope = symbols.enter();
+    let witness = |owner: &'static str, conservative| {
+        EffectWitness::Lock(LockEffectWitness {
+            owner: FunctionId::free(owner),
+            cause: LockEffectCause {
+                is_conservative: conservative,
+                span: Span::dummy(),
+                operation: owner.into(),
+                kind: LockEffectKind::Block,
+                lock: None,
+            },
+        })
+    };
+    let uncertain = witness("a_unknown", true);
+    let proven = witness("z_proven", false);
+    assert!(proven < uncertain);
+    assert_ne!(witness("same", false), witness("same", true));
+    for reversed in [false, true] {
+        let (first, second) = if reversed {
+            (&proven, &uncertain)
+        } else {
+            (&uncertain, &proven)
+        };
+        let mut summary = EffectSummary::new(RuntimeEffects::MAY_BLOCK, Some(first.clone()));
+        summary.add_effect(
+            RuntimeEffects::MAY_BLOCK.union(RuntimeEffects::MAY_SUSPEND),
+            Some(second),
+        );
+        assert!(summary.intersects(RuntimeEffects::MAY_SUSPEND));
+        assert_eq!(summary.witness(RuntimeEffects::MAY_BLOCK), Some(&proven));
     }
 }

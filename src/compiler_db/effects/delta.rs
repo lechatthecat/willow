@@ -1,5 +1,43 @@
 use super::*;
 
+/// Suspension selects the stackless ABI independently of helper preemption.
+/// Remove only a waiting body's own native-loop seed, retaining any native
+/// helper region reached by that body. The second stratum cannot change waits.
+pub(super) fn suppress_stackless_helper_seeds(
+    solution: &mut crate::semantic::effects::EffectSolution<EffectWitness>,
+    candidates: impl IntoIterator<Item = FunctionId>,
+) -> usize {
+    let mut compared = 0;
+    let mut updates = Vec::new();
+    for id in candidates {
+        compared += 1;
+        if !solution.facts.intersects(&id, RuntimeEffects::MAY_SUSPEND) {
+            continue;
+        }
+        let Some(equation) = solution.equation(id) else {
+            continue;
+        };
+        if !matches!(equation.seed.witness(NO_PREEMPT),
+            Some(EffectWitness::Helper { owner, .. }) if *owner == id)
+        {
+            continue;
+        }
+        let mut equation = equation.clone();
+        equation.seed.remove_effect(NO_PREEMPT);
+        updates.push((id, Some(equation)));
+    }
+    let previous_compared = solution.compared;
+    if !updates.is_empty() {
+        let affected = std::mem::take(&mut solution.affected);
+        let recomputed = solution.recomputed;
+        solution.apply_delta(updates);
+        solution.affected.extend(affected);
+        solution.recomputed += recomputed;
+    }
+    solution.compared = previous_compared + compared;
+    compared
+}
+
 // A retained unit consumes changed typed owners directly. Structural declaration
 // invalidation still goes through the full producer so synthetic declarations and
 // copied defaults are never inferred from a stale source inventory.
@@ -14,7 +52,7 @@ pub(super) fn solve_unit_delta<N: std::fmt::Display>(
     graph: &CallGraph,
     types: &HashMap<ExprId, Type<N>>,
     origin: DeltaOrigin<'_>,
-    callables: &HashMap<FunctionId, bool>,
+    callables: &HashSet<FunctionId>,
     direct: &HashMap<FunctionId, DirectLockEffects>,
     external: &impl Fn(&FunctionId) -> RuntimeEffects,
 ) -> Option<UnitEffects> {
@@ -99,6 +137,8 @@ pub(super) fn solve_unit_delta<N: std::fmt::Display>(
         ..
     } = seeds;
     let mut compared = delta.update_lock_equations(&mut result, &mut solution, seeds, &removed);
+    let affected: Vec<_> = solution.affected.iter().copied().collect();
+    compared += suppress_stackless_helper_seeds(&mut solution, affected);
     compared += delta.update_io_equations(&result, &mut io_solution, &changed, &io_seeds, &removed);
     delta.prune_external_leaves(
         &mut result,
@@ -117,7 +157,7 @@ pub(super) struct DeltaSolve<'a> {
     pub(super) index: &'a crate::compiler_db::ids::BodyIndex,
     pub(super) queries: &'a EffectQueries,
     pub(super) unit: UnitId,
-    pub(super) callables: &'a HashMap<FunctionId, bool>,
+    pub(super) callables: &'a HashSet<FunctionId>,
     pub(super) direct: &'a HashMap<FunctionId, DirectLockEffects>,
     pub(super) locations: &'a HashMap<(UnitId, BodyId), EffectRootLocation>,
     pub(super) tracking: &'a std::cell::RefCell<crate::compiler_db::incremental::SyntaxQueries>,
@@ -307,13 +347,12 @@ impl DeltaSolve<'_> {
             result
                 .preemption_copies
                 .insert((id, copy.provider, copy.source));
-            if let Some(&is_async) = self.callables.get(&id) {
-                result.callables.insert(id, is_async);
-                if !is_async
-                    && let Some(span) = self
-                        .locations
-                        .get(&(self.unit, copy.body))
-                        .and_then(|location| location.span(self.program))
+            if self.callables.contains(&id) {
+                result.callables.insert(id);
+                if let Some(span) = self
+                    .locations
+                    .get(&(self.unit, copy.body))
+                    .and_then(|location| location.span(self.program))
                 {
                     result.plan.helpers.insert(id, span);
                 }
@@ -391,11 +430,9 @@ impl DeltaSolve<'_> {
                 .insert(id);
         }
 
-        if let Some(&is_async) = self.callables.get(&id) {
-            result.callables.insert(id, is_async);
-            if is_async {
-                result.plan.helpers.remove(&id);
-            } else if matches!(
+        if self.callables.contains(&id) {
+            result.callables.insert(id);
+            if matches!(
                 location,
                 EffectRootLocation::Function(_) | EffectRootLocation::Method { .. }
             ) {
@@ -747,10 +784,7 @@ impl DeltaSolve<'_> {
                     .or_default()
                     .insert(target);
             }
-            if let Some((declaring, id, is_async)) =
-                queries.external_lock_callable(unit, &target, imports)
-                && !is_async
-            {
+            if let Some((declaring, id)) = queries.external_lock_callable(unit, &target, imports) {
                 let evidence = queries.effect_evidence(declaring, id);
                 let waiting = evidence.as_ref().map_or(LOCK_EFFECT_WAIT, |s| {
                     s.effects().intersection(LOCK_EFFECT_WAIT)
@@ -782,7 +816,9 @@ impl DeltaSolve<'_> {
             if let Some(sites) = self.graph.get(&id) {
                 let mut sites = sites.clone();
                 sites.targets.retain(|target| {
-                    closure.contains(target) && result.plan.helpers.contains_key(target)
+                    closure.contains(target)
+                        && result.plan.helpers.contains_key(target)
+                        && !sites.spawned_only.contains(target)
                 });
                 helper_graph.merge(id, sites);
             }
@@ -850,9 +886,7 @@ impl DeltaSolve<'_> {
         use crate::semantic::effects::EffectEquation;
         let mask = |target: &FunctionId| {
             let base = ANY_PANIC.union(RuntimeEffects::MAY_ALLOCATE);
-            if self.callables.get(target) == Some(&true) {
-                base
-            } else if result.plan.helpers.contains_key(target) {
+            if result.plan.helpers.contains_key(target) {
                 base.union(LOCK_EFFECT_WAIT).union(NO_PREEMPT)
             } else {
                 base.union(LOCK_EFFECT_WAIT)
@@ -870,7 +904,12 @@ impl DeltaSolve<'_> {
                         .targets
                         .iter()
                         .filter(|target| !removed.contains(target))
-                        .map(|&target| (target, mask(&target)))
+                        .map(|&target| {
+                            (
+                                target,
+                                mask(&target).intersection(sites.transmission_mask(&target)),
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default();

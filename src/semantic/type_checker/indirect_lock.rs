@@ -51,14 +51,14 @@ impl TypeChecker {
                 call.targets.clone().unwrap_or_else(|| vec![call.bound()]),
             );
             if let Some(targets) = &call.targets {
-                refined.merge(
-                    call.caller,
-                    crate::semantic::call_graph::CallSites {
-                        targets: targets.iter().copied().collect(),
-                        call_spans: targets.iter().map(|&t| (t, call.span)).collect(),
-                        ..Default::default()
-                    },
-                );
+                let mut sites = crate::semantic::call_graph::CallSites {
+                    call_spans: targets.iter().map(|&t| (t, call.span)).collect(),
+                    ..Default::default()
+                };
+                for &target in targets {
+                    sites.record_target(target, call.spawned);
+                }
+                refined.merge(call.caller, sites);
             }
         }
         for (id, span) in crate::semantic::function_flow::attach(&self.indirect_lock, &mut refined)
@@ -94,12 +94,13 @@ impl TypeChecker {
     }
 
     /// A call through a function value of type `ty` with `arity` arguments.
-    fn record_indirect_call(&mut self, arity: usize, span: Span, ty: Option<&Type>) {
+    fn record_indirect_call(&mut self, arity: usize, span: Span, ty: Option<&Type>, spawned: bool) {
         let bit = arity_bit(arity);
         if let Some(caller) = self.local.current_effect_callable {
             let key = ty.and_then(|ty| self.symbols.function_type_key(ty));
             self.indirect_lock.calls.push(IndirectCall {
                 caller,
+                spawned,
                 bit,
                 key,
                 span,
@@ -113,7 +114,7 @@ impl TypeChecker {
                 .entry(bit)
                 .or_insert(span);
         }
-        if self.local.lock_depth > 0 {
+        if self.local.lock_depth > 0 && !spawned {
             self.indirect_lock.lock_sites.push((span, bit));
         }
     }
@@ -145,7 +146,12 @@ impl TypeChecker {
             Expr::Call(call) => {
                 if let Some(var) = self.symbols.lookup_var(&call.callee) {
                     let ty = var.ty.clone();
-                    self.record_indirect_call(call.args.len(), call.span, Some(&ty));
+                    self.record_indirect_call(
+                        call.args.len(),
+                        call.span,
+                        Some(&ty),
+                        call.spawn.is_some(),
+                    );
                 }
                 &call.args
             }
@@ -154,9 +160,7 @@ impl TypeChecker {
             Expr::New(call) => &call.args,
             _ => return,
         };
-        let opaque = targets
-            .iter()
-            .all(|target| self.lock_callee_is_async(target).is_none());
+        let opaque = targets.iter().all(|target| !self.lock_callee_known(target));
         if !opaque {
             return;
         }
@@ -165,7 +169,12 @@ impl TypeChecker {
                 self.expr_types.get(&arg.expr.id())
             {
                 let (arity, ty) = (params.len(), ty.clone());
-                self.record_indirect_call(arity, arg.span, Some(&ty));
+                self.record_indirect_call(
+                    arity,
+                    arg.span,
+                    Some(&ty),
+                    expr.spawn_keyword().is_some(),
+                );
             }
         }
     }
@@ -173,8 +182,8 @@ impl TypeChecker {
     /// Whether the function value `value` may wait before returning, given
     /// the unit's facts. `None` means it waits exactly when one of the arities
     /// it reaches indirectly does, which the caller decides with the session
-    /// closure. An `async` function value never waits in its caller: calling
-    /// it only creates a Task.
+    /// closure. Ordinary calls include the callee's waits; explicit spawn
+    /// masks child suspension while preserving parent operand effects.
     fn value_waits(
         &self,
         value: &FunctionValue,
@@ -184,10 +193,10 @@ impl TypeChecker {
             return Some(true);
         };
         let local_lambda =
-            !self.effect_index.callables.contains_key(target) && facts.get(target).is_some();
-        if !local_lambda && self.lock_callee_is_async(target) != Some(false) {
-            // An async callable, or a name without a Willow body whose waits
-            // are diagnosed at its direct call sites only.
+            !self.effect_index.callables.contains(target) && facts.get(target).is_some();
+        if !local_lambda && !self.lock_callee_known(target) {
+            // A name without a Willow body: its waits are diagnosed at its
+            // direct call sites only.
             return Some(false);
         }
         self.lock_wait_cause(target, value.span, facts)
@@ -282,7 +291,7 @@ impl TypeChecker {
                 .unwrap_or_default()
         };
         let mut type_seed: HashMap<FunctionId, TypeReach> = HashMap::new();
-        for call in &inputs.calls {
+        for call in inputs.calls.iter().filter(|call| !call.spawned) {
             type_seed
                 .entry(call.caller)
                 .or_default()
@@ -291,17 +300,18 @@ impl TypeChecker {
         // Each callable's own indirect calls, plus those its synchronous
         // callees in earlier units can make.
         let mut seed: HashMap<FunctionId, u64> = HashMap::new();
-        for call in &inputs.calls {
+        for call in inputs.calls.iter().filter(|call| !call.spawned) {
             *seed.entry(call.caller).or_default() |= call.bit;
         }
         let mut edges = Vec::new();
         for (caller, sites) in graph.iter() {
             for target in &sites.targets {
+                if sites.spawned_only.contains(target) {
+                    continue;
+                }
                 if graph.get(target).is_some() {
-                    if self.effect_index.callables.get(target) != Some(&true) {
-                        edges.push((*caller, *target));
-                    }
-                } else if self.lock_callee_is_async(target) == Some(false) {
+                    edges.push((*caller, *target));
+                } else if self.lock_callee_known(target) {
                     let bits = external_reach(target);
                     if bits != 0 {
                         *seed.entry(*caller).or_default() |= bits;

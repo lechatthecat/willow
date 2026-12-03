@@ -84,9 +84,7 @@ fn nil_removed_11_nested_scope() {
 
 #[test]
 fn nil_removed_12_async_return() {
-    removal_error(
-        "async fn missing() -> Option<i64> { await sleep(1); return nil; } async fn main() {}",
-    );
+    removal_error("fn missing() -> Option<i64> { sleep(1); return nil; } fn main() {}");
 }
 
 #[test]

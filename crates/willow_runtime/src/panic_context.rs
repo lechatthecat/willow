@@ -52,6 +52,9 @@ struct PanicRecord {
     /// balances and removes caller shadow frames before an outer boundary
     /// eventually reports the panic.
     call_stack: String,
+    /// Appended only while unwinding stackless activations. Rendering once at
+    /// the final boundary keeps deep panic propagation linear in frame count.
+    continuation_callers: Vec<crate::stack_trace::TraceSite>,
     async_stack: String,
     reference_call: Option<String>,
 }
@@ -71,7 +74,9 @@ struct PanicState {
 #[derive(Debug)]
 pub struct PanicContext {
     owner: u64,
-    state: Mutex<PanicState>,
+    // Most tasks never unwind. Keep the stable preemption/depth addresses in
+    // this allocation, and allocate record/root vectors only on first unwind.
+    state: Mutex<Option<Box<PanicState>>>,
     // Contexts can be shared across workers. Publish depth under the state lock;
     // readers need neither that lock nor a worker-local mirror.
     active_depth: AtomicUsize,
@@ -83,10 +88,16 @@ pub struct PanicContext {
 }
 
 impl PanicContext {
+    pub(crate) fn cancellation_cleanup_active(&self) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|state| state.panic_defer_depth > 0 && state.active.is_empty())
+    }
+
     pub fn new(owner: u64) -> Self {
         Self {
             owner,
-            state: Mutex::new(PanicState::default()),
+            state: Mutex::new(None),
             active_depth: AtomicUsize::new(0),
             preempt_flag: AtomicBool::new(false),
         }
@@ -100,7 +111,7 @@ impl PanicContext {
         self.owner
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, PanicState> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<PanicState>>> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -132,12 +143,14 @@ impl PanicContext {
                 // read.
                 unsafe { panic_info_column(info) } as usize,
             ),
+            continuation_callers: Vec::new(),
             async_stack: crate::scheduler::async_chain_text(),
             reference_call: crate::reference_debug::current_reference_call()
                 .as_ref()
                 .map(crate::reference_debug::reference_call_context_text),
         };
         let mut state = self.lock();
+        let state = state.get_or_insert_with(Box::default);
         state.active.push(record);
         self.active_depth
             .store(state.active.len(), Ordering::Release);
@@ -145,6 +158,7 @@ impl PanicContext {
 
     fn enter_defer(&self) {
         let mut state = self.lock();
+        let state = state.get_or_insert_with(Box::default);
         state.panic_defer_depth = state
             .panic_defer_depth
             .checked_add(1)
@@ -153,6 +167,9 @@ impl PanicContext {
 
     fn leave_defer(&self) {
         let mut state = self.lock();
+        let state = state
+            .as_mut()
+            .unwrap_or_else(|| fatal_invariant("panic-defer depth underflow"));
         state.panic_defer_depth = state
             .panic_defer_depth
             .checked_sub(1)
@@ -161,6 +178,9 @@ impl PanicContext {
 
     fn recover(&self) -> *mut u8 {
         let mut state = self.lock();
+        let Some(state) = state.as_mut() else {
+            return std::ptr::null_mut();
+        };
         if state.panic_defer_depth == 0 {
             return std::ptr::null_mut();
         }
@@ -179,6 +199,9 @@ impl PanicContext {
         }
         let removed = {
             let mut state = self.lock();
+            let Some(state) = state.as_mut() else {
+                return false;
+            };
             let Some(index) = state
                 .returned_roots
                 .iter()
@@ -201,14 +224,16 @@ impl PanicContext {
         let state = self.lock();
         PanicContextSnapshot {
             owner: self.owner,
-            active: state.active.len(),
-            returned_roots: state.returned_roots.len(),
-            panic_defer_depth: state.panic_defer_depth,
+            active: state.as_ref().map_or(0, |state| state.active.len()),
+            returned_roots: state.as_ref().map_or(0, |state| state.returned_roots.len()),
+            panic_defer_depth: state.as_ref().map_or(0, |state| state.panic_defer_depth),
         }
     }
 
     fn diagnostic_records(&self) -> Vec<PanicRecord> {
-        self.lock().active.clone()
+        self.lock()
+            .as_ref()
+            .map_or_else(Vec::new, |state| state.active.clone())
     }
 }
 
@@ -218,6 +243,9 @@ impl Drop for PanicContext {
             .state
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(state) = state.as_mut() else {
+            return;
+        };
         for info in state
             .active
             .drain(..)
@@ -258,6 +286,20 @@ pub(crate) fn current_depth_ptr() -> Option<*mut AtomicUsize> {
 
 pub fn current_context() -> Option<Arc<PanicContext>> {
     CURRENT_CONTEXT.with(|slot| slot.borrow().clone())
+}
+
+/// A stackless caller has no native call frame left at the raise site.
+/// Record its static location before resuming that caller's cleanup.
+pub(crate) fn append_continuation_caller(trace: Option<crate::stack_trace::AsyncTaskTrace>) {
+    let Some(site) = trace.and_then(|trace| trace.site()) else {
+        return;
+    };
+    if let Some(context) = current_context()
+        && let Some(state) = context.lock().as_mut()
+        && let Some(record) = state.active.last_mut()
+    {
+        record.continuation_callers.push(site);
+    }
 }
 
 pub fn current_snapshot() -> Option<PanicContextSnapshot> {
@@ -457,6 +499,21 @@ pub(crate) fn panic_unwind_cleanup_active() -> bool {
     current_context().is_some_and(|context| context.snapshot().panic_defer_depth > 0)
 }
 
+/// Parking the current task differs from recursively driving another task.
+/// An active panic cannot suspend cleanup. After recovery (or during ordinary
+/// cancellation cleanup), a lent native stack may park without scheduler reentry.
+pub(crate) fn panic_cleanup_suspension_forbidden() -> bool {
+    current_context().is_some_and(|context| {
+        // Ordinary waits and recovered cleanup use the existing published
+        // depth word; they need neither the cold-state lock nor new task data.
+        context.active()
+            && context
+                .lock()
+                .as_ref()
+                .is_some_and(|state| state.panic_defer_depth > 0 && !state.active.is_empty())
+    })
+}
+
 /// Push a recoverable language panic onto the current execution context.
 /// Unlike the legacy `willow_panic` entry, this returns to compiler-generated
 /// propagation code and never invokes host unwinding.
@@ -602,6 +659,17 @@ pub(crate) fn finish_unhandled_with_async_chain(async_chain: &str) -> ! {
             }
             if !record.call_stack.is_empty() {
                 eprintln!("{}", record.call_stack);
+                let base = record.call_stack.lines().count().saturating_sub(1);
+                for (index, site) in record.continuation_callers.iter().enumerate() {
+                    eprintln!(
+                        "  {}: {} at {}:{}:{}",
+                        base + index,
+                        site.function_name(),
+                        site.file_name(),
+                        site.line(),
+                        site.col(),
+                    );
+                }
             } else if file.is_empty() {
                 // Only a release build without debug info reports a fault
                 // with neither a location nor a call stack.
@@ -661,6 +729,35 @@ mod tests {
         willow_gc_init,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn idle_contexts_keep_only_stable_flags_without_allocating_panic_records() {
+        use crate::scheduler::scaling_measurements::counting_allocator as counter;
+        for count in [1, 64, 1024, 4096] {
+            let mut contexts = Vec::with_capacity(count);
+            let allocations = counter::thread_allocations();
+            let bytes = counter::thread_bytes();
+            for owner in 0..count {
+                contexts.push(Arc::new(PanicContext::new(owner as u64)));
+            }
+            let bytes = counter::thread_bytes() - bytes;
+            assert_eq!(counter::thread_allocations() - allocations, count);
+            assert!(bytes <= 64 * count);
+            let allocations = counter::thread_allocations();
+            for context in &contexts {
+                assert_eq!(context.snapshot().active, 0);
+                assert_eq!(context.snapshot().returned_roots, 0);
+                assert!(context.diagnostic_records().is_empty());
+                assert!(context.recover().is_null());
+                assert!(context.lock().is_none());
+                context.preempt_flag().store(true, Ordering::Relaxed);
+                assert!(context.preempt_flag().load(Ordering::Relaxed));
+                assert_eq!(context.depth(), 0);
+            }
+            assert_eq!(counter::thread_allocations(), allocations);
+            println!("idle contexts={count} allocated_bytes={bytes} observation_allocations=0");
+        }
+    }
 
     thread_local! {
         static REPORT_OBSERVER: std::cell::RefCell<Option<Box<dyn Fn()>>> =
@@ -1705,6 +1802,17 @@ mod tests {
             panic_unwind_cleanup_active(),
             "cancellation cleanup is compiler-driven cleanup"
         );
+        assert!(!panic_cleanup_suspension_forbidden());
+        raise("panic inside cancellation", "", 0, 0);
+        willow_panic_enter_defer();
+        assert!(panic_cleanup_suspension_forbidden());
+        let nested = willow_panic_recover();
+        assert!(!panic_cleanup_suspension_forbidden());
+        assert!(current_context().unwrap().cancellation_cleanup_active());
+        willow_panic_leave_defer();
+        assert!(!panic_cleanup_suspension_forbidden());
+        assert!(panic_unwind_cleanup_active());
+        willow_panic_release_recovered(nested);
         willow_panic_leave_defer();
         assert!(!panic_unwind_cleanup_active());
 
@@ -1715,11 +1823,13 @@ mod tests {
         );
         willow_panic_enter_defer();
         assert!(panic_unwind_cleanup_active());
+        assert!(panic_cleanup_suspension_forbidden());
         let info = willow_panic_recover();
         assert!(
             panic_unwind_cleanup_active(),
             "the deferred body still runs after recover() consumed the panic"
         );
+        assert!(!panic_cleanup_suspension_forbidden());
         willow_panic_leave_defer();
         assert!(
             !panic_unwind_cleanup_active(),

@@ -19,7 +19,7 @@ class ClientResult {
     pub latencies: Array<i64>;
 }
 
-async fn handler(requests: Channel<Request>, responses: Channel<Response>, rounds: i64, served: Mutex<i64>) {
+fn handler(requests: Channel<Request>, responses: Channel<Response>, rounds: i64, served: Mutex<i64>) {
     let mut i = 0;
     while i < rounds {
         let request = requests.recv();
@@ -34,7 +34,7 @@ async fn handler(requests: Channel<Request>, responses: Channel<Response>, round
     }
 }
 
-async fn client(conn: i64, requests: Channel<Request>, responses: Channel<Response>, rounds: i64) -> ClientResult {
+fn client(conn: i64, requests: Channel<Request>, responses: Channel<Response>, rounds: i64) -> ClientResult {
     let latencies: Array<i64> = [];
     let mut checksum = 0;
     let mut seq = 0;
@@ -84,7 +84,7 @@ fn percentile(histogram: Array<i64>, total: i64, percent: i64) -> i64 {
     return -1;
 }
 
-async fn main() {
+fn main() {
     let connections = i64::parse(env::arg(0).unwrap()).unwrap();
     let rounds = i64::parse(env::arg(1).unwrap()).unwrap();
     let served: Mutex<i64> = Mutex::new(0);
@@ -112,8 +112,8 @@ async fn main() {
     let results: Array<ClientResult> = [];
     i = 0;
     while i < connections {
-        results.push(await clients[i]);
-        await handlers[i];
+        results.push(clients[i].join());
+        handlers[i].join();
         i = i + 1;
     }
     let allocated_after = gc_total_allocated_bytes();

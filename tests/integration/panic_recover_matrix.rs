@@ -120,17 +120,16 @@ fn main() {
     assert_eq!(out, "helper-none\nouter:outer-panic\n");
 }
 
-// Every function body runs on its task's own stack, so a wait inside a
-// recovering defer parks that task instead of re-entering the scheduler.
+// Recovered cleanup may park on its lent stack. Observe the actual parked
+// state before sending, so an already-ready receive cannot mask a broken guard.
 #[test]
 fn prm_regression_004_recovered_defer_parks_on_a_channel_wait() {
-    let (out, ok, timed_out) = compile_and_run_with_env_timeout(
-        r#"
+    for workers in ["1", "4"] {
+        let (out, ok) = compile_and_run_with_test_sync(
+            r#"
 fn receive(channel: Channel<i64>) { println(channel.recv()); }
-async fn sender(channel: Channel<i64>) { channel.send(7); }
-fn main() {
-    let channel = Channel<i64>::new();
-    let _task = spawn sender(channel);
+fn recovering(channel: Channel<i64>, identity: Channel<i64>) {
+    identity.send(test_current_task());
     if true {
         defer {
             match recover() {
@@ -143,13 +142,21 @@ fn main() {
     }
     println("after");
 }
+fn main() {
+    let channel = Channel<i64>::new();
+    let identity = Channel<i64>::new();
+    let task = spawn recovering(channel, identity);
+    let id = identity.recv();
+    while !test_task_parked(id) { yield(); }
+    channel.send(7);
+    task.join();
+}
 "#,
-        &[],
-        REGRESSION_TIMEOUT,
-    );
-    assert!(!timed_out, "the recovering defer's wait hung: {out}");
-    assert!(ok, "{out}");
-    assert_eq!(out, "recovered\n7\nafter\n");
+            &[("WILLOW_WORKERS", workers)],
+        );
+        assert!(ok, "workers={workers}: {out}");
+        assert_eq!(out, "recovered\n7\nafter\n");
+    }
 }
 
 // A wait inside cancellation cleanup parks too; cancellation stays suppressed
@@ -159,19 +166,19 @@ fn prm_regression_005_cancellation_cleanup_parks_on_a_channel_wait() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
 fn receive(channel: Channel<i64>) { println(channel.recv()); }
-async fn waiting(ready: Channel<i64>, channel: Channel<i64>) {
+fn waiting(ready: Channel<i64>, channel: Channel<i64>) {
     defer receive(channel);
     ready.send(1);
-    await sleep(10000);
+    sleep(10000);
 }
-async fn main() {
+fn main() {
     let ready = Channel<i64>::new();
     let channel = Channel<i64>::new();
     let task = spawn waiting(ready, channel);
     ready.recv();
     task.cancel();
     channel.send(9);
-    await task.result();
+    task.join_result();
     println(task.is_cancelled());
 }
 "#,
@@ -252,11 +259,10 @@ fn main() {
 fn prm_regression_010_cancelled_await_panic_has_source_location() {
     assert_runtime_fault_has_source_location(
         r#"
-async fn waiting() -> i64 { await sleep(10000); return 1; }
-async fn main() {
+fn waiting() -> i64 { sleep(10000); return 1; }
+fn main() {
     let task = spawn waiting();
     task.cancel();
-    await sleep(1);
     if true {
         defer match recover() {
             Some(info) => {
@@ -266,7 +272,7 @@ async fn main() {
             },
             None => {}
         }
-        println(await task);
+        println(task.join());
     }
 }
 "#,
@@ -548,7 +554,7 @@ println(state_{id});
 
 #[test]
 fn prm_matrix_111_120_async_recovery_before_suspension() {
-    let mut source = "async fn main() {\n".to_string();
+    let mut source = "fn main() {\n".to_string();
     let mut expected = String::new();
     for offset in 0..10 {
         let id = 111 + offset;
@@ -559,17 +565,17 @@ fn prm_matrix_111_120_async_recovery_before_suspension() {
             &format!("before-await-{id}"),
         );
     }
-    source.push_str("await sleep(0);\n}\n");
+    source.push_str("sleep(0);\n}\n");
     run_matrix(&source, &[("WILLOW_TASK_BUDGET", "1")], &expected);
 }
 
 #[test]
 fn prm_matrix_121_130_async_recovery_after_suspension() {
-    let mut source = "async fn main() {\n".to_string();
+    let mut source = "fn main() {\n".to_string();
     let mut expected = String::new();
     for offset in 0..10 {
         let id = 121 + offset;
-        source.push_str("await sleep(0);\n");
+        source.push_str("sleep(0);\n");
         push_recovering_panic(&mut source, &mut expected, id, &format!("after-await-{id}"));
     }
     source.push_str("}\n");
@@ -579,7 +585,7 @@ fn prm_matrix_121_130_async_recovery_after_suspension() {
 #[test]
 fn prm_matrix_131_140_concurrent_task_local_recovery() {
     let mut source = r#"
-async fn recover_worker(tag: i64) -> String {
+fn recover_worker(tag: i64) -> String {
     let mut result = "none";
     if true {
         defer match recover() {
@@ -588,11 +594,11 @@ async fn recover_worker(tag: i64) -> String {
         }
         panic("task-" + tag.to_string());
     }
-    await sleep(1);
+    sleep(1);
     return result;
 }
 
-async fn main() {
+fn main() {
 "#
     .to_string();
     for offset in 0..10 {
@@ -604,7 +610,7 @@ async fn main() {
     for offset in 0..10 {
         let id = 131 + offset;
         source.push_str(&format!(
-            "let value_{offset} = await task_{offset};\nprintln(\"prm-{id:03}:\" + value_{offset});\n"
+            "let value_{offset} = task_{offset}.join();\nprintln(\"prm-{id:03}:\" + value_{offset});\n"
         ));
         expected.push_str(&format!("prm-{id:03}:task-{offset}\n"));
     }
@@ -615,12 +621,12 @@ async fn main() {
 #[test]
 fn prm_matrix_141_150_strict_cancelled_await_recovery() {
     let mut source = r#"
-async fn long_wait() -> i64 {
-    await sleep(10000);
+fn long_wait() -> i64 {
+    sleep(10000);
     return 99;
 }
 
-async fn main() {
+fn main() {
 "#
     .to_string();
     let mut expected = String::new();
@@ -630,13 +636,12 @@ async fn main() {
             r#"
 let task_{offset} = spawn long_wait();
 task_{offset}.cancel();
-await sleep(1);
 if true {{
     defer match recover() {{
         Some(_) => println("prm-{id:03}:cancelled"),
         None => println("prm-{id:03}:none")
     }}
-    println(await task_{offset});
+    println(task_{offset}.join());
 }}
 "#,
         ));
@@ -649,12 +654,12 @@ if true {{
 #[test]
 fn prm_matrix_151_160_cancellation_aware_task_results() {
     let mut source = r#"
-async fn long_result() -> i64 {
-    await sleep(10000);
+fn long_result() -> i64 {
+    sleep(10000);
     return 99;
 }
 
-async fn main() {
+fn main() {
 "#
     .to_string();
     let mut expected = String::new();
@@ -664,7 +669,7 @@ async fn main() {
             r#"
 let task_{offset} = spawn long_result();
 task_{offset}.cancel();
-match await task_{offset}.result() {{
+match task_{offset}.join_result() {{
     Ok(value) => println(value),
     Err(Cancelled) => println("prm-{id:03}:cancelled")
 }}
@@ -679,55 +684,58 @@ match await task_{offset}.result() {{
 #[test]
 fn prm_matrix_161_170_cancellation_cleanup_observes_none() {
     let source = r#"
-async fn cancel_none(tag: i64) {
+fn cancel_none(tag: i64, ready: Channel<i64>, gate: Channel<i64>) {
     defer match recover() {
         Some(_) => println("prm-" + tag.to_string() + ":some"),
         None => println("prm-" + tag.to_string() + ":none")
     }
-    await sleep(10000);
+    ready.send(1);
+    gate.recv();
 }
 
-async fn main() {
-    let task_0 = spawn cancel_none(161);
-    await sleep(1);
+fn main() {
+    let ready = Channel<i64>::new();
+    let gate = Channel<i64>::new();
+    let task_0 = spawn cancel_none(161, ready, gate);
+    ready.recv();
     task_0.cancel();
-    match await task_0.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_1 = spawn cancel_none(162);
-    await sleep(1);
+    match task_0.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_1 = spawn cancel_none(162, ready, gate);
+    ready.recv();
     task_1.cancel();
-    match await task_1.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_2 = spawn cancel_none(163);
-    await sleep(1);
+    match task_1.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_2 = spawn cancel_none(163, ready, gate);
+    ready.recv();
     task_2.cancel();
-    match await task_2.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_3 = spawn cancel_none(164);
-    await sleep(1);
+    match task_2.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_3 = spawn cancel_none(164, ready, gate);
+    ready.recv();
     task_3.cancel();
-    match await task_3.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_4 = spawn cancel_none(165);
-    await sleep(1);
+    match task_3.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_4 = spawn cancel_none(165, ready, gate);
+    ready.recv();
     task_4.cancel();
-    match await task_4.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_5 = spawn cancel_none(166);
-    await sleep(1);
+    match task_4.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_5 = spawn cancel_none(166, ready, gate);
+    ready.recv();
     task_5.cancel();
-    match await task_5.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_6 = spawn cancel_none(167);
-    await sleep(1);
+    match task_5.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_6 = spawn cancel_none(167, ready, gate);
+    ready.recv();
     task_6.cancel();
-    match await task_6.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_7 = spawn cancel_none(168);
-    await sleep(1);
+    match task_6.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_7 = spawn cancel_none(168, ready, gate);
+    ready.recv();
     task_7.cancel();
-    match await task_7.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_8 = spawn cancel_none(169);
-    await sleep(1);
+    match task_7.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_8 = spawn cancel_none(169, ready, gate);
+    ready.recv();
     task_8.cancel();
-    match await task_8.result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_9 = spawn cancel_none(170);
-    await sleep(1);
+    match task_8.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
+    let task_9 = spawn cancel_none(170, ready, gate);
+    ready.recv();
     task_9.cancel();
-    match await task_9.result() { Ok(_) => {}, Err(Cancelled) => {} }
+    match task_9.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
 }
 "#;
     let expected = (161..=170)
@@ -739,35 +747,35 @@ async fn main() {
 #[test]
 fn prm_matrix_171_180_cancellation_cleanup_panic_recovery() {
     let source = r#"
-async fn cancel_panic(tag: i64, ready: Channel<i64>) {
+fn cancel_panic(tag: i64, ready: Channel<i64>) {
     defer match recover() {
         Some(info) => println("prm-" + tag.to_string() + ":" + info.message),
         None => println("prm-" + tag.to_string() + ":none")
     }
     defer panic("cleanup-" + tag.to_string());
     ready.send(tag);
-    await sleep(10000);
+    sleep(10000);
 }
 
-async fn run_case(tag: i64) {
+fn run_case(tag: i64) {
     let ready = Channel<i64>::new();
     let task = spawn cancel_panic(tag, ready);
     ready.recv();
     task.cancel();
-    match await task.result() { Ok(_) => {}, Err(Cancelled) => {} }
+    match task.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
 }
 
-async fn main() {
-    await run_case(171);
-    await run_case(172);
-    await run_case(173);
-    await run_case(174);
-    await run_case(175);
-    await run_case(176);
-    await run_case(177);
-    await run_case(178);
-    await run_case(179);
-    await run_case(180);
+fn main() {
+    run_case(171);
+    run_case(172);
+    run_case(173);
+    run_case(174);
+    run_case(175);
+    run_case(176);
+    run_case(177);
+    run_case(178);
+    run_case(179);
+    run_case(180);
 }
 "#;
     let expected = (171..=180)
@@ -792,7 +800,7 @@ async fn main() {
 #[test]
 fn prm_matrix_181_190_recovery_under_preemption() {
     let mut source = r#"
-async fn preempt_case(tag: i64) -> i64 {
+fn preempt_case(tag: i64) -> i64 {
     let mut recovered = 0;
     let mut checksum = 0;
     for i in 0..4000 { checksum = checksum + i; }
@@ -808,7 +816,7 @@ async fn preempt_case(tag: i64) -> i64 {
     return recovered;
 }
 
-async fn main() {
+fn main() {
 "#
     .to_string();
     for offset in 0..10 {
@@ -818,7 +826,7 @@ async fn main() {
     let mut expected = String::new();
     for offset in 0..10 {
         let id = 181 + offset;
-        source.push_str(&format!("println(await task_{offset});\n"));
+        source.push_str(&format!("println(task_{offset}.join());\n"));
         expected.push_str(&format!("{id}\n"));
     }
     source.push_str("}\n");
@@ -832,8 +840,8 @@ async fn main() {
 #[test]
 fn prm_matrix_191_200_recovery_with_one_poll_task_budget() {
     let mut source = r#"
-async fn budget_case(tag: i64) -> i64 {
-    await sleep(0);
+fn budget_case(tag: i64) -> i64 {
+    sleep(0);
     let mut recovered = 0;
     if true {
         defer match recover() {
@@ -842,11 +850,11 @@ async fn budget_case(tag: i64) -> i64 {
         }
         panic("budget");
     }
-    await sleep(0);
+    sleep(0);
     return recovered;
 }
 
-async fn main() {
+fn main() {
 "#
     .to_string();
     for offset in 0..10 {
@@ -856,7 +864,7 @@ async fn main() {
     let mut expected = String::new();
     for offset in 0..10 {
         let id = 191 + offset;
-        source.push_str(&format!("println(await task_{offset});\n"));
+        source.push_str(&format!("println(task_{offset}.join());\n"));
         expected.push_str(&format!("{id}\n"));
     }
     source.push_str("}\n");
@@ -870,7 +878,7 @@ async fn main() {
 #[test]
 fn prm_matrix_201_210_channel_progress_after_producer_recovery() {
     let mut source = r#"
-async fn producer(channel: Channel<i64>, value: i64) {
+fn producer(channel: Channel<i64>, value: i64) {
     if true {
         defer match recover() { Some(_) => {}, None => {} }
         panic("producer-fault");
@@ -878,7 +886,7 @@ async fn producer(channel: Channel<i64>, value: i64) {
     channel.send(value);
 }
 
-async fn main() {
+fn main() {
 "#
     .to_string();
     let mut expected = String::new();
@@ -889,7 +897,7 @@ async fn main() {
 let channel_{offset} = Channel<i64>::with_capacity(1);
 let task_{offset} = spawn producer(channel_{offset}, {id});
 println(channel_{offset}.recv());
-await task_{offset};
+task_{offset}.join();
 "#,
         ));
         expected.push_str(&format!("{id}\n"));

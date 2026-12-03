@@ -112,15 +112,15 @@ fn tuple_scope_control_flow_and_context() {
     let source = r#"
 fn pair() -> (i64, bool) { println(10); return (3, true); }
 fn sum() -> i64 { let (a, b) = (5, 7); return a + b; }
-async fn work() -> (String, i64) { return ("task", 19); }
-async fn main() {
+fn work() -> (String, i64) { return ("task", 19); }
+fn main() {
     let (a, b) = pair();
     let (a, c) = (a + 1, b); println(a); println(c);
     println(sum());
     let (single,) = (13,); println(single);
     let p: (Option<i64>, bool) = (None, true);
     let (option, _) = p; println(match option { None => 21, Some(v) => v });
-    let (text, n) = await work(); gc_collect(); println(text); println(n);
+    let (text, n) = work(); gc_collect(); println(text); println(n);
     let mut i = 0;
     while i < 3 { i = i + 1; let (x, y) = (i, i + 1); if x == 1 { continue; } println(y); if x == 2 { break; } }
     defer println(30);
@@ -186,7 +186,7 @@ fn value() -> i64 {
     }
     return 9;
 }
-async fn work() -> i64 {
+fn work() -> i64 {
     if true {
         let (x,) = (2,);
         defer match recover() { Some(info) => println(info.message), None => {} }
@@ -194,7 +194,7 @@ async fn work() -> i64 {
     }
     return 10;
 }
-async fn main() { println(value()); println(await work()); }
+fn main() { println(value()); println(work()); }
 "#;
     let (out, ok) = run(&[("main.wi", source)], &[]);
     assert!(ok, "{out}");

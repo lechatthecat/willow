@@ -5,7 +5,7 @@ class Parcel {
     pub fn add(self, amount: i64) { self.count += amount; }
 }
 
-async fn main() {
+fn main() {
     let parcel = new Parcel(40);
     parcel.add(1);
     let shared = Mutex::new(parcel);

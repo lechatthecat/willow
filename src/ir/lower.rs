@@ -42,7 +42,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity, Span};
 use crate::parser::ast::{
-    AwaitExpr, BinOp, BinaryExpr, Block, CallArg, CallArgMode, CallExpr, DeferBody, Expr, ExprId,
+    BinOp, BinaryExpr, Block, CallArg, CallArgMode, CallExpr, DeferBody, Expr, ExprId,
     FunctionDecl, Item, LambdaExpr, MethodCallExpr, MethodDecl, NewExpr, ObjectLiteralExpr,
     PatternId, Program, RangeExpr, SelectCaseKind, SelectExpr, StaticCallExpr, StaticFieldExpr,
     Stmt, TernaryExpr, Type, TypePath, UnaryExpr, UnaryOp,
@@ -50,7 +50,6 @@ use crate::parser::ast::{
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
 use crate::semantic::symbols;
 use crate::semantic::type_checker::LambdaCapture;
-use crate::semantic::type_checker::types::await_output_type;
 
 use super::typed_ast::{
     HirCallBinding, HirCapture, HirClass, HirDeferBody, HirDeferId, HirExpr, HirExprKind,
@@ -438,7 +437,6 @@ fn lower_program_except_partial(
                                         crate::semantic::ids::TypeId::from_source_name(&c.name),
                                         format!("$static_init.{}", field.name),
                                     ),
-                                    is_async: false,
                                     params: Vec::new(),
                                     return_type: return_type.into(),
                                     body: vec![HirStmt::Return {
@@ -506,7 +504,7 @@ fn lower_foreign_methods_partial(
             entry.static_fields.insert(name.clone(), ty.to_source());
         }
         for (name, signature) in &info.methods {
-            let ty = call_site_type(&signature.return_type.to_source(), signature.is_async);
+            let ty = signature.return_type.to_source();
             let members = if signature.is_static {
                 &mut entry.static_methods
             } else {
@@ -636,14 +634,8 @@ fn lower_env(program: &Program, tables: &PartialCheckerTables) -> LowerEnv {
             B::Option.apply(vec![Type::Named("PanicInfo".to_string())]),
         ),
         ("format".to_string(), Type::String),
-        (
-            "sleep".to_string(),
-            Type::Generic("Future".to_string(), vec![Type::Void]),
-        ),
-        (
-            "yield".to_string(),
-            Type::Generic("Future".to_string(), vec![Type::Void]),
-        ),
+        ("sleep".to_string(), Type::Void),
+        ("yield".to_string(), Type::Void),
     ]);
     // `PanicInfo` first: a program cannot redeclare it (the checker refuses),
     // so nothing here overwrites it.
@@ -657,10 +649,7 @@ fn lower_env(program: &Program, tables: &PartialCheckerTables) -> LowerEnv {
     for item in &program.items {
         match item {
             Item::Function(f) => {
-                fn_returns.insert(
-                    f.name.clone(),
-                    call_site_type(&tables.normalize(&f.return_type), f.is_async()),
-                );
+                fn_returns.insert(f.name.clone(), tables.normalize(&f.return_type));
             }
             Item::Class(c) => {
                 // The base keeps its module qualifier: a local `Sized extends
@@ -682,7 +671,7 @@ fn lower_env(program: &Program, tables: &PartialCheckerTables) -> LowerEnv {
                     }
                 }
                 for m in &c.methods {
-                    let call_ty = call_site_type(&tables.normalize(&m.return_type), m.is_async());
+                    let call_ty = tables.normalize(&m.return_type);
                     if m.is_static() {
                         info.static_methods.insert(m.name.clone(), call_ty);
                     } else {
@@ -719,16 +708,6 @@ fn lower_env(program: &Program, tables: &PartialCheckerTables) -> LowerEnv {
         fn_returns,
         classes,
         enums,
-    }
-}
-
-/// The type a CALL to a function/method produces at the call site: an async
-/// fn's call captures its arguments into a `Task<T>`; `await` unwraps it.
-fn call_site_type(return_type: &Type, is_async: bool) -> Type {
-    if is_async {
-        Type::Generic("Task".to_string(), vec![return_type.clone()])
-    } else {
-        return_type.clone()
     }
 }
 
@@ -939,7 +918,6 @@ fn lower_function(
         requires,
         ensures,
         name: f.name.clone().into(),
-        is_async: f.is_async(),
         params,
         return_type: return_type.into(),
         body,
@@ -998,7 +976,6 @@ fn lower_method(
         requires: Vec::new(),
         ensures: Vec::new(),
         name: m.name.clone().into(),
-        is_async: m.is_async(),
         params,
         return_type: return_type.into(),
         body,
@@ -1044,7 +1021,6 @@ fn lower_constructor(
         requires: Vec::new(),
         ensures: Vec::new(),
         name: "init".into(),
-        is_async: false,
         params,
         return_type: Type::Void,
         body,
@@ -1898,7 +1874,7 @@ fn contract_expression(mut expression: HirExpr) -> HirExpr {
                 HirExprKind;
                 Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
                 Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
-                StaticCall, ReferenceArg, Range, Await, TryPropagate, Lambda, Match, Select
+                StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
         };
         if let Some(op) = op {
@@ -1919,7 +1895,7 @@ fn contract_expression(mut expression: HirExpr) -> HirExpr {
                     HirExprKind;
                     Int, Float, Bool, Str, Var, FnRef, Call, Invoke, Print, Array, Index, Ternary,
                     New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
-                    ReferenceArg, Range, Await, TryPropagate, Lambda, Match, Select
+                    ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ) => unreachable!(),
             };
             let layout = lhs

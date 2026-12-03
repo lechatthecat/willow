@@ -401,21 +401,21 @@ fn main() {
 fn test_range_for_loop_perspective_22_async_await_in_range_main_and_leaf() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn sum() -> i64 {
+fn sum() -> i64 {
     let mut total = 0;
     for n in 1..5 {
-        await sleep(1);
+        sleep(1);
         total = total + n;
     }
     return total;
 }
 
-async fn main() {
+fn main() {
     for n in 1..4 {
-        await sleep(1);
+        sleep(1);
         println(n);
     }
-    println(await sum());
+    println(sum());
 }
 "#,
     );

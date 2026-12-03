@@ -81,6 +81,12 @@ const TASK_WAIT: RuntimeEffects = RuntimeEffects::MAY_SUSPEND
     .union(RuntimeEffects::MAY_PREEMPT)
     .union(RuntimeEffects::MAY_PANIC)
     .union(RuntimeEffects::MAY_ALLOCATE);
+// A child panic is returned as a poll code; caller cleanup runs only after
+// the continuation driver has finished the child's own cleanup.
+const CONTINUATION: RuntimeEffects = RuntimeEffects::MAY_ALLOCATE
+    .union(RuntimeEffects::MAY_SUSPEND)
+    .union(RuntimeEffects::MAY_BLOCK)
+    .union(RuntimeEffects::MAY_PREEMPT);
 use AbiTy::{F64, I8, I32, I64, Ptr, Word};
 
 /// Declare the backend-facing runtime ABI once and generate the typed table
@@ -184,7 +190,11 @@ runtime_abi_schema! {
     NONE; willow_string_eq => ([Ptr, Ptr] -> Some(I64));
     ALLOC; willow_string_alloc => ([Ptr, I64] -> Some(Ptr));
     ALLOC; willow_string_literal_slot => ([Ptr, Ptr, I64] -> Some(Ptr));
-    ALLOC; willow_function_value_slot => ([Ptr, Ptr] -> Some(Ptr));
+    ALLOC; willow_compiler_frame_prepare => ([Ptr, Ptr] -> Some(Ptr));
+    ALLOC; willow_compiler_frame_alloc => ([I64, Ptr] -> Some(Ptr));
+    NONE; willow_compiler_frame_enter => ([Ptr, I64, Ptr] -> Some(Ptr));
+    NONE; willow_compiler_frame_retire => ([Ptr] -> None);
+    ALLOC; willow_function_value_slot => ([Ptr, Ptr, Ptr, Ptr, I64] -> Some(Ptr));
     // --- args ---
     IO; willow_time_now_ns => ([] -> Some(I64));
     IO; willow_runtime_args_len => ([] -> Some(I64));
@@ -460,6 +470,7 @@ runtime_abi_schema! {
     // Imported so the async state-machine lowering can emit frame allocation and
     // cooperative spawn/poll/wake calls.
     ALLOC; willow_async_frame_alloc => ([I64, I64] -> Some(Ptr));
+    ALLOC; willow_async_frame_alloc_bitmap => ([I64, I64, Ptr] -> Some(Ptr));
     NO_PREEMPT; willow_sched_spawn => ([Ptr, Ptr] -> Some(I64));
     NO_PREEMPT; willow_sched_require_single_worker_statics => ([] -> None);
     NONE; willow_sched_run => ([] -> Some(I64));
@@ -469,6 +480,7 @@ runtime_abi_schema! {
     // Park/wake waits of a task on its native stack (synchronous fallback
     // outside one).
     TASK_WAIT; willow_task_join => ([Ptr, I64] -> Some(I32));
+    TASK_WAIT; willow_rust_bridge_async_join => ([Ptr, I64] -> Some(I32));
     TASK_WAIT; willow_task_sleep => ([I64] -> None);
     TASK_WAIT; willow_task_yield => ([] -> None);
     TASK_WAIT; willow_select_park => ([I64, I8] -> Some(I8));
@@ -557,10 +569,11 @@ runtime_abi_schema! {
     NONE; willow_rust_bridge_payload => ([I64, I32, Ptr] -> None);
     ALLOC; willow_rust_bridge_enum => ([Ptr, I64, Ptr, I32, I32] -> Some(I64));
     NONE; willow_sched_current_task => ([] -> Some(I64));
-    // Tag the running task with its async fn name for async stack traces: (name_ptr, name_len).
+    // Tag the running task with its function name for async stack traces: (name_ptr, name_len).
     //
     NONE; willow_sched_tag_current_task => ([Ptr, I64] -> None);
     SUSPEND; willow_sched_sleep => ([I64] -> None);
+    SUSPEND; willow_sched_sleep_start => ([I64] -> Some(I64));
     NONE; willow_sched_yield => ([] -> None);
     SUSPEND; willow_sched_await => ([I64] -> Some(I32));
     NONE; willow_sched_task_state => ([I64] -> Some(I32));
@@ -568,6 +581,11 @@ runtime_abi_schema! {
     // the async frame HEADER, so a holder of the task handle answers
     // await/result/is_cancelled with one Acquire load instead of a
     // scheduler-table lookup under the global lock. ---
+    CONTINUATION; willow_frame_call => ([Ptr] -> Some(I32));
+    CONTINUATION; willow_frame_enter => ([Ptr, Ptr, Ptr] -> Some(I32));
+    CONTINUATION; willow_frame_resume => ([Ptr, Ptr] -> Some(I32));
+    CONTINUATION; willow_frame_unwind => ([Ptr] -> None);
+    SUSPEND_ALLOC; willow_frame_spawn => ([Ptr] -> Some(I64));
     NONE; willow_frame_status => ([Ptr] -> Some(I64));
     NONE; willow_frame_is_cancelled => ([Ptr] -> Some(I64));
     SUSPEND; willow_frame_await => ([Ptr, I64] -> Some(I32));
@@ -612,6 +630,40 @@ pub fn runtime_symbol(name: &str) -> Option<&'static RuntimeSymbol> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_frame_schema_pins_pointer_offsets_and_gc_boundaries() {
+        use AbiTy::{I64, Ptr};
+        for (name, params, ret, effects) in [
+            (
+                names::willow_compiler_frame_prepare,
+                &[Ptr, Ptr][..],
+                Some(Ptr),
+                ALLOC,
+            ),
+            (
+                names::willow_compiler_frame_alloc,
+                &[I64, Ptr][..],
+                Some(Ptr),
+                ALLOC,
+            ),
+            (
+                names::willow_compiler_frame_enter,
+                &[Ptr, I64, Ptr][..],
+                Some(Ptr),
+                NONE,
+            ),
+            (names::willow_compiler_frame_retire, &[Ptr][..], None, NONE),
+        ] {
+            let symbol = runtime_symbol(name).expect("compiler-frame symbol is registered");
+            assert_eq!(symbol.params, params, "{name}");
+            assert_eq!(symbol.ret, ret, "{name}");
+            assert_eq!(symbol.effects(), effects, "{name}");
+        }
+        // Preparation can choose heap allocation, even for a known callee.
+        // Enter only initializes reserved storage; retirement performs SATB
+        // deletion and root release without GC allocation or suspension.
+    }
 
     #[test]
     fn channel_send_commit_effects_include_panic_allocation() {

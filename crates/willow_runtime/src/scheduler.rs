@@ -6,7 +6,12 @@ pub(crate) use parking::Parking;
 use parking::{current_wake_generation, wait_for_wake_since};
 #[cfg(test)]
 use parking::{notify_all_idle_waiters, thread_park_calls_for_test};
+mod continuation;
 mod task_api;
+pub use continuation::{
+    willow_frame_call, willow_frame_enter, willow_frame_resume, willow_frame_spawn,
+    willow_frame_unwind,
+};
 pub use task_api::*;
 mod drive;
 mod task_wait;
@@ -1064,7 +1069,7 @@ impl RuntimeScheduler {
         let target = self.spawn_target();
         let id = target.reserve_task_id();
         initialize(id);
-        target.publish(id, poll, frame, cancel, false);
+        target.publish(id, poll, frame, cancel, false, true);
         id
     }
 
@@ -1455,6 +1460,7 @@ impl SpawnTarget<'_> {
         frame: *mut c_void,
         cancel: Option<RuntimeCancelFn>,
         cooperative_poll: bool,
+        native_cleanup: bool,
     ) {
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
         debug_assert!(
@@ -1464,6 +1470,7 @@ impl SpawnTarget<'_> {
         let mut task = RuntimeTask::new(id);
         task.poll = Some(poll);
         task.cooperative_poll = cooperative_poll;
+        task.native_cancel_cleanup = native_cleanup;
         // Generated constructors run inside the caller's debug call frame.
         // The later explicit setter can race the first poll on another worker,
         // so install the location before the task table or queue can expose it.
@@ -1975,6 +1982,8 @@ struct TaskExecution {
     cancel_epoch_source: *const crate::task_state::CancelEpoch,
     cancel_epoch: u64,
     cancelled: bool,
+    /// Snapshot under the claim lock; repeated poll tags need no table write.
+    static_name: Option<&'static str>,
     #[cfg(any(
         all(
             target_os = "linux",
@@ -1998,6 +2007,7 @@ impl TaskExecution {
             cancel_epoch_source: std::ptr::null(),
             cancel_epoch: 0,
             cancelled: false,
+            static_name: None,
             #[cfg(any(
                 all(
                     target_os = "linux",
@@ -2042,6 +2052,7 @@ impl TaskExecution {
             }
             current.owner = Some(task.id);
             current.owner_identity = task.preempt_flag_ptr() as usize;
+            current.static_name = task.static_name();
             // Observe the epoch before the state, so a later request always
             // invalidates this snapshot before a helper trusts it.
             current.cancel_epoch_source = cancel_epoch;
@@ -2160,7 +2171,7 @@ pub(crate) fn current_task_cancel_pending(task: u64) -> bool {
             Err(Some(epoch))
         }
     });
-    match cached {
+    let cancelled = match cached {
         Ok(cancelled) => cancelled,
         Err(epoch) => {
             let cancelled = willow_sched_is_cancelled(task) != 0;
@@ -2175,7 +2186,12 @@ pub(crate) fn current_task_cancel_pending(task: u64) -> bool {
             }
             cancelled
         }
-    }
+    };
+    // A cancelled task must still consume values awaited by its cleanup.
+    // Keep the ordinary epoch-cache fast path free of a context lock.
+    cancelled
+        && !crate::panic_context::current_context()
+            .is_some_and(|context| context.cancellation_cleanup_active())
 }
 
 /// Every poll boundary drops the published fault location: release synchronous
@@ -2312,6 +2328,13 @@ fn task_stack_enter(callback: RuntimePollFn, frame: *mut c_void) -> i32 {
         all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
     ))]
     {
+        if crate::native_stack::is_active() {
+            // A native callback may drive a source continuation whose poll
+            // invokes another native boundary. Keep that call on the current
+            // stack; CURRENT_EXECUTION temporarily owns no stack while it runs.
+            // SAFETY: the caller pairs this callback with its live frame.
+            return unsafe { crate::generated_context::invoke(callback as *const (), frame) };
+        }
         let id = current_task_id().expect("task stack entry outside a task");
         let mut stack = CURRENT_EXECUTION
             .with(|slot| {
@@ -2375,6 +2398,9 @@ pub extern "C" fn willow_task_stack_leave() {
     ))]
     {
         let id = current_task_id().expect("task stack exit outside a task");
+        if crate::native_stack::is_active() {
+            return;
+        }
         let stack = CURRENT_EXECUTION.with(|slot| {
             let mut current = slot.borrow_mut();
             assert_eq!(current.owner, Some(id), "task execution context missing");

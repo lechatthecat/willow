@@ -110,8 +110,21 @@ pub const RUNTIME_POLL_BLOCKED_SYSCALL: i32 = willow_abi::RuntimePollResult::Blo
 /// that parks and resumes 10,000 tasks returns to its ready-task footprint.
 #[derive(Debug, Default)]
 pub(crate) struct TaskWaitLinks {
+    /// Channel-only tasks need neither dependency queues nor lock state.
+    wait_channels: Vec<ChannelOwnershipToken>,
+    #[allow(
+        clippy::box_collection,
+        reason = "Avoid inline map metadata on small channel waits"
+    )]
+    channel_ownership_index: Option<Box<HashMap<ChannelOwnershipKey, usize>>>,
+}
+
+/// Independent allocation: pure joins retain one allocation, while a channel
+/// waiter pays only for its channel relationships. Mixed select waits own both.
+#[derive(Debug, Default)]
+pub(crate) struct TaskOtherWaitLinks {
     /// Tasks parked awaiting THIS task's completion; woken in registration
-    /// order when it completes (dependency wake for `await <task>`,
+    /// order when it completes (dependency wake for `task.join()`,
     /// cooperative suspension). A `WaitQueue` rather than a `Vec` so 10,000 tasks
     /// awaiting one task register in expected O(1) each instead of O(n²)
     /// total, and so a cancelled waiter is removed without a scan.
@@ -124,19 +137,6 @@ pub(crate) struct TaskWaitLinks {
     /// in which one task's awaitees are visited.
     ///
     awaiting: IdSet<RuntimeTaskId>,
-    /// Channels this task is registered on as a recv/select waiter — reverse
-    /// references so cancellation deregisters in O(registered) instead of
-    /// scanning every channel. Addresses stay live while the
-    /// task does (the handles sit in its rooted frame).
-    // Cancellation groups these by channel; registration order is immaterial.
-    wait_channels: Vec<ChannelOwnershipToken>,
-    // Keep small channel waits free of hash-table allocations and
-    // inline HashMap metadata. Once promoted, retain the index until drained.
-    #[allow(
-        clippy::box_collection,
-        reason = "Avoid inline map metadata on small channel waits"
-    )] // Saves inline map metadata on every small wait.
-    channel_ownership_index: Option<Box<HashMap<ChannelOwnershipKey, usize>>>,
     /// The lock this task is queued on, or holds a reserved handoff for. At most one: a
     /// critical section may not nest and may
     /// not suspend, so a task waits on one lock at a time. Cancellation takes
@@ -160,10 +160,13 @@ impl TaskWaitLinks {
     /// Whether every relationship is gone, including waiter tombstones, so the
     /// owning task can drop the allocation.
     fn is_vacant(&self) -> bool {
-        self.waiters.is_empty()
-            && self.awaiting.is_empty()
-            && self.wait_channels.is_empty()
-            && self.lock_wait.is_none()
+        self.wait_channels.is_empty()
+    }
+}
+
+impl TaskOtherWaitLinks {
+    fn is_vacant(&self) -> bool {
+        self.waiters.is_empty() && self.awaiting.is_empty() && self.lock_wait.is_none()
     }
 }
 
@@ -195,12 +198,10 @@ fn take_spare_wait_links() -> Box<TaskWaitLinks> {
         .unwrap_or_default()
 }
 
-fn recycle_wait_links(mut links: Box<TaskWaitLinks>) {
+fn recycle_wait_links(links: Box<TaskWaitLinks>) {
     // Do not retain large select/await/fanout allocations. These checks inspect
     // capacities, never relationships; retained memory is bounded per worker.
     if links.wait_channels.capacity() > SMALL_CHANNEL_WAIT
-        || links.awaiting.capacity() != 0
-        || links.waiters.native_bytes() != 0
         || links.channel_ownership_index.is_some()
     {
         return;
@@ -218,14 +219,16 @@ fn recycle_wait_links(mut links: Box<TaskWaitLinks>) {
 /// separately from [`TaskWaitLinks`], so metadata does not allocate wait queues.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TaskDebugInfo {
-    /// Source name of the async fn this task runs, tagged at poll-fn entry.
+    /// Source name of the suspending function this task runs, tagged at poll-fn entry.
     /// Used to render async stack traces from the suspended future chain.
     ///
     name: Option<std::borrow::Cow<'static, str>>,
     /// Source location of the call that spawned this task (file, line), for
     /// panic/debug traces.
-    spawn_site: Option<(String, u32)>,
-    execution_site: Option<crate::stack_trace::ExecutionSite>,
+    spawn_site: Option<Box<(String, u32)>>,
+    /// Source locations are cold payloads. Release tasks still retain their
+    /// names without reserving a panic frame and owned strings for every task.
+    execution_site: Option<Box<crate::stack_trace::ExecutionSite>>,
 }
 
 /// A scheduler-owned task. Inspect it by borrowing; copying the record would
@@ -258,7 +261,7 @@ pub struct RuntimeTask {
     /// Retained until a source suspension or terminal cleanup.
     pub(crate) worker_affinity: Option<crate::worker_affinity::WorkerAffinity<'static>>,
     /// Cancellation cleanup entry running the frame's pending defers, or
-    /// `None` when the async fn has no defer sites.
+    /// `None` when the suspending function has no defer sites.
     pub cancel: Option<RuntimeCancelFn>,
     /// Cancellation may call synchronous helpers requiring a native stack.
     pub(crate) native_cancel_cleanup: bool,
@@ -277,7 +280,7 @@ pub struct RuntimeTask {
     /// set by `willow_sched_sleep` from a poll fn before it returns Pending, and
     /// honored by the timer-aware run loop.
     pub wake_deadline: Option<std::time::Instant>,
-    /// `await yield()` requested a cooperative requeue while the task was still
+    /// `yield()` requested a cooperative requeue while the task was still
     /// Running. The scheduler publishes that requeue only after the poll returns
     /// Pending, avoiding a second worker polling the same frame concurrently.
     pub yield_requested: bool,
@@ -293,7 +296,8 @@ pub struct RuntimeTask {
     /// Wait relationships, allocated on the first registration and released
     /// with the last. Private so every mutation goes through the
     /// accessors that maintain that invariant.
-    wait: Option<Box<TaskWaitLinks>>,
+    wait: Option<Box<TaskOtherWaitLinks>>,
+    channels: Option<Box<TaskWaitLinks>>,
     /// Debug name and spawn site, allocated on the first tag.
     debug: Option<Box<TaskDebugInfo>>,
     /// Recoverable language-panic state belongs to the task, never to the OS
@@ -340,6 +344,7 @@ impl RuntimeTask {
             started: false,
             netpoll_registered: false,
             wait: None,
+            channels: None,
             debug: None,
             panic_context: Arc::new(crate::panic_context::PanicContext::new(id)),
         }
@@ -383,13 +388,16 @@ impl RuntimeTask {
     // parks and resumes returns to the inline-only footprint. Readers never
     // allocate: a task with no `wait` box has no relationships by definition.
 
-    fn wait_mut(&mut self) -> &mut TaskWaitLinks {
+    fn wait_mut(&mut self) -> &mut TaskOtherWaitLinks {
         self.wait.get_or_insert_with(Box::default)
     }
 
     fn release_wait_if_vacant(&mut self) {
         if self.wait.as_ref().is_some_and(|wait| wait.is_vacant()) {
-            recycle_wait_links(self.wait.take().unwrap());
+            self.wait = None;
+        }
+        if self.channels.as_ref().is_some_and(|wait| wait.is_vacant()) {
+            recycle_wait_links(self.channels.take().unwrap());
         }
     }
 
@@ -496,7 +504,7 @@ impl RuntimeTask {
 
     /// Install exact ownership; repeated publication of the same token succeeds.
     pub(crate) fn install_channel_ownership(&mut self, token: ChannelOwnershipToken) -> bool {
-        let wait = self.wait.get_or_insert_with(take_spare_wait_links);
+        let wait = self.channels.get_or_insert_with(take_spare_wait_links);
         if let Some(index) = wait.channel_index(token.key()) {
             return wait.wait_channels[index] == token;
         }
@@ -525,7 +533,7 @@ impl RuntimeTask {
         old: ChannelOwnershipToken,
         new: ChannelOwnershipToken,
     ) -> bool {
-        let Some(wait) = self.wait.as_mut() else {
+        let Some(wait) = self.channels.as_mut() else {
             return false;
         };
         let Some(index) = wait.channel_index(old.key()) else {
@@ -548,7 +556,7 @@ impl RuntimeTask {
     }
 
     pub(crate) fn clear_channel_ownership(&mut self, token: ChannelOwnershipToken) -> bool {
-        let Some(wait) = self.wait.as_mut() else {
+        let Some(wait) = self.channels.as_mut() else {
             return false;
         };
         let Some(index) = wait.channel_index(token.key()) else {
@@ -573,7 +581,7 @@ impl RuntimeTask {
 
     /// Take exact reverse references for cancellation outside the task shard.
     pub(crate) fn take_wait_channels(&mut self) -> Vec<ChannelOwnershipToken> {
-        let channels = match self.wait.as_mut() {
+        let channels = match self.channels.as_mut() {
             Some(wait) => {
                 // Release capacity too, even if other kinds of wait links remain.
                 wait.channel_ownership_index = None;
@@ -586,7 +594,7 @@ impl RuntimeTask {
     }
 
     pub(crate) fn wait_channels(&self) -> &[ChannelOwnershipToken] {
-        match self.wait.as_ref() {
+        match self.channels.as_ref() {
             Some(wait) => &wait.wait_channels,
             None => &[],
         }
@@ -658,13 +666,26 @@ impl RuntimeTask {
     /// Whether this task currently owns a wait-relationship allocation. Used by
     /// the footprint measurements and the plateau tests.
     pub fn owns_wait_links(&self) -> bool {
-        self.wait.is_some()
+        self.wait.is_some() || self.channels.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_metadata_bytes(&self) -> usize {
+        usize::from(self.wait.is_some()) * std::mem::size_of::<TaskOtherWaitLinks>()
+            + usize::from(self.channels.is_some()) * std::mem::size_of::<TaskWaitLinks>()
     }
 
     // ── Lazy debug metadata ──────────────────────────────────
 
     pub fn name(&self) -> Option<&str> {
         self.debug.as_ref().and_then(|debug| debug.name.as_deref())
+    }
+
+    pub(crate) fn static_name(&self) -> Option<&'static str> {
+        match self.debug.as_ref()?.name.as_ref()? {
+            std::borrow::Cow::Borrowed(name) => Some(name),
+            std::borrow::Cow::Owned(_) => None,
+        }
     }
 
     pub fn set_name(&mut self, name: impl Into<std::borrow::Cow<'static, str>>) {
@@ -674,22 +695,30 @@ impl RuntimeTask {
     pub(crate) fn execution_site(&self) -> Option<&crate::stack_trace::ExecutionSite> {
         self.debug
             .as_ref()
-            .and_then(|debug| debug.execution_site.as_ref())
+            .and_then(|debug| debug.execution_site.as_deref())
     }
 
     pub(crate) fn set_execution_site(&mut self, site: crate::stack_trace::ExecutionSite) {
-        self.debug.get_or_insert_with(Box::default).execution_site = Some(site);
+        let slot = &mut self.debug.get_or_insert_with(Box::default).execution_site;
+        match slot {
+            Some(previous) => **previous = site,
+            None => *slot = Some(Box::new(site)),
+        }
     }
 
     pub fn spawn_site(&self) -> Option<(&str, u32)> {
         self.debug
             .as_ref()
-            .and_then(|debug| debug.spawn_site.as_ref())
+            .and_then(|debug| debug.spawn_site.as_deref())
             .map(|(file, line)| (file.as_str(), *line))
     }
 
     pub fn set_spawn_site(&mut self, file: String, line: u32) {
-        self.debug.get_or_insert_with(Box::default).spawn_site = Some((file, line));
+        let slot = &mut self.debug.get_or_insert_with(Box::default).spawn_site;
+        match slot {
+            Some(previous) => **previous = (file, line),
+            None => *slot = Some(Box::new((file, line))),
+        }
     }
 
     /// Whether this task currently owns a debug-metadata allocation.
@@ -921,7 +950,7 @@ mod footprint {
             for _ in 0..rounds {
                 prepare_channel_wait_links();
                 assert!(task.install_channel_ownership(token));
-                let address = task.wait.as_deref().unwrap() as *const TaskWaitLinks as usize;
+                let address = task.channels.as_deref().unwrap() as *const TaskWaitLinks as usize;
                 assert!(addresses.contains(&address));
                 prepare_channel_wait_links();
                 assert!(task.clear_channel_ownership(token));
@@ -981,14 +1010,16 @@ mod footprint {
         let mut large = Box::<TaskWaitLinks>::default();
         large.wait_channels.reserve_exact(1024);
         recycle_wait_links(large);
-        let mut awaiter = Box::<TaskWaitLinks>::default();
-        awaiter.awaiting.reserve(1024);
-        recycle_wait_links(awaiter);
-        let mut fanout = Box::<TaskWaitLinks>::default();
-        fanout.waiters.register(1);
-        fanout.waiters.remove(1);
-        assert!(fanout.is_vacant());
-        recycle_wait_links(fanout);
+        let mut awaiter = RuntimeTask::new(1);
+        for id in 1..=1024 {
+            awaiter.add_awaiting(id);
+        }
+        assert_eq!(awaiter.take_awaiting().len(), 1024);
+        assert!(!awaiter.owns_wait_links());
+        let mut fanout = RuntimeTask::new(2);
+        fanout.register_waiter(1);
+        fanout.remove_waiter(1);
+        assert!(!fanout.owns_wait_links());
         SPARE_WAIT_LINKS.with(|spare| assert!(spare.borrow().iter().all(Option::is_none)));
         for _ in 0..1000 {
             recycle_wait_links(Box::default());
@@ -1003,7 +1034,8 @@ mod footprint {
     fn f23_small_channel_wait_reserves_exactly_two_tokens() {
         let mut task = RuntimeTask::new(1);
         assert!(task.install_channel_ownership(channel_token(0x1000)));
-        let capacity = |task: &RuntimeTask| task.wait.as_ref().unwrap().wait_channels.capacity();
+        let capacity =
+            |task: &RuntimeTask| task.channels.as_ref().unwrap().wait_channels.capacity();
         assert_eq!(capacity(&task), 2, "F23: idle parked tasks own two slots");
         assert!(task.install_channel_ownership(channel_token(0x2000)));
         assert_eq!(capacity(&task), 2, "F23: a second channel fits in place");
@@ -1067,7 +1099,7 @@ mod footprint {
             allocs_before,
             "F25: the critical section reuses the spare box and token slots"
         );
-        assert_eq!(task.wait.as_ref().unwrap().wait_channels.capacity(), 2);
+        assert_eq!(task.channels.as_ref().unwrap().wait_channels.capacity(), 2);
         // The spare is consumed: the next task without one allocates in place.
         let mut other = RuntimeTask::new(2);
         let allocs_before = counter::thread_allocations();
@@ -1089,8 +1121,31 @@ mod footprint {
         assert!(task.owns_wait_links());
         task.remove_awaiting(3);
         assert!(task.owns_wait_links());
+        assert!(
+            task.wait.is_none(),
+            "drained dependencies release independently"
+        );
+        assert!(task.channels.is_some());
         task.clear_channel_ownership(channel_token(0x2000));
         assert!(!task.owns_wait_links(), "F8: released only after the last");
+    }
+
+    #[test]
+    fn channel_wait_metadata_is_compact_at_increasing_task_counts() {
+        for count in [1, 64, 1024, 4096] {
+            let mut tasks: Vec<_> = (1..=count).map(RuntimeTask::new).collect();
+            for task in &mut tasks {
+                task.install_channel_ownership(channel_token(0x2000));
+                assert!(task.wait.is_none());
+            }
+            let bytes: usize = tasks.iter().map(RuntimeTask::wait_metadata_bytes).sum();
+            assert_eq!(bytes, 32 * count as usize);
+            for task in &mut tasks {
+                assert!(task.clear_channel_ownership(channel_token(0x2000)));
+                assert_eq!(task.wait_metadata_bytes(), 0);
+            }
+            println!("channel tasks={count} metadata_bytes={bytes} retired_bytes=0");
+        }
     }
 
     #[test]
@@ -1112,6 +1167,9 @@ mod footprint {
         let mut named = RuntimeTask::new(1);
         named.set_name("worker".to_string());
         assert!(named.owns_debug_info());
+        assert!(std::mem::size_of::<TaskDebugInfo>() <= 40);
+        let metadata = named.debug.as_ref().unwrap();
+        assert!(metadata.spawn_site.is_none() && metadata.execution_site.is_none());
         assert!(
             !named.owns_wait_links(),
             "F10: naming allocates no wait box"
@@ -1294,7 +1352,7 @@ mod footprint {
         for channel in 1..=SMALL_CHANNEL_WAIT + 1 {
             assert!(task.install_channel_ownership(channel_token(channel)));
             assert_eq!(
-                task.wait
+                task.channels
                     .as_ref()
                     .unwrap()
                     .channel_ownership_index
@@ -1309,7 +1367,7 @@ mod footprint {
             assert!(task.install_channel_ownership(channel_token(2)));
             assert!(task.clear_channel_ownership(channel_token(2)));
             assert!(
-                task.wait
+                task.channels
                     .as_ref()
                     .unwrap()
                     .channel_ownership_index
@@ -1320,16 +1378,11 @@ mod footprint {
             assert!(task.clear_channel_ownership(channel_token(channel)));
         }
         assert!(task.clear_channel_ownership(channel_token(1)));
-        assert!(
-            task.wait
-                .as_ref()
-                .unwrap()
-                .channel_ownership_index
-                .is_none()
-        );
+        assert!(task.channels.is_none());
+        assert!(task.is_awaiting(2));
         assert!(task.install_channel_ownership(channel_token(1)));
         assert!(
-            task.wait
+            task.channels
                 .as_ref()
                 .unwrap()
                 .channel_ownership_index

@@ -1,16 +1,17 @@
-// Item-imported functions are function values like local ones.
-// An async function or an inline builtin has no address: wrap the call in a
-// lambda instead (`let f = later;` is E1012).
+// Item-imported functions are callable values like local functions.
+// A waiting callable keeps the same source type. Here a lambda explicitly
+// spawns later and returns its task; ordinary calls return values directly.
+
 import worker::twice;
 import worker::apply;
 import worker::later;
 
-async fn main() {
+fn main() {
     let f = twice;
     println(f(21));
     println(apply(twice, 4));
     let g = |x: i64| spawn later(x);
-    println(await g(41));
+    println(g(41).join());
     let p = pow;
     println(p(2.0, 10.0) == 1024.0);
 }

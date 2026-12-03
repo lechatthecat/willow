@@ -34,7 +34,7 @@ fn accepted(name: &str, source: &str) {
 
 fn locked(prelude: &str, body: &str) -> String {
     format!(
-        "{prelude}async fn main() {{ let m = Mutex::new(0); let ch = Channel<i64>::new(); lock m as v {{ {body} }} }}\n"
+        "{prelude}fn main() {{ let m = Mutex::new(0); let ch = Channel<i64>::new(); lock m as v {{ {body} }} }}\n"
     )
 }
 
@@ -139,7 +139,7 @@ fn indirect_lock_07_pure_lambda_through_builtin_accepted() {
 fn indirect_lock_08_waiting_lambda_local_call() {
     rejected(
         "ind08",
-        "async fn main() { let m = Mutex::new(0); let ch = Channel<i64>::new(); let f = |c: Channel<i64>| c.recv(); lock m as v { f(ch); } }\n",
+        "fn main() { let m = Mutex::new(0); let ch = Channel<i64>::new(); let f = |c: Channel<i64>| c.recv(); lock m as v { f(ch); } }\n",
     );
 }
 
@@ -150,17 +150,17 @@ fn indirect_lock_08_waiting_lambda_local_call() {
 fn indirect_lock_09_async_call_lambda_accepted() {
     accepted(
         "ind09",
-        "async fn work(x: i64) -> i64 { await sleep(1); return x; }\nasync fn main() { let m = Mutex::new(0); let f = |x: i64| spawn work(x); let mut t = spawn work(0); lock m as v { t = f(1); } println(await t); }\n",
+        "fn work(x: i64) -> i64 { sleep(1); return x; }\nfn main() { let m = Mutex::new(0); let f = |x: i64| spawn work(x); let mut t = spawn work(0); lock m as v { t = f(1); } println(t.join()); }\n",
     );
 }
 
-/// Perspective 10: a lambda that only creates a builtin Future (`sleep`)
-/// without awaiting it is accepted.
+/// Perspective 10: explicitly spawning sleep publishes a Task without
+/// waiting in the critical section.
 #[test]
 fn indirect_lock_10_future_lambda_accepted() {
     accepted(
         "ind10",
-        "async fn main() { let m = Mutex::new(0); let s = |ms: i64| sleep(ms); lock m as v { s(1); } }\n",
+        "fn main() { let m = Mutex::new(0); let s = |ms: i64| spawn sleep(ms); lock m as v { s(1); } }\n",
     );
 }
 
@@ -184,7 +184,7 @@ fn indirect_lock_11_arity_mismatch_accepted() {
 fn indirect_lock_12_returned_function_value() {
     rejected(
         "ind12",
-        "fn make() -> fn(i64) -> i64 { return slow; }\nfn slow(x: i64) -> i64 { let ch = Channel<i64>::new(); return ch.recv(); }\nasync fn main() { let m = Mutex::new(0); let f = make(); lock m as v { println(f(1)); } }\n",
+        "fn make() -> fn(i64) -> i64 { return slow; }\nfn slow(x: i64) -> i64 { let ch = Channel<i64>::new(); return ch.recv(); }\nfn main() { let m = Mutex::new(0); let f = make(); lock m as v { println(f(1)); } }\n",
     );
 }
 
@@ -195,7 +195,7 @@ fn indirect_lock_12_returned_function_value() {
 fn indirect_lock_13_conditional_value_closes() {
     rejected(
         "ind13",
-        "fn slow() -> i64 { let ch = Channel<i64>::new(); return ch.recv(); }\nfn relay(g: fn() -> i64) -> i64 { return g(); }\nasync fn main() { let m = Mutex::new(0); let s = slow; let r = relay; lock m as v { println(r(s)); } }\n",
+        "fn slow() -> i64 { let ch = Channel<i64>::new(); return ch.recv(); }\nfn relay(g: fn() -> i64) -> i64 { return g(); }\nfn main() { let m = Mutex::new(0); let s = slow; let r = relay; lock m as v { println(r(s)); } }\n",
     );
 }
 
@@ -205,7 +205,7 @@ fn indirect_lock_13_conditional_value_closes() {
 fn indirect_lock_14_conditional_value_without_wait_accepted() {
     accepted(
         "ind14",
-        "fn one() -> i64 { return 1; }\nfn relay(g: fn() -> i64) -> i64 { return g(); }\nasync fn main() { let m = Mutex::new(0); let s = one; let r = relay; lock m as v { println(r(s)); } }\n",
+        "fn one() -> i64 { return 1; }\nfn relay(g: fn() -> i64) -> i64 { return g(); }\nfn main() { let m = Mutex::new(0); let s = one; let r = relay; lock m as v { println(r(s)); } }\n",
     );
 }
 
@@ -215,7 +215,7 @@ fn indirect_lock_15_call_outside_lock_accepted() {
     accepted(
         "ind15",
         &format!(
-            "{WAITING}async fn main() {{ let m = Mutex::new(0); let ch = Channel<i64>::with_capacity(1); ch.send(1); let op = helper; lock m as v {{ println(v); }} println(op(ch)); }}\n"
+            "{WAITING}fn main() {{ let m = Mutex::new(0); let ch = Channel<i64>::with_capacity(1); ch.send(1); let op = helper; lock m as v {{ println(v); }} println(op(ch)); }}\n"
         ),
     );
 }
@@ -226,7 +226,7 @@ fn indirect_lock_16_read_lock() {
     rejected(
         "ind16",
         &format!(
-            "{WAITING}async fn main() {{ let m = RwLock::new(0); let ch = Channel<i64>::new(); let op = helper; lock read m as v {{ op(ch); }} }}\n"
+            "{WAITING}fn main() {{ let m = RwLock::new(0); let ch = Channel<i64>::new(); let op = helper; lock read m as v {{ op(ch); }} }}\n"
         ),
     );
 }
@@ -237,7 +237,7 @@ fn indirect_lock_17_write_lock() {
     rejected(
         "ind17",
         &format!(
-            "{WAITING}async fn main() {{ let m = RwLock::new(0); let ch = Channel<i64>::new(); let op = helper; lock write m as v {{ op(ch); }} }}\n"
+            "{WAITING}fn main() {{ let m = RwLock::new(0); let ch = Channel<i64>::new(); let op = helper; lock write m as v {{ op(ch); }} }}\n"
         ),
     );
 }
@@ -264,11 +264,11 @@ fn indirect_lock_19_imported_critical_section_reported_at_value() {
         &[
             (
                 "worker.wi",
-                "pub async fn run(f: fn(Channel<i64>) -> i64, ch: Channel<i64>) -> i64 { let m = Mutex::new(0); lock m as v { return f(ch); } }",
+                "pub fn run(f: fn(Channel<i64>) -> i64, ch: Channel<i64>) -> i64 { let m = Mutex::new(0); lock m as v { return f(ch); } }",
             ),
             (
                 "main.wi",
-                "import worker;\nfn helper(ch: Channel<i64>) -> i64 { return ch.recv(); }\nasync fn main() { let ch = Channel<i64>::new(); println(await worker::run(helper, ch)); }",
+                "import worker;\nfn helper(ch: Channel<i64>) -> i64 { return ch.recv(); }\nfn main() { let ch = Channel<i64>::new(); println(worker::run(helper, ch)); }",
             ),
         ],
     );
@@ -291,7 +291,7 @@ fn indirect_lock_20_imported_value_and_helper() {
             ),
             (
                 "main.wi",
-                "import worker;\nimport worker::wait;\nfn mine(ch: Channel<i64>) -> i64 { return worker::apply(wait, ch); }\nasync fn main() { let m = Mutex::new(0); let ch = Channel<i64>::new(); lock m as v { println(mine(ch)); } }",
+                "import worker;\nimport worker::wait;\nfn mine(ch: Channel<i64>) -> i64 { return worker::apply(wait, ch); }\nfn main() { let m = Mutex::new(0); let ch = Channel<i64>::new(); lock m as v { println(mine(ch)); } }",
             ),
         ],
     );
@@ -312,7 +312,7 @@ fn indirect_lock_21_imported_pure_value_accepted() {
             ),
             (
                 "main.wi",
-                "import worker;\nimport worker::twice;\nasync fn main() { let m = Mutex::new(0); lock m as v { println(worker::apply(twice, 21)); } }",
+                "import worker;\nimport worker::twice;\nfn main() { let m = Mutex::new(0); lock m as v { println(worker::apply(twice, 21)); } }",
             ),
         ],
     );
@@ -330,7 +330,7 @@ fn indirect_lock_21_imported_pure_value_accepted() {
 #[test]
 fn indirect_lock_22_accepted_program_runs() {
     let (out, ok) = compile_and_run(
-        "fn inc(x: i64) -> i64 { return x + 1; }\nfn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\nasync fn main() { let m = Mutex::new(40); let op = inc; lock m as v { println(apply(op, v)); println(Option::Some(v).map(|x: i64| x + 2).unwrap_or(0)); } }\n",
+        "fn inc(x: i64) -> i64 { return x + 1; }\nfn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\nfn main() { let m = Mutex::new(40); let op = inc; lock m as v { println(apply(op, v)); println(Option::Some(v).map(|x: i64| x + 2).unwrap_or(0)); } }\n",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "41\n42\n");
@@ -356,14 +356,14 @@ fn indirect_lock_cross_module_full_signature_fallback() {
         [("type_distinct", "bool", true), ("type_wait", "i64", false)]
     {
         let main = format!(
-            "import worker; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:{slow_type})->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} async fn main() {{ let unused=slow; println(await worker::run(safe)); }}"
+            "import worker; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:{slow_type})->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} fn main() {{ let unused=slow; println(worker::run(safe)); }}"
         );
         let (out, ok) = check(
             label,
             &[
                 (
                     "worker.wi",
-                    "pub async fn run(f:fn(i64)->i64)->i64 { let m=Mutex::new(0); lock m as v { return f(1); } }",
+                    "pub fn run(f:fn(i64)->i64)->i64 { let m=Mutex::new(0); lock m as v { return f(1); } }",
                 ),
                 ("main.wi", &main),
             ],
@@ -382,7 +382,7 @@ fn indirect_lock_cross_module_conditional_signature_chain() {
         ("conditional_type_wait", "i64", false),
     ] {
         let main = format!(
-            "import worker; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:{slow_type})->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} fn bridge(f:fn(i64)->i64)->i64 {{ return worker::apply(f); }} async fn main() {{ let unused=slow; let m=Mutex::new(0); lock m as v {{ println(worker::invoke(bridge,safe)); }} }}"
+            "import worker; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:{slow_type})->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} fn bridge(f:fn(i64)->i64)->i64 {{ return worker::apply(f); }} fn main() {{ let unused=slow; let m=Mutex::new(0); lock m as v {{ println(worker::invoke(bridge,safe)); }} }}"
         );
         let (out, ok) = check(
             label,
@@ -404,7 +404,7 @@ fn indirect_lock_cross_module_conditional_signature_chain() {
 #[test]
 fn indirect_lock_imported_callback_storage_cannot_reuse_local_field_candidates() {
     let library = "pub class Holder { pub f:fn(i64)->i64; } fn slow(x:i64)->i64 { let c=Channel<i64>::new(); return c.recv(); } pub fn make()->Holder { return new Holder(slow); }";
-    let entry = "import lib; class Local { pub f:fn(i64)->i64; } fn safe(x:i64)->i64 { return x; } async fn main() { let a=new Local(safe); let b=lib::make(); let m=Mutex::new(0); lock m as v { let f=b.f; f(1); } }";
+    let entry = "import lib; class Local { pub f:fn(i64)->i64; } fn safe(x:i64)->i64 { return x; } fn main() { let a=new Local(safe); let b=lib::make(); let m=Mutex::new(0); lock m as v { let f=b.f; f(1); } }";
     let (diagnostics, ok) = check(
         "indirect_imported_storage",
         &[("main.wi", entry), ("lib.wi", library)],

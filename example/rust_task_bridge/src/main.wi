@@ -1,9 +1,9 @@
 import native::is_identifier;
 
-async fn validate(text:String)->bool { return is_identifier(text); }
-async fn main() {
+fn validate(text:String)->bool { return is_identifier(text); }
+fn main() {
     let first = spawn validate("hello_42");
     let second = spawn validate("42hello");
-    println(await first);
-    println(await second);
+    println(first.join());
+    println(second.join());
 }

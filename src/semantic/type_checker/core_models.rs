@@ -146,7 +146,7 @@ fn core_model_effects_random_masks_and_source_differential() {
             }
             source.push('}');
         }
-        source.push_str("async fn main() { let ch = Channel<i64>::new(); let m = Mutex::new(0); lock m as x { f0(ch); } }");
+        source.push_str("fn main() { let ch = Channel<i64>::new(); let m = Mutex::new(0); lock m as x { f0(ch); } }");
         let errors = check(&source, &[ErrorCode::E2604]);
         if errors.is_empty() {
             accepted += 1;
@@ -223,7 +223,9 @@ fn has_rank(edges: &[Vec<usize>]) -> bool {
 fn core_model_lock_order_exhaustive_source_differential() {
     for bits in 0..512 {
         let edges = graph(3, bits);
-        let mut source = "async fn main() { let m0 = Mutex::new(0); let m1 = Mutex::new(1); let m2 = Mutex::new(2);".to_owned();
+        let mut source =
+            "fn main() { let m0 = Mutex::new(0); let m1 = Mutex::new(1); let m2 = Mutex::new(2);"
+                .to_owned();
         for (i, targets) in edges.iter().enumerate() {
             for j in targets {
                 source.push_str(&format!("lock m{i} as x {{ lock m{j} as y {{}} }}"));

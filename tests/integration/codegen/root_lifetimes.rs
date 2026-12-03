@@ -187,8 +187,10 @@ class Box { pub v: i64; }
 fn make_and_collect() -> i64 {
     let b = new Box(7);
     gc_collect();
-    // b is still rooted: allocated_bytes > 0 here
-    return gc_allocated_bytes();
+    // The future read keeps b live through the collection and measurement.
+    let bytes = gc_allocated_bytes();
+    if b.v != 7 { panic("lost live root"); }
+    return bytes;
 }
 fn main() {
     let during = make_and_collect();
@@ -277,4 +279,21 @@ fn main() {
     );
     assert!(ok);
     assert_eq!(out, "142\n0\n");
+}
+
+#[test]
+fn gc_clears_unused_object_before_inner_collect() {
+    let (out, ok) = compile_and_run(
+        r#"
+class Box { pub v: i64; }
+fn make_and_collect() -> i64 {
+    let b = new Box(7);
+    gc_collect();
+    return gc_allocated_bytes();
+}
+fn main() { println(make_and_collect()); }
+"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "0\n");
 }

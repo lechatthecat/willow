@@ -81,7 +81,7 @@ fn verify(label: &str, library: &str, declarations: &str, body: &str, waits: boo
     }
     std::fs::write(
         &path,
-        format!("{prefix} async fn main() {{ let m=Mutex::new(0); lock m as v {{ run(); }} }}"),
+        format!("{prefix} fn main() {{ let m=Mutex::new(0); lock m as v {{ run(); }} }}"),
     )
     .unwrap();
     let mut diagnostics = Capture::default();

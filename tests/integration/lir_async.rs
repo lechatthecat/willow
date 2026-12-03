@@ -25,7 +25,7 @@ fn assert_channel_claim_configs(source: &str, expected: &str) {
 fn async_channel_claim_aliases_preserve_recv_and_send_winners() {
     assert_channel_claim_configs(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<String>::with_capacity(1);
     let alias = ch;
     ch.send("first" + "!");
@@ -59,13 +59,13 @@ async fn main() {
 fn async_channel_claim_losing_channels_release_values_for_other_receivers() {
     assert_channel_claim_configs(
         r#"
-async fn receive(ch: Channel<i64>) -> i64 { return ch.recv(); }
-async fn complete() -> i64 { return 7; }
-async fn main() {
+fn receive(ch: Channel<i64>) -> i64 { return ch.recv(); }
+fn complete() -> i64 { return 7; }
+fn main() {
     let a = Channel<i64>::new();
     let b = Channel<i64>::new();
     let done = spawn complete();
-    await done;
+    done.join();
     let mut total = 0;
     let mut i = 0;
     while i < 12 {
@@ -75,11 +75,11 @@ async fn main() {
         select {
             let value = a.recv() => { total = total + value; selected = 1; }
             let value = b.recv() => { total = total + value; selected = 2; }
-            let value = await done => { selected = 3; }
+            let value = done.join() => { selected = 3; }
             sleep(5000) => { println("timeout"); }
         }
-        if selected != 1 { let task = spawn receive(a); total = total + await task; }
-        if selected != 2 { let task = spawn receive(b); total = total + await task; }
+        if selected != 1 { let task = spawn receive(a); total = total + task.join(); }
+        if selected != 2 { let task = spawn receive(b); total = total + task.join(); }
         i = i + 1;
     }
     println(total);
@@ -93,7 +93,7 @@ async fn main() {
 fn async_channel_claim_shared_receivers_keep_reference_payloads_across_wakes() {
     assert_channel_claim_configs(
         r#"
-async fn receive(ch: Channel<String>) -> i64 {
+fn receive(ch: Channel<String>) -> i64 {
     let mut count = 0;
     let mut i = 0;
     while i < 8 {
@@ -104,19 +104,19 @@ async fn receive(ch: Channel<String>) -> i64 {
     }
     return count;
 }
-async fn produce(ch: Channel<String>) {
+fn produce(ch: Channel<String>) {
     let mut i = 0;
     while i < 24 { ch.send("payload" + "!"); i = i + 1; }
 }
-async fn main() {
+fn main() {
     let ch = Channel<String>::with_capacity(1);
     let a = spawn receive(ch);
     let b = spawn receive(ch);
     let c = spawn receive(ch);
-    await sleep(2);
+    sleep(2);
     let producer = spawn produce(ch);
-    let total = await a + await b + await c;
-    await producer;
+    let total = a.join() + b.join() + c.join();
+    producer.join();
     println(total);
 }
 "#,
@@ -150,24 +150,24 @@ fn assert_lir_logged(source: &str, expected: &str, functions: &[&str]) {
 
 #[test]
 fn async_lir_01_main_uses_poll_abi() {
-    assert_lir_logged("async fn main() { println(41 + 1); }", "42\n", &["main"]);
+    assert_lir_logged("fn main() { println(41 + 1); }", "42\n", &["main"]);
 }
 
 #[test]
 fn async_lir_02_leaf_stores_result_in_task_frame() {
     assert_lir_logged(
         r#"
-async fn answer(x: i64) -> i64 {
+fn answer(x: i64) -> i64 {
     println(x * 2);
     return x * 2;
 }
-async fn main() {
+fn main() {
     let task = spawn answer(21);
     let mut i = 0;
     while i < 10000 { i = i + 1; }
     // Awaiting makes the leaf's output deterministic: main's exit does not
     // wait for an unawaited task, and the spin alone races it on slow hosts.
-    await task;
+    task.join();
 }
 "#,
         "42\n",
@@ -179,7 +179,7 @@ async fn main() {
 fn async_lir_03_branch_and_loop_survive_preemption() {
     assert_lir_logged(
         r#"
-async fn sum(limit: i64) -> i64 {
+fn sum(limit: i64) -> i64 {
     let mut i = 0;
     let mut total = 0;
     while i < limit {
@@ -189,11 +189,11 @@ async fn sum(limit: i64) -> i64 {
     println(total);
     return total;
 }
-async fn main() {
+fn main() {
     let task = spawn sum(10);
     let mut i = 0;
     while i < 10000 { i = i + 1; }
-    await task;
+    task.join();
 }
 "#,
         "20\n",
@@ -205,18 +205,18 @@ async fn main() {
 fn async_lir_04_gc_local_is_frame_backed_across_preemption() {
     assert_lir_logged(
         r#"
-async fn keep() -> String {
+fn keep() -> String {
     let value = "still alive";
     let mut i = 0;
     while i < 100 { i = i + 1; }
     println(value);
     return value;
 }
-async fn main() {
+fn main() {
     let task = spawn keep();
     let mut i = 0;
     while i < 10000 { i = i + 1; }
-    await task;
+    task.join();
 }
 "#,
         "still alive\n",
@@ -228,9 +228,9 @@ async fn main() {
 fn async_lir_05_sleep_splits_and_resumes_main() {
     assert_lir_logged(
         r#"
-async fn main() {
+fn main() {
     println("before");
-    await sleep(1);
+    sleep(1);
     println("after");
 }
 "#,
@@ -243,9 +243,9 @@ async fn main() {
 fn async_lir_06_yield_splits_and_resumes_main() {
     assert_lir_logged(
         r#"
-async fn main() {
+fn main() {
     println(1);
-    await yield();
+    yield();
     println(2);
 }
 "#,
@@ -258,11 +258,11 @@ async fn main() {
 fn async_lir_07_multiple_builtin_await_states_keep_order() {
     assert_lir_logged(
         r#"
-async fn main() {
+fn main() {
     println(1);
-    await yield();
+    yield();
     println(2);
-    await sleep(1);
+    sleep(1);
     println(3);
 }
 "#,
@@ -275,10 +275,10 @@ async fn main() {
 fn async_lir_08_locals_survive_sleep_resume() {
     assert_lir_logged(
         r#"
-async fn main() {
+fn main() {
     let message = "kept";
     let number = 40;
-    await sleep(1);
+    sleep(1);
     println(message);
     println(number + 2);
 }
@@ -292,11 +292,11 @@ async fn main() {
 fn async_lir_09_loop_resume_reloads_frame_locals() {
     assert_lir_logged(
         r#"
-async fn main() {
+fn main() {
     let mut i = 0;
     while i < 3 {
         println(i);
-        await yield();
+        yield();
         i = i + 1;
     }
 }
@@ -310,16 +310,16 @@ async fn main() {
 fn async_lir_10_leaf_sleep_resumes_and_keeps_gc_param() {
     assert_lir_logged(
         r#"
-async fn worker(message: String) -> i64 {
-    await sleep(1);
+fn worker(message: String) -> i64 {
+    sleep(1);
     println(message);
     return 42;
 }
-async fn main() {
+fn main() {
     let task = spawn worker("leaf");
     // Waiting for the task, rather than sleeping for a fixed duration,
     // guarantees that its output is observed even on busy CI hosts.
-    await task;
+    task.join();
 }
 "#,
         "leaf\n",
@@ -330,11 +330,11 @@ async fn main() {
 #[test]
 fn async_lir_11_budget_one_does_not_resume_past_ssa_local() {
     let source = r#"
-async fn value() -> i64 {
+fn value() -> i64 {
     let x = 42;
     return x;
 }
-async fn main() { println(await value()); }
+fn main() { println(value()); }
 "#;
     // `main` still uses the mature Task-await path, but the log proves the
     // vulnerable `let x; return x` leaf is compiled from LIR.
@@ -344,7 +344,7 @@ async fn main() { println(await value()); }
         "budget regression fixture did not compile: {stderr}"
     );
     assert!(
-        stderr.contains("[lir] compiling async `value` from lowered IR"),
+        stderr.contains("[lir] compiling `value` from lowered IR"),
         "the vulnerable leaf did not use LIR: {stderr}"
     );
 
@@ -359,9 +359,9 @@ async fn main() { println(await value()); }
 fn async_lir_12_leaf_call_await_in_let_initialiser() {
     assert_lir_logged(
         r#"
-async fn twice(x: i64) -> i64 { return x * 2; }
-async fn main() {
-    let r = await twice(21);
+fn twice(x: i64) -> i64 { return x * 2; }
+fn main() {
+    let r = twice(21);
     println(r);
 }
 "#,
@@ -374,9 +374,9 @@ async fn main() {
 fn async_lir_13_void_leaf_call_await_is_a_statement() {
     assert_lir_logged(
         r#"
-async fn shout(message: String) { println(message); }
-async fn main() {
-    await shout("hi");
+fn shout(message: String) { println(message); }
+fn main() {
+    shout("hi");
     println("done");
 }
 "#,
@@ -389,12 +389,12 @@ async fn main() {
 fn async_lir_14_leaf_call_await_result_is_discarded() {
     assert_lir_logged(
         r#"
-async fn effect(x: i64) -> i64 {
+fn effect(x: i64) -> i64 {
     println(x);
     return x;
 }
-async fn main() {
-    await effect(7);
+fn main() {
+    effect(7);
     println("after");
 }
 "#,
@@ -407,9 +407,9 @@ async fn main() {
 fn async_lir_15_leaf_call_await_returns_a_gc_value() {
     assert_lir_logged(
         r#"
-async fn tag(message: String) -> String { return message; }
-async fn main() {
-    let s = await tag("gc");
+fn tag(message: String) -> String { return message; }
+fn main() {
+    let s = tag("gc");
     println(s);
 }
 "#,
@@ -422,10 +422,10 @@ async fn main() {
 fn async_lir_16_leaf_call_await_arguments_are_evaluated_first() {
     assert_lir_logged(
         r#"
-async fn add(a: i64, b: i64) -> i64 { return a + b; }
-async fn main() {
+fn add(a: i64, b: i64) -> i64 { return a + b; }
+fn main() {
     let x = 2;
-    let r = await add(x * 3, x + 4);
+    let r = add(x * 3, x + 4);
     println(r);
 }
 "#,
@@ -438,13 +438,13 @@ async fn main() {
 fn async_lir_17_sequential_leaf_call_awaits_keep_order() {
     assert_lir_logged(
         r#"
-async fn step(label: String, value: i64) -> i64 {
+fn step(label: String, value: i64) -> i64 {
     println(label);
     return value;
 }
-async fn main() {
-    let a = await step("first", 1);
-    let b = await step("second", 2);
+fn main() {
+    let a = step("first", 1);
+    let b = step("second", 2);
     println(a * 10 + b);
 }
 "#,
@@ -457,11 +457,11 @@ async fn main() {
 fn async_lir_18_leaf_call_await_assigns_an_existing_local() {
     assert_lir_logged(
         r#"
-async fn bump(x: i64) -> i64 { return x + 1; }
-async fn main() {
+fn bump(x: i64) -> i64 { return x + 1; }
+fn main() {
     let mut n = 0;
-    n = await bump(n);
-    n = await bump(n);
+    n = bump(n);
+    n = bump(n);
     println(n);
 }
 "#,
@@ -474,15 +474,15 @@ async fn main() {
 fn async_lir_19_leaf_call_await_inside_a_loop_accumulates() {
     assert_lir_logged(
         r#"
-async fn step(x: i64) -> i64 {
-    await sleep(1);
+fn step(x: i64) -> i64 {
+    sleep(1);
     return x + 1;
 }
-async fn main() {
+fn main() {
     let mut acc = 0;
     let mut i = 0;
     while i < 3 {
-        acc = await step(acc);
+        acc = step(acc);
         i = i + 1;
     }
     println(acc);
@@ -497,13 +497,13 @@ async fn main() {
 fn async_lir_20_leaf_call_await_inside_a_branch() {
     assert_lir_logged(
         r#"
-async fn pick(c: bool) -> i64 {
+fn pick(c: bool) -> i64 {
     if c { return 1; }
     return 2;
 }
-async fn main() {
+fn main() {
     let mut v = 0;
-    if 1 < 2 { v = await pick(true); } else { v = await pick(false); }
+    if 1 < 2 { v = pick(true); } else { v = pick(false); }
     println(v);
 }
 "#,
@@ -516,15 +516,15 @@ async fn main() {
 fn async_lir_21_leaf_call_await_after_a_real_suspension_reloads_locals() {
     assert_lir_logged(
         r#"
-async fn one() -> i64 {
-    await yield();
+fn one() -> i64 {
+    yield();
     return 1;
 }
-async fn main() {
+fn main() {
     let keep = "alive";
-    let a = await one();
-    await sleep(1);
-    let b = await one();
+    let a = one();
+    sleep(1);
+    let b = one();
     println(keep);
     println(a + b);
 }
@@ -538,13 +538,13 @@ async fn main() {
 fn async_lir_22_leaf_awaits_another_leaf() {
     assert_lir_logged(
         r#"
-async fn inner(x: i64) -> i64 { return x + 1; }
-async fn outer(x: i64) -> i64 {
-    let seen = await inner(x);
+fn inner(x: i64) -> i64 { return x + 1; }
+fn outer(x: i64) -> i64 {
+    let seen = inner(x);
     return seen * 10;
 }
-async fn main() {
-    let r = await outer(4);
+fn main() {
+    let r = outer(4);
     println(r);
 }
 "#,
@@ -556,14 +556,14 @@ async fn main() {
 #[test]
 fn async_lir_23_leaf_call_await_survives_budget_one() {
     let source = r#"
-async fn step(x: i64) -> i64 {
-    await sleep(1);
+fn step(x: i64) -> i64 {
+    sleep(1);
     return x * 3;
 }
-async fn main() {
+fn main() {
     let keep = "kept";
-    let a = await step(2);
-    let b = await step(a);
+    let a = step(2);
+    let b = step(a);
     println(keep);
     println(b);
 }
@@ -577,16 +577,16 @@ async fn main() {
 #[test]
 fn async_lir_24_leaf_call_await_in_a_loop_carries_its_result() {
     let source = r#"
-async fn work(label: String, value: i64) -> i64 {
-    await sleep(1);
+fn work(label: String, value: i64) -> i64 {
+    sleep(1);
     println(label);
     return value * 2;
 }
-async fn main() {
+fn main() {
     let mut total = 0;
     let mut i = 1;
     while i <= 3 {
-        total = await work("step", i);
+        total = work("step", i);
         i = i + 1;
     }
     println(total);
@@ -603,8 +603,8 @@ fn async_lir_25_nested_leaf_call_await_is_split_out_of_its_statement() {
     // the await out ahead of the rest of the statement so no Cranelift value
     // computed before the park has to survive the poll return.
     let source = r#"
-async fn twice(x: i64) -> i64 { return x * 2; }
-async fn main() { println(await twice(21)); }
+fn twice(x: i64) -> i64 { return x * 2; }
+fn main() { println(twice(21)); }
 "#;
     assert_lir_logged(source, "42\n", &["twice", "main"]);
 }
@@ -624,7 +624,7 @@ fn async_lir_26_await_example_is_fully_lir() {
     // subset is a hard `E0800` — so what is left to check is that task bodies
     // went through the task-entry path and `main` through the plain one.
     assert!(
-        stderr.contains("[lir] compiling async `double` from lowered IR")
+        stderr.contains("[lir] compiling `double` from lowered IR")
             && stderr.contains("[lir] compiling `main` from lowered IR"),
         "tests/regressions/lir_async_await.wi must be entirely LIR-compiled: {stderr}"
     );
@@ -653,16 +653,16 @@ fn async_lir_27_else_arm_await_result_survives_the_join() {
     // temp under its own span — was lost across the park.
     assert_under_budget_one(
         r#"
-async fn delayed(x: i64) -> i64 {
-    await sleep(1);
+fn delayed(x: i64) -> i64 {
+    sleep(1);
     return x + 1;
 }
-async fn branch(flag: bool) -> i64 {
+fn branch(flag: bool) -> i64 {
     let mut value = 0;
-    if flag { value = 42; } else { value = await delayed(0); }
+    if flag { value = 42; } else { value = delayed(0); }
     return value;
 }
-async fn main() { println(await branch(false)); }
+fn main() { println(branch(false)); }
 "#,
         "1\n",
     );
@@ -672,16 +672,16 @@ async fn main() { println(await branch(false)); }
 fn async_lir_28_then_arm_await_result_survives_the_join() {
     assert_under_budget_one(
         r#"
-async fn delayed(x: i64) -> i64 {
-    await sleep(1);
+fn delayed(x: i64) -> i64 {
+    sleep(1);
     return x + 1;
 }
-async fn branch(flag: bool) -> i64 {
+fn branch(flag: bool) -> i64 {
     let mut value = 0;
-    if flag { value = await delayed(6); } else { value = 42; }
+    if flag { value = delayed(6); } else { value = 42; }
     return value;
 }
-async fn main() { println(await branch(true)); }
+fn main() { println(branch(true)); }
 "#,
         "7\n",
     );
@@ -695,12 +695,12 @@ fn async_lir_29_branch_local_survives_the_join() {
     assert_under_budget_one(
         r#"
 fn plain(x: i64) -> i64 { return x + 1; }
-async fn branch(flag: bool) -> i64 {
+fn branch(flag: bool) -> i64 {
     let mut value = 0;
     if flag { value = 42; } else { value = plain(8); }
     return value;
 }
-async fn main() { println(await branch(false)); }
+fn main() { println(branch(false)); }
 "#,
         "9\n",
     );
@@ -717,7 +717,7 @@ fn async_lir_30_loop_back_edge_still_preempts() {
     // lines. `s4_while_back_edge_asks_for_a_safepoint` in `lir_gen` is what
     // pins the safepoint to the back edge itself.
     let source = r#"
-async fn spin(label: String, rounds: i64) -> i64 {
+fn spin(label: String, rounds: i64) -> i64 {
     let mut i = 0;
     let mut total = 0;
     while i < rounds {
@@ -727,11 +727,11 @@ async fn spin(label: String, rounds: i64) -> i64 {
     println(label);
     return total;
 }
-async fn main() {
+fn main() {
     let a = spawn spin("a", 200);
     let b = spawn spin("b", 200);
-    let first = await a;
-    let second = await b;
+    let first = a.join();
+    let second = b.join();
     println(first + second);
 }
 "#;
@@ -751,16 +751,16 @@ async fn main() {
 fn async_lir_31_loop_carried_locals_survive_the_back_edge() {
     assert_under_budget_one(
         r#"
-async fn work(x: i64) -> i64 {
-    await sleep(1);
+fn work(x: i64) -> i64 {
+    sleep(1);
     return x + 2;
 }
-async fn main() {
+fn main() {
     let tag = "loop";
     let mut total = 0;
     let mut i = 0;
     while i < 3 {
-        total = await work(total);
+        total = work(total);
         i = i + 1;
     }
     println(tag);
@@ -775,23 +775,23 @@ async fn main() {
 fn async_lir_32_nested_branch_joins_keep_their_locals() {
     assert_under_budget_one(
         r#"
-async fn step(x: i64) -> i64 {
-    await yield();
+fn step(x: i64) -> i64 {
+    yield();
     return x * 2;
 }
-async fn classify(n: i64) -> i64 {
+fn classify(n: i64) -> i64 {
     let mut out = 0;
     if n > 10 {
-        if n > 100 { out = await step(n); } else { out = await step(n + 1); }
+        if n > 100 { out = step(n); } else { out = step(n + 1); }
     } else {
-        out = await step(n + 2);
+        out = step(n + 2);
     }
     return out;
 }
-async fn main() {
-    println(await classify(1));
-    println(await classify(11));
-    println(await classify(111));
+fn main() {
+    println(classify(1));
+    println(classify(11));
+    println(classify(111));
 }
 "#,
         "6\n24\n222\n",
@@ -828,10 +828,10 @@ fn async_lir_33_binary_operand_await_reads_its_variable_again() {
     // `coop_anf` refuses to hoist a bare `Var` into a temp.
     assert_lir_logged(
         r#"
-async fn twice(n: i64) -> i64 { return n * 2; }
-async fn main() {
+fn twice(n: i64) -> i64 { return n * 2; }
+fn main() {
     let n = 5;
-    let r = n + await twice(n);
+    let r = n + twice(n);
     println(r);
 }
 "#,
@@ -844,8 +844,8 @@ async fn main() {
 fn async_lir_34_literal_operand_before_the_await_is_rematerialized() {
     assert_lir_logged(
         r#"
-async fn twice(n: i64) -> i64 { return n * 2; }
-async fn main() { println(100 + await twice(21)); }
+fn twice(n: i64) -> i64 { return n * 2; }
+fn main() { println(100 + twice(21)); }
 "#,
         "142\n",
         &["main"],
@@ -860,9 +860,9 @@ fn async_lir_35_gc_managed_hoisted_result_stays_rooted() {
     // root stack is empty.
     assert_lir_logged(
         r#"
-async fn tag(s: String) -> String { return "[" + s + "]"; }
-async fn main() {
-    let s = await tag("hi") + "!";
+fn tag(s: String) -> String { return "[" + s + "]"; }
+fn main() {
+    let s = tag("hi") + "!";
     println(s);
 }
 "#,
@@ -875,10 +875,10 @@ async fn main() {
 fn async_lir_36_assignment_statement_splits_its_await() {
     assert_lir_logged(
         r#"
-async fn twice(n: i64) -> i64 { return n * 2; }
-async fn main() {
+fn twice(n: i64) -> i64 { return n * 2; }
+fn main() {
     let mut acc = 0;
-    acc = acc + await twice(4);
+    acc = acc + twice(4);
     println(acc);
 }
 "#,
@@ -892,8 +892,8 @@ fn async_lir_37_await_as_one_of_several_call_arguments() {
     assert_lir_logged(
         r#"
 fn add(a: i64, b: i64) -> i64 { return a + b; }
-async fn seven() -> i64 { return 7; }
-async fn main() { println(add(1, await seven())); }
+fn seven() -> i64 { return 7; }
+fn main() { println(add(1, seven())); }
 "#,
         "8\n",
         &["main"],
@@ -905,10 +905,10 @@ fn async_lir_38_await_in_index_position() {
     assert_lir_logged(
         r#"
 import std::collections::Array;
-async fn pick(n: i64) -> i64 { return n; }
-async fn main() {
+fn pick(n: i64) -> i64 { return n; }
+fn main() {
     let xs: Array<i64> = [10, 20, 30];
-    println(xs[await pick(2)]);
+    println(xs[pick(2)]);
 }
 "#,
         "30\n",
@@ -921,9 +921,9 @@ fn async_lir_39_await_in_an_array_literal_element() {
     assert_lir_logged(
         r#"
 import std::collections::Array;
-async fn seven() -> i64 { return 7; }
-async fn main() {
-    let xs: Array<i64> = [1, await seven()];
+fn seven() -> i64 { return 7; }
+fn main() {
+    let xs: Array<i64> = [1, seven()];
     println(xs[1]);
 }
 "#,
@@ -936,8 +936,8 @@ async fn main() {
 fn async_lir_40_awaited_value_is_the_method_receiver() {
     assert_lir_logged(
         r#"
-async fn seven() -> i64 { return 7; }
-async fn main() { println("v=" + (await seven()).to_string()); }
+fn seven() -> i64 { return 7; }
+fn main() { println("v=" + (seven()).to_string()); }
 "#,
         "v=7\n",
         &["main"],
@@ -948,9 +948,9 @@ async fn main() { println("v=" + (await seven()).to_string()); }
 fn async_lir_41_return_operand_await_is_split() {
     assert_lir_logged(
         r#"
-async fn twice(n: i64) -> i64 { return n * 2; }
-async fn calc(v: i64) -> i64 { return await twice(v) + 1; }
-async fn main() { println(await calc(4)); }
+fn twice(n: i64) -> i64 { return n * 2; }
+fn calc(v: i64) -> i64 { return twice(v) + 1; }
+fn main() { println(calc(4)); }
 "#,
         "9\n",
         &["calc", "main"],
@@ -963,9 +963,9 @@ fn async_lir_42_gc_managed_return_operand_await_is_split() {
     // split must NOT emit its own pop here.
     assert_lir_logged(
         r#"
-async fn tag(s: String) -> String { return "[" + s + "]"; }
-async fn wrap(s: String) -> String { return await tag(s) + "!"; }
-async fn main() { println(await wrap("x")); }
+fn tag(s: String) -> String { return "[" + s + "]"; }
+fn wrap(s: String) -> String { return tag(s) + "!"; }
+fn main() { println(wrap("x")); }
 "#,
         "[x]!\n",
         &["wrap", "main"],
@@ -976,9 +976,9 @@ async fn main() { println(await wrap("x")); }
 fn async_lir_43_branch_condition_is_a_root_await() {
     assert_lir_logged(
         r#"
-async fn flag() -> bool { return true; }
-async fn main() {
-    if await flag() { println(1); } else { println(0); }
+fn flag() -> bool { return true; }
+fn main() {
+    if flag() { println(1); } else { println(0); }
 }
 "#,
         "1\n",
@@ -990,10 +990,10 @@ async fn main() {
 fn async_lir_44_branch_condition_contains_an_await() {
     assert_lir_logged(
         r#"
-async fn seven() -> i64 { return 7; }
-async fn main() {
+fn seven() -> i64 { return 7; }
+fn main() {
     let mut v = 0;
-    if await seven() > 3 { v = 1; }
+    if seven() > 3 { v = 1; }
     println(v);
 }
 "#,
@@ -1008,10 +1008,10 @@ fn async_lir_45_loop_header_await_parks_every_iteration() {
     // so the split has to be re-emitted per iteration rather than hoisted out.
     assert_lir_logged(
         r#"
-async fn more(n: i64) -> bool { return n < 3; }
-async fn main() {
+fn more(n: i64) -> bool { return n < 3; }
+fn main() {
     let mut i = 0;
-    while await more(i) {
+    while more(i) {
         println(i);
         i = i + 1;
     }
@@ -1027,12 +1027,12 @@ async fn main() {
 fn async_lir_46_loop_body_accumulates_through_a_split_await() {
     assert_lir_logged(
         r#"
-async fn twice(n: i64) -> i64 { return n * 2; }
-async fn main() {
+fn twice(n: i64) -> i64 { return n * 2; }
+fn main() {
     let mut acc = 0;
     let mut i = 0;
     while i < 4 {
-        acc = acc + await twice(i);
+        acc = acc + twice(i);
         i = i + 1;
     }
     println(acc);
@@ -1047,9 +1047,9 @@ async fn main() {
 fn async_lir_47_two_awaits_in_one_statement_use_lir() {
     assert_lir_logged(
         r#"
-async fn one() -> i64 { return 1; }
-async fn two() -> i64 { return 2; }
-async fn main() { println(await one() + await two()); }
+fn one() -> i64 { return 1; }
+fn two() -> i64 { return 2; }
+fn main() { println(one() + two()); }
 "#,
         "3\n",
         &["one", "two", "main"],
@@ -1060,9 +1060,9 @@ async fn main() { println(await one() + await two()); }
 fn async_lir_48_short_circuit_await_uses_lir() {
     assert_lir_logged(
         r#"
-async fn flag() -> bool { return false; }
-async fn main() {
-    let b = false && await flag();
+fn flag() -> bool { return false; }
+fn main() {
+    let b = false && flag();
     println(b);
 }
 "#,
@@ -1075,10 +1075,10 @@ async fn main() {
 fn async_lir_49_ternary_await_uses_lir() {
     assert_lir_logged(
         r#"
-async fn seven() -> i64 { return 7; }
-async fn main() {
+fn seven() -> i64 { return 7; }
+fn main() {
     let f = true;
-    let v = f ? await seven() : 0;
+    let v = f ? seven() : 0;
     println(v);
 }
 "#,
@@ -1091,9 +1091,9 @@ async fn main() {
 fn async_lir_50_match_scrutinee_await_uses_lir() {
     assert_lir_logged(
         r#"
-async fn seven() -> i64 { return 7; }
-async fn main() {
-    let v = match await seven() { 7 => 1, _ => 0 };
+fn seven() -> i64 { return 7; }
+fn main() {
+    let v = match seven() { 7 => 1, _ => 0 };
     println(v);
 }
 "#,
@@ -1109,8 +1109,8 @@ fn async_lir_51_unrepeatable_operand_before_the_await_uses_lir() {
     assert_lir_logged(
         r#"
 fn count() -> i64 { println("side"); return 1; }
-async fn seven() -> i64 { return 7; }
-async fn main() { println(count() + await seven()); }
+fn seven() -> i64 { return 7; }
+fn main() { println(count() + seven()); }
 "#,
         "side\n8\n",
         &["seven", "main"],
@@ -1123,10 +1123,10 @@ fn async_lir_52_split_result_survives_a_later_suspension() {
     // the liveness pass has to have given it a frame slot.
     assert_value_position_is_stable(
         r#"
-async fn bump(x: i64) -> i64 { return x + 1; }
-async fn main() {
-    let a = await bump(1) + 1;
-    let b = await bump(a);
+fn bump(x: i64) -> i64 { return x + 1; }
+fn main() {
+    let a = bump(1) + 1;
+    let b = bump(a);
     println(a + b);
 }
 "#,
@@ -1138,20 +1138,20 @@ async fn main() {
 fn async_lir_53_value_position_mix_is_stable_under_every_switch() {
     assert_value_position_is_stable(
         r#"
-async fn twice(n: i64) -> i64 { return n * 2; }
-async fn tag(s: String) -> String { return "[" + s + "]"; }
-async fn main() {
+fn twice(n: i64) -> i64 { return n * 2; }
+fn tag(s: String) -> String { return "[" + s + "]"; }
+fn main() {
     let n = 5;
-    println(n + await twice(n));
-    println(await tag("a") + "!");
+    println(n + twice(n));
+    println(tag("a") + "!");
     let mut i = 0;
     let mut acc = 0;
     while i < 3 {
-        acc = acc + await twice(i);
+        acc = acc + twice(i);
         i = i + 1;
     }
     println(acc);
-    if await twice(2) > 3 { println("yes"); }
+    if twice(2) > 3 { println("yes"); }
 }
 "#,
         "15\n[a]!\n6\nyes\n",
@@ -1164,11 +1164,11 @@ fn async_lir_54_gc_stress_keeps_the_split_string_alive() {
     // between the resume and the concatenation that consumes it.
     assert_value_position_is_stable(
         r#"
-async fn tag(s: String) -> String { return "[" + s + "]"; }
-async fn main() {
+fn tag(s: String) -> String { return "[" + s + "]"; }
+fn main() {
     let mut i = 0;
     while i < 20 {
-        let s = await tag("x") + "!";
+        let s = tag("x") + "!";
         if i == 19 { println(s); }
         i = i + 1;
     }
@@ -1185,22 +1185,22 @@ fn pick(ch: Channel<String>) -> Channel<String> {
     println("operand");
     return ch;
 }
-async fn produce(ch: Channel<String>) {
-    await sleep(10);
+fn produce(ch: Channel<String>) {
+    sleep(10);
     ch.send("payload");
 }
-async fn tag(value: String) -> String {
-    await yield();
+fn tag(value: String) -> String {
+    yield();
     return value + "!";
 }
-async fn main() {
+fn main() {
     let ch = Channel<String>::new();
     let producer = spawn produce(ch);
     select {
-        let value = pick(ch).recv() => { println(await tag(value)); }
+        let value = pick(ch).recv() => { println(tag(value)); }
         sleep(5000) => { println("late"); }
     }
-    await producer;
+    producer.join();
 }
 "#;
     let configs: [&[(&str, &str)]; 3] = [
@@ -1219,7 +1219,7 @@ async fn main() {
 #[test]
 fn async_lir_56_select_randomizes_ready_cases_on_lir() {
     let source = r#"
-async fn main() {
+fn main() {
     let a = Channel<i64>::new();
     let b = Channel<i64>::new();
     a.send(1);
@@ -1244,14 +1244,14 @@ async fn main() {
 #[test]
 fn async_lir_57_defer_registration_and_flush_are_lir_owned() {
     let source = r#"
-async fn worker() -> i64 {
+fn worker() -> i64 {
     let mut x = 1;
     defer println(x);
     x = 9;
-    await sleep(1);
+    sleep(1);
     return x;
 }
-async fn main() { println(await worker()); }
+fn main() { println(worker()); }
 "#;
     assert_lir_logged(source, "1\n9\n", &["worker", "main"]);
 }
@@ -1261,19 +1261,19 @@ fn async_lir_58_defer_cancel_entry_survives_gc_stress() {
     // Wait for defer registration and cancellation completion explicitly;
     // timer margins can cancel before the worker starts on a loaded runner.
     let source = r#"
-async fn worker(entered: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn worker(entered: Channel<i64>, hold: Channel<i64>) -> i64 {
     let value = "a" + "b";
     defer println(value + "!");
     entered.send(1);
     return hold.recv();
 }
-async fn main() {
+fn main() {
     let entered = Channel<i64>::new();
     let hold = Channel<i64>::new();
     let task = spawn worker(entered, hold);
     entered.recv();
     task.cancel();
-    match await task.result() {
+    match task.join_result() {
         Ok(value) => println("unexpected completion"),
         Err(cancelled) => println("done"),
     }
@@ -1285,7 +1285,7 @@ async fn main() {
     let (compiled, stderr) = compile_with_compiler_env(source, &[("WILLOW_LIR_LOG", "1")]);
     assert!(compiled, "logged defer compile failed: {stderr}");
     assert!(
-        stderr.contains("[lir] compiling async `worker` from lowered IR"),
+        stderr.contains("[lir] compiling `worker` from lowered IR"),
         "deferred worker did not use LIR: {stderr}"
     );
 }
@@ -1300,7 +1300,7 @@ class Dog implements Greeter {
     pub name: String;
     pub fn greet(self) -> String { return "hello " + self.name; }
 }
-async fn main() {
+fn main() {
     let ch = Channel<Greeter>::with_capacity(1);
     ch.send(new Dog("Rex"));
     let greeter = ch.recv();
@@ -1314,7 +1314,7 @@ async fn main() {
 fn async_lir_60_try_propagation_flushes_registered_defers() {
     let source = r#"
 fn bad() -> Result<i64, String> { return Err("bad"); }
-async fn worker() -> Result<i64, String> {
+fn worker() -> Result<i64, String> {
     defer println(9);
     if true {
         defer println(1);
@@ -1323,8 +1323,8 @@ async fn worker() -> Result<i64, String> {
     }
     return Ok(0);
 }
-async fn main() {
-    let result = await worker();
+fn main() {
+    let result = worker();
     match result {
         Ok(value) => println(value),
         Err(error) => println(error),
@@ -1337,13 +1337,13 @@ async fn main() {
 #[test]
 fn async_lir_61_multiple_value_suspensions_preserve_order() {
     let source = r#"
-async fn mark(value: i64) -> i64 {
+fn mark(value: i64) -> i64 {
     println(value);
-    await yield();
+    yield();
     return value;
 }
-async fn main() {
-    let total = (await mark(1)) + (await mark(2));
+fn main() {
+    let total = (mark(1)) + (mark(2));
     println(total);
 }
 "#;
@@ -1358,11 +1358,11 @@ fn async_lir_62_task_cancellation_methods_use_lir() {
     // The worker parks on a channel nobody sends to, so it can never reach
     // `Completed` first and turn the second probe into a scheduling race.
     let source = r#"
-async fn worker(ch: Channel<i64>) -> i64 {
+fn worker(ch: Channel<i64>) -> i64 {
     let value = ch.recv();
     return value;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let task = spawn worker(ch);
     println(task.is_cancelled());
@@ -1382,18 +1382,18 @@ fn async_lir_63_task_result_reports_cancellation_as_a_value() {
     // `stopped` parks on a channel nobody sends to, so whether it reaches
     // `Cancelled` cannot depend on when the scheduler first polled it.
     let source = r#"
-async fn worker(n: i64) -> i64 { return n * 2; }
-async fn blocked(ch: Channel<i64>) -> i64 { return ch.recv(); }
-async fn main() {
+fn worker(n: i64) -> i64 { return n * 2; }
+fn blocked(ch: Channel<i64>) -> i64 { return ch.recv(); }
+fn main() {
     let done = spawn worker(21);
-    match await done.result() {
+    match done.join_result() {
         Ok(value) => println(value),
         Err(cancelled) => println("cancelled"),
     }
     let ch = Channel<i64>::new();
     let stopped = spawn blocked(ch);
     stopped.cancel();
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(value) => println(value),
         Err(cancelled) => println("cancelled"),
     }
@@ -1407,12 +1407,12 @@ fn async_lir_64_task_result_survives_a_suspension_and_gc_stress() {
     // The handle must be frame-backed across the park, and the adapter must not
     // make the collector see a second object where there is only one frame.
     let source = r#"
-async fn worker(label: String) -> String { await sleep(1); return label + "!"; }
-async fn main() {
+fn worker(label: String) -> String { sleep(1); return label + "!"; }
+fn main() {
     let task = spawn worker("kept");
-    await sleep(2);
+    sleep(2);
     gc_collect();
-    match await task.result() {
+    match task.join_result() {
         Ok(value) => println(value),
         Err(cancelled) => println("cancelled"),
     }
@@ -1441,11 +1441,11 @@ fn async_lir_65_select_join_over_task_result_binds_the_wrapped_type() {
     // wrapper's representation, and for a scalar `T` the collector would then
     // trace the integer as a pointer.
     let source = r#"
-async fn worker(n: i64, ms: i64) -> i64 { await sleep(ms); return n * 2; }
-async fn main() {
+fn worker(n: i64, ms: i64) -> i64 { sleep(ms); return n * 2; }
+fn main() {
     let good = spawn worker(21, 1);
     select {
-        let r = await good.result() => {
+        let r = good.join_result() => {
             match r {
                 Ok(value) => { gc_collect(); println(value); }
                 Err(cancelled) => println("cancelled"),
@@ -1458,7 +1458,7 @@ async fn main() {
     let stopped = spawn worker(3, 60000);
     stopped.cancel();
     select {
-        let r = await stopped.result() => {
+        let r = stopped.join_result() => {
             match r {
                 Ok(value) => println(value),
                 Err(cancelled) => println("cancelled"),
@@ -1487,10 +1487,10 @@ fn async_lir_66_task_result_payload_is_not_traced_as_a_pointer() {
     // Regression: a scalar payload wrapped by `await t.result()` must not reach
     // the collector as a GC reference.
     let source = r#"
-async fn worker(n: i64) -> i64 { await sleep(1); return n * 2; }
-async fn main() {
+fn worker(n: i64) -> i64 { sleep(1); return n * 2; }
+fn main() {
     let task = spawn worker(21);
-    match await task.result() {
+    match task.join_result() {
         Ok(value) => { gc_collect(); println(value); }
         Err(cancelled) => println("cancelled"),
     }
@@ -1517,19 +1517,19 @@ fn async_lir_67_a_parked_select_probe_does_not_consume_a_rotation() {
     // BOTH cases ready, so its picks are decided purely by the rotation counter
     // and expose any extra call the parked probe made.
     let source = r#"
-async fn late(ch: Channel<i64>) -> i64 {
-    await sleep(5);
+fn late(ch: Channel<i64>) -> i64 {
+    sleep(5);
     ch.send(7);
     return 0;
 }
 
-async fn main() {
+fn main() {
     let slow = Channel<i64>::new();
     let waiter = spawn late(slow);
     select {
         let v = slow.recv() => { println("woke " + v.to_string()); }
     }
-    await waiter;
+    waiter.join();
 
     let a = Channel<i64>::with_capacity(16);
     let b = Channel<i64>::with_capacity(16);
@@ -1614,22 +1614,22 @@ fn assert_recovery(source: &str, expected: &str, functions: &[&str]) {
 fn async_lir_68_recovery_keeps_a_scalar_read_only_on_the_recovered_path() {
     assert_recovery(
         r#"
-async fn run(fail: bool) -> i64 {
+fn run(fail: bool) -> i64 {
     let mut count = 7;
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
             None => println("d: clean")
         }
-        await sleep(1);
+        sleep(1);
         if fail { panic("stop"); }
         count = 100;
     }
     return count;
 }
-async fn main() {
-    println(await run(false));
-    println(await run(true));
+fn main() {
+    println(run(false));
+    println(run(true));
 }
 "#,
         "d: clean\n100\nd: stop\n7\n",
@@ -1643,22 +1643,22 @@ fn async_lir_69_recovery_keeps_a_string_read_only_on_the_recovered_path() {
     // prints as empty rather than as the value bound before the scope.
     assert_recovery(
         r#"
-async fn run(fail: bool) -> String {
+fn run(fail: bool) -> String {
     let mut label = "kept";
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
             None => println("d: clean")
         }
-        await sleep(1);
+        sleep(1);
         if fail { panic("stop"); }
         label = "replaced";
     }
     return label;
 }
-async fn main() {
-    println(await run(false));
-    println(await run(true));
+fn main() {
+    println(run(false));
+    println(run(true));
 }
 "#,
         "d: clean\nreplaced\nd: stop\nkept\n",
@@ -1671,14 +1671,14 @@ fn async_lir_70_recovery_keeps_an_array_read_only_on_the_recovered_path() {
     assert_recovery(
         r#"
 import std::collections::Array;
-async fn run(fail: bool) -> i64 {
+fn run(fail: bool) -> i64 {
     let mut values: Array<i64> = [2, 3, 4];
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
             None => println("d: clean")
         }
-        await sleep(1);
+        sleep(1);
         if fail { panic("stop"); }
         values = [20];
     }
@@ -1690,9 +1690,9 @@ async fn run(fail: bool) -> i64 {
     }
     return sum;
 }
-async fn main() {
-    println(await run(false));
-    println(await run(true));
+fn main() {
+    println(run(false));
+    println(run(true));
 }
 "#,
         "d: clean\n20\nd: stop\n9\n",
@@ -1705,22 +1705,22 @@ fn async_lir_71_recovery_keeps_an_object_read_only_on_the_recovered_path() {
     assert_recovery(
         r#"
 class Account { pub owner: String; pub balance: i64; }
-async fn run(fail: bool) -> String {
+fn run(fail: bool) -> String {
     let mut account = new Account("Alice", 10);
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
             None => println("d: clean")
         }
-        await sleep(1);
+        sleep(1);
         if fail { panic("stop"); }
         account = new Account("Bob", 20);
     }
     return account.owner + ":" + account.balance.to_string();
 }
-async fn main() {
-    println(await run(false));
-    println(await run(true));
+fn main() {
+    println(run(false));
+    println(run(true));
 }
 "#,
         "d: clean\nBob:20\nd: stop\nAlice:10\n",
@@ -1734,7 +1734,7 @@ fn async_lir_72_recovery_before_the_first_suspension_still_completes_the_task() 
     // the FIRST poll rather than after a re-entry.
     assert_recovery(
         r#"
-async fn main() {
+fn main() {
     if true {
         defer match recover() {
             Some(info) => println(info.message),
@@ -1754,20 +1754,20 @@ async fn main() {
 fn async_lir_73_recovery_after_a_resume_keeps_the_task_running() {
     assert_recovery(
         r#"
-async fn main() {
+fn main() {
     let mut stage = 0;
     if true {
         defer match recover() {
             Some(info) => println(info.message),
             None => println("none")
         }
-        await sleep(1);
+        sleep(1);
         stage = 1;
-        await sleep(1);
+        sleep(1);
         panic("late");
     }
     println(stage);
-    await sleep(1);
+    sleep(1);
     println("still running");
 }
 "#,
@@ -1780,21 +1780,21 @@ async fn main() {
 fn async_lir_74_a_value_written_after_the_recovery_is_the_one_returned() {
     assert_recovery(
         r#"
-async fn run() -> i64 {
+fn run() -> i64 {
     let mut v = 1;
     if true {
         defer match recover() {
             Some(_) => println("caught"),
             None => println("none")
         }
-        await sleep(1);
+        sleep(1);
         panic("stop");
     }
     v = v + 41;
-    await sleep(1);
+    sleep(1);
     return v;
 }
-async fn main() { println(await run()); }
+fn main() { println(run()); }
 "#,
         "caught\n42\n",
         &["run", "main"],
@@ -1805,14 +1805,14 @@ async fn main() { println(await run()); }
 fn async_lir_75_a_plain_defer_in_the_recovering_scope_still_runs() {
     assert_recovery(
         r#"
-async fn main() {
+fn main() {
     if true {
         defer println("cleanup");
         defer match recover() {
             Some(info) => println(info.message),
             None => println("none")
         }
-        await sleep(1);
+        sleep(1);
         panic("stop");
     }
     println("after");
@@ -1827,7 +1827,7 @@ async fn main() {
 fn async_lir_76_defers_in_one_scope_run_in_reverse_registration_order() {
     assert_recovery(
         r#"
-async fn main() {
+fn main() {
     if true {
         defer println("first");
         defer println("second");
@@ -1835,7 +1835,7 @@ async fn main() {
             Some(info) => println(info.message),
             None => println("none")
         }
-        await sleep(1);
+        sleep(1);
         panic("stop");
     }
     println("after");
@@ -1850,7 +1850,7 @@ async fn main() {
 fn async_lir_77_an_inner_recovery_scope_keeps_the_panic_from_the_outer_one() {
     assert_recovery(
         r#"
-async fn run(step: i64) -> i64 {
+fn run(step: i64) -> i64 {
     let mut trail = 0;
     if true {
         defer match recover() {
@@ -1862,20 +1862,20 @@ async fn run(step: i64) -> i64 {
                 Some(info) => println("inner: " + info.message),
                 None => println("inner: clean")
             }
-            await sleep(1);
+            sleep(1);
             if step == 1 { panic("inner"); }
             trail = trail + 1;
         }
-        await yield();
+        yield();
         if step == 2 { panic("outer"); }
         trail = trail + 10;
     }
     return trail;
 }
-async fn main() {
-    println(await run(0));
-    println(await run(1));
-    println(await run(2));
+fn main() {
+    println(run(0));
+    println(run(1));
+    println(run(2));
 }
 "#,
         "inner: clean\nouter: clean\n11\ninner: inner\nouter: clean\n10\n\
@@ -1888,7 +1888,7 @@ async fn main() {
 fn async_lir_78_a_panic_passes_a_non_recovering_scope_to_the_recovering_one() {
     assert_recovery(
         r#"
-async fn run() -> i64 {
+fn run() -> i64 {
     let mut seen = 5;
     if true {
         defer match recover() {
@@ -1897,14 +1897,14 @@ async fn run() -> i64 {
         }
         if true {
             defer println("inner cleanup");
-            await sleep(1);
+            sleep(1);
             panic("through");
         }
         seen = 99;
     }
     return seen;
 }
-async fn main() { println(await run()); }
+fn main() { println(run()); }
 "#,
         "inner cleanup\nouter: through\n5\n",
         &["run", "main"],
@@ -1915,7 +1915,7 @@ async fn main() { println(await run()); }
 fn async_lir_79_a_recovery_scope_in_a_loop_keeps_iterating() {
     assert_recovery(
         r#"
-async fn run(n: i64) -> i64 {
+fn run(n: i64) -> i64 {
     let mut done = 0;
     let mut i = 0;
     while i < n {
@@ -1924,7 +1924,7 @@ async fn run(n: i64) -> i64 {
                 Some(info) => println("loop: " + info.message),
                 None => println("loop: ok")
             }
-            await sleep(1);
+            sleep(1);
             if i == 1 { panic("iteration " + i.to_string()); }
             done = done + 1;
         }
@@ -1932,7 +1932,7 @@ async fn run(n: i64) -> i64 {
     }
     return done;
 }
-async fn main() { println(await run(3)); }
+fn main() { println(run(3)); }
 "#,
         "loop: ok\nloop: iteration 1\nloop: ok\n2\n",
         &["run", "main"],
@@ -1945,7 +1945,7 @@ fn async_lir_80_a_recovery_scope_in_a_for_loop_keeps_its_induction_variable() {
     // span to key a frame slot on - only a `LirLocalId`.
     assert_recovery(
         r#"
-async fn run() -> i64 {
+fn run() -> i64 {
     let mut sum = 0;
     for i in 0..4 {
         if true {
@@ -1953,14 +1953,14 @@ async fn run() -> i64 {
                 Some(_) => println("skip " + i.to_string()),
                 None => println("take " + i.to_string())
             }
-            await sleep(1);
+            sleep(1);
             if i == 2 { panic("bad"); }
             sum = sum + i;
         }
     }
     return sum;
 }
-async fn main() { println(await run()); }
+fn main() { println(run()); }
 "#,
         "take 0\ntake 1\nskip 2\ntake 3\n4\n",
         &["run", "main"],
@@ -1971,12 +1971,12 @@ async fn main() { println(await run()); }
 fn async_lir_81_recovery_reached_from_a_channel_resume_state() {
     assert_recovery(
         r#"
-async fn feed(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn feed(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(5);
     return 0;
 }
-async fn run(fail: bool) -> i64 {
+fn run(fail: bool) -> i64 {
     let mut seen = -1;
     let ch = Channel<i64>::new();
     let producer = spawn feed(ch);
@@ -1989,12 +1989,12 @@ async fn run(fail: bool) -> i64 {
         if fail { panic("dropped " + got.to_string()); }
         seen = got;
     }
-    await producer;
+    producer.join();
     return seen;
 }
-async fn main() {
-    println(await run(false));
-    println(await run(true));
+fn main() {
+    println(run(false));
+    println(run(true));
 }
 "#,
         "d: clean\n5\nd: dropped 5\n-1\n",
@@ -2006,12 +2006,12 @@ async fn main() {
 fn async_lir_82_recovery_reached_from_a_select_resume_state() {
     assert_recovery(
         r#"
-async fn feed(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn feed(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(9);
     return 0;
 }
-async fn run(fail: bool) -> i64 {
+fn run(fail: bool) -> i64 {
     let mut seen = -1;
     let ch = Channel<i64>::new();
     let producer = spawn feed(ch);
@@ -2027,12 +2027,12 @@ async fn run(fail: bool) -> i64 {
             }
         }
     }
-    await producer;
+    producer.join();
     return seen;
 }
-async fn main() {
-    println(await run(false));
-    println(await run(true));
+fn main() {
+    println(run(false));
+    println(run(true));
 }
 "#,
         "d: clean\n9\nd: dropped 9\n-1\n",
@@ -2044,23 +2044,23 @@ async fn main() {
 fn async_lir_83_recovery_after_awaiting_a_task_inside_the_scope() {
     assert_recovery(
         r#"
-async fn double(n: i64) -> i64 { await sleep(1); return n * 2; }
-async fn run(fail: bool) -> i64 {
+fn double(n: i64) -> i64 { sleep(1); return n * 2; }
+fn run(fail: bool) -> i64 {
     let mut kept = 3;
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
             None => println("d: clean")
         }
-        let doubled = await double(20);
+        let doubled = double(20);
         if fail { panic("drop " + doubled.to_string()); }
         kept = doubled;
     }
     return kept;
 }
-async fn main() {
-    println(await run(false));
-    println(await run(true));
+fn main() {
+    println(run(false));
+    println(run(true));
 }
 "#,
         "d: clean\n40\nd: drop 40\n3\n",
@@ -2072,30 +2072,30 @@ async fn main() {
 fn async_lir_84_a_sibling_task_is_undisturbed_by_a_recovery() {
     assert_recovery(
         r#"
-async fn quiet(rounds: i64) -> i64 {
+fn quiet(rounds: i64) -> i64 {
     let mut i = 0;
     while i < rounds {
-        await sleep(1);
+        sleep(1);
         i = i + 1;
     }
     return rounds;
 }
-async fn noisy() -> i64 {
+fn noisy() -> i64 {
     let mut v = 1;
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
             None => println("d: clean")
         }
-        await sleep(1);
+        sleep(1);
         panic("stop");
     }
     return v;
 }
-async fn main() {
+fn main() {
     let other = spawn quiet(3);
-    println(await noisy());
-    println(await other);
+    println(noisy());
+    println(other.join());
 }
 "#,
         "d: stop\n1\n3\n",
@@ -2112,7 +2112,7 @@ fn async_lir_85_cancelling_a_task_with_an_open_recovery_scope_runs_its_defer_onc
     // margin instead would leave the order to the scheduler.
     assert_recovery(
         r#"
-async fn slow(entered: Channel<i64>) -> i64 {
+fn slow(entered: Channel<i64>) -> i64 {
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
@@ -2124,12 +2124,12 @@ async fn slow(entered: Channel<i64>) -> i64 {
     }
     return 1;
 }
-async fn main() {
+fn main() {
     let entered = Channel<i64>::new();
     let t = spawn slow(entered);
     entered.recv();
     t.cancel();
-    match await t.result() {
+    match t.join_result() {
         Ok(v) => println(v),
         Err(cancelled) => println("cancelled"),
     }
@@ -2149,25 +2149,25 @@ fn async_lir_86_a_defer_consumed_by_the_recovery_is_not_rerun_by_a_later_cancel(
     // open, which printed `d: clean` on macos-15.
     assert_recovery(
         r#"
-async fn run(recovered: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn run(recovered: Channel<i64>, hold: Channel<i64>) -> i64 {
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
             None => println("d: clean")
         }
-        await sleep(1);
+        sleep(1);
         panic("stop");
     }
     recovered.send(1);
     return hold.recv();
 }
-async fn main() {
+fn main() {
     let recovered = Channel<i64>::new();
     let hold = Channel<i64>::new();
     let t = spawn run(recovered, hold);
     recovered.recv();
     t.cancel();
-    match await t.result() {
+    match t.join_result() {
         Ok(v) => println(v),
         Err(cancelled) => println("cancelled"),
     }
@@ -2182,7 +2182,7 @@ async fn main() {
 fn async_lir_87_a_panic_raised_inside_a_defer_body_reaches_the_outer_scope() {
     assert_recovery(
         r#"
-async fn main() {
+fn main() {
     if true {
         defer match recover() {
             Some(info) => println("outer: " + info.message),
@@ -2196,7 +2196,7 @@ async fn main() {
                 println("cleanup");
                 panic("from cleanup");
             }
-            await sleep(1);
+            sleep(1);
         }
         println("unreached");
     }
@@ -2214,23 +2214,23 @@ fn async_lir_88_an_early_return_out_of_a_recovery_scope_skips_the_continuation()
     // its defers and leaves, so the statement after the scope never runs.
     assert_recovery(
         r#"
-async fn run(early: bool) -> i64 {
+fn run(early: bool) -> i64 {
     let mut v = 0;
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
             None => println("d: clean")
         }
-        await sleep(1);
+        sleep(1);
         if early { return 11; }
         v = 22;
     }
     println("continued");
     return v;
 }
-async fn main() {
-    println(await run(true));
-    println(await run(false));
+fn main() {
+    println(run(true));
+    println(run(false));
 }
 "#,
         "d: clean\n11\nd: clean\ncontinued\n22\n",

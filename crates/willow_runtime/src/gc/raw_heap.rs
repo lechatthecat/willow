@@ -60,7 +60,7 @@ pub(super) struct TraceMetadata {
 
 impl TraceMetadata {
     pub(super) fn inline_ref_mask(self) -> u64 {
-        if self.type_id == willow_abi::GC_BITMAP_TYPE_ID {
+        if willow_abi::is_bitmap_type(self.type_id) {
             let descriptor = self.gc_ref_mask as *const u64;
             // SAFETY: bitmap allocations validate immutable descriptors whose
             // lifetime covers the object, including collection snapshots.
@@ -492,13 +492,15 @@ pub(super) struct ReclaimPermit(Option<super::layouts::ReleaseGuard>);
 
 /// Whether `d` describes an async frame (its fingerprint says so).
 pub(super) fn is_async_frame_layout(d: &willow_abi::GcLayoutDescriptor) -> bool {
-    d.layout_id
-        == willow_abi::gc_layout_id(
-            willow_abi::GcObjectKind::AsyncFrame,
-            (d.size as usize - std::mem::size_of::<GcHeader>()) as i64,
-            d.type_id as i64,
-            d.gc_ref_mask,
-        )
+    d.type_id as u32 == willow_abi::GC_BITMAP_FRAME_TYPE_ID
+        || d.type_id as u32 == willow_abi::runtime_type_ids::COMPILER_FRAME_TYPE_ID
+        || d.layout_id
+            == willow_abi::gc_layout_id(
+                willow_abi::GcObjectKind::AsyncFrame,
+                (d.size as usize - std::mem::size_of::<GcHeader>()) as i64,
+                d.type_id as i64,
+                d.gc_ref_mask,
+            )
 }
 
 #[cfg(test)]

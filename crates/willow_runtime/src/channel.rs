@@ -459,6 +459,14 @@ fn register_wait(raw: *mut c_void, queue: &mut WaiterQueue, task: u64, role: Cha
         queue.remove_ticket(task, generation);
         return false;
     }
+    #[cfg(feature = "deterministic-test-clock")]
+    if fresh {
+        match role {
+            ChannelRole::SendWait => crate::test_clock::sync_send_wait(),
+            ChannelRole::RecvWait => crate::test_clock::sync_recv_wait(),
+            _ => {}
+        }
+    }
     fresh
 }
 
@@ -718,7 +726,9 @@ unsafe fn willow_channel_send_value(raw: *mut c_void, value: WillowChannelValue)
         // this operation.
         is_ref.then(|| crate::gc::GcRootHandle::new(unsafe { value.ptr_value }.cast()));
     #[cfg(feature = "deterministic-test-clock")]
-    crate::test_clock::sync_send_wait();
+    if crate::scheduler::willow_sched_current_task() == 0 {
+        crate::test_clock::sync_send_wait();
+    }
     if crate::scheduler::willow_sched_current_task() != 0 && crate::scheduler::can_park() {
         // The failed attempt registered this task as a send waiter. Park until
         // a receive or close wakes it, then retry with reloaded operands.
@@ -1161,7 +1171,9 @@ fn wait_for_value(
 ) -> Option<WillowChannelValue> {
     let root = crate::gc::GcRootHandle::new(raw.cast());
     #[cfg(feature = "deterministic-test-clock")]
-    crate::test_clock::sync_recv_wait();
+    if current == 0 {
+        crate::test_clock::sync_recv_wait();
+    }
     if current != 0 && crate::scheduler::can_park() {
         return park_for_value(&root, channel, current);
     }

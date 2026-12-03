@@ -17,25 +17,7 @@ fn check_source(source: &str) -> Vec<Diagnostic> {
     checker.errors
 }
 
-const DECLS: &str = "import std::collections::Array;
-fn inc(x: i64) -> i64 { return x + 1; }
-fn double(x: i64) -> i64 { return x * 2; }
-fn lt(a: i64, b: i64) -> bool { return a < b; }
-fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }
-fn gapply<T>(f: fn(T) -> T, x: T) -> T { return f(x); }
-fn gcompare<T>(f: fn(T, T) -> bool, a: T, b: T) -> bool { return f(a, b); }
-fn either<T>(a: T, b: T) -> T { return a; }
-fn run_all(fs: Array<fn(i64) -> i64>, x: i64) -> i64 { let mut v = x; for f in fs { v = f(v); } return v; }
-fn grun_all<T>(fs: Array<fn(T) -> T>, x: T) -> T { let mut v = x; for f in fs { v = f(v); } return v; }
-fn hof(g: fn(fn(i64) -> i64) -> i64) -> i64 { return g(inc); }
-fn maybe(o: Option<fn(i64) -> i64>) -> i64 { return match o { Some(f) => f(1), None => 0 }; }
-fn frozen(fs: FrozenArray<fn(i64) -> i64>) -> i64 { return fs.len(); }
-fn pick(capture: bool, k: i64) -> fn(i64) -> i64 { if capture { return |x: i64| x + k; } return double; }
-async fn in_task(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }
-class Stage { pub run: fn(i64) -> i64; }
-interface Shared extends Sync {}
-class SharedStage implements Shared { pub run: fn(i64) -> i64; }
-";
+const DECLS: &str = "import std::collections::Array;\nfn inc(x: i64) -> i64 { return x + 1; }\nfn double(x: i64) -> i64 { return x * 2; }\nfn lt(a: i64, b: i64) -> bool { return a < b; }\nfn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\nfn gapply<T>(f: fn(T) -> T, x: T) -> T { return f(x); }\nfn gcompare<T>(f: fn(T, T) -> bool, a: T, b: T) -> bool { return f(a, b); }\nfn either<T>(a: T, b: T) -> T { return a; }\nfn run_all(fs: Array<fn(i64) -> i64>, x: i64) -> i64 { let mut v = x; for f in fs { v = f(v); } return v; }\nfn grun_all<T>(fs: Array<fn(T) -> T>, x: T) -> T { let mut v = x; for f in fs { v = f(v); } return v; }\nfn hof(g: fn(fn(i64) -> i64) -> i64) -> i64 { return g(inc); }\nfn maybe(o: Option<fn(i64) -> i64>) -> i64 { return match o { Some(f) => f(1), None => 0 }; }\nfn frozen(fs: FrozenArray<fn(i64) -> i64>) -> i64 { return fs.len(); }\nfn pick(capture: bool, k: i64) -> fn(i64) -> i64 { if capture { return |x: i64| x + k; } return double; }\nfn in_task(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\nclass Stage { pub run: fn(i64) -> i64; }\ninterface Shared extends Sync {}\nclass SharedStage implements Shared { pub run: fn(i64) -> i64; }\n";
 
 fn check(body: &str) -> Vec<Diagnostic> {
     check_source(&format!("{DECLS}\nfn main() {{ {body} }}"))
@@ -123,14 +105,14 @@ fn only_task_local_function_values_are_kept_from_other_tasks() {
         "task-local",
     );
     // A plain class whose field only ever holds shareable values crosses tasks.
-    let stage_task = "async fn use_stage(s: Stage) -> i64 { let f = s.run; return f(1); }";
+    let stage_task = "fn use_stage(s: Stage) -> i64 { let f = s.run; return f(1); }";
     let errors = check_source(&format!(
-        "{DECLS}\n{stage_task}\nasync fn main() {{ println(await use_stage(new Stage(inc))); }}"
+        "{DECLS}\n{stage_task}\nfn main() {{ println((spawn use_stage(new Stage(inc))).join()); }}"
     ));
     assert!(errors.is_empty(), "{errors:?}");
     // Once the program stores a task-local value into the field, it does not.
     let errors = check_source(&format!(
-        "{DECLS}\n{stage_task}\nfn keep() {{ let mut n = 0; let s = new Stage(|x: i64| {{ n = n + x; return n; }}); }}\nasync fn main() {{ println(await use_stage(new Stage(inc))); }}"
+        "{DECLS}\n{stage_task}\nfn keep() {{ let mut n = 0; let s = new Stage(|x: i64| {{ n = n + x; return n; }}); }}\nfn main() {{ println((spawn use_stage(new Stage(inc))).join()); }}"
     ));
     assert!(
         errors.iter().any(|e| e.code == ErrorCode::E2402
@@ -143,17 +125,28 @@ fn only_task_local_function_values_are_kept_from_other_tasks() {
 
 #[test]
 fn a_mutable_container_of_shareable_values_does_not_widen_in_place() {
-    // `fs` holds only shareable values; letting `run_all`'s parameter view it
-    // as an array of any function value would let a store add a task-local one.
+    // Literal storage is deliberately inferred as the writable callable kind.
+    // It accepts later task-local values, and therefore cannot cross a spawn.
     let errors = check_source(&format!(
-        "{DECLS}\nasync fn shareable(fs: Array<fn(i64) -> i64>) -> i64 {{ return run_all(fs, 1); }}\nfn main() {{}}"
+        "{DECLS}\nfn main() {{ let fs = [inc]; let mut n = 0; fs.push(|x: i64| {{ n += x; return n; }}); println((spawn run_all(fs, 1)).join()); }}"
     ));
     assert!(
-        errors
-            .iter()
-            .any(|e| e.helps.iter().any(|h| h.contains("cannot widen in place"))),
+        errors.iter().any(|e| e.code == ErrorCode::E2402),
         "{errors:?}"
     );
+    // An already shareable container must still never widen in place. These
+    // internal kinds also occur in imported field and interface contracts.
+    let shared = super::Type::Array(Box::new(super::Type::Fn(
+        vec![super::Type::I64],
+        Box::new(super::Type::I64),
+    )));
+    let local = super::Type::Array(Box::new(super::Type::Closure(
+        vec![super::Type::I64],
+        Box::new(super::Type::I64),
+    )));
+    let checker = crate::semantic::TypeChecker::new();
+    assert!(!checker.types_compatible(&local, &shared));
+    assert!(!checker.types_compatible(&shared, &local));
 }
 
 #[test]
@@ -182,7 +175,7 @@ fn shareable_class_promise_follows_interface_chains() {
         "interface B extends A {} interface A extends Send {} class C implements B { pub f: fn(i64) -> i64; }",
     ] {
         let source = format!(
-            "{declarations}\nfn inc(x: i64) -> i64 {{ return x + 1; }}\nasync fn use_c(c: C) -> i64 {{ let f = c.f; return f(1); }}\nasync fn main() {{ println(await use_c(new C(inc))); }}"
+            "{declarations}\nfn inc(x: i64) -> i64 {{ return x + 1; }}\nfn use_c(c: C) -> i64 {{ let f = c.f; return f(1); }}\nfn main() {{ println((spawn use_c(new C(inc))).join()); }}"
         );
         let errors = check_source(&source);
         assert!(errors.is_empty(), "{declarations}: {errors:?}");
@@ -211,4 +204,26 @@ fn shareable_class_promise_follows_interface_chains() {
         "{:?}",
         fields[1].ty
     );
+}
+
+#[test]
+fn callable_interface_contracts_preserve_direction_and_components() {
+    use crate::parser::ast::Type;
+    let checker = super::TypeChecker::new();
+    for arity in [0, 1, 8, 64, 256] {
+        let shared = Type::Fn(vec![Type::I64; arity], Box::new(Type::String));
+        let local = Type::Closure(vec![Type::I64; arity], Box::new(Type::String));
+        assert!(checker.same_return_contract(&local, &shared));
+        assert!(!checker.same_return_contract(&shared, &local));
+        assert!(checker.same_param_contract(&shared, &local));
+        assert!(!checker.same_param_contract(&local, &shared));
+        let wrong = Type::Fn(vec![Type::I64; arity], Box::new(Type::Bool));
+        assert!(!checker.same_return_contract(&local, &wrong));
+        if arity > 0 {
+            let mut parameters = vec![Type::I64; arity];
+            parameters[arity - 1] = Type::String;
+            let wrong = Type::Fn(parameters, Box::new(Type::String));
+            assert!(!checker.same_return_contract(&local, &wrong));
+        }
+    }
 }

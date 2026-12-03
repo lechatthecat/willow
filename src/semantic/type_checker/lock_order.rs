@@ -244,7 +244,7 @@ struct Analysis<'a> {
     /// Lock class node to value-type key, for every class with a concrete type.
     lock_types: HashMap<usize, Type>,
     graph: Graph,
-    functions: HashMap<FunctionId, (usize, bool)>,
+    functions: HashMap<FunctionId, usize>,
     dispatch: HashMap<FunctionId, usize>,
     value_calls: HashMap<Span, usize>,
     classes: HashMap<Class, usize>,
@@ -316,8 +316,8 @@ impl Analysis<'_> {
     }
 
     fn target_node(&mut self, id: FunctionId) -> Option<usize> {
-        if let Some(&(node, asynchronous)) = self.functions.get(&id) {
-            return (!asynchronous).then_some(node);
+        if let Some(&node) = self.functions.get(&id) {
+            return Some(node);
         }
         if crate::compiler_db::effects::intrinsic_effects(&id).is_some() {
             None
@@ -332,6 +332,11 @@ impl Analysis<'_> {
     }
 
     fn call_node(&mut self, expr: &Expr, locals: &HashMap<String, Identity>) -> Option<usize> {
+        // A spawned call runs its callee on a new task: it acquires nothing on
+        // this stack.
+        if expr.spawn_keyword().is_some() {
+            return None;
+        }
         if let Some(&node) = self.value_calls.get(&expr.span()) {
             return Some(node);
         }
@@ -583,7 +588,6 @@ pub(crate) fn collect(
         match item {
             Item::Function(function) => bodies.push((
                 FunctionId::free(&function.name),
-                function.is_async(),
                 &function.body,
                 function.params.as_slice(),
                 function.type_params.iter().map(String::as_str).collect(),
@@ -599,7 +603,6 @@ pub(crate) fn collect(
                 for method in &class.methods {
                     bodies.push((
                         FunctionId::method(TypeId::local(&class.name), &method.name),
-                        method.is_async(),
                         &method.body,
                         method.params.as_slice(),
                         class.type_params.iter().map(String::as_str).collect(),
@@ -608,7 +611,6 @@ pub(crate) fn collect(
                 for constructor in &class.constructors {
                     bodies.push((
                         FunctionId::method(TypeId::local(&class.name), "init"),
-                        false,
                         &constructor.body,
                         constructor.params.as_slice(),
                         class.type_params.iter().map(String::as_str).collect(),
@@ -618,11 +620,11 @@ pub(crate) fn collect(
             Item::Interface(_) | Item::Enum(_) => {}
         }
     }
-    for &(id, asynchronous, ..) in &bodies {
+    for &(id, ..) in &bodies {
         analysis
             .functions
             .entry(id)
-            .or_insert_with(|| (analysis.graph.node(false), asynchronous));
+            .or_insert_with(|| analysis.graph.node(false));
     }
     for &id in calls.ids() {
         if id.is_lambda()
@@ -634,7 +636,7 @@ pub(crate) fn collect(
             analysis
                 .functions
                 .entry(id)
-                .or_insert_with(|| (analysis.graph.node(false), false));
+                .or_insert_with(|| analysis.graph.node(false));
         }
     }
     for (&span, targets) in &calls.value_calls {
@@ -670,7 +672,7 @@ pub(crate) fn collect(
         }
     }
     for (&id, sites) in calls.iter() {
-        let Some(&(caller, _)) = analysis.functions.get(&id) else {
+        let Some(&caller) = analysis.functions.get(&id) else {
             continue;
         };
         for &target in &sites.targets {
@@ -694,8 +696,8 @@ pub(crate) fn collect(
             );
         }
     }
-    for (id, _, body, params, generics) in bodies {
-        let owner = analysis.functions[&id].0;
+    for (id, body, params, generics) in bodies {
+        let owner = analysis.functions[&id];
         analysis.body(owner, body, params, &generics);
     }
     Inputs {
@@ -712,7 +714,7 @@ pub(crate) fn collect(
 #[derive(Clone)]
 pub(crate) struct Inputs {
     graph: Graph,
-    functions: HashMap<FunctionId, (usize, bool)>,
+    functions: HashMap<FunctionId, usize>,
     classes: HashMap<Class, usize>,
     external: HashMap<FunctionId, usize>,
     lock_types: HashMap<usize, Type>,
@@ -734,8 +736,8 @@ pub(crate) fn analyze_all(
     let mut typed_nodes: HashMap<Type, Vec<usize>> = HashMap::new();
     for (unit, input) in units {
         let offset = graph.edges.len();
-        for (&id, &(node, asynchronous)) in &input.functions {
-            functions.insert((unit, id), (offset + node, asynchronous));
+        for (&id, &node) in &input.functions {
+            functions.insert((unit, id), offset + node);
         }
         for (class, node) in input.classes {
             let node = offset + node;
@@ -765,7 +767,7 @@ pub(crate) fn analyze_all(
             let resolved = resolve(unit, target).and_then(|key| functions.get(&key).copied());
             // Unresolved targets are builtins or foreign code, neither of which
             // can run a Willow `lock` statement on this stack.
-            if let Some((target, false)) = resolved {
+            if let Some(target) = resolved {
                 graph.edge(offset + node, target, Span::dummy());
             }
         }
@@ -856,7 +858,7 @@ mod tests {
 
     fn local(body: &str) -> Vec<Diagnostic> {
         check(&format!(
-            "async fn main() {{ let a = Mutex::new(1); let b = Mutex::new(2); let c = Mutex::new(3); {body} }}"
+            "fn main() {{ let a = Mutex::new(1); let b = Mutex::new(2); let c = Mutex::new(3); {body} }}"
         ))
     }
 
@@ -888,32 +890,35 @@ mod tests {
     }
     #[test]
     fn lock_order_07_read_read_reacquisition() {
-        assert!(!check("async fn main() { let a = RwLock::new(1); lock read a as x { lock read a as y {} } }").is_empty());
+        assert!(
+            !check(
+                "fn main() { let a = RwLock::new(1); lock read a as x { lock read a as y {} } }"
+            )
+            .is_empty()
+        );
     }
     #[test]
     fn lock_order_08_distinct_read_locks() {
-        assert!(check("async fn main() { let a = RwLock::new(1); let b = RwLock::new(2); lock read a as x { lock read b as y {} } }").is_empty());
+        assert!(check("fn main() { let a = RwLock::new(1); let b = RwLock::new(2); lock read a as x { lock read b as y {} } }").is_empty());
     }
     #[test]
     fn lock_order_09_opaque_parameters() {
         assert!(
-            !check("async fn f(a: Mutex<i64>, b: Mutex<i64>) { lock a as x { lock b as y {} } }")
+            !check("fn f(a: Mutex<i64>, b: Mutex<i64>) { lock a as x { lock b as y {} } }")
                 .is_empty()
         );
     }
     #[test]
     fn lock_order_10_single_opaque_lock() {
-        assert!(check("async fn f(a: Mutex<i64>) { lock a as x {} }").is_empty());
+        assert!(check("fn f(a: Mutex<i64>) { lock a as x {} }").is_empty());
     }
     #[test]
     fn lock_order_11_grouped_opaque_parameters() {
-        assert!(
-            check("async fn f(a: Mutex<i64>, b: Mutex<i64>) { lock a as x, b as y {} }").is_empty()
-        );
+        assert!(check("fn f(a: Mutex<i64>, b: Mutex<i64>) { lock a as x, b as y {} }").is_empty());
     }
     #[test]
     fn lock_order_12_grouped_duplicate_parameter() {
-        assert!(!check("async fn f(a: Mutex<i64>) { lock a as x, a as y {} }").is_empty());
+        assert!(!check("fn f(a: Mutex<i64>) { lock a as x, a as y {} }").is_empty());
     }
     #[test]
     fn lock_order_13_grouped_allocations() {
@@ -959,7 +964,7 @@ mod tests {
     }
     #[test]
     fn lock_order_22_async_task_creation_is_not_acquisition() {
-        assert!(check("async fn worker(a: Mutex<i64>) { lock a as x {} } async fn main() { let a = Mutex::new(1); lock a as x { let _task = spawn worker(a); } }").is_empty());
+        assert!(check("fn worker(a: Mutex<i64>) { lock a as x {} } fn main() { let a = Mutex::new(1); lock a as x { let _task = spawn worker(a); } }").is_empty());
     }
     #[test]
     fn lock_order_23_recursive_helpers_without_locks() {
@@ -1004,7 +1009,7 @@ mod tests {
         assert!(
             check(
                 "fn helper(n: i64) -> i64 { return n + 1; } \
-                 async fn f(m: Mutex<i64>) { lock m as mut x { x = helper(x); } }"
+                 fn f(m: Mutex<i64>) { lock m as mut x { x = helper(x); } }"
             )
             .is_empty()
         );
@@ -1012,7 +1017,7 @@ mod tests {
     #[test]
     fn lock_order_28_function_value_under_opaque_lock_is_accepted() {
         assert!(
-            check("async fn f(m: Mutex<i64>, g: fn(i64) -> i64) { lock m as mut x { x = g(x); } }")
+            check("fn f(m: Mutex<i64>, g: fn(i64) -> i64) { lock m as mut x { x = g(x); } }")
                 .is_empty()
         );
     }
@@ -1021,7 +1026,7 @@ mod tests {
         assert!(
             check(
                 "interface Step { fn step(n: i64) -> i64; } \
-                 async fn f(m: Mutex<i64>, s: Step) { lock m as mut x { x = s.step(x); } }"
+                 fn f(m: Mutex<i64>, s: Step) { lock m as mut x { x = s.step(x); } }"
             )
             .is_empty()
         );
@@ -1029,9 +1034,7 @@ mod tests {
     #[test]
     fn lock_order_30_cycle_across_functions_uses_shared_classes() {
         let errors = check(
-            "class L { static a: Mutex<i64> = Mutex::new(1); static b: Mutex<i64> = Mutex::new(2); } \
-             async fn p() { lock L::a as x { lock L::b as y {} } } \
-             async fn q() { lock L::b as x { lock L::a as y {} } }",
+            "class L { static a: Mutex<i64> = Mutex::new(1); static b: Mutex<i64> = Mutex::new(2); } fn p() { lock L::a as x { lock L::b as y {} } } fn q() { lock L::b as x { lock L::a as y {} } }",
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].labels.len() >= 2);
@@ -1141,15 +1144,15 @@ mod tests {
     }
     #[test]
     fn function_flow_lock_order_uses_per_site_targets() {
-        let source = "class L { static a:Mutex<i64>=Mutex::new(1); } fn take() { lock L::a as x {} } async fn main() { let f=take; f(); lock L::a as x { f(); } }";
+        let source = "class L { static a:Mutex<i64>=Mutex::new(1); } fn take() { lock L::a as x {} } fn main() { let f=take; f(); lock L::a as x { f(); } }";
         let errors = check(source);
         assert!(
             errors.iter().any(|d| d.code == ErrorCode::E2605),
             "{errors:?}"
         );
         // A function value that only creates a Task cannot acquire a lock on
-        // its caller's stack. Keep the async boundary in the shared graph.
-        let source = source.replace("fn take()", "async fn take()");
+        // its caller's stack. Keep the explicit spawn boundary in the shared graph.
+        let source = source.replace("f();", "spawn f();");
         assert!(check(&source).is_empty());
     }
 }

@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn static_task_sharing_standalone_matches_closed_build() {
-        let source = "import std::collections::Array; class G { pub static xs: Array<i64> = [1]; } fn helper() { G::xs.push(2); } async fn main() { helper(); }";
+        let source = "import std::collections::Array; class G { pub static xs: Array<i64> = [1]; } fn helper() { G::xs.push(2); } fn main() { (spawn helper()).join(); }";
         let (program, errors) =
             crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())
                 .parse();

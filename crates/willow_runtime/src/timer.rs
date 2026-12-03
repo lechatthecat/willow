@@ -188,7 +188,7 @@ pub extern "C" fn willow_runtime_sleep(ms: i64) -> *mut std::ffi::c_void {
 }
 
 /// Returns a ready void future for non-cooperative `yield()` expressions. The
-/// scheduler-aware yield path is `await yield()`, lowered to `willow_sched_yield`.
+/// scheduler-aware yield path is `yield()`, lowered to `willow_sched_yield`.
 /// The caller owns the handle and must release it with willow_future_release_void.
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]

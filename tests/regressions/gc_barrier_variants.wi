@@ -13,7 +13,7 @@ enum Entry { Empty, Full(Node) }
 
 fn replace(slot: &mut Node, value: Node) { slot = value; }
 
-async fn main() {
+fn main() {
     let holder = new Holder(new Node(0));
     let shapes: Array<Shape> = [new Node(0)];
     let entries: Array<Entry> = [Entry::Empty];
@@ -40,7 +40,7 @@ async fn main() {
         lock mutex as mut value { value = new Node(i); }
         lock write async_rw as mut value { value = new Node(i); }
         carried = new Node(i);
-        await sleep(0);
+        sleep(0);
         gc_collect();
         println(holder.node.value + shapes[0].score() + nodes[0].value
             + cell.get().value + rw.read().value + carried.value + Shared::node.value);

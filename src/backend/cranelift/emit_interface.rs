@@ -637,26 +637,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .load(ptr_ty, MemFlagsData::new(), descriptor, offset)
     }
 
-    /// Load the direct entry of virtual slot `slot`: the synchronous body of
-    /// the receiver class's `async` target, or null.
-    pub(super) fn emit_class_direct_slot_load(
-        &mut self,
-        self_ptr: cranelift_codegen::ir::Value,
-        slot: usize,
-    ) -> cranelift_codegen::ir::Value {
-        let ptr_ty = reference_type(self.module.target_config());
-        let descriptor = self
-            .builder
-            .ins()
-            .load(ptr_ty, MemFlagsData::new(), self_ptr, 0i32);
-        let offset =
-            willow_abi::dispatch_layout::class_direct_slot_offset(slot as u32, ptr_ty.bytes())
-                as i32;
-        self.builder
-            .ins()
-            .load(ptr_ty, MemFlagsData::new(), descriptor, offset)
-    }
-
     /// The nearest class in `class_name`'s own ancestry — itself first — that
     /// defines `method_name`, so a subclass that INHERITS a method resolves to
     /// the implementation it actually inherits.
@@ -1004,7 +984,10 @@ pub(super) mod tests {
             source.push_str("fn main() {}\n");
             let bytes = compile_dispatch_fixture(&source);
             let object = object::File::parse(&*bytes).unwrap();
-            let expected = 8 + if object.is_64() { 8 } else { 4 };
+            let pointer_bytes = if object.is_64() { 8 } else { 4 };
+            // One logical override slot contains native, same-task init and
+            // explicit spawn entries; inheritance never adds another slot.
+            let expected = 8 + 4 * pointer_bytes;
             let mut measured = 0;
             for id in 0..count {
                 let name = class_descriptor_symbol(&format!("C{id}"));
@@ -1012,6 +995,18 @@ pub(super) mod tests {
                     .symbol_by_name(&name)
                     .or_else(|| object.symbol_by_name(&format!("_{name}")))
                     .expect("descriptor symbol");
+                let section = object
+                    .section_by_index(symbol.section_index().unwrap())
+                    .unwrap();
+                let start = symbol.address() - section.address();
+                let mut offsets: Vec<_> = section
+                    .relocations()
+                    .filter_map(|(offset, _)| {
+                        (start <= offset && offset < start + expected).then(|| offset - start)
+                    })
+                    .collect();
+                offsets.sort_unstable();
+                assert_eq!(offsets, vec![8, 8 + pointer_bytes, 8 + 2 * pointer_bytes]);
                 // ELF gives exact data-symbol extents. COFF/Mach-O may report
                 // zero; layout formula is covered by ABI tests on those hosts.
                 if symbol.size() != 0 {
@@ -1399,6 +1394,16 @@ fn main() {}
         let plan = codegen.program_body_plan(&unit);
         codegen
             .with_program_bodies(&unit, &checked, |backend| {
+                for item in &body.items {
+                    if let Item::Function(function) = item
+                        && let Some(id) = backend.func_ids.get(function.name.as_str())
+                    {
+                        super::super::block_layout::mark_entry_function_id(
+                            &function.name,
+                            id.as_u32(),
+                        );
+                    }
+                }
                 for target in &plan {
                     backend.compile_body(target)?;
                 }

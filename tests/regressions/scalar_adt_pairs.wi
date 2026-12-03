@@ -9,13 +9,13 @@ fn result(value: i64) -> Result<i64, bool> {
     return Ok(value);
 }
 
-async fn later() -> Option<i64> {
+fn later() -> Option<i64> {
     let value: Option<i64> = Some(45);
-    await sleep(0);
+    sleep(0);
     return value;
 }
 
-async fn main() {
+fn main() {
     println(increment(Some(41)).unwrap());
     println(increment(None).is_none());
     println(result(43).unwrap());
@@ -24,6 +24,6 @@ async fn main() {
     let mut values: Map<i64, i64> = Map::new();
     values.insert(1, 44);
     println(values.get(1).unwrap());
-    let awaited = await later();
+    let awaited = later();
     println(awaited.unwrap());
 }

@@ -66,7 +66,7 @@ fn native_registration_uses_owning_gc_generation_and_hooks() {
 
 #[test]
 fn native_registration_groups_publish_once_under_contention() {
-    let groups = [
+    let groups: [NativeGcRegistration; NATIVE_REGISTRATION_COUNT] = [
         NativeGcRegistration::Array,
         NativeGcRegistration::Map,
         NativeGcRegistration::Channel,
@@ -75,6 +75,7 @@ fn native_registration_groups_publish_once_under_contention() {
         NativeGcRegistration::AsyncRwLock,
         NativeGcRegistration::Cancellation,
         NativeGcRegistration::Network,
+        NativeGcRegistration::CompilerFrame,
     ];
     for threads in [2, 8, 32] {
         let gc = GcRuntime::default();

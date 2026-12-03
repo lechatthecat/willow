@@ -33,7 +33,7 @@ fn immediate(ty: &Type) -> bool {
 /// One scan per function, O(instructions + blocks), with no transitive analysis.
 pub(super) fn preserves_stack_helper(function: &LirFunction) -> bool {
     use crate::semantic::intrinsics::Intrinsic;
-    if function.is_async || function.params.iter().any(|p| p.by_reference) {
+    if function.has_suspension() || function.params.iter().any(|p| p.by_reference) {
         return false;
     }
     function.blocks.iter().all(|block| {
@@ -91,7 +91,7 @@ pub(super) fn preserves_stack_helper(function: &LirFunction) -> bool {
 /// Callees own their roots and restore them before returning, including on
 /// panic/cancellation; their effects need not flow into a scalar caller.
 pub(super) fn may_push_gc_roots(function: &LirFunction) -> bool {
-    if function.is_async
+    if function.has_suspension()
         || !function.captures.is_empty()
         || !immediate(&function.return_type)
         || function
@@ -122,14 +122,13 @@ pub(super) fn may_push_gc_roots(function: &LirFunction) -> bool {
                         LirRvalue::DirectCall { params, result, .. } => {
                             params.iter().all(immediate) && immediate(result)
                         }
-                        // A direct await may join a returned task, which
-                        // roots that task here.
+                        // Spawning retains a task frame in the caller.
                         LirRvalue::StaticCall {
                             arg_types,
                             result,
-                            direct,
+                            spawn,
                             ..
-                        } => !direct && arg_types.iter().all(immediate) && immediate(result),
+                        } => !spawn && arg_types.iter().all(immediate) && immediate(result),
                         ir_variants!(
                             LirRvalue;
                             BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
@@ -188,7 +187,7 @@ pub(super) fn is_safepoint_free_leaf(
     function: &LirFunction,
     overflow_checks: OverflowChecks,
 ) -> bool {
-    if function.is_async || function.params.iter().any(|p| p.by_reference) {
+    if function.has_suspension() || function.params.iter().any(|p| p.by_reference) {
         return false;
     }
     // Stores and returns may implicitly allocate an interface box. Without
@@ -360,7 +359,10 @@ mod tests {
                 terminator: Terminator::Return(None),
             }];
             assert_eq!(preserves_stack_helper(&function), expected, "{element:?}");
-            function.is_async = true;
+            function.blocks[0].terminator = Terminator::Suspend {
+                operation: crate::ir::lowered::SuspendOp::Yield,
+                resume: BlockId(0),
+            };
             assert!(!preserves_stack_helper(&function));
         }
     }
@@ -377,9 +379,12 @@ mod tests {
             terminator: Terminator::Jump(BlockId(0)),
         }];
         assert!(preserves_stack_helper(&function));
-        function.is_async = true;
+        function.blocks[0].terminator = Terminator::Suspend {
+            operation: crate::ir::lowered::SuspendOp::Yield,
+            resume: BlockId(0),
+        };
         assert!(!preserves_stack_helper(&function));
-        function.is_async = false;
+        function.blocks[0].terminator = Terminator::Jump(BlockId(0));
         for value in [
             LirRvalue::DirectCall {
                 callee: FunctionId::free("callee"),
@@ -493,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn leaf_proof_accepts_captures_and_rejects_async() {
+    fn leaf_proof_accepts_captures_and_rejects_suspension() {
         // Captures are read from the environment like any parameter; the
         // environment is the lambda's first parameter.
         let mut function = LirFunction::empty_artifact_region();
@@ -509,7 +514,10 @@ mod tests {
             source: "p".to_string(),
         }];
         assert!(is_safepoint_free_leaf(&function, true.into()));
-        function.is_async = true;
+        function.blocks[0].terminator = Terminator::Suspend {
+            operation: crate::ir::lowered::SuspendOp::Yield,
+            resume: BlockId(0),
+        };
         assert!(!is_safepoint_free_leaf(&function, true.into()));
     }
 

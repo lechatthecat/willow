@@ -131,7 +131,7 @@ impl Function {
     /// sets into every caller (which would grow quadratically on long chains).
     pub(crate) fn unknown_reason(&self) -> Option<&'static str> {
         self.unknown.then_some(if !self.unresolved.is_empty() {
-            "Indirect or unresolved call targets have no complete effect summary; all runtime capabilities are conservatively retained."
+            "Indirect or unresolved call targets have no complete effect summary; applicable runtime capabilities are conservatively retained."
         } else if self.synthetic {
             "Dynamic dispatch has no complete implementation summary; all runtime capabilities are conservatively retained."
         } else {
@@ -240,7 +240,7 @@ pub(crate) fn capture(
     let super_calls: std::collections::HashSet<_> =
         symbol_facts.super_calls.iter().copied().collect();
     let mut lambda_roots = HashMap::new();
-    while let Some((id, span, body_id, body, is_async)) = pending.pop() {
+    while let Some((id, span, body_id, body)) = pending.pop() {
         result.identities.insert(id, body_id);
         let body_span = match body {
             AstEvent::Block(b) => b.span,
@@ -264,9 +264,6 @@ pub(crate) fn capture(
                 patterns,
             },
         );
-        if is_async {
-            result.semantic.async_functions.insert(id);
-        }
         let local = local_effects(id);
         capture_compiler_effects(&mut result, facts, id, local.as_ref());
         let compiler_bits = local.as_ref().or_else(|| facts.get(&id)).map_or_else(
@@ -309,7 +306,6 @@ pub(crate) fn capture(
                 AstEvent::Expr(e) => Some(
                     CaptureExpressionContext {
                         id,
-                        is_async,
                         types,
                         calls,
                         symbols,
@@ -321,16 +317,8 @@ pub(crate) fn capture(
             };
             if let Some((effects, span, reason)) = capability {
                 bits |= effects;
-                if effects != 0 {
+                if effects != 0 && !matches!(event, AstEvent::Expr(_)) {
                     result.semantic.capability(id, effects, span, reason);
-                    if let AstEvent::Expr(Expr::Await(a)) = event {
-                        result.semantic.await_type(
-                            id,
-                            span,
-                            types.get(&a.expr.id()),
-                            effects & RuntimeEffects::MAY_BLOCK.bits() == 0,
-                        );
-                    }
                 }
             }
             match event {
@@ -353,7 +341,7 @@ pub(crate) fn capture(
                             child_id,
                             format!("<lambda {root}@{}:{}>", l.span.start, l.span.end),
                         );
-                        pending.push((child_id, l.span, child, event, false));
+                        pending.push((child_id, l.span, child, event));
                     } else {
                         bits |= RuntimeEffects::ALL.bits();
                     }
@@ -535,7 +523,7 @@ fn capture_compiler_effects(
 fn capture_body_roots<'a>(
     program: &'a Program,
     index: Option<&crate::compiler_db::ids::BodyIndex>,
-) -> Vec<(FunctionId, Span, BodyId, AstEvent<'a>, bool)> {
+) -> Vec<(FunctionId, Span, BodyId, AstEvent<'a>)> {
     let mut pending = Vec::new();
     for item in &program.items {
         match item {
@@ -544,7 +532,6 @@ fn capture_body_roots<'a>(
                 f.span,
                 f.body.id,
                 AstEvent::Block(&f.body),
-                f.is_async(),
             )),
             Item::Class(c) => {
                 for field in &c.fields {
@@ -560,7 +547,6 @@ fn capture_body_roots<'a>(
                             field.span,
                             body,
                             AstEvent::Expr(expr),
-                            false,
                         ));
                     }
                 }
@@ -571,7 +557,6 @@ fn capture_body_roots<'a>(
                         m.span,
                         m.body.id,
                         AstEvent::Block(&m.body),
-                        m.is_async(),
                     ));
                 }
                 for init in &c.constructors {
@@ -580,7 +565,6 @@ fn capture_body_roots<'a>(
                         init.span,
                         init.body.id,
                         AstEvent::Block(&init.body),
-                        false,
                     ));
                 }
             }
@@ -596,7 +580,6 @@ fn capture_body_roots<'a>(
                             m.span,
                             body.id,
                             AstEvent::Block(body),
-                            false,
                         ));
                     }
                 }
@@ -619,7 +602,6 @@ fn is_output_call(calls: &HashMap<ExprId, Option<FunctionId>>, id: ExprId) -> bo
 
 struct CaptureExpressionContext<'a> {
     id: FunctionId,
-    is_async: bool,
     types: &'a HashMap<ExprId, Type>,
     calls: &'a HashMap<ExprId, Option<FunctionId>>,
     symbols: &'a crate::semantic::symbols::SymbolTable,
@@ -630,7 +612,6 @@ impl CaptureExpressionContext<'_> {
     fn effects(&self, e: &Expr) -> u8 {
         let Self {
             id: _,
-            is_async,
             types,
             calls,
             symbols,
@@ -640,9 +621,9 @@ impl CaptureExpressionContext<'_> {
             Expr::String(..) | Expr::New(_) | Expr::ArrayLiteral(..) | Expr::ObjectLiteral(_) => {
                 RuntimeEffects::MAY_ALLOCATE.bits()
             }
-            // Async select parks via SuspendOp::SelectWait. Its case
-            // expressions/bodies are visited independently below.
-            Expr::Select(_) if is_async => RuntimeEffects::MAY_ALLOCATE
+            // Select parks the task. Its case expressions/bodies are
+            // visited independently below.
+            Expr::Select(_) => RuntimeEffects::MAY_ALLOCATE
                 .union(RuntimeEffects::MAY_SUSPEND)
                 .union(RuntimeEffects::MAY_PREEMPT)
                 .union(RuntimeEffects::MAY_PANIC)
@@ -655,45 +636,7 @@ impl CaptureExpressionContext<'_> {
                     .effects()
                     .bits()
             }
-            // Only direct runtime scheduler builtins prove this lowering.
-            // Stored/custom futures retain their conservative await bound.
-            Expr::Await(a)
-                if is_async
-                    && matches!(&a.expr, Expr::Call(c)
-                        if matches!(c.callee.as_str(), "sleep" | "yield")
-                            && calls.get(&c.id) == Some(&Some(FunctionId::free(&c.callee)))
-                            && symbols.lookup_func(&c.callee)
-                                .is_some_and(|f| f.declaration_span.end == 0)) =>
-            {
-                RuntimeEffects::MAY_SUSPEND
-                    .union(RuntimeEffects::MAY_PREEMPT)
-                    .bits()
-            }
-            // An async function lowers `await` of a Task/JoinHandle/
-            // TaskResult value to `SuspendOp::AwaitTask`: the task
-            // parks in `willow_frame_await` and reads the terminal
-            // value through `willow_frame_await_check` (plain await:
-            // a cancelled task panics) or a `Result` allocation
-            // (`TaskResult`). No OS thread blocks. `Future<T>`
-            // values still lower to a blocking runtime call.
-            Expr::Await(a)
-                if is_async
-                    && types.get(&a.expr.id()).is_some_and(|ty| {
-                        crate::semantic::type_checker::awaitable_task_type(ty).is_some()
-                    }) =>
-            {
-                ["willow_frame_await", "willow_frame_await_check"]
-                    .into_iter()
-                    .map(|name| {
-                        willow_abi::runtime_symbol(name)
-                            .expect("task await ABI")
-                            .effects()
-                    })
-                    .fold(RuntimeEffects::MAY_PREEMPT, RuntimeEffects::union)
-                    .intersection(RuntimeEffects::ALL)
-                    .bits()
-            }
-            Expr::Await(_) | Expr::Select(_) | Expr::Print(..) => RuntimeEffects::ALL.bits(),
+            Expr::Print(..) => RuntimeEffects::ALL.bits(),
             Expr::Binary(b)
                 if b.op == BinOp::Add
                     && !matches!(
@@ -747,12 +690,27 @@ impl CaptureExpressionContext<'_> {
             {
                 // Source panic lowers to the recoverable raising helper, not
                 // the fatal legacy entry point. Include its payload allocation.
+                // The language wait operations lower to poll states, not the
+                // foreign/native adapters whose ABI also permits blocking.
+                if let Some(target) = calls.get(&c.id).and_then(Option::as_ref)
+                    && target.owner().is_none()
+                    && target.namespace().is_none()
+                    && matches!(target.name().as_ref(), "sleep" | "yield")
+                {
+                    return RuntimeEffects::MAY_SUSPEND.bits();
+                }
                 let runtime = if c.callee == "panic"
                     && calls.get(&c.id) == Some(&Some(FunctionId::free("panic")))
                 {
                     Some("willow_panic_raise")
                 } else {
-                    crate::semantic::intrinsics::builtin_call_runtime_name(&c.callee)
+                    calls
+                        .get(&c.id)
+                        .and_then(Option::as_ref)
+                        .filter(|target| target.owner().is_none() && target.namespace().is_none())
+                        .and_then(|target| {
+                            crate::semantic::intrinsics::builtin_call_runtime_name(&target.name())
+                        })
                 };
                 runtime
                     .and_then(willow_abi::runtime_symbol)
@@ -770,7 +728,6 @@ impl CaptureExpressionContext<'_> {
     ) -> (u8, Span, &'static str) {
         let Self {
             id,
-            is_async: _,
             types,
             calls,
             symbols,
@@ -802,13 +759,19 @@ impl CaptureExpressionContext<'_> {
                 Expr::StaticCall(c) => Some(QualifiedName::join(&c.class, &c.method)),
                 _ => None,
             };
-            let builtin = target.as_ref().is_some_and(|target| {
-                crate::semantic::intrinsics::builtin_target_effects(target)
-                    .or_else(|| {
-                        crate::semantic::intrinsics::builtin_static_effects(target, builtin_aliases)
-                    })
-                    .is_some()
-            });
+            let source_function = matches!(e, Expr::Call(call)
+                if symbols.lookup_func(&call.callee).is_some_and(|f| f.declaration_span.end != 0));
+            let builtin = !source_function
+                && target.as_ref().is_some_and(|target| {
+                    crate::semantic::intrinsics::builtin_target_effects(target)
+                        .or_else(|| {
+                            crate::semantic::intrinsics::builtin_static_effects(
+                                target,
+                                builtin_aliases,
+                            )
+                        })
+                        .is_some()
+                });
             if builtin && let Some(target) = target {
                 result.semantic.builtin_calls.push((id, e.span(), *target));
             }
@@ -863,7 +826,13 @@ impl CaptureExpressionContext<'_> {
                 "enum-allocation",
             );
         }
-        let effects = self.effects(e);
+        let spawned = e.spawn_keyword().is_some();
+        let effects = if spawned {
+            (self.effects(e) & !RuntimeEffects::MAY_SUSPEND.bits())
+                | RuntimeEffects::MAY_ALLOCATE.bits()
+        } else {
+            self.effects(e)
+        };
         if let Some(intrinsic) = calls
             .get(&e.id())
             .and_then(|target| target.as_ref())
@@ -876,7 +845,9 @@ impl CaptureExpressionContext<'_> {
                 _ => None,
             };
             if let Some(operation) = operation {
-                result.semantic.channel_site(id, e.span(), operation);
+                result
+                    .semantic
+                    .channel_site(id, e.span(), operation, spawned);
             }
         }
         let operation = match e {
@@ -884,7 +855,6 @@ impl CaptureExpressionContext<'_> {
             Expr::New(_) => "object-allocation",
             Expr::ArrayLiteral(..) => "array-allocation",
             Expr::ObjectLiteral(_) => "object-literal-allocation",
-            Expr::Await(_) => "await",
             Expr::Select(_) => "select",
             Expr::Print(..) => "print",
             Expr::Call(c) if is_output_call(calls, c.id) => "print",
@@ -907,6 +877,38 @@ impl CaptureExpressionContext<'_> {
             Expr::Call(_) | Expr::StaticCall(_) => "builtin-call",
             _ => "expression",
         };
+        if effects != 0 {
+            result.semantic.capability(id, effects, e.span(), operation);
+        }
+        // Retain each resolved wait site, even when another operation already
+        // owns the summary's suspension bit. The wire field `awaited_type`
+        // describes the join receiver; it does not enable removed syntax.
+        if let Some(target) = calls.get(&e.id()).and_then(Option::as_ref) {
+            match (e, Intrinsic::from_function_id(target)) {
+                (Expr::MethodCall(call), Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult)) => {
+                    result.semantic.await_type(
+                        id,
+                        e.span(),
+                        types.get(&call.object.id()),
+                        true,
+                        spawned,
+                    );
+                }
+                (Expr::Call(call), _)
+                    if symbols
+                        .lookup_func(&call.callee)
+                        .is_none_or(|f| f.declaration_span.end == 0)
+                        && target.owner().is_none()
+                        && target.namespace().is_none()
+                        && matches!(target.name().as_ref(), "sleep" | "yield") =>
+                {
+                    result
+                        .semantic
+                        .await_type(id, e.span(), Some(&Type::Void), true, spawned);
+                }
+                _ => {}
+            }
+        }
         (effects, e.span(), operation)
     }
 }
@@ -1092,7 +1094,7 @@ fn snapshot_with_boundary(
     let dispatches = dispatch_queries(&captured, &resolve);
     let mut dispatch_changed_ids = std::collections::HashSet::new();
     let mut retained_synthetic = retained_synthetic;
-    let dispatch = if let Some(retained_dispatch) = retained_dispatch {
+    let mut dispatch = if let Some(retained_dispatch) = retained_dispatch {
         let owners = dispatch_owners(dispatch_retired, &captured, &nodes, &resolve, &dispatches);
         let retained = RetainedDispatch {
             state: retained_dispatch,
@@ -1109,7 +1111,13 @@ fn snapshot_with_boundary(
     } else {
         dispatch::complete(&classes, &dispatches.keys().cloned().collect())
     };
-    apply_dispatch_queries(dispatches, &dispatch.queries, &mut nodes, &mut edges);
+    complete_unknown_dispatch(
+        &mut dispatch,
+        &dispatches,
+        &nodes,
+        &mut dispatch_changed_ids,
+    );
+    apply_dispatch_queries(dispatches, &dispatch.queries, &mut edges);
     let dispatch_sites = dispatch_sites(&captured, &resolve, &dispatch.queries, &paths);
     let mut semantic = semantic::finish(
         &captured,
@@ -1124,7 +1132,17 @@ fn snapshot_with_boundary(
         },
     )?;
     attach_dispatch_targets(&mut semantic, &dispatch_sites);
-    attach_interface_calls(&mut semantic, interface_routing.calls, &paths);
+    let spawn_sites: HashMap<_, _> = captured
+        .values()
+        .flat_map(|capture| {
+            capture
+                .semantic
+                .spawn_sites
+                .iter()
+                .map(|(&site, &keyword)| (site, keyword))
+        })
+        .collect();
+    attach_interface_calls(&mut semantic, interface_routing.calls, &paths, &spawn_sites);
     for (key, targets) in edges {
         nodes.get_mut(&key).unwrap().callees = targets.into_iter().collect();
     }
@@ -1203,7 +1221,6 @@ fn snapshot_with_boundary(
     }
     semantic.instances =
         graph::Instances::new(&instance_ids, &instance_callees, &merged, &functions);
-    graph::propagate(&mut functions);
     packages::attach(frontend, &paths, &captured, &mut functions, &mut semantic)?;
     if retained.is_none() {
         attach_rust_bridges(
@@ -1227,6 +1244,8 @@ fn snapshot_with_boundary(
         functions,
         semantic,
     };
+    let spawn_only_edges = semantic::spawn_only_edges(&snapshot);
+    graph::propagate(&mut snapshot.functions, &spawn_only_edges);
     let present_generics =
         regenerates_generics && has_workspace_generics(frontend, generic_sources);
     let present_awaits = snapshot
@@ -1838,6 +1857,33 @@ where
     ) {
         let (unit, capture) = (self.unit, self.capture);
         let mut flow_reasons: HashMap<FunctionId, BTreeSet<String>> = HashMap::new();
+        let mut unknown_masks = HashMap::<FunctionId, u8>::new();
+        let mut located_unknown = std::collections::HashSet::new();
+        for (caller, span, target, _) in &capture.semantic.call_sites {
+            let recorded_unknown = capture
+                .graph
+                .get(caller)
+                .is_some_and(|sites| sites.unknown_span == Some(*span));
+            if recorded_unknown {
+                located_unknown.insert(*caller);
+            }
+            if recorded_unknown
+                || target.is_none()
+                || target.is_some_and(|target| {
+                    matches!(
+                        target.synthetic_kind(),
+                        crate::qualified_name::SyntheticKind::Indirect { .. }
+                    )
+                })
+            {
+                let mask = if capture.semantic.spawn_sites.contains_key(span) {
+                    RuntimeEffects::ALL.difference(RuntimeEffects::MAY_SUSPEND)
+                } else {
+                    RuntimeEffects::ALL
+                };
+                *unknown_masks.entry(*caller).or_default() |= mask.bits();
+            }
+        }
         for call in &capture.indirect.calls {
             flow_reasons
                 .entry(call.caller)
@@ -1854,7 +1900,9 @@ where
                     .iter()
                     .all(|target| !self.incomplete_indirect.contains(target.as_str()))
             });
-            let inferred = bounded
+            // An incomplete candidate bucket still owns its uncertainty. Do
+            // not duplicate that uncertainty as an unmasked local boundary.
+            let inferred = indirect_targets.is_some()
                 && sites.unknown_span.is_none()
                 && sites.unsupported_initialization.iter().all(|reason| {
                     matches!(
@@ -1880,7 +1928,29 @@ where
                     "indirect-or-unresolved".to_string()
                 });
             }
-            let mut bits = 0;
+            let mut bits = if unknown {
+                use crate::semantic::call_graph::UnsupportedInitialization;
+                if sites
+                    .unknown_span
+                    .is_none_or(|_| located_unknown.contains(&id))
+                    && sites.unsupported_initialization.iter().all(|reason| {
+                        matches!(
+                            reason,
+                            UnsupportedInitialization::IndirectCall
+                                | UnsupportedInitialization::UnresolvedCall
+                        )
+                    })
+                {
+                    unknown_masks
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(RuntimeEffects::ALL.bits())
+                } else {
+                    RuntimeEffects::ALL.bits()
+                }
+            } else {
+                0
+            };
             for target in &sites.targets {
                 if matches!(
                     target.synthetic_kind(),
@@ -1892,9 +1962,10 @@ where
                 if let Some(node) = nodes.get(&key_target) {
                     edges.entry(key).or_default().insert(node.id.clone());
                 } else if let Some(effects) = (self.bodyless_target_effects)(unit, target) {
-                    bits |= effects.bits();
+                    bits |= effects.bits() & sites.transmission_mask(target).bits();
                 } else {
                     unknown = true;
+                    bits |= RuntimeEffects::ALL.bits() & sites.transmission_mask(target).bits();
                     unresolved.insert(format!("{}#{}", self.paths[&key_target.0], key_target.1));
                 }
             }
@@ -1902,9 +1973,6 @@ where
             node.unresolved.extend(unresolved);
             node.unknown |= unknown;
             node.runtime_effects |= bits;
-            if unknown {
-                node.runtime_effects |= RuntimeEffects::ALL.bits();
-            }
         }
     }
 }
@@ -2062,6 +2130,7 @@ fn attach_interface_calls(
     semantic: &mut SemanticFacts,
     calls: Vec<(String, String, Span)>,
     paths: &HashMap<UnitId, String>,
+    spawn_sites: &HashMap<Span, Span>,
 ) {
     for (caller, target, span) in calls {
         if let Some(path) = paths.get(&crate::module::ModuleId(span.file_id.0)) {
@@ -2079,7 +2148,12 @@ fn attach_interface_calls(
                         start: span.start,
                         end: span.end,
                     },
-                    task_site: None,
+                    task_site: spawn_sites.get(&span).map(|keyword| Location {
+                        display: None,
+                        path: path.clone(),
+                        start: keyword.start,
+                        end: span.end,
+                    }),
                 });
         }
     }
@@ -2219,29 +2293,55 @@ fn dispatch_owners(
     owners
 }
 
-/// Routes each caller to its answered dispatch function; an unanswered query
-/// makes its callers unknown.
+/// Keep unresolved dispatch behind an explicit graph boundary, too. A caller
+/// that spawns it must not receive an unmasked local all-effects seed.
+fn complete_unknown_dispatch(
+    dispatch: &mut dispatch::Dispatch,
+    dispatches: &HashMap<(String, String), BTreeSet<CallKey>>,
+    nodes: &HashMap<CallKey, Function>,
+    changed: &mut std::collections::HashSet<String>,
+) {
+    for (key, callers) in dispatches {
+        if dispatch.queries.contains_key(key) {
+            continue;
+        }
+        let caller = &nodes[callers.first().expect("dispatch query has a caller")];
+        let id = hash(serde_json::to_vec(&("unresolved-dispatch", key)).unwrap());
+        dispatch.queries.insert(key.clone(), id.clone());
+        changed.insert(id.clone());
+        dispatch.functions.push(Function {
+            synthetic_kind: crate::qualified_name::SyntheticKind::Dispatch,
+            identity: None,
+            source_name: None,
+            body_id: None,
+            body_location: None,
+            rename_calls: vec![],
+            rename_imports: vec![],
+            id,
+            module: caller.module.clone(),
+            name: QualifiedName::join(format_args!("$dispatch${}", key.0), &key.1),
+            locations: vec![],
+            synthetic: true,
+            fingerprint: String::new(),
+            body_fingerprint: String::new(),
+            callees: vec![],
+            runtime_effects: RuntimeEffects::ALL.bits(),
+            unknown: true,
+            unresolved: vec!["unresolved-dispatch".into()],
+        });
+    }
+}
+
+/// Route each caller through its completed, possibly unknown dispatch node.
 fn apply_dispatch_queries(
     dispatches: HashMap<(String, String), BTreeSet<CallKey>>,
     queries: &HashMap<(String, String), String>,
-    nodes: &mut HashMap<CallKey, Function>,
     edges: &mut HashMap<CallKey, BTreeSet<String>>,
 ) {
     for (key, callers) in dispatches {
-        if let Some(id) = queries.get(&key) {
-            for caller in callers {
-                edges.entry(caller).or_default().insert(id.clone());
-            }
-        } else {
-            for caller in callers {
-                let node = nodes.get_mut(&caller).unwrap();
-                node.unknown = true;
-                node.unresolved.push(QualifiedName::join(
-                    format_args!("dispatch {}", key.0),
-                    &key.1,
-                ));
-                node.runtime_effects |= RuntimeEffects::ALL.bits();
-            }
+        let id = queries.get(&key).expect("completed dispatch query");
+        for caller in callers {
+            edges.entry(caller).or_default().insert(id.clone());
         }
     }
 }
@@ -2531,6 +2631,187 @@ impl TokenHashes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attach_call_sites(
+        sites: crate::semantic::call_graph::CallSites,
+        bodyless: Option<RuntimeEffects>,
+        indirect: bool,
+        spawned_unknown: Option<bool>,
+    ) -> Function {
+        let caller = FunctionId::free("caller");
+        let key = (UnitId::ENTRY, caller);
+        let unknown_span = sites.unknown_span.unwrap_or(Span::new(20, 30, 1, 1));
+        let mut semantic = semantic::Captured::default();
+        if let Some(spawned) = spawned_unknown {
+            semantic
+                .call_sites
+                .push((caller, unknown_span, None, "unknown".into()));
+            if spawned {
+                semantic.spawn_sites.insert(unknown_span, unknown_span);
+            }
+        }
+        let mut graph = CallGraph::default();
+        graph.merge(caller, sites);
+        let capture = CapturedUnit {
+            graph,
+            indirect: Default::default(),
+            semantic,
+            symbols: Default::default(),
+            symbol_owners: Default::default(),
+            symbol_details: Default::default(),
+            declarations: Default::default(),
+            identities: Default::default(),
+            lambda_names: Default::default(),
+            rename_calls: Default::default(),
+            direct: Default::default(),
+            own_effects: Default::default(),
+            dispatches: Default::default(),
+            dispatch_sites: Default::default(),
+            interfaces: Default::default(),
+            templates: Default::default(),
+        };
+        let node = serde_json::from_value(serde_json::json!({
+            "id":"caller", "module":"m", "name":"caller", "locations":[],
+            "synthetic":false, "fingerprint":"", "body_fingerprint":"",
+            "callees":[], "runtime_effects":0, "unknown":false, "unresolved":[]
+        }))
+        .unwrap();
+        let mut nodes = HashMap::from([(key, node)]);
+        let paths = HashMap::from([(UnitId::ENTRY, "main.wi".into())]);
+        let resolve = |unit, target| (unit, target);
+        let indirect_calls = if indirect {
+            HashMap::from([(key, BTreeSet::from(["bucket".into()]))])
+        } else {
+            HashMap::new()
+        };
+        let incomplete_indirect = ["bucket"].into();
+        let bodyless_target_effects = |_, _: &FunctionId| bodyless;
+        let calls = CallSites {
+            unit: UnitId::ENTRY,
+            capture: &capture,
+            paths: &paths,
+            resolve: &resolve,
+            indirect_calls: &indirect_calls,
+            incomplete_indirect: &incomplete_indirect,
+            bodyless_target_effects: &bodyless_target_effects,
+        };
+        let mut edges = HashMap::new();
+        calls.attach(&mut nodes, &mut edges);
+        nodes.remove(&key).unwrap()
+    }
+
+    #[test]
+    fn spawned_bodyless_and_missing_targets_mask_only_child_suspension() {
+        for bodyless in [Some(RuntimeEffects::ALL), None] {
+            for modes in [vec![true], vec![true, false], vec![false, true]] {
+                let mut sites = crate::semantic::call_graph::CallSites::default();
+                for &spawned in &modes {
+                    sites.record_target(FunctionId::free("callee"), spawned);
+                }
+                let node = attach_call_sites(sites, bodyless, false, None);
+                let expected = if modes == [true] {
+                    RuntimeEffects::ALL.difference(RuntimeEffects::MAY_SUSPEND)
+                } else {
+                    RuntimeEffects::ALL
+                };
+                assert_eq!(node.runtime_effects, expected.bits());
+                assert_eq!(node.unknown, bodyless.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_indirect_bucket_owns_its_unknown_effects() {
+        use crate::semantic::call_graph::{CallSites, UnsupportedInitialization};
+        let sites = CallSites {
+            has_unknown: true,
+            unsupported_initialization: [UnsupportedInitialization::IndirectCall].into(),
+            ..Default::default()
+        };
+        let node = attach_call_sites(sites.clone(), None, true, None);
+        assert_eq!(node.runtime_effects, 0);
+        assert!(!node.unknown);
+        let mut unknown_ordinary = sites;
+        unknown_ordinary.unknown_span = Some(Span::new(20, 30, 1, 1));
+        let node = attach_call_sites(unknown_ordinary, None, true, None);
+        assert_eq!(node.runtime_effects, RuntimeEffects::ALL.bits());
+        assert!(node.unknown);
+    }
+
+    #[test]
+    fn unresolved_local_boundaries_require_explicit_spawn_provenance() {
+        use crate::semantic::call_graph::{CallSites, UnsupportedInitialization};
+        for spawned in [None, Some(false), Some(true)] {
+            let sites = CallSites {
+                has_unknown: true,
+                unknown_span: Some(Span::new(20, 30, 1, 1)),
+                unsupported_initialization: [UnsupportedInitialization::UnresolvedCall].into(),
+                ..Default::default()
+            };
+            let node = attach_call_sites(sites.clone(), None, false, spawned);
+            let expected = if spawned == Some(true) {
+                RuntimeEffects::ALL.difference(RuntimeEffects::MAY_SUSPEND)
+            } else {
+                RuntimeEffects::ALL
+            };
+            assert_eq!(node.runtime_effects, expected.bits());
+            assert!(node.unknown);
+            let mut other_boundary = sites;
+            other_boundary
+                .unsupported_initialization
+                .insert(UnsupportedInitialization::RuntimeCallback);
+            let node = attach_call_sites(other_boundary, None, false, spawned);
+            assert_eq!(node.runtime_effects, RuntimeEffects::ALL.bits());
+        }
+    }
+
+    #[test]
+    fn interface_routes_keep_explicit_spawn_locations() {
+        let site = Span::new(6, 20, 1, 7);
+        let keyword = Span::new(0, 5, 1, 1);
+        let mut semantic = SemanticFacts::default();
+        let paths = HashMap::from([(crate::module::ModuleId(site.file_id.0), "main.wi".into())]);
+        attach_interface_calls(
+            &mut semantic,
+            vec![("caller".into(), "dispatch".into(), site)],
+            &paths,
+            &HashMap::from([(site, keyword)]),
+        );
+        let call = &semantic.effect_calls["caller"][0];
+        assert_eq!(call.location.start, 6);
+        assert_eq!(call.task_site.as_ref().unwrap().start, 0);
+        assert_eq!(call.task_site.as_ref().unwrap().end, 20);
+    }
+
+    #[test]
+    fn unknown_dispatch_stays_shared_behind_call_boundaries() {
+        let caller = (UnitId::ENTRY, FunctionId::free("caller"));
+        let node = attach_call_sites(Default::default(), None, false, None);
+        let nodes = HashMap::from([(caller, node)]);
+        let key = ("Owner".into(), "work".into());
+        let dispatches = HashMap::from([(key.clone(), BTreeSet::from([caller]))]);
+        let mut dispatch = dispatch::Dispatch {
+            functions: vec![],
+            queries: HashMap::new(),
+            visits: 0,
+        };
+        let mut changed = std::collections::HashSet::new();
+        complete_unknown_dispatch(&mut dispatch, &dispatches, &nodes, &mut changed);
+        complete_unknown_dispatch(&mut dispatch, &dispatches, &nodes, &mut changed);
+        assert_eq!(dispatch.functions.len(), 1);
+        let target = &dispatch.queries[&key];
+        assert!(changed.contains(target));
+        let mut edges = HashMap::new();
+        apply_dispatch_queries(dispatches, &dispatch.queries, &mut edges);
+        assert_eq!(edges[&caller], BTreeSet::from([target.clone()]));
+        assert_eq!(nodes[&caller].runtime_effects, 0);
+        assert!(dispatch.functions[0].unknown);
+        assert_eq!(
+            dispatch.functions[0].runtime_effects,
+            RuntimeEffects::ALL.bits()
+        );
+    }
+
     #[test]
     fn token_ranges_ignore_offsets_but_detect_changes_with_linear_storage() {
         for n in [16, 64, 256, 1024, 4096] {

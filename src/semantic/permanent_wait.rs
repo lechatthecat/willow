@@ -89,7 +89,7 @@ fn tracked(e: &Expr, types: &HashMap<ExprId, Type>) -> bool {
 
 fn summarize(
     f: &FunctionDecl,
-    functions: &HashMap<&str, (usize, bool)>,
+    functions: &HashMap<&str, usize>,
     types: &HashMap<ExprId, Type>,
     owners: &HashMap<ExprId, TypeId>,
     builtin_calls: &BuiltinCalls,
@@ -154,7 +154,6 @@ fn summarize(
                         | Expr::StaticCall(_)
                         | Expr::MethodCall(_)
                         | Expr::Call(_)
-                        | Expr::Await(_)
                         | Expr::Print(..)
                 ) {
                     return None;
@@ -230,17 +229,20 @@ fn summarize(
                                     *count += 1;
                                 }
                             }
-                            Intrinsic::TaskResult if builtin(&c.object, B::Task) => out = channel,
+                            Intrinsic::TaskJoin | Intrinsic::TaskJoinResult
+                                if builtin(&c.object, B::Task) =>
+                            {
+                                summary.ops.push(Op::Await {
+                                    value: channel,
+                                    span: c.span,
+                                });
+                            }
                             Intrinsic::ChannelClose => summary.ops.push(Op::Close(channel)),
                             _ => return None,
                         }
                     }
-                    Expr::Await(a) => summary.ops.push(Op::Await {
-                        value: *values.get(&a.expr.id())?,
-                        span: a.span,
-                    }),
                     Expr::Call(c) if !names.contains_key(c.callee.as_str()) => {
-                        let (function, asynchronous) = *functions.get(c.callee.as_str())?;
+                        let function = *functions.get(c.callee.as_str())?;
                         let args = c
                             .args
                             .iter()
@@ -251,7 +253,7 @@ fn summarize(
                                 values.get(&a.expr.id()).copied()
                             })
                             .collect::<Option<Vec<_>>>()?;
-                        if asynchronous {
+                        if e.spawn_keyword().is_some() {
                             summary.ops.push(Op::Spawn {
                                 out: slot,
                                 function,
@@ -539,7 +541,7 @@ pub(crate) fn check(
     let index = functions
         .iter()
         .enumerate()
-        .map(|(i, f)| (f.name.as_str(), (i, f.is_async())))
+        .map(|(i, f)| (f.name.as_str(), i))
         .collect();
     let summaries: Vec<_> = functions
         .iter()

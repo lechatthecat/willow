@@ -125,7 +125,7 @@ fn fs_12_question_mark_write() {
 #[test]
 fn fs_13_in_async_fn() {
     let (out, ok) = compile_and_run(
-        "import std::fs;\nasync fn work() -> i64 { let p = fs::temp_path(\"willow_t13\"); fs::write_string(p, \"async\"); await sleep(1); match fs::read_to_string(p) { Ok(t) => println(t), Err(e) => println(\"no\"), } fs::remove_file(p); return 1; }\nasync fn main() { await work(); }",
+        "import std::fs;\nfn work() -> i64 { let p = fs::temp_path(\"willow_t13\"); fs::write_string(p, \"async\"); sleep(1); match fs::read_to_string(p) { Ok(t) => println(t), Err(e) => println(\"no\"), } fs::remove_file(p); return 1; }\nfn main() { work(); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "async\n");
@@ -267,18 +267,18 @@ fn fs_25_async_blocking_pool_roundtrip() {
         r#"
 import std::fs;
 
-async fn main() {
+fn main() {
     let path = fs::temp_path("willow_t25");
-    match await fs::write_string_async(path, "pool") {
+    match fs::write_string_async(path, "pool").join() {
         Ok(v) => println("written"),
         Err(e) => println("write-error"),
     }
-    match await fs::read_to_string_async(path) {
+    match fs::read_to_string_async(path).join() {
         Ok(text) => println(text),
         Err(e) => println("read-error"),
     }
-    println(await fs::exists_async(path));
-    match await fs::remove_file_async(path) {
+    println(fs::exists_async(path).join());
+    match fs::remove_file_async(path).join() {
         Ok(v) => println("removed"),
         Err(e) => println("remove-error"),
     }
@@ -290,23 +290,18 @@ async fn main() {
 }
 
 #[test]
-fn fs_26_awaiting_sync_api_has_async_migration_diagnostic() {
+fn fs_26_removed_await_has_a_migration_diagnostic_for_filesystem_calls() {
     assert_compile_error_contains(
-        "import std::fs;\nasync fn main() { let value = await fs::read_to_string(\"x\"); }",
-        &[
-            "error[E0803]",
-            "synchronous filesystem operations cannot be awaited",
-            "await fs::read_to_string_async(...)",
-            "blocking pool",
-        ],
+        "import std::fs; fn main() { let value = await fs::read_to_string(\"x\"); }",
+        &["error[E0817]", "`await` has been removed"],
     );
 }
 
 #[test]
-fn fs_27_awaiting_sync_api_through_alias_preserves_alias_in_help() {
+fn fs_27_removed_await_through_an_alias_has_a_migration_diagnostic() {
     assert_compile_error_contains(
-        "import std::fs as files;\nasync fn main() { let value = await files::exists(\"x\"); }",
-        &["error[E0803]", "await files::exists_async(...)"],
+        "import std::fs as files; fn main() { let value = await files::exists(\"x\"); }",
+        &["error[E0817]", "`await` has been removed"],
     );
 }
 
@@ -316,10 +311,10 @@ fn fs_28_sync_compatibility_and_async_api_coexist() {
         r#"
 import std::fs;
 
-async fn main() {
+fn main() {
     let path = fs::temp_path("willow_t28_missing");
     println(fs::exists(path));
-    println(await fs::exists_async(path));
+    println(fs::exists_async(path).join());
 }
 "#,
     );
@@ -344,7 +339,7 @@ fn fs_29_async_burst_over_blocking_queue_capacity_all_complete() {
 import std::fs;
 import std::collections::Array;
 
-async fn main() {
+fn main() {
     let path = fs::temp_path("willow_t29_big");
     let mut payload = "x";
     let mut d = 0;
@@ -359,14 +354,14 @@ async fn main() {
     let mut mismatches = 0;
     let mut k = 0;
     while k < tasks.len() {
-        match await tasks[k] {
+        match tasks[k].join() {
             Ok(text) => { if text != payload { mismatches = mismatches + 1; } }
             Err(e) => { mismatches = mismatches + 1; }
         }
         k = k + 1;
     }
     println(mismatches);
-    match await doomed.result() { Ok(v) => println("completed"), Err(Cancelled) => println("cancelled"), }
+    match doomed.join_result() { Ok(v) => println("completed"), Err(Cancelled) => println("cancelled"), }
     fs::remove_file(path);
 }
 "#,

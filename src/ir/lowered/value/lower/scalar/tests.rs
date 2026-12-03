@@ -22,8 +22,9 @@ fn with_probe(
         panic!("probe must return the test expression");
     };
     let declarations = LoweringDeclarations::new(&hir.resolution);
-    let mut builder = Builder::new(&f.params, false, &declarations);
+    let mut builder = Builder::new(&f.params, &declarations);
     let callables = Callables {
+        defer_named_calls: false,
         signatures: hir
             .functions
             .iter()
@@ -33,7 +34,6 @@ fn with_probe(
                     CallSignature {
                         params: CallParameters::Source(&f.params),
                         output: &f.return_type,
-                        is_async: f.is_async,
                     },
                 )
             })
@@ -45,7 +45,6 @@ fn with_probe(
         locals: &mut builder.locals,
         names: &builder.local_by_name,
         callables: &callables,
-        is_async: false,
         snapshots: true,
         values: HashMap::new(),
         reference_sites: HashMap::new(),
@@ -56,14 +55,7 @@ fn with_probe(
 }
 
 fn validate<'e>(root: &'e HirExpr, ctx: &mut ScalarLowering<'_, 'e, '_>) {
-    assert!(scalar(
-        root,
-        ctx.names,
-        ctx.locals,
-        ctx.callables,
-        false,
-        ctx.plan,
-    ));
+    assert!(scalar(root, ctx.names, ctx.locals, ctx.callables, ctx.plan,));
     ctx.snapshots = ctx.plan.snapshots;
 }
 
@@ -632,14 +624,7 @@ fn scalar_visits_each_node_once_and_snapshots_each_store_operand_independently()
             |root, ctx| {
                 let mut expr = root.clone();
                 POSTORDER_VISITS.set(0);
-                lower(
-                    &mut expr,
-                    ctx.emitted,
-                    ctx.locals,
-                    ctx.names,
-                    ctx.callables,
-                    false,
-                );
+                lower(&mut expr, ctx.emitted, ctx.locals, ctx.names, ctx.callables);
                 assert_eq!(POSTORDER_VISITS.get(), 2 * width - 1);
                 assert!(!ctx.emitted.iter().any(|i| matches!(
                     i,
@@ -676,8 +661,7 @@ fn scalar_visits_each_node_once_and_snapshots_each_store_operand_independently()
                     ctx.emitted,
                     ctx.locals,
                     ctx.names,
-                    ctx.callables,
-                    false
+                    ctx.callables
                 ));
                 assert_eq!(POSTORDER_VISITS.get(), 6);
                 assert_eq!(ctx.emitted.iter().filter(|i| matches!(i, SourceInst::Compute { value: LirRvalue::Use(LirOperand::Local(source)), .. } if *source == n)).count(), 1);
@@ -739,14 +723,7 @@ fn exact_interface_arguments_validate_without_rebuilding_bindings() {
                 |root, ctx| {
                     REBUILT_TYPE_NODES.set(0);
                     DECLARED_METHOD_LOOKUPS.set(0);
-                    assert!(scalar(
-                        root,
-                        ctx.names,
-                        ctx.locals,
-                        ctx.callables,
-                        false,
-                        ctx.plan,
-                    ));
+                    assert!(scalar(root, ctx.names, ctx.locals, ctx.callables, ctx.plan,));
                     assert_eq!(DECLARED_METHOD_LOOKUPS.get(), count);
                     assert_eq!(REBUILT_TYPE_NODES.get(), 0);
                     assert!(ctx.plan.coercions.is_none());
@@ -859,9 +836,9 @@ fn rejected_formats_emit_no_prefix_bytes_instructions_or_locals() {
                             EMITTED_LITERAL_BYTES.set(0);
                             RESERVED_LOCALS.set(0);
                             if is_store {
-                                assert!(!lower_store(&store, ctx.emitted, ctx.locals, ctx.names, ctx.callables, false));
+                                assert!(!lower_store(&store, ctx.emitted, ctx.locals, ctx.names, ctx.callables));
                             } else {
-                                lower(&mut invalid, ctx.emitted, ctx.locals, ctx.names, ctx.callables, false);
+                                lower(&mut invalid, ctx.emitted, ctx.locals, ctx.names, ctx.callables);
                                 assert_eq!(invalid, original);
                             }
                             assert_eq!((EMITTED_COMPUTES.get(), EMITTED_LITERAL_BYTES.get(), RESERVED_LOCALS.get()), (0, 0, 0));
@@ -875,7 +852,7 @@ fn rejected_formats_emit_no_prefix_bytes_instructions_or_locals() {
                     EMITTED_COMPUTES.set(0);
                     EMITTED_LITERAL_BYTES.set(0);
                     RESERVED_LOCALS.set(0);
-                    lower(&mut valid, ctx.emitted, ctx.locals, ctx.names, ctx.callables, false);
+                    lower(&mut valid, ctx.emitted, ctx.locals, ctx.names, ctx.callables);
                     assert_eq!(EMITTED_LITERAL_BYTES.get(), bytes + if diverges { 0 } else { "tail=".len() });
                     assert!(EMITTED_COMPUTES.get() > 0 && RESERVED_LOCALS.get() > 0);
                 },
@@ -1183,7 +1160,6 @@ fn scalar_panic_resolution_preserves_shadowing_and_the_empty_hir_form() {
                 ctx.names,
                 ctx.locals,
                 ctx.callables,
-                false,
                 &mut plan,
             ));
             assert_eq!(REBUILT_TYPE_NODES.get(), 0);
@@ -1195,7 +1171,6 @@ fn scalar_panic_resolution_preserves_shadowing_and_the_empty_hir_form() {
                     ctx.locals,
                     ctx.names,
                     ctx.callables,
-                    false,
                     &mut plan
                 )
                 .is_err()
@@ -1273,7 +1248,6 @@ fn construction_lookups_scalar_dispatch_empty_and_missing_variants() {
             &HashMap::new(),
             &[],
             &Callables::new(resolution),
-            false,
             &mut ScalarPlan::default(),
         )
     });
@@ -1287,7 +1261,6 @@ fn inherited_method_cache_scalar_misses() {
             &HashMap::from([("x".to_owned(), LirLocalId(0))]),
             &[],
             &Callables::new(resolution),
-            false,
             &mut ScalarPlan::default(),
         )
     });

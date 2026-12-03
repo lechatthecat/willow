@@ -769,6 +769,13 @@ pub(super) fn aggregate(
     for calls in unresolved.values_mut() {
         for call in calls.iter_mut() {
             call.operation.map_call_name(source_spelling);
+            if let Some(target) = &mut call.target {
+                remap(target);
+                *target = target.rsplit_once('#').map_or_else(
+                    || source_spelling(target),
+                    |(path, name)| format!("{path}#{}", source_spelling(name)),
+                );
+            }
         }
         fn location_key(c: &semantic::UnresolvedCall) -> (&str, usize, usize) {
             let l = &c.location;
@@ -778,8 +785,11 @@ pub(super) fn aggregate(
             location_key(a)
                 .cmp(&location_key(b))
                 .then_with(|| a.operation.wire_cmp(&b.operation))
+                .then_with(|| a.target.cmp(&b.target))
         };
-        calls.sort_by(compare);
+        calls.sort_by(|a, b| {
+            compare(a, b).then_with(|| a.task_site.is_some().cmp(&b.task_site.is_some()))
+        });
         calls.dedup_by(|a, b| compare(a, b).is_eq());
     }
     semantic.unresolved_calls = unresolved;
@@ -799,15 +809,34 @@ pub(super) fn aggregate(
         effect_calls.entry(id).or_default().extend(sites);
     }
     for sites in effect_calls.values_mut() {
-        let mut seen = std::collections::HashSet::new();
-        sites.retain(|site| {
-            seen.insert((
+        let mut seen = HashMap::new();
+        let mut merged: Vec<semantic::EffectCall> = Vec::new();
+        for site in sites.drain(..) {
+            let key = (
                 site.target.clone(),
                 site.location.path.clone(),
                 site.location.start,
                 site.location.end,
-            ))
-        });
+            );
+            if let Some(&index) = seen.get(&key) {
+                let existing: &mut semantic::EffectCall = &mut merged[index];
+                if site.task_site.is_none() {
+                    existing.task_site = None;
+                }
+                if existing.indirect.is_none() {
+                    existing.indirect = site.indirect;
+                }
+                existing.fallback.extend(site.fallback);
+            } else {
+                seen.insert(key, merged.len());
+                merged.push(site);
+            }
+        }
+        for site in &mut merged {
+            site.fallback.sort_unstable();
+            site.fallback.dedup();
+        }
+        *sites = merged;
     }
     semantic.effect_calls = effect_calls;
     let mut witnesses = BTreeMap::<String, Vec<super::evidence::EffectFact>>::new();
@@ -1375,6 +1404,80 @@ mod tests {
                         .sum::<usize>()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn generic_call_site_merge_preserves_ordinary_boundaries_in_both_orders() {
+        for ordinary_first in [false, true] {
+            for i in 0..2 {
+                crate::semantic::ids::register_monomorph_name(
+                    &format!("boundary$mono${i}"),
+                    "boundary",
+                    &i.to_string(),
+                );
+                crate::semantic::ids::register_monomorph_name(
+                    &format!("missing$mono${i}"),
+                    "missing",
+                    &i.to_string(),
+                );
+            }
+            let mut functions: Vec<Function> = (0..2)
+                .map(|i| {
+                    serde_json::from_value(serde_json::json!({
+                        "id":format!("f{i}"), "module":"m.wi", "name":format!("boundary$mono${i}"),
+                        "locations":[{"path":"m.wi","start":0,"end":20}],
+                        "synthetic":false, "fingerprint":"same", "body_fingerprint":"same",
+                        "callees":[], "runtime_effects":0, "unknown":true, "unresolved":[]
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            let mut semantic = SemanticFacts::default();
+            let location = super::Location {
+                display: None,
+                path: "m.wi".into(),
+                start: 2,
+                end: 10,
+            };
+            for i in 0..2 {
+                let spawned = (i == 0) != ordinary_first;
+                semantic.effect_calls.insert(
+                    format!("f{i}"),
+                    vec![semantic::EffectCall {
+                        target: "f0".into(),
+                        indirect: Some("callback".into()),
+                        fallback: vec![format!("reason-{i}")],
+                        location: location.clone(),
+                        task_site: spawned.then(|| location.clone()),
+                    }],
+                );
+                semantic.unresolved_calls.insert(
+                    format!("f{i}"),
+                    vec![semantic::UnresolvedCall {
+                        operation: "missing".into(),
+                        target: Some(format!("m.wi#missing$mono${i}")),
+                        location: location.clone(),
+                        task_site: spawned.then(|| location.clone()),
+                    }],
+                );
+            }
+            aggregate(
+                &HashMap::new(),
+                &HashMap::new(),
+                &mut functions,
+                &mut semantic,
+            );
+            assert_eq!(functions.len(), 1);
+            let owner = &functions[0].id;
+            let calls = &semantic.effect_calls[owner];
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].task_site.is_none());
+            assert_eq!(calls[0].fallback, ["reason-0", "reason-1"]);
+            let unresolved = &semantic.unresolved_calls[owner];
+            assert_eq!(unresolved.len(), 1);
+            assert!(unresolved[0].task_site.is_none());
+            assert_eq!(unresolved[0].target.as_deref(), Some("m.wi#missing"));
         }
     }
     #[test]

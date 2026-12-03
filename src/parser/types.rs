@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn unit_task_annotation_has_no_cascades() {
         let errors = check(
-            "async fn work() {} async fn main() { let ts: Array<Task<()>> = []; ts.push(spawn work()); for t in ts { await t; } }",
+            "fn work() {} fn main() { let ts: Array<Task<()>> = []; ts.push(spawn work()); for t in ts { t.join(); } }",
         );
         assert!(errors.is_empty(), "{errors:?}");
     }
@@ -310,10 +310,10 @@ mod tests {
         for source in [
             "fn main() -> () {}",
             "fn main() -> void {}",
-            "async fn main() -> () {}",
-            "async fn work() -> () {} async fn main() { let t: Task<()> = spawn work(); await t; }",
-            "async fn work() {} async fn main() { let t: Task<void> = spawn work(); await t; }",
-            "async fn work() {} async fn main() { let t: JoinHandle<()> = spawn work(); await t; }",
+            "fn main() -> () { yield(); }",
+            "fn work() -> () {} fn main() { let t: Task<()> = spawn work(); t.join(); }",
+            "fn work() {} fn main() { let t: Task<void> = spawn work(); t.join(); }",
+            "fn work() {} fn main() { let t: JoinHandle<()> = spawn work(); t.join(); }",
             "fn consume(t: Task<()>) {} fn main() {}",
             "fn consume(ts: Array<Task<()>>) {} fn main() {}",
             "fn consume(ts: Array<Array<Task<()>>>) {} fn main() {}",
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn bare_task_declaration_does_not_cascade() {
         let errors = check(
-            "async fn work() {} async fn main() { let ts: Array<Task> = []; ts.push(spawn work()); for t in ts { await t; } }",
+            "fn work() {} fn main() { let ts: Array<Task> = []; ts.push(spawn work()); for t in ts { t.join(); } }",
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
     }
@@ -411,25 +411,22 @@ mod tests {
     fn invalid_annotations_and_await_keep_independent_errors() {
         for (source, messages) in [
             (
-                "async fn main() { let t: Task = unknown(); await t; }",
+                "fn main() { let t: Task = unknown(); t.join(); }",
                 vec![
                     "type `Task` requires type arguments",
                     "cannot find function `unknown`",
                 ],
             ),
             (
-                "fn main() { let t: Task = 1; await t; }",
-                vec![
-                    "type `Task` requires type arguments",
-                    "`await` can only be used inside an async function",
-                ],
-            ),
-            (
-                "async fn main() -> i64 { let t: Task = 1; return await t; }",
+                "fn main() { let t: Task = 1; t.join(); }",
                 vec!["type `Task` requires type arguments"],
             ),
             (
-                "async fn main() { await missing; }",
+                "fn main() -> i64 { let t: Task = 1; return t.join(); }",
+                vec!["type `Task` requires type arguments"],
+            ),
+            (
+                "fn main() { missing.join(); }",
                 vec!["cannot find variable `missing`"],
             ),
         ] {

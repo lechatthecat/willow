@@ -248,8 +248,8 @@ fn main() { println(echo(Some("abi")).unwrap()); println(echo(None).is_none()); 
 fn option_niche_22_async_frame_preserves_niche_option() {
     assert_eq!(
         run(r#"
-async fn make() -> Option<String> { await sleep(1); return Some("async"); }
-async fn main() { let value = await make(); println(value.unwrap()); }
+fn make() -> Option<String> { sleep(1); return Some("async"); }
+fn main() { let value = make(); println(value.unwrap()); }
 "#),
         "async\n"
     );

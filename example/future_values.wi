@@ -1,15 +1,17 @@
-// Copyable, allocation-free timer futures: returning, aliasing and repeated await.
-fn timer() -> Future<void> {
-    return sleep(1);
+// Explicit timer tasks: returning, aliasing, repeated joins and cancellation.
+fn timer() -> Task<void> {
+    return spawn sleep(1);
 }
 
-async fn main() {
+fn main() {
     let original = timer();
     let alias = original;
-    await alias;
-    await original;
+    alias.join();
+    original.join();
     for i in 0..1000 {
-        let unused = sleep(60000);
+        let unused = spawn sleep(60000);
+        unused.cancel();
+        unused.join_result();
     }
     println("future values ok");
 }

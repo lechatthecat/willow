@@ -131,9 +131,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             } else {
                 word
             };
+            let init = this.emit_callable_address(code, willow_abi::dispatch_layout::INIT_ENTRY);
+            let spawn = this.emit_callable_address(code, willow_abi::dispatch_layout::SPAWN_ENTRY);
+            let capability = this.callable_capability(code);
+            let capability = this.builder.ins().iconst(types::I64, capability as i64);
             let fid = this.func_id(rt::willow_function_value_slot);
             let fref = this.module.declare_func_in_func(fid, this.builder.func);
-            let call = this.builder.ins().call(fref, &[slot_ptr, word]);
+            let call = this
+                .builder
+                .ins()
+                .call(fref, &[slot_ptr, word, init, spawn, capability]);
             this.builder.inst_results(call)[0]
         })
     }

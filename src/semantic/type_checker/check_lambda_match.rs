@@ -283,12 +283,8 @@ impl TypeChecker {
     /// * `lock_depth`: the lambda is only CONSTRUCTED inside a critical
     ///   section. Its body runs whenever it is called, holding nothing, so a
     ///   `lock` there is not a nested acquisition.
-    /// * `current_async_context`: a lambda has no `async` form in the grammar,
-    ///   and the backend lifts its body into a plain private function. Leaving
-    ///   the enclosing `async fn`'s context switched on told every check in
-    ///   here that the body had a task frame to suspend into, so `await`
-    ///   passed E0801 and reached codegen, which ICEd on an unsplit await.
-    ///
+    /// * Effect evidence belongs to the lambda's callable. Creating a lambda
+    ///   does not execute its body; invocation propagates its effects.
     ///
     /// Restoring rather than clearing matters: the lambda is an expression of
     /// the enclosing body, which continues after it.
@@ -368,7 +364,6 @@ impl TypeChecker {
         let saved_lexical = std::mem::take(&mut self.local.lexical_block_depth);
         let saved_loop = std::mem::take(&mut self.local.loop_depth);
         let saved_lock = std::mem::take(&mut self.local.lock_depth);
-        let saved_async = std::mem::replace(&mut self.local.current_async_context, false);
         // A lambda written in a constructor is not the constructor: its own
         // `return value` is legal and `super.init` inside it is not.
         let saved_constructor = std::mem::take(&mut self.local.in_constructor);
@@ -401,7 +396,6 @@ impl TypeChecker {
         self.local.lexical_block_depth = saved_lexical;
         self.local.loop_depth = saved_loop;
         self.local.lock_depth = saved_lock;
-        self.local.current_async_context = saved_async;
         self.local.in_constructor = saved_constructor;
         self.local.current_effect_callable = previous_effect_callable;
         self.local.current_body = previous_body;
@@ -866,29 +860,14 @@ impl TypeChecker {
     }
 
     /// Bring a checked pattern's names into the current scope with their
-    /// types, poisoned when the pattern is invalid. In async code each name
-    /// is keyed by its source spelling's address, which the retention
-    /// analysis binds too.
-    fn bind_checked_pattern(
-        &mut self,
-        source: &Pattern,
-        bindings: Vec<PatternBinding<'_>>,
-        invalid: bool,
-    ) {
+    /// types, poisoned when the pattern is invalid.
+    fn bind_checked_pattern(&mut self, bindings: Vec<PatternBinding<'_>>, invalid: bool) {
         for binding in bindings {
             let ty = if invalid {
                 Self::error_type()
             } else {
                 binding.ty
             };
-            if self.local.current_async_context && !invalid {
-                self.record_async_local(
-                    ty.clone(),
-                    binding.name,
-                    source.span(),
-                    super::async_retention::Key::binding(binding.name),
-                );
-            }
             self.define_var(
                 binding.name.to_owned(),
                 VarInfo {
@@ -924,7 +903,7 @@ impl TypeChecker {
                         self.check_pattern(Some(&step.scrutinee), &step.pattern, &ty)
                     };
                     let invalid = self.error_generation != errors_before;
-                    self.bind_checked_pattern(&step.pattern, bindings, invalid);
+                    self.bind_checked_pattern(bindings, invalid);
                 }
             }
         }
@@ -977,7 +956,7 @@ impl TypeChecker {
 
             // Check invalid arms too, but their bindings cannot constrain types.
             self.symbols.push_scope();
-            self.bind_checked_pattern(&arm.pattern, bindings, invalid_pattern);
+            self.bind_checked_pattern(bindings, invalid_pattern);
             self.check_match_guards(&arm.guard, checked);
             let errors_before_body = self.error_generation;
             let arm_ty = self.check_match_body(
@@ -2338,6 +2317,7 @@ mod lambda_capture_tests {
         let (program, parse_errors) = crate::parser::Parser::new(tokens).parse();
         assert!(parse_errors.is_empty(), "parse errors: {parse_errors:?}");
         let mut checker = crate::semantic::TypeChecker::new();
+        checker.set_enforce_send_sync(true);
         crate::register_prelude(&mut checker).expect("prelude");
         checker.check_program(&program);
         let mut captures = Vec::new();
@@ -2743,13 +2723,13 @@ mod lambda_capture_tests {
             // ... but one that may run on another task may not capture a
             // receiver that is not Sync.
             let diagnostics = check(&format!(
-                "import std::collections::Array; async fn run(f: fn() -> i64) -> i64 {{ return f(); }} class C {{ pub v: i64; pub items: Array<i64>; pub fn m(self) {{ let me = self; let _t = spawn run(|| {receiver}.v); }} }} fn main() {{}}"
+                "import std::collections::Array; fn run(f: fn() -> i64) -> i64 {{ return f(); }} class C {{ pub v: i64; pub items: Array<i64>; pub fn m(self) {{ let me = self; let _t = spawn run(|| {receiver}.v); }} }} fn main() {{}}"
             ));
             assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
             assert_eq!(diagnostics[0].code, crate::diagnostics::ErrorCode::E2402);
             let rendered = format!("{:?}", diagnostics[0]);
             assert!(
-                rendered.contains(&format!("captures `{receiver}`")),
+                rendered.contains(&format!("captured variable `{receiver}`")),
                 "{rendered}"
             );
             assert!(rendered.contains("Send + Sync"), "{rendered}");
@@ -2837,8 +2817,7 @@ mod lambda_capture_tests {
     #[test]
     fn c33_a_task_local_lambda_is_not_a_shareable_value() {
         err(
-            "async fn apply(g: fn(i64) -> i64, v: i64) -> i64 { return g(v); } \
-             fn main() { let mut y = 1; let t = spawn apply(|x: i64| { y = y + x; return y; }, 2); }",
+            "fn apply(g: fn(i64) -> i64, v: i64) -> i64 { return g(v); } fn main() { let mut y = 1; let t = spawn apply(|x: i64| { y = y + x; return y; }, 2); }",
             "E2402",
         );
     }

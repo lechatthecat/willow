@@ -73,7 +73,7 @@ fn main() {
 /// Async recovery across a suspension: the recovered task resumes after its
 /// scope and still awaits normally.
 const ASYNC_LOOP: &str = r#"
-async fn worker(tag: i64) -> i64 {
+fn worker(tag: i64) -> i64 {
     let mut status = 0;
     if true {
         defer match recover() {
@@ -85,14 +85,14 @@ async fn worker(tag: i64) -> i64 {
         }
         status = 1;
     }
-    await sleep(1);
+    sleep(1);
     return status;
 }
 
-async fn main() {
+fn main() {
     let mut total = 0;
     for i in 0..6 {
-        total = total + await worker(i);
+        total = total + worker(i);
     }
     println(total);
 }
@@ -154,7 +154,7 @@ fn psr_06_async_recovery_under_every_stress_mode() {
 /// interleave on the pool. Each reports its own outcome through its return
 /// value, keeping the program's output deterministic.
 const PARALLEL_WORKERS: &str = r#"
-async fn worker(tag: i64) -> i64 {
+fn worker(tag: i64) -> i64 {
     let mut status = 0;
     if true {
         defer match recover() {
@@ -170,11 +170,11 @@ async fn worker(tag: i64) -> i64 {
         }
         status = 1;
     }
-    await sleep(1);
+    sleep(1);
     return status;
 }
 
-async fn main() {
+fn main() {
     let a = spawn worker(0);
     let b = spawn worker(1);
     let c = spawn worker(2);
@@ -182,12 +182,12 @@ async fn main() {
     let e = spawn worker(4);
     let f = spawn worker(5);
     let mut total = 0;
-    total = total + await a;
-    total = total + await b;
-    total = total + await c;
-    total = total + await d;
-    total = total + await e;
-    total = total + await f;
+    total = total + a.join();
+    total = total + b.join();
+    total = total + c.join();
+    total = total + d.join();
+    total = total + e.join();
+    total = total + f.join();
     println(total);
 }
 "#;
@@ -215,7 +215,7 @@ fn psr_08_eight_worker_pool_under_allocation_stress() {
 #[test]
 fn psr_09_preemption_does_not_disturb_recovery() {
     let source = r#"
-async fn spin(tag: i64) -> i64 {
+fn spin(tag: i64) -> i64 {
     let mut sum = 0;
     if true {
         defer match recover() {
@@ -232,10 +232,10 @@ async fn spin(tag: i64) -> i64 {
     return sum;
 }
 
-async fn main() {
+fn main() {
     let first = spawn spin(1);
     let second = spawn spin(2);
-    println(await first + await second);
+    println(first.join() + second.join());
 }
 "#;
     let out = run_stress(
@@ -250,23 +250,23 @@ async fn main() {
 #[test]
 fn psr_10_single_poll_task_budget_spans_the_recovery_continuation() {
     let source = r#"
-async fn work() -> i64 {
+fn work() -> i64 {
     let mut value = 0;
     if true {
         defer match recover() {
             Some(_) => {},
             None => {}
         }
-        await sleep(1);
+        sleep(1);
         panic("budgeted");
     }
-    await sleep(1);
+    sleep(1);
     value = 7;
     return value;
 }
 
-async fn main() {
-    println(await work());
+fn main() {
+    println(work());
 }
 "#;
     let out = run_stress(
@@ -455,7 +455,7 @@ fn dispatch(input: i64) -> i64 {
     return handler.handle(input);
 }
 
-async fn serve(input: i64) -> i64 {
+fn serve(input: i64) -> i64 {
     let mut value = -1;
     if true {
         defer match recover() {
@@ -464,15 +464,15 @@ async fn serve(input: i64) -> i64 {
         }
         value = dispatch(input);
     }
-    await sleep(1);
+    sleep(1);
     return value;
 }
 
-async fn main() {
+fn main() {
     let good = spawn serve(21);
     let bad = spawn serve(-1);
-    println(await good);
-    println(await bad);
+    println(good.join());
+    println(bad.join());
 }
 "#;
     let out = run_stress(
@@ -626,21 +626,21 @@ fn main() {
 #[test]
 fn psr_21_strict_await_of_cancelled_task_is_recoverable_under_stress() {
     let source = r#"
-async fn slow() -> i64 {
-    await sleep(5000);
+fn slow(gate: Channel<i64>) -> i64 {
+    gate.recv();
     return 1;
 }
 
-async fn main() {
-    let task = spawn slow();
-    await sleep(5);
+fn main() {
+    let gate = Channel<i64>::new();
+    let task = spawn slow(gate);
     task.cancel();
     if true {
         defer match recover() {
             Some(info) => println("recovered"),
             None => {}
         }
-        println(await task);
+        println(task.join());
     }
     println(task.is_cancelled());
 }
@@ -657,12 +657,13 @@ async fn main() {
 #[test]
 fn psr_22_cancel_cleanup_stays_non_panic_beside_a_recovering_task() {
     let source = r#"
-async fn cleaned() {
+fn cleaned(ready: Channel<i64>, gate: Channel<i64>) {
     defer println("cleaned");
-    await sleep(5000);
+    ready.send(1);
+    gate.recv();
 }
 
-async fn recovering() -> i64 {
+fn recovering() -> i64 {
     let mut value = 0;
     if true {
         defer match recover() {
@@ -671,18 +672,20 @@ async fn recovering() -> i64 {
         }
         panic("sibling");
     }
-    await sleep(1);
+    sleep(1);
     value = 5;
     return value;
 }
 
-async fn main() {
-    let task = spawn cleaned();
+fn main() {
+    let ready = Channel<i64>::new();
+    let gate = Channel<i64>::new();
+    let task = spawn cleaned(ready, gate);
     let peer = spawn recovering();
-    await sleep(10);
+    ready.recv();
     task.cancel();
-    println(await peer);
-    await sleep(30);
+    println(peer.join());
+    task.join_result();
     println(task.is_cancelled());
 }
 "#;
@@ -699,7 +702,7 @@ async fn main() {
 #[test]
 fn psr_23_channel_peer_progresses_after_the_producer_recovers() {
     let source = r#"
-async fn producer(ch: Channel<i64>) {
+fn producer(ch: Channel<i64>) {
     if true {
         defer match recover() {
             Some(_) => {},
@@ -715,7 +718,7 @@ async fn producer(ch: Channel<i64>) {
     ch.close();
 }
 
-async fn main() {
+fn main() {
     let ch = Channel<i64>::with_capacity(1);
     let task = spawn producer(ch);
     let mut total = 0;
@@ -724,7 +727,7 @@ async fn main() {
         total = total + ch.recv();
         received = received + 1;
     }
-    await task;
+    task.join();
     println(total);
 }
 "#;
@@ -740,7 +743,7 @@ async fn main() {
 #[test]
 fn psr_24_sequential_worker_reuse_does_not_bleed_panic_state() {
     let source = r#"
-async fn request(id: i64) -> i64 {
+fn request(id: i64) -> i64 {
     let mut handled = 0;
     if true {
         defer match recover() {
@@ -757,15 +760,15 @@ async fn request(id: i64) -> i64 {
             panic("fault-{}", id);
         }
     }
-    await sleep(1);
+    sleep(1);
     return handled;
 }
 
-async fn main() {
+fn main() {
     let mut own = 0;
     let mut clean = 0;
     for i in 0..12 {
-        let result = await request(i);
+        let result = request(i);
         if result == 1 {
             own = own + 1;
         }
@@ -822,14 +825,14 @@ fn helper() {
     panic("async-deep");
 }
 
-async fn work() {
-    await sleep(1);
+fn work() {
+    sleep(1);
     helper();
 }
 
-async fn main() {
+fn main() {
     println("start");
-    await work();
+    work();
     println("unreachable");
 }
 "#;
@@ -895,21 +898,21 @@ fn main() {
 #[test]
 fn psr_29_unhandled_panic_on_a_worker_pool_aborts_the_process() {
     let source = r#"
-async fn faulty() {
-    await sleep(1);
+fn faulty() {
+    sleep(1);
     panic("pool-fault");
 }
 
-async fn healthy() -> i64 {
-    await sleep(1);
+fn healthy() -> i64 {
+    sleep(1);
     return 1;
 }
 
-async fn main() {
+fn main() {
     let bad = spawn faulty();
     let good = spawn healthy();
-    println(await good);
-    await bad;
+    println(good.join());
+    bad.join();
     println("unreachable");
 }
 "#;

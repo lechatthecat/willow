@@ -84,11 +84,11 @@ impl Drop for Fixture {
 fn async_bridge_scalar_smoke() {
     let f = Fixture::new();
     f.sources(
-        "import native::add; async fn main() { println(await add(20,22)); }",
+        "import native::add; fn main() { println(add(20,22)); let f = add; println(f(19,23)); println((spawn f(18,24)).join()); }",
         "pub async fn add(a:i64,b:i64)->i64 { a+b }",
     );
     let result = f.successful(&["run", "--offline"]);
-    assert_eq!(String::from_utf8_lossy(&result.stdout), "42\n");
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "42\n42\n42\n");
 }
 
 #[test]
@@ -99,27 +99,27 @@ fn async_bridge_owned_values_under_moving_gc() {
 import std::collections;
 import native::{integer, float, boolean, touch, text, bytes, texts, floats,
     bools, optional, nested, pair, result, make, packet, Packet};
-async fn main() {
-    println(await integer(-9223372036854775807) == -9223372036854775807);
-    println(await float(2.5) == 2.5);
-    println(await boolean(true));
-    println(!(await boolean(false)));
-    await touch();
-    println(await text("héllo") == "héllo");
-    println(await text("") == "");
-    let b = await bytes([0,128,255]); println(b[2] == 255);
-    let s = await texts(["a","日本語"]); println(s[1] == "日本語");
-    let floats = await floats([1.25,2.5]); println(floats[1] == 2.5);
-    let bools = await bools([false,true]); println(bools[1]);
-    println((await optional(Some(42))).unwrap() == 42);
-    println((await optional(None)).is_none());
-    println((await nested(Some(Some("nested")))).unwrap().unwrap() == "nested");
-    println((await pair(Ok(42))).unwrap() == 42);
-    println((await pair(Err(true))).is_err());
-    println((await result(Ok("ok"))).unwrap() == "ok");
-    println((await result(Err("error"))).is_err());
-    use r = await make(); println(await r.read() == 42);
-    let p = await packet(new Packet("record",42)); println(p.text == "record" && p.number == 42);
+fn main() {
+    println(integer(-9223372036854775807) == -9223372036854775807);
+    println(float(2.5) == 2.5);
+    println(boolean(true));
+    println(!(boolean(false)));
+    touch();
+    println(text("héllo") == "héllo");
+    println(text("") == "");
+    let b = bytes([0,128,255]); println(b[2] == 255);
+    let s = texts(["a","日本語"]); println(s[1] == "日本語");
+    let floats = floats([1.25,2.5]); println(floats[1] == 2.5);
+    let bools = bools([false,true]); println(bools[1]);
+    println((optional(Some(42))).unwrap() == 42);
+    println((optional(None)).is_none());
+    println((nested(Some(Some("nested")))).unwrap().unwrap() == "nested");
+    println((pair(Ok(42))).unwrap() == 42);
+    println((pair(Err(true))).is_err());
+    println((result(Ok("ok"))).unwrap() == "ok");
+    println((result(Err("error"))).is_err());
+    use r = make(); println(r.read() == 42);
+    let p = packet(new Packet("record",42)); println(p.text == "record" && p.number == 42);
 }
 "#,
         r#"
@@ -159,32 +159,25 @@ pub async fn packet(p:Packet)->Packet { p }
 fn async_bridge_diagnostics_and_query() {
     let f = Fixture::new();
     let decl = "import native::touch;";
+    for body in [
+        "fn main() { (spawn touch()).join(); }",
+        "fn helper() { (spawn touch()).join(); } fn main() { helper(); }",
+        "fn main() { let f = || { (spawn touch()).join(); }; f(); }",
+        "fn main() { let f = touch; f(); (spawn f()).join(); }",
+        "@effects(no_suspend) fn helper() { let t = spawn touch(); } fn main() { helper(); }",
+        "fn main() { let m = Mutex::new(0); lock m as v { let t = spawn touch(); } }",
+    ] {
+        f.sources(&format!("{decl} {body}"), "pub async fn touch() {}");
+        f.successful(&["check", "."]);
+    }
     for (body, code) in [
-        ("fn main() { spawn touch(); }", "E0801"),
         (
-            "fn helper() { spawn touch(); } fn main() { helper(); }",
-            "E0801",
+            "fn helper() { touch(); } fn main() { let m = Mutex::new(0); lock m as v { helper(); } }",
+            "E2604",
         ),
         (
-            "async fn main() { let f = || { spawn touch(); }; }",
-            "E0801",
-        ),
-        (
-            "@effects(no_suspend) async fn helper() { let t = spawn touch(); } async fn main() { await helper(); }",
+            "@effects(no_suspend) fn helper() { touch(); } fn main() { helper(); }",
             "E2612",
-        ),
-        ("async fn main() { let f = touch; }", "E1012"),
-        (
-            "async fn main() { let m = Mutex::new(0); lock m as v { let t = spawn touch(); } }",
-            "E2604",
-        ),
-        (
-            "async fn helper() { await touch(); } async fn main() { let m = Mutex::new(0); lock m as v { await helper(); } }",
-            "E2604",
-        ),
-        (
-            "@effects(no_suspend) async fn helper() { await touch(); } async fn main() { await helper(); }",
-            "E2610",
         ),
     ] {
         f.sources(&format!("{decl} {body}"), "pub async fn touch() {}");
@@ -200,14 +193,9 @@ fn async_bridge_diagnostics_and_query() {
         "import native; fn main() { spawn native::touch(); }",
         "pub async fn touch() {}",
     );
-    let output = f.command(&["check", "."]);
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("E0801"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    f.successful(&["check", "."]);
     f.sources(
-        &format!("{decl} async fn main() {{ await touch(); }}"),
+        &format!("{decl} fn main() {{ touch(); }}"),
         "pub async fn touch() {}",
     );
     let output = f.successful(&["query", "rust-bridge", "--offline", "--format", "json"]);
@@ -223,17 +211,17 @@ fn async_bridge_worker_progress_and_cancel_drop() {
     let f = Fixture::new();
     f.sources(r#"
 import native::{pending, started, drops, drop_started, release_drop};
-async fn heartbeat() -> i64 { await yield(); return 42; }
-async fn main() {
+fn heartbeat() -> i64 { yield(); return 42; }
+fn main() {
     let task = spawn pending();
-    while !(await started()) { await yield(); }
-    println(await heartbeat());
+    while !(started()) { yield(); }
+    println(heartbeat());
     task.cancel();
-    while !drop_started() { await yield(); }
-    println(await heartbeat());
+    while !drop_started() { yield(); }
+    println(heartbeat());
     release_drop();
-    await task.result();
-    println(await drops());
+    task.join_result();
+    println(drops());
 }
 "#, r#"
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -283,7 +271,7 @@ pub async fn drops()->i64 { DROPS.load(Ordering::SeqCst) }
 fn async_bridge_poll_panic_is_a_willow_error() {
     let f = Fixture::new();
     f.sources(
-        "import native::fail; async fn main() { println(await fail()); }",
+        "import native::fail; fn main() { println(fail()); }",
         "pub async fn fail()->i64 { panic!(\"future failure\") }",
     );
     let output = f.command(&["run", "--offline"]);
@@ -322,11 +310,11 @@ fn async_bridge_cancel_destructor_panic_is_a_willow_error() {
     f.sources(
         r#"
 import native::{pending, started};
-async fn main() {
+fn main() {
     let task = spawn pending();
-    while !(await started()) { await yield(); }
+    while !(started()) { yield(); }
     task.cancel();
-    await task.result();
+    task.join_result();
 }
 "#,
         r#"
@@ -398,12 +386,12 @@ fn async_bridge_many_pending_futures_resume_without_lost_wakes() {
         r#"
 import std::collections::Array;
 import native::{wait, release};
-async fn main() {
+fn main() {
     let tasks: Array<Task<i64>> = [];
     for n in 0..256 { tasks.push(spawn wait(n)); }
-    await release();
+    release();
     let mut total = 0;
-    for n in 0..256 { total = total + await tasks[n]; }
+    for n in 0..256 { total = total + tasks[n].join(); }
     println(total);
 }
 "#,
@@ -449,12 +437,12 @@ pub async fn release() {
 fn async_bridge_borrowed_native_inputs_keep_owned_storage() {
     let f = Fixture::new();
     f.sources(
-        r#"import native::{text, bytes}; async fn main() {
+        r#"import native::{text, bytes}; fn main() {
             let text_task = spawn text("owned 日本語");
             let byte_task = spawn bytes([0,128,255]);
-            await yield();
-            println(await text_task);
-            println((await byte_task)[2] == 255);
+            yield();
+            println(text_task.join());
+            println((byte_task.join())[2] == 255);
         }"#,
         r#"
 async fn suspend_once() {
@@ -487,7 +475,7 @@ pub async fn bytes(s:&[u8])->Vec<u8> { suspend_once().await; s.to_vec() }
 fn async_bridge_rejects_non_send_futures() {
     let f = Fixture::new();
     f.sources(
-        "import native::hold; async fn main() { println(await hold()); }",
+        "import native::hold; fn main() { println(hold()); }",
         "pub async fn hold()->i64 {let value=std::rc::Rc::new(42); std::future::pending::<()>().await; *value}",
     );
     let output = f.command(&["build", "--offline"]);
@@ -506,9 +494,9 @@ fn async_bridge_owned_record_aliases_do_not_shadow_native_types() {
         r#"
 import std::collections::Array;
 import native::{bytes, texts, usize, Texts};
-async fn main() {
-    let a = await bytes(new usize([0,255]));
-    let b = await texts(new Texts(["owned"]));
+fn main() {
+    let a = bytes(new usize([0,255]));
+    let b = texts(new Texts(["owned"]));
     println(a.values[1] == 255 && b.values[0] == "owned");
 }
 "#,
@@ -528,7 +516,7 @@ pub async fn texts(v: Texts)->Texts { v }
 fn async_bridge_reserved_record_names_are_diagnosed() {
     let f = Fixture::new();
     f.sources(
-        "import native; async fn main() {}",
+        "import native; fn main() {}",
         "pub struct Vec { pub values: std::vec::Vec<String> } pub async fn texts(v: Vec)->Vec { v }",
     );
     let output = f.command(&["check", "--offline"]);

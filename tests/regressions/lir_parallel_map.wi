@@ -32,8 +32,8 @@ fn plus_ten(value: i64) -> i64 {
 
 // The result comes back in SOURCE order however the chunks finish, so a mapped
 // array can be compared against a literal.
-async fn squares(values: FrozenArray<i64>) -> String {
-    let mapped = await parallel::map(values, square);
+fn squares(values: FrozenArray<i64>) -> String {
+    let mapped = parallel::map(values, square).join();
     return mapped.to_string();
 }
 
@@ -58,20 +58,20 @@ fn counting(n: i64) -> FrozenArray<i64> {
 
 // A mapped array can be frozen again and mapped again, so the output of one
 // call is the input of the next.
-async fn twice_over(values: FrozenArray<i64>) -> String {
-    let once = await parallel::map(values, square);
-    let again = await parallel::map(once.freeze(), plus_ten);
+fn twice_over(values: FrozenArray<i64>) -> String {
+    let once = parallel::map(values, square).join();
+    let again = parallel::map(once.freeze(), plus_ten).join();
     return again.to_string();
 }
 
 // The same frozen input mapped repeatedly in a loop. The handle is rooted for
 // the length of each call and the root is popped when the call returns, so the
 // depth is back where it started every time round.
-async fn repeated(values: FrozenArray<i64>, rounds: i64) -> i64 {
+fn repeated(values: FrozenArray<i64>, rounds: i64) -> i64 {
     let mut total = 0;
     let mut i = 0;
     while i < rounds {
-        let mapped = await parallel::map(values, square);
+        let mapped = parallel::map(values, square).join();
         total = total + mapped[i];
         i = i + 1;
     }
@@ -80,44 +80,44 @@ async fn repeated(values: FrozenArray<i64>, rounds: i64) -> i64 {
 
 // Two maps in flight at once, joined in the opposite order from the one they
 // were started in — the handles are independent.
-async fn interleaved(left: FrozenArray<i64>, right: FrozenArray<i64>) -> String {
+fn interleaved(left: FrozenArray<i64>, right: FrozenArray<i64>) -> String {
     let first = parallel::map(left, square);
     let second = parallel::map(right, plus_ten);
-    let tail = (await second).to_string();
-    return (await first).to_string() + " " + tail;
+    let tail = (second.join()).to_string();
+    return (first.join()).to_string() + " " + tail;
 }
 
 // Cancelling the task reports `Cancelled` rather than a partial result: there
 // is no half-mapped array to observe.
-async fn cancelled(values: FrozenArray<i64>) -> String {
+fn cancelled(values: FrozenArray<i64>) -> String {
     let mapping = parallel::map(values, square);
     mapping.cancel();
-    return match await mapping.result() {
+    return match mapping.join_result() {
         Ok(mapped) => "unexpected success",
         Err(Cancelled) => "cancelled",
     };
 }
 
-async fn main() {
+fn main() {
     let values: Array<i64> = [5, 1, 4, 2, 3];
     let frozen = values.freeze();
 
-    println(await squares(frozen));
-    println((await start(frozen)).to_string());
+    println(squares(frozen));
+    println((start(frozen).join()).to_string());
 
     // A contextual lambda is a mapper too, and cannot capture.
     let doubled = parallel::map(frozen, |value| value * 2);
-    println((await doubled).to_string());
+    println((doubled.join()).to_string());
 
-    println(await twice_over(frozen));
-    println((await repeated(frozen, 4)).to_string());
-    println(await interleaved(frozen, frozen));
+    println(twice_over(frozen));
+    println((repeated(frozen, 4)).to_string());
+    println(interleaved(frozen, frozen));
 
     // An empty input and a single element both complete without a chunk split.
     let empty: Array<i64> = [];
-    println((await parallel::map(empty.freeze(), square)).to_string());
+    println((parallel::map(empty.freeze(), square).join()).to_string());
 
     // Large enough that the cancel lands before the mapping finishes.
     let big = counting(50000);
-    println(await cancelled(big));
+    println(cancelled(big));
 }

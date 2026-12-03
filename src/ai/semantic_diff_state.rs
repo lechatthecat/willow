@@ -520,7 +520,7 @@ impl Capture {
                     &mut self.contract_index,
                     &hash(&key),
                     &key,
-                    hash_serialized(&contract)?,
+                    hash_serialized(&(&contract, self.panic_evidence.get(&key)))?,
                 );
                 self.contracts.insert(key, contract);
             }
@@ -706,6 +706,15 @@ impl Capture {
             self.baseline.refresh_effect_fact_index(key)?;
             self.fact_updates += 1;
             if let Some(contract) = self.contracts.get(key) {
+                // A dependency can invalidate a proof without changing this
+                // body's source or runtime effect bits. Keep that evidence in
+                // the persistent comparison index, updating only patched owners.
+                Node::insert(
+                    &mut self.contract_index,
+                    &hash(key),
+                    key,
+                    hash_serialized(&(contract, self.panic_evidence.get(key)))?,
+                );
                 if bits & contract_bits(contract) != 0
                     || (f.unknown && contract_bits(contract) != 0)
                 {

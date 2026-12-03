@@ -162,20 +162,20 @@ fn async_frame_shadowed_locals_get_distinct_slots() {
     // inner write must not clobber the outer. Run under GC
     // stress so a mis-traced/aliased slot is caught.
     let src = r#"
-async fn work() -> String {
+fn work() -> String {
     let s = "outer";
-    await sleep(1);
+    sleep(1);
     if s == "outer" {
         let s = "inner";
-        await sleep(1);
+        sleep(1);
         println(s);
     }
-    await sleep(1);
+    sleep(1);
     return s;
 }
 
-async fn main() {
-    let r = await work();
+fn main() {
+    let r = work();
     println(r);
 }
 "#;

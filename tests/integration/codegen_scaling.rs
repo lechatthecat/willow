@@ -37,7 +37,7 @@
 //!   8 a defer body reading a local sees that path's value
 //!   9 a recovered panic still runs the pending defers
 //!  10 a reference-parameter call keeps its own local cleanup
-//!  11 an async fn's defers survive the poll-shaped body
+//!  11 an fn's defers survive the poll-shaped body
 //!  12 an async cancellation runs the cleanup region that suspends
 //!  13 `into` references are independent of the conversion-site count
 //!  14 a non-virtual `into` stays a direct call
@@ -53,7 +53,8 @@
 
 use super::support::{
     compile_and_collect_defined_symbols, compile_and_collect_relocation_targets_all,
-    compile_and_collect_relocations_by_section, compile_and_run, compile_and_run_gc_stress,
+    compile_and_collect_relocations_by_function, compile_and_collect_relocations_by_section,
+    compile_and_run, compile_and_run_gc_stress,
 };
 
 /// No extra compiler environment: the ordinary debug build.
@@ -63,7 +64,7 @@ const PLAIN: [(&str, &str); 0] = [];
 fn select_cleanup_call_sites_scale_linearly_with_aliased_arms() {
     for cases in [1, 4, 16, 64] {
         let mut source =
-            String::from("async fn main() { let c = Channel<i64>::new(); c.send(1); select {\n");
+            String::from("fn main() { let c = Channel<i64>::new(); c.send(1); select {\n");
         for _ in 0..cases {
             source.push_str("let value = c.recv() => { println(value); }\n");
         }
@@ -286,15 +287,7 @@ fn main() { println(work(0)); println(work(1)); }
 #[test]
 fn scaling_11_async_defers_survive_the_poll_shaped_body() {
     let (out, ok) = compile_and_run(
-        "async fn work(n: i64) -> i64 {
-    defer println(1);
-    defer println(2);
-    await sleep(1);
-    if n == 0 { return 10; }
-    return 20;
-}
-async fn main() { println(await work(0)); println(await work(1)); }
-",
+        "fn work(n: i64) -> i64 {\n    defer println(1);\n    defer println(2);\n    sleep(1);\n    if n == 0 { return 10; }\n    return 20;\n}\nfn main() { println(work(0)); println(work(1)); }\n",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "2\n1\n10\n2\n1\n20\n");
@@ -307,21 +300,27 @@ fn scaling_12_async_cancellation_runs_a_suspending_cleanup_region() {
     // re-enters the region, which a cleanup shared through a block parameter
     // could not survive (the selector's block would not dominate the switch).
     let (out, ok) = compile_and_run(
-        "fn cleanup(ok: bool) -> Result<void, String> {
+        r#"fn cleanup(ok: bool) -> Result<void, String> {
     if ok { return Ok(); }
-    return Err(\"cleanup failed\");
+    return Err("cleanup failed");
 }
-async fn normal() { defer { match cleanup(false) { Ok(_) => {}, Err(_) => println(\"normal cleanup\"), } } }
-async fn waiting() { defer { match cleanup(false) { Ok(_) => {}, Err(_) => println(\"cancel cleanup\"), } } await sleep(5000); }
-async fn main() {
-    await normal();
-    let task = spawn waiting();
-    await sleep(20);
+fn normal() { defer { match cleanup(false) { Ok(_) => {}, Err(_) => println("normal cleanup"), } } }
+fn waiting(ready: Channel<i64>, hold: Channel<i64>) {
+    defer { match cleanup(false) { Ok(_) => {}, Err(_) => println("cancel cleanup"), } }
+    ready.send(1);
+    hold.recv();
+}
+fn main() {
+    normal();
+    let ready = Channel<i64>::new();
+    let hold = Channel<i64>::new();
+    let task = spawn waiting(ready, hold);
+    ready.recv();
     task.cancel();
-    await sleep(50);
+    match task.join_result() { Ok(_) => println("unexpected completion"), Err(Cancelled) => {} }
     println(task.is_cancelled());
 }
-",
+"#,
     );
     assert!(ok, "{out}");
     assert_eq!(out, "normal cleanup\ncancel cleanup\ntrue\n");
@@ -376,19 +375,29 @@ fn into_references(source: &str) -> usize {
 /// the emitter decided to make; a data slot holding it is a vtable or
 /// class-descriptor entry that exists once per class either way.
 fn into_references_by_role(source: &str) -> (usize, usize) {
-    let relocations = compile_and_collect_relocations_by_section(source, &PLAIN, false);
+    let relocations = compile_and_collect_relocations_by_function(source, &PLAIN, false);
     let mut text = 0;
     let mut data = 0;
-    for (role, name) in &relocations {
-        if !(name.ends_with(".into") || name.contains(".into$")) {
-            continue;
-        }
-        if role == "text" {
+    let mut init_slots = 0;
+    let mut spawn_slots = 0;
+    for (owner, name) in &relocations {
+        let native = name.ends_with(".into") || name.ends_with(".into$0$virtual_thunk");
+        if owner == "data" {
+            if native {
+                data += 1;
+            } else if name.ends_with(".into$init") || name.ends_with(".into$1$virtual_thunk") {
+                init_slots += 1;
+            } else if name.ends_with(".into$spawn") || name.ends_with(".into$2$virtual_thunk") {
+                spawn_slots += 1;
+            }
+        } else if native && !owner.ends_with("$init$run") {
             text += 1;
-        } else {
-            data += 1;
         }
     }
+    // The three dispatch entries have identical cardinality. Preserve the
+    // original native-body counts, and independently pin both added entries.
+    assert_eq!(init_slots, data);
+    assert_eq!(spawn_slots, data);
     (text, data)
 }
 
@@ -438,7 +447,8 @@ fn fails() -> Result<i64, OneErr> { return Result::Err(new OneErr()); }
         source.push_str("}\n");
         let names = compile_and_collect_relocation_targets_all(&source, &PLAIN);
         assert_eq!(
-            count_of(&names, |name| name.contains("into$virtual_thunk")),
+            count_of(&names, |name| name.contains(".into$")
+                && name.ends_with("$virtual_thunk")),
             0,
             "nothing can override it, so no thunk: {names:?}"
         );
@@ -630,6 +640,28 @@ fn scaling_23_call_instructions_are_counted_apart_from_table_slots() {
     assert_eq!(data, 2 * 17);
 }
 
+// Cleanup-only native callees need no task adapter. Assert its absence while
+// retaining the exact cleanup-count constraints on user bodies.
+fn cleanup_body_call_count(source: &str) -> usize {
+    let relocations = compile_and_collect_relocations_by_function(source, &PLAIN, false);
+    let mut adapters = 0;
+    let mut body = 0;
+    for (owner, target) in relocations {
+        if target.ends_with("finish_handle") {
+            if owner.ends_with("finish_handle$init$run") {
+                adapters += 1;
+            } else {
+                body += 1;
+            }
+        }
+    }
+    assert_eq!(
+        adapters, 0,
+        "cleanup-only callees need no native task adapter"
+    );
+    body
+}
+
 // runtime-call cancellation edges share a terminal flush.
 fn cancellation_sites(defers: usize, sites: usize, branches: bool) -> String {
     let mut source =
@@ -745,9 +777,10 @@ fn native_cleanup_machine_calls_share_registered_prefixes() {
         for shape in ["flat", "interleaved", "nested"] {
             let mut baseline = 0;
             for (bindings, exits) in [(4, 4), (4, 32), (16, 32), (64, 64)] {
-                let prefix = if asynchronous { "async " } else { "" };
-                let mut source =
-                    format!("fn finish_handle(n:i64) {{ println(n); }} {prefix}fn work(n:i64) {{");
+                let prelude = if asynchronous { "yield();" } else { "" };
+                let mut source = format!(
+                    "fn finish_handle(n:i64) {{ println(n); }} fn work(n:i64) {{ {prelude}"
+                );
                 for i in 0..bindings {
                     if shape == "nested" {
                         source.push_str("if n >= 0 {");
@@ -765,14 +798,9 @@ fn native_cleanup_machine_calls_share_registered_prefixes() {
                 if shape == "nested" {
                     source.push_str(&"}".repeat(bindings));
                 }
-                source.push_str(if asynchronous {
-                    "} async fn main() { await work(0); }"
-                } else {
-                    "} fn main() { work(0); }"
-                });
-                let names = compile_and_collect_relocation_targets_all(&source, &PLAIN);
-                let calls = count_of(&names, |name| name.ends_with("finish_handle"));
-                assert!(calls >= bindings, "missing cleanup calls: {names:?}");
+                source.push_str("} fn main() { work(0); }");
+                let calls = cleanup_body_call_count(&source);
+                assert!(calls >= bindings, "missing cleanup calls");
                 if bindings == 4 && exits == 4 {
                     baseline = calls;
                 }
@@ -792,22 +820,21 @@ fn native_cleanup_machine_calls_share_registered_prefixes() {
 #[test]
 fn native_cleanup_nested_dispatch_preserves_exit_depth_after_suspension() {
     for asynchronous in [false, true] {
-        let prefix = if asynchronous { "async " } else { "" };
+        let prelude = if asynchronous { "yield();" } else { "" };
         let mut source =
-            format!("fn finish_handle(n:i64) {{ println(n); }} {prefix}fn work(n:i64) {{");
+            format!("fn finish_handle(n:i64) {{ println(n); }} fn work(n:i64) {{ {prelude}");
         for i in 0..8 {
             source.push_str(&format!(
                 "if n >= 0 {{ defer finish_handle({i}); if n == {i} {{ return; }}"
             ));
             if asynchronous {
-                source.push_str("await sleep(1);");
+                source.push_str("sleep(1);");
             }
         }
         source.push_str(&"}".repeat(8));
-        source.push_str(&format!("}} {prefix}fn main() {{"));
+        source.push_str("} fn main() {");
         for n in [-1, 0, 3, 7, 99] {
-            let call = if asynchronous { "await " } else { "" };
-            source.push_str(&format!("{call}work({n}); println(-9);"));
+            source.push_str(&format!("work({n}); println(-9);"));
         }
         source.push('}');
         let (out, ok) = compile_and_run(&source);
@@ -830,8 +857,7 @@ fn native_cleanup_prepared_reference_try_exits_share_actions() {
         }
         source.push_str(&"consume(&total, maybe(n)?);".repeat(exits));
         source.push_str("return Ok(total); } fn main() { match work(0) { Ok(v)=>println(v), Err(e)=>println(e) } }");
-        let names = compile_and_collect_relocation_targets_all(&source, &PLAIN);
-        let calls = count_of(&names, |name| name.ends_with("finish_handle"));
+        let calls = cleanup_body_call_count(&source);
         assert_eq!(calls, 5 * bindings, "bindings={bindings} exits={exits}");
         println!("prepared_try bindings={bindings} exits={exits} cleanup_calls={calls}");
         let (output, ok) = compile_and_run(&source);
@@ -861,8 +887,7 @@ fn native_cleanup_retained_reference_break_and_continue_share_actions() {
                 source.push_str(&format!("if n=={i} {{ {jump}; }}"));
             }
             source.push_str("} println(9); } }); return total; } fn main() { println(work(0)); }");
-            let names = compile_and_collect_relocation_targets_all(&source, &PLAIN);
-            let calls = count_of(&names, |name| name.ends_with("finish_handle"));
+            let calls = cleanup_body_call_count(&source);
             if bindings == 2 && exits == 1 {
                 baseline = calls;
             }
@@ -909,8 +934,7 @@ fn native_cleanup_abandoned_preparations_preserve_outer_calls() {
                 source.push_str(
                     "} println(9); } }); return total; } fn main() { println(work(0)); }",
                 );
-                let names = compile_and_collect_relocation_targets_all(&source, &PLAIN);
-                let calls = count_of(&names, |name| name.ends_with("finish_handle"));
+                let calls = cleanup_body_call_count(&source);
                 if bindings == 2 && exits == 1 {
                     baseline = calls;
                 }
@@ -947,9 +971,9 @@ fn native_cleanup_async_abandoned_method_preserves_outer_preparation() {
             let source = format!(
                 r#"
             class C {{ pub fn consume(self, total:&mut i64, n:void) {{ total=total+1; }} }}
-            async fn main() {{ let c=new C(); let mut total=0;
+            fn main() {{ let c=new C(); let mut total=0;
                 c.consume(&total, match 0 {{ _ => {{ let mut i=0; {loop_head} {{
-                    defer println(7); i=i+1; await sleep(1);
+                    defer println(7); i=i+1; sleep(1);
                     c.consume(&total, match i {{ 1 => {{ {jump}; }}, _ => {{}} }});
                 }} }} }}); println(total);
             }}

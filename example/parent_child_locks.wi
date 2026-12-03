@@ -14,7 +14,7 @@ class Account {
     }
 }
 
-async fn deposit(slot: Mutex<Mutex<i64>>, amount: i64) -> i64 {
+fn deposit(slot: Mutex<Mutex<i64>>, amount: i64) -> i64 {
     lock slot as balance {
         lock balance as mut value {
             value = value + amount;
@@ -23,7 +23,7 @@ async fn deposit(slot: Mutex<Mutex<i64>>, amount: i64) -> i64 {
     }
 }
 
-async fn replace_then_read(slot: Mutex<Mutex<i64>>) -> i64 {
+fn replace_then_read(slot: Mutex<Mutex<i64>>) -> i64 {
     lock slot as mut balance {
         balance = Mutex::new(100);
         lock balance as value {
@@ -32,7 +32,7 @@ async fn replace_then_read(slot: Mutex<Mutex<i64>>) -> i64 {
     }
 }
 
-async fn read_account(slot: Mutex<Account>) -> i64 {
+fn read_account(slot: Mutex<Account>) -> i64 {
     lock slot as account {
         lock account.balance as value {
             return value;
@@ -51,7 +51,7 @@ class Node {
 }
 
 // Nesting two `Mutex<Node>` is rejected, so walk with one node locked at a time.
-async fn total(head: Mutex<Node>) -> i64 {
+fn total(head: Mutex<Node>) -> i64 {
     let mut sum = 0;
     let mut current: Option<Mutex<Node>> = Option::Some(head);
     while let Some(cell) = current {
@@ -63,13 +63,13 @@ async fn total(head: Mutex<Node>) -> i64 {
     return sum;
 }
 
-async fn main() {
+fn main() {
     let slot = Mutex::new(Mutex::new(1));
-    println(await deposit(slot, 2));
-    println(await deposit(slot, 3));
-    println(await replace_then_read(slot));
-    println(await deposit(slot, 1));
-    println(await read_account(Mutex::new(new Account(7))));
+    println(deposit(slot, 2));
+    println(deposit(slot, 3));
+    println(replace_then_read(slot));
+    println(deposit(slot, 1));
+    println(read_account(Mutex::new(new Account(7))));
     let tail = Mutex::new(new Node(2, Option::None));
-    println(await total(Mutex::new(new Node(1, Option::Some(tail)))));
+    println(total(Mutex::new(new Node(1, Option::Some(tail)))));
 }

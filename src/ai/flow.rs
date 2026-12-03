@@ -154,7 +154,6 @@ impl Body {
             }
             Expr::MethodCall(c) => Some(Operation::Method(c.method.to_string())),
             Expr::Print(..) => Some("io:print".into()),
-            Expr::Await(_) => Some("wait:await".into()),
             Expr::Select(_) => Some("wait:select".into()),
             Expr::New(_) => Some("allocate:new".into()),
             _ => None,

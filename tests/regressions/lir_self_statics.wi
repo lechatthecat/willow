@@ -40,7 +40,7 @@ class Ticket implements Describes {
 
     // `Self::` in a loop body, in a match arm and in a `defer` body — the
     // enclosing class is the same in all three.
-    pub async fn total(rounds: i64) -> i64 {
+    pub fn total(rounds: i64) -> i64 {
         let mut sum = 0;
         let mut i = 0;
         while i < rounds {
@@ -71,7 +71,7 @@ class Ticket implements Describes {
         slot = slot + self.seat;
     }
 
-    pub async fn doubled() -> i64 {
+    pub fn doubled() -> i64 {
         return self.seat * 2;
     }
 }
@@ -97,14 +97,14 @@ fn boxed_description() -> String {
     return d.describe();
 }
 
-async fn main() {
+fn main() {
     let a = Ticket::next();
     let b = Ticket::next();
     println(a.seat);
     println(b.seat);
     println(Ticket::issued);
     println(b.describe());
-    println(await b.total(4));
+    println(b.total(4));
     println(b.graded(0));
     println(b.graded(1));
     println(b.announced());
@@ -112,7 +112,7 @@ async fn main() {
     let mut running = 40;
     b.add_to(&running);
     println(running);
-    println(await b.doubled());
+    println(b.doubled());
 
     let plain: Row = new Row(3);
     let wide: Row = new WideRow(3);

@@ -1,5 +1,4 @@
 mod method_owners;
-mod task_dispatch;
 
 use crate::diagnostics::Span;
 use crate::module::ModuleId;
@@ -15,7 +14,6 @@ pub(crate) enum SymbolRead {
     Function(String),
     Class(String),
     MethodOwner(String, String),
-    TaskDispatch(String, String),
     Enum(String),
     EnumBare(String),
     Interface(String),
@@ -193,7 +191,6 @@ pub struct FuncInfo {
     pub param_infos: Vec<ParamInfo>,
     pub return_type: Type,
     pub public: bool,
-    pub is_async: bool,
     pub declaration_span: Span,
     pub module_path: Option<String>,
     /// The value of a module-level `const`; `None` for every
@@ -278,7 +275,6 @@ pub struct MethodInfo {
     /// `static fn` — class-level method with no receiver, called as
     /// `Type::method(...)`. Drives `::` vs `.` resolution.
     pub is_static: bool,
-    pub is_async: bool,
     pub return_type: Type,
     pub public: bool,
     pub protected: bool,
@@ -450,8 +446,6 @@ pub struct SymbolTable {
     #[serde(skip)]
     method_owners: Rc<std::cell::RefCell<method_owners::MethodOwners>>,
     #[serde(skip)]
-    task_dispatch: Rc<std::cell::RefCell<task_dispatch::TaskDispatch>>,
-    #[serde(skip)]
     bare_enum_names: Rc<std::cell::RefCell<Option<std::collections::HashSet<String>>>>,
     #[serde(with = "declaration_rc")]
     declarations: Rc<DeclarationSymbols>,
@@ -469,7 +463,6 @@ impl std::ops::DerefMut for SymbolTable {
         self.precheck_values = Default::default();
         self.bare_enum_names = Default::default();
         self.method_owners = Default::default();
-        self.task_dispatch = Default::default();
         Rc::make_mut(&mut self.declarations)
     }
 }
@@ -609,9 +602,6 @@ impl SymbolTable {
             SymbolRead::MethodOwner(class, method) => {
                 serde_json::to_value(self.resolved_method_class(class, method))
             }
-            SymbolRead::TaskDispatch(class, method) => {
-                serde_json::to_value(self.dispatch_may_start_task(class, method))
-            }
             SymbolRead::Enum(name) => serde_json::to_value(self.lookup_enum(name)),
             SymbolRead::EnumBare(name) => serde_json::to_value(self.enum_nameable_bare(name)),
             SymbolRead::Interface(name) => serde_json::to_value(self.lookup_interface(name)),
@@ -632,7 +622,6 @@ impl SymbolTable {
             precheck_values: Rc::clone(&self.precheck_values),
             bare_enum_names: Rc::clone(&self.bare_enum_names),
             method_owners: Rc::clone(&self.method_owners),
-            task_dispatch: Rc::clone(&self.task_dispatch),
             declarations: Rc::clone(&self.declarations),
         }
     }
@@ -645,7 +634,6 @@ impl SymbolTable {
             precheck_values: Default::default(),
             bare_enum_names: Default::default(),
             method_owners: Default::default(),
-            task_dispatch: Default::default(),
             declarations: Rc::new(DeclarationSymbols {
                 modules: self
                     .modules
@@ -965,27 +953,6 @@ impl SymbolTable {
             );
         }
     }
-    fn precheck_dispatch_read(&self, read: SymbolRead, value: bool) {
-        use crate::semantic::type_checker::precheck_journal as journal;
-        if !journal::is_active() {
-            return;
-        }
-        let writes = journal::take_dirty_symbols()
-            .into_iter()
-            .filter_map(|key| {
-                let read: SymbolRead = serde_json::from_value(key.key.clone()?).ok()?;
-                matches!(read, SymbolRead::Class(_) | SymbolRead::Interface(_)).then(|| {
-                    let output = self.precheck_output(&read);
-                    (key, output)
-                })
-            })
-            .collect();
-        journal::record_dispatch(journal::DispatchEvent {
-            writes,
-            read: serde_json::to_value(read).unwrap(),
-            result: value,
-        });
-    }
     fn precheck_symbol_write(&self, read: SymbolRead) {
         use crate::semantic::type_checker::precheck_journal as journal;
         if journal::is_active() {
@@ -1117,7 +1084,6 @@ mod tests {
             param_infos: vec![],
             return_type: ty,
             public: true,
-            is_async: false,
             declaration_span: Span::dummy(),
             module_path: None,
             constant: None,

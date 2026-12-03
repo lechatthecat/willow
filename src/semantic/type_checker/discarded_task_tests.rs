@@ -4,18 +4,20 @@ use crate::diagnostics::Severity;
 #[test]
 fn discarded_task_warning_cases() {
     for body in [
-        "sleep(1);",
-        "yield();",
-        "if true { sleep(1); }",
-        "while false { yield(); }",
+        "factory();",
+        "factory();",
+        "if true { factory(); }",
+        "while false { factory(); }",
         "let task = spawn work(); task;",
         "true ? spawn work() : spawn work();",
-        "sleep(1); yield();",
-        "let task = spawn work(); task.result();",
-        "let s = TaskScope::new(); let t = s.add(spawn work()); t; await s.finish();",
+        "factory(); factory();",
+        "let task = spawn work(); let view = task; view;",
+        "let s = TaskScope::new(); let t = s.add(spawn work()); t; s.finish().join();",
         "let s = TaskScope::new(); s.finish();",
     ] {
-        let source = format!("async fn work() -> i64 {{ return 1; }} async fn main() {{ {body} }}");
+        let source = format!(
+            "fn work() -> i64 {{ return 1; }} fn factory() -> Task<i64> {{ return spawn work(); }} fn main() {{ {body} }}"
+        );
         let diagnostics = check_source(&source);
         assert!(!diagnostics.is_empty(), "missing warning: {source}");
         for diagnostic in &diagnostics {
@@ -30,12 +32,16 @@ fn discarded_task_warning_cases() {
                 diagnostic
                     .helps
                     .iter()
-                    .any(|help| help.contains("await ...") && help.contains("let _"))
+                    .any(|help| help.contains(".join()") && help.contains("let _"))
             );
         }
         assert_eq!(
             diagnostics.len(),
-            if body == "sleep(1); yield();" { 2 } else { 1 },
+            if body == "factory(); factory();" {
+                2
+            } else {
+                1
+            },
             "{source}"
         );
     }
@@ -44,11 +50,11 @@ fn discarded_task_warning_cases() {
 #[test]
 fn discarded_task_consumed_values_are_quiet() {
     for body in [
-        "await work();",
-        "await sleep(1);",
-        "await yield();",
-        "let task = spawn work(); await task;",
-        "let task = sleep(1); await task;",
+        "work();",
+        "sleep(1);",
+        "yield();",
+        "let task = spawn work(); task.join();",
+        "let task = spawn sleep(1); task.join();",
         "let _ = spawn work();",
         "let _detached = spawn work();",
         "spawn work();",
@@ -56,19 +62,19 @@ fn discarded_task_consumed_values_are_quiet() {
         "(spawn work());",
         "if true { spawn work(); }",
         "while false { spawn work(); }",
-        "let value = await work();",
-        "println(await work());",
+        "let value = work();",
+        "println(work());",
         "1;",
         "plain();",
         "let value = 1; value;",
-        "if true { await work(); }",
-        "while false { await work(); }",
-        "let s = TaskScope::new(); s.add(spawn work()); await s.finish();",
-        "let s = TaskScope::new(); let c = s.child(); c.add(spawn work()); await s.finish();",
-        "let s = TaskScope::new(); if true { s.add(spawn work()); } await s.finish();",
+        "if true { work(); }",
+        "while false { work(); }",
+        "let s = TaskScope::new(); s.add(spawn work()); s.finish().join();",
+        "let s = TaskScope::new(); let c = s.child(); c.add(spawn work()); s.finish().join();",
+        "let s = TaskScope::new(); if true { s.add(spawn work()); } s.finish().join();",
     ] {
         let source = format!(
-            "fn plain() -> i64 {{ return 1; }} async fn work() -> i64 {{ return 1; }} async fn main() {{ {body} }}"
+            "fn plain() -> i64 {{ return 1; }} fn work() -> i64 {{ return 1; }} fn main() {{ {body} }}"
         );
         let diagnostics = check_source(&source);
         assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
@@ -78,37 +84,37 @@ fn discarded_task_consumed_values_are_quiet() {
 #[test]
 fn discarded_task_call_forms_and_value_contexts() {
     for (source, expected) in [
-        ("async fn work() {} fn main() { spawn work(); }", 0),
+        ("fn work() {} fn main() { spawn work(); }", 0),
         (
-            "async fn work<T>(value: T) -> T { return value; } async fn main() { spawn work(1); }",
+            "fn work<T>(value: T) -> T { return value; } fn main() { spawn work(1); }",
             0,
         ),
         (
-            "class C { pub async fn work(self) -> i64 { return 1; } } async fn main() { let c = new C(); spawn c.work(); }",
+            "class C { pub fn work(self) -> i64 { return 1; } } fn main() { let c = new C(); spawn c.work(); }",
             0,
         ),
         (
-            "async fn work() -> i64 { return 1; } fn factory() -> Task<i64> { return spawn work(); } async fn main() { factory(); }",
+            "fn work() -> i64 { return 1; } fn factory() -> Task<i64> { return spawn work(); } fn main() { factory(); }",
             1,
         ),
         (
-            "async fn work() -> i64 { return 1; } fn factory() -> Task<i64> { return spawn work(); } async fn main() { await factory(); }",
+            "fn work() -> i64 { return 1; } fn factory() -> Task<i64> { return spawn work(); } fn main() { factory().join(); }",
             0,
         ),
         (
-            "async fn work() -> i64 { return 1; } async fn main() { let task = match true { true => spawn work(), false => spawn work() }; await task; }",
+            "fn work() -> i64 { return 1; } fn main() { let task = match true { true => spawn work(), false => spawn work() }; task.join(); }",
             0,
         ),
         (
-            "async fn work() -> i64 { return 1; } async fn main() { match true { true => spawn work(), false => spawn work() }; }",
+            "fn work() -> i64 { return 1; } fn main() { match true { true => spawn work(), false => spawn work() }; }",
             1,
         ),
         (
-            "async fn work() -> i64 { return 1; } async fn main() { let task = spawn work(); await task.result(); }",
+            "fn work() -> i64 { return 1; } fn main() { let task = spawn work(); task.join_result(); }",
             0,
         ),
         (
-            "async fn work() -> i64 { return 1; } fn consume(task: Task<i64>) {} async fn main() { consume(spawn work()); }",
+            "fn work() -> i64 { return 1; } fn consume(task: Task<i64>) {} fn main() { consume(spawn work()); }",
             0,
         ),
     ] {
@@ -125,15 +131,15 @@ fn discarded_task_call_forms_and_value_contexts() {
 fn discarded_task_diagnostics_scale_with_statements() {
     for count in [1, 8, 64, 256] {
         let source = format!(
-            "async fn work() -> i64 {{ return 1; }} async fn main() {{ {} }}",
-            "sleep(1);".repeat(count)
+            "fn work() -> i64 {{ return 1; }} fn factory() -> Task<i64> {{ return spawn work(); }} fn main() {{ {} }}",
+            "factory();".repeat(count)
         );
         let diagnostics = check_source(&source);
         assert_eq!(diagnostics.len(), count);
         for (index, diagnostic) in diagnostics.iter().enumerate() {
             assert_eq!(diagnostic.code, ErrorCode::W0802);
             let span = diagnostic.primary_span().unwrap();
-            assert_eq!(&source[span.start..span.end], "sleep");
+            assert_eq!(&source[span.start..span.end], "factory");
             if index > 0 {
                 assert!(span.start > diagnostics[index - 1].primary_span().unwrap().start);
             }
@@ -144,7 +150,7 @@ fn discarded_task_diagnostics_scale_with_statements() {
 #[test]
 fn discarded_task_invalid_calls_do_not_add_warnings() {
     for body in ["sleep(true);", "sleep();", "missing();", "spawn work(1);"] {
-        let source = format!("async fn work() {{}} async fn main() {{ {body} }}");
+        let source = format!("fn work() {{}} fn main() {{ {body} }}");
         let diagnostics = check_source(&source);
         assert!(diagnostics.iter().any(|d| d.severity == Severity::Error));
         assert!(

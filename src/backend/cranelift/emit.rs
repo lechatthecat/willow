@@ -8,6 +8,90 @@ use willow_abi::runtime_symbols::names as rt;
 
 use super::*;
 
+/// Read the task-owned panic depth through the pinned generated context.
+/// Native task adapters use the same intrinsic as ordinary generated calls.
+pub(super) fn emit_panic_depth(
+    builder: &mut FunctionBuilder<'_>,
+    pointer: cranelift_codegen::ir::Type,
+) -> cranelift_codegen::ir::Value {
+    let context = builder.ins().get_pinned_reg(pointer);
+    let address = builder.ins().load(
+        pointer,
+        MemFlagsData::trusted(),
+        context,
+        willow_abi::generated_context::PANIC_DEPTH_OFFSET,
+    );
+    let depth = builder
+        .ins()
+        .atomic_load(pointer, MemFlagsData::trusted(), address);
+    let maximum = builder.ins().iconst(pointer, i32::MAX as i64);
+    let saturated = builder.ins().umin(depth, maximum);
+    builder.ins().ireduce(types::I32, saturated)
+}
+
+/// Register a root after a dominating reservation has admitted this generated
+/// context and reserved enough entries. Reload the base on every push: a callee
+/// may have grown the backing vector since the reservation was checked.
+pub(super) fn emit_reserved_root_push(
+    builder: &mut FunctionBuilder<'_>,
+    pointer: cranelift_codegen::ir::Type,
+    addr: cranelift_codegen::ir::Value,
+) {
+    let context = builder.ins().get_pinned_reg(pointer);
+    let flags = MemFlagsData::trusted();
+    let top = builder.ins().load(
+        pointer,
+        flags,
+        context,
+        willow_abi::generated_context::ROOT_TOP_OFFSET,
+    );
+    let base = builder.ins().load(
+        pointer,
+        flags,
+        context,
+        willow_abi::generated_context::ROOT_BASE_OFFSET,
+    );
+    let offset = builder.ins().ishl_imm_u(top, 3);
+    let entry = builder.ins().iadd(base, offset);
+    builder.ins().store(flags, addr, entry, 0);
+    let next = builder.ins().iadd_imm_u(top, 1);
+    builder.ins().store(
+        flags,
+        next,
+        context,
+        willow_abi::generated_context::ROOT_TOP_OFFSET,
+    );
+    if *crate::diagnostic_settings::PANIC_DEPTH_LOAD_LOG {
+        eprintln!("[inline-root-push]");
+    }
+}
+
+/// Pop already-registered generated roots without a runtime round trip. A
+/// reservation or an earlier runtime push has established the root-stack owner;
+/// the pinned context is the same state used by the runtime root API.
+pub(super) fn emit_root_pop(
+    builder: &mut FunctionBuilder<'_>,
+    pointer: cranelift_codegen::ir::Type,
+    count: cranelift_codegen::ir::Value,
+) {
+    let context = builder.ins().get_pinned_reg(pointer);
+    let top = builder.ins().load(
+        pointer,
+        MemFlagsData::trusted(),
+        context,
+        willow_abi::generated_context::ROOT_TOP_OFFSET,
+    );
+    let count = builder.ins().uextend(pointer, count);
+    let count = builder.ins().umin(count, top);
+    let next = builder.ins().isub(top, count);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        next,
+        context,
+        willow_abi::generated_context::ROOT_TOP_OFFSET,
+    );
+}
+
 /// The vtable data symbol for boxing `class_name` into `interface_name`, or
 /// `None` when no such vtable was registered.
 ///
@@ -43,7 +127,7 @@ pub(super) fn resolve_vtable_id(
 }
 
 impl<'a, 'b> FuncGen<'a, 'b> {
-    /// One cold capacity/ownership path per synchronous function. The final
+    /// One cold capacity/ownership path per function invocation or poll. The final
     /// count is the maximum live lexical root depth across all emitted paths,
     /// including cleanup. Loop scopes pop before their next iteration.
     pub(super) fn begin_root_reservation(&mut self) {
@@ -72,11 +156,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .builder
             .ins()
             .icmp(IntCC::UnsignedLessThanOrEqual, needed, limit);
-        let reservation = RootReservation {
-            count: count_inst,
-            check: self.builder.func.dfg.value_def(fits).inst().unwrap(),
-            base: self.roots.gc_root_count,
-        };
         let cold = self.builder.create_block();
         let ready = self.builder.create_block();
         self.builder.set_cold_block(cold);
@@ -85,11 +164,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder.seal_block(cold);
         let id = self.func_id(rt::willow_reserve_roots);
         let callee = self.module.declare_func_in_func(id, self.builder.func);
-        self.builder.ins().call(callee, &[count]);
+        let cold_call = self.builder.ins().call(callee, &[count]);
         self.builder.ins().jump(ready, &[]);
         self.builder.switch_to_block(ready);
         self.builder.seal_block(ready);
-        reservation
+        RootReservation {
+            count: count_inst,
+            check: self.builder.func.dfg.value_def(fits).inst().unwrap(),
+            cold_call,
+            base: self.roots.gc_root_count,
+        }
     }
 
     pub(super) fn finish_root_reservation(&mut self) {
@@ -139,6 +223,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             unreachable!("root reservation constant");
         }
         if count == 0 {
+            // Debug codegen need not fold the always-ready branch. Remove the
+            // unreachable runtime call structurally so a rootless invocation
+            // neither needs admission nor retains a reserve relocation.
+            self.builder.func.layout.remove_inst(reservation.cold_call);
             self.builder.func.dfg.insts[reservation.check] =
                 cranelift_codegen::ir::InstructionData::UnaryImm {
                     opcode: cranelift_codegen::ir::Opcode::Iconst,
@@ -205,33 +293,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let ptr_ty = reference_type(self.module.target_config());
         let addr = self.builder.ins().stack_addr(ptr_ty, slot, 0);
         if self.roots.root_reservation.is_some() {
-            let context = self.builder.ins().get_pinned_reg(ptr_ty);
-            let flags = MemFlagsData::trusted();
-            let top = self.builder.ins().load(
-                ptr_ty,
-                flags,
-                context,
-                willow_abi::generated_context::ROOT_TOP_OFFSET,
-            );
-            let base = self.builder.ins().load(
-                ptr_ty,
-                flags,
-                context,
-                willow_abi::generated_context::ROOT_BASE_OFFSET,
-            );
-            let offset = self.builder.ins().ishl_imm_u(top, 3);
-            let entry = self.builder.ins().iadd(base, offset);
-            self.builder.ins().store(flags, addr, entry, 0);
-            let next = self.builder.ins().iadd_imm_u(top, 1);
-            self.builder.ins().store(
-                flags,
-                next,
-                context,
-                willow_abi::generated_context::ROOT_TOP_OFFSET,
-            );
-            if *crate::diagnostic_settings::PANIC_DEPTH_LOAD_LOG {
-                eprintln!("[inline-root-push]");
-            }
+            emit_reserved_root_push(self.builder, ptr_ty, addr);
             self.roots.root_peak_count =
                 self.roots.root_peak_count.max(self.roots.gc_root_count + 1);
         } else {

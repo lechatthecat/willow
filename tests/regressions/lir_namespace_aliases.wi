@@ -45,10 +45,10 @@ fn is_failure(error: IoError) -> bool {
 }
 
 // The `_async` entries carry the alias too, and each one parks the task.
-async fn async_roundtrip(path: String, text: String) -> Result<String, IoError> {
-    (await files::write_string_async(path, text))?;
-    let back = (await files::read_to_string_async(path))?;
-    (await files::remove_file_async(path))?;
+fn async_roundtrip(path: String, text: String) -> Result<String, IoError> {
+    (files::write_string_async(path, text).join())?;
+    let back = (files::read_to_string_async(path).join())?;
+    (files::remove_file_async(path).join())?;
     return Ok(back);
 }
 
@@ -59,8 +59,8 @@ fn arg_count() -> i64 {
 }
 
 // `parallel::map` under an alias: a frozen array and a bare function address.
-async fn squares(values: FrozenArray<i64>) -> String {
-    let mapped = await par::map(values, square);
+fn squares(values: FrozenArray<i64>) -> String {
+    let mapped = par::map(values, square).join();
     return mapped.to_string();
 }
 
@@ -72,7 +72,7 @@ fn bound() -> Result<bool, IoError> {
     return Ok(address != "");
 }
 
-async fn main() {
+fn main() {
     let path = files::temp_path("willow_lir_alias");
 
     match roundtrip(path, "aliased on disk") {
@@ -81,16 +81,16 @@ async fn main() {
     }
     println(files::exists(path));
 
-    match await async_roundtrip(path, "aliased by a task") {
+    match async_roundtrip(path, "aliased by a task") {
         Ok(text) => println(text),
         Err(error) => println(is_failure(error)),
     }
-    println(await files::exists_async(path));
+    println(files::exists_async(path).join());
 
     println(arg_count().to_string());
 
     let values: Array<i64> = [4, 2, 3];
-    println(await squares(values.freeze()));
+    println(squares(values.freeze()));
 
     match bound() {
         Ok(reachable) => println(reachable),

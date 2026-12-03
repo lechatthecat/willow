@@ -1018,7 +1018,8 @@ fn builtin_dispatch_resolves_once_per_call() {
             .sum();
         use crate::ir::lowered::{LirInst, LirRvalue};
         use crate::semantic::intrinsics::AdtMethod;
-        let mut adt_sites = [0; 3];
+        let mut adt_sites = [0; 4];
+        let mut callbacks = 0;
         for instr in lir
             .functions
             .iter()
@@ -1031,14 +1032,27 @@ fn builtin_dispatch_resolves_once_per_call() {
             } = instr
             {
                 match method {
-                    AdtMethod::Map => adt_sites[0] += 1,
-                    AdtMethod::IsSome => adt_sites[1] += 1,
-                    AdtMethod::IsOk => adt_sites[2] += 1,
+                    AdtMethod::IsSome => adt_sites[0] += 1,
+                    AdtMethod::IsOk => adt_sites[1] += 1,
+                    AdtMethod::Unwrap => adt_sites[2] += 1,
+                    AdtMethod::UnwrapErr => adt_sites[3] += 1,
                     _ => panic!("unexpected Option/Result instruction: {method}"),
                 }
             }
+            if matches!(
+                instr,
+                LirInst::Compute {
+                    value: LirRvalue::IndirectCall { .. },
+                    ..
+                }
+            ) {
+                callbacks += 1;
+            }
         }
-        assert_eq!(adt_sites, [2 * n, n, n]);
+        // Both callback methods are explicit CFG now. Their tag/payload
+        // primitives reuse the checked identity without new method resolution.
+        assert_eq!(adt_sites, [2 * n, 2 * n, 2 * n, n]);
+        assert_eq!(callbacks, 2 * n);
         assert_eq!(METHOD_LOOKUPS.with(|count| count.get()), checked_lookups);
         assert_eq!(RECEIVER_LOOKUPS.with(|count| count.get()), resolutions);
         println!(

@@ -80,8 +80,9 @@ impl Parser {
         while !self.check(TokenKind::RBrace) && !self.at_eof() {
             if matches!(
                 self.peek_kind(),
-                TokenKind::Fn | TokenKind::Pub | TokenKind::Class | TokenKind::Async
-            ) {
+                TokenKind::Fn | TokenKind::Pub | TokenKind::Class
+            ) || (self.check(TokenKind::Async) && matches!(self.peek_kind_at(1), TokenKind::Fn))
+            {
                 return Err(self
                     .err_at(
                         ErrorCode::E0103,
@@ -295,7 +296,12 @@ impl Parser {
                     self.advance();
                     return;
                 }
-                TokenKind::Fn | TokenKind::Pub | TokenKind::Async if brace_depth == 0 => return,
+                TokenKind::Fn | TokenKind::Pub if brace_depth == 0 => return,
+                TokenKind::Async
+                    if brace_depth == 0 && matches!(self.peek_kind_at(1), TokenKind::Fn) =>
+                {
+                    return;
+                }
                 TokenKind::LBrace => {
                     brace_depth += 1;
                     self.advance();

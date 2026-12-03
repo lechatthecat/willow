@@ -4,7 +4,7 @@
 //! `Sync`  = a value may be shared by multiple workers/tasks concurrently.
 //!
 //! The compiler INFERS these structurally (users may not implement them — see
-//! Send/Sync checking / E2401). These predicates are the foundation for spawn/async
+//! Send/Sync checking / E2401). These predicates are the foundation for spawn
 //! capture checking, `Task<T>` Send analysis, and frozen
 //! collections.
 //!
@@ -60,6 +60,11 @@ fn is_value_type(ty: &Type) -> bool {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SPAWN_CAPTURE_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 #[willow_continuations::checker]
 impl TypeChecker {
     pub(super) fn capture_is_shareable(&self, ty: &Type, cache: &mut MarkerCache) -> bool {
@@ -97,10 +102,11 @@ impl TypeChecker {
         result
     }
 
-    /// Check the arguments passed to an async fn call: each value is captured
-    /// into a `Task` that may run on another worker, so a GC-reference argument
-    /// must be `Sync` or pass the deferred exclusive collection-loan proof.
-    /// A scalar/value argument must be `Send`. Reports E2402 per offending argument.
+    /// Check the arguments of a `spawn`: each value is captured into a
+    /// `Task` that may run on another worker, so a GC-reference argument must
+    /// be `Sync` or pass the deferred exclusive collection-loan proof. A
+    /// scalar/value argument must be `Send`. Reports E2402 per offending
+    /// argument.
     ///
     /// Only enforced when `enforce_send_sync` is set. Normal compilation sets
     /// it because Willow runs at least five workers.
@@ -108,98 +114,209 @@ impl TypeChecker {
         if !self.enforce_send_sync {
             return;
         }
+        #[cfg(test)]
+        SPAWN_CAPTURE_WORK.with(|work| {
+            let (formal, special) = work.get();
+            work.set((formal + params.len().min(args.len()), special));
+        });
         let mut markers = MarkerCache::default();
         for (param, arg) in params.iter().zip(args.iter()) {
-            // The ownership pass moves a `@sending` argument into the task.
+            // Ownership transfer removes the shared-alias requirement, never
+            // the requirement that the value itself can cross workers.
             if param.sending {
+                let actual = self
+                    .expr_types
+                    .get(&arg.expr.id())
+                    .unwrap_or(&param.ty)
+                    .clone();
+                self.check_spawn_transfer(&actual, &arg.expr, &mut markers);
                 continue;
             }
-            let ty = &param.ty;
-            // Scalars are copied into the task (need Send, always satisfied);
-            // GC references are shared with the task (need Sync).
-            let (ok, marker) = if is_value_type(ty) {
-                (self.is_send(ty), "Send")
-            } else {
-                (self.is_sync_cached(ty, &mut markers), "Sync")
+            let loanable = matches!(param.mode, ParamMode::Value);
+            if matches!(param.ty, Type::Fn(..) | Type::Closure(..)) {
+                // A callable parameter accepts both shareable function values
+                // and task-local closures. Its signature erases that distinction;
+                // the checked argument retains the capture proof. Other types
+                // still follow the parameter's declared sharing contract.
+                match self.expr_types.get(&arg.expr.id()) {
+                    Some(Type::Fn(..)) => continue,
+                    Some(actual @ Type::Closure(..)) => {
+                        let actual = actual.clone();
+                        self.check_spawn_value(&actual, &arg.expr, loanable, &mut markers);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            self.check_spawn_value(&param.ty, &arg.expr, loanable, &mut markers);
+        }
+    }
+
+    pub(super) fn check_spawn_special_args(&mut self, args: &[CallArg], transfers: bool) {
+        if !self.enforce_send_sync {
+            return;
+        }
+        #[cfg(test)]
+        SPAWN_CAPTURE_WORK.with(|work| {
+            let (formal, special) = work.get();
+            work.set((formal, special + args.len()));
+        });
+        let mut markers = MarkerCache::default();
+        for arg in args {
+            let Some(actual) = self.expr_types.get(&arg.expr.id()).cloned() else {
+                continue;
             };
-            if ok {
-                continue;
+            if transfers {
+                self.check_spawn_transfer(&actual, &arg.expr, &mut markers);
+            } else {
+                self.check_spawn_value(&actual, &arg.expr, false, &mut markers);
             }
-            // Defer collection-content classification too: the body proof shares
-            // its marker cache across all loans and aliases, avoiding repeated
-            // walks of the same structural element types at each call.
-            if self.task_loan_candidate(ty) && matches!(param.mode, ParamMode::Value) {
-                self.local.task_loan_args.insert(arg.expr.id());
-                continue;
-            }
-            // An interface value follows the interface contract, so give the
-            // interface-specific diagnostic (task Send checking, spec §14): E2404 if it
-            // is not even Send, else E2405 (Send but not Sync).
-            if self.is_interface_type(ty) {
-                let (code, kind) = if !self.is_send(ty) {
-                    (ErrorCode::E2404, "Send")
-                } else {
-                    (ErrorCode::E2405, "Sync")
-                };
-                self.push(
-                    Diagnostic::new(
-                        Severity::Error,
-                        code,
-                        format!(
-                            "interface value `{}` is not `{kind}`",
-                            self.diagnostic_type_name(ty)
-                        ),
-                    )
-                    .with_label(Label::primary(
-                        arg.expr.span(),
-                        "interface value crosses a task boundary here",
-                    ))
-                    .with_note(ASYNC_CAPTURE_SHARING_NOTE)
-                    .with_help(format!(
-                        "declare `interface {} extends Sync` if every implementation is Sync",
-                        self.diagnostic_type_name(ty)
-                    )),
-                );
-                continue;
-            }
-            let (note, help, reassigned) = self.marker_failure_with_field(
-                ty,
-                if marker == "Send" {
-                    Marker::Send
-                } else {
-                    Marker::Sync
-                },
+        }
+    }
+
+    fn check_spawn_transfer(&mut self, actual: &Type, expr: &Expr, markers: &mut MarkerCache) {
+        if !self.marker_cached(actual, Marker::Send, markers) {
+            let (note, help) = self.marker_failure(actual, Marker::Send);
+            self.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E2402,
+                    "cannot transfer a non-Send value to a spawned task",
+                )
+                .with_label(Label::primary(
+                    expr.span(),
+                    "this argument crosses a task boundary",
+                ))
+                .with_note(note)
+                .with_help(help),
             );
-            let mut diagnostic = Diagnostic::new(
+        }
+    }
+
+    /// The receiver or callee value of a `spawn` crosses the task boundary
+    /// like an argument. A receiver of a statically known method may be lent;
+    /// a callee value never is.
+    pub(super) fn check_spawn_operand(&mut self, ty: &Type, expr: &Expr, loanable: bool) {
+        if !self.enforce_send_sync {
+            return;
+        }
+        let mut markers = MarkerCache::default();
+        self.check_spawn_value(ty, expr, loanable, &mut markers);
+    }
+
+    /// The result of a spawned task moves from the task to its joiner, so it
+    /// must be `Send`.
+    pub(super) fn check_spawn_result(&mut self, ty: &Type, span: Span) {
+        if !self.enforce_send_sync || self.template_precheck || self.is_send(ty) {
+            return;
+        }
+        let (note, help) = self.marker_failure(ty, Marker::Send);
+        self.push(
+            Diagnostic::new(
                 Severity::Error,
                 ErrorCode::E2402,
                 format!(
-                    "cannot pass `{}` to an async call: it is not `{marker}`",
+                    "the result of a spawned task is not `Send`: `{}` cannot move to the joining task",
                     self.diagnostic_type_name(ty)
                 ),
             )
-            .with_label(Label::primary(
-                arg.expr.span(),
-                format!(
-                    "`{}` crosses a task boundary here",
-                    self.diagnostic_type_name(ty)
-                ),
-            ));
-            // Labels render against one source; a field declared in another
-            // module is named by the note instead.
-            if let Some(field) = reassigned.filter(|f| f.file_id == arg.expr.span().file_id) {
-                diagnostic = diagnostic.with_label(Label::secondary(
-                    field,
-                    "this field is reassigned after construction",
-                ));
-            }
-            self.push(
-                diagnostic
-                    .with_note(note)
-                    .with_note(ASYNC_CAPTURE_SHARING_NOTE)
-                    .with_help(help),
-            );
+            .with_label(Label::primary(span, "this task's result crosses a task boundary"))
+            .with_note(note)
+            .with_help(help),
+        );
+    }
+
+    fn check_spawn_value(
+        &mut self,
+        ty: &Type,
+        expr: &Expr,
+        loanable: bool,
+        markers: &mut MarkerCache,
+    ) {
+        // Scalars are copied into the task (need Send); GC references are
+        // shared with the task (need Sync).
+        let (ok, marker) = if is_value_type(ty) {
+            (self.is_send(ty), "Send")
+        } else {
+            (self.is_sync_cached(ty, markers), "Sync")
+        };
+        if ok {
+            return;
         }
+        // Defer collection-content classification too: the body proof shares
+        // its marker cache across all loans and aliases, avoiding repeated
+        // walks of the same structural element types at each call.
+        if loanable && self.task_loan_candidate(ty) {
+            self.local.task_loan_args.insert(expr.id());
+            return;
+        }
+        // An interface value follows the interface contract, so give the
+        // interface-specific diagnostic: E2404 if it is not even Send, else
+        // E2405 (Send but not Sync).
+        if self.is_interface_type(ty) {
+            let (code, kind) = if !self.is_send(ty) {
+                (ErrorCode::E2404, "Send")
+            } else {
+                (ErrorCode::E2405, "Sync")
+            };
+            self.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    code,
+                    format!(
+                        "interface value `{}` is not `{kind}`",
+                        self.diagnostic_type_name(ty)
+                    ),
+                )
+                .with_label(Label::primary(
+                    expr.span(),
+                    "interface value crosses a task boundary here",
+                ))
+                .with_note(ASYNC_CAPTURE_SHARING_NOTE)
+                .with_help(format!(
+                    "declare `interface {} extends Sync` if every implementation is Sync",
+                    self.diagnostic_type_name(ty)
+                )),
+            );
+            return;
+        }
+        let (note, help, reassigned) = self.marker_failure_with_field(
+            ty,
+            if marker == "Send" {
+                Marker::Send
+            } else {
+                Marker::Sync
+            },
+        );
+        let mut diagnostic = Diagnostic::new(
+            Severity::Error,
+            ErrorCode::E2402,
+            format!(
+                "cannot pass `{}` to a spawned task: it is not `{marker}`",
+                self.diagnostic_type_name(ty)
+            ),
+        )
+        .with_label(Label::primary(
+            expr.span(),
+            format!(
+                "`{}` crosses a task boundary here",
+                self.diagnostic_type_name(ty)
+            ),
+        ));
+        // Labels render against one source; a field declared in another
+        // module is named by the note instead.
+        if let Some(field) = reassigned.filter(|f| f.file_id == expr.span().file_id) {
+            diagnostic = diagnostic.with_label(Label::secondary(
+                field,
+                "this field is reassigned after construction",
+            ));
+        }
+        self.push(
+            diagnostic
+                .with_note(note)
+                .with_note(ASYNC_CAPTURE_SHARING_NOTE)
+                .with_help(help),
+        );
     }
 
     pub(super) fn task_loan_candidate(&self, ty: &Type) -> bool {
@@ -218,7 +335,7 @@ impl TypeChecker {
             Severity::Error,
             ErrorCode::E2402,
             format!(
-                "cannot pass `{}` to an async call: it is not `Sync`",
+                "cannot lend `{}` to a spawned task: it is not `Sync`",
                 self.diagnostic_type_name(ty)
             ),
         )
@@ -238,170 +355,6 @@ impl TypeChecker {
 
     fn is_interface_type(&self, ty: &Type) -> bool {
         matches!(ty, Type::Named(n) if self.symbols.lookup_interface(n).is_some())
-    }
-
-    pub(super) fn record_async_local(
-        &mut self,
-        ty: Type,
-        name: &str,
-        span: Span,
-        key: super::async_retention::Key,
-    ) {
-        self.local.async_local_bindings.insert(
-            self.local.async_local_types.len(),
-            (name.to_owned(), span, key),
-        );
-        self.local.async_local_types.push(ty);
-    }
-
-    /// The `Task<T>` Send rule (task Send checking, spec §9): a task produced by an
-    /// async fn may be moved between workers only if its worker-movable frame —
-    /// the return value, parameters, and locals live across `await` — is entirely
-    /// `Send`. Consumed by the multi-worker capstone to reject
-    /// stealing a non-`Send` task.
-    pub(super) fn check_async_task_send(
-        &mut self,
-        span: Span,
-        body: &Block,
-        ret: &Type,
-        params: &[(&Type, Span)],
-        locals: &[Type],
-        locals_offset: usize,
-    ) {
-        let bindings = std::mem::take(&mut self.local.async_local_bindings);
-        // Declaration spans include the body; fallback diagnostics belong on
-        // the signature. Parameter/local labels keep their more precise spans.
-        let span = Span {
-            end: body.span.start,
-            ..span
-        };
-        // The template pre-check aborts on its own errors; the frame rule is
-        // reported by the final pass next to the concurrency diagnostics.
-        if !self.enforce_send_sync || self.template_precheck {
-            return;
-        }
-        // Parameters cross the initial scheduling boundary and results cross the
-        // completion boundary even in a body without await. Only local values
-        // need a live-across-suspension proof.
-        let retention = super::async_retention::analyze(
-            body,
-            &self.lambda_captures,
-            &self.expr_types,
-            &self.builtin_calls,
-            &self.analysis_calls,
-            &self.local.exhaustive_matches,
-            &self.pattern_resolutions,
-        );
-        // Classify frame slots once, retaining the offending slot for its label.
-        let mut bad_slot = None;
-        let mut send = std::collections::HashMap::new();
-        for (index, ty) in params
-            .iter()
-            .map(|(ty, _)| *ty)
-            .chain(locals.iter())
-            .chain(std::iter::once(ret))
-            .enumerate()
-        {
-            if index >= params.len() && index < params.len() + locals.len() {
-                let binding = bindings.get(&(locals_offset + index - params.len()));
-                if binding.map_or(!retention.has_suspend, |(_, _, id)| {
-                    !retention.locals.contains_key(id)
-                }) {
-                    continue;
-                }
-            }
-            let ok = if let Some(ok) = send.get(ty) {
-                *ok
-            } else {
-                let ok = self.is_send(ty);
-                send.insert(ty, ok);
-                ok
-            };
-            if !ok {
-                bad_slot = Some((index, ty));
-                break;
-            }
-        }
-        let Some((index, first_bad)) = bad_slot else {
-            let mut bad_value: Option<(&Type, Span, Span)> = None;
-            for (id, origin, wait) in &retention.values {
-                let Some(ty) = self.expr_types.get(id) else {
-                    continue;
-                };
-                let ok = if let Some(ok) = send.get(ty) {
-                    *ok
-                } else {
-                    let ok = self.is_send(ty);
-                    send.insert(ty, ok);
-                    ok
-                };
-                if !ok
-                    && bad_value.is_none_or(|(_, previous, _)| {
-                        (origin.start, origin.end) < (previous.start, previous.end)
-                    })
-                {
-                    bad_value = Some((ty, *origin, *wait));
-                }
-            }
-            if let Some((ty, origin, wait)) = bad_value {
-                let (note, help) = self.marker_failure(ty, Marker::Send);
-                self.push(
-                    Diagnostic::new(
-                        Severity::Error,
-                        ErrorCode::E2402,
-                        format!(
-                            "async task frame is not `Send`: `{}` cannot move between workers",
-                            self.diagnostic_type_name(ty)
-                        ),
-                    )
-                    .with_label(Label::primary(
-                        origin,
-                        "this intermediate value is retained during operand evaluation",
-                    ))
-                    .with_label(Label::secondary(
-                        wait,
-                        "operand evaluation can suspend here",
-                    ))
-                    .with_note(note)
-                    .with_help(help),
-                );
-            }
-            return;
-        };
-        let binding = if index >= params.len() && index < params.len() + locals.len() {
-            bindings.get(&(locals_offset + index - params.len()))
-        } else {
-            None
-        };
-        let (note, help) = self.marker_failure(first_bad, Marker::Send);
-        let mut primary_span = params.get(index).map_or(span, |(_, span)| *span);
-        primary_span.end = primary_span.end.min(body.span.start);
-        let mut diagnostic = Diagnostic::new(
-            Severity::Error,
-            ErrorCode::E2402,
-            format!(
-                "async task frame is not `Send`: `{}` cannot move between workers",
-                self.diagnostic_type_name(first_bad)
-            ),
-        )
-        .with_label(Label::primary(
-            binding.map_or(primary_span, |(_, span, _)| *span),
-            binding.map_or_else(
-                || "this async task may be scheduled on another worker".into(),
-                |(name, _, _)| format!("`{name}` is retained in this async task frame"),
-            ),
-        ))
-        .with_note(note)
-        .with_help(help);
-        if let Some((name, _, id)) = binding
-            && let Some(wait) = retention.locals.get(id)
-        {
-            diagnostic = diagnostic.with_label(Label::secondary(
-                *wait,
-                format!("the frame containing `{name}` can suspend here"),
-            ));
-        }
-        self.push(diagnostic);
     }
 
     /// Check the strongest inherited interface contract once per class. Traverse
@@ -674,7 +627,7 @@ impl TypeChecker {
                     })
                 }
                 Type::Closure(_, _) => Some(
-                    "this function value may capture task-local state; a value written `fn(...)` is shareable in an async signature, and a field, constructor parameter or enum payload of type `fn(...)` is shareable when every value the program stores into it is shareable (a named function, an awaited async result, or a lambda capturing only immutable Send + Sync bindings), or when its class promises Send/Sync",
+                    "this function value may capture task-local state; a value written `fn(...)` is shareable when passed to a spawned task, and a field, constructor parameter or enum payload of type `fn(...)` is shareable when every value the program stores into it is shareable (a named function, a joined task result, or a lambda capturing only immutable Send + Sync bindings), or when its class promises Send/Sync",
                 ),
                 _ => None,
             };
@@ -922,8 +875,8 @@ mod tests {
     #[test]
     fn task_frame_fallback_labels_only_signatures() {
         for source in [
-            "class Bad { f: fn(i64) -> i64; } async fn bad(b: Bad) -> i64 { return 1; } fn keep() { let mut n = 0; let b = new Bad(|x: i64| { n = n + x; return n; }); } fn main() {}",
-            "class Bad { f: fn(i64) -> i64; pub async fn run(self) { println(1); } } fn keep() { let mut n = 0; let b = new Bad(|x: i64| { n = n + x; return n; }); } fn main() {}",
+            "class Bad { f: fn(i64) -> i64; } fn bad(b: Bad) -> i64 { return 1; } fn keep() { let mut n = 0; let b = new Bad(|x: i64| { n = n + x; return n; }); spawn bad(b); } fn main() {}",
+            "class Bad { f: fn(i64) -> i64; pub fn run(self) { println(1); } } fn keep() { let mut n = 0; let b = new Bad(|x: i64| { n = n + x; return n; }); spawn b.run(); } fn main() {}",
         ] {
             let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
             assert!(errors.is_empty(), "{errors:?}");
@@ -934,7 +887,7 @@ mod tests {
                 .errors
                 .iter()
                 .find(|d| d.code == ErrorCode::E2402)
-                .expect("real non-Send frame");
+                .expect("real non-shareable task capture");
             let span = diagnostic.primary_span().unwrap();
             assert!(
                 !source[span.start..span.end].contains('{'),
@@ -1002,13 +955,13 @@ mod tests {
     #[test]
     fn resolved_async_call_forms_enforce_the_same_capture_rules() {
         for (declaration, call) in [
-            ("async fn take(value: Payload) {}", "spawn take(value)"),
+            ("fn take(value: Payload) {}", "spawn take(value)"),
             (
-                "class Receiver { pub async fn take(self, value: Payload) {} }",
+                "class Receiver { pub fn take(self, value: Payload) {} }",
                 "spawn new Receiver().take(value)",
             ),
             (
-                "class Receiver { pub static async fn take(value: Payload) {} }",
+                "class Receiver { pub static fn take(value: Payload) {} }",
                 "spawn Receiver::take(value)",
             ),
         ] {
@@ -1018,7 +971,7 @@ mod tests {
                 ("Mutex<Array<i64>>", false),
             ] {
                 let source = format!(
-                    "class Payload {{ pub data: {field_type}; }} {declaration} fn invoke(value: Payload) {{ {call}; }} fn main() {{}}"
+                    "import std::collections::Array; class Payload {{ pub data: {field_type}; }} {declaration} fn invoke(value: Payload) {{ {call}; }} fn main() {{}}"
                 );
                 let tokens = Lexer::new(&source).tokenize().unwrap();
                 let (program, errors) = Parser::new(tokens).parse();
@@ -1045,11 +998,71 @@ mod tests {
     }
 
     #[test]
+    fn spawned_callable_arguments_preserve_checked_value_shareability() {
+        for (declaration, call) in [
+            (
+                "fn apply(f: fn(i64) -> i64) -> i64 { return f(1); }",
+                "apply",
+            ),
+            (
+                "class Runner { pub fn apply(self, f: fn(i64) -> i64) -> i64 { return f(1); } }",
+                "new Runner().apply",
+            ),
+            (
+                "class Runner { pub static fn apply(f: fn(i64) -> i64) -> i64 { return f(1); } }",
+                "Runner::apply",
+            ),
+        ] {
+            for (prefix, argument, shareable) in [
+                ("", "add", true),
+                ("let f = add;", "f", true),
+                ("let offset = 2;", "|x: i64| x + offset", true),
+                ("let f = add;", "|x: i64| f(x)", true),
+                ("let values = [2];", "|x: i64| x + values[0]", false),
+                (
+                    "let mut total = 0;",
+                    "|x: i64| { total = total + x; return total; }",
+                    false,
+                ),
+            ] {
+                for spawned in [false, true] {
+                    let start = if spawned { "spawn " } else { "" };
+                    let join = if spawned { "result.join();" } else { "" };
+                    let source = format!(
+                        "{declaration} fn add(x: i64) -> i64 {{ return x + 1; }} fn main() {{ {prefix} let result = {start}{call}({argument}); {join} }}"
+                    );
+                    let (program, errors) =
+                        Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+                    assert!(errors.is_empty(), "{source}: {errors:?}");
+                    let mut checker = TypeChecker::new();
+                    checker.set_enforce_send_sync(true);
+                    checker.check_program(&program);
+                    let errors: Vec<_> = checker
+                        .errors
+                        .iter()
+                        .filter(|d| d.severity == Severity::Error)
+                        .collect();
+                    assert_eq!(
+                        errors.len(),
+                        usize::from(spawned && !shareable),
+                        "{source}: {errors:?}"
+                    );
+                    if spawned && !shareable {
+                        assert_eq!(errors[0].code, ErrorCode::E2402, "{source}: {errors:?}");
+                        let span = errors[0].primary_span().unwrap();
+                        assert_eq!(&source[span.start..span.end], argument, "{errors:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn immediate_await_explanation_scales_per_failing_argument() {
         for calls in [16, 64, 256] {
-            let body = "await spawn take(value);".repeat(calls);
+            let body = "(spawn take(value)).join();".repeat(calls);
             let source = format!(
-                "import std::collections::Array; async fn take(value: Array<i64>) {{}} async fn invoke(value: Array<i64>) {{ {body} }} fn main() {{}}"
+                "import std::collections::Array; fn take(value: Array<i64>) {{}} fn invoke(value: Array<i64>) {{ {body} }} fn main() {{}}"
             );
             let (program, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
             assert!(errors.is_empty(), "{errors:?}");
@@ -1074,7 +1087,7 @@ mod tests {
     #[test]
     fn immediately_awaited_captures_explain_sharing_and_preserve_remedies() {
         // 3 call forms x 8 types x 4 wait styles = 96 explicit perspectives.
-        // "bare" is a direct `await f(value)` without `spawn`. The callee runs
+        // "bare" is an ordinary `f(value)` without `spawn`. The callee runs
         // in the current task, so it reports exactly what the same call of a
         // synchronous callee reports: no capture check, only the ordinary
         // ownership rules of the caller's own parameter.
@@ -1092,30 +1105,30 @@ mod tests {
                 for wait in ["direct", "parenthesized", "later", "bare"] {
                     let (declaration, call) = match form {
                         0 => (
-                            format!("async fn take(value: {ty}) {{}}"),
+                            format!("fn take(value: {ty}) {{ yield(); }}"),
                             "spawn take(value)",
                         ),
                         1 => (
                             format!(
-                                "class Receiver {{ pub async fn take(self, value: {ty}) {{}} }}"
+                                "class Receiver {{ pub fn take(self, value: {ty}) {{ yield(); }} }}"
                             ),
                             "spawn new Receiver().take(value)",
                         ),
                         _ => (
                             format!(
-                                "class Receiver {{ pub static async fn take(value: {ty}) {{}} }}"
+                                "class Receiver {{ pub static fn take(value: {ty}) {{ yield(); }} }}"
                             ),
                             "spawn Receiver::take(value)",
                         ),
                     };
                     let body = match wait {
-                        "direct" => format!("await {call};"),
-                        "parenthesized" => format!("await ({call});"),
-                        "bare" => format!("await {};", call.trim_start_matches("spawn ")),
-                        _ => format!("let task = {call}; await task;"),
+                        "direct" => format!("({call}).join();"),
+                        "parenthesized" => format!("(({call})).join();"),
+                        "bare" => format!("{};", call.trim_start_matches("spawn ")),
+                        _ => format!("let task = {call}; task.join();"),
                     };
                     let source = format!(
-                        "import std::collections::Array; import std::collections::Map; interface Send {{}} class Sheet {{ pub cells: Map<i64, i64>; }} interface Moving extends Send {{}} {declaration} async fn invoke(value: {ty}) {{ {body} }} fn main() {{}}"
+                        "import std::collections::Array; import std::collections::Map; interface Send {{}} class Sheet {{ pub cells: Map<i64, i64>; }} interface Moving extends Send {{}} {declaration} fn invoke(value: {ty}) {{ {body} }} fn main() {{}}"
                     );
                     let check = |source: &str| {
                         let (program, errors) =
@@ -1128,26 +1141,10 @@ mod tests {
                     };
                     let c = check(&source);
                     if wait == "bare" {
-                        let synchronous = source
-                            .replace("async fn take", "fn take")
-                            .replace(&body, &format!("{};", call.trim_start_matches("spawn ")));
-                        let codes = |c: &TypeChecker| {
-                            c.errors
-                                .iter()
-                                .filter(|d| d.severity == crate::diagnostics::Severity::Error)
-                                .map(|d| (d.code, d.primary_span()))
-                                .collect::<Vec<_>>()
-                        };
-                        let expected = check(&synchronous);
-                        // Never stricter than the plain call: a payload the
-                        // async callee may not retain is not even an escape,
-                        // anything else is checked like the plain call.
-                        let direct: Vec<_> = codes(&c).iter().map(|(code, _)| *code).collect();
-                        let plain: Vec<_> =
-                            codes(&expected).iter().map(|(code, _)| *code).collect();
                         assert!(
-                            direct.is_empty() || direct == plain,
-                            "{source}: {direct:?} vs plain {plain:?}"
+                            c.errors.iter().all(|d| d.severity != Severity::Error),
+                            "ordinary waiting call: {source}: {:?}",
+                            c.errors
                         );
                         assert!(
                             c.errors
@@ -1189,7 +1186,7 @@ mod tests {
     #[test]
     fn async_diagnostic_help_and_parameter_spans_twenty_four_perspectives() {
         for form in 0..3 {
-            for (ty, frame_error, call_code, help) in [
+            for (ty, result_error, call_code, help) in [
                 (
                     "RwLock<Sheet>",
                     true,
@@ -1205,22 +1202,31 @@ mod tests {
                 ("Wrapped", true, Some(ErrorCode::E2402), "readers share it"),
             ] {
                 let signature = format!("ok: i64, bad: {ty}");
-                let (declaration, call) = match form {
+                let (declaration, call, result_call) = match form {
                     0 => (
-                        format!("async fn take({signature}) {{}}"),
+                        format!(
+                            "fn take({signature}) {{}} fn produce() -> {ty} {{ panic(\"unused\"); }}"
+                        ),
                         "spawn take(0, value)",
+                        "spawn produce()",
                     ),
                     1 => (
-                        format!("class Receiver {{ pub async fn take(self, {signature}) {{}} }}"),
+                        format!(
+                            "class Receiver {{ pub fn take(self, {signature}) {{}} pub fn produce(self) -> {ty} {{ panic(\"unused\"); }} }}"
+                        ),
                         "spawn new Receiver().take(0, value)",
+                        "spawn new Receiver().produce()",
                     ),
                     _ => (
-                        format!("class Receiver {{ pub static async fn take({signature}) {{}} }}"),
+                        format!(
+                            "class Receiver {{ pub static fn take({signature}) {{}} pub static fn produce() -> {ty} {{ panic(\"unused\"); }} }}"
+                        ),
                         "spawn Receiver::take(0, value)",
+                        "spawn Receiver::produce()",
                     ),
                 };
                 let source = format!(
-                    "class Sheet {{ pub cells: Map<i64, i64>; }} class Wrapped {{ pub inner: RwLock<Sheet>; }} interface Plain {{}} interface Moving extends Send {{}} {declaration} fn invoke(value: {ty}) {{ {call}; }} fn main() {{}}"
+                    "import std::collections::Array; import std::collections::Map; interface Send {{}} class Sheet {{ pub cells: Map<i64, i64>; }} class Wrapped {{ pub inner: RwLock<Sheet>; }} interface Plain {{}} interface Moving extends Send {{}} {declaration} fn invoke(value: {ty}) {{ {call}; {result_call}; }} fn main() {{}}"
                 );
                 let (program, parse_errors) =
                     Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
@@ -1240,23 +1246,31 @@ mod tests {
                     .collect();
                 assert_eq!(
                     diagnostics.len(),
-                    usize::from(frame_error) + usize::from(call_code.is_some()),
+                    usize::from(result_error) + usize::from(call_code.is_some()),
                     "form={form} {ty}: {:?}",
                     c.errors
                 );
-                if frame_error {
+                if result_error {
                     let d = diagnostics
                         .iter()
-                        .find(|d| d.message.starts_with("async task frame"))
+                        .find(|d| d.message.starts_with("the result of a spawned task"))
                         .unwrap();
                     let span = d.primary_span().unwrap();
-                    assert_eq!(&source[span.start..span.end], "bad", "{d:?}");
+                    assert_eq!(
+                        &source[span.start..span.end],
+                        if form == 2 {
+                            "Receiver::produce()"
+                        } else {
+                            "produce"
+                        },
+                        "{d:?}"
+                    );
                     assert!(d.helps.iter().any(|h| h.contains(help)), "{d:?}");
                 }
                 if let Some(code) = call_code {
                     let d = diagnostics
                         .iter()
-                        .find(|d| !d.message.starts_with("async task frame"))
+                        .find(|d| !d.message.starts_with("the result of a spawned task"))
                         .unwrap();
                     assert_eq!(d.code, code, "{d:?}");
                     assert_eq!(
@@ -1453,40 +1467,50 @@ mod tests {
                 ("Option<Named>", "Option::Some(new A())"),
                 ("Holder", "new Holder(new A())"),
             ] {
-                let source = format!(
-                    "import std::collections::Array; enum Option<T> {{ Some(T), None }} interface Send {{}} interface Sync extends Send {{}} interface Moving extends Send {{}} interface Sharing extends Sync {{}} interface Named {contract} {{ fn label(self) -> String; }} class A implements Named {{ pub fn label(self) -> String {{ return \"a\"; }} }} class Holder {{ pub value: Named; }} async fn main() {{\nlet value: {ty} = {init};\nawait sleep(0);\nlet _ = value;\n}}"
+                let declarations = format!(
+                    "import std::collections::Array; enum Option<T> {{ Some(T), None }} interface Send {{}} interface Sync extends Send {{}} interface Moving extends Send {{}} interface Sharing extends Sync {{}} interface Named {contract} {{ fn label(self) -> String; }} class A implements Named {{ pub fn label(self) -> String {{ return \"a\"; }} }} class Holder {{ pub value: Named; }}"
                 );
-                let (program, errors) =
-                    Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
-                assert!(errors.is_empty(), "{errors:?}");
-                let mut c = TypeChecker::new();
-                c.set_enforce_send_sync(true);
-                c.check_program(&program);
-                let errors: Vec<_> = c
-                    .errors
-                    .iter()
-                    .filter(|e| e.severity == Severity::Error)
-                    .collect();
-                if ok {
-                    assert!(errors.is_empty(), "{contract}/{ty}: {errors:?}");
-                } else {
-                    let d = errors
+                for spawned in [false, true] {
+                    let invocation = if spawned {
+                        "(spawn produce()).join()"
+                    } else {
+                        "produce()"
+                    };
+                    let source = format!(
+                        "{declarations} fn produce() -> {ty} {{ let value: {ty} = {init}; sleep(0); return value; }}\nfn main() {{\nlet value = {invocation};\n}}"
+                    );
+                    let (program, errors) =
+                        Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+                    assert!(errors.is_empty(), "{errors:?}");
+                    let mut c = TypeChecker::new();
+                    c.set_enforce_send_sync(true);
+                    c.check_program(&program);
+                    let errors: Vec<_> = c
+                        .errors
                         .iter()
-                        .find(|e| e.code == ErrorCode::E2402)
-                        .expect("plain interface is not Send");
-                    assert_eq!(d.primary_span().unwrap().line, 2, "{d:?}");
-                    assert!(
-                        d.labels
-                            .iter()
-                            .any(|l| l.span.line == 3 && l.message.contains("value")),
-                        "{d:?}"
-                    );
-                    assert!(
-                        d.notes
-                            .iter()
-                            .any(|n| n.contains("declared contract") && n.contains("extends Send")),
-                        "{d:?}"
-                    );
+                        .filter(|e| e.severity == Severity::Error)
+                        .collect();
+                    if ok || !spawned {
+                        assert!(
+                            errors.is_empty(),
+                            "{contract}/{ty} spawned={spawned}: {errors:?}"
+                        );
+                    } else {
+                        assert_eq!(errors.len(), 1, "{contract}/{ty}: {errors:?}");
+                        let d = errors[0];
+                        assert_eq!(d.code, ErrorCode::E2402, "{d:?}");
+                        assert_eq!(d.primary_span().unwrap().line, 3, "{d:?}");
+                        let span = d.primary_span().unwrap();
+                        assert!(source[span.start..span.end] == *"produce", "{d:?}");
+                        assert!(d.message.contains("result of a spawned task"), "{d:?}");
+                        assert!(
+                            d.notes
+                                .iter()
+                                .any(|n| n.contains("declared contract")
+                                    && n.contains("extends Send")),
+                            "{d:?}"
+                        );
+                    }
                 }
             }
         }

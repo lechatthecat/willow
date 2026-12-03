@@ -7,7 +7,7 @@
 // guard type, and the write is published when the section ends.
 //
 // Why a statement rather than a guard object: Willow has no destructors and no
-// borrow checker, so there is no way to tie a release to a value's lifetime.
+// general destructor-based guard API; release belongs to the lexical statement.
 // The compiler owns both edges instead, and releases on EVERY exit from the
 // body — fallthrough, `return`, `break`, `continue`, a propagated `?`, and a
 // panic that unwinds out.
@@ -17,10 +17,9 @@
 // Handoff is direct and FIFO, so a waiter cannot be barged past by a task that
 // arrives later.
 //
-// V1 restrictions:
+// Restrictions:
 //
-//   * only inside an `async fn`               (E2603 — a park needs a frame)
-//   * no `await`/`select`/channel op in the body (E2604 — see below)
+//   * no waiting call, join, select or channel wait in the body (E2604)
 //   * nesting must be provably ordered        (E2605 — see below)
 //
 // E2605 rejects cyclic acquisition order, reacquiring the same lock, and nesting
@@ -29,7 +28,7 @@
 //
 // E2604 is what makes the section short and deadlock-free: the ACQUISITION is
 // the suspension point, and nothing inside the body may suspend again. Do the
-// awaiting outside, and carry the result in.
+// waiting outside, and carry the result in.
 //
 // `Mutex<T>` has no `get`/`set`; `RwLock<T>` similarly uses lexical read/write
 // sections. See example/locks.wi for the explicitly native-blocking
@@ -40,7 +39,7 @@ class Account {
 
     // A read-modify-write is the whole point: with a `get` + `set` pair another
     // task can interleave between the two calls and one deposit disappears.
-    pub async fn deposit(self, amount: i64) {
+    pub fn deposit(self, amount: i64) {
         lock self.balance as mut value {
             value = value + amount;
         }
@@ -48,7 +47,7 @@ class Account {
 
     // An early `return` needs no cleanup of its own — the compiler commits the
     // protected value and releases the lock on the way out.
-    pub async fn withdraw(self, amount: i64) -> bool {
+    pub fn withdraw(self, amount: i64) -> bool {
         lock self.balance as mut value {
             if value < amount {
                 return false;
@@ -58,7 +57,7 @@ class Account {
         }
     }
 
-    pub async fn read_balance(self) -> i64 {
+    pub fn read_balance(self) -> i64 {
         lock self.balance as value {
             return value;
         }
@@ -67,10 +66,10 @@ class Account {
 
 // Concurrent deposits: 4 tasks x 250 each. Every increment survives, which is
 // the property `get`/`set` could not give us.
-async fn deposit_many(account: Account, times: i64) {
+fn deposit_many(account: Account, times: i64) {
     let mut i = 0;
     while i < times {
-        await account.deposit(1);
+        account.deposit(1);
         i = i + 1;
     }
 }
@@ -78,7 +77,7 @@ async fn deposit_many(account: Account, times: i64) {
 // `defer` inside the section runs while ownership is STILL held, then the value
 // is committed, then the lock is released, then the enclosing scope's defers
 // run. Cleanup that must see the protected value therefore goes inside.
-async fn traced_bump(m: Mutex<i64>) {
+fn traced_bump(m: Mutex<i64>) {
     defer println("4. outside the section");
     lock m as mut value {
         defer println("2. still holding the lock");
@@ -88,14 +87,14 @@ async fn traced_bump(m: Mutex<i64>) {
     println("3. lock released, write published");
 }
 
-async fn main() {
+fn main() {
     let account = new Account(Mutex::new(100));
 
-    await account.deposit(50);
-    await account.deposit(25);
-    println(await account.withdraw(60));      // true
-    println(await account.withdraw(10000));   // false — balance untouched
-    println(await account.read_balance());    // 115
+    account.deposit(50);
+    account.deposit(25);
+    println(account.withdraw(60));      // true
+    println(account.withdraw(10000));   // false — balance untouched
+    println(account.read_balance());    // 115
 
     // Four tasks hammering the same mutex. Without the lock this would lose
     // updates; with it the total is exact.
@@ -103,11 +102,11 @@ async fn main() {
     let t1 = spawn deposit_many(account, 250);
     let t2 = spawn deposit_many(account, 250);
     let t3 = spawn deposit_many(account, 250);
-    await t0;
-    await t1;
-    await t2;
-    await t3;
-    println(await account.read_balance());    // 115 + 1000 = 1115
+    t0.join();
+    t1.join();
+    t2.join();
+    t3.join();
+    println(account.read_balance());    // 115 + 1000 = 1115
 
     // Sequential critical sections are fine — only NESTING is refused in V1.
     let left = Mutex::new(1);
@@ -137,7 +136,7 @@ async fn main() {
         println(value);   // willow
     }
 
-    await traced_bump(Mutex::new(0));
+    traced_bump(Mutex::new(0));
 
     // `lock`, `read` and `write` remain ordinary identifiers: this is a plain
     // local, not a critical section.

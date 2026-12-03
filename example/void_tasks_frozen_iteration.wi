@@ -2,14 +2,14 @@
 // FrozenArray supports direct for-in iteration.
 import std::collections::Array;
 
-async fn work() -> () {}
+fn work() -> () {}
 
-async fn main() {
+fn main() {
     let tasks: Array<Task<()>> = [];
     tasks.push(spawn work());
     tasks.push(spawn work());
     for task in tasks {
-        await task;
+        task.join();
     }
     let values = [10, 20, 30].freeze();
     let mut total = 0;

@@ -103,6 +103,15 @@ runtime_type_ids! {
     /// Reserved tracing type: gc_ref_mask points to a static descriptor of
     /// [bitmap_word_count, bitmap_word_0, ...]; layout_id remains a fingerprint.
     GC_BITMAP_TYPE_ID = 0xB17B_17B1 => (BitmapPayload, Bitmap, GcOnly);
+    /// Same tracing descriptor, with task-frame publication/lifetime semantics.
+    /// Compiler frame allocation with reusable embedded activation storage.
+    COMPILER_FRAME_TYPE_ID = 0xB17B_17B3 => (OpaqueNative, Custom, NativeFinalizer);
+    GC_BITMAP_FRAME_TYPE_ID = 0xB17B_17B2 => (BitmapPayload, Bitmap, GcOnly);
+}
+
+/// Both bitmap layouts use an immutable count-prefixed tracing descriptor.
+pub const fn is_bitmap_type(type_id: u32) -> bool {
+    matches!(type_id, GC_BITMAP_TYPE_ID | GC_BITMAP_FRAME_TYPE_ID)
 }
 
 /// Convert a zero-based class ordinal without truncation or reserved-ID reuse.

@@ -344,7 +344,7 @@ fn format_expr(e: &HirExpr) -> String {
         HirExprKind::Range { start, end } => {
             format!("({}..{})", format_expr(start), format_expr(end))
         }
-        HirExprKind::Await { inner, .. } => format!("await {}", format_expr(inner)),
+        HirExprKind::Spawn { call } => format!("spawn {}", format_expr(call)),
         HirExprKind::TryPropagate { inner } => format!("{}?", format_expr(inner)),
         HirExprKind::Lambda {
             params,
@@ -730,18 +730,17 @@ mod tests {
         assert!(text.contains("C::t = 5: i64;"), "{text}");
     }
 
-    // 18. range and await render with their types
+    // 18. range and ordinary call render with their types
     #[test]
-    fn dump_18_range_and_await() {
+    fn dump_18_range_and_call() {
         let text = dump(
-            "async fn g() -> i64 { return 1; } \
-             async fn f() -> i64 { for i in 0..2 { print(i); } return await g(); }",
+            "fn g() -> i64 { return 1; } fn f() -> i64 { for i in 0..2 { print(i); } return g(); }",
         );
         assert!(
             text.contains("for i in (0: i64..2: i64): Range<i64> {"),
             "{text}"
         );
-        assert!(text.contains("return await g(): Task<i64>: i64;"), "{text}");
+        assert!(text.contains("return g(): i64;"), "{text}");
     }
 
     // 19. `?` renders with the unwrapped success type

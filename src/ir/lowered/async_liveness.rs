@@ -112,7 +112,9 @@ pub(super) fn visit_instruction_locals(
                 }
             }
         }
-        SourceInst::SelectProbe { operations, ready } => {
+        SourceInst::SelectProbe {
+            operations, ready, ..
+        } => {
             for operation in operations {
                 visit_select_uses(operation, |id| visit(Read, id));
             }
@@ -270,7 +272,7 @@ fn visit_expr_uses(
                 HirExprKind;
                 Int, Float, Bool, Str, FnRef, Binary, Unary, Invoke, Print, Array,
                 Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
-                StaticCall, ReferenceArg, Range, Await, TryPropagate, Match, Select
+                StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Match, Select
             ) => pending.extend(expr.children()),
         }
         let Some(next) = pending.pop() else {

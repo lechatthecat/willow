@@ -297,13 +297,13 @@ fn main() { println(compatibility(9.0, 0.5)); }
 #[test]
 fn pow_f64_34_async_await_operand_and_gc_stress() {
     const SOURCE: &str = r#"
-async fn value() -> f64 {
-    await sleep(0);
+fn value() -> f64 {
+    sleep(0);
     return 2.0;
 }
-async fn main() {
+fn main() {
     let task = spawn value();
-    println(await task ** 0.5);
+    println(task.join() ** 0.5);
 }
 "#;
     let (out, ok) = compile_and_run_with_env(

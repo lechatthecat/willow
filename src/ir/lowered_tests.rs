@@ -1,30 +1,35 @@
 #[test]
-fn async_array_reads_have_only_backedge_safepoints() {
+fn array_reads_keep_only_loop_backedges_before_safepoint_insertion() {
     for ty in ["Array<i64>", "FrozenArray<i64>"] {
         for loops in [1, 4, 16, 64] {
             let body = "i = 0; while i < xs.len() { total = total + xs[i]; i = i + 1; }";
             let source = format!(
-                "async fn f(xs: {ty}) -> i64 {{ let mut total = 0; let mut i = 0; {} return total; }}",
+                "fn f(xs: {ty}) -> i64 {{ let mut total = 0; let mut i = 0; {} return total; }}",
                 body.repeat(loops)
             );
             let program = lir_checked(&source);
             let f = func(&program, "f");
-            let polls = f
-                .blocks
-                .iter()
-                .filter(|b| {
+            let backedges = f.blocks.iter().enumerate().filter(|(index, block)| {
+                matches!(block.terminator, SourceTerminator::Jump(target) if target.0 <= *index)
+            }).count();
+            assert_eq!(
+                backedges, loops,
+                "one backedge per loop, type={ty} loops={loops}"
+            );
+            assert!(
+                !f.blocks.iter().flat_map(|block| &block.instrs).any(|inst| {
                     matches!(
-                        b.terminator,
-                        SourceTerminator::Suspend {
-                            operation: SuspendOp::Preempt,
+                        inst,
+                        SourceInst::Compute {
+                            value: LirRvalue::DirectCall { .. } | LirRvalue::IndirectCall { .. },
                             ..
                         }
                     )
-                })
-                .count();
-            assert_eq!(polls, loops, "one poll per loop, type={ty} loops={loops}");
+                }),
+                "array reads must not invent user call boundaries"
+            );
             println!(
-                "type={ty} loops={loops} preempt_edges={polls} blocks={}",
+                "type={ty} loops={loops} backedges={backedges} blocks={}",
                 f.blocks.len()
             );
         }
@@ -32,41 +37,51 @@ fn async_array_reads_have_only_backedge_safepoints() {
 }
 
 #[test]
-fn async_array_operand_calls_keep_their_safepoints() {
+fn array_operand_calls_keep_their_call_boundaries() {
     for expr in ["xs[index(i)]", "get(xs)[i]", "get(xs).len()"] {
         let program = lir_checked(&format!(
-            "fn index(i: i64) -> i64 {{ return i; }} fn get(xs: Array<i64>) -> Array<i64> {{ return xs; }} async fn f(xs: Array<i64>) -> i64 {{ let mut i = 0; let mut total = 0; while i < xs.len() {{ total = total + {expr}; i = i + 1; }} return total; }}"
+            "fn index(i: i64) -> i64 {{ return i; }} fn get(xs: Array<i64>) -> Array<i64> {{ return xs; }} fn f(xs: Array<i64>) -> i64 {{ let mut i = 0; let mut total = 0; while i < xs.len() {{ total = total + {expr}; i = i + 1; }} return total; }}"
         ));
         let f = func(&program, "f");
-        let polls = f
+        let backedges = f.blocks.iter().enumerate().filter(|(index, block)| {
+            matches!(block.terminator, SourceTerminator::Jump(target) if target.0 <= *index)
+        }).count();
+        assert_eq!(
+            backedges, 1,
+            "the operand must not erase the loop backedge: {expr}"
+        );
+        let calls = f
             .blocks
             .iter()
-            .filter(|b| {
+            .flat_map(|block| &block.instrs)
+            .filter(|inst| {
                 matches!(
-                    b.terminator,
-                    SourceTerminator::Suspend {
-                        operation: SuspendOp::Preempt,
+                    inst,
+                    SourceInst::Compute {
+                        value: LirRvalue::DirectCall { .. },
                         ..
                     }
                 )
             })
             .count();
-        assert_eq!(polls, 2, "operand call must keep its boundary: {expr}");
+        // The scalar identity index is inlined; the array-returning helper
+        // keeps a real call boundary for the backend's safepoint plan.
+        assert_eq!(calls, usize::from(expr.contains("get(")), "{expr}");
     }
 }
 
 #[test]
-fn nested_async_loop_liveness_work_is_linear_in_result_size() {
+fn nested_waiting_loop_liveness_work_is_linear_in_result_size() {
     // Each level suspends inside its own loop and a string defined before
     // the nest is read innermost, so liveness crosses every backedge.
     // The former reverse-order rescans needed a round per nesting level.
     let mut previous = None;
     for depth in [25, 50, 100, 200] {
-        let mut source = String::from("async fn work() { let keep = \"kept\";");
+        let mut source = String::from("fn work() { let keep = \"kept\";");
         for level in 0..depth {
             source.push_str(&format!(
-                    "let mut k{level} = 0; while k{level} < 1 {{ await yield(); k{level} = k{level} + 1;"
-                ));
+                "let mut k{level} = 0; while k{level} < 1 {{ yield(); k{level} = k{level} + 1;"
+            ));
         }
         source.push_str("print(keep);");
         source.push_str(&"}".repeat(depth));
@@ -85,7 +100,7 @@ fn nested_async_loop_liveness_work_is_linear_in_result_size() {
             .map(|block| live.live_in.iter(block).count())
             .sum();
         println!(
-            "nested async loops depth={depth} blocks={} edges={edges} locals={} live_in_entries={} edge_visits={} set_bytes={}",
+            "nested waiting loops depth={depth} blocks={} edges={edges} locals={} live_in_entries={} edge_visits={} set_bytes={}",
             work.blocks.len(),
             work.locals.len(),
             live.stats.entries,
@@ -175,7 +190,7 @@ fn deep_expression_cfg_lowering_uses_a_one_megabyte_stack() {
             }
             let hir = Default::default();
             let resolution = LoweringDeclarations::new(&hir);
-            let mut builder = Builder::new(&[], false, &resolution);
+            let mut builder = Builder::new(&[], &resolution);
             let lowered = builder
                 .lower_nested_cfg(&expr)
                 .expect("nested control flow");
@@ -230,7 +245,16 @@ fn deep_hir_predicates_use_a_one_megabyte_stack() {
                     };
                 }
                 assert_eq!(expr_has_recover(&expr), has_call);
-                assert_eq!(expression_executes_call(&expr), has_call);
+                assert_eq!(
+                    expr.walk_postorder(false).any(|node| matches!(
+                        node.kind,
+                        HirExprKind::Call { .. }
+                            | HirExprKind::Invoke { .. }
+                            | HirExprKind::MethodCall { .. }
+                            | HirExprKind::StaticCall { .. }
+                    )),
+                    has_call
+                );
                 let mut lambdas = Vec::new();
                 let declarations = Default::default();
                 collect_lambdas_in_expr(
@@ -248,20 +272,24 @@ fn deep_hir_predicates_use_a_one_megabyte_stack() {
 }
 
 #[test]
-fn deep_hir_suspension_collection_uses_a_one_megabyte_stack() {
+fn deep_hir_join_collection_uses_a_one_megabyte_stack() {
     std::thread::Builder::new()
         .stack_size(1024 * 1024)
         .spawn(|| {
             let span = Span::new(0, 0, 1, 1);
             let mut expr = HirExpr {
-                kind: HirExprKind::Int(1),
-                ty: Type::I64,
-                span,
-            };
-            expr = HirExpr {
-                kind: HirExprKind::Await {
-                    inner: Box::new(expr),
-                    direct: false,
+                kind: HirExprKind::MethodCall {
+                    object: Box::new(HirExpr {
+                        kind: HirExprKind::Var("task".into()),
+                        ty: B::Task.apply(vec![Type::I64]),
+                        span,
+                    }),
+                    builtin: Some(crate::semantic::intrinsics::BuiltinMethod::Intrinsic(
+                        crate::semantic::intrinsics::Intrinsic::TaskJoin,
+                    )),
+                    method: "join".into(),
+                    args: Vec::new(),
+                    super_class: None,
                 },
                 ty: Type::I64,
                 span,
@@ -275,11 +303,17 @@ fn deep_hir_suspension_collection_uses_a_one_megabyte_stack() {
                     span,
                 };
             }
-            let mut found = Vec::new();
-            collect_suspensions(&expr, &mut found);
+            let found = expr
+                .walk_postorder(false)
+                .filter(|node| {
+                    matches!(&node.kind, HirExprKind::MethodCall { object, method, args, .. }
+                    if intrinsics::resolve(&object.ty, method, args.len())
+                        .is_some_and(|call| call.intrinsic == Intrinsic::TaskJoin))
+                })
+                .collect::<Vec<_>>();
             assert_eq!(found.len(), 1);
-            assert!(suspends_anywhere(&expr));
-            assert!(contains_suspend_span(&expr, span));
+            assert_eq!(found[0].span, span);
+            assert!(expression_needs_cfg(&expr));
             drop(found);
             drop(expr);
         })
@@ -291,6 +325,7 @@ fn deep_hir_suspension_collection_uses_a_one_megabyte_stack() {
 use super::*;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
+use crate::semantic::intrinsics;
 
 /// Parse + HIR-lower + LIR-lower; assert no HIR diagnostics.
 fn lir(src: &str) -> SourceProgram {
@@ -380,13 +415,10 @@ fn scope_clear_entries(function: &SourceFunction) -> usize {
 
 #[test]
 fn nested_scope_clear_entries_are_linear() {
-    // Source scalars, GC owners, async frames, and sequential fan-out.
-    for shape in ["nested", "owners", "async", "siblings"] {
+    // Source scalars, GC owners, waiting bodies, and sequential fan-out.
+    for shape in ["nested", "owners", "waiting", "siblings"] {
         for n in [25, 50, 100, 200] {
             let mut source = String::from("class Payload { pub value: i64; }\n");
-            if shape == "async" {
-                source.push_str("async ");
-            }
             source.push_str("fn f() { let keep = 1;\n");
             for i in 0..n {
                 source.push_str(&format!(
@@ -397,8 +429,8 @@ fn nested_scope_clear_entries_are_linear() {
                         "let p{i} = new Payload({i}); print(p{i}.value);\n"
                     ));
                 }
-                if shape == "async" {
-                    source.push_str("await yield();\n");
+                if shape == "waiting" {
+                    source.push_str("yield();\n");
                 }
                 if shape == "siblings" {
                     source.push_str("}\n");
@@ -1135,7 +1167,7 @@ fn sparse_cleanup_captures_preserve_ordered_parent_ids() {
         // only references three. This checks post-lowering filtering independently
         // of which inputs the lexical analysis requests.
         let resolution = LoweringDeclarations::new(&hir.resolution);
-        let mut builder = Builder::new(&f.params, false, &resolution);
+        let mut builder = Builder::new(&f.params, &resolution);
         builder.lower_stmts(declarations);
         let inputs: Vec<_> = (0..width)
             .map(|i| builder.local_by_name[&format!("v{i}")])
@@ -1877,22 +1909,19 @@ fn l22_expression_control_flow_becomes_blocks() {
 }
 
 #[test]
-fn l26_async_await_is_an_explicit_suspend_edge() {
-    let p = lir("async fn f() { await sleep(1); print(2); }");
+fn l26_wait_is_an_explicit_typed_operation() {
+    let p = lir("fn f() { sleep(1); print(2); }");
     let f = func(&p, "f");
-    assert!(f.is_async);
-    assert!(f.blocks.iter().any(|block| matches!(
-        block.terminator,
-        SourceTerminator::Suspend {
-            operation: SuspendOp::Sleep { .. },
-            ..
-        }
-    )));
+    assert_eq!(f.blocks.iter().flat_map(|block| &block.instrs).filter(|inst| {
+        matches!(inst, SourceInst::Compute {
+            value: LirRvalue::BuiltinCall { callee, args, params, result }, ..
+        } if callee.is_free_named("sleep") && args == &[LirOperand::Int(1)] && params == &[Type::I64] && *result == Type::Void)
+    }).count(), 1, "sleep must remain one typed wait for suspension planning");
 }
 
 #[test]
 fn l27_synthetic_locals_have_identity_without_source_spans() {
-    let p = lir_checked("async fn f(xs: Array<i64>) { for x in xs { await yield(); print(x); } }");
+    let p = lir_checked("fn f(xs: Array<i64>) { for x in xs { yield(); print(x); } }");
     let f = func(&p, "f");
     let synthetic: Vec<_> = f.locals.iter().filter(|local| local.synthetic).collect();
     assert!(!synthetic.is_empty());
@@ -1910,12 +1939,15 @@ fn l27_synthetic_locals_have_identity_without_source_spans() {
 
 #[test]
 fn select_cleanup_graph_is_shared_across_all_winners() {
-    for asynchronous in [false, true] {
+    for waiting_arm in [false, true] {
         for count in [1, 10, 40] {
-            let prefix = if asynchronous { "async " } else { "" };
-            let mut source = format!("{prefix}fn f(ch: Channel<i64>) {{ select {{");
+            let mut source = String::from("fn f(ch: Channel<i64>) { select {");
             for _ in 0..count {
-                source.push_str("let value = ch.recv() => { print(value); }");
+                source.push_str(if waiting_arm {
+                    "let value = ch.recv() => { yield(); print(value); }"
+                } else {
+                    "let value = ch.recv() => { print(value); }"
+                });
             }
             source.push_str("default => { print(0); } } }");
             let p = lir(&source);
@@ -1932,7 +1964,7 @@ fn select_cleanup_graph_is_shared_across_all_winners() {
                 })
                 .collect::<Vec<_>>();
             // One quadratic alias-check graph, not one per winning arm.
-            assert_eq!(cleanups.len(), 1, "{count} arms, async={asynchronous}");
+            assert_eq!(cleanups.len(), 1, "{count} arms, waiting_arm={waiting_arm}");
             assert_eq!(cleanups[0].0.len(), count + 1);
             let picks = f
                 .blocks
@@ -1949,11 +1981,11 @@ fn select_cleanup_graph_is_shared_across_all_winners() {
 }
 
 #[test]
-fn l29_async_select_is_cfg_plus_suspend() {
+fn l29_select_is_cfg_with_typed_waits() {
     let p = lir(r#"
-async fn f(ch: Channel<i64>) {
+fn f(ch: Channel<i64>) {
     select {
-        let v = ch.recv() => { await yield(); print(v); }
+        let v = ch.recv() => { yield(); print(v); }
         sleep(1) => { print(0); }
     }
 }
@@ -1983,30 +2015,37 @@ async fn f(ch: Channel<i64>) {
             .iter()
             .any(|inst| matches!(inst, SourceInst::SelectCommit { .. }))
     }));
-    assert!(f.blocks.iter().any(|block| matches!(
-        block.terminator,
-        SourceTerminator::Suspend {
-            operation: SuspendOp::SelectWait { .. },
-            ..
-        }
-    )));
-    assert!(f.blocks.iter().any(|block| matches!(
-        block.terminator,
-        SourceTerminator::Suspend {
-            operation: SuspendOp::Yield,
-            ..
-        }
-    )));
+    assert_eq!(
+        f.blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .filter(|inst| {
+                matches!(
+                    inst,
+                    SourceInst::Compute {
+                        value: LirRvalue::SelectIdleWait { .. },
+                        ..
+                    }
+                )
+            })
+            .count(),
+        1,
+        "the select has one idle wait shared by its arms"
+    );
+    assert_eq!(f.blocks.iter().flat_map(|block| &block.instrs).filter(|inst| {
+        matches!(inst, SourceInst::Compute { value: LirRvalue::BuiltinCall { callee, args, result, .. }, .. }
+            if callee.is_free_named("yield") && args.is_empty() && *result == Type::Void)
+    }).count(), 1, "the receive arm retains its independent yield");
 }
 
 #[test]
-fn l30_nested_await_return_value_is_fixed_before_defer_flush() {
+fn l30_nested_join_return_value_is_fixed_before_defer_flush() {
     let p = lir(r#"
-async fn one() -> i64 { return 1; }
-async fn f() -> i64 {
+fn one() -> i64 { return 1; }
+fn f() -> i64 {
     let mut x = 1;
     defer { x = 9; }
-    return (await one()) + x;
+    return (spawn one()).join() + x;
 }
 "#);
     let f = func(&p, "f");
@@ -2056,17 +2095,16 @@ async fn f() -> i64 {
 }
 
 /// The blocks a `match` arm's suspension is cut into.
-/// A `match` whose arms do not suspend stays a single `Expr`/`Assign`
-/// instruction, so every assertion here is also a check that the split is
-/// taken only when an arm needs it.
+/// Each arm has its own task-start and join operations, reached only after
+/// its pattern matches. No task from an unchosen arm may be started.
 #[test]
 fn l31_suspending_match_arm_becomes_blocks() {
     let p = lir(r#"
-async fn leaf(n: i64) -> i64 { return n; }
-async fn f(which: i64) -> i64 {
+fn leaf(n: i64) -> i64 { return n; }
+fn f(which: i64) -> i64 {
     match which {
-        1 => { return await leaf(10); }
-        _ => { return await leaf(20); }
+        1 => { return (spawn leaf(10)).join(); }
+        _ => { return (spawn leaf(20)).join(); }
     }
 }
 "#);
@@ -2085,20 +2123,42 @@ async fn f(which: i64) -> i64 {
             .iter()
             .any(|block| matches!(block.terminator, SourceTerminator::Branch { .. }))
     );
-    // Both arms suspend, so each one ends up behind its own suspend edge.
-    assert_eq!(
-        f.blocks
-            .iter()
-            .filter(|block| matches!(
-                block.terminator,
-                SourceTerminator::Suspend {
-                    operation: SuspendOp::AwaitTask { .. },
-                    ..
-                }
-            ))
-            .count(),
-        2
-    );
+    // Each arm starts and joins exactly one child. Splitting these typed
+    // waits into continuation edges belongs to the backend plan.
+    for starts in [false, true] {
+        assert_eq!(
+            f.blocks
+                .iter()
+                .flat_map(|block| &block.instrs)
+                .filter(|inst| {
+                    match inst {
+                        SourceInst::Compute {
+                            value: LirRvalue::StartTask { output, .. },
+                            ..
+                        } => starts && *output == Type::I64,
+                        SourceInst::Compute {
+                            value:
+                                LirRvalue::JoinTask {
+                                    result_ty,
+                                    cancel_aware,
+                                    result,
+                                    ..
+                                },
+                            ..
+                        } => {
+                            !starts
+                                && *result_ty == Type::I64
+                                && !cancel_aware
+                                && *result == Type::I64
+                        }
+                        _ => false,
+                    }
+                })
+                .count(),
+            2,
+            "two independent arm task operations, starts={starts}"
+        );
+    }
 }
 
 /// The dispatch chain reads one scrutinee local, evaluated once before the
@@ -2107,11 +2167,11 @@ async fn f(which: i64) -> i64 {
 #[test]
 fn l32_match_scrutinee_is_evaluated_once() {
     let p = lir(r#"
-async fn leaf(n: i64) -> i64 { return n; }
-async fn f(which: i64) -> i64 {
+fn leaf(n: i64) -> i64 { return n; }
+fn f(which: i64) -> i64 {
     match which + 1 {
-        1 => { return await leaf(10); }
-        2 => { return await leaf(20); }
+        1 => { return (spawn leaf(10)).join(); }
+        2 => { return (spawn leaf(20)).join(); }
         _ => { return 0; }
     }
 }
@@ -2138,10 +2198,10 @@ async fn f(which: i64) -> i64 {
 #[test]
 fn l33_catch_all_arm_needs_no_test() {
     let p = lir(r#"
-async fn leaf(n: i64) -> i64 { return n; }
-async fn f(which: i64) -> i64 {
+fn leaf(n: i64) -> i64 { return n; }
+fn f(which: i64) -> i64 {
     match which {
-        bound => { return await leaf(bound); }
+        bound => { return (spawn leaf(bound)).join(); }
     }
 }
 "#);
@@ -2169,11 +2229,11 @@ async fn f(which: i64) -> i64 {
 fn l34_arm_bindings_are_defined_in_the_arm_block() {
     let p = lir(r#"
 enum Shape { Circle(i64), Rect(i64, i64), Empty }
-async fn leaf(n: i64) -> i64 { return n; }
-async fn f(shape: Shape) -> i64 {
+fn leaf(n: i64) -> i64 { return n; }
+fn f(shape: Shape) -> i64 {
     match shape {
-        Shape::Circle(r) => { let n = r + 1; await yield(); return n; }
-        Shape::Rect(w, h) => { let a = await leaf(w); return a + h; }
+        Shape::Circle(r) => { let n = r + 1; yield(); return n; }
+        Shape::Rect(w, h) => { let a = (spawn leaf(w)).join(); return a + h; }
         Shape::Empty => { return 0; }
     }
 }
@@ -2318,13 +2378,13 @@ fn lifted_lambdas_exclusively_own_their_bodies() {
 #[test]
 fn l35_non_suspending_match_is_split() {
     let p = lir(r#"
-async fn f(which: i64) -> i64 {
+fn f(which: i64) -> i64 {
     let mut out = 0;
     match which {
         1 => { out = 10; }
         _ => { out = 20; }
     }
-    await yield();
+    yield();
     return out;
 }
 "#);
@@ -2337,45 +2397,6 @@ async fn f(which: i64) -> i64 {
                 inst,
                 SourceInst::MatchTest { .. } | SourceInst::MatchBind { .. }
             ))
-    );
-}
-
-// 37. a `lock` body and its continuation are emitted BEFORE the block
-// that holds the `let` they read.
-//
-// This is the shape that made lazy binding at `SourceInst::Let` wrong: the
-// assignment in the section and the read after it both land in blocks of
-// lower index than the `let`, so codegen reaches them first. The backend
-// answers it by binding every local at function entry; this pins the
-// premise, so a lowering change that reorders the blocks shows up here
-// rather than as a silent dependency the backend no longer needs.
-#[test]
-fn l37_lock_body_is_emitted_before_the_let_it_reads() {
-    // The call is what makes the shape: an async body is split at its
-    // preemption points and each continuation is APPENDED, so the block
-    // holding everything after the `gc_collect()` — the `let` included —
-    // is allocated after the section's own blocks.
-    let p = lir(r#"
-async fn peek(m: Mutex<i64>) -> i64 {
-    gc_collect();
-    let mut got = 0;
-    lock m as value { got = value; }
-    return got;
-}
-"#);
-    let f = func(&p, "peek");
-    let block_of = |pick: &dyn Fn(&SourceInst) -> bool| {
-        f.blocks
-            .iter()
-            .position(|block| block.instrs.iter().any(pick))
-            .expect("no block holds the instruction")
-    };
-    let binds = block_of(&|inst| matches!(inst, SourceInst::Let { name, .. } if name == "got"));
-    let writes = block_of(&|inst| matches!(inst, SourceInst::Assign { name, .. } if name == "got"));
-    assert!(
-        writes < binds,
-        "the section writes `got` in bb{writes} and binds it in bb{binds}; \
-             the binding is no longer the later block"
     );
 }
 
@@ -2397,7 +2418,7 @@ fn lock_exit_events(function: &SourceFunction, block: &SourceBlock) -> Vec<Strin
 #[test]
 fn nested_lock_return_releases_all_sections_inside_out() {
     let program = lir(r#"
-async fn nested(a: Mutex<i64>, b: Mutex<i64>, c: Mutex<i64>) -> i64 {
+fn nested(a: Mutex<i64>, b: Mutex<i64>, c: Mutex<i64>) -> i64 {
     defer println(0);
     lock a as outer {
         defer println(1);
@@ -2436,7 +2457,7 @@ fn nested_lock_loop_exits_release_only_departing_sections() {
     for exit in ["break", "continue"] {
         let program = lir(&format!(
             r#"
-async fn nested(a: Mutex<i64>, b: Mutex<i64>, c: Mutex<i64>) {{
+fn nested(a: Mutex<i64>, b: Mutex<i64>, c: Mutex<i64>) {{
     lock a as outer {{
         while true {{
             lock b as middle {{
@@ -2695,7 +2716,6 @@ fn inherited_method_cache_preserves_overrides_and_bounds_cycles() {
                 params: vec![],
                 param_modes: vec![],
                 is_static: false,
-                is_async: false,
                 return_type: ty,
             },
         );
@@ -2916,5 +2936,118 @@ pub(super) fn check_empty_and_missing_variants(
             assert_eq!(VARIANTS_INDEXED.get(), width);
             assert_eq!(VARIANT_PROBES.get(), 2 * count);
         }
+    }
+}
+
+#[test]
+fn never_return_effects_survive_signature_deferred_lowering() {
+    for count in [1, 8, 64] {
+        let mut source = String::new();
+        for i in 0..count {
+            source.push_str(&format!(
+                "fn fail{i}() -> i64 {{ return panic(\"stop\"); }}"
+            ));
+        }
+        let program = lir_checked(&source);
+        let mut panics = 0;
+        for i in 0..count {
+            let f = func(&program, &format!("fail{i}"));
+            let body_panics = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instrs)
+                .filter(|inst| {
+                    matches!(
+                        inst,
+                        SourceInst::Compute {
+                            value: LirRvalue::Panic { .. },
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(
+                body_panics, 1,
+                "one raising operation must remain in fail{i}"
+            );
+            panics += body_panics;
+        }
+        assert_eq!(panics, count);
+    }
+}
+
+#[test]
+fn nested_adt_callbacks_have_linear_planning_and_call_sites() {
+    for depth in [1, 8, 64, 256] {
+        let expression = format!("value{}", ".map(callback)".repeat(depth));
+        nested_cfg::CFG_VISITS.with(|work| work.set(0));
+        let program = lir_checked(&format!(
+            "fn callback(x:i64)->i64 {{ yield(); return x; }} fn run(value:Option<i64>)->Option<i64> {{ return {expression}; }}"
+        ));
+        let function = func(&program, "run");
+        let calls = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .filter(|inst| {
+                matches!(
+                    inst,
+                    SourceInst::Compute {
+                        value: LirRvalue::IndirectCall { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        let branches = function
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.terminator, SourceTerminator::Branch { .. }))
+            .count();
+        let visits = nested_cfg::CFG_VISITS.with(std::cell::Cell::get);
+        assert_eq!(calls, depth);
+        assert_eq!(branches, depth);
+        assert!(visits <= 8 * depth + 32, "depth={depth}, visits={visits}");
+        println!(
+            "depth={depth} callback_sites={calls} branch_sites={branches} planner_visits={visits}"
+        );
+    }
+}
+
+#[test]
+fn inferred_result_callback_repacking_has_linear_cfg_size() {
+    for depth in [1, 8, 64, 256] {
+        let expression = format!("value{}", ".and_then(callback)".repeat(depth));
+        nested_cfg::CFG_VISITS.with(|work| work.set(0));
+        let program = lir_checked(&format!(
+            "fn callback(x:i64)->Result<i64,void> {{ yield(); return Ok(x); }} fn run(value:Result<i64,String>)->Result<i64,String> {{ return {expression}; }}"
+        ));
+        let function = func(&program, "run");
+        let calls = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .filter(|inst| {
+                matches!(
+                    inst,
+                    SourceInst::Compute {
+                        value: LirRvalue::IndirectCall { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        let branches = function
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.terminator, SourceTerminator::Branch { .. }))
+            .count();
+        assert_eq!(calls, depth);
+        assert_eq!(branches, 2 * depth);
+        let visits = nested_cfg::CFG_VISITS.with(std::cell::Cell::get);
+        assert!(visits <= 8 * depth + 32, "depth={depth}, visits={visits}");
+        println!(
+            "depth={depth} callback_sites={calls} branch_sites={branches} planner_visits={visits}"
+        );
     }
 }

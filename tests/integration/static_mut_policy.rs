@@ -3,7 +3,8 @@ use super::support::*;
 
 const SLOT: &str = "class S { pub static mut n: i64 = 0; }";
 // Starting a second task is what shares `static mut` storage between tasks.
-const TASK: &str = "async fn bump() { S::n = S::n + 1; } async fn main() { let t = spawn bump(); await t; println(S::n); }";
+const TASK: &str =
+    "fn bump() { S::n = S::n + 1; } fn main() { let t = spawn bump(); t.join(); println(S::n); }";
 const GUARD: &str = "willow_sched_require_single_worker_statics";
 
 #[test]
@@ -79,7 +80,7 @@ fn static_mut_policy_storage_shapes() {
         "class S { pub static mut n: i64 = 0; pub static mut m: i64 = 1; }",
     ] {
         let source = format!(
-            "{declaration} async fn idle() {{}} async fn main() {{ let t = spawn idle(); await t; println(99); }}"
+            "{declaration} fn idle() {{}} fn main() {{ let t = spawn idle(); t.join(); println(99); }}"
         );
         let project = TestProject::new("static_mut_shape", &[("main.wi", &source)]);
         let build = project.compile("main.wi");
@@ -107,7 +108,7 @@ fn static_mut_policy_cross_module() {
             ),
             (
                 "main.wi",
-                "import dep; async fn idle() {} async fn main() { let t = spawn idle(); await t; println(99); }",
+                "import dep; fn idle() {} fn main() { let t = spawn idle(); t.join(); println(99); }",
             ),
         ],
     );
@@ -153,7 +154,7 @@ fn static_mut_policy_compile_environment_and_diagnostics() {
     }
     // 26: immutable statics do not warn or restrict worker count.
     let (ok, diagnostics) = compile_with_compiler_env(
-        "class S { pub static n: i64 = 0; } async fn main() { println(S::n); }",
+        "class S { pub static n: i64 = 0; } fn main() { println(S::n); }",
         &[],
     );
     assert!(ok, "{diagnostics}");
@@ -167,10 +168,10 @@ fn static_mut_policy_single_worker_helpers_and_gc() {
     let source = r#"
 class S { pub static mut text: String = "old"; }
 fn helper() { S::text = S::text + "!"; }
-async fn work() { helper(); }
-async fn main() {
-    await work();
-    await work();
+fn work() { helper(); }
+fn main() {
+    work();
+    work();
     println(S::text);
 }
 "#;

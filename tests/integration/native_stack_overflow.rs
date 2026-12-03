@@ -75,9 +75,17 @@ fn check_call_and_frame_perspectives(task: bool) {
                 "willow_stack_{id}{}",
                 if cfg!(windows) { ".exe" } else { "" }
             ));
-            let entry = if task { "async fn" } else { "fn" };
+            // Erased dispatch now uses explicit heap continuations. Native
+            // recursion still exercises the guarded stack overflow path.
+            let heap = matches!(name, "indirect" | "virtual" | "interface" | "closure");
+            let deep = if heap { 10000 } else { 10000000 };
+            let entry = if task {
+                "(spawn entry(depth)).join()"
+            } else {
+                "entry(depth)"
+            };
             let source = format!(
-                "import std::collections::Array;\n{declarations}\n{entry} main(args: Array<String>) {{ let depth = args.len() == 0 ? 8 : 10000000; println({call}); }}"
+                "import std::collections::Array;\n{declarations}\nfn entry(depth: i64) -> i64 {{ return {call}; }} fn main(args: Array<String>) {{ let depth = args.len() == 0 ? 8 : {deep}; println({entry}); }}"
             );
             fs::write(&source_path, source).unwrap();
             let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
@@ -108,6 +116,17 @@ fn check_call_and_frame_perspectives(task: bool) {
                 "8",
                 "{name} release={release}"
             );
+            if heap {
+                assert!(
+                    overflow.status.success(),
+                    "{name} release={release}: {overflow:?}"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&overflow.stdout).trim(),
+                    deep.to_string()
+                );
+                continue;
+            }
             assert!(!overflow.status.success(), "{name} release={release}");
             let stderr = String::from_utf8_lossy(&overflow.stderr);
             // `main` is the first task, so a plain `fn main` overflows its
@@ -348,7 +367,7 @@ fn dive<T>(value: T, n: i64) -> i64 {
     if n == 0 { return 0; }
     return dive(value, n - 1) + 1;
 }
-async fn main(args: Array<String>) {
+fn main(args: Array<String>) {
     println(dive(1, args.len() == 0 ? 8 : 10000000));
 }
 "#;

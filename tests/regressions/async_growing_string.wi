@@ -1,5 +1,5 @@
 // Runtime allocation polls must service collection before the next loop poll.
-async fn main() {
+fn main() {
     let mut text = "";
     let mut i = 0;
     while i < 40000 {

@@ -1,8 +1,5 @@
-// Async defer + cancellation cleanup: in an async fn, defer
-// registers into the task frame (flag + stashed operands). Normal exits run
-// defers LIFO and clear the flags; t.cancel() runs a compiler-generated
-// cleanup entry that executes only the STILL-PENDING defers — so a resource
-// acquired before a suspension is released even when the task never resumes.
+// Deferred cleanup runs exactly once on normal return, panic or cancellation.
+// Normal-return cleanup can wait; a language wait during panic unwind fails.
 
 class Conn {
     pub name: String;
@@ -12,21 +9,21 @@ class Conn {
     }
 }
 
-async fn serve(tag: i64) -> i64 {
+fn serve(tag: i64) -> i64 {
     let conn = new Conn(format("conn-{}", tag));
     defer conn.close();
 
-    await sleep(tag * 40);
+    sleep(tag * 40);
     return tag * 10;
 }
 
-async fn main() {
+fn main() {
     let ok = spawn serve(1);
-    println(await ok);
+    println(ok.join());
 
     let cancelled = spawn serve(100);
-    await sleep(20);
+    sleep(20);
     cancelled.cancel();
-    await sleep(60);
+    sleep(60);
     println(cancelled.is_cancelled());
 }

@@ -232,10 +232,7 @@ fn exponentiation_keeps_root() {
 #[test]
 fn async_method_keeps_receiver_across_await() {
     // An async method is never a leaf: its frame stores `self` past awaits.
-    let source = "class C { pub n: i64; pub s: String;\n\
-         pub fn get(self) -> i64 { return self.n; }\n\
-         pub async fn later(self) -> String { await sleep(1); gc_collect(); return self.s + self.get().to_string(); } }\n\
-         async fn main() { let c = new C(4, \"n=\"); gc_collect(); println(await c.later()); println(c.get()); }";
+    let source = "class C { pub n: i64; pub s: String;\npub fn get(self) -> i64 { return self.n; }\npub fn later(self) -> String { sleep(1); gc_collect(); return self.s + self.get().to_string(); } }\nfn main() { let c = new C(4, \"n=\"); gc_collect(); println(c.later()); println(c.get()); }";
     let (out, ok) = compile_and_run_gc_stress_all(source);
     assert!(ok, "{out}");
     assert_eq!(out, "n=4\n4\n");
@@ -544,7 +541,7 @@ fn leaf_method_and_call_counts_scale_without_runtime_overhead() {
             .map(|i| format!("sum = sum + c.m{i}(1);\n"))
             .collect();
         let source = format!(
-            "class C {{ pub n: i64; {methods} }} fn main() {{ let c = new C(2); let mut sum = 0; {calls} println(sum); }}"
+            "class C {{ pub n: i64; {methods} }} fn main() {{ let c = new C(2); let mut sum = 0; {calls} println(sum + c.n); }}"
         );
         // `self.n * k` can overflow, so only the unchecked build has leaves.
         let counts = [ROOT, POLL, PANIC_DEPTH].map(|symbol| count(&source, &[], UNCHECKED, symbol));

@@ -1,8 +1,8 @@
 use super::*;
 
-// ── Stackful task execution model ──────────────────────────────────────────
-// Every task runs on its own native stack; a wait parks the whole call chain
-// and wakes it through the scheduler. Perspectives:
+// ── Ordinary calls and scheduler task identity ──────────────────────────────
+// Inferred suspension preserves the ordinary call chain in compiler frames;
+// native/foreign boundaries borrow execution stacks. Perspectives:
 //  1. a wait three ordinary calls deep keeps the caller's task id
 //  2. a peer task runs on the single worker while that chain is parked
 //  3. the same for a timer wait in a nested call
@@ -32,23 +32,23 @@ use super::*;
 fn stackful_01_02_nested_channel_wait_keeps_task_and_lets_peer_run() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn leaf(c: Channel<i64>) -> i64 { let v = c.recv(); return v * 1000 + test_current_task(); }
-async fn mid(c: Channel<i64>) -> i64 { return await leaf(c); }
-async fn top(c: Channel<i64>) -> i64 { return await mid(c); }
-async fn feeder(c: Channel<i64>, owner: i64, ran: AtomicI64) {
-    while !test_task_parked(owner) { await yield(); }
+fn leaf(c: Channel<i64>) -> i64 { let v = c.recv(); return v * 1000 + test_current_task(); }
+fn mid(c: Channel<i64>) -> i64 { return leaf(c); }
+fn top(c: Channel<i64>) -> i64 { return mid(c); }
+fn feeder(c: Channel<i64>, owner: i64, ran: AtomicI64) {
+    while !test_task_parked(owner) { yield(); }
     ran.store(1);
     c.send(7);
 }
-async fn main() {
+fn main() {
     let me = test_current_task();
     let c = Channel<i64>::new();
     let ran = AtomicI64::new(0);
     let f = spawn feeder(c, me, ran);
-    let got = await top(c);
+    let got = top(c);
     println(got - me == 7000);
     println(ran.load());
-    await f;
+    f.join();
 }
 "#,
         &[("WILLOW_WORKERS", "1")],
@@ -59,17 +59,24 @@ async fn main() {
 
 #[test]
 fn stackful_03_nested_timer_wait_lets_peer_run() {
-    let (out, ok) = compile_and_run_with_env(
+    let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn nap() -> i64 { await sleep(20); return 1; }
-async fn outer() -> i64 { return await nap() + 1; }
-async fn peer(seen: AtomicI64) { seen.store(1); }
-async fn main() {
+fn nap(seen: AtomicI64) -> i64 {
+    sleep(20);
+    while seen.load() == 0 { yield(); }
+    return 1;
+}
+fn outer(seen: AtomicI64) -> i64 { return nap(seen) + 1; }
+fn peer(owner: i64, seen: AtomicI64) {
+    while !test_task_parked(owner) { yield(); }
+    seen.store(1);
+}
+fn main() {
     let seen = AtomicI64::new(0);
-    let p = spawn peer(seen);
-    println(await outer());
+    let p = spawn peer(test_current_task(), seen);
+    println(outer(seen));
     println(seen.load());
-    await p;
+    p.join();
 }
 "#,
         &[("WILLOW_WORKERS", "1")],
@@ -83,16 +90,16 @@ fn stackful_04_two_socket_waits_progress_on_one_worker() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
 import std::net;
-async fn serve(listener: TcpListener, ids: Channel<i64>) -> String {
+fn serve(listener: TcpListener, ids: Channel<i64>) -> String {
     ids.send(test_current_task());
-    let server = (await net::accept_async(listener)).unwrap();
-    return (await net::read_async(server, 64)).unwrap();
+    let server = (net::accept_async(listener).join()).unwrap();
+    return (net::read_async(server, 64).join()).unwrap();
 }
-async fn send_to(address: String, text: String) {
-    let client = (await net::connect_async(address)).unwrap();
-    (await net::write_async(client, text)).unwrap();
+fn send_to(address: String, text: String) {
+    let client = (net::connect_async(address).join()).unwrap();
+    (net::write_async(client, text).join()).unwrap();
 }
-async fn main() {
+fn main() {
     let a = net::bind("127.0.0.1:0").unwrap();
     let b = net::bind("127.0.0.1:0").unwrap();
     let ids = Channel<i64>::new();
@@ -100,12 +107,12 @@ async fn main() {
     let tb = spawn serve(b, ids);
     let first = ids.recv();
     let second = ids.recv();
-    while !test_task_parked(first) || !test_task_parked(second) { await yield(); }
+    while !test_task_parked(first) || !test_task_parked(second) { yield(); }
     println("both parked");
-    await send_to(net::local_addr(b).unwrap(), "bee");
-    await send_to(net::local_addr(a).unwrap(), "ay");
-    println(await ta);
-    println(await tb);
+    send_to(net::local_addr(b).unwrap(), "bee");
+    send_to(net::local_addr(a).unwrap(), "ay");
+    println(ta.join());
+    println(tb.join());
 }
 "#,
         &[("WILLOW_WORKERS", "1")],
@@ -117,7 +124,7 @@ async fn main() {
 #[test]
 fn stackful_05_cpu_spawns_with_busy_parent_on_one_and_four_workers() {
     let source = r#"
-async fn burn(started: AtomicI64, n: i64) -> i64 {
+fn burn(started: AtomicI64, n: i64) -> i64 {
     let id = test_current_task();
     started.add(1);
     while started.load() < 3 { }
@@ -126,15 +133,15 @@ async fn burn(started: AtomicI64, n: i64) -> i64 {
     while i < n { acc = acc + i % 7; i = i + 1; }
     return id;
 }
-async fn main() {
+fn main() {
     let me = test_current_task();
     let started = AtomicI64::new(0);
     let a = spawn burn(started, 200000);
     let b = spawn burn(started, 300000);
     started.add(1);
     while started.load() < 3 { }
-    let ia = await a;
-    let ib = await b;
+    let ia = a.join();
+    let ib = b.join();
     println(ia != ib && ia != me && ib != me);
 }
 "#;
@@ -150,15 +157,15 @@ fn stackful_06_07_08_09_cancel_parked_join_select_and_accept() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
 import std::net;
-async fn hold(c: Channel<i64>) -> i64 { return c.recv(); }
-async fn forward(c: Channel<i64>, out: Channel<i64>) -> i64 { let v = c.recv(); out.send(v); return v; }
-async fn join_leaf(gate: Channel<i64>, out: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn hold(c: Channel<i64>) -> i64 { return c.recv(); }
+fn forward(c: Channel<i64>, out: Channel<i64>) -> i64 { let v = c.recv(); out.send(v); return v; }
+fn join_leaf(gate: Channel<i64>, out: Channel<i64>, ready: Channel<i64>) -> i64 {
     defer println("join leaf");
     let t = spawn forward(gate, out);
     ready.send(test_current_task());
-    return await t;
+    return t.join();
 }
-async fn select_leaf(x: Channel<i64>, y: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn select_leaf(x: Channel<i64>, y: Channel<i64>, ready: Channel<i64>) -> i64 {
     defer println("select leaf");
     ready.send(test_current_task());
     select {
@@ -167,22 +174,22 @@ async fn select_leaf(x: Channel<i64>, y: Channel<i64>, ready: Channel<i64>) -> i
     }
     return 0;
 }
-async fn accept_leaf(l: TcpListener, ready: Channel<i64>) -> i64 {
+fn accept_leaf(l: TcpListener, ready: Channel<i64>) -> i64 {
     defer println("accept leaf");
     ready.send(test_current_task());
-    let s = await net::accept_async(l);
+    let s = net::accept_async(l).join();
     return 1;
 }
-async fn outer_join(gate: Channel<i64>, out: Channel<i64>, ready: Channel<i64>) -> i64 { defer println("join outer"); return await join_leaf(gate, out, ready); }
-async fn outer_select(x: Channel<i64>, y: Channel<i64>, ready: Channel<i64>) -> i64 { defer println("select outer"); return await select_leaf(x, y, ready); }
-async fn outer_accept(l: TcpListener, ready: Channel<i64>) -> i64 { defer println("accept outer"); return await accept_leaf(l, ready); }
-async fn report(t: Task<i64>) {
-    match await t.result() {
+fn outer_join(gate: Channel<i64>, out: Channel<i64>, ready: Channel<i64>) -> i64 { defer println("join outer"); return join_leaf(gate, out, ready); }
+fn outer_select(x: Channel<i64>, y: Channel<i64>, ready: Channel<i64>) -> i64 { defer println("select outer"); return select_leaf(x, y, ready); }
+fn outer_accept(l: TcpListener, ready: Channel<i64>) -> i64 { defer println("accept outer"); return accept_leaf(l, ready); }
+fn report(t: Task<i64>) {
+    match t.join_result() {
         Ok(v) => println("bad"),
         Err(Cancelled) => println("cancelled"),
     }
 }
-async fn main() {
+fn main() {
     let ready = Channel<i64>::new();
     let gate = Channel<i64>::new();
     let bystander_gate = Channel<i64>::new();
@@ -191,9 +198,9 @@ async fn main() {
 
     let j = spawn outer_join(gate, out, ready);
     let jid = ready.recv();
-    while !test_task_parked(jid) { await yield(); }
+    while !test_task_parked(jid) { yield(); }
     j.cancel();
-    await report(j);
+    report(j);
     gate.send(5);
     println(out.recv());
 
@@ -201,9 +208,9 @@ async fn main() {
     let y = Channel<i64>::new();
     let s = spawn outer_select(x, y, ready);
     let sid = ready.recv();
-    while !test_task_parked(sid) { await yield(); }
+    while !test_task_parked(sid) { yield(); }
     s.cancel();
-    await report(s);
+    report(s);
     x.send(1);
     y.send(2);
     println(x.recv() + y.recv());
@@ -211,12 +218,12 @@ async fn main() {
     let l = net::bind("127.0.0.1:0").unwrap();
     let a = spawn outer_accept(l, ready);
     let aid = ready.recv();
-    while !test_task_parked(aid) { await yield(); }
+    while !test_task_parked(aid) { yield(); }
     a.cancel();
-    await report(a);
+    report(a);
 
     bystander_gate.send(9);
-    println(await bystander);
+    println(bystander.join());
 }
 "#,
         &[],
@@ -232,11 +239,11 @@ async fn main() {
 fn stackful_10_11_spurious_wakes_and_select_loser_registration() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn recv_one(c: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn recv_one(c: Channel<i64>, ready: Channel<i64>) -> i64 {
     ready.send(test_current_task());
     return c.recv();
 }
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     let ready = Channel<i64>::new();
     // Installs the event hook that counts parks.
@@ -245,14 +252,14 @@ async fn main() {
     let id = ready.recv();
     let mut round = 0;
     while round < 5 {
-        while test_task_parks(id) <= round { await yield(); }
+        while test_task_parks(id) <= round { yield(); }
         test_wake_task(id);
         round = round + 1;
     }
-    while !test_task_parked(id) { await yield(); }
+    while !test_task_parked(id) { yield(); }
     c.send(41);
     c.send(42);
-    println(await t);
+    println(t.join());
     println(c.recv());
 
     let x = Channel<i64>::new();
@@ -276,22 +283,22 @@ async fn main() {
 fn stackful_12_cancel_racing_completion_runs_cleanup_once() {
     let (out, ok) = compile_and_run_with_env(
         r#"
-async fn quick(started: AtomicI64, cleanups: AtomicI64) -> i64 {
+fn quick(started: AtomicI64, cleanups: AtomicI64) -> i64 {
     started.add(1);
     defer cleanups.add(1);
-    await yield();
+    yield();
     return 1;
 }
-async fn main() {
+fn main() {
     let started = AtomicI64::new(0);
     let cleanups = AtomicI64::new(0);
     let mut i = 0;
     let mut settled = 0;
     while i < 300 {
         let t = spawn quick(started, cleanups);
-        if i % 2 == 0 { await yield(); }
+        if i % 2 == 0 { yield(); }
         t.cancel();
-        match await t.result() {
+        match t.join_result() {
             Ok(v) => { settled = settled + v; }
             Err(Cancelled) => { settled = settled + 1; }
         }
@@ -314,22 +321,22 @@ fn stackful_13_task_identity_is_stable_across_migration() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
 import std::collections::Array;
-async fn wander() -> bool {
+fn wander() -> bool {
     let id = test_current_task();
     let mut i = 0;
     while i < 2000 {
-        await yield();
+        yield();
         if test_current_task() != id { return false; }
         i = i + 1;
     }
     return true;
 }
-async fn main() {
+fn main() {
     let mut tasks = Array<Task<bool>>::new();
     let mut i = 0;
     while i < 16 { tasks.push(spawn wander()); i = i + 1; }
     let mut good = 0;
-    for t in tasks { if await t { good = good + 1; } }
+    for t in tasks { if t.join() { good = good + 1; } }
     println(good);
 }
 "#,
@@ -345,19 +352,19 @@ fn stackful_14_spawn_arguments_parked_locals_and_results_under_gc_stress() {
         r#"
 class Box { pub text: String; }
 fn make(tag: String) -> Box { gc_collect(); return new Box(tag + "!"); }
-async fn hold(a: Box, b: Box, c: Channel<i64>) -> Box {
+fn hold(a: Box, b: Box, c: Channel<i64>) -> Box {
     let local = new Box(a.text + b.text);
     let n = c.recv();
     gc_minor_collect();
     gc_collect();
     return new Box(local.text + n.to_string());
 }
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     let t = spawn hold(make("a"), make("b"), c);
     gc_collect();
     c.send(3);
-    let r = await t;
+    let r = t.join();
     gc_collect();
     println(r.text);
 }
@@ -372,11 +379,11 @@ fn stackful_15_many_tasks_parked_deep_in_ordinary_calls() {
     let (out, ok) = compile_and_run(
         r#"
 import std::collections::Array;
-async fn down(c: Channel<i64>, depth: i64) -> i64 {
+fn down(c: Channel<i64>, depth: i64) -> i64 {
     if depth == 0 { return c.recv(); }
-    return await down(c, depth - 1) + 1;
+    return down(c, depth - 1) + 1;
 }
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     let mut tasks = Array<Task<i64>>::new();
     let mut i = 0;
@@ -384,7 +391,7 @@ async fn main() {
     i = 0;
     while i < 2000 { c.send(i); i = i + 1; }
     let mut sum = 0;
-    for t in tasks { sum = sum + await t; }
+    for t in tasks { sum = sum + t.join(); }
     println(sum);
 }
 "#,
@@ -399,17 +406,17 @@ fn stackful_16_sequential_spawns_reuse_stacks_cleanly() {
     let (out, ok) = compile_and_run_gc_stress_mode(
         r#"
 class Cell { pub v: i64; }
-async fn deep(n: i64) -> i64 {
+fn deep(n: i64) -> i64 {
     let c = new Cell(n);
-    if n == 0 { await yield(); return 0; }
-    return await deep(n - 1) + c.v;
+    if n == 0 { yield(); return 0; }
+    return deep(n - 1) + c.v;
 }
-async fn main() {
+fn main() {
     let mut total = 0;
     let mut i = 0;
     while i < 500 {
         let t = spawn deep(i % 40);
-        total = total + await t;
+        total = total + t.join();
         i = i + 1;
     }
     println(total);
@@ -428,28 +435,28 @@ fn stackful_17_fs_and_channel_waits_in_nested_calls() {
     let (out, ok) = compile_and_run_with_env(
         r#"
 import std::fs;
-async fn read_back(path: String) -> String {
-    match await fs::read_to_string_async(path) {
+fn read_back(path: String) -> String {
+    match fs::read_to_string_async(path).join() {
         Ok(text) => return text,
         Err(e) => return "err",
     }
 }
-async fn fill(c: Channel<i64>, n: i64) { let mut i = 0; while i < n { c.send(i); i = i + 1; } }
-async fn drain(c: Channel<i64>, n: i64) -> i64 { let mut s = 0; let mut i = 0; while i < n { s = s + c.recv(); i = i + 1; } return s; }
-async fn nested_drain(c: Channel<i64>, n: i64) -> i64 { return await drain(c, n); }
-async fn main() {
+fn fill(c: Channel<i64>, n: i64) { let mut i = 0; while i < n { c.send(i); i = i + 1; } }
+fn drain(c: Channel<i64>, n: i64) -> i64 { let mut s = 0; let mut i = 0; while i < n { s = s + c.recv(); i = i + 1; } return s; }
+fn nested_drain(c: Channel<i64>, n: i64) -> i64 { return drain(c, n); }
+fn main() {
     let path = fs::temp_path("stackful_fs");
     fs::write_string(path, "file text").unwrap();
-    println(await read_back(path));
+    println(read_back(path));
     fs::remove_file(path).unwrap();
     let bounded = Channel<i64>::with_capacity(1);
     let p = spawn fill(bounded, 50);
-    println(await nested_drain(bounded, 50));
-    await p;
+    println(nested_drain(bounded, 50));
+    p.join();
     let unbounded = Channel<i64>::new();
     let q = spawn fill(unbounded, 50);
-    println(await nested_drain(unbounded, 50));
-    await q;
+    println(nested_drain(unbounded, 50));
+    q.join();
 }
 "#,
         &[("WILLOW_WORKERS", "1")],
@@ -462,12 +469,12 @@ async fn main() {
 fn stackful_18_main_identity_and_unjoined_parked_task() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn forever(c: Channel<i64>) -> i64 { return c.recv(); }
-async fn id() -> i64 { return test_current_task(); }
-async fn main() {
+fn forever(c: Channel<i64>) -> i64 { return c.recv(); }
+fn id() -> i64 { return test_current_task(); }
+fn main() {
     let me = test_current_task();
     println(me != 0);
-    println(await id() == me);
+    println(id() == me);
     let c = Channel<i64>::new();
     let detached = spawn forever(c);
     println("main done");
@@ -485,14 +492,14 @@ fn stackful_19_nested_impossible_join_in_main_is_a_deadlock() {
         // The conditional sender keeps the channel open to static analysis,
         // so the wait is only found to be permanent at run time.
         r#"
-async fn stuck(c: Channel<i64>) -> i64 { return c.recv(); }
-async fn wait_for(t: Task<i64>) -> i64 { return await t; }
+fn stuck(c: Channel<i64>) -> i64 { return c.recv(); }
+fn wait_for(t: Task<i64>) -> i64 { return t.join(); }
 fn maybe_send(c: Channel<i64>, flag: AtomicI64) { if flag.load() > 0 { c.send(1); } }
-async fn main() {
+fn main() {
     let c = Channel<i64>::new();
     maybe_send(c, AtomicI64::new(0));
     let t = spawn stuck(c);
-    println(await wait_for(t));
+    println(wait_for(t));
     println("UNREACHABLE");
 }
 "#,
@@ -507,25 +514,25 @@ async fn main() {
 fn stackful_20_spawned_task_recovers_a_nested_panic_and_runs_defers_once() {
     let (out, ok) = compile_and_run(
         r#"
-async fn inner(n: i64) -> i64 {
+fn inner(n: i64) -> i64 {
     defer println("inner defer");
-    await sleep(1);
+    sleep(1);
     if n > 0 { panic("boom"); }
     return n;
 }
-async fn guarded(n: i64) {
+fn guarded(n: i64) {
     defer match recover() {
         Some(info) => println("recovered " + info.message),
         None => println("clean"),
     }
     defer println("guard defer");
-    println(await inner(n));
+    println(inner(n));
 }
-async fn main() {
+fn main() {
     let a = spawn guarded(1);
-    await a;
+    a.join();
     let b = spawn guarded(0);
-    await b;
+    b.join();
     println("end");
 }
 "#,

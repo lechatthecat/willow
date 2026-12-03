@@ -1,14 +1,14 @@
 // Reconstructed workload for the scheduler/GC comparison; not historical benchmark source.
-async fn work(shared: AtomicI64, n: i64) {
+fn work(shared: AtomicI64, n: i64) {
     let mut i = 0;
     while i < n { shared.add(1); i = i + 1; }
 }
-async fn main() { let shared = AtomicI64::new(0);
+fn main() { let shared = AtomicI64::new(0);
     println("@start work");
     let a = spawn work(shared, 50000); let b = spawn work(shared, 50000);
     let c = spawn work(shared, 50000); let d = spawn work(shared, 50000);
     let e = spawn work(shared, 50000); let f = spawn work(shared, 50000);
     let g = spawn work(shared, 50000); let h = spawn work(shared, 50000);
-    await a; await b; await c; await d; await e; await f; await g; await h;
+    a.join(); b.join(); c.join(); d.join(); e.join(); f.join(); g.join(); h.join();
     println("@end work");
 println(shared.load()); }

@@ -15,7 +15,7 @@ const OPERATION: &str = "protected non-Sync value may escape through this operat
 
 fn check(body: &str) -> (String, Vec<Diagnostic>) {
     let source = format!(
-        "{PRELUDE}async fn work(m: Mutex<Shared>) -> f64 {{ {body} }}\nasync fn main() {{ println(await work(Mutex::new(new Shared([1.0], [\"a\"])))); }}"
+        "{PRELUDE}fn work(m: Mutex<Shared>) -> f64 {{ {body} }}\nfn main() {{ println(work(Mutex::new(new Shared([1.0], [\"a\"])))); }}"
     );
     let tokens = crate::lexer::Lexer::new(&source).tokenize().expect("lex");
     let (program, parse_errors) = crate::parser::Parser::new(tokens).parse();
@@ -190,14 +190,7 @@ fn rwlock_escape_reports_the_store_first() {
     // The original shape: the store is the mistake and the loop its
     // consequence; `RwLock<Shared>` not being Sync is a separate error.
     let source = format!(
-        "{PRELUDE}async fn reader(shared: RwLock<Shared>) -> f64 {{
-    let mut snap: Array<f64> = [];
-    lock read shared as r {{ snap = r.params; }}
-    let doubled: Array<f64> = [];
-    for x in snap {{ doubled.push(x * 2.0); }}
-    return total(doubled);
-}}
-async fn main() {{ println(await reader(RwLock::new(new Shared([1.0, 2.0], [\"a\"])))); }}"
+        "{PRELUDE}fn reader(shared: RwLock<Shared>) -> f64 {{\n    let mut snap: Array<f64> = [];\n    lock read shared as r {{ snap = r.params; }}\n    let doubled: Array<f64> = [];\n    for x in snap {{ doubled.push(x * 2.0); }}\n    return total(doubled);\n}}\nfn main() {{ println(reader(RwLock::new(new Shared([1.0, 2.0], [\"a\"])))); }}"
     );
     let tokens = crate::lexer::Lexer::new(&source).tokenize().expect("lex");
     let (program, parse_errors) = crate::parser::Parser::new(tokens).parse();

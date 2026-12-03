@@ -32,18 +32,18 @@ enum Shape {
     Empty,
 }
 
-async fn scaled(n: i64) -> i64 {
-    await yield();
+fn scaled(n: i64) -> i64 {
+    yield();
     return n * 3;
 }
 
 // The plain shape: two block arms, each awaiting before it returns. The value
 // each arm awaits is produced after the branch, so nothing crosses into the
 // frame except what the arm itself needs.
-async fn route(which: i64) -> i64 {
+fn route(which: i64) -> i64 {
     match which {
-        1 => { return await scaled(10); }
-        2 => { return await scaled(20); }
+        1 => { return scaled(10); }
+        2 => { return scaled(20); }
         _ => { return 0; }
     }
 }
@@ -52,15 +52,15 @@ async fn route(which: i64) -> i64 {
 // the scrutinee in the arm's own block, so each one lives exactly as long as the
 // arm that reads it -- `Rect`'s `h` is still live across the first `await` and
 // goes into the frame; `Circle`'s `r` is dead after its call and does not.
-async fn area(shape: Shape) -> i64 {
+fn area(shape: Shape) -> i64 {
     match shape {
         Shape::Circle(r) => {
-            let a = await scaled(r);
+            let a = scaled(r);
             return a + 1;
         }
         Shape::Rect(w, h) => {
-            let a = await scaled(w);
-            let b = await scaled(h);
+            let a = scaled(w);
+            let b = scaled(h);
             return a + b;
         }
         Shape::Empty => { return 0; }
@@ -69,10 +69,10 @@ async fn area(shape: Shape) -> i64 {
 
 // `Option<i64>` has a niche representation, so the arm test is a bit pattern
 // check rather than a tag load. Suspending afterwards must not disturb it.
-async fn doubled_or(value: Option<i64>) -> i64 {
+fn doubled_or(value: Option<i64>) -> i64 {
     match value {
         Some(v) => {
-            let scaled_value = await scaled(v);
+            let scaled_value = scaled(v);
             return scaled_value;
         }
         None => { return -1; }
@@ -82,10 +82,10 @@ async fn doubled_or(value: Option<i64>) -> i64 {
 // A GC-managed binding read AFTER the suspension. `text` has to survive both the
 // park and any collection that happens while the task is off the stack, so it is
 // frame-slotted and stays reachable from there.
-async fn greet(name: Option<String>) -> String {
+fn greet(name: Option<String>) -> String {
     match name {
         Some(text) => {
-            await yield();
+            yield();
             return "hello, " + text;
         }
         None => { return "hello, stranger"; }
@@ -94,10 +94,10 @@ async fn greet(name: Option<String>) -> String {
 
 // A `void` match in statement position: no destination local, so the arms merge
 // with nothing to write.
-async fn report(n: i64) {
+fn report(n: i64) {
     match n {
         1 => {
-            let doubled = await scaled(2);
+            let doubled = scaled(2);
             println(doubled);
         }
         _ => {
@@ -108,10 +108,10 @@ async fn report(n: i64) {
 
 // A whole-value binding arm always matches, so lowering emits no test at all --
 // just a jump to the arm and a bind of the scrutinee.
-async fn passthrough(n: i64) -> i64 {
+fn passthrough(n: i64) -> i64 {
     match n {
         bound => {
-            let result = await scaled(bound);
+            let result = scaled(bound);
             return result;
         }
     }
@@ -119,12 +119,12 @@ async fn passthrough(n: i64) -> i64 {
 
 // A match inside an arm of another match. The inner dispatch chain is built in
 // the outer arm's block, so both suspensions get their own resume points.
-async fn nested(outer: i64, inner: i64) -> i64 {
+fn nested(outer: i64, inner: i64) -> i64 {
     match outer {
         1 => {
             match inner {
                 2 => {
-                    let value = await scaled(7);
+                    let value = scaled(7);
                     return value;
                 }
                 _ => { return -2; }
@@ -136,7 +136,7 @@ async fn nested(outer: i64, inner: i64) -> i64 {
 
 // Channel operations suspend the same way an `await` does. Both ends run inside
 // one arm here, so the buffered send completes and the receive follows it.
-async fn through_channel(n: i64) -> i64 {
+fn through_channel(n: i64) -> i64 {
     let channel = Channel<i64>::with_capacity(1);
     match n {
         1 => {
@@ -148,8 +148,8 @@ async fn through_channel(n: i64) -> i64 {
     }
 }
 
-async fn maybe(n: i64) -> Option<i64> {
-    await yield();
+fn maybe(n: i64) -> Option<i64> {
+    yield();
     if n > 0 {
         return Some(n);
     }
@@ -158,10 +158,10 @@ async fn maybe(n: i64) -> Option<i64> {
 
 // The SCRUTINEE suspends too. It is evaluated into its own local before the
 // dispatch chain starts, so its suspension is cut first and the arm's second.
-async fn both_sides(n: i64) -> i64 {
-    match await maybe(n) {
+fn both_sides(n: i64) -> i64 {
+    match maybe(n) {
         Some(v) => {
-            let value = await scaled(v);
+            let value = scaled(v);
             return value;
         }
         None => { return -1; }
@@ -170,11 +170,11 @@ async fn both_sides(n: i64) -> i64 {
 
 // A `defer` registered inside an arm still runs on the way out, even though the
 // arm parked in between.
-async fn with_cleanup(n: i64) -> i64 {
+fn with_cleanup(n: i64) -> i64 {
     match n {
         1 => {
             defer println("cleanup");
-            let value = await scaled(4);
+            let value = scaled(4);
             return value;
         }
         _ => { return 0; }
@@ -183,17 +183,17 @@ async fn with_cleanup(n: i64) -> i64 {
 
 // The whole dispatch chain sits inside a loop, so the merge block is re-entered
 // once per iteration and the loop-carried accumulator crosses every suspension.
-async fn accumulate(rounds: i64) -> i64 {
+fn accumulate(rounds: i64) -> i64 {
     let mut total = 0;
     let mut i = 0;
     while i < rounds {
         match i {
             0 => {
-                let value = await scaled(1);
+                let value = scaled(1);
                 total = total + value;
             }
             _ => {
-                let value = await scaled(i);
+                let value = scaled(i);
                 total = total + value * 2;
             }
         }
@@ -202,37 +202,37 @@ async fn accumulate(rounds: i64) -> i64 {
     return total;
 }
 
-async fn main() {
-    println(await route(1));                        // 30
-    println(await route(2));                        // 60
-    println(await route(9));                        // 0
+fn main() {
+    println(route(1));                        // 30
+    println(route(2));                        // 60
+    println(route(9));                        // 0
 
-    println(await area(Shape::Circle(4)));          // 13
-    println(await area(Shape::Rect(2, 5)));         // 21
-    println(await area(Shape::Empty));              // 0
+    println(area(Shape::Circle(4)));          // 13
+    println(area(Shape::Rect(2, 5)));         // 21
+    println(area(Shape::Empty));              // 0
 
-    println(await doubled_or(Some(7)));             // 21
-    println(await doubled_or(None));                // -1
+    println(doubled_or(Some(7)));             // 21
+    println(doubled_or(None));                // -1
 
-    println(await greet(Some("willow")));           // hello, willow
-    println(await greet(None));                     // hello, stranger
+    println(greet(Some("willow")));           // hello, willow
+    println(greet(None));                     // hello, stranger
 
-    await report(1);                                // 6
-    await report(5);                                // 0
+    report(1);                                // 6
+    report(5);                                // 0
 
-    println(await passthrough(5));                  // 15
-    println(await nested(1, 2));                    // 21
-    println(await nested(1, 3));                    // -2
-    println(await nested(9, 9));                    // -1
+    println(passthrough(5));                  // 15
+    println(nested(1, 2));                    // 21
+    println(nested(1, 3));                    // -2
+    println(nested(9, 9));                    // -1
 
-    println(await through_channel(1));              // 42
-    println(await through_channel(2));              // 0
+    println(through_channel(1));              // 42
+    println(through_channel(2));              // 0
 
-    println(await both_sides(5));                   // 15
-    println(await both_sides(-3));                  // -1
+    println(both_sides(5));                   // 15
+    println(both_sides(-3));                  // -1
 
-    println(await with_cleanup(1));                 // cleanup, then 12
-    println(await with_cleanup(2));                 // 0
+    println(with_cleanup(1));                 // cleanup, then 12
+    println(with_cleanup(2));                 // 0
 
-    println(await accumulate(3));                   // 3 + 6 + 12 = 21
+    println(accumulate(3));                   // 3 + 6 + 12 = 21
 }

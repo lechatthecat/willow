@@ -12,13 +12,13 @@ class Item {
     pub fn replace(self, slot: &mut Item) -> String {
         slot = new Item("new"); gc_collect(); return self.read();
     }
-    pub async fn later(self) -> String { await sleep(1); gc_collect(); return self.read(); }
+    pub fn later(self) -> String { sleep(1); gc_collect(); return self.read(); }
 }
 class Holder { pub item: Item; }
 fn make() -> Item { return new Item("ok"); }
 fn allocate() -> i64 { let x = make(); gc_collect(); return 7; }
 fn replace(slot: &mut Item) -> i64 { slot = new Item("new"); gc_collect(); return 7; }
-async fn wait_arg() -> i64 { await sleep(1); gc_collect(); return 7; }
+fn wait_arg() -> i64 { sleep(1); gc_collect(); return 7; }
 "#;
 
 macro_rules! stress {
@@ -115,22 +115,22 @@ stress!(
 );
 stress!(
     async_local,
-    "async fn main() { let x = make(); await sleep(1); println(x.read()); }",
+    "fn main() { let x = make(); sleep(1); println(x.read()); }",
     "ok!\n"
 );
 stress!(
     async_frame_receiver,
-    "async fn main() { let x = make(); println(x.with_arg(await wait_arg())); }",
+    "fn main() { let x = make(); println(x.with_arg(wait_arg())); }",
     "ok7\n"
 );
 stress!(
     async_frame_temporary,
-    "async fn main() { println(make().with_arg(await wait_arg())); }",
+    "fn main() { println(make().with_arg(wait_arg())); }",
     "ok7\n"
 );
 stress!(
     async_method,
-    "async fn main() { let x = make(); println(await x.later()); }",
+    "fn main() { let x = make(); println(x.later()); }",
     "ok!\n"
 );
 
@@ -149,7 +149,7 @@ fn repeated_stack_calls_add_only_entry_roots() {
         let roots = |calls: usize| {
             let body = "total = total + x.step();".repeat(calls);
             let source = format!(
-                "class C {{ pub n: i64; pub fn step(self) -> i64 {{ return self.n; }} }} fn main() {{ let x = new C(1); let mut total = 0; {body} println(total); }}"
+                "class C {{ pub n: i64; pub fn step(self) -> i64 {{ return self.n; }} }} fn main() {{ let x = new C(1); let mut total = 0; {body} println(total + x.n); }}"
             );
             compile_and_collect_panic_events_mode(&source, &[], release)
                 .iter()

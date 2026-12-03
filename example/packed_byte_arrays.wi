@@ -6,14 +6,14 @@ fn append<T>(values: Array<T>, value: T) -> Array<T> {
     return values;
 }
 class Packet<T> { pub payload: Array<T>; }
-async fn create() -> Array<u8> {
-    await sleep(1);
+fn create() -> Array<u8> {
+    sleep(1);
     let values: Array<u8> = [0];
     gc_collect();
     return values;
 }
-async fn main() {
-    let bytes = await create();
+fn main() {
+    let bytes = create();
     append<u8>(bytes, 128);
     bytes.push(255);
     bytes[0] = 7;

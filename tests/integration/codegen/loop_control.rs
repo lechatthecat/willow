@@ -159,7 +159,7 @@ fn brk_16_gc_roots_balanced_on_break() {
 #[test]
 fn brk_17_async_range_for() {
     let (out, ok) = compile_and_run(
-        "async fn main() { let mut n = 0; for i in 0..10 { await sleep(1); if i == 2 { continue; } if i == 5 { break; } n = n + i; } println(n); }",
+        "fn main() { let mut n = 0; for i in 0..10 { sleep(1); if i == 2 { continue; } if i == 5 { break; } n = n + i; } println(n); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "8\n");
@@ -168,7 +168,7 @@ fn brk_17_async_range_for() {
 #[test]
 fn brk_18_async_while() {
     let (out, ok) = compile_and_run(
-        "async fn main() { let mut m = 0; while m < 100 { await sleep(1); m = m + 1; if m == 4 { break; } } println(m); }",
+        "fn main() { let mut m = 0; while m < 100 { sleep(1); m = m + 1; if m == 4 { break; } } println(m); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "4\n");

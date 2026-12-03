@@ -91,7 +91,7 @@ fn contextual_new_preserves_constructor_effects() {
                 ch.recv();
             }
         }
-        async fn main() {
+        fn main() {
             let ch = Channel<i64>::new();
             let m = Mutex::new(0);
             lock m as value { CONSTRUCTION }

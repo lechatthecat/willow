@@ -97,7 +97,7 @@ fn constructor_closure_diagnostic_nominal_arguments() {
 }
 
 #[test]
-fn async_local_occurrences_survive_shared_spans() {
+fn spawn_capture_occurrences_survive_shared_spans() {
     // Twenty perspectives: ten colliding scalar counts, with the non-Send
     // local before or after them. All callable bodies also share spans,
     // proving one callable cannot suppress another callable's observations.
@@ -114,9 +114,9 @@ fn async_local_occurrences_survive_shared_spans() {
                 format!("{scalars}{bad}")
             };
             let source = format!(
-                "async fn first() {{ {body} await sleep(0); println(op(1)); }} \
-                     async fn second() {{ {body} await sleep(0); println(op(1)); }} \
-                     async fn clean() {{ let value = 1; }}"
+                "fn first() {{ {body} sleep(0); spawn invoke(op); }} \
+                     fn second() {{ {body} sleep(0); spawn invoke(op); }} \
+                     fn clean() {{ let value = 1; }} fn invoke(op: fn(i64) -> i64) {{ println(op(1)); }}"
             );
             let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
             let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
@@ -143,19 +143,19 @@ fn async_local_occurrences_survive_shared_spans() {
                 "count={scalar_count}, bad_first={bad_first}: {:?}",
                 checker.errors
             );
-            assert!(checker.local.async_local_types.is_empty());
+            assert_eq!(checker.local.spawned_calls.len(), 2);
         }
     }
 }
 
 #[test]
-fn synchronous_lambda_send_does_not_add_outer_async_locals() {
+fn lambda_channel_send_does_not_add_outer_spawn_captures() {
     // Function values are Send now; an interface that does not extend
     // `Send` is a channel element that is still rejected.
     let source = r#"
 interface Shape { fn area(self) -> i64; }
 class Square implements Shape { pub side: i64; pub fn area(self) -> i64 { return self.side; } }
-async fn run() {
+fn run() {
     (|| {
         let ch = Channel<Shape>::new();
         ch.send(new Square(2));
@@ -180,7 +180,7 @@ async fn run() {
         "{:?}",
         checker.errors
     );
-    assert!(checker.local.async_local_types.is_empty());
+    assert!(checker.local.spawned_calls.is_empty());
 }
 
 fn assert_typecheck_ok(source: &str) {
@@ -255,7 +255,7 @@ macro_rules! for_loop_error_case {
 }
 
 #[test]
-fn unit_async_sleep_01_call_expression_typechecks_without_await() {
+fn unit_wait_sleep_01_ordinary_call_expression_typechecks() {
     assert_typecheck_ok(
         r#"
 fn f() {
@@ -266,40 +266,40 @@ fn f() {
 }
 
 #[test]
-fn unit_async_sleep_02_await_sleep_in_async_function_typechecks() {
+fn unit_wait_sleep_02_sleep_in_ordinary_function_typechecks() {
     assert_typecheck_ok(
         r#"
-async fn f() {
-    await sleep(0);
+fn f() {
+    sleep(0);
 }
 "#,
     );
 }
 
 #[test]
-fn unit_async_sleep_03_await_sleep_negative_duration_typechecks() {
+fn unit_wait_sleep_03_sleep_negative_duration_typechecks() {
     assert_typecheck_ok(
         r#"
-async fn f() {
-    await sleep(-1);
+fn f() {
+    sleep(-1);
 }
 "#,
     );
 }
 
 #[test]
-fn unit_async_sleep_04_await_sleep_can_return_from_void_async() {
+fn unit_wait_sleep_04_sleep_can_return_from_void_function() {
     assert_typecheck_ok(
         r#"
-async fn f() {
-    return await sleep(0);
+fn f() {
+    return sleep(0);
 }
 "#,
     );
 }
 
 #[test]
-fn unit_async_sleep_05_sleep_accepts_i64_variable() {
+fn unit_wait_sleep_05_sleep_accepts_i64_variable() {
     assert_typecheck_ok(
         r#"
 fn f() {
@@ -311,7 +311,7 @@ fn f() {
 }
 
 #[test]
-fn unit_async_sleep_06_sleep_rejects_bool_argument() {
+fn unit_wait_sleep_06_sleep_rejects_bool_argument() {
     assert_typecheck_error_contains(
         r#"
 fn f() {
@@ -324,7 +324,7 @@ fn f() {
 }
 
 #[test]
-fn unit_async_sleep_07_sleep_rejects_string_argument() {
+fn unit_wait_sleep_07_sleep_rejects_string_argument() {
     assert_typecheck_error_contains(
         r#"
 fn f() {
@@ -337,7 +337,7 @@ fn f() {
 }
 
 #[test]
-fn unit_async_sleep_08_sleep_rejects_missing_argument() {
+fn unit_wait_sleep_08_sleep_rejects_missing_argument() {
     assert_typecheck_error_contains(
         r#"
 fn f() {
@@ -350,7 +350,7 @@ fn f() {
 }
 
 #[test]
-fn unit_async_sleep_09_sleep_rejects_extra_argument() {
+fn unit_wait_sleep_09_sleep_rejects_extra_argument() {
     assert_typecheck_error_contains(
         r#"
 fn f() {
@@ -363,7 +363,7 @@ fn f() {
 }
 
 #[test]
-fn unit_async_sleep_10_sleep_rejects_reference_argument() {
+fn unit_wait_sleep_10_sleep_rejects_reference_argument() {
     assert_typecheck_error_contains(
         r#"
 fn f() {
@@ -377,24 +377,17 @@ fn f() {
 }
 
 #[test]
-fn unit_async_sleep_11_await_sleep_outside_async_is_rejected() {
-    assert_typecheck_error_contains(
-        r#"
-fn f() {
-    await sleep(0);
-}
-"#,
-        ErrorCode::E0801,
-        "`await` can only be used inside an async function",
-    );
+fn unit_wait_sleep_11_removed_await_has_migration() {
+    let error = removed_syntax_diagnostic("fn f() { await sleep(0); }", ErrorCode::E0817);
+    assert_eq!(error.message, "`await` has been removed");
 }
 
 #[test]
-fn unit_async_sleep_12_await_sleep_cannot_initialize_i64() {
+fn unit_wait_sleep_12_sleep_cannot_initialize_i64() {
     assert_typecheck_error_contains(
         r#"
-async fn f() {
-    let value: i64 = await sleep(0);
+fn f() {
+    let value: i64 = sleep(0);
 }
 "#,
         ErrorCode::E0201,
@@ -403,11 +396,11 @@ async fn f() {
 }
 
 #[test]
-fn unit_async_sleep_13_await_sleep_cannot_return_i64() {
+fn unit_wait_sleep_13_sleep_cannot_return_i64() {
     assert_typecheck_error_contains(
         r#"
-async fn f() -> i64 {
-    return await sleep(0);
+fn f() -> i64 {
+    return sleep(0);
 }
 "#,
         ErrorCode::E0201,
@@ -416,35 +409,35 @@ async fn f() -> i64 {
 }
 
 #[test]
-fn unit_async_sleep_14_sleep_future_cannot_be_passed_to_future_i64() {
+fn unit_wait_sleep_14_sleep_task_cannot_be_passed_to_task_i64() {
     assert_typecheck_error_contains(
         r#"
-fn takes_future(f: Future<i64>) {
+fn takes_task(f: Task<i64>) {
 }
 
 fn f() {
-    takes_future(sleep(0));
+    takes_task(spawn sleep(0));
 }
 "#,
         ErrorCode::E0201,
-        "mismatched types: expected `Future<i64>`, found `Future<void>`",
+        "mismatched types: expected `Task<i64>`, found `Task<void>`",
     );
 }
 
 #[test]
-fn unit_async_sleep_15_sleep_future_can_be_stored_and_awaited() {
+fn unit_wait_sleep_15_sleep_task_can_be_stored_and_joined() {
     assert_typecheck_ok(
         r#"
-async fn f() {
-    let future = sleep(0);
-    await future;
+fn f() {
+    let task: Task<void> = spawn sleep(0);
+    task.join();
 }
 "#,
     );
 }
 
 #[test]
-fn unit_async_yield_01_call_expression_typechecks_without_await() {
+fn unit_wait_yield_01_ordinary_call_expression_typechecks() {
     assert_typecheck_ok(
         r#"
 fn f() {
@@ -455,18 +448,18 @@ fn f() {
 }
 
 #[test]
-fn unit_async_yield_02_await_yield_in_async_function_typechecks() {
+fn unit_wait_yield_02_yield_in_ordinary_function_typechecks() {
     assert_typecheck_ok(
         r#"
-async fn f() {
-    await yield();
+fn f() {
+    yield();
 }
 "#,
     );
 }
 
 #[test]
-fn unit_async_yield_03_yield_rejects_argument() {
+fn unit_wait_yield_03_yield_rejects_argument() {
     assert_typecheck_error_contains(
         r#"
 fn f() {
@@ -479,24 +472,17 @@ fn f() {
 }
 
 #[test]
-fn unit_async_yield_04_await_yield_outside_async_is_rejected() {
-    assert_typecheck_error_contains(
-        r#"
-fn f() {
-    await yield();
-}
-"#,
-        ErrorCode::E0801,
-        "`await` can only be used inside an async function",
-    );
+fn unit_wait_yield_04_removed_await_has_migration() {
+    let error = removed_syntax_diagnostic("fn f() { await yield(); }", ErrorCode::E0817);
+    assert_eq!(error.message, "`await` has been removed");
 }
 
 #[test]
-fn unit_async_yield_05_await_yield_cannot_initialize_i64() {
+fn unit_wait_yield_05_yield_cannot_initialize_i64() {
     assert_typecheck_error_contains(
         r#"
-async fn f() {
-    let value: i64 = await yield();
+fn f() {
+    let value: i64 = yield();
 }
 "#,
         ErrorCode::E0201,
@@ -2964,7 +2950,7 @@ fn f(flag: bool) -> i64 {
 "#,
 );
 
-// GC-managed locals and async for-loop shapes.
+// GC-managed locals and waiting for-loop shapes.
 
 for_loop_ok_case!(
     unit_for_matrix_48_gc_local_then_break,
@@ -3005,14 +2991,14 @@ fn f() -> String {
 );
 
 for_loop_ok_case!(
-    unit_for_matrix_50_async_for_await_continue,
-    "50. async for-loop may combine await and continue",
+    unit_for_matrix_50_waiting_for_continue,
+    "50. for-loop may combine waiting calls and continue",
     r#"
-async fn f() -> i64 {
+fn f() -> i64 {
     let mut total = 0;
     for i in 0..5 {
         if i == 2 { continue; }
-        await sleep(0);
+        sleep(0);
         total = total + i;
     }
     return total;
@@ -4190,35 +4176,34 @@ fn f() {{
     ));
 }
 
-/// 19. `-> Task<T>` declares an async interface method: an `async fn`
-///     implementation with a function-value parameter satisfies it, and a
-///     named function passes through the interface.
+/// 19. A waiting implementation keeps the declared result type and accepts
+///     a named function through an interface dispatch.
 #[test]
-fn ifacemode_19_async_impl_with_function_parameter_satisfies_task_method() {
+fn ifacemode_19_waiting_impl_with_function_parameter_satisfies_value_method() {
     assert_typecheck_ok(
         r#"
-interface Worker { fn work(self, f: fn(i64) -> i64) -> Task<i64>; }
+interface Worker { fn work(self, f: fn(i64) -> i64) -> i64; }
 class Remote implements Worker {
     pub n: i64;
-    pub async fn work(self, f: fn(i64) -> i64) -> i64 { await yield(); return f(self.n); }
+    pub fn work(self, f: fn(i64) -> i64) -> i64 { yield(); return f(self.n); }
 }
 fn double(x: i64) -> i64 { return x * 2; }
-async fn main() {
+fn main() {
     let w: Worker = new Remote(4);
-    println(await w.work(double));
+    println(w.work(double));
 }
 "#,
     );
 }
 
-/// 20. A synchronous implementation that returns a task assumes less about
-///     its function value than the interface promises, which is sound.
+/// 20. A task-returning implementation explicitly spawns, and satisfies
+///     exactly the Task result declared by its interface.
 #[test]
-fn ifacemode_20_sync_task_impl_with_function_parameter_accepted() {
+fn ifacemode_20_explicit_task_impl_with_function_parameter_accepted() {
     assert_typecheck_ok(
         r#"
 interface Worker { fn work(self, f: fn(i64) -> i64) -> Task<i64>; }
-async fn later(n: i64) -> i64 { await yield(); return n; }
+fn later(n: i64) -> i64 { yield(); return n; }
 class Local implements Worker {
     pub fn work(self, f: fn(i64) -> i64) -> Task<i64> { return spawn later(f(1)); }
 }
@@ -4226,37 +4211,48 @@ class Local implements Worker {
     );
 }
 
-/// 21. The async contract reaches callers: a lambda over a mutable binding
-///     is task-local and cannot be passed to a `Task` interface method.
+/// 21. Explicit spawn requires the interface-call arguments to cross a
+///     task boundary, so a lambda over a mutable binding is rejected.
 #[test]
-fn ifacemode_21_task_local_lambda_rejected_for_task_method() {
-    assert_typecheck_error_contains(
-        r#"
-interface Worker { fn work(self, f: fn(i64) -> i64) -> Task<i64>; }
+fn ifacemode_21_task_local_lambda_rejected_for_spawned_method() {
+    let source = r#"
+interface Worker { fn work(self, f: fn(i64) -> i64) -> i64; }
 class Remote implements Worker {
-    pub async fn work(self, f: fn(i64) -> i64) -> i64 { await yield(); return f(1); }
+    pub fn work(self, f: fn(i64) -> i64) -> i64 { yield(); return f(1); }
 }
-async fn main() {
+fn main() {
     let w: Worker = new Remote();
     let mut k = 1;
     k += 1;
-    println(await w.work(|x: i64| x + k));
+    let task = spawn w.work(|x: i64| x + k);
+    println(task.join());
 }
-"#,
-        ErrorCode::E2402,
-        "lambda capturing task-local state cannot be shared across tasks",
+"#;
+    let (program, parse) =
+        crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap()).parse();
+    assert!(parse.is_empty(), "{parse:?}");
+    let mut checker = TypeChecker::new();
+    checker.set_enforce_send_sync(true);
+    checker.check_program(&program);
+    assert!(
+        checker
+            .errors
+            .iter()
+            .any(|e| e.code == ErrorCode::E2402 && e.message.contains("spawned task")),
+        "{:?}",
+        checker.errors
     );
 }
 
-/// 22. A synchronous interface method keeps the task-local kind: it accepts
-///     a lambda over a mutable binding.
+/// 22. An ordinary waiting interface call stays in the caller task and
+///     accepts a lambda over a mutable binding.
 #[test]
-fn ifacemode_22_sync_method_accepts_task_local_lambda() {
+fn ifacemode_22_waiting_method_accepts_task_local_lambda() {
     assert_typecheck_ok(
         r#"
 interface Runner { fn run(self, f: fn(i64) -> i64) -> i64; }
 class Here implements Runner {
-    pub fn run(self, f: fn(i64) -> i64) -> i64 { return f(1); }
+    pub fn run(self, f: fn(i64) -> i64) -> i64 { yield(); return f(1); }
 }
 fn main() {
     let r: Runner = new Here();
@@ -4268,44 +4264,11 @@ fn main() {
     );
 }
 
-// ── Task completion surface: `await` / `await t.result()`
-//
-// Waiting on a task is spelled `await` and nothing else. `join()` is gone,
-// `try_join()` is gone, and `result()` is a zero-cost cancellation-aware
-// VIEW of the same task:
-//
-//   | operation        | waits | type                 |
-//   | await t          | yes   | T                    |
-//   | await t.result() | yes   | Result<T, Cancelled> |
-//
-// 33 perspectives, one per test below:
-//  1 `await t` yields T · 2 `await t` needs an async fn (E0801) ·
-//  3 `await t.result()` yields Result<T, Cancelled> · 4 `await t.result()`
-//  needs an async fn too · 5 a bare `result()` is `TaskResult<T>`, not `T` ·
-//  6 `result()` takes no arguments · 7 `result()` only exists on tasks ·
-//  8 `try_join()` is removed on Task · 9 it is removed on JoinHandle ·
-//  10 its migration names `await task` · 11 its migration names
-//  `await task.result()` · 12 unrelated classes may define `try_join` ·
-//  13 wrapping the removed spelling in `await` remains E0813 ·
-//  14 a handle is a first-class parameter · 15 `join()` on a Task is
-//  the E0812 migration · 16 `join()` on a JoinHandle likewise · 17 the
-//  migration text names `await task` · 18 a class may still define its own
-//  `join()` · 19 awaiting a non-awaitable is E0803 · 20 awaiting a
-//  `TaskResult` twice is fine (non-consuming) · 21 a void task awaits as a
-//  statement · 22 select binds `let v = await t` · 23 select binds
-//  `let r = await t.result()` as a Result · 24 select rejects a
-//  non-task await with E0805 · 25 a select TASK case needs an async fn,
-//  while its channel/sleep cases do not · 26 a `TaskResult<T>` held in a
-//  VARIABLE is selectable, exactly like an inline `.result()` · 27 that
-//  variable form binds the cancellation-aware type · 28 a variable holding a
-//  plain `Task<T>` still binds `T` · 29 `await` on a `JoinHandle<T>` — the
-//  type E0812 tells users to migrate to — yields `T` · 30 `JoinHandle<T>` is
-//  the same type as `Task<T>`, so an async call initializes one · 31 a
-//  `JoinHandle<T>` is selectable · 32 `JoinHandle<T>.result()` is
-//  cancellation-aware like `Task<T>.result()` · 33 a user-defined
-//  `result()` returning `Task<T>` stays a plain task in select.
+// ── Task completion surface: resolved join and cancellation-aware join ──
+// Ordinary calls return their result in the current task. Only spawn creates
+// Task<T>; joining a handle is non-consuming and select uses readiness ops.
 
-const TASK_FIXTURE: &str = "async fn work() -> i64 { await sleep(1); return 7; }\n";
+const TASK_FIXTURE: &str = "fn work() -> i64 { sleep(1); return 7; }\n";
 
 fn assert_task_ok(body: &str) {
     assert_typecheck_ok(&format!("{TASK_FIXTURE}{body}"));
@@ -4315,280 +4278,227 @@ fn assert_task_error(body: &str, code: ErrorCode, message: &str) {
     assert_typecheck_error_contains(&format!("{TASK_FIXTURE}{body}"), code, message);
 }
 
-#[test]
-fn taskwait_01_await_yields_the_output_type() {
-    assert_task_ok("async fn f() { let v: i64 = await work(); }");
+// Removed syntax belongs to the parser. Keep check_source's strict parse
+// assertion for all supported-language type-checking tests.
+fn removed_syntax_diagnostic(source: &str, code: ErrorCode) -> Diagnostic {
+    let tokens = crate::lexer::Lexer::new(source)
+        .tokenize()
+        .expect("lexing failed");
+    let (_, errors) = crate::parser::Parser::new(tokens).parse();
+    errors
+        .into_iter()
+        .find(|error| error.code == code)
+        .unwrap_or_else(|| panic!("expected {code:?} for {source}"))
 }
 
 #[test]
-fn taskwait_02_await_requires_an_async_function() {
-    assert_task_error(
-        "fn f() { let v = await work(); }",
-        ErrorCode::E0801,
-        "`await` can only be used inside an async function",
-    );
+fn taskwait_01_join_yields_the_output_type() {
+    assert_task_ok("fn f() { let v: i64 = (spawn work()).join(); }");
 }
 
 #[test]
-fn taskwait_03_await_result_yields_result_of_cancelled() {
-    // The unit harness has no prelude, so the type is pinned through the
-    // mismatch text rather than through an `Ok`/`Err` match.
+fn taskwait_02_await_is_removed_in_every_function() {
+    let error = removed_syntax_diagnostic("fn f() { let v = await work(); }", ErrorCode::E0817);
+    assert_eq!(error.message, "`await` has been removed");
+}
+
+#[test]
+fn taskwait_03_join_result_yields_result_of_cancelled() {
     assert_task_error(
-        "async fn f() { let r: i64 = await (spawn work()).result(); }",
+        "fn f() { let r: i64 = (spawn work()).join_result(); }",
         ErrorCode::E0201,
         "found `Result<i64, Cancelled>`",
     );
 }
 
 #[test]
-fn taskwait_04_await_result_also_requires_an_async_function() {
-    // `result()` changes the mapping of a cancelled task, not the fact
-    // that awaiting it is a wait.
-    assert_task_error(
-        "fn f() { let r = await (spawn work()).result(); }",
-        ErrorCode::E0801,
-        "`await` can only be used inside an async function",
-    );
+fn taskwait_04_join_result_is_allowed_in_an_ordinary_function() {
+    assert_task_ok("fn f() { let r: Result<i64, Cancelled> = (spawn work()).join_result(); }");
 }
 
 #[test]
-fn taskwait_05_bare_result_is_a_task_view_not_the_value() {
-    // Without `await` it is `TaskResult<i64>`: a view of the same task.
-    assert_task_ok("fn f() { let r = (spawn work()).result(); }");
+fn taskwait_05_join_result_is_a_value_not_a_task_view() {
     assert_task_error(
-        "fn f() { let r: i64 = (spawn work()).result(); }",
+        "fn f() { let r: Task<Result<i64, Cancelled>> = (spawn work()).join_result(); }",
         ErrorCode::E0201,
-        "expected `i64`",
+        "found `Result<i64, Cancelled>`",
     );
 }
 
 #[test]
-fn taskwait_06_result_takes_no_arguments() {
+fn taskwait_06_join_result_takes_no_arguments() {
     assert_task_error(
-        "async fn f() { let r = await work().result(1); }",
+        "fn f() { let r = (spawn work()).join_result(1); }",
         ErrorCode::E0201,
-        "result expects 0 arguments",
+        "join_result takes 0 argument(s)",
     );
 }
 
 #[test]
-fn taskwait_07_result_is_not_a_method_on_plain_values() {
+fn taskwait_07_join_result_is_not_a_method_on_plain_values() {
     assert_task_error(
-        "fn f() { let x = 1; let r = x.result(); }",
+        "fn f() { let x = 1; let r = x.join_result(); }",
         ErrorCode::E0201,
-        "no method `result` on type `i64`",
+        "no method `join_result` on type `i64`",
     );
 }
 
 #[test]
-fn taskwait_08_try_join_on_task_is_removed() {
+fn taskwait_08_try_join_on_task_is_unsupported() {
     assert_task_error(
         "fn f() { let o = (spawn work()).try_join(); }",
-        ErrorCode::E0813,
-        "has been removed",
+        ErrorCode::E0201,
+        "no method `try_join` on type `Task<i64>`",
     );
 }
 
 #[test]
-fn taskwait_09_try_join_on_join_handle_is_removed() {
+fn taskwait_09_try_join_on_join_handle_is_unsupported() {
     assert_task_error(
         "fn f(h: JoinHandle<i64>) { let o = h.try_join(); }",
-        ErrorCode::E0813,
-        "has been removed",
+        ErrorCode::E0201,
+        "no method `try_join` on type",
     );
 }
 
 #[test]
-fn taskwait_10_try_join_migration_points_at_plain_await() {
-    let errors = check_source(&format!(
-        "{TASK_FIXTURE}fn f() {{ (spawn work()).try_join(); }}"
-    ));
-    let error = errors
-        .iter()
-        .find(|e| e.code == ErrorCode::E0813)
-        .expect("expected the try_join migration diagnostic");
+fn taskwait_10_await_handle_migration_names_join() {
+    let error = removed_syntax_diagnostic("fn f(h: Task<i64>) { await h; }", ErrorCode::E0817);
     assert!(
-        error.helps.iter().any(|h| h.contains("await task")),
-        "migration help should name `await task`: {error:?}",
+        error.helps.iter().any(|help| help.contains(".join()")),
+        "{error:?}"
     );
 }
 
 #[test]
-fn taskwait_11_try_join_migration_points_at_cancellation_aware_await() {
-    let errors = check_source(&format!(
-        "{TASK_FIXTURE}fn f() {{ (spawn work()).try_join(); }}"
-    ));
-    let error = errors
-        .iter()
-        .find(|e| e.code == ErrorCode::E0813)
-        .expect("expected the try_join migration diagnostic");
+fn taskwait_11_await_result_migration_names_join_result() {
+    let error =
+        removed_syntax_diagnostic("fn f(h: Task<i64>) { await h.result(); }", ErrorCode::E0817);
     assert!(
         error
             .helps
             .iter()
-            .any(|h| h.contains("await task.result()")),
-        "migration help should name `await task.result()`: {error:?}",
+            .any(|help| help.contains("t.join_result()")),
+        "{error:?}"
     );
 }
 
 #[test]
 fn taskwait_12_a_class_may_still_define_its_own_try_join() {
     assert_typecheck_ok(
-        r#"
-class Probe {
-    pub fn try_join(self) -> i64 { return 7; }
-}
-fn f() { let probe = new Probe(); let n: i64 = probe.try_join(); }
-"#,
+        "class Probe { pub fn try_join(self) -> i64 { return 7; } } fn f() { let probe = new Probe(); let n: i64 = probe.try_join(); }",
     );
 }
 
 #[test]
-fn taskwait_13_awaiting_try_join_still_reports_the_removal() {
-    assert_task_error(
-        "async fn f() { let o = await work().try_join(); }",
-        ErrorCode::E0813,
-        "has been removed",
+fn taskwait_13_awaiting_an_unsupported_method_reports_removed_syntax() {
+    let error = removed_syntax_diagnostic(
+        "fn f() { let o = await work().try_join(); }",
+        ErrorCode::E0817,
     );
+    assert_eq!(error.message, "`await` has been removed");
 }
 
 #[test]
 fn taskwait_14_a_task_handle_is_a_first_class_parameter() {
-    // Handles cross function boundaries, so waiting can be delegated.
     assert_task_ok(
-        "async fn wait(h: Task<i64>) -> i64 { return await h; }\nasync fn f() { let n = await wait(spawn work()); }",
+        "fn wait(h: Task<i64>) -> i64 { return h.join(); }\nfn f() { let n: i64 = wait(spawn work()); }",
     );
 }
 
 #[test]
-fn taskwait_15_join_on_a_task_is_the_migration_error() {
-    assert_task_error(
-        "fn f() { let v = (spawn work()).join(); }",
-        ErrorCode::E0812,
-        "has been removed",
-    );
+fn taskwait_15_join_on_a_task_is_supported() {
+    assert_task_ok("fn f() { let h: Task<i64> = spawn work(); let v: i64 = h.join(); }");
 }
 
 #[test]
-fn taskwait_16_join_on_a_spawn_handle_is_the_migration_error() {
-    // `JoinHandle<T>` is the legacy spelling of the same handle and gets
-    // the same migration, not a "no such method" error.
-    assert_task_error(
-        "fn f(h: JoinHandle<i64>) { let v = h.join(); }",
-        ErrorCode::E0812,
-        "has been removed",
-    );
+fn taskwait_16_join_on_a_join_handle_is_supported() {
+    assert_task_ok("fn f(h: JoinHandle<i64>) { let v: i64 = h.join(); }");
 }
 
 #[test]
-fn taskwait_17_join_migration_points_at_await() {
-    let errors = check_source(&format!(
-        "{TASK_FIXTURE}fn f() {{ (spawn work()).join(); }}"
-    ));
-    let join_error = errors
-        .iter()
-        .find(|e| e.code == ErrorCode::E0812)
-        .expect("expected the join migration diagnostic");
-    assert!(
-        join_error.helps.iter().any(|h| h.contains("await task")),
-        "migration help should name `await task`: {join_error:?}",
-    );
+fn taskwait_17_free_join_yields_task_output() {
+    assert_task_ok("fn f() { let v: i64 = join(spawn work()); }");
 }
 
 #[test]
 fn taskwait_18_a_class_may_still_define_its_own_join() {
-    // The removal is scoped to task handles; unrelated APIs keep the name.
     assert_typecheck_ok(
-        r#"
-class Rope {
-    pub fn join(self) -> i64 { return 1; }
-}
-fn f() { let r = new Rope(); let n: i64 = r.join(); }
-"#,
+        "class Rope { pub fn join(self) -> i64 { return 1; } } fn f() { let r = new Rope(); let n: i64 = r.join(); }",
     );
 }
 
 #[test]
-fn taskwait_19_awaiting_a_non_awaitable_is_rejected() {
+fn taskwait_19_joining_a_non_task_is_rejected() {
     assert_typecheck_error_contains(
-        "async fn f() { let x = 1; let v = await x; }",
-        ErrorCode::E0803,
-        "cannot await value of type `i64`",
+        "fn f() { let x = 1; let v = x.join(); }",
+        ErrorCode::E0201,
+        "no method `join` on type `i64`",
     );
 }
 
 #[test]
-fn fsawait_01_sync_filesystem_call_has_targeted_migration() {
-    let errors = check_source(
-        "import std::fs;\nasync fn f() { let value = await fs::read_to_string(\"x\"); }",
-    );
-    let error = errors
-        .iter()
-        .find(|error| error.code == ErrorCode::E0803)
-        .expect("awaiting a synchronous filesystem call must be rejected");
-    assert!(
-        error
-            .message
-            .contains("synchronous filesystem operations cannot be awaited"),
-        "unexpected diagnostic: {error:?}",
+fn fsawait_01_filesystem_await_migrates_to_an_ordinary_call() {
+    let error = removed_syntax_diagnostic(
+        "import std::fs;\nfn f() { let value = await fs::read_to_string(\"x\"); }",
+        ErrorCode::E0817,
     );
     assert!(
         error
-            .helps
+            .notes
             .iter()
-            .any(|help| help.contains("await fs::read_to_string_async(...)")),
-        "migration must name the blocking-pool API: {error:?}",
+            .any(|note| note.contains("ordinary call runs in the current task")),
+        "{error:?}"
     );
+    assert_eq!(error.fix_suggestions.len(), 1, "{error:?}");
+    assert!(error.fix_suggestions[0].replacement.is_empty(), "{error:?}");
 }
 
 #[test]
 fn fsawait_02_module_alias_is_preserved_in_migration() {
-    let errors = check_source(
-        "import std::fs as files;\nasync fn f() { let value = await files::exists(\"x\"); }",
-    );
-    let error = errors
-        .iter()
-        .find(|error| error.code == ErrorCode::E0803)
-        .expect("awaiting an aliased synchronous filesystem call must be rejected");
+    let source = "import std::fs as files;\nfn f() { let value = await files::exists(\"x\"); }";
+    let error = removed_syntax_diagnostic(source, ErrorCode::E0817);
+    assert_eq!(error.fix_suggestions.len(), 1, "{error:?}");
+    let fix = &error.fix_suggestions[0];
+    let mut migrated = source.to_string();
+    migrated.replace_range(fix.span.start..fix.span.end, &fix.replacement);
     assert!(
-        error
-            .helps
-            .iter()
-            .any(|help| help.contains("await files::exists_async(...)")),
-        "migration must preserve the user's module alias: {error:?}",
+        migrated.contains("let value = files::exists(\"x\");"),
+        "{migrated}"
     );
+    assert_typecheck_ok(&migrated);
 }
 
 #[test]
-fn fsawait_03_async_filesystem_call_is_awaitable() {
+fn fsawait_03_blocking_pool_filesystem_task_can_be_joined() {
     assert_typecheck_ok(
-        "import std::fs;\nasync fn f() { let value = await fs::read_to_string_async(\"x\"); }",
+        "import std::fs;\nfn f() { let value = fs::read_to_string_async(\"x\").join(); }",
     );
 }
 
 #[test]
-fn fsawait_04_sync_filesystem_call_remains_compatible_without_await() {
+fn fsawait_04_filesystem_call_returns_without_a_keyword() {
     assert_typecheck_ok("import std::fs;\nfn f() { let value = fs::read_to_string(\"x\"); }");
 }
 
 #[test]
 fn structuredtype_01_token_attach_preserves_task_output_type() {
     assert_typecheck_ok(
-        "async fn work() -> i64 { return 1; }\nasync fn f() { let token = CancellationToken::new(); let task: Task<i64> = token.attach(spawn work()); let value: i64 = await task; }",
+        "fn work() -> i64 { return 1; }\nfn f() { let token = CancellationToken::new(); let task: Task<i64> = token.attach(spawn work()); let value: i64 = task.join(); }",
     );
 }
 
 #[test]
 fn structuredtype_02_scope_add_preserves_task_output_type() {
     assert_typecheck_ok(
-        "async fn work() -> String { return \"ok\"; }\nasync fn f() { let scope = TaskScope::new(); let task: Task<String> = scope.add(spawn work()); let value: String = await task; }",
+        "fn work() -> String { return \"ok\"; }\nfn f() { let scope = TaskScope::new(); let task: Task<String> = scope.add(spawn work()); let value: String = task.join(); }",
     );
 }
 
 #[test]
 fn structuredtype_03_scope_finish_is_cancellation_aware_result() {
     assert_typecheck_ok(
-        "async fn f() { let scope = TaskScope::new(); let result: Result<void, Cancelled> = await scope.finish(); }",
+        "fn f() { let scope = TaskScope::new(); let result: Result<void, Cancelled> = scope.finish().join(); }",
     );
 }
 
@@ -4611,63 +4521,53 @@ fn structuredtype_05_token_rejects_non_task_attachment() {
 #[test]
 fn structuredtype_06_scope_rejects_reference_task_argument() {
     assert_typecheck_error_contains(
-        "async fn work() {}\nfn f() { let scope = TaskScope::new(); let task = spawn work(); scope.add(&task); }",
+        "fn work() {}\nfn f() { let scope = TaskScope::new(); let task = spawn work(); scope.add(&task); }",
         ErrorCode::E1703,
         "unexpected reference argument",
     );
 }
 
 #[test]
-fn taskwait_20_a_task_can_be_awaited_through_both_views() {
-    // `result()` does not consume the handle: the same task can also be
-    // awaited directly, because both are views of one frame.
+fn taskwait_20_a_task_can_be_joined_repeatedly_with_both_operations() {
     assert_task_ok(
-        "async fn f() { let h = spawn work(); let r = await h.result(); let s = await h.result(); }",
+        "fn f() { let h = spawn work(); let r: Result<i64, Cancelled> = h.join_result(); let s: Result<i64, Cancelled> = h.join_result(); let v: i64 = h.join(); }",
     );
 }
 
 #[test]
-fn taskwait_21_a_void_task_is_awaited_as_a_statement() {
-    assert_typecheck_ok(
-        "async fn tick() { await sleep(1); }\nasync fn f() { let h = spawn tick(); await h; }",
-    );
+fn taskwait_21_a_void_task_is_joined_as_a_statement() {
+    assert_typecheck_ok("fn tick() { sleep(1); }\nfn f() { let h = spawn tick(); h.join(); }");
 }
 
 #[test]
-fn taskwait_22_select_binds_a_plain_await() {
+fn taskwait_22_select_binds_a_plain_join() {
     assert_task_ok(
-        "async fn f() { let h = spawn work(); select { let v = await h => { let n: i64 = v; } } }",
+        "fn f() { let h = spawn work(); select { let v = h.join() => { let n: i64 = v; } } }",
     );
 }
 
 #[test]
-fn taskwait_23_select_binds_await_result_as_a_result() {
-    // The select binding carries the cancellation-aware type, matching
-    // `await t.result()` outside a select.
+fn taskwait_23_select_binds_join_result_as_a_result() {
     assert_task_error(
-        "async fn f() { let h = spawn work(); select { let r = await h.result() => { let n: i64 = r; } } }",
+        "fn f() { let h = spawn work(); select { let r = h.join_result() => { let n: i64 = r; } } }",
         ErrorCode::E0201,
         "found `Result<i64, Cancelled>`",
     );
 }
 
 #[test]
-fn taskwait_24_select_rejects_awaiting_a_non_task() {
+fn taskwait_24_select_rejects_joining_a_non_task() {
     assert_typecheck_error_contains(
-        "async fn f() { let x = 1; select { let v = await x => { } } }",
+        "fn f() { let x = 1; select { let v = x.join() => { } } }",
         ErrorCode::E0805,
-        "in a select case",
+        "a `select` join case needs a task",
     );
 }
 
 #[test]
-fn taskwait_25_select_task_case_requires_an_async_function() {
-    // A task case is an `await`, so a sync `select` may still wait on a
-    // channel or a `sleep` but never on a task.
-    assert_task_error(
-        "fn f() { let h = spawn work(); select { let v = await h => { } sleep(1) => { } } }",
-        ErrorCode::E0801,
-        "`await` can only be used inside an async function",
+fn taskwait_25_select_task_channel_and_timer_need_no_function_modifier() {
+    assert_task_ok(
+        "fn f() { let h = spawn work(); select { let v = h.join() => { } sleep(1) => { } } }",
     );
     assert_typecheck_ok(
         "fn f() { let ch = Channel<i64>::new(); select { let v = ch.recv() => { } sleep(1) => { } } }",
@@ -4675,19 +4575,16 @@ fn taskwait_25_select_task_case_requires_an_async_function() {
 }
 
 #[test]
-fn taskwait_26_select_accepts_a_task_result_held_in_a_variable() {
-    // Cancellation-awareness is a property of the awaited TYPE, not of how
-    // the case was spelled: hoisting `t.result()` into a local must not
-    // change whether the case type-checks.
+fn taskwait_26_select_accepts_join_result_on_an_aliased_handle() {
     assert_task_ok(
-        "async fn f() { let h = spawn work(); let view = h.result(); select { let r = await view => { } sleep(1) => { } } }",
+        "fn f() { let h = spawn work(); let alias = h; select { let r = alias.join_result() => { } sleep(1) => { } } }",
     );
 }
 
 #[test]
-fn taskwait_27_select_binds_a_task_result_variable_as_a_result() {
+fn taskwait_27_select_binds_an_aliased_handle_join_result_as_a_result() {
     assert_task_error(
-        "async fn f() { let h = spawn work(); let view = h.result(); select { let r = await view => { let n: i64 = r; } } }",
+        "fn f() { let h = spawn work(); let alias = h; select { let r = alias.join_result() => { let n: i64 = r; } } }",
         ErrorCode::E0201,
         "found `Result<i64, Cancelled>`",
     );
@@ -4695,21 +4592,17 @@ fn taskwait_27_select_binds_a_task_result_variable_as_a_result() {
 
 #[test]
 fn taskwait_28_select_binds_a_plain_task_variable_as_the_output() {
-    // The mirror of 27: without a `result()` view the binding is bare `T`,
-    // so the type-driven decision has not made every case cancel-aware.
     assert_task_error(
-        "async fn f() { let h = spawn work(); select { let v = await h => { let s: String = v; } } }",
+        "fn f() { let h = spawn work(); select { let v = h.join() => { let s: String = v; } } }",
         ErrorCode::E0201,
         "found `i64`",
     );
 }
 
 #[test]
-fn taskwait_29_await_accepts_a_join_handle() {
-    // E0812 tells users to replace `join()` with `await task`, so the type
-    // it names must actually be awaitable.
+fn taskwait_29_join_accepts_a_join_handle() {
     assert_task_error(
-        "async fn f(h: JoinHandle<i64>) { let s: String = await h; }",
+        "fn f(h: JoinHandle<i64>) { let s: String = h.join(); }",
         ErrorCode::E0201,
         "found `i64`",
     );
@@ -4717,39 +4610,29 @@ fn taskwait_29_await_accepts_a_join_handle() {
 
 #[test]
 fn taskwait_30_join_handle_is_the_same_type_as_task() {
-    // `JoinHandle<T>` is a legacy spelling, not a second type; if it were
-    // distinct no expression in the language could produce one.
-    assert_task_ok("async fn f() { let h: JoinHandle<i64> = spawn work(); let v = await h; }");
+    assert_task_ok("fn f() { let h: JoinHandle<i64> = spawn work(); let v: i64 = h.join(); }");
 }
 
 #[test]
 fn taskwait_31_select_accepts_a_join_handle_case() {
     assert_task_ok(
-        "async fn f(h: JoinHandle<i64>) { select { let v = await h => { } sleep(1) => { } } }",
+        "fn f(h: JoinHandle<i64>) { select { let v = h.join() => { } sleep(1) => { } } }",
     );
 }
 
 #[test]
 fn taskwait_32_join_handle_result_is_cancel_aware() {
     assert_task_error(
-        "async fn f(h: JoinHandle<i64>) { let r: i64 = await h.result(); }",
+        "fn f(h: JoinHandle<i64>) { let r: i64 = h.join_result(); }",
         ErrorCode::E0201,
         "found `Result<i64, Cancelled>`",
     );
 }
 
 #[test]
-fn taskwait_33_select_classifies_user_result_method_by_return_type() {
+fn taskwait_33_select_joins_a_task_returned_by_a_user_method() {
     assert_task_ok(
-        r#"
-class Wrapper {
-    pub fn result(self) -> Task<i64> { return spawn work(); }
-}
-async fn f() {
-    let wrapper = new Wrapper();
-    select { let value = await wrapper.result() => { let n: i64 = value; } }
-}
-"#,
+        "class Wrapper { pub fn result(self) -> Task<i64> { return spawn work(); } } fn f() { let wrapper = new Wrapper(); select { let value = wrapper.result().join() => { let n: i64 = value; } } }",
     );
 }
 
@@ -5084,7 +4967,7 @@ fn assert_lock_error_count(source: &str, code: ErrorCode, count: usize) {
 #[test]
 fn lock_check_01_mutex_form_accepted() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); lock m as value { println(value); } }",
+        "fn main() { let m = Mutex::new(0); lock m as value { println(value); } }",
     );
 }
 
@@ -5092,7 +4975,7 @@ fn lock_check_01_mutex_form_accepted() {
 #[test]
 fn lock_check_02_binding_has_protected_type() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); lock m as value { let n: i64 = value; } }",
+        "fn main() { let m = Mutex::new(0); lock m as value { let n: i64 = value; } }",
     );
 }
 
@@ -5101,7 +4984,7 @@ fn lock_check_02_binding_has_protected_type() {
 #[test]
 fn lock_check_03_binding_type_is_enforced() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); lock m as value { let s: String = value; } }",
+        "fn main() { let m = Mutex::new(0); lock m as value { let s: String = value; } }",
         ErrorCode::E0201,
         1,
     );
@@ -5111,7 +4994,7 @@ fn lock_check_03_binding_type_is_enforced() {
 #[test]
 fn lock_check_04_binding_is_immutable_by_default() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); lock m as value { value = 1; } }",
+        "fn main() { let m = Mutex::new(0); lock m as value { value = 1; } }",
         ErrorCode::E0301,
         1,
     );
@@ -5120,16 +5003,14 @@ fn lock_check_04_binding_is_immutable_by_default() {
 // Perspective 5: `as mut` makes it writable.
 #[test]
 fn lock_check_05_mut_binding_is_writable() {
-    assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); lock m as mut value { value = 1; } }",
-    );
+    assert_lock_accepted("fn main() { let m = Mutex::new(0); lock m as mut value { value = 1; } }");
 }
 
 // Perspective 6: `lock read` over an `RwLock<T>` is accepted.
 #[test]
 fn lock_check_06_read_form_accepted() {
     assert_lock_accepted(
-        "async fn main() { let r = RwLock::new(0); lock read r as value { println(value); } }",
+        "fn main() { let r = RwLock::new(0); lock read r as value { println(value); } }",
     );
 }
 
@@ -5137,7 +5018,7 @@ fn lock_check_06_read_form_accepted() {
 #[test]
 fn lock_check_07_write_form_accepted() {
     assert_lock_accepted(
-        "async fn main() { let r = RwLock::new(0); lock write r as mut value { value = 1; } }",
+        "fn main() { let r = RwLock::new(0); lock write r as mut value { value = 1; } }",
     );
 }
 
@@ -5145,7 +5026,7 @@ fn lock_check_07_write_form_accepted() {
 // names the two statement forms that RwLock actually has.
 #[test]
 fn lock_check_08_mutex_form_over_rwlock() {
-    let source = "async fn main() { let r = RwLock::new(0); lock r as value { } }";
+    let source = "fn main() { let r = RwLock::new(0); lock r as value { } }";
     assert_lock_error_count(source, ErrorCode::E2602, 1);
     let errors = lock_errors_ignoring_gate(source);
     let e = errors.iter().find(|e| e.code == ErrorCode::E2602).unwrap();
@@ -5163,8 +5044,8 @@ fn lock_check_08_mutex_form_over_rwlock() {
 #[test]
 fn lock_check_09_rwlock_forms_over_mutex() {
     for source in [
-        "async fn main() { let m = Mutex::new(0); lock read m as value { } }",
-        "async fn main() { let m = Mutex::new(0); lock write m as value { } }",
+        "fn main() { let m = Mutex::new(0); lock read m as value { } }",
+        "fn main() { let m = Mutex::new(0); lock write m as value { } }",
     ] {
         assert_lock_error_count(source, ErrorCode::E2602, 1);
         let errors = lock_errors_ignoring_gate(source);
@@ -5178,7 +5059,7 @@ fn lock_check_09_rwlock_forms_over_mutex() {
 // form-specific help to mislead the reader.
 #[test]
 fn lock_check_10_non_lock_target() {
-    let source = "async fn main() { let n = 1; lock n as value { } }";
+    let source = "fn main() { let n = 1; lock n as value { } }";
     assert_lock_error_count(source, ErrorCode::E2602, 1);
     let errors = lock_errors_ignoring_gate(source);
     let e = errors.iter().find(|e| e.code == ErrorCode::E2602).unwrap();
@@ -5190,11 +5071,7 @@ fn lock_check_10_non_lock_target() {
 // lock rule must not pile a second diagnostic onto a broken expression.
 #[test]
 fn lock_check_11_unknown_target_reports_once() {
-    assert_lock_error_count(
-        "async fn main() { lock nope as value { } }",
-        ErrorCode::E2602,
-        0,
-    );
+    assert_lock_error_count("fn main() { lock nope as value { } }", ErrorCode::E2602, 0);
 }
 
 // Perspective 12: a `lock` in a synchronous function is accepted. Every
@@ -5212,12 +5089,12 @@ fn lock_check_13_sync_rwlock_forms_accepted() {
     assert_lock_accepted("fn helper(r: RwLock<i64>) { lock write r as mut value { value = 1; } }");
 }
 
-// Perspective 14: an `await` inside the critical section is E2604 — holding
+// Perspective 14: a waiting call inside the critical section is E2604 — holding
 // a lock across an unbounded wait is what deadlocks a task scheduler.
 #[test]
-fn lock_check_14_await_in_body_rejected() {
+fn lock_check_14_wait_in_body_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); lock m as value { await sleep(1); } }",
+        "fn main() { let m = Mutex::new(0); lock m as value { sleep(1); } }",
         ErrorCode::E2604,
         1,
     );
@@ -5227,7 +5104,7 @@ fn lock_check_14_await_in_body_rejected() {
 #[test]
 fn lock_check_15_select_in_body_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let ch = Channel<i64>::new(); \
+        "fn main() { let m = Mutex::new(0); let ch = Channel<i64>::new(); \
              lock m as value { select { let v = ch.recv() => { } } } }",
         ErrorCode::E2604,
         1,
@@ -5237,63 +5114,59 @@ fn lock_check_15_select_in_body_rejected() {
 // Perspective 16: the scan reaches nested control flow, not just the top
 // level of the body.
 #[test]
-fn lock_check_16_await_scan_reaches_nested_blocks() {
+fn lock_check_16_wait_scan_reaches_nested_blocks() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); \
-             lock m as value { if value > 0 { while value > 0 { await sleep(1); } } } }",
+        "fn main() { let m = Mutex::new(0); \
+             lock m as value { if value > 0 { while value > 0 { sleep(1); } } } }",
         ErrorCode::E2604,
         1,
     );
 }
 
-// Perspective 17: an `await` in the TARGET is fine — it is evaluated before
+// Perspective 17: a waiting call in the TARGET is fine — it is evaluated before
 // the lock is held.
 #[test]
-fn lock_check_17_await_in_target_allowed() {
+fn lock_check_17_wait_in_target_allowed() {
     assert_lock_accepted(
-        "async fn number() -> i64 { await sleep(1); return 0; } \
-             async fn main() { let m = Mutex::new(0); \
-             lock mutex_at(await number()) as value { println(value); } } \
+        "fn number() -> i64 { sleep(1); return 0; } \
+             fn main() { let m = Mutex::new(0); \
+             lock mutex_at(number()) as value { println(value); } } \
              fn mutex_at(i: i64) -> Mutex<i64> { return Mutex::new(i); }",
     );
 }
 
-// Perspective 18: an `await` inside a `defer` in the body is left to the
-// defer rule (E0905), not double-reported as E2604.
+// Perspective 18: a deferred ordinary wait still executes with the lock
+// held, and is reported once by the same effect rule as an immediate wait.
 #[test]
-fn lock_check_18_await_inside_defer_is_not_double_reported() {
-    let source = "async fn main() { let m = Mutex::new(0); \
-                      lock m as value { defer { await sleep(1); } } }";
-    assert_lock_error_count(source, ErrorCode::E2604, 0);
-    let errors = lock_errors_ignoring_gate(source);
-    assert!(
-        errors.iter().any(|e| e.code == ErrorCode::E0905),
-        "{errors:?}"
-    );
+fn lock_check_18_wait_inside_defer_is_reported_once() {
+    let source = "fn main() { let m = Mutex::new(0); \
+                      lock m as value { defer { sleep(1); } } }";
+    assert_lock_error_count(source, ErrorCode::E2604, 1);
+    assert_lock_error_count(source, ErrorCode::E0905, 0);
 }
 
 // Distinct allocations with a consistent acquisition order are safe.
 #[test]
 fn lock_check_19_nested_distinct_locks_accepted() {
     assert_lock_accepted(
-        "async fn main() { let a = Mutex::new(0); let b = Mutex::new(0); lock a as x { lock b as y { println(x + y); } } }",
+        "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); lock a as x { lock b as y { println(x + y); } } }",
     );
 }
 
 #[test]
 fn lock_check_20_nested_lock_through_control_flow() {
     assert_lock_accepted(
-        "async fn main() { let a = Mutex::new(0); let b = Mutex::new(0); lock a as x { if x > 0 { lock b as y { println(y); } } } }",
+        "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); lock a as x { if x > 0 { lock b as y { println(y); } } } }",
     );
 }
 
-// Perspective 21: one `await` under two nested locks is reported ONCE —
+// Perspective 21: one waiting call under two nested locks is reported ONCE —
 // only the outermost lock scans, so the diagnostics do not multiply.
 #[test]
-fn lock_check_21_await_under_nested_locks_reported_once() {
+fn lock_check_21_wait_under_nested_locks_reported_once() {
     assert_lock_error_count(
-        "async fn main() { let a = Mutex::new(0); let b = Mutex::new(0); \
-             lock a as x { lock b as y { await sleep(1); } } }",
+        "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); \
+             lock a as x { lock b as y { sleep(1); } } }",
         ErrorCode::E2604,
         1,
     );
@@ -5304,7 +5177,7 @@ fn lock_check_21_await_under_nested_locks_reported_once() {
 #[test]
 fn lock_check_22_sequential_locks_accepted() {
     assert_lock_accepted(
-        "async fn main() { let a = Mutex::new(0); let b = Mutex::new(0); \
+        "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); \
              lock a as x { println(x); } lock b as y { println(y); } }",
     );
 }
@@ -5313,7 +5186,7 @@ fn lock_check_22_sequential_locks_accepted() {
 #[test]
 fn lock_check_23_binding_scope_ends_with_body() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); lock m as value { } println(value); }",
+        "fn main() { let m = Mutex::new(0); lock m as value { } println(value); }",
         ErrorCode::E0350,
         1,
     );
@@ -5324,7 +5197,7 @@ fn lock_check_23_binding_scope_ends_with_body() {
 #[test]
 fn lock_check_24_binding_shadows_then_restores() {
     assert_lock_accepted(
-        "async fn main() { let value = \"outer\"; let m = Mutex::new(0); \
+        "fn main() { let value = \"outer\"; let m = Mutex::new(0); \
              lock m as value { let n: i64 = value; } let s: String = value; }",
     );
 }
@@ -5334,8 +5207,8 @@ fn lock_check_24_binding_shadows_then_restores() {
 #[test]
 fn lock_check_25_return_inside_body_satisfies_return_check() {
     assert_lock_accepted(
-        "async fn main() { println(await get()); } \
-             async fn get() -> i64 { let m = Mutex::new(7); lock m as value { return value; } }",
+        "fn main() { println(get()); } \
+             fn get() -> i64 { let m = Mutex::new(7); lock m as value { return value; } }",
     );
 }
 
@@ -5344,18 +5217,18 @@ fn lock_check_25_return_inside_body_satisfies_return_check() {
 #[test]
 fn lock_check_26_lock_inside_loop() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); let mut i = 0; \
+        "fn main() { let m = Mutex::new(0); let mut i = 0; \
              while i < 3 { lock m as value { if value > 0 { break; } } i = i + 1; } }",
     );
 }
 
-// Perspective 27: a class method that is `async` may lock, including
+// Perspective 27: a class method may lock, including
 // `lock self.<field>`.
 #[test]
-fn lock_check_27_async_method_with_self_target() {
+fn lock_check_27_method_with_self_target() {
     assert_lock_accepted(
         "class Counter { pub m: Mutex<i64>; \
-             pub async fn bump(self) { lock self.m as mut value { value = value + 1; } } } \
+             pub fn bump(self) { lock self.m as mut value { value = value + 1; } } } \
              fn main() { }",
     );
 }
@@ -5367,12 +5240,12 @@ fn lock_check_27_async_method_with_self_target() {
 fn lock_check_28_gate_only_fires_for_well_formed_locks() {
     for source in [
         // Malformed, in any mode: no gate.
-        "async fn main() { let n = 1; lock n as value { } }",
+        "fn main() { let n = 1; lock n as value { } }",
         "fn helper(m: Mutex<i64>) { lock m as value { } }",
-        "async fn main() { let m = Mutex::new(0); lock m as value { await sleep(1); } }",
-        "async fn main() { let n = 1; lock read n as value { } }",
+        "fn main() { let m = Mutex::new(0); lock m as value { sleep(1); } }",
+        "fn main() { let n = 1; lock read n as value { } }",
         // Well formed AND lowered: the Mutex form is past the gate.
-        "async fn main() { let m = Mutex::new(0); lock m as value { println(value); } }",
+        "fn main() { let m = Mutex::new(0); lock m as value { println(value); } }",
     ] {
         let gates = check_source(source)
             .iter()
@@ -5383,7 +5256,7 @@ fn lock_check_28_gate_only_fires_for_well_formed_locks() {
     // Nesting rejects the INNER lock only. Both are Mutex sections, so no
     // gate survives — but the RwLock equivalent still gates its outer lock.
     let nested = check_source(
-        "async fn main() { let a = Mutex::new(0); let b = Mutex::new(0); \
+        "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); \
              lock a as x { lock b as y { } } }",
     );
     assert_eq!(
@@ -5392,7 +5265,7 @@ fn lock_check_28_gate_only_fires_for_well_formed_locks() {
         "{nested:?}"
     );
     let nested_rw = check_source(
-        "async fn main() { let a = RwLock::new(0); let b = RwLock::new(0); \
+        "fn main() { let a = RwLock::new(0); let b = RwLock::new(0); \
              lock read a as x { lock read b as y { } } }",
     );
     assert_eq!(
@@ -5410,8 +5283,8 @@ fn lock_check_28_gate_only_fires_for_well_formed_locks() {
 #[test]
 fn lock_check_29_rwlock_accessor_cutover_is_actionable() {
     for source in [
-        "async fn main() { let r = RwLock::new(0); println(r.read()); }",
-        "async fn main() { let r = RwLock::new(0); r.write(1); }",
+        "fn main() { let r = RwLock::new(0); println(r.read()); }",
+        "fn main() { let r = RwLock::new(0); r.write(1); }",
     ] {
         let errors = check_source(source);
         let denied = errors
@@ -5433,9 +5306,9 @@ fn lock_check_29_rwlock_accessor_cutover_is_actionable() {
 #[test]
 fn lock_check_30_mutex_has_no_accessor_methods() {
     for source in [
-        "async fn main() { let m = Mutex::new(0); println(m.get()); }",
-        "async fn main() { let m = Mutex::new(0); m.set(1); }",
-        "async fn main() { let m = Mutex::new(0); let v = m.lock(); }",
+        "fn main() { let m = Mutex::new(0); println(m.get()); }",
+        "fn main() { let m = Mutex::new(0); m.set(1); }",
+        "fn main() { let m = Mutex::new(0); let v = m.lock(); }",
     ] {
         let errors = check_source(source);
         let denied = errors
@@ -5466,26 +5339,26 @@ fn lock_check_31_sync_main_accepted() {
     );
 }
 
-// Perspective 32: an `await` buried in a SUB-EXPRESSION of a body statement
-// is caught — the scan is not limited to statement-position awaits.
+// Perspective 32: a waiting call buried in a SUB-EXPRESSION of a body statement
+// is caught — the scan is not limited to statement-position calls.
 #[test]
-fn lock_check_32_await_in_subexpression_rejected() {
+fn lock_check_32_wait_in_subexpression_rejected() {
     assert_lock_error_count(
-        "async fn number() -> i64 { await sleep(1); return 1; } \
-             async fn main() { let m = Mutex::new(0); \
-             lock m as value { let n = value + await number(); } }",
+        "fn number() -> i64 { sleep(1); return 1; } \
+             fn main() { let m = Mutex::new(0); \
+             lock m as value { let n = value + number(); } }",
         ErrorCode::E2604,
         1,
     );
 }
 
-// Perspective 33: an `await` AFTER the critical section is fine — the lock
+// Perspective 33: a waiting call AFTER the critical section is fine — the lock
 // is already released there.
 #[test]
-fn lock_check_33_await_after_body_accepted() {
+fn lock_check_33_wait_after_body_accepted() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); \
-             lock m as value { println(value); } await sleep(1); }",
+        "fn main() { let m = Mutex::new(0); \
+             lock m as value { println(value); } sleep(1); }",
     );
 }
 
@@ -5495,7 +5368,7 @@ fn lock_check_33_await_after_body_accepted() {
 fn lock_check_34_target_is_checked_once() {
     let errors = lock_errors_ignoring_gate(
         "fn mutex_at(i: i64) -> Mutex<i64> { return Mutex::new(i); } \
-             async fn main() { lock mutex_at(true) as value { } }",
+             fn main() { lock mutex_at(true) as value { } }",
     );
     assert_eq!(
         errors.iter().filter(|e| e.code == ErrorCode::E0201).count(),
@@ -5516,7 +5389,7 @@ fn lock_check_34_target_is_checked_once() {
 #[test]
 fn lock_check_35_channel_send_in_body_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+        "fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              lock m as value { ch.send(value); } }",
         ErrorCode::E2604,
         1,
@@ -5527,7 +5400,7 @@ fn lock_check_35_channel_send_in_body_rejected() {
 #[test]
 fn lock_check_36_channel_recv_in_body_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+        "fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              lock m as value { let got = ch.recv(); } }",
         ErrorCode::E2604,
         1,
@@ -5541,19 +5414,19 @@ fn lock_check_36_channel_recv_in_body_rejected() {
 fn lock_check_37_send_on_a_non_channel_is_not_a_suspension() {
     assert_lock_accepted(
         "class Mailbox { pub fn send(self, n: i64) { println(n); } } \
-             async fn main() { let m = Mutex::new(0); let box = new Mailbox(); \
+             fn main() { let m = Mutex::new(0); let box = new Mailbox(); \
              lock m as value { box.send(value); } }",
     );
 }
 
-// Perspective 38: a spawned async call inside the body is NOT a suspension.
+// Perspective 38: a spawned call inside the body is NOT a suspension.
 // `spawn` starts a task and returns a `Task<T>` without parking the caller,
-// so only the `await` would suspend.
+// so only joining the child would suspend the caller.
 #[test]
-fn lock_check_38_spawned_async_call_in_body_is_not_a_suspension() {
+fn lock_check_38_spawned_call_in_body_is_not_a_suspension() {
     assert_lock_accepted(
-        "async fn work() -> i64 { await sleep(1); return 1; } \
-             async fn main() { let m = Mutex::new(0); \
+        "fn work() -> i64 { sleep(1); return 1; } \
+             fn main() { let m = Mutex::new(0); \
              lock m as value { let _t = spawn work(); } }",
     );
 }
@@ -5564,7 +5437,7 @@ fn lock_check_38_spawned_async_call_in_body_is_not_a_suspension() {
 fn lock_check_39_helper_channel_recv_is_rejected_transitively() {
     assert_lock_error_count(
         "fn receive(ch: Channel<i64>) -> i64 { return ch.recv(); } \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              lock m as value { let got = receive(ch); } }",
         ErrorCode::E2604,
         1,
@@ -5578,7 +5451,7 @@ fn lock_check_40_forward_two_hop_wait_is_rejected() {
     assert_lock_error_count(
         "fn outer(ch: Channel<i64>) -> i64 { return inner(ch); } \
              fn inner(ch: Channel<i64>) -> i64 { return ch.recv(); } \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              lock m as value { let got = outer(ch); } }",
         ErrorCode::E2604,
         1,
@@ -5591,7 +5464,7 @@ fn lock_check_40_forward_two_hop_wait_is_rejected() {
 fn lock_check_41_concrete_method_wait_is_rejected() {
     assert_lock_error_count(
         "class Receiver { pub fn take(self, ch: Channel<i64>) -> i64 { return ch.recv(); } } \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              let r = new Receiver(); lock m as value { let got = r.take(ch); } }",
         ErrorCode::E2604,
         1,
@@ -5603,7 +5476,7 @@ fn lock_check_41_concrete_method_wait_is_rejected() {
 fn lock_check_42_static_method_wait_is_rejected() {
     assert_lock_error_count(
         "class Receiver { pub static fn take(ch: Channel<i64>) -> i64 { return ch.recv(); } } \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              lock m as value { let got = Receiver::take(ch); } }",
         ErrorCode::E2604,
         1,
@@ -5616,7 +5489,7 @@ fn lock_check_42_static_method_wait_is_rejected() {
 #[test]
 fn lock_check_43_direct_blocking_cell_access_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let c = BlockingCell::new(1); \
+        "fn main() { let m = Mutex::new(0); let c = BlockingCell::new(1); \
              lock m as value { let got = c.get(); } }",
         ErrorCode::E2604,
         1,
@@ -5629,7 +5502,7 @@ fn lock_check_43_direct_blocking_cell_access_is_rejected() {
 fn lock_check_44_helper_rwlock_access_is_rejected_transitively() {
     assert_lock_error_count(
         "fn read(r: BlockingRwCell<i64>) -> i64 { return r.read(); } \
-             async fn main() { let m = Mutex::new(0); let r = BlockingRwCell::new(1); \
+             fn main() { let m = Mutex::new(0); let r = BlockingRwCell::new(1); \
              lock m as value { let got = read(r); } }",
         ErrorCode::E2604,
         1,
@@ -5642,7 +5515,7 @@ fn lock_check_45_recursive_helper_cycle_reaching_wait_is_rejected() {
     assert_lock_error_count(
         "fn a(ch: Channel<i64>, n: i64) -> i64 { if n == 0 { return ch.recv(); } return b(ch, n - 1); } \
              fn b(ch: Channel<i64>, n: i64) -> i64 { return a(ch, n); } \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              lock m as value { let got = b(ch, 1); } }",
         ErrorCode::E2604,
         1,
@@ -5654,7 +5527,7 @@ fn lock_check_45_recursive_helper_cycle_reaching_wait_is_rejected() {
 #[test]
 fn lock_check_46_lambda_body_is_an_effect_boundary() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+        "fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              lock m as value { let receive = |c: Channel<i64>| c.recv(); } }",
     );
 }
@@ -5664,7 +5537,7 @@ fn lock_check_46_lambda_body_is_an_effect_boundary() {
 fn lock_check_47_effect_free_helper_is_accepted() {
     assert_lock_accepted(
         "fn add_one(n: i64) -> i64 { return n + 1; } \
-             async fn main() { let m = Mutex::new(0); \
+             fn main() { let m = Mutex::new(0); \
              lock m as value { let next = add_one(value); } }",
     );
 }
@@ -5676,7 +5549,7 @@ fn lock_check_48_helper_sync_fs_call_is_rejected_transitively() {
     assert_lock_error_count(
         "import std::fs; \
              fn file_present(path: String) -> bool { return fs::exists(path); } \
-             async fn main() { let m = Mutex::new(0); \
+             fn main() { let m = Mutex::new(0); \
              lock m as value { let present = file_present(\"/tmp/willow-lock-effect\"); } }",
         ErrorCode::E2604,
         1,
@@ -5687,20 +5560,19 @@ fn lock_check_48_helper_sync_fs_call_is_rejected_transitively() {
 #[test]
 fn lock_check_49_aliased_sync_fs_call_is_rejected_directly() {
     assert_lock_error_count(
-        "import std::fs as files; async fn main() { let m = Mutex::new(0); \
+        "import std::fs as files; fn main() { let m = Mutex::new(0); \
              lock m as value { let present = files::exists(\"/tmp/willow-lock-effect\"); } }",
         ErrorCode::E2604,
         1,
     );
 }
 
-// Perspective 50: calling an async FS API only creates its Task. As with
-// any async fn, a bare call is legal here; awaiting it would be rejected by
-// the ordinary await rule.
+// Perspective 50: the explicitly task-producing blocking-pool FS API
+// creates a task without waiting for its result in the critical section.
 #[test]
 fn lock_check_50_bare_async_fs_call_is_accepted() {
     assert_lock_accepted(
-        "import std::fs; async fn main() { let m = Mutex::new(0); \
+        "import std::fs; fn main() { let m = Mutex::new(0); \
              lock m as value { let task = fs::exists_async(\"/tmp/willow-lock-effect\"); } }",
     );
 }
@@ -5711,7 +5583,7 @@ fn lock_check_50_bare_async_fs_call_is_accepted() {
 fn lock_check_51_constructor_wait_is_rejected_transitively() {
     assert_lock_error_count(
         "class Receiver { init(self, ch: Channel<i64>) { let got = ch.recv(); } } \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
              lock m as value { let receiver = new Receiver(ch); } }",
         ErrorCode::E2604,
         1,
@@ -5727,7 +5599,7 @@ fn lock_check_52_transitive_effect_witness_is_deterministic() {
                       fn both(r: BlockingRwCell<i64>, ch: Channel<i64>) -> i64 { \
                           let ignored = z_suspend(ch); return a_block(r); \
                       } \
-                      async fn main() { let m = Mutex::new(0); let r = BlockingRwCell::new(1); \
+                      fn main() { let m = Mutex::new(0); let r = BlockingRwCell::new(1); \
                           let ch: Channel<i64> = Channel::new(); \
                           lock m as value { let got = both(r, ch); } }";
     for _ in 0..32 {
@@ -5764,7 +5636,7 @@ fn lock_check_53_interface_dispatch_wait_is_rejected() {
                  pub fn run(self) { let got = self.channel.recv(); } \
                  pub channel: Channel<i64>; \
              } \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
                  let receiver: Receiver = new Impl(ch); \
                  lock m as value { receiver.run(); } }",
         ErrorCode::E2604,
@@ -5781,7 +5653,7 @@ fn lock_check_54_pure_interface_dispatch_is_accepted() {
         "interface Reader { fn read(self) -> i64; } \
              class One implements Reader { pub fn read(self) -> i64 { return 1; } } \
              class Two implements Reader { pub fn read(self) -> i64 { return 2; } } \
-             async fn main() { let m = Mutex::new(0); let reader: Reader = new One(); \
+             fn main() { let m = Mutex::new(0); let reader: Reader = new One(); \
                  lock m as value { println(reader.read()); } }",
     );
 }
@@ -5798,7 +5670,7 @@ fn lock_check_55_interface_union_includes_every_implementation() {
                  pub channel: Channel<i64>; \
                  pub fn run(self) { let got = self.channel.recv(); } \
              } \
-             async fn main() { let m = Mutex::new(0); let receiver: Receiver = new Pure(); \
+             fn main() { let m = Mutex::new(0); let receiver: Receiver = new Pure(); \
                  lock m as value { receiver.run(); } }",
         ErrorCode::E2604,
         1,
@@ -5818,7 +5690,7 @@ fn lock_check_56_interface_dispatch_propagates_through_helpers() {
                  pub fn run(self) -> i64 { return receive(self.channel); } \
              } \
              fn invoke(receiver: Receiver) -> i64 { return receiver.run(); } \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
                  let receiver: Receiver = new Impl(ch); \
                  lock m as value { let got = invoke(receiver); } }",
         ErrorCode::E2604,
@@ -5838,7 +5710,7 @@ fn lock_check_57_interface_dispatch_follows_inherited_method_body() {
                  pub fn run(self) { let got = self.channel.recv(); } \
              } \
              class Impl extends Base implements Receiver {} \
-             async fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
                  let receiver: Receiver = new Impl(ch); \
                  lock m as value { receiver.run(); } }",
         ErrorCode::E2604,
@@ -5880,14 +5752,14 @@ fn lock_check_58_waiting_interface_call_outside_lock_is_accepted() {
 //   9 a lock after a match is fine    19 a lock before a match is fine
 //  10 a lock with no match is fine    20 the three named rewrites compile
 
-/// The repro from the bead, as one async function.
-const ARM_LOCK: &str = "async fn pick(m: Mutex<i64>, which: i64) -> i64 { \
+/// The reproduction as one ordinary waiting function.
+const ARM_LOCK: &str = "fn pick(m: Mutex<i64>, which: i64) -> i64 { \
                             match which { \
                                 1 => { lock m as mut v { v = v + 1; } return 1; } \
                                 _ => { return 0; } \
                             } \
                         } \
-                        async fn main() { let m = Mutex::new(0); println(await pick(m, 1)); }";
+                        fn main() { let m = Mutex::new(0); println(pick(m, 1)); }";
 
 // 1. The reported program is rejected rather than aborting the compiler.
 #[test]
@@ -5925,7 +5797,7 @@ fn lock_arm_04_help_names_a_rewrite() {
 #[test]
 fn lock_arm_05_nested_in_an_if_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { if w > 0 { lock m as mut v { v = v + 1; } } } _ => {} } }",
         ErrorCode::E2606,
         0,
@@ -5935,7 +5807,7 @@ fn lock_arm_05_nested_in_an_if_is_rejected() {
 #[test]
 fn lock_arm_06_nested_in_a_while_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { let mut i = 0; while i < 1 { \
                  lock m as mut v { v = v + 1; } i = i + 1; } } _ => {} } }",
         ErrorCode::E2606,
@@ -5946,7 +5818,7 @@ fn lock_arm_06_nested_in_a_while_is_rejected() {
 #[test]
 fn lock_arm_07_nested_in_a_for_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { for i in 0..1 { lock m as mut v { v = v + i; } } } _ => {} } }",
         ErrorCode::E2606,
         0,
@@ -5956,7 +5828,7 @@ fn lock_arm_07_nested_in_a_for_is_rejected() {
 #[test]
 fn lock_arm_08_nested_two_matches_deep_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { match w { 1 => { lock m as mut v { v = v + 1; } } _ => {} } } \
                        _ => {} } }",
         ErrorCode::E2606,
@@ -5969,7 +5841,7 @@ fn lock_arm_08_nested_two_matches_deep_is_rejected() {
 #[test]
 fn lock_arm_09_a_lock_after_a_match_is_accepted() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => {} _ => {} } lock m as mut v { v = v + 1; } }",
     );
 }
@@ -5977,7 +5849,7 @@ fn lock_arm_09_a_lock_after_a_match_is_accepted() {
 #[test]
 fn lock_arm_10_a_lock_before_a_match_is_accepted() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              lock m as mut v { v = v + 1; } match w { 1 => {} _ => {} } }",
     );
 }
@@ -5987,7 +5859,7 @@ fn lock_arm_10_a_lock_before_a_match_is_accepted() {
 fn lock_arm_11_enum_scrutinee_is_rejected() {
     assert_lock_error_count(
         "enum Kind { A, B } \
-             async fn main() { let m = Mutex::new(0); let k = Kind::A; \
+             fn main() { let m = Mutex::new(0); let k = Kind::A; \
              match k { Kind::A => { lock m as mut v { v = v + 1; } } _ => {} } }",
         ErrorCode::E2606,
         0,
@@ -5997,7 +5869,7 @@ fn lock_arm_11_enum_scrutinee_is_rejected() {
 #[test]
 fn lock_arm_12_string_scrutinee_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let s = \"a\"; \
+        "fn main() { let m = Mutex::new(0); let s = \"a\"; \
              match s { other => { lock m as mut v { v = v + 1; } } } }",
         ErrorCode::E2606,
         0,
@@ -6008,7 +5880,7 @@ fn lock_arm_12_string_scrutinee_is_rejected() {
 #[test]
 fn lock_arm_13_read_mode_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let l = RwLock::new(0); let w = 1; \
+        "fn main() { let l = RwLock::new(0); let w = 1; \
              match w { 1 => { lock read l as v { println(v); } } _ => {} } }",
         ErrorCode::E2606,
         0,
@@ -6018,7 +5890,7 @@ fn lock_arm_13_read_mode_is_rejected() {
 #[test]
 fn lock_arm_14_write_mode_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let l = RwLock::new(0); let w = 1; \
+        "fn main() { let l = RwLock::new(0); let w = 1; \
              match w { 1 => { lock write l as mut v { v = v + 1; } } _ => {} } }",
         ErrorCode::E2606,
         0,
@@ -6029,7 +5901,7 @@ fn lock_arm_14_write_mode_is_rejected() {
 #[test]
 fn lock_arm_15_wildcard_arm_is_rejected() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => {} _ => { lock m as mut v { v = v + 1; } } } }",
         ErrorCode::E2606,
         0,
@@ -6041,7 +5913,7 @@ fn lock_arm_15_wildcard_arm_is_rejected() {
 #[test]
 fn lock_arm_16_two_arms_report_twice() {
     assert_lock_error_count(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { lock m as mut v { v = v + 1; } } \
                        _ => { lock m as mut v { v = v + 2; } } } }",
         ErrorCode::E2606,
@@ -6065,7 +5937,7 @@ fn lock_arm_17_sync_function_arm_is_accepted() {
 #[test]
 fn lock_arm_18_match_inside_the_critical_section_is_accepted() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              lock m as mut v { match w { 1 => { v = v + 1; } _ => {} } } }",
     );
 }
@@ -6073,44 +5945,35 @@ fn lock_arm_18_match_inside_the_critical_section_is_accepted() {
 #[test]
 fn lock_arm_19_if_else_instead_of_match_is_accepted() {
     assert_lock_accepted(
-        "async fn main() { let m = Mutex::new(0); let w = 1; \
+        "fn main() { let m = Mutex::new(0); let w = 1; \
              if w == 1 { lock m as mut v { v = v + 1; } } }",
     );
 }
 
-// 20. The third rewrite: an `async fn` that takes the lock, awaited from
+// 20. The third rewrite: a helper that takes the lock, called from
 //     the arm. The helper's own acquisition is at its body's top level, so
 //     it has a resume point.
 #[test]
-fn lock_arm_20_awaiting_a_locking_helper_from_an_arm_is_accepted() {
+fn lock_arm_20_calling_a_locking_helper_from_an_arm_is_accepted() {
     assert_lock_accepted(
-        "async fn bump(m: Mutex<i64>) -> i64 { lock m as mut v { v = v + 1; } return 1; } \
-             async fn pick(m: Mutex<i64>, w: i64) -> i64 { \
-                 match w { 1 => { return await bump(m); } _ => { return 0; } } \
+        "fn bump(m: Mutex<i64>) -> i64 { lock m as mut v { v = v + 1; } return 1; } \
+             fn pick(m: Mutex<i64>, w: i64) -> i64 { \
+                 match w { 1 => { return bump(m); } _ => { return 0; } } \
              } \
-             async fn main() { let m = Mutex::new(0); println(await pick(m, 1)); }",
+             fn main() { let m = Mutex::new(0); println(pick(m, 1)); }",
     );
 }
 
 // ── The lambda boundary ────────────────────────────────────
 //
-// A lambda has no `async` form in the grammar and the backend lifts its
-// body into a plain private function, so the body is NOT part of the
-// enclosing async function. Every "where am I" counter has to stop there:
-// `current_async_context`, `lock_depth`, `loop_depth`.
+// A lambda is a separate callable, so lock and loop context stop at its
+// boundary and the enclosing body's context must be restored afterward.
+// Waiting calls are legal inside a lambda just as in any other function.
 //
-// Before the reset, an enclosing `async fn` kept the async context switched
-// on inside the body, so an `await` there passed E0801 and reached codegen,
-// which panicked ("a LIR value-position await reached emission unsplit").
-// Both halves are covered here: that the body is judged as its own
-// function, and that the enclosing body is restored afterwards, since a
-// lambda is an expression the function continues past. A `lock` in a lambda
-// is accepted: the lifted body parks like any other function.
-//
-//   1 lock in an arm's lambda accepted     7 async context is restored
-//   2 and is NOT E2606                     8 await in a lambda is E0801
-//   3 lock in a lambda, no match at all    9 await after one still works
-//   4 lock in a section's lambda           10 a sync fn is unchanged
+//   1 lock in an arm's lambda accepted     7 callable context is restored
+//   2 and is NOT E2606                     8 wait in a lambda is accepted
+//   3 lock in a lambda, no match at all    9 wait after one still works
+//   4 lock in a section's lambda           10 a plain fn is unchanged
 //   5 an arm resumes after the lambda      11 both RwLock modes
 //   6 lock depth is restored               12 loop depth still resets
 
@@ -6125,13 +5988,13 @@ const TAKE_PLAIN_FN: &str = "fn call(f: fn(i64) -> i64) -> i64 { return f(1); } 
 fn lock_lambda_01_lock_in_an_arms_lambda_is_accepted() {
     assert_lock_accepted(&format!(
         "{TAKE_LOCK_FN}\
-                 async fn outer(m: Mutex<i64>, x: i64) {{ \
+                 fn outer(m: Mutex<i64>, x: i64) {{ \
                      match x {{ \
                          1 => {{ apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); }} \
                          _ => {{}} \
                      }} \
                  }} \
-                 async fn main() {{ let m = Mutex::new(0); await outer(m, 1); }}"
+                 fn main() {{ let m = Mutex::new(0); outer(m, 1); }}"
     ));
 }
 
@@ -6140,13 +6003,13 @@ fn lock_lambda_02_lock_in_an_arms_lambda_is_not_an_arm_diagnostic() {
     assert_lock_error_count(
         &format!(
             "{TAKE_LOCK_FN}\
-                 async fn outer(m: Mutex<i64>, x: i64) {{ \
+                 fn outer(m: Mutex<i64>, x: i64) {{ \
                      match x {{ \
                          1 => {{ apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); }} \
                          _ => {{}} \
                      }} \
                  }} \
-                 async fn main() {{ let m = Mutex::new(0); await outer(m, 1); }}"
+                 fn main() {{ let m = Mutex::new(0); outer(m, 1); }}"
         ),
         ErrorCode::E2606,
         0,
@@ -6158,10 +6021,10 @@ fn lock_lambda_02_lock_in_an_arms_lambda_is_not_an_arm_diagnostic() {
 fn lock_lambda_03_lock_in_a_lambda_with_no_match_is_accepted() {
     assert_lock_accepted(&format!(
         "{TAKE_LOCK_FN}\
-             async fn outer(m: Mutex<i64>) {{ \
+             fn outer(m: Mutex<i64>) {{ \
                  apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); \
              }} \
-             async fn main() {{ let m = Mutex::new(0); await outer(m); }}"
+             fn main() {{ let m = Mutex::new(0); outer(m); }}"
     ));
 }
 
@@ -6172,13 +6035,13 @@ fn lock_lambda_03_lock_in_a_lambda_with_no_match_is_accepted() {
 fn lock_lambda_04_lock_in_a_sections_lambda_is_not_nesting() {
     let source = format!(
         "{TAKE_LOCK_FN}\
-             async fn outer(m: Mutex<i64>, n: Mutex<i64>) {{ \
+             fn outer(m: Mutex<i64>, n: Mutex<i64>) {{ \
                  lock m as mut a {{ \
                      a = a + 1; \
                      apply(n, |c| {{ lock c as mut v {{ v = v + 1; }} }}); \
                  }} \
              }} \
-             async fn main() {{ let m = Mutex::new(0); let n = Mutex::new(0); await outer(m, n); }}"
+             fn main() {{ let m = Mutex::new(0); let n = Mutex::new(0); outer(m, n); }}"
     );
     assert_lock_error_count(&source, ErrorCode::E2604, 1);
     assert_lock_error_count(&source, ErrorCode::E2605, 0);
@@ -6195,7 +6058,7 @@ fn lock_lambda_04_lock_in_a_sections_lambda_is_not_nesting() {
 fn lock_lambda_05_an_arm_resumes_after_the_lambda() {
     assert_lock_accepted(&format!(
         "{TAKE_PLAIN_FN}\
-             async fn outer(m: Mutex<i64>, x: i64) {{ \
+             fn outer(m: Mutex<i64>, x: i64) {{ \
                  match x {{ \
                      1 => {{ \
                          println(call(|n| n + 1)); \
@@ -6204,7 +6067,7 @@ fn lock_lambda_05_an_arm_resumes_after_the_lambda() {
                      _ => {{}} \
                  }} \
              }} \
-             async fn main() {{ let m = Mutex::new(0); await outer(m, 1); }}"
+             fn main() {{ let m = Mutex::new(0); outer(m, 1); }}"
     ));
 }
 
@@ -6213,13 +6076,13 @@ fn lock_lambda_06_lock_depth_is_restored_after_the_lambda() {
     assert_lock_error_count(
         &format!(
             "{TAKE_PLAIN_FN}\
-                 async fn outer(m: Mutex<i64>, n: Mutex<i64>) {{ \
+                 fn outer(m: Mutex<i64>, n: Mutex<i64>) {{ \
                      lock m as mut a {{ \
                          println(call(|k| k + 1)); \
                          lock n as mut b {{ b = b + a; }} \
                      }} \
                  }} \
-                 async fn main() {{ let m = Mutex::new(0); let n = Mutex::new(0); await outer(m, n); }}"
+                 fn main() {{ let m = Mutex::new(0); let n = Mutex::new(0); outer(m, n); }}"
         ),
         ErrorCode::E2605,
         1,
@@ -6227,43 +6090,39 @@ fn lock_lambda_06_lock_depth_is_restored_after_the_lambda() {
 }
 
 #[test]
-fn lock_lambda_07_async_context_is_restored_after_the_lambda() {
+fn lock_lambda_07_callable_context_is_restored_after_the_lambda() {
     assert_lock_accepted(&format!(
         "{TAKE_PLAIN_FN}\
-             async fn outer(m: Mutex<i64>) {{ \
+             fn outer(m: Mutex<i64>) {{ \
                  println(call(|n| n + 1)); \
                  lock m as mut v {{ v = v + 1; }} \
              }} \
-             async fn main() {{ let m = Mutex::new(0); await outer(m); }}"
+             fn main() {{ let m = Mutex::new(0); outer(m); }}"
     ));
 }
 
-// 8-9. `await` rode the same leak into the same kind of panic, so it gets
-// the same pair: rejected inside the body, unaffected after it.
+// 8-9. Both a waiting lambda body and a wait after a lambda retain their
+// ordinary callable semantics; neither needs a function color.
 #[test]
-fn lock_lambda_08_await_in_a_lambda_is_rejected() {
-    assert_lock_error_count(
-        &format!(
-            "async fn helper() -> i64 {{ await sleep(1); return 7; }} \
-                 {TAKE_PLAIN_FN}\
-                 async fn outer() -> i64 {{ return call(|n| n + await helper()); }} \
-                 async fn main() {{ println(await outer()); }}"
-        ),
-        ErrorCode::E0801,
-        1,
-    );
+fn lock_lambda_08_wait_in_a_lambda_is_accepted() {
+    assert_lock_accepted(&format!(
+        "fn helper() -> i64 {{ sleep(1); return 7; }} \
+             {TAKE_PLAIN_FN}\
+             fn outer() -> i64 {{ return call(|n| n + helper()); }} \
+             fn main() {{ println(outer()); }}"
+    ));
 }
 
 #[test]
-fn lock_lambda_09_await_after_a_lambda_is_still_accepted() {
+fn lock_lambda_09_wait_after_a_lambda_is_still_accepted() {
     assert_lock_accepted(&format!(
-        "async fn helper() -> i64 {{ await sleep(1); return 7; }} \
+        "fn helper() -> i64 {{ sleep(1); return 7; }} \
              {TAKE_PLAIN_FN}\
-             async fn outer() -> i64 {{ \
+             fn outer() -> i64 {{ \
                  println(call(|n| n + 1)); \
-                 return await helper(); \
+                 return helper(); \
              }} \
-             async fn main() {{ println(await outer()); }}"
+             fn main() {{ println(outer()); }}"
     ));
 }
 
@@ -6286,10 +6145,10 @@ fn lock_lambda_11_both_rwlock_modes_are_accepted_in_a_lambda() {
     for mode in ["read", "write"] {
         assert_lock_accepted(&format!(
             "fn apply(l: RwLock<i64>, f: fn(RwLock<i64>) -> void) {{ f(l); }} \
-                 async fn outer(l: RwLock<i64>) {{ \
+                 fn outer(l: RwLock<i64>) {{ \
                      apply(l, |c| {{ lock {mode} c as v {{ println(v); }} }}); \
                  }} \
-                 async fn main() {{ let l = RwLock::new(0); await outer(l); }}"
+                 fn main() {{ let l = RwLock::new(0); outer(l); }}"
         ));
     }
 }
@@ -6301,14 +6160,14 @@ fn lock_lambda_12_loop_depth_still_resets_at_the_boundary() {
     assert_lock_error_count(
         &format!(
             "{TAKE_PLAIN_FN}\
-                 async fn outer() {{ \
+                 fn outer() {{ \
                      let mut i = 0; \
                      while i < 3 {{ \
                          println(call(|n| {{ break; }})); \
                          i = i + 1; \
                      }} \
                  }} \
-                 async fn main() {{ await outer(); }}"
+                 fn main() {{ outer(); }}"
         ),
         ErrorCode::E0904,
         1,

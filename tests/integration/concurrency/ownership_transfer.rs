@@ -11,7 +11,7 @@ fn shared_access_example_runs() {
 fn shared_access_cli_reports_causal_boundary() {
     for (body, code) in [
         (
-            "let c = new Cell(0); let t = spawn change(c); c.set(2); await t;",
+            "let c = new Cell(0); let t = spawn change(c); c.set(2); t.join();",
             "E2402",
         ),
         (
@@ -19,16 +19,12 @@ fn shared_access_cli_reports_causal_boundary() {
             "E2408",
         ),
         (
-            "let h = new Holder(new Cell(0)); let t = spawn nested(h); h.cell.set(2); await t;",
+            "let h = new Holder(new Cell(0)); let t = spawn nested(h); h.cell.set(2); t.join();",
             "E2402",
         ),
     ] {
         let source = format!(
-            "class Cell {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }}
-            class Holder {{ pub cell: Cell; }}
-            async fn change(c: Cell) {{ c.set(1); }}
-            async fn nested(h: Holder) {{ h.cell.set(1); }}
-            async fn main() {{ {body} }}"
+            "class Cell {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }}\n            class Holder {{ pub cell: Cell; }}\n            fn change(c: Cell) {{ c.set(1); }}\n            fn nested(h: Holder) {{ h.cell.set(1); }}\n            fn main() {{ {body} }}"
         );
         let (ok, diagnostic) = compile_with_data_race_check(&source);
         assert!(!ok && diagnostic.contains(code), "{diagnostic}");
@@ -47,7 +43,7 @@ fn ownership_transfer_rejects_original_alias_routes() {
         "let c: Channel<Box> = Channel::new(); let b = new Box(0); c.send(b); b.set(1);",
     ] {
         let source = format!(
-            "class Box {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }} async fn main() {{ {body} }}"
+            "class Box {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }} fn main() {{ {body} }}"
         );
         let (ok, diagnostics) = compile_with_data_race_check(&source);
         assert!(!ok && diagnostics.contains("E2408"), "{diagnostics}");
@@ -67,49 +63,49 @@ fn ownership_transfer_try_error_paths() {
         (
             "non-Sync error with scalar success",
             "class Box { pub n: i64; pub fn set(self) { self.n = 1; } }",
-            "async fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Box> { lock m as value { let n = value?; } return Result::Ok(0); }",
+            "fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Box> { lock m as value { let n = value?; } return Result::Ok(0); }",
             true,
         ),
         (
             "aliased error",
             "class Box { pub n: i64; pub fn set(self) { self.n = 1; } }",
-            "async fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Box> { lock m as value { let alias = value; let n = alias?; } return Result::Ok(0); }",
+            "fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Box> { lock m as value { let alias = value; let n = alias?; } return Result::Ok(0); }",
             true,
         ),
         (
             "implicit conversion to scalar error",
             "class Box implements Into<i64> { pub n: i64; pub fn set(self) { self.n = 1; } pub fn into(self) -> i64 { return self.n; } }",
-            "async fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, i64> { lock m as value { let n = value?; } return Result::Ok(0); }",
+            "fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, i64> { lock m as value { let n = value?; } return Result::Ok(0); }",
             true,
         ),
         (
             "implicit conversion retains the error",
             "class Wrapped { pub source: Box; } class Box implements Into<Wrapped> { pub n: i64; pub fn set(self) { self.n = 1; } pub fn into(self) -> Wrapped { return new Wrapped(self); } }",
-            "async fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Wrapped> { lock m as value { let n = value?; } return Result::Ok(0); }",
+            "fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Wrapped> { lock m as value { let n = value?; } return Result::Ok(0); }",
             true,
         ),
         (
             "conversion hidden in a receiver method",
             "class Box implements Into<i64> { pub n: i64; pub fn set(self) { self.n = 1; } pub fn into(self) -> i64 { return self.n; } } class Holder { pub value: Result<i64, Box>; pub fn read(self) -> Result<i64, i64> { let n = self.value?; return Result::Ok(n); } }",
-            "async fn leak(m: Mutex<Holder>) -> Result<i64, i64> { lock m as value { let result = value.read(); } return Result::Ok(0); }",
+            "fn leak(m: Mutex<Holder>) -> Result<i64, i64> { lock m as value { let result = value.read(); } return Result::Ok(0); }",
             true,
         ),
         (
             "scalar propagation",
             "",
-            "async fn safe(m: Mutex<Result<i64, i64>>) -> Result<i64, i64> { lock m as value { let n = value?; } return Result::Ok(0); }",
+            "fn safe(m: Mutex<Result<i64, i64>>) -> Result<i64, i64> { lock m as value { let n = value?; } return Result::Ok(0); }",
             false,
         ),
         (
             "non-Sync success stays protected, scalar error escapes",
             "class Box { pub n: i64; pub fn set(self) { self.n = 1; } }",
-            "async fn safe(m: Mutex<Result<Box, i64>>) -> Result<i64, i64> { lock m as value { let b = value?; b.set(); } return Result::Ok(0); }",
+            "fn safe(m: Mutex<Result<Box, i64>>) -> Result<i64, i64> { lock m as value { let b = value?; b.set(); } return Result::Ok(0); }",
             false,
         ),
         (
             "Option absence carries no protected payload",
             "class Box { pub n: i64; pub fn set(self) { self.n = 1; } }",
-            "async fn safe(m: Mutex<Option<Box>>) -> Option<i64> { lock m as value { let b = value?; b.set(); } return Option::Some(0); }",
+            "fn safe(m: Mutex<Option<Box>>) -> Option<i64> { lock m as value { let b = value?; b.set(); } return Option::Some(0); }",
             false,
         ),
     ] {
@@ -126,15 +122,15 @@ fn ownership_transfer_try_error_paths() {
 fn ownership_transfer_try_scalar_paths_run_and_unlock() {
     let (out, ok) = compile_and_run(
         r#"
-async fn read(m: Mutex<Result<i64, i64>>) -> Result<i64, i64> {
+fn read(m: Mutex<Result<i64, i64>>) -> Result<i64, i64> {
     lock m as value { let n = value?; return Result::Ok(n + 1); }
 }
-async fn main() {
-    let success = await read(Mutex::new(Result::Ok(4)));
+fn main() {
+    let success = read(Mutex::new(Result::Ok(4)));
     match success { Result::Ok(n) => println(n), Result::Err(e) => println(e) };
     let error: Result<i64, i64> = Result::Err(9);
     let m = Mutex::new(error);
-    let failure = await read(m);
+    let failure = read(m);
     match failure { Result::Ok(n) => println(n), Result::Err(e) => println(e) };
     lock m as value {
         match value { Result::Ok(n) => println(n), Result::Err(e) => println(e) };
@@ -156,16 +152,7 @@ fn ownership_transfer_static_helpers_are_not_constructors() {
         ("new", "Mutex<i64>", "Mutex::new(0)"),
     ] {
         let source = format!(
-            "import std::collections::Array; import std::collections::Map;
-             class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}
-             class Holder {{ pub item: Box; }}
-             class Helper {{ pub static fn {method}(dst: Holder, b: Box) -> {result} {{ dst.item = b; return {value}; }} }}
-             async fn main() {{
-                 let dst = new Holder(new Box(0));
-                 let m = Mutex::new(new Box(1));
-                 lock m as b {{ let ignored = Helper::{method}(dst, b); }}
-                 dst.item.set();
-             }}"
+            "import std::collections::Array; import std::collections::Map;\n             class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}\n             class Holder {{ pub item: Box; }}\n             class Helper {{ pub static fn {method}(dst: Holder, b: Box) -> {result} {{ dst.item = b; return {value}; }} }}\n             fn main() {{\n                 let dst = new Holder(new Box(0));\n                 let m = Mutex::new(new Box(1));\n                 lock m as b {{ let ignored = Helper::{method}(dst, b); }}\n                 dst.item.set();\n             }}"
         );
         let (ok, diagnostics) = compile_with_data_race_check(&source);
         assert!(
@@ -181,7 +168,7 @@ fn ownership_transfer_real_collection_constructors_remain_owned() {
         r#"
 import std::collections::Array;
 import std::collections::Map;
-async fn main() {
+fn main() {
     let xs: Array<i64> = Array::new();
     let m = Mutex::new(xs);
     let ys: Map<i64, i64> = Map::new();
@@ -205,12 +192,7 @@ fn ownership_transfer_select_received_values() {
             ("let alias = b; out.send(b); let reused = alias;", true),
         ] {
             let source = format!(
-                "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}
-                 async fn main() {{
-                     let c: Channel<Box> = Channel::new();
-                     let out: Channel<{payload}> = Channel::new();
-                     select {{ let b = c.{receive}() => {{ {body} }} }}
-                 }}"
+                "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}\n                 fn main() {{\n                     let c: Channel<Box> = Channel::new();\n                     let out: Channel<{payload}> = Channel::new();\n                     select {{ let b = c.{receive}() => {{ {body} }} }}\n                 }}"
             );
             let (ok, diagnostics) = compile_with_data_race_check(&source);
             assert_eq!(ok, !reject, "{receive}: {body}: {diagnostics}");
@@ -226,7 +208,7 @@ fn ownership_transfer_select_received_values_run() {
     let (out, ok) = compile_and_run(
         r#"
 class Box { pub n: i64; pub fn increment(self) { self.n += 1; } }
-async fn main() {
+fn main() {
     let input: Channel<Box> = Channel::new();
     let output: Channel<Box> = Channel::new();
     for i in 0..2 {
@@ -306,10 +288,7 @@ fn ownership_transfer_option_result_callbacks_retain_payloads() {
                 format!("let ignored = value.{method}(keep); let m = Mutex::new(value);")
             };
             let source = format!(
-                "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}
-                 class Saved {{ pub static mut value: Box = new Box(0); }}
-                 fn keep(b: Box) -> {output} {{ Saved::value = b; return {returned}; }}
-                 async fn main() {{ let value: {ty} = {init}; {body} Saved::value.set(); }}"
+                "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}\n                 class Saved {{ pub static mut value: Box = new Box(0); }}\n                 fn keep(b: Box) -> {output} {{ Saved::value = b; return {returned}; }}\n                 fn main() {{ let value: {ty} = {init}; {body} Saved::value.set(); }}"
             );
             let (ok, diagnostics) = compile_with_data_race_check(&source);
             assert!(
@@ -399,10 +378,7 @@ fn ownership_transfer_option_result_scalar_callback_controls() {
         ),
     ] {
         let source = format!(
-            "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}
-             fn callback({input}) -> {output} {{ return {returned}; }}
-             async fn main() {{ let value: {ty} = {init}; let m = Mutex::new(value);
-                 lock m as value {{ let ignored = value.{method}(callback); }} }}"
+            "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}\n             fn callback({input}) -> {output} {{ return {returned}; }}\n             fn main() {{ let value: {ty} = {init}; let m = Mutex::new(value);\n                 lock m as value {{ let ignored = value.{method}(callback); }} }}"
         );
         let (ok, diagnostics) = compile_with_data_race_check(&source);
         assert!(ok, "{ty}.{method}: {diagnostics}");
@@ -416,7 +392,7 @@ fn ownership_transfer_callback_results_are_borrowed() {
 class Box { pub n: i64; pub fn set(self) { self.n = 1; } }
 class Saved { pub static value: Box = new Box(0); }
 fn existing(n: i64) -> Box { return Saved::value; }
-async fn main() {
+fn main() {
     let value = Option::Some(0);
     let mapped = value.map(existing);
     let m = Mutex::new(mapped);
@@ -434,7 +410,7 @@ fn ownership_transfer_scalar_callbacks_run_under_lock() {
 fn plus(n: i64) -> i64 { return n + 1; }
 fn next(n: i64) -> Option<i64> { return Option::Some(n + 1); }
 fn restore_result(n: i64) -> Result<i64, i64> { return Result::Ok(n + 1); }
-async fn main() {
+fn main() {
     let m = Mutex::new(Option::Some(3));
     lock m as value { println(value.map(plus).and_then(next).unwrap()); }
     let error: Result<i64, i64> = Result::Err(7);
@@ -459,7 +435,7 @@ fn ownership_transfer_follows_let_chain_step_bindings() {
         "let o = Option::Some(1); match o { Option::Some(k) if let Option::Some(b) = Option::Some(new Box(k)) => { let m = Mutex::new(b); }, _ => {} }",
     ] {
         let (ok, diagnostics) =
-            compile_with_data_race_check(&format!("{class} async fn main() {{ {body} }}"));
+            compile_with_data_race_check(&format!("{class} fn main() {{ {body} }}"));
         assert!(ok, "{body}: {diagnostics}");
     }
     // ... and stays an alias of it: the original is unusable after transfer.
@@ -470,7 +446,7 @@ fn ownership_transfer_follows_let_chain_step_bindings() {
         "let b0 = new Box(0); let o = Option::Some(1); match o { Option::Some(k) if let Option::Some(b) = Option::Some(b0) => { let m = Mutex::new(b); b0.set(k); }, _ => {} }",
     ] {
         let (ok, diagnostics) =
-            compile_with_data_race_check(&format!("{class} async fn main() {{ {body} }}"));
+            compile_with_data_race_check(&format!("{class} fn main() {{ {body} }}"));
         assert!(
             !ok && diagnostics.contains("use of a non-Sync value after ownership transfer"),
             "{body}: {diagnostics}"
@@ -506,7 +482,7 @@ pub fn give(@sending a: Array<i64>, c: Channel<Array<i64>>) { c.send(a); }
 ";
     let main = |body: &str| {
         format!(
-            "import util;\nimport std::collections::Array;\nasync fn main() {{ let c: Channel<Array<i64>> = Channel::new(); {body} }}\n"
+            "import util;\nimport std::collections::Array;\nfn main() {{ let c: Channel<Array<i64>> = Channel::new(); {body} }}\n"
         )
     };
     let accepted = main(

@@ -25,6 +25,23 @@ use std::{
 /// A lowered lambda: its expression, source span and the body it was stored under.
 pub(crate) type LambdaSite = (ExprId, Span, BodyId);
 
+/// A compiler-generated callable uses source coordinates, not a fresh semantic
+/// body: cached artifacts can relocate both its parent and its originating call.
+pub(crate) type GeneratedCallableSite = (BodyId, ExprId, Span);
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum LoweredLambdaSite {
+    Source(LambdaSite),
+    Generated(GeneratedCallableSite),
+}
+
+#[derive(Default)]
+struct GeneratedUnit {
+    sites: Vec<GeneratedCallableSite>,
+    by_parent: HashMap<BodyId, Vec<(ExprId, Span)>>,
+    bodies: HashMap<(BodyId, ExprId), usize>,
+}
+
 /// Diagnostics and lambda sites produced by [`LirQueries::lower_foreign`].
 pub(crate) type ForeignLowering = (Vec<Diagnostic>, Vec<LambdaSite>);
 
@@ -34,16 +51,17 @@ pub(crate) type ForeignLowering = (Vec<Diagnostic>, Vec<LambdaSite>);
 #[derive(Default)]
 struct LirUnit {
     functions: Vec<(FunctionId, BodyId)>,
-    lambdas: Vec<LambdaSite>,
+    lambdas: Vec<LoweredLambdaSite>,
     diagnostics: Arc<[Diagnostic]>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LirInventory {
     functions: Vec<(FunctionId, BodyId)>,
-    lambdas: Vec<LambdaSite>,
+    lambdas: Vec<LoweredLambdaSite>,
     diagnostics: Vec<Diagnostic>,
     bodies: Vec<(BodyId, FlatLir)>,
+    generated: Vec<(GeneratedCallableSite, FlatLir)>,
 }
 
 struct Tracking {
@@ -56,6 +74,7 @@ pub(crate) struct LirQueries {
     store: Rc<ArtifactStore>,
     units: QueryTable<UnitId, LirUnit>,
     bodies: QueryTable<BodyId, usize>,
+    generated: std::cell::RefCell<HashMap<UnitId, GeneratedUnit>>,
     /// Resolved arithmetic and shift checking policy.
     overflow_checks: OverflowChecks,
 }
@@ -80,6 +99,7 @@ impl LirQueries {
             store,
             units: QueryTable::named("lir_unit"),
             bodies: QueryTable::named("lir_body"),
+            generated: Default::default(),
         }
     }
 
@@ -219,26 +239,10 @@ impl LirQueries {
                 // Keep contextual lambda identities when injected defaults share
                 // source ExprIds. No scan over every body for each lookup.
                 roots.extend(methods);
-                let mut lambdas: HashMap<ExprId, VecDeque<BodyId>> = HashMap::new();
+                let mut lambdas = HashMap::new();
+                let mut spawned = HashMap::new();
                 for (root, event) in roots {
-                    let mut parents = vec![root];
-                    for event in AstWalk::new(event) {
-                        match event {
-                            AstEvent::Expr(Expr::Lambda(lambda)) => {
-                                let body = index
-                                    .lambda_in(*parents.last().unwrap(), lambda.id)
-                                    .context("missing contextual lambda body identity")?;
-                                parents.push(body);
-                            }
-                            AstEvent::ExitExpr(Expr::Lambda(lambda)) => {
-                                lambdas
-                                    .entry(lambda.id)
-                                    .or_default()
-                                    .push_back(parents.pop().unwrap());
-                            }
-                            _ => {}
-                        }
-                    }
+                    collect_callable_sites(index, root, event, &mut lambdas, &mut spawned)?;
                 }
                 let (hir, diagnostics) = lower::lower_program_except(program, tables, &|m| {
                     index.foreign_default(unit, m).is_some()
@@ -250,6 +254,7 @@ impl LirQueries {
                     functions: Vec::new(),
                     lambdas: Vec::new(),
                     bodies: Vec::new(),
+                    generated: Vec::new(),
                 };
                 for function in source.functions {
                     let name = function.name;
@@ -262,15 +267,23 @@ impl LirQueries {
                     result.functions.push((name, body));
                 }
                 for lambda in source.lambdas {
-                    let body = lambdas
-                        .get_mut(&lambda.id)
-                        .and_then(VecDeque::pop_front)
-                        .context("missing lifted lambda body identity")?;
-                    result.bodies.push((
-                        body,
-                        FlatLir::from_function(lowered::finish_body(lambda.function)),
-                    ));
-                    result.lambdas.push((lambda.id, lambda.span, body));
+                    let function = FlatLir::from_function(lowered::finish_body(lambda.function));
+                    if let Some(body) = lambdas.get_mut(&lambda.id).and_then(VecDeque::pop_front) {
+                        result.bodies.push((body, function));
+                        result.lambdas.push(LoweredLambdaSite::Source((
+                            lambda.id,
+                            lambda.span,
+                            body,
+                        )));
+                    } else {
+                        let parent = spawned
+                            .get_mut(&lambda.id)
+                            .and_then(VecDeque::pop_front)
+                            .context("missing lifted lambda or generated spawn identity")?;
+                        let site = (parent, lambda.id, lambda.span);
+                        result.generated.push((site, function));
+                        result.lambdas.push(LoweredLambdaSite::Generated(site));
+                    }
                 }
                 Ok(result)
             })?;
@@ -281,6 +294,9 @@ impl LirQueries {
                     || Ok(function),
                 )?;
                 self.bodies.query(body, || self.store.write(&function))?;
+            }
+            for (site, function) in inventory.generated {
+                self.store_generated(unit, site, &function)?;
             }
             Ok(LirUnit {
                 functions: inventory.functions,
@@ -308,14 +324,19 @@ impl LirQueries {
             lower::lower_foreign_methods(scope, scope_tables, receivers, classes);
         require_complete_facts(&diagnostics)?;
         let mut names = HashMap::new();
-        let mut lambdas: HashMap<ExprId, VecDeque<BodyId>> = HashMap::new();
+        let mut lambdas = HashMap::new();
+        let mut spawned = HashMap::new();
         for receiver in receivers {
             let owner = TypeId::from_source_name(receiver.key);
             for &(body, method) in &receiver.methods {
                 names.insert(FunctionId::method(owner, &method.name), body);
-                for (lambda, expr) in copied_lambdas(index, body, &method.body)? {
-                    lambdas.entry(expr.id).or_default().push_back(lambda);
-                }
+                collect_callable_sites(
+                    index,
+                    body,
+                    AstEvent::Block(&method.body),
+                    &mut lambdas,
+                    &mut spawned,
+                )?;
             }
         }
         let source = lowered::lower_source_program_with(&hir, self.overflow_checks);
@@ -326,20 +347,27 @@ impl LirQueries {
                 .with_context(|| format!("missing body identity for {}", function.name));
             (body, function)
         });
-        let mut lifted = Vec::with_capacity(source.lambdas.len());
-        let lifted_bodies = source.lambdas.into_iter().map(|lambda| {
-            let body = lambdas
-                .get_mut(&lambda.id)
-                .and_then(VecDeque::pop_front)
-                .context("missing lifted lambda body identity");
-            if let Ok(body) = body {
-                lifted.push((lambda.id, lambda.span, body));
-            }
-            (body, lambda.function)
-        });
-        for (body, function) in functions.chain(lifted_bodies) {
+        for (body, function) in functions {
             let function = FlatLir::from_function(lowered::finish_body(function));
             self.bodies.query(body?, || self.store.write(&function))?;
+        }
+        let mut lifted = Vec::with_capacity(source.lambdas.len());
+        for lambda in source.lambdas {
+            let function = FlatLir::from_function(lowered::finish_body(lambda.function));
+            if let Some(body) = lambdas.get_mut(&lambda.id).and_then(VecDeque::pop_front) {
+                lifted.push((lambda.id, lambda.span, body));
+                self.bodies.query(body, || self.store.write(&function))?;
+            } else {
+                let parent = spawned
+                    .get_mut(&lambda.id)
+                    .and_then(VecDeque::pop_front)
+                    .context("missing lifted lambda or generated spawn identity")?;
+                let unit = index
+                    .owner(parent)
+                    .context("generated callable parent has no unit")?
+                    .0;
+                self.store_generated(unit, (parent, lambda.id, lambda.span), &function)?;
+            }
         }
         Ok((diagnostics, lifted))
     }
@@ -347,27 +375,88 @@ impl LirQueries {
     /// Materialize a unit only for consumers that need a whole-program view,
     /// such as the textual dump. Native emission reads individual bodies.
     pub(crate) fn unit_program(&self, unit: UnitId) -> Result<lowered::LirProgram> {
-        let unit = self.units.query(unit, || {
+        let inventory = self.units.query(unit, || {
             anyhow::bail!("LIR unit requested before lowering: {unit:?}")
         })?;
         Ok(lowered::LirProgram {
-            functions: unit
+            functions: inventory
                 .functions
                 .iter()
                 .map(|&(_, id)| self.body(id))
                 .collect::<Result<_>>()?,
-            lambdas: unit
+            lambdas: inventory
                 .lambdas
                 .iter()
-                .map(|&(id, span, body)| {
-                    Ok(lowered::LirLambda {
-                        id,
-                        span,
-                        function: self.body(body)?,
-                    })
+                .map(|site| {
+                    let (id, span, function) = match *site {
+                        LoweredLambdaSite::Source((id, span, body)) => (id, span, self.body(body)?),
+                        LoweredLambdaSite::Generated((parent, id, span)) => {
+                            (id, span, self.generated_body(unit, parent, id)?)
+                        }
+                    };
+                    Ok(lowered::LirLambda { id, span, function })
                 })
                 .collect::<Result<_>>()?,
         })
+    }
+
+    fn store_generated(
+        &self,
+        unit: UnitId,
+        site: GeneratedCallableSite,
+        function: &FlatLir,
+    ) -> Result<()> {
+        let mut units = self.generated.borrow_mut();
+        let generated = units.entry(unit).or_default();
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            generated.bodies.entry((site.0, site.1))
+        {
+            entry.insert(self.store.write(function)?);
+            generated.sites.push(site);
+            generated
+                .by_parent
+                .entry(site.0)
+                .or_default()
+                .push((site.1, site.2));
+        }
+        Ok(())
+    }
+
+    /// Source-addressed inventory, including helpers inside copied defaults.
+    /// Artifact offsets stay in this session and never enter serialized plans.
+    pub(crate) fn generated_callables(&self, unit: UnitId) -> Vec<GeneratedCallableSite> {
+        self.generated
+            .borrow()
+            .get(&unit)
+            .map_or_else(Vec::new, |u| u.sites.clone())
+    }
+
+    /// Helpers for one contextual body, without rescanning the unit inventory.
+    /// Foreign-default emission queries only its receiver copies, under the
+    /// declaring provider's scope. Work is O(1 + helpers in this body).
+    pub(crate) fn generated_in_body(&self, unit: UnitId, parent: BodyId) -> Vec<(ExprId, Span)> {
+        self.generated
+            .borrow()
+            .get(&unit)
+            .and_then(|unit| unit.by_parent.get(&parent))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn generated_body(
+        &self,
+        unit: UnitId,
+        parent: BodyId,
+        id: ExprId,
+    ) -> Result<LirFunction> {
+        let artifact = self
+            .generated
+            .borrow()
+            .get(&unit)
+            .and_then(|unit| unit.bodies.get(&(parent, id)))
+            .copied()
+            .context("generated callable requested before lowering")?;
+        self.store.read::<FlatLir>(artifact)?.into_function()
     }
 
     pub(crate) fn body(&self, body: BodyId) -> Result<LirFunction> {
@@ -376,6 +465,42 @@ impl LirQueries {
         })?;
         self.store.read::<FlatLir>(*artifact)?.into_function()
     }
+}
+
+/// One postorder pass records source lambdas and compiler-generated spawn
+/// bodies under the current lexical body, including contextual default copies.
+fn collect_callable_sites(
+    index: &BodyIndex,
+    root: BodyId,
+    event: AstEvent<'_>,
+    lambdas: &mut HashMap<ExprId, VecDeque<BodyId>>,
+    spawned: &mut HashMap<ExprId, VecDeque<BodyId>>,
+) -> Result<()> {
+    let mut parents = vec![root];
+    for event in AstWalk::new(event) {
+        match event {
+            AstEvent::Expr(Expr::Lambda(lambda)) => {
+                let body = index
+                    .lambda_in(*parents.last().unwrap(), lambda.id)
+                    .context("missing contextual lambda body identity")?;
+                parents.push(body);
+            }
+            AstEvent::ExitExpr(Expr::Lambda(lambda)) => {
+                lambdas
+                    .entry(lambda.id)
+                    .or_default()
+                    .push_back(parents.pop().unwrap());
+            }
+            AstEvent::ExitExpr(expr) if expr.spawn_keyword().is_some() => {
+                spawned
+                    .entry(expr.id())
+                    .or_default()
+                    .push_back(*parents.last().unwrap());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The lambdas nested in `block`, the body of the copy `copy`, with the
@@ -422,6 +547,171 @@ mod tests {
         checker.check_program(&program);
         assert!(checker.errors.is_empty(), "{:?}", checker.errors);
         (program, index, checker)
+    }
+
+    #[test]
+    fn generated_spawn_inventory_preserves_source_keys_and_linear_storage() {
+        for width in [1, 8, 64, 256] {
+            let calls: String = (0..width)
+                .map(|i| format!("let task_{i} = spawn sleep({i}); task_{i}.join();"))
+                .collect();
+            let source = format!("fn main() {{ {calls} }}");
+            let (program, index, checker) = check(&source);
+            let Item::Function(main) = &program.items[0] else {
+                panic!("main");
+            };
+            let tables = SemanticFacts::from_checker(&checker);
+            let (hir, gaps) = lower::lower_program_with(&program, &tables);
+            assert!(gaps.is_empty(), "{gaps:?}");
+            let expected = lowered::lower_program(&hir);
+            assert_eq!(expected.lambdas.len(), width);
+            let artifacts = UnitArtifacts::new().unwrap();
+            let queries = LirQueries::new(Rc::clone(&artifacts.store), true.into());
+            queries
+                .lower_unit(UnitId::ENTRY, &program, &index, &tables)
+                .unwrap();
+            let sites = queries.generated_callables(UnitId::ENTRY);
+            assert_eq!(sites.len(), width);
+            assert_eq!(
+                queries.generated_in_body(UnitId::ENTRY, main.body.id),
+                sites
+                    .iter()
+                    .map(|&(_, id, span)| (id, span))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                queries
+                    .generated_in_body(UnitId::ENTRY, BodyId::fresh())
+                    .is_empty()
+            );
+            let originals: std::collections::HashSet<_> = AstWalk::new(AstEvent::Block(&main.body))
+                .filter_map(|event| match event {
+                    AstEvent::Expr(expr) if expr.spawn_keyword().is_some() => Some(expr.id()),
+                    _ => None,
+                })
+                .collect();
+            for &(parent, id, span) in &sites {
+                assert_eq!(parent, main.body.id);
+                assert!(originals.contains(&id));
+                assert!(span.start < span.end);
+                let function = queries.generated_body(UnitId::ENTRY, parent, id).unwrap();
+                assert_eq!(function.params.len(), 1);
+                assert_eq!(
+                    function.return_type,
+                    crate::semantic::ids::SemanticType::Void
+                );
+                assert!(function.captures.is_empty());
+            }
+            for _ in 0..4 {
+                queries
+                    .lower_unit(UnitId::ENTRY, &program, &index, &tables)
+                    .unwrap();
+                assert_eq!(queries.unit_program(UnitId::ENTRY).unwrap(), expected);
+                assert_eq!(queries.generated_callables(UnitId::ENTRY).len(), width);
+            }
+            assert_eq!(queries.units.stats().computations, 1);
+            assert_eq!(queries.bodies.stats().computations, 1);
+            assert_eq!(
+                queries.generated.borrow()[&UnitId::ENTRY].bodies.len(),
+                width
+            );
+            assert!(
+                queries
+                    .generated_body(UnitId::ENTRY, BodyId::fresh(), sites[0].1)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn generated_spawn_inventory_keeps_nested_source_lambda_parent() {
+        let (program, index, checker) =
+            check("fn main() { let f = || { let task = spawn yield(); task.join(); }; f(); }");
+        let artifacts = UnitArtifacts::new().unwrap();
+        let queries = LirQueries::new(Rc::clone(&artifacts.store), true.into());
+        queries
+            .lower_unit(
+                UnitId::ENTRY,
+                &program,
+                &index,
+                &SemanticFacts::from_checker(&checker),
+            )
+            .unwrap();
+        let sites = queries.generated_callables(UnitId::ENTRY);
+        assert_eq!(sites.len(), 1);
+        let (parent, _, _) = sites[0];
+        assert!(matches!(
+            index.owner(parent),
+            Some((UnitId::ENTRY, super::super::ids::BodyOwner::Lambda { .. }))
+        ));
+        let dump = queries.unit_program(UnitId::ENTRY).unwrap();
+        assert_eq!(dump.lambdas.len(), 2);
+        assert_eq!(dump.lambdas[0].id, sites[0].1);
+        assert!(dump.lambdas[0].function.params.is_empty());
+    }
+
+    #[test]
+    fn generated_callable_artifacts_never_serialize_session_offsets() {
+        let source = "fn main() { let task = spawn yield(); task.join(); }";
+        let (program, index, checker) = check(source);
+        let artifacts = UnitArtifacts::new().unwrap();
+        let queries = LirQueries::new(Rc::clone(&artifacts.store), true.into());
+        queries
+            .lower_unit(
+                UnitId::ENTRY,
+                &program,
+                &index,
+                &SemanticFacts::from_checker(&checker),
+            )
+            .unwrap();
+        let site = queries.generated_callables(UnitId::ENTRY)[0];
+        let body = queries
+            .generated_body(UnitId::ENTRY, site.0, site.1)
+            .unwrap();
+        let inventory = LirInventory {
+            functions: Vec::new(),
+            lambdas: vec![LoweredLambdaSite::Generated(site)],
+            diagnostics: Vec::new(),
+            bodies: Vec::new(),
+            generated: vec![(site, FlatLir::from_function(body.clone()))],
+        };
+        let wire = serde_json::to_vec(&inventory).unwrap();
+        let restored: LirInventory = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(restored.generated.len(), 1);
+        let (key, function) = restored.generated.into_iter().next().unwrap();
+        assert_eq!(key, site);
+        assert_eq!(function.into_function().unwrap(), body);
+        // Loading into a different artifact store reconstructs its own offset.
+        let next_artifacts = UnitArtifacts::new().unwrap();
+        let next = LirQueries::new(Rc::clone(&next_artifacts.store), true.into());
+        next_artifacts
+            .store
+            .write(&"unrelated artifact shifts the offset")
+            .unwrap();
+        let flat = FlatLir::from_function(body.clone());
+        next.store_generated(UnitId::ENTRY, key, &flat).unwrap();
+        next.store_generated(UnitId::ENTRY, key, &flat).unwrap();
+        assert_eq!(
+            next.generated_in_body(UnitId::ENTRY, key.0),
+            [(key.1, key.2)]
+        );
+        // A copied default can retain the source expression id, but its
+        // contextual parent owns a different helper and artifact.
+        let copy = (BodyId::fresh(), key.1, key.2);
+        next.store_generated(UnitId::ENTRY, copy, &flat).unwrap();
+        assert_eq!(next.generated_callables(UnitId::ENTRY).len(), 2);
+        assert_eq!(
+            next.generated_in_body(UnitId::ENTRY, copy.0),
+            [(copy.1, copy.2)]
+        );
+        assert_eq!(
+            next.generated_in_body(UnitId::ENTRY, key.0),
+            [(key.1, key.2)]
+        );
+        assert_eq!(
+            next.generated_body(UnitId::ENTRY, key.0, key.1).unwrap(),
+            body
+        );
     }
 
     #[test]
@@ -511,8 +801,8 @@ mod tests {
                 pub init(self, value: i64) { self.value = value; }
                 pub fn get(self) -> i64 { defer { println(1); } return self.value; }
             }
-            async fn fetch() -> i64 { await sleep(1); return 42; }
-            async fn main() { let b = new Box(await fetch()); println(b.get()); }
+            fn fetch() -> i64 { sleep(1); return 42; }
+            fn main() { let b = new Box(fetch()); println(b.get()); }
         "#
             ),
             (5, 0)

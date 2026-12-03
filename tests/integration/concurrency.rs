@@ -7,15 +7,15 @@ use super::support::*;
 // WILLOW_WORKERS honors any positive count; the default is available
 // parallelism. Results must agree for single and multiple workers.
 const WORKERS_CONCURRENT_SRC: &str = r#"
-async fn compute(n: i64) -> i64 {
-    await sleep(1);
+fn compute(n: i64) -> i64 {
+    sleep(1);
     return n * n;
 }
-async fn main() {
+fn main() {
     let a = spawn compute(1);
     let b = spawn compute(2);
     let c = spawn compute(3);
-    println(await a + await b + await c);
+    println(a.join() + b.join() + c.join());
 }
 "#;
 
@@ -46,22 +46,21 @@ async fn main() {
 // 20. nested async call forwarding a Sync arg is accepted
 const NONSYNC_ARG_SRC: &str = r#"
 import std::collections::Array;
-async fn use_xs(xs: Array<i64>) -> i64 { await sleep(1); return xs[0]; }
-async fn forward(xs: Array<i64>) { println(await spawn use_xs(xs)); }
-async fn main() { await forward([1, 2, 3]); }
+fn use_xs(xs: Array<i64>) -> i64 { sleep(1); return xs[0]; }
+fn forward(xs: Array<i64>) { println((spawn use_xs(xs)).join()); }
+fn main() { forward([1, 2, 3]); }
 "#;
 
 // ── Multi-worker capstone ─────────────────────────────────────
 // Send/Sync checks make task migration sound regardless of worker count.
 const NONSEND_ASYNC_FRAME_SRC: &str = r#"
-async fn run() -> i64 {
-    // Mutating a capture makes the function value task-local.
+fn run(op: fn(i64)->i64) -> i64 { sleep(1); return op(41); }
+fn main() {
     let mut n = 1;
     let op = |x: i64| { n = n + x; return n; };
-    await sleep(1);
-    return op(41);
+    let task = spawn run(op);
+    println(task.join());
 }
-async fn main() { println(await run()); }
 "#;
 
 // Many concurrent tasks: start 30 async workers, collect handles in an array,
@@ -69,13 +68,13 @@ async fn main() { println(await run()); }
 // and that each task keeps its own identity/result.
 const THIRTY_WORKERS_SRC: &str = r#"
 import std::collections::Array;
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     let mut i = 0;
     let ticks = id % 5 + 1;   // vary awaits so the 30 tasks interleave
-    while i < ticks { await sleep(1); i = i + 1; }
+    while i < ticks { sleep(1); i = i + 1; }
     return id * 10;
 }
-async fn main() {
+fn main() {
     let tasks: Array<Task<i64>> = [];
     let mut id = 1;
     while id <= 30 { tasks.push(spawn worker(id)); id = id + 1; }
@@ -83,7 +82,7 @@ async fn main() {
     let mut mismatches = 0;
     let mut total = 0;
     while k < tasks.len() {
-        let r = await tasks[k];
+        let r = tasks[k].join();
         if r != (k + 1) * 10 { mismatches = mismatches + 1; }
         total = total + r;
         k = k + 1;
@@ -106,31 +105,31 @@ fn libc_o_nonblock() -> i32 {
 }
 
 const RWLOCK_CONTENDED_COUNTER_SRC: &str = r#"
-async fn bump(r: RwLock<i64>, times: i64) {
+fn bump(r: RwLock<i64>, times: i64) {
     let mut i = 0;
     while i < times {
         lock write r as mut value { value = value + 1; }
         i = i + 1;
     }
 }
-async fn read(r: RwLock<i64>) -> i64 {
+fn read(r: RwLock<i64>) -> i64 {
     lock read r as value { return value; }
 }
-async fn main() {
+fn main() {
     let r = RwLock::new(0);
     let a = spawn bump(r, 250);
     let b = spawn bump(r, 250);
     let c = spawn bump(r, 250);
     let d = spawn bump(r, 250);
-    await a; await b; await c; await d;
-    println(await read(r));
+    a.join(); b.join(); c.join(); d.join();
+    println(read(r));
 }
 "#;
 
 /// Four tasks x 250 read-modify-writes on one mutex. Reused across worker
 /// counts so the only variable is the scheduler's shape.
 const CONTENDED_COUNTER_SRC: &str = r#"
-async fn bump(m: Mutex<i64>, times: i64) {
+fn bump(m: Mutex<i64>, times: i64) {
     let mut i = 0;
     while i < times {
         lock m as mut value {
@@ -139,16 +138,16 @@ async fn bump(m: Mutex<i64>, times: i64) {
         i = i + 1;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let t0 = spawn bump(m, 250);
     let t1 = spawn bump(m, 250);
     let t2 = spawn bump(m, 250);
     let t3 = spawn bump(m, 250);
-    await t0;
-    await t1;
-    await t2;
-    await t3;
+    t0.join();
+    t1.join();
+    t2.join();
+    t3.join();
     lock m as value { println(value); }
 }
 "#;
@@ -156,7 +155,7 @@ async fn main() {
 /// A GC-managed protected value, published from inside a section and read back
 /// after a collection. Reused with and without GC stress.
 const GC_MANAGED_LOCK_SRC: &str = r#"
-async fn main() {
+fn main() {
     let name = Mutex::new("");
     lock name as mut value {
         value = "willow";

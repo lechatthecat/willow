@@ -29,7 +29,6 @@ pub struct LirParam {
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LirFunction {
     pub name: FunctionId,
-    pub is_async: bool,
     pub params: Vec<LirParam>,
     pub return_type: Type,
     pub blocks: Vec<LirBlock>,
@@ -37,6 +36,14 @@ pub struct LirFunction {
     pub captures: Vec<LirCapture>,
 }
 impl LirFunction {
+    /// Whether this control-flow graph contains an explicit suspension edge.
+    /// This is a local optimization guard, not a transitive callable effect.
+    pub(crate) fn has_suspension(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| matches!(block.terminator, Terminator::Suspend { .. }))
+    }
+
     pub(crate) fn empty_artifact_region() -> Self {
         empty_function()
     }
@@ -117,7 +124,6 @@ impl Clone for LirFunction {
                     }
                     let function = LirFunction {
                         name: source.name,
-                        is_async: source.is_async,
                         params: source.params.clone(),
                         return_type: source.return_type.clone(),
                         blocks,
@@ -231,6 +237,7 @@ pub enum LirInst {
         operations: Vec<LirSelectOp>,
     },
     SelectProbe {
+        span: Span,
         operations: Vec<LirSelectOp>,
         ready: Vec<Option<LirLocalId>>,
     },
@@ -325,7 +332,6 @@ impl From<crate::ir::typed_ast::HirPattern> for LirPattern {
 fn empty_function() -> LirFunction {
     LirFunction {
         name: FunctionId::free(""),
-        is_async: false,
         params: Vec::new(),
         return_type: Type::Void,
         blocks: Vec::new(),
@@ -381,7 +387,7 @@ fn operand(
                     E;
                     Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Invoke, Print, Array, Index,
                     Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
-                    ReferenceArg, Range, Await, TryPropagate, Lambda, Match, Select
+                    ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ) => "a value operand".into(),
             };
             instructions.push(LirInst::Unsupported {
@@ -398,7 +404,7 @@ fn operand(
             E::New { class, .. } => format!("constructor `{class}`"),
             E::StaticField { class, field } => format!("static field `{class}::{field}`"),
             E::FieldAccess { field, .. } => format!("field `{field}`"),
-            E::Await { .. } => "await".into(),
+            E::Spawn { .. } => "spawn".into(),
             E::TryPropagate { .. } => "? propagation".into(),
             E::Select { .. } => "select".into(),
             E::Match { .. } => "match".into(),
@@ -484,6 +490,39 @@ enum FinishWork {
     Finish(usize, LirFunction, Vec<(usize, usize, usize)>),
 }
 
+fn emit_parameter_clears(
+    clears: &mut std::iter::Peekable<std::vec::IntoIter<super::ParameterClear>>,
+    index: usize,
+    instructions: &mut Vec<LirInst>,
+) {
+    while clears
+        .peek()
+        .is_some_and(|clear| clear.before_instruction == index)
+    {
+        instructions.push(LirInst::ClearScopeRoots {
+            locals: clears.next().unwrap().locals,
+        });
+    }
+}
+
+fn assemble_function(
+    mut source: super::SourceFunction,
+    blocks: Vec<LirBlock>,
+    collisions: &std::collections::HashSet<LirLocalId>,
+) -> LirFunction {
+    for local in &mut source.locals {
+        finish_local_name(&mut local.name, local.id, collisions);
+    }
+    LirFunction {
+        name: source.name,
+        params: source.params.into_iter().map(Into::into).collect(),
+        return_type: source.return_type,
+        blocks,
+        locals: source.locals,
+        captures: source.captures,
+    }
+}
+
 pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
     let mut pending = vec![FinishWork::Enter(0, source, Vec::new())];
     let mut finished = std::collections::HashMap::new();
@@ -513,9 +552,17 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                 let mut blocks = Vec::new();
                 let mut children = Vec::new();
                 let mut child_work = Vec::new();
-                for block in source.blocks {
+                for block in std::mem::take(&mut source.blocks) {
                     let mut instrs = Vec::new();
-                    for instruction in block.instrs {
+                    let mut parameter_clears = source
+                        .parameter_clears
+                        .remove(&block.id.0)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .peekable();
+                    let instruction_count = block.instrs.len();
+                    for (index, instruction) in block.instrs.into_iter().enumerate() {
+                        emit_parameter_clears(&mut parameter_clears, index, &mut instrs);
                         let instruction = match instruction {
                             I::Compute { local, value, span } => {
                                 LirInst::Compute { local, value, span }
@@ -596,9 +643,15 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                                 }
                             }
                             I::SelectInit { operations } => LirInst::SelectInit { operations },
-                            I::SelectProbe { operations, ready } => {
-                                LirInst::SelectProbe { operations, ready }
-                            }
+                            I::SelectProbe {
+                                span,
+                                operations,
+                                ready,
+                            } => LirInst::SelectProbe {
+                                span,
+                                operations,
+                                ready,
+                            },
                             I::SelectPick { ready, chosen } => {
                                 LirInst::SelectPick { ready, chosen }
                             }
@@ -650,6 +703,12 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                         };
                         instrs.push(instruction);
                     }
+                    for clear in parameter_clears {
+                        assert_eq!(clear.before_instruction, instruction_count);
+                        instrs.push(LirInst::ClearScopeRoots {
+                            locals: clear.locals,
+                        });
+                    }
                     let terminator = finish_terminator(block.terminator, &names, &mut instrs);
                     blocks.push(LirBlock {
                         id: block.id,
@@ -658,18 +717,7 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                         recovery: block.recovery,
                     });
                 }
-                for local in &mut source.locals {
-                    finish_local_name(&mut local.name, local.id, &collisions);
-                }
-                let function = LirFunction {
-                    name: source.name,
-                    is_async: source.is_async,
-                    params: source.params.into_iter().map(Into::into).collect(),
-                    return_type: source.return_type,
-                    blocks,
-                    locals: source.locals,
-                    captures: source.captures,
-                };
+                let function = assemble_function(source, blocks, &collisions);
                 pending.push(FinishWork::Finish(id, function, children));
                 pending.extend(child_work);
             }

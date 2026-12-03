@@ -667,30 +667,7 @@ fn arm_flow_23_an_if_inside_a_defer_block() {
 #[test]
 fn arm_flow_24_an_if_inside_a_select_case() {
     assert_arm_control_flow(
-        "async fn feed(ch: Channel<i64>) -> i64 {\n\
-         \x20   ch.send(7);\n\
-         \x20   return 0;\n\
-         }\n\
-         async fn consume(ch: Channel<i64>) -> i64 {\n\
-         \x20   let mut total = 0;\n\
-         \x20   select {\n\
-         \x20       let v = ch.recv() => {\n\
-         \x20           if v > 5 {\n\
-         \x20               total = total + v;\n\
-         \x20           } else {\n\
-         \x20               total = total - v;\n\
-         \x20           }\n\
-         \x20       }\n\
-         \x20   }\n\
-         \x20   return total;\n\
-         }\n\
-         async fn main() {\n\
-         \x20   let ch = Channel<i64>::new();\n\
-         \x20   let f = spawn feed(ch);\n\
-         \x20   let c = spawn consume(ch);\n\
-         \x20   println(await c);\n\
-         \x20   await f;\n\
-         }\n",
+        "fn feed(ch: Channel<i64>) -> i64 {\n    ch.send(7);\n    return 0;\n}\nfn consume(ch: Channel<i64>) -> i64 {\n    let mut total = 0;\n    select {\n        let v = ch.recv() => {\n            if v > 5 {\n                total = total + v;\n            } else {\n                total = total - v;\n            }\n        }\n    }\n    return total;\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    let f = spawn feed(ch);\n    let c = spawn consume(ch);\n    println(c.join());\n    f.join();\n}\n",
         "7\n",
         &["consume"],
     );

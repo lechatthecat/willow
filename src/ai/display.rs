@@ -50,7 +50,7 @@ pub(super) fn present_witness_types(snapshot: &mut Snapshot, names: &TypeNames) 
         let operand_name = operand.as_deref().unwrap_or("an unresolved operand type");
         witness.reason = Some(if awaited.parks {
             format!(
-                "In an async function, await of {operand_name} lowers to a scheduler suspension: the task parks until the awaited operation completes; no OS thread blocks."
+                "Waiting on {operand_name} lowers to a scheduler suspension: the task parks until the operation completes; no OS thread blocks."
             )
         } else {
             format!(

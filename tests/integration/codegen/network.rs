@@ -36,7 +36,7 @@ fn net_03_module_alias_dispatches_to_builtin() {
 #[test]
 fn net_04_invalid_address_is_typed_error() {
     let (out, ok) = compile_and_run(
-        "import std::net;\nasync fn main() { match await net::connect_async(\"localhost:80\") { Ok(stream) => println(\"connected\"), Err(error) => println(\"invalid\"), } }",
+        "import std::net;\nfn main() { match net::connect_async(\"localhost:80\").join() { Ok(stream) => println(\"connected\"), Err(error) => println(\"invalid\"), } }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "invalid\n");
@@ -44,30 +44,32 @@ fn net_04_invalid_address_is_typed_error() {
 
 #[test]
 fn net_05_cancelled_accept_deregisters_and_listener_can_be_reused() {
-    let (out, ok) = compile_and_run_with_env(
+    let (out, ok) = compile_and_run_with_test_sync(
         r#"
 import std::net;
 
-async fn run() -> Result<String, IoError> {
+fn run() -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
+    test_observe_next_task();
     let cancelled = net::accept_async(listener);
-    await sleep(5);
+    let pending = test_observed_task();
+    while !test_task_parked(pending) { yield(); }
     cancelled.cancel();
-    match await cancelled.result() {
+    match cancelled.join_result() {
         Ok(stream) => println("unexpected"),
         Err(Cancelled) => println("cancelled"),
     }
 
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    (await net::write_async(client, "after-cancel"))?;
-    let server = (await accepting)?;
-    return await net::read_async(server, 1024);
+    let client = (net::connect_async(address).join())?;
+    (net::write_async(client, "after-cancel").join())?;
+    let server = (accepting.join())?;
+    return net::read_async(server, 1024).join();
 }
 
-async fn main() {
-    match await run() {
+fn main() {
+    match run() {
         Ok(text) => println(text),
         Err(error) => println("network error"),
     }
@@ -85,17 +87,17 @@ fn net_06_timer_wakes_while_accept_is_parked() {
         r#"
 import std::net;
 
-async fn run() -> Result<void, IoError> {
+fn run() -> Result<void, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let accepting = net::accept_async(listener);
-    await sleep(5);
+    sleep(5);
     println("timer");
     accepting.cancel();
     return Ok();
 }
 
-async fn main() {
-    match await run() {
+fn main() {
+    match run() {
         Ok(value) => println("done"),
         Err(error) => println("network error"),
     }
@@ -123,19 +125,19 @@ fn net_08_empty_write_completes_successfully() {
         r#"
 import std::net;
 
-async fn run() -> Result<String, IoError> {
+fn run() -> Result<String, IoError> {
     let listener = net::bind("127.0.0.1:0")?;
     let address = net::local_addr(listener)?;
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(address))?;
-    (await net::write_async(client, ""))?;
+    let client = (net::connect_async(address).join())?;
+    (net::write_async(client, "").join())?;
     net::shutdown(client)?;
-    let server = (await accepting)?;
-    return await net::read_async(server, 1);
+    let server = (accepting.join())?;
+    return net::read_async(server, 1).join();
 }
 
-async fn main() {
-    match await run() {
+fn main() {
+    match run() {
         Ok(text) => println(text),
         Err(error) => println("network error"),
     }
@@ -174,7 +176,7 @@ fn main() {
 #[test]
 fn net_10_wrong_handle_type_is_rejected() {
     assert_compile_error_contains(
-        "import std::net;\nasync fn main() { let task = net::accept_async(1); }",
+        "import std::net;\nfn main() { let task = net::accept_async(1); }",
         &["error[E0201]", "expected `TcpListener`, found `i64`"],
     );
 }
@@ -208,26 +210,26 @@ fn net_binary_roundtrip_and_validation() {
     let (out, ok) = compile_and_run_with_env(
         r#"
 import std::net;
-async fn main() {
+fn main() {
     let listener = net::bind("127.0.0.1:0").unwrap();
     let accepting = net::accept_async(listener);
-    let client = (await net::connect_async(net::local_addr(listener).unwrap())).unwrap();
-    let server = (await accepting).unwrap();
-    match await net::write_bytes_async(client, [0, 128, 255, 13, 10]) { Ok(_) => {}, Err(_) => println("write failed"), }
+    let client = (net::connect_async(net::local_addr(listener).unwrap()).join()).unwrap();
+    let server = (accepting.join()).unwrap();
+    match net::write_bytes_async(client, [0, 128, 255, 13, 10]).join() { Ok(_) => {}, Err(_) => println("write failed"), }
     let expected = [0, 128, 255, 13, 10];
     let mut index = 0;
     let mut equal = true;
     while index < 5 {
-        let bytes = (await net::read_bytes_async(server, 1)).unwrap();
+        let bytes = (net::read_bytes_async(server, 1).join()).unwrap();
         equal = equal && bytes.len() == 1 && bytes[0].to_i64() == expected[index];
         index = index + 1;
     }
     println(equal);
-    println((await net::read_bytes_async(server, 0)).is_err());
-    println((await net::read_bytes_async(server, 16777217)).is_err());
-    match await net::write_bytes_async(client, []) { Ok(_) => {}, Err(_) => println("empty write failed"), }
+    println((net::read_bytes_async(server, 0).join()).is_err());
+    println((net::read_bytes_async(server, 16777217).join()).is_err());
+    match net::write_bytes_async(client, []).join() { Ok(_) => {}, Err(_) => println("empty write failed"), }
     net::shutdown(client);
-    println((await net::read_bytes_async(server, 4)).unwrap().len() == 0);
+    println((net::read_bytes_async(server, 4).join()).unwrap().len() == 0);
 }
 "#,
         &[("WILLOW_GC_STRESS", "alloc"), ("WILLOW_WORKERS", "1")],

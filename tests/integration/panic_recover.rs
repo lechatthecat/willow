@@ -185,7 +185,7 @@ fn main() {{}}
 fn panic_recover_08_async_recovery_before_first_await() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     if true {
         defer match recover() {
             Some(info) => println(info.message),
@@ -921,8 +921,8 @@ fn main() {
 fn panic_recover_42_async_recovery_after_resume_keeps_task_running() {
     let (out, ok) = compile_and_run_with_env(
         r#"
-async fn work() -> i64 {
-    await sleep(1);
+fn work() -> i64 {
+    sleep(1);
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} }
         panic("after-resume");
@@ -930,7 +930,7 @@ async fn work() -> i64 {
     println("still-running");
     return 42;
 }
-async fn main() { println(await work()); }
+fn main() { println(work()); }
 "#,
         &[("WILLOW_TASK_BUDGET", "1")],
     );
@@ -943,8 +943,8 @@ fn panic_recover_43_async_scope_recovers_sync_callee_panic() {
     let (out, ok) = compile_and_run(
         r#"
 fn fail() -> String { panic("sync-callee"); return "neutral"; }
-async fn main() {
-    await sleep(0);
+fn main() {
+    sleep(0);
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} }
         println(fail());
@@ -961,8 +961,8 @@ async fn main() {
 fn panic_recover_44_async_match_arm_has_lexical_recovery_continuation() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
-    await sleep(0);
+fn main() {
+    sleep(0);
     match 1 {
         1 => {
             defer match recover() { Some(info) => println(info.message), None => {} }
@@ -982,14 +982,13 @@ async fn main() {
 fn panic_recover_45_strict_cancelled_await_can_be_recovered() {
     let (out, ok) = compile_and_run(
         r#"
-async fn waiting() -> i64 { await sleep(10000); return 7; }
-async fn main() {
+fn waiting() -> i64 { sleep(10000); return 7; }
+fn main() {
     let task = spawn waiting();
     task.cancel();
-    await sleep(1);
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} }
-        println(await task);
+        println(task.join());
     }
     println("after");
 }
@@ -1004,12 +1003,11 @@ async fn main() {
 fn panic_recover_46_task_result_cancellation_remains_an_err_not_a_panic() {
     let (out, ok) = compile_and_run(
         r#"
-async fn waiting() -> i64 { await sleep(10000); return 7; }
-async fn main() {
+fn waiting() -> i64 { sleep(10000); return 7; }
+fn main() {
     let task = spawn waiting();
     task.cancel();
-    await sleep(1);
-    match await task.result() {
+    match task.join_result() {
         Ok(value) => println(value),
         Err(Cancelled) => println("cancelled")
     }
@@ -1024,20 +1022,20 @@ async fn main() {
 fn panic_recover_47_cancellation_only_defer_observes_none() {
     let (out, ok) = compile_and_run(
         r#"
-async fn waiting(ready: Channel<i64>) {
+fn waiting(ready: Channel<i64>) {
     defer match recover() {
         Some(_) => println("wrong"),
         None => println("cancel-none")
     }
     ready.send(1);
-    await sleep(10000);
+    sleep(10000);
 }
-async fn main() {
+fn main() {
     let ready = Channel<i64>::new();
     let task = spawn waiting(ready);
     ready.recv();
     task.cancel();
-    let _ = await task.result();
+    let _ = task.join_result();
     println(task.is_cancelled());
 }
 "#,
@@ -1050,21 +1048,24 @@ async fn main() {
 fn panic_recover_48_older_cancel_defer_recovers_newer_cleanup_panic_once() {
     let (out, ok) = compile_and_run(
         r#"
-async fn waiting() {
+fn waiting(ready: Channel<i64>, hold: Channel<i64>) {
     defer match recover() {
         Some(info) => println("recovered:" + info.message),
         None => println("none")
     }
     defer panic("cancel-cleanup");
-    await sleep(10000);
+    ready.send(1);
+    hold.recv();
 }
-async fn main() {
-    let task = spawn waiting();
-    await sleep(1);
+fn main() {
+    let ready = Channel<i64>::new();
+    let hold = Channel<i64>::new();
+    let task = spawn waiting(ready, hold);
+    ready.recv();
     task.cancel();
-    await sleep(1);
+    task.join_result();
     task.cancel();
-    await sleep(1);
+    task.join_result();
     println(task.is_cancelled());
 }
 "#,
@@ -1074,19 +1075,35 @@ async fn main() {
 }
 
 #[test]
-fn panic_recover_49_defer_rejects_scheduler_driving_channel_operation() {
-    assert_compile_error_contains(
+fn panic_recover_49_channel_wait_is_allowed_on_return_and_rejected_during_unwind() {
+    let (out, ok) = compile_and_run(
+        r#"
+fn send(channel: Channel<i64>) { channel.send(42); }
+fn main() {
+    let channel = Channel<i64>::new();
+    let task = spawn send(channel);
+    defer { println(channel.recv()); task.join(); }
+}
+"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "42\n");
+    let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
 fn main() {
     let channel = Channel<i64>::new();
     defer { println(channel.recv()); }
+    panic("start unwind");
 }
 "#,
-        &[
-            "E0905",
-            "scheduler-driving operations are not allowed inside a `defer`",
-            "Channel.recv",
-        ],
+        &[],
+        std::time::Duration::from_secs(20),
+    );
+    assert!(!timed_out, "unwind attempted to wait: {out}");
+    assert!(!ok, "unwind wait must be rejected: {out}");
+    assert!(
+        out.contains("suspension attempted from panic-unwinding defer"),
+        "{out}"
     );
 }
 
@@ -1094,9 +1111,9 @@ fn main() {
 fn panic_recover_50_unhandled_async_panic_reports_payload_and_chain() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-async fn deep() { await sleep(0); panic("async-unhandled"); }
-async fn middle() { await deep(); }
-async fn main() { await middle(); }
+fn deep() { sleep(0); panic("async-unhandled"); }
+fn middle() { deep(); }
+fn main() { middle(); }
 "#,
     );
     assert!(!ok, "{out}");
@@ -1109,16 +1126,19 @@ async fn main() { await middle(); }
 fn panic_recover_51_unhandled_cancellation_cleanup_panic_runs_older_defer() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-async fn waiting() {
+fn waiting(ready: Channel<i64>, gate: Channel<i64>) {
     defer println("older-cleanup");
     defer panic("cancel-unhandled");
-    await sleep(10000);
+    ready.send(1);
+    gate.recv();
 }
-async fn main() {
-    let task = spawn waiting();
-    await sleep(1);
+fn main() {
+    let ready = Channel<i64>::new();
+    let gate = Channel<i64>::new();
+    let task = spawn waiting(ready, gate);
+    ready.recv();
     task.cancel();
-    await sleep(10);
+    task.join_result();
 }
 "#,
     );
@@ -1131,8 +1151,8 @@ async fn main() {
 fn panic_recover_52_async_recovered_panic_info_is_gc_safe() {
     let (out, ok) = compile_and_run_with_env(
         r#"
-async fn main() {
-    await sleep(0);
+fn main() {
+    sleep(0);
     if true {
         defer match recover() {
             Some(info) => {
@@ -1158,12 +1178,12 @@ async fn main() {
 fn panic_recover_53_outermost_void_async_recovery_completes_task() {
     let (out, ok) = compile_and_run(
         r#"
-async fn work() {
+fn work() {
     defer match recover() { Some(info) => println(info.message), None => {} }
-    await sleep(0);
+    sleep(0);
     panic("outer-async");
 }
-async fn main() { await work(); println("completed"); }
+fn main() { work(); println("completed"); }
 "#,
     );
     assert!(ok, "{out}");
@@ -1176,20 +1196,20 @@ fn panic_recover_54_consumed_async_defer_is_not_rerun_by_later_cancel() {
     // guarantee either event on a busy worker pool.
     let (out, ok) = compile_and_run(
         r#"
-async fn work(ready: Channel<i64>) {
+fn work(ready: Channel<i64>) {
     if true {
         defer match recover() { Some(_) => println("once"), None => println("wrong") }
         panic("handled");
     }
     ready.send(1);
-    await sleep(10000);
+    sleep(10000);
 }
-async fn main() {
+fn main() {
     let ready = Channel<i64>::new();
     let task = spawn work(ready);
     ready.recv();
     task.cancel();
-    let _ = await task.result();
+    let _ = task.join_result();
     println(task.is_cancelled());
 }
 "#,

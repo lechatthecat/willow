@@ -22,14 +22,14 @@ fn sync_faults() {
     }
 }
 
-async fn main() {
+fn main() {
     sync_faults();
     if true {
         defer match recover() {
             Some(_) => println("async recovered"),
             None => println("ERROR: async panic missing"),
         }
-        await sleep(1);
+        sleep(1);
         panic("fault after suspension");
         println("ERROR: async panic returned");
     }

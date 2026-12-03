@@ -38,17 +38,17 @@ use super::*;
 fn close_aware_01_async_drain_until_closed() {
     let (out, ok) = compile_and_run(
         r#"
-async fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: Channel<i64>) -> i64 {
     let mut i = 1;
     while i <= 3 {
-        await yield();
+        yield();
         ch.send(i * 10);
         i = i + 1;
     }
     ch.close();
     return 0;
 }
-async fn drain(ch: Channel<i64>) -> i64 {
+fn drain(ch: Channel<i64>) -> i64 {
     let mut total = 0;
     while true {
         match ch.recv_opt() {
@@ -58,11 +58,11 @@ async fn drain(ch: Channel<i64>) -> i64 {
     }
     return total;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let p = spawn producer(ch);
-    println(await drain(ch));
-    await p;
+    println(drain(ch));
+    p.join();
 }
 "#,
     );
@@ -186,7 +186,7 @@ class Job {
     pub id: i64;
     pub init(self, id: i64) { self.id = id; }
 }
-async fn main() {
+fn main() {
     let ch = Channel<Job>::new();
     ch.send(new Job(7));
     ch.send(new Job(9));
@@ -235,17 +235,17 @@ fn main() {
 fn close_aware_09_string_payload_under_gc_stress() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-async fn producer(ch: Channel<String>) -> i64 {
+fn producer(ch: Channel<String>) -> i64 {
     let mut i = 0;
     while i < 4 {
-        await yield();
+        yield();
         ch.send("item" + i.to_string());
         i = i + 1;
     }
     ch.close();
     return 0;
 }
-async fn main() {
+fn main() {
     let ch = Channel<String>::new();
     let p = spawn producer(ch);
     while true {
@@ -254,7 +254,7 @@ async fn main() {
             None => { break; }
         }
     }
-    await p;
+    p.join();
 }
 "#,
     );
@@ -266,18 +266,18 @@ async fn main() {
 fn close_aware_10_parked_receiver_woken_by_close() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn consumer(ch: Channel<i64>, ready: Channel<i64>) -> bool {
+fn consumer(ch: Channel<i64>, ready: Channel<i64>) -> bool {
     ready.send(test_current_task());
     return ch.recv_opt().is_none();
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let c = spawn consumer(ch, ready);
     let id = ready.recv();
-    while !test_task_parked(id) { await yield(); }
+    while !test_task_parked(id) { yield(); }
     ch.close();
-    println(await c);
+    println(c.join());
 }
 "#,
         &[("WILLOW_WORKERS", "5")],
@@ -290,7 +290,7 @@ async fn main() {
 fn close_aware_11_every_parked_receiver_woken_by_close() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn consumer(ch: Channel<i64>, ready: Channel<i64>, consumed: AtomicI64) -> i64 {
+fn consumer(ch: Channel<i64>, ready: Channel<i64>, consumed: AtomicI64) -> i64 {
     ready.send(test_current_task());
     let mut n = 0;
     while true {
@@ -301,7 +301,7 @@ async fn consumer(ch: Channel<i64>, ready: Channel<i64>, consumed: AtomicI64) ->
     }
     return n;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let consumed = AtomicI64::new(0);
@@ -311,14 +311,14 @@ async fn main() {
     let first = ready.recv();
     let second = ready.recv();
     let third = ready.recv();
-    while !test_task_parked(first) || !test_task_parked(second) || !test_task_parked(third) { await yield(); }
+    while !test_task_parked(first) || !test_task_parked(second) || !test_task_parked(third) { yield(); }
     ch.send(1);
     ch.send(1);
     ch.send(1);
-    while consumed.load() < 3 { await yield(); }
-    while !test_task_parked(first) || !test_task_parked(second) || !test_task_parked(third) { await yield(); }
+    while consumed.load() < 3 { yield(); }
+    while !test_task_parked(first) || !test_task_parked(second) || !test_task_parked(third) { yield(); }
     ch.close();
-    println(await a + await b + await c);
+    println(a.join() + b.join() + c.join());
 }
 "#,
         &[("WILLOW_WORKERS", "5")],
@@ -331,7 +331,7 @@ async fn main() {
 fn close_aware_12_bounded_channel_drain() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn producer(ch: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn producer(ch: Channel<i64>, ready: Channel<i64>) -> i64 {
     ready.send(test_current_task());
     let mut i = 1;
     while i <= 5 {
@@ -341,13 +341,13 @@ async fn producer(ch: Channel<i64>, ready: Channel<i64>) -> i64 {
     ch.close();
     return 0;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::with_capacity(1);
     let ready = Channel<i64>::new();
     ch.send(0);
     let p = spawn producer(ch, ready);
     let id = ready.recv();
-    while !test_task_parked(id) { await yield(); }
+    while !test_task_parked(id) { yield(); }
     ch.recv();
     let mut total = 0;
     while true {
@@ -356,7 +356,7 @@ async fn main() {
             None => { break; }
         }
     }
-    await p;
+    p.join();
     println(total);
 }
 "#,
@@ -373,16 +373,16 @@ fn close_aware_13_recv_opt_as_call_argument() {
 fn or_zero(v: Option<i64>, bias: i64) -> i64 {
     return match v { Some(x) => x + bias, None => bias };
 }
-async fn feed(ch: Channel<i64>, rounds: Channel<i64>) -> i64 {
+fn feed(ch: Channel<i64>, rounds: Channel<i64>) -> i64 {
     let first = rounds.recv();
-    while !test_task_parked(first) { await yield(); }
+    while !test_task_parked(first) { yield(); }
     ch.send(40);
     let second = rounds.recv();
-    while !test_task_parked(second) { await yield(); }
+    while !test_task_parked(second) { yield(); }
     ch.close();
     return 0;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let rounds = Channel<i64>::new();
     let id = test_current_task();
@@ -392,7 +392,7 @@ async fn main() {
     println(or_zero(ch.recv_opt(), bias));
     rounds.send(id);
     println(or_zero(ch.recv_opt(), bias));
-    await f;
+    f.join();
 }
 "#,
         &[("WILLOW_WORKERS", "5")],
@@ -405,7 +405,7 @@ async fn main() {
 fn close_aware_14_select_binds_none_on_closed_channel() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.close();
     select {
@@ -423,7 +423,7 @@ async fn main() {
 fn close_aware_15_select_binds_some_on_ready_channel() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<String>::new();
     ch.send("hello");
     ch.close();
@@ -448,7 +448,7 @@ async fn main() {
 fn close_aware_16_open_empty_channel_uses_default() {
     let (out, ok) = compile_and_run(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     select {
         let v = ch.recv_opt() => { println(v.is_some()); }
@@ -465,12 +465,12 @@ async fn main() {
 fn close_aware_17_select_waits_for_close() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn closer(ch: Channel<i64>, selecting: i64) -> i64 {
-    while !test_task_parked(selecting) { await yield(); }
+fn closer(ch: Channel<i64>, selecting: i64) -> i64 {
+    while !test_task_parked(selecting) { yield(); }
     ch.close();
     return 0;
 }
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     let c = spawn closer(ch, test_current_task());
     let mut seen = 0;
@@ -488,7 +488,7 @@ async fn main() {
             break;
         }
     }
-    await c;
+    c.join();
     println(seen);
     println("closed");
 }
@@ -503,7 +503,7 @@ async fn main() {
 fn close_aware_18_discarded_select_form_runs_on_close() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.close();
     select {
@@ -548,7 +548,7 @@ fn main() {
 fn close_aware_20_plain_select_recv_still_raises_on_closed() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-async fn main() {
+fn main() {
     let ch = Channel<i64>::new();
     ch.close();
     select {
@@ -618,7 +618,7 @@ fn main() {
 fn close_aware_26_recv_opt_in_lock_body_is_rejected() {
     assert_compile_error_contains(
         r#"
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let ch = Channel<i64>::new();
     lock m as value {

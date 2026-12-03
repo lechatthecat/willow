@@ -1,6 +1,6 @@
 import worker;
 
-async fn main() {
+fn main() {
     let m = Mutex::new(6);
     let ch: Channel<i64> = Channel::new();
     ch.send(42);

@@ -1,14 +1,14 @@
 // Await a future directly, or retain an eagerly started task for later.
 // Bare `sleep(1);` or `work();` statements produce warning W0802.
-async fn work() -> i64 {
-    await sleep(1);
+fn work() -> i64 {
+    sleep(1);
     return 42;
 }
 
-async fn main() {
-    await sleep(1);
+fn main() {
+    sleep(1);
     let task = spawn work();
-    println(await task);
+    println(task.join());
     // Explicitly acknowledge an intentionally unused task handle.
     let _ = spawn work();
 }

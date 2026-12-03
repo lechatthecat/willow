@@ -12,13 +12,20 @@ use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
 
 use super::{Intrinsic, TypeChecker};
+use crate::compiler_db::effects::{ConditionalOwnership, LoanRetention, TaskMethodCall};
+use crate::semantic::ids::FunctionId;
 
 #[derive(Default)]
 struct Graph {
     parents: Vec<usize>,
+    scope_identity: Vec<ScopeIdentity>,
+    /// Scope nodes carry identity only: TaskScope itself is Sync. This is an
+    /// expression property, not a component flag, so containers keep ownership.
+    scope_value: Vec<bool>,
     ranks: Vec<u8>,
     borrowed: Vec<bool>,
     escaped: Vec<bool>,
+    unconditional_escaped: Vec<bool>,
     origins: Vec<usize>,
     loan_unsupported: Vec<bool>,
     loan_payload: Vec<bool>,
@@ -29,11 +36,11 @@ struct Graph {
     names: HashMap<String, Vec<usize>>,
     scopes: Vec<Vec<String>>,
     uses: Vec<(usize, usize, Span)>,
-    /// Arguments passed to a direct await: the callee holds them until the
-    /// call returns, so a transfer in the same call is a conflict.
-    direct_uses: Vec<(usize, usize, Span)>,
     transfers: Vec<(usize, usize, usize, Span)>,
-    escapes: Vec<(usize, usize, Span)>,
+    /// `(value, tick, span, callee)`: `callee` is the statically known
+    /// function the value was passed to, which retains it only if that
+    /// function retains its arguments.
+    escapes: Vec<(usize, usize, Span, Option<FunctionId>)>,
     declarations: HashMap<usize, usize>,
     stores: Vec<(usize, usize, Span)>,
     ticks: usize,
@@ -42,6 +49,24 @@ struct Graph {
     loop_id: usize,
     loop_stack: Vec<usize>,
     lock_ends: HashMap<usize, usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ScopeIdentity {
+    #[default]
+    Unknown,
+    Local(usize),
+    Ambiguous,
+}
+
+struct LoanScope {
+    value: usize,
+    parent: Option<usize>,
+    region: Option<usize>,
+    start: usize,
+    close: usize,
+    finishes: Vec<usize>,
+    members: Vec<(usize, usize, Option<usize>)>,
 }
 
 /// Per-body state shared by the iterative ownership walk and final reduction.
@@ -57,11 +82,13 @@ struct OwnershipState {
     conditional: usize,
     loans: Vec<Loan>,
     loan_exprs: HashMap<Span, ExprId>,
-    task_methods: HashMap<(String, String), (bool, bool)>,
-    /// `(task, tick, region)` for each `await` of a tracked task.
+    /// Whether a method is open, per receiver class and name.
+    task_methods: HashMap<(String, String), bool>,
+    /// `(task, tick, region)` for each join of a tracked task.
     waits: Vec<(usize, usize, Option<usize>)>,
+    task_scopes: Vec<LoanScope>,
     /// Open blocks as `(region id, conditional depth at entry)`. Code runs
-    /// straight through a block unless it leaves it entirely, so an `await`
+    /// straight through a block unless it leaves it entirely, so a join
     /// unconditional in the same block instance ends a loan started there.
     regions: Vec<(usize, usize)>,
     loan_errors: Vec<(Span, &'static str)>,
@@ -72,9 +99,21 @@ struct OwnershipState {
     /// This body is a `@sending fn`: each returned value must be fresh.
     sending_return: bool,
     sending_returns: Vec<(usize, Span)>,
+    // Conditional ownership facts share a target set per alias component.
+    // Diagnostics are replayed only after transitive retention is solved.
+    conditional_roots: HashMap<usize, Vec<FunctionId>>,
+    conditional_sites: HashMap<(Span, &'static str), EscapeCondition>,
+    pending_escapes: Vec<ConditionalOwnership>,
+    pending_index: HashMap<EscapeCondition, usize>,
 }
 
-/// A task loan: `value` is unavailable from `start` until `task` is awaited.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EscapeCondition {
+    Component(usize),
+    Call(FunctionId),
+}
+
+/// A task loan: `value` is unavailable from `start` until `task` is joined.
 struct Loan {
     value: usize,
     task: usize,
@@ -86,6 +125,33 @@ struct Loan {
 }
 
 impl OwnershipState {
+    fn local_scope(&mut self, expr: &Expr) -> Option<usize> {
+        let value = *self.graph.values.get(&expr.id())?;
+        let root = self.graph.root(value);
+        match self.graph.scope_identity[root] {
+            ScopeIdentity::Local(scope)
+                if !self.graph.borrowed[root] && !self.graph.escaped[root] =>
+            {
+                Some(scope)
+            }
+            _ => None,
+        }
+    }
+
+    fn create_scope(&mut self, value: usize, parent: Option<usize>) {
+        let scope = self.task_scopes.len();
+        self.graph.scope_identity[value] = ScopeIdentity::Local(scope);
+        self.task_scopes.push(LoanScope {
+            value,
+            parent,
+            region: self.region(),
+            start: self.graph.ticks,
+            close: usize::MAX,
+            finishes: Vec::new(),
+            members: Vec::new(),
+        });
+    }
+
     /// The block in which the current position executes unconditionally.
     fn region(&self) -> Option<usize> {
         self.regions
@@ -100,8 +166,11 @@ impl Graph {
         let id = self.parents.len();
         self.parents.push(id);
         self.ranks.push(0);
+        self.scope_identity.push(ScopeIdentity::Unknown);
+        self.scope_value.push(false);
         self.borrowed.push(borrowed);
         self.escaped.push(false);
+        self.unconditional_escaped.push(false);
         self.origins.push(self.loop_id);
         self.loan_unsupported.push(false);
         self.loan_payload.push(false);
@@ -133,8 +202,14 @@ impl Graph {
         }
         self.parents[b] = a;
         self.ranks[a] += u8::from(self.ranks[a] == self.ranks[b]);
+        self.scope_identity[a] = match (self.scope_identity[a], self.scope_identity[b]) {
+            (ScopeIdentity::Unknown, other) | (other, ScopeIdentity::Unknown) => other,
+            (ScopeIdentity::Local(a), ScopeIdentity::Local(b)) if a == b => ScopeIdentity::Local(a),
+            _ => ScopeIdentity::Ambiguous,
+        };
         self.borrowed[a] |= self.borrowed[b];
         self.escaped[a] |= self.escaped[b];
+        self.unconditional_escaped[a] |= self.unconditional_escaped[b];
         self.loan_unsupported[a] |= self.loan_unsupported[b];
         self.loan_payload[a] |= self.loan_payload[b];
         self.loan_borrowed[a] |= self.loan_borrowed[b];
@@ -165,41 +240,44 @@ impl Graph {
 
     fn alias(&mut self, result: Option<usize>, value: &Expr) {
         if let (Some(a), Some(b)) = (result, self.values.get(&value.id()).copied()) {
+            if self.scope_value[a] != self.scope_value[b] {
+                if self.scope_value[b] {
+                    self.escape(value);
+                }
+                return;
+            }
             self.join(a, b);
         }
     }
 
     fn use_value(&mut self, value: &Expr) {
-        if let Some(id) = self.values.get(&value.id()).copied() {
+        if let Some(id) = self.values.get(&value.id()).copied()
+            && !self.scope_value[id]
+        {
             self.uses.push((id, self.ticks, value.span()));
         }
     }
 
-    /// A direct-await argument: the callee runs in this task and its body may
-    /// not retain a loan payload, so passing one is a plain use. Any other
-    /// value may be retained and escapes. Returns whether it was a use.
-    fn lend_to_direct_await(&mut self, value: &Expr) -> bool {
-        let Some(id) = self.values.get(&value.id()).copied() else {
-            return true;
-        };
-        if !self.loan_payload[id] {
-            return false;
-        }
-        self.uses.push((id, self.ticks, value.span()));
-        self.direct_uses.push((id, self.ticks, value.span()));
-        true
+    fn escape(&mut self, value: &Expr) {
+        self.escape_via(value, None);
     }
 
-    fn escape(&mut self, value: &Expr) {
+    /// An escape into a call: `callee` is its statically known target.
+    fn escape_via(&mut self, value: &Expr, callee: Option<FunctionId>) {
         if let Some(id) = self.values.get(&value.id()).copied() {
             let root = self.root(id);
             self.escaped[root] = true;
-            self.escapes.push((id, self.ticks, value.span()));
+            self.unconditional_escaped[root] |= callee.is_none();
+            self.escapes.push((id, self.ticks, value.span(), callee));
         }
     }
 
     fn transfer(&mut self, value: &Expr) {
         if let Some(id) = self.values.get(&value.id()).copied() {
+            if self.scope_value[id] {
+                self.escape(value);
+                return;
+            }
             self.transfers
                 .push((id, self.ticks, self.loop_id, value.span()));
         }
@@ -226,7 +304,6 @@ pub(super) fn isolated_body(body: &Block) -> bool {
             | Expr::StaticField(_)
             | Expr::New(_)
             | Expr::Lambda(_)
-            | Expr::Await(_)
             | Expr::Select(_)
             // `?` can invoke Into::into on its implicit return path.
             | Expr::TryPropagate(..),
@@ -257,7 +334,6 @@ impl TypeChecker {
         };
         method.isolated_body
             && !method.is_open
-            && !method.is_async
             && self.is_sync_cached(&method.return_type, cache)
             && method
                 .params
@@ -402,7 +478,7 @@ impl TypeChecker {
                             // component's own freshness after the walk.
                             Some(id) if state.sending_return => {
                                 let tick = state.graph.ticks;
-                                state.graph.escapes.push((id, tick, value.span()));
+                                state.graph.escapes.push((id, tick, value.span(), None));
                                 state.sending_returns.push((id, value.span()));
                             }
                             _ => state.graph.escape(value),
@@ -420,6 +496,9 @@ impl TypeChecker {
     /// alias. Lock-protected roots are reported once, as lock escapes.
     fn report_sending_returns(&mut self, state: &mut OwnershipState) {
         for (id, span) in std::mem::take(&mut state.sending_returns) {
+            if state.graph.scope_value[id] {
+                continue;
+            }
             let root = state.graph.root(id);
             let reason = if state.graph.locks[root].is_some() {
                 // Reported as a protected-value escape.
@@ -431,7 +510,12 @@ impl TypeChecker {
             } else {
                 continue;
             };
-            self.push(
+            if !state.graph.borrowed[root] && !state.graph.unconditional_escaped[root] {
+                state
+                    .conditional_sites
+                    .insert((span, reason), EscapeCondition::Component(root));
+            }
+            self.push_ownership_diagnostic(state, span, reason,
                 Diagnostic::new(Severity::Error, ErrorCode::E2408, reason)
                     .with_label(Label::primary(span, "the caller cannot own this value exclusively"))
                     .with_note("parameters, fields, globals and results of calls to functions without `@sending` are borrowed")
@@ -447,6 +531,21 @@ impl TypeChecker {
         let mut diagnostics = Vec::new();
         let mut lock_escapes = LockEscapes::default();
         let mut moved = HashMap::new();
+        let mut seen_targets = HashSet::new();
+        for index in 0..state.graph.escapes.len() {
+            let (id, _, _, callee) = state.graph.escapes[index];
+            let root = state.graph.root(id);
+            if !state.graph.unconditional_escaped[root]
+                && let Some(callee) = callee
+                && seen_targets.insert((root, callee))
+            {
+                state
+                    .conditional_roots
+                    .entry(root)
+                    .or_default()
+                    .push(callee);
+            }
+        }
         for index in 0..state.graph.transfers.len() {
             let (id, tick, _, span) = state.graph.transfers[index];
             let root = state.graph.root(id);
@@ -460,17 +559,15 @@ impl TypeChecker {
                 .entry((root, loan.start))
                 .or_insert(loan.span);
         }
+        let mut retention = LoanRetention::default();
         for (id, tick, loop_id, span) in std::mem::take(&mut state.graph.transfers) {
             let root = state.graph.root(id);
-            if self.local.current_async_context && state.graph.loan_borrowed[root] {
-                state.loan_errors.push((
-                    span,
-                    "borrowed non-Sync argument cannot transfer out of its async call",
-                ));
+            if state.graph.loan_borrowed[root] {
+                retention.retain_at(span);
             }
             let reason = if state.graph.borrowed[root] {
                 Some("cannot transfer a borrowed non-Sync value")
-            } else if state.graph.escaped[root] {
+            } else if state.graph.unconditional_escaped[root] {
                 Some("cannot transfer a non-Sync value whose alias may have escaped")
             } else if state.graph.origins[root] != loop_id {
                 Some("cannot transfer an outer non-Sync value in a repeated loop")
@@ -479,6 +576,12 @@ impl TypeChecker {
                     .witnesses
                     .insert(span, state.boundary_spans[&(root, *tick)]);
                 Some("non-Sync value is transferred more than once")
+            } else if state.graph.escaped[root] {
+                let reason = "cannot transfer a non-Sync value whose alias may have escaped";
+                state
+                    .conditional_sites
+                    .insert((span, reason), EscapeCondition::Component(root));
+                Some(reason)
             } else {
                 None
             };
@@ -487,7 +590,6 @@ impl TypeChecker {
             }
             moved.entry(root).or_insert(tick);
         }
-        same_call_direct_borrows(state, &moved, &mut diagnostics);
         let intervals = loan_intervals(state, &moved);
         let mut positions = HashMap::<usize, usize>::new();
         for (id, tick, span) in std::mem::take(&mut state.graph.uses) {
@@ -508,14 +610,17 @@ impl TypeChecker {
                     state.loan_errors.push((
                         span,
                         if *elsewhere {
-                            "non-Sync value stays lent: its task is not awaited unconditionally in the block that lent it"
+                            "non-Sync value stays lent: its task is not joined unconditionally in the block that lent it"
                         } else {
-                            "non-Sync value is unavailable until its task has been awaited"
+                            "non-Sync value is unavailable until its task has been joined"
                         },
                     ));
                 }
             }
-            if let Some(moved) = moved.get(&root).filter(|moved| tick > **moved) {
+            if let Some(moved) = moved.get(&root).filter(|moved| {
+                tick > **moved
+                    || (tick == **moved && span != state.boundary_spans[&(root, **moved)])
+            }) {
                 state
                     .witnesses
                     .entry(span)
@@ -526,10 +631,17 @@ impl TypeChecker {
                         "cannot access or lend a non-Sync value after permanent transfer",
                     ));
                 }
-                diagnostics.push((span, "use of a non-Sync value after ownership transfer"));
+                diagnostics.push((
+                    span,
+                    if tick == *moved {
+                        "cannot transfer a non-Sync value that the same call also borrows"
+                    } else {
+                        "use of a non-Sync value after ownership transfer"
+                    },
+                ));
             }
-            if let Some((start, end_key)) = state.graph.locks[root]
-                && (tick < start || tick > state.graph.lock_ends[&end_key])
+            if let Some((_, end_key)) = state.graph.locks[root]
+                && tick > state.graph.lock_ends[&end_key]
             {
                 lock_escapes.add(
                     root,
@@ -540,6 +652,9 @@ impl TypeChecker {
             }
         }
         for (id, declared, span) in std::mem::take(&mut state.graph.stores) {
+            if state.graph.scope_value[id] {
+                continue;
+            }
             let root = state.graph.root(id);
             if state.graph.locks[root].is_some_and(|(start, _)| declared < start) {
                 lock_escapes.add(
@@ -551,47 +666,31 @@ impl TypeChecker {
             }
         }
         self.report_sending_returns(state);
-        for (id, tick, span) in std::mem::take(&mut state.graph.escapes) {
+        for (id, tick, span, callee) in std::mem::take(&mut state.graph.escapes) {
+            if state.graph.scope_value[id] {
+                continue;
+            }
             let root = state.graph.root(id);
-            if self.local.current_async_context && state.graph.loan_borrowed[root] {
-                state
-                    .loan_errors
-                    .push((span, "borrowed non-Sync argument may escape its async call"));
+            if state.graph.loan_borrowed[root] {
+                match callee {
+                    Some(callee) => retention.via(callee, span),
+                    None => retention.retain_at(span),
+                }
             }
             if let Some((start, end_key)) = state.graph.locks[root] {
                 // An escape inside the lock lets the value out; one after it
                 // uses a value that already left.
                 let inside = start <= tick && tick <= state.graph.lock_ends[&end_key];
-                lock_escapes.add(
-                    root,
-                    span,
-                    inside,
-                    "protected non-Sync value may escape through this operation",
-                );
+                let reason = "protected non-Sync value may escape through this operation";
+                if let Some(callee) = callee {
+                    state
+                        .conditional_sites
+                        .insert((span, reason), EscapeCondition::Call(callee));
+                }
+                lock_escapes.add(root, span, inside, reason);
             }
         }
-        // One primary diagnostic per lent value or use: the first reason wins.
-        let mut lent = HashSet::new();
-        for (span, reason) in std::mem::take(&mut state.loan_errors) {
-            if !lent.insert(span) {
-                continue;
-            }
-            if let Some(ty @ Type::Named(_)) = state
-                .loan_exprs
-                .get(&span)
-                .and_then(|id| self.expr_types.get(id))
-            {
-                let diagnostic = self
-                    .task_loan_failure(ty, span, reason)
-                    .with_help(loan_help(reason));
-                self.push(with_boundary_witness(diagnostic, &state.witnesses));
-                continue;
-            }
-            self.push(with_boundary_witness(Diagnostic::new(Severity::Error, ErrorCode::E2402, reason)
-                .with_label(Label::primary(span, "exclusive task access cannot be established"))
-                .with_note("this value is not `Sync`; sharing it with a spawned task requires proof of exclusive access")
-                .with_help(loan_help(reason)), &state.witnesses));
-        }
+        self.report_loan_errors(state);
         #[cfg(test)]
         {
             COUNTS.with(|counts| {
@@ -610,6 +709,65 @@ impl TypeChecker {
                 ));
             });
         }
+        self.report_transfer_errors(state, diagnostics, lock_escapes);
+        retention.pending_escapes = std::mem::take(&mut state.pending_escapes);
+        if let Some(callable) = self.local.current_effect_callable
+            && (retention.span.is_some()
+                || !retention.via.is_empty()
+                || !retention.pending_escapes.is_empty())
+        {
+            retention.dedup();
+            self.loan_retention.insert(callable, retention);
+        }
+    }
+
+    fn report_loan_errors(&mut self, state: &mut OwnershipState) {
+        // One primary diagnostic per lent value or use: the first reason wins.
+        let mut lent = HashSet::new();
+        let loan_errors = std::mem::take(&mut state.loan_errors);
+        // A conditional escape cannot hide a definite overlapping loan or
+        // transfer at the same source argument. Two linear scans preserve the
+        // first primary within each category without sorting or copying targets.
+        let deferred = |entry: &(Span, &'static str)| state.conditional_sites.contains_key(entry);
+        let ordered: Vec<_> = loan_errors
+            .iter()
+            .copied()
+            .filter(|entry| !deferred(entry))
+            .chain(loan_errors.iter().copied().filter(deferred))
+            .collect();
+        for (span, reason) in ordered {
+            if !lent.insert(span) {
+                continue;
+            }
+            if let Some(ty @ Type::Named(_)) = state
+                .loan_exprs
+                .get(&span)
+                .and_then(|id| self.expr_types.get(id))
+            {
+                let diagnostic = self
+                    .task_loan_failure(ty, span, reason)
+                    .with_help(loan_help(reason));
+                self.push_ownership_diagnostic(
+                    state,
+                    span,
+                    reason,
+                    with_boundary_witness(diagnostic, &state.witnesses),
+                );
+                continue;
+            }
+            self.push_ownership_diagnostic(state, span, reason, with_boundary_witness(Diagnostic::new(Severity::Error, ErrorCode::E2402, reason)
+                .with_label(Label::primary(span, "exclusive task access cannot be established"))
+                .with_note("this value is not `Sync`; sharing it with a spawned task requires proof of exclusive access")
+                .with_help(loan_help(reason)), &state.witnesses));
+        }
+    }
+
+    fn report_transfer_errors(
+        &mut self,
+        state: &mut OwnershipState,
+        diagnostics: Vec<(Span, &'static str)>,
+        lock_escapes: LockEscapes,
+    ) {
         let mut reported = HashSet::new();
         let mut emitted: Vec<_> = diagnostics
             .into_iter()
@@ -639,8 +797,47 @@ impl TypeChecker {
                 diagnostic = diagnostic
                     .with_note(format!("{dependent} later {uses} not reported separately"));
             }
-            self.push(with_boundary_witness(diagnostic, &state.witnesses));
+            self.push_ownership_diagnostic(
+                state,
+                span,
+                reason,
+                with_boundary_witness(diagnostic, &state.witnesses),
+            );
         }
+    }
+
+    fn push_ownership_diagnostic(
+        &mut self,
+        state: &mut OwnershipState,
+        span: Span,
+        reason: &'static str,
+        diagnostic: Diagnostic,
+    ) {
+        let Some(condition) = state
+            .conditional_sites
+            .get(&(span, reason))
+            .copied()
+            .filter(|_| self.local.current_effect_callable.is_some())
+        else {
+            self.push(diagnostic);
+            return;
+        };
+        let index = *state.pending_index.entry(condition).or_insert_with(|| {
+            let callees = match condition {
+                EscapeCondition::Component(root) => state
+                    .conditional_roots
+                    .remove(&root)
+                    .expect("conditional component has retaining candidates"),
+                EscapeCondition::Call(callee) => vec![callee],
+            };
+            let index = state.pending_escapes.len();
+            state.pending_escapes.push(ConditionalOwnership {
+                callees,
+                diagnostics: Vec::new(),
+            });
+            index
+        });
+        state.pending_escapes[index].diagnostics.push(diagnostic);
     }
 
     fn transfer_static_call(
@@ -654,6 +851,16 @@ impl TypeChecker {
         // a user helper returning Result may retain its inputs.
         let owner = self.resolve_static_call_class_quiet(&call.class);
         let builtin = owner.as_deref().and_then(B::from_name);
+        if builtin == Some(B::TaskScope)
+            && call.method == "new"
+            && call.args.is_empty()
+            && call.spawn.is_none()
+        {
+            if let Some(result) = result {
+                state.create_scope(result, None);
+            }
+            return;
+        }
         let transfers = call.method == "new"
             && matches!(
                 builtin,
@@ -676,23 +883,19 @@ impl TypeChecker {
             || (call.method == "new" && matches!(builtin, Some(B::Array | B::Map)));
         // A checked `@sending` result never aliases the call's arguments.
         let sending = self.local.sending_results.contains(&call.id);
+        let callee = self.known_callee(state, expr);
         for arg in &call.args {
             if self.local.sending_args.contains(&arg.expr.id()) {
                 continue;
             }
-            if self.local.direct_await_args.contains(&arg.expr.id())
-                && state.graph.lend_to_direct_await(&arg.expr)
-            {
-                continue;
-            }
             if sending {
-                state.graph.escape(&arg.expr);
+                state.graph.escape_via(&arg.expr, callee);
             } else if transfers {
                 state.graph.transfer(&arg.expr);
             } else {
                 state.graph.alias(result, &arg.expr);
                 if !aggregate {
-                    state.graph.escape(&arg.expr);
+                    state.graph.escape_via(&arg.expr, callee);
                 }
             }
         }
@@ -709,23 +912,90 @@ impl TypeChecker {
     fn transfer_method_call(
         &mut self,
         state: &mut OwnershipState,
+        expr: &Expr,
         call: &MethodCallExpr,
         result: Option<usize>,
-        direct_method: bool,
     ) {
         state.graph.use_value(&call.object);
+        let id = self.builtin_calls.candidate(&call.id).copied();
+        if matches!(
+            id,
+            Some(
+                Intrinsic::ScopeAdd
+                    | Intrinsic::ScopeChild
+                    | Intrinsic::ScopeFinish
+                    | Intrinsic::ScopeCancel
+                    | Intrinsic::ScopeIsCancelled
+            )
+        ) && call.spawn.is_none()
+            && let Some(scope) = state.local_scope(&call.object)
+        {
+            match id {
+                Some(Intrinsic::ScopeAdd) => {
+                    if let Some(arg) = call.args.first() {
+                        state.graph.alias(result, &arg.expr);
+                        if let Some(task) = state.graph.values.get(&arg.expr.id()).copied() {
+                            let region = state.region();
+                            state.task_scopes[scope].members.push((
+                                task,
+                                state.graph.ticks,
+                                region,
+                            ));
+                        }
+                    }
+                }
+                Some(Intrinsic::ScopeChild) => {
+                    if let Some(result) = result {
+                        state.create_scope(result, Some(scope));
+                    }
+                }
+                Some(Intrinsic::ScopeFinish) => {
+                    state.task_scopes[scope].close =
+                        state.task_scopes[scope].close.min(state.graph.ticks);
+                    if let Some(result) = result {
+                        state.task_scopes[scope].finishes.push(result);
+                    }
+                }
+                // Cancellation is a request, not completion evidence.
+                Some(Intrinsic::ScopeCancel | Intrinsic::ScopeIsCancelled) => {}
+                _ => unreachable!(),
+            }
+            return;
+        }
+        if call.spawn.is_none()
+            && matches!(id, Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult))
+        {
+            // Joining waits for the task: it ends the task's loans. The
+            // result is the task's own, not an alias of the handle.
+            if let Some(task) = state.graph.values.get(&call.object.id()).copied() {
+                let region = state.region().filter(|_| state.deferred == 0);
+                state.waits.push((task, state.graph.ticks, region));
+            }
+            if let Some(id) = result {
+                let root = state.graph.root(id);
+                state.graph.borrowed[root] = true;
+            }
+            return;
+        }
         let builtin = self
             .expr_types
             .get(&call.object.id())
             .and_then(builtin_types::resolve)
             .map(|b| b.id);
-        let id = self.builtin_calls.candidate(&call.id).copied();
-        let cell = builtin.is_some_and(|b| matches!(b, B::BlockingCell | B::BlockingRwCell));
         let send = matches!(
             id,
             Some(Intrinsic::ChannelSend | Intrinsic::CellSet | Intrinsic::RwCellWrite)
         );
-        if cell && result.is_some() {
+        // A spawned read's outer Task is not the protected payload. Inspect
+        // the cell element itself, and never classify a write as extraction.
+        if matches!(id, Some(Intrinsic::CellGet | Intrinsic::RwCellRead))
+            && self
+                .expr_types
+                .get(&call.object.id())
+                .and_then(builtin_types::resolve)
+                .and_then(|cell| cell.args.first())
+                .is_some_and(|item| !self.is_sync_cached(item, &mut state.sync))
+        {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
@@ -779,29 +1049,19 @@ impl TypeChecker {
             }
         }
         let local_builtin = matches!(builtin, Some(B::Array | B::Map)) || option_action.is_some();
-        // The receiver of a directly awaited, statically known async method
-        // is `self` in a body checked not to retain it: a plain use (already
-        // recorded above), like a loan that ends at once.
-        let direct_receiver = direct_method
-            && state
-                .graph
-                .values
-                .get(&call.object.id())
-                .is_some_and(|id| state.graph.loan_payload[*id]);
-        if !send && !receive && !direct_receiver {
+        let callee = self.known_callee(state, expr);
+        if !send && !receive {
             state.graph.alias(result, &call.object);
             if !local_builtin && !self.isolated_method(call, &mut state.sync) {
-                state.graph.escape(&call.object);
+                state.graph.escape_via(&call.object, callee);
             }
         }
         for arg in &call.args {
             if send {
                 state.graph.transfer(&arg.expr);
-            } else if !(self.local.direct_await_args.contains(&arg.expr.id())
-                && state.graph.lend_to_direct_await(&arg.expr))
-            {
+            } else {
                 state.graph.alias(result, &arg.expr);
-                state.graph.escape(&arg.expr);
+                state.graph.escape_via(&arg.expr, callee);
                 // Collection insertion retains its argument even when
                 // the return type is scalar or Void.
                 let receiver = state.graph.values.get(&call.object.id()).copied();
@@ -815,6 +1075,29 @@ impl TypeChecker {
             let root = state.graph.root(id);
             state.graph.borrowed[root] = true;
         }
+    }
+
+    /// The single statically known target of a call, or `None` when it is
+    /// dynamic: a callable value, an open method or an unresolved call.
+    fn known_callee(&self, state: &mut OwnershipState, expr: &Expr) -> Option<FunctionId> {
+        let [callee] = self.local.call_targets.get(&expr.id())?.as_slice() else {
+            return None;
+        };
+        if let Expr::MethodCall(call) = expr
+            && let Some(Type::Named(class)) = self.expr_types.get(&call.object.id())
+        {
+            let open = *state
+                .task_methods
+                .entry((class.clone(), call.method.as_str().to_owned()))
+                .or_insert_with(|| {
+                    self.lookup_method_in_hierarchy(class, &call.method)
+                        .is_none_or(|(_, method)| method.is_open)
+                });
+            if open {
+                return None;
+            }
+        }
+        Some(*callee)
     }
 
     fn enter_transfer_expr(&mut self, state: &mut OwnershipState, expr: &Expr) -> bool {
@@ -853,7 +1136,8 @@ impl TypeChecker {
             }
         }
         if let Some(ty) = self.expr_types.get(&expr.id())
-            && !self.is_sync_cached(ty, &mut state.sync)
+            && (!self.is_sync_cached(ty, &mut state.sync)
+                || builtin_types::resolve(ty).is_some_and(|resolved| resolved.id == B::TaskScope))
         {
             let borrowed = match expr {
                 Expr::StaticField(_) => true,
@@ -863,10 +1147,11 @@ impl TypeChecker {
                     !self.enum_variant_resolutions.contains_key(&call.id)
                         && !self.local.sending_results.contains(&call.id)
                 }
-                Expr::Await(wait) => !self.local.sending_results.contains(&wait.expr.id()),
                 _ => false,
             };
             let id = state.graph.node(borrowed);
+            state.graph.scope_value[id] =
+                builtin_types::resolve(ty).is_some_and(|resolved| resolved.id == B::TaskScope);
             state.graph.loan_payload[id] = self.task_loan_type(ty, &mut state.sync);
             state.graph.loan_unsupported[id] = !state.graph.loan_payload[id];
             state.graph.values.insert(expr.id(), id);
@@ -874,19 +1159,33 @@ impl TypeChecker {
         if let Expr::Lambda(lambda) = expr {
             // Captures retain aliases even if the closure is never invoked.
             let result = state.graph.values.get(&expr.id()).copied();
-            for capture in self.lambda_captures.get(&lambda.id).into_iter().flatten() {
-                let id = state.graph.lookup(&capture.name);
+            let stored = self.lambda_captures.get(&lambda.id);
+            let projected = stored
+                .is_none()
+                .then(|| self.local.ownership_captures.get(&lambda.id))
+                .flatten();
+            let captures = stored
+                .into_iter()
+                .flatten()
+                .map(|capture| (&capture.name, &capture.ty))
+                .chain(projected.into_iter().flatten().map(|(name, ty)| (name, ty)));
+            for (name, ty) in captures {
+                let id = state.graph.lookup(name);
                 let root = state.graph.root(id);
-                let payload = self.task_loan_type(&capture.ty, &mut state.sync);
+                let payload = self.task_loan_type(ty, &mut state.sync);
                 state.graph.loan_payload[root] |= payload;
                 state.graph.loan_borrowed[root] |= state.graph.external[id] && payload;
-                if let Some(result) = result {
+                let scope =
+                    builtin_types::resolve(ty).is_some_and(|resolved| resolved.id == B::TaskScope);
+                state.graph.scope_value[id] |= scope;
+                if !scope && let Some(result) = result {
                     state.graph.join(result, id);
                 }
                 let root = state.graph.root(id);
                 state.graph.escaped[root] = true;
+                state.graph.unconditional_escaped[root] = true;
                 let tick = state.graph.ticks;
-                state.graph.escapes.push((id, tick, lambda.span));
+                state.graph.escapes.push((id, tick, lambda.span, None));
             }
             return true;
         }
@@ -899,9 +1198,14 @@ impl TypeChecker {
             Expr::Call(call) => Some(&call.args),
             Expr::MethodCall(call) => Some(&call.args),
             Expr::StaticCall(call) => Some(&call.args),
+            Expr::New(call) => Some(&call.args),
             _ => None,
         };
         for arg in args.into_iter().flatten() {
+            // Operands stay in use until invocation, after every argument has
+            // finished evaluating. A later argument cannot transfer an earlier
+            // borrowed operand away before the callee receives it.
+            state.graph.use_value(&arg.expr);
             if self.local.sending_args.contains(&arg.expr.id()) {
                 state.graph.transfer(&arg.expr);
             }
@@ -912,34 +1216,34 @@ impl TypeChecker {
             .filter(|arg| self.local.task_loan_args.contains(&arg.expr.id()))
             .map(|arg| &arg.expr)
             .collect();
-        let mut direct_method = false;
-        if let Expr::MethodCall(call) = expr {
-            let (is_async, is_open) = match self.expr_types.get(&call.object.id()) {
-                Some(Type::Named(class)) => *state
-                    .task_methods
-                    .entry((class.clone(), call.method.as_str().to_owned()))
-                    .or_insert_with(|| {
-                        self.lookup_method_in_hierarchy(class, &call.method)
-                            .map_or((false, true), |(_, method)| {
-                                (method.is_async, method.is_open)
-                            })
-                    }),
-                _ => (false, true),
-            };
-            if is_async && state.graph.values.contains_key(&call.object.id()) {
-                loan_values.push(&call.object);
-            }
-            direct_method = is_async && !is_open && !self.local.spawned_calls.contains(&call.id);
-            if !loan_values.is_empty() && (!is_async || is_open) {
-                state.loan_errors.push((
-                    call.span,
-                    "non-Sync task loans require a statically known async method",
-                ));
-            }
+        if let Expr::MethodCall(call) = expr
+            && self.local.task_loan_args.contains(&call.object.id())
+            && state.graph.values.contains_key(&call.object.id())
+        {
+            loan_values.push(&call.object);
         }
         if !loan_values.is_empty() {
+            // Only a spawned call lends: the callee must be statically known
+            // so its argument retention can be checked once the unit's
+            // bodies are all summarized.
+            let callee = self.known_callee(state, expr);
+            if callee.is_none() {
+                state.loan_errors.push((
+                    expr.span(),
+                    "non-Sync task loans require a statically known callee",
+                ));
+            }
             for value in loan_values {
                 state.loan_exprs.insert(value.span(), value.id());
+                if let (Some(callee), Some(ty)) = (callee, self.expr_types.get(&value.id())) {
+                    let site = TaskMethodCall {
+                        callee,
+                        span: value.span(),
+                        diagnostic_index: self.errors.len(),
+                        loan: Some(ty.clone()),
+                    };
+                    self.task_method_calls.push(site);
+                }
                 if let (Some(value_id), Some(task)) =
                     (state.graph.values.get(&value.id()).copied(), result)
                 {
@@ -970,19 +1274,15 @@ impl TypeChecker {
             return;
         }
         match expr {
-            Expr::Await(wait) => {
-                if let Some(task) = state.graph.values.get(&wait.expr.id()).copied() {
-                    let region = state.region().filter(|_| state.deferred == 0);
-                    state.waits.push((task, state.graph.ticks, region));
-                }
-            }
             Expr::Var(name, span, _) => {
                 if let Some(result) = result {
                     let binding = state.graph.lookup(name);
                     state.graph.loan_borrowed[result] |=
                         state.graph.external[binding] && state.graph.loan_payload[result];
                     state.graph.join(result, binding);
-                    state.graph.uses.push((result, state.graph.ticks, *span));
+                    if !state.graph.scope_value[result] {
+                        state.graph.uses.push((result, state.graph.ticks, *span));
+                    }
                     if state.deferred > 0 {
                         state.graph.escape(expr);
                     }
@@ -1047,21 +1347,35 @@ impl TypeChecker {
                 }
             }
             Expr::StaticCall(call) => self.transfer_static_call(state, expr, call, result),
-            Expr::MethodCall(call) => self.transfer_method_call(state, call, result, direct_method),
+            Expr::MethodCall(call) => self.transfer_method_call(state, expr, call, result),
+            Expr::Call(call)
+                if call.spawn.is_none()
+                    && self.builtin_calls.candidate(&call.id) == Some(&Intrinsic::TaskJoin) =>
+            {
+                // All arguments were evaluated in the parent before this wait.
+                // A spawned join must instead retain its operands and cannot
+                // discharge the parent's loans. Join results do not alias handles.
+                let region = state.region().filter(|_| state.deferred == 0);
+                for arg in &call.args {
+                    if let Some(task) = state.graph.values.get(&arg.expr.id()).copied() {
+                        state.waits.push((task, state.graph.ticks, region));
+                    }
+                }
+                if let Some(id) = result {
+                    let root = state.graph.root(id);
+                    state.graph.borrowed[root] = true;
+                }
+            }
             Expr::Call(call) => {
                 let variant = self.enum_variant_resolutions.contains_key(&call.id);
                 let sending = self.local.sending_results.contains(&call.id);
+                let callee = self.known_callee(state, expr);
                 for arg in &call.args {
                     if self.local.sending_args.contains(&arg.expr.id()) {
                         continue;
                     }
-                    if self.local.direct_await_args.contains(&arg.expr.id())
-                        && state.graph.lend_to_direct_await(&arg.expr)
-                    {
-                        continue;
-                    }
                     if !variant {
-                        state.graph.escape(&arg.expr);
+                        state.graph.escape_via(&arg.expr, callee);
                     }
                     if !sending {
                         state.graph.alias(result, &arg.expr);
@@ -1089,25 +1403,7 @@ impl TypeChecker {
     }
 }
 
-/// Reject a direct await that borrows a value and transfers the same value in
-/// one call: the callee would see the payload both lent and moved.
-fn same_call_direct_borrows(
-    state: &mut OwnershipState,
-    moved: &HashMap<usize, usize>,
-    diagnostics: &mut Vec<(Span, &'static str)>,
-) {
-    for (id, tick, span) in std::mem::take(&mut state.graph.direct_uses) {
-        let root = state.graph.root(id);
-        if moved.get(&root) == Some(&tick) {
-            diagnostics.push((
-                span,
-                "cannot transfer a non-Sync value that the same direct await also borrows",
-            ));
-        }
-    }
-}
-
-/// Orders each lent value's loan intervals `(start, end, awaited_elsewhere)`
+/// Orders each lent value's loan intervals `(start, end, joined_elsewhere)`
 /// and records loan-start errors. Aliases are resolved once per loan and wait.
 fn loan_intervals(
     state: &mut OwnershipState,
@@ -1125,7 +1421,7 @@ fn loan_intervals(
         }
     }
     // A wait ends a loan only when both run unconditionally in the same
-    // block instance; any other path may skip the `await`.
+    // block instance; any other path may skip the join.
     let mut completed = HashMap::new();
     let mut awaited = HashSet::new();
     for (task, tick, region) in std::mem::take(&mut state.waits) {
@@ -1138,6 +1434,7 @@ fn loan_intervals(
             completed.entry((task, region)).or_insert(tick);
         }
     }
+    complete_scope_loans(state, &mut completed);
     let mut intervals: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
     for loan in std::mem::take(&mut state.loans) {
         let (start, span) = (loan.start, loan.span);
@@ -1158,20 +1455,26 @@ fn loan_intervals(
             Some("cannot lend a protected non-Sync value to a task")
         } else if state.graph.borrowed[value] {
             Some("cannot lend a borrowed non-Sync value to a task")
-        } else if state.graph.escaped[value] {
+        } else if state.graph.unconditional_escaped[value] {
             Some("cannot lend a non-Sync value whose alias may have escaped")
         } else if state.graph.loan_unsupported[value] {
             Some("cannot lend this non-Sync type to a task")
         } else if state.graph.origins[value] != loan.loop_id {
             // Each iteration would lend the same value again.
             Some("cannot lend a non-Sync value created outside this loop iteration")
+        } else if state.graph.escaped[value] {
+            let reason = "cannot lend a non-Sync value whose alias may have escaped";
+            state
+                .conditional_sites
+                .insert((span, reason), EscapeCondition::Component(value));
+            Some(reason)
         } else {
             None
         };
         if let Some(reason) = reason {
             state.loan_errors.push((span, reason));
         }
-        // The task is awaited, but on a path that may not follow the loan.
+        // The task is joined, but on a path that may not follow the loan.
         let elsewhere = end == usize::MAX && awaited.contains(&task);
         let ranges = intervals.entry(value).or_default();
         // Multiple aliases captured by this one task share a single loan.
@@ -1190,6 +1493,63 @@ fn loan_intervals(
         ranges.push((start, end, elsewhere));
     }
     intervals
+}
+
+/// Fold scope completion into the existing task completion index. Parent scopes
+/// precede children, so each scope, finish handle and registration is visited
+/// once. A local same-block proof is required; ambiguous/escaped scope identities
+/// and registrations after the earliest close do not discharge any loan.
+fn complete_scope_loans(
+    state: &mut OwnershipState,
+    completed: &mut HashMap<(usize, usize), usize>,
+) {
+    let mut resolved: Vec<(bool, usize, Option<usize>)> =
+        Vec::with_capacity(state.task_scopes.len());
+    for (index, scope) in state.task_scopes.iter().enumerate() {
+        let root = state.graph.root(scope.value);
+        let valid = matches!(state.graph.scope_identity[root], ScopeIdentity::Local(id) if id == index)
+            && !state.graph.borrowed[root]
+            && !state.graph.escaped[root]
+            && scope.parent.is_none_or(|parent| resolved[parent].0);
+        let mut close = scope.close;
+        let mut joined = None;
+        if valid && let Some(region) = scope.region {
+            for &finish in &scope.finishes {
+                let finish = state.graph.root(finish);
+                if let Some(&tick) = completed.get(&(finish, region)) {
+                    joined = Some(joined.map_or(tick, |old: usize| old.min(tick)));
+                }
+            }
+            if let Some(parent) = scope.parent {
+                let (parent_valid, parent_close, parent_joined) = resolved[parent];
+                close = close.min(parent_close);
+                if parent_valid
+                    && scope.start < parent_close
+                    && state.task_scopes[parent].region == scope.region
+                    && let Some(tick) = parent_joined
+                {
+                    joined = Some(joined.map_or(tick, |old| old.min(tick)));
+                }
+            }
+            if let Some(joined) = joined {
+                for &(task, registered, member_region) in &scope.members {
+                    let task = state.graph.root(task);
+                    if registered < close
+                        && registered < joined
+                        && member_region == scope.region
+                        && !state.graph.borrowed[task]
+                        && !state.graph.escaped[task]
+                    {
+                        completed
+                            .entry((task, region))
+                            .and_modify(|tick| *tick = (*tick).min(joined))
+                            .or_insert(joined);
+                    }
+                }
+            }
+        }
+        resolved.push((valid, close, joined));
+    }
 }
 
 fn with_boundary_witness(
@@ -1216,13 +1576,13 @@ fn loan_help(reason: &str) -> &'static str {
     } else if reason.contains("loop iteration") {
         "create the value inside the loop body so each iteration lends its own value, or share it through Mutex"
     } else if reason.contains("stays lent") {
-        "write the `await` in the same block as the call that lent the value, outside any branch, or stop using the value after the call"
+        "write the join in the same block as the call that lent the value, outside any branch, or stop using the value after the call"
     } else if reason.contains("defer") {
         "start the task outside `defer`"
     } else if reason.contains("protected") {
         "keep protected references inside the lock, or copy Sync data out of it"
     } else {
-        "await the task before using the value or its aliases again; use FrozenArray/FrozenMap for snapshots or Mutex<Array<T>>/Mutex<Map<K, V>> for shared mutation"
+        "join the task before using the value or its aliases again; use FrozenArray/FrozenMap for snapshots or Mutex<Array<T>>/Mutex<Map<K, V>> for shared mutation"
     }
 }
 
@@ -1288,7 +1648,7 @@ mod tests {
 
     fn check(body: &str, extra: &str) -> Vec<Diagnostic> {
         let source = format!(
-            "import std::collections::Array; class Box {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }} {extra} async fn main() {{ {body} }}"
+            "import std::collections::Array; class Box {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }} {extra} fn main() {{ {body} }}"
         );
         let (program, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
         assert!(errors.is_empty(), "{source}: {errors:?}");
@@ -1304,42 +1664,42 @@ mod tests {
 
     #[test]
     fn task_loans_accept_owned_and_reject_alias_hazards() {
-        let extra = "async fn take(a: Array<i64>) { a[0] = 7; await sleep(0); } async fn pair(a: Array<i64>, b: Array<i64>) { a[0] = b[0]; } fn opaque(a: Array<i64>) {} class Holder { pub a: Array<i64>; }";
+        let extra = "fn take(a: Array<i64>) { a[0] = 7; sleep(0); } fn pair(a: Array<i64>, b: Array<i64>) { a[0] = b[0]; } fn opaque(a: Array<i64>) { let retained = || a[0]; } class Holder { pub a: Array<i64>; }";
         for (name, body, bad) in [
             (
                 "immediate",
-                "let a = [1]; await spawn take(a); println(a[0]);",
+                "let a = [1]; (spawn take(a)).join(); println(a[0]);",
                 false,
             ),
-            ("temporary", "await spawn take([1]);", false),
+            ("temporary", "(spawn take([1])).join();", false),
             (
                 "multiple arguments",
-                "let a = [1]; let b = [2]; await pair(a, b); println(a[0]); println(b[0]);",
+                "let a = [1]; let b = [2]; pair(a, b); println(a[0]); println(b[0]);",
                 false,
             ),
             (
                 "same task aliases",
-                "let a = [1]; await pair(a, a); println(a[0]);",
+                "let a = [1]; pair(a, a); println(a[0]);",
                 false,
             ),
             (
                 "parallel",
-                "let a = [1]; let b = [2]; let t = spawn take(a); let u = spawn take(b); await t; println(a[0]); await u; println(b[0]);",
+                "let a = [1]; let b = [2]; let t = spawn take(a); let u = spawn take(b); t.join(); println(a[0]); u.join(); println(b[0]);",
                 false,
             ),
             (
                 "alias restored",
-                "let a = [1]; let b = a; let t = spawn take(a); await t; println(b[0]);",
+                "let a = [1]; let b = a; let t = spawn take(a); t.join(); println(b[0]);",
                 false,
             ),
             (
                 "task alias",
-                "let a = [1]; let t = spawn take(a); let u = t; await u; println(a[0]);",
+                "let a = [1]; let t = spawn take(a); let u = t; u.join(); println(a[0]);",
                 false,
             ),
             (
                 "repeat",
-                "let a = [1]; await spawn take(a); await spawn take(a); println(a[0]);",
+                "let a = [1]; (spawn take(a)).join(); (spawn take(a)).join(); println(a[0]);",
                 false,
             ),
             (
@@ -1349,87 +1709,87 @@ mod tests {
             ),
             (
                 "early read",
-                "let a = [1]; let t = spawn take(a); println(a[0]); await t;",
+                "let a = [1]; let t = spawn take(a); println(a[0]); t.join();",
                 true,
             ),
             (
                 "early write",
-                "let a = [1]; let t = spawn take(a); a[0] = 2; await t;",
+                "let a = [1]; let t = spawn take(a); a[0] = 2; t.join();",
                 true,
             ),
             (
                 "early alias",
-                "let a = [1]; let b = a; let t = spawn take(a); println(b[0]); await t;",
+                "let a = [1]; let b = a; let t = spawn take(a); println(b[0]); t.join();",
                 true,
             ),
             (
                 "second task",
-                "let a = [1]; let t = spawn take(a); let u = spawn take(a); await t; await u;",
+                "let a = [1]; let t = spawn take(a); let u = spawn take(a); t.join(); u.join();",
                 true,
             ),
             (
-                "wrong await",
-                "let a = [1]; let b = [2]; let t = spawn take(a); let u = spawn take(b); await u; println(a[0]); await t;",
+                "wrong join",
+                "let a = [1]; let b = [2]; let t = spawn take(a); let u = spawn take(b); u.join(); println(a[0]); t.join();",
                 true,
             ),
             (
                 "escaped before",
-                "let a = [1]; opaque(a); await spawn take(a);",
+                "let a = [1]; opaque(a); (spawn take(a)).join();",
                 true,
             ),
             (
                 "opaque during",
-                "let a = [1]; let t = spawn take(a); opaque(a); await t;",
+                "let a = [1]; let t = spawn take(a); opaque(a); t.join();",
                 true,
             ),
             (
                 "mutex before",
-                "let a = [1]; let m = Mutex::new(a); await spawn take(a);",
+                "let a = [1]; let m = Mutex::new(a); (spawn take(a)).join();",
                 true,
             ),
             (
                 "mutex during",
-                "let a = [1]; let t = spawn take(a); let m = Mutex::new(a); await t;",
+                "let a = [1]; let t = spawn take(a); let m = Mutex::new(a); t.join();",
                 true,
             ),
             (
                 "field",
-                "let h = new Holder([1]); await spawn take(h.a);",
+                "let h = new Holder([1]); (spawn take(h.a)).join();",
                 false,
             ),
             (
                 "contained alias",
-                "let a = [1]; let h = new Holder(a); await spawn take(a);",
+                "let a = [1]; let h = new Holder(a); (spawn take(a)).join();",
                 false,
             ),
             (
-                "conditional await",
-                "let a = [1]; let t = spawn take(a); if true { await t; } println(a[0]);",
+                "conditional join",
+                "let a = [1]; let t = spawn take(a); if true { t.join(); } println(a[0]);",
                 true,
             ),
             (
                 "conditional loan",
-                "let a = [1]; if true { await spawn take(a); }",
+                "let a = [1]; if true { (spawn take(a)).join(); }",
                 false,
             ),
             (
                 "loop loan",
-                "let a = [1]; while false { await spawn take(a); }",
+                "let a = [1]; while false { (spawn take(a)).join(); }",
                 true,
             ),
             (
                 "deferred alias",
-                "let a = [1]; defer { println(a[0]); } let t = spawn take(a); await t;",
+                "let a = [1]; defer { println(a[0]); } let t = spawn take(a); t.join();",
                 true,
             ),
             (
                 "captured alias",
-                "let a = [1]; let f: fn() -> i64 = || a[0]; await spawn take(a);",
+                "let a = [1]; let f: fn() -> i64 = || a[0]; (spawn take(a)).join();",
                 true,
             ),
             (
                 "task reassigned",
-                "let a = [1]; let mut t = spawn take(a); t = spawn take([2]); await t; println(a[0]);",
+                "let a = [1]; let mut t = spawn take(a); t = spawn take([2]); t.join(); println(a[0]);",
                 true,
             ),
         ] {
@@ -1449,7 +1809,7 @@ mod tests {
     #[test]
     fn task_loans_borrowed_arguments_cannot_escape() {
         for body in [
-            "let t = spawn take(a); await t;",
+            "let t = spawn take(a); t.join();",
             "let m = Mutex::new(a);",
             "let c: Channel<Array<i64>> = Channel::new(); c.send(a);",
             "let c = BlockingCell::new(a);",
@@ -1459,13 +1819,14 @@ mod tests {
             "return a;",
         ] {
             let extra = format!(
-                "class Holder {{ pub a: Array<i64>; }} fn opaque(a: Array<i64>) {{}} async fn take(a: Array<i64>) {{}} async fn leak(a: Array<i64>) -> Array<i64> {{ {body} return [1]; }}"
+                "class Holder {{ pub a: Array<i64>; }} fn opaque(a: Array<i64>) {{ let retained = || a[0]; }} fn take(a: Array<i64>) {{}} fn leak(a: Array<i64>) -> Array<i64> {{ {body} return [1]; }}"
             );
-            let errors = check("", &extra);
+            let errors = check("let task = spawn leak([1]); task.join();", &extra);
             assert!(
                 errors
                     .iter()
-                    .any(|e| matches!(e.code, ErrorCode::E2402 | ErrorCode::E2408)),
+                    .any(|e| matches!(e.code, ErrorCode::E2402 | ErrorCode::E2408)
+                        && !e.message.starts_with("the result of a spawned task")),
                 "{body}: {errors:?}"
             );
         }
@@ -1473,12 +1834,11 @@ mod tests {
 
     #[test]
     fn task_loans_later_argument_permanent_transfer() {
-        let extra =
-            "async fn take(a: Array<i64>, m: Mutex<Array<i64>>) {} async fn one(a: Array<i64>) {}";
+        let extra = "fn take(a: Array<i64>, m: Mutex<Array<i64>>) {} fn one(a: Array<i64>) {}";
         for body in [
-            "let a = [1]; let t = spawn take(a, Mutex::new(a)); await t;",
-            "let a = [1]; let alias = a; await spawn take(alias, Mutex::new(a));",
-            "let a = [1]; let alias = a; await spawn take(a, Mutex::new(alias));",
+            "let a = [1]; let t = spawn take(a, Mutex::new(a)); t.join();",
+            "let a = [1]; let alias = a; (spawn take(alias, Mutex::new(a))).join();",
+            "let a = [1]; let alias = a; (spawn take(a, Mutex::new(alias))).join();",
         ] {
             let errors = check(body, extra);
             assert!(
@@ -1487,11 +1847,11 @@ mod tests {
                 "{body}: {errors:?}"
             );
         }
-        // A direct await runs `take` in the current task: no task loan, but
+        // An ordinary call runs `take` in the current task: no task loan, but
         // the permanent transfer into the mutex still rejects the alias.
         for body in [
-            "let a = [1]; let alias = a; await take(alias, Mutex::new(a));",
-            "let a = [1]; let alias = a; await take(a, Mutex::new(alias));",
+            "let a = [1]; let alias = a; take(alias, Mutex::new(a));",
+            "let a = [1]; let alias = a; take(a, Mutex::new(alias));",
         ] {
             let errors = check(body, extra);
             assert!(
@@ -1502,10 +1862,10 @@ mod tests {
             );
         }
         for body in [
-            "let a = [1]; let b = [2]; await spawn take(a, Mutex::new(b)); println(a[0]);",
-            "let a = [1]; await spawn one(a); let m = Mutex::new(a);",
-            "let a = [1]; let b = [2]; await take(a, Mutex::new(b)); println(a[0]);",
-            "let a = [1]; await one(a); let m = Mutex::new(a);",
+            "let a = [1]; let b = [2]; (spawn take(a, Mutex::new(b))).join(); println(a[0]);",
+            "let a = [1]; (spawn one(a)).join(); let m = Mutex::new(a);",
+            "let a = [1]; let b = [2]; take(a, Mutex::new(b)); println(a[0]);",
+            "let a = [1]; one(a); let m = Mutex::new(a);",
         ] {
             let errors = check(body, extra);
             assert!(errors.is_empty(), "{body}: {errors:?}");
@@ -1513,31 +1873,31 @@ mod tests {
     }
 
     #[test]
-    fn direct_await_arguments_are_uses_not_loans_or_escapes() {
-        // `await one(x)` runs `one` in the current task, and an async body may
-        // not retain a payload parameter, so the argument is free again once
-        // the await returns. Borrowed and escaped values need no loan proof.
-        let extra = "class Bin { pub a: Array<i64>; pub async fn bump(self) { self.a[0] = 2; } } async fn one(a: Array<i64>) {} async fn fwd(a: Array<i64>) { await one(a); await one(a); } fn sone(a: Array<i64>) {} fn plain() -> Array<i64> { return [1]; }";
+    fn ordinary_nonretaining_calls_are_uses_not_loans_or_escapes() {
+        // `one(x)` runs in the current task and its body retains nothing.
+        // The value is free again when the call returns. Borrowed and escaped
+        // values need no cross-task loan proof for an ordinary call.
+        let extra = "class Bin { pub a: Array<i64>; pub fn bump(self) { self.a[0] = 2; } } fn one(a: Array<i64>) {} fn fwd(a: Array<i64>) { one(a); one(a); } fn sone(a: Array<i64>) { let retained = || a[0]; } fn plain() -> Array<i64> { return [1]; }";
         for body in [
-            "let a = [1]; await one(a); println(a[0]); await one(a);",
-            "let a = [1]; await one(a); let m = Mutex::new(a);",
-            "let a = [1]; await one(a); let t = spawn one(a); await t;",
-            "let a = [1]; for i in 0..2 { await one(a); }",
-            "let d = plain(); await one(d);",
-            "let a = [1]; let h: Array<Array<i64>> = []; h.push(a); await one(a);",
-            "let a = [1]; let alias = a; await one(a); println(alias[0]);",
-            "let b = new Bin([1]); await b.bump(); let t = spawn b.bump(); await t;",
-            "await fwd([1]);",
+            "let a = [1]; one(a); println(a[0]); one(a);",
+            "let a = [1]; one(a); let m = Mutex::new(a);",
+            "let a = [1]; one(a); let t = spawn one(a); t.join();",
+            "let a = [1]; for i in 0..2 { one(a); }",
+            "let d = plain(); one(d);",
+            "let a = [1]; let h: Array<Array<i64>> = []; h.push(a); one(a);",
+            "let a = [1]; let alias = a; one(a); println(alias[0]);",
+            "let b = new Bin([1]); b.bump(); let t = spawn b.bump(); t.join();",
+            "fwd([1]);",
         ] {
             let errors = check(body, extra);
             assert!(errors.is_empty(), "{body}: {errors:?}");
         }
-        // Spawn checks and plain-call escapes are unchanged.
+        // Spawn checks and genuinely retaining calls still reject unsafe aliases.
         for body in [
-            "let a = [1]; sone(a); let t = spawn one(a); await t;",
-            "let d = plain(); let t = spawn one(d); await t;",
-            "let a = [1]; let t = spawn one(a); await one(a); await t;",
-            "let a = [1]; for i in 0..2 { let t = spawn one(a); await t; }",
+            "let a = [1]; sone(a); let t = spawn one(a); t.join();",
+            "let d = plain(); let t = spawn one(d); t.join();",
+            "let a = [1]; let t = spawn one(a); one(a); t.join();",
+            "let a = [1]; for i in 0..2 { let t = spawn one(a); t.join(); }",
         ] {
             let errors = check(body, extra);
             assert!(
@@ -1548,64 +1908,146 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_call_escape_proofs_are_order_independent_and_transitive() {
+        for retain in [false, true] {
+            let leaf = if retain {
+                "fn leaf(a: Array<i64>) { let saved = || a[0]; }"
+            } else {
+                "fn leaf(a: Array<i64>) { println(a.len()); }"
+            };
+            for reversed in [false, true] {
+                let relay = "fn relay(a: Array<i64>) { leaf(a); }";
+                let extra = if reversed {
+                    format!("{relay} {leaf}")
+                } else {
+                    format!("{leaf} {relay}")
+                };
+                for boundary in [
+                    "let m = Mutex::new(a);",
+                    "let task = spawn take(a); task.join();",
+                ] {
+                    let body = format!("let a = [1]; relay(a); {boundary}");
+                    let errors = check(
+                        &body,
+                        &format!("{extra} fn take(a: Array<i64>) {{ println(a[0]); }}"),
+                    );
+                    assert_eq!(
+                        !errors.is_empty(),
+                        retain,
+                        "retain={retain}, reverse={reversed}, {boundary}: {errors:?}"
+                    );
+                    assert!(
+                        errors
+                            .iter()
+                            .all(|error| matches!(error.code, ErrorCode::E2402 | ErrorCode::E2408)),
+                        "{errors:?}"
+                    );
+                }
+            }
+        }
+        // A function value without a resolved target must remain conservative.
+        let errors = check(
+            "let a = [1]; relay(a, keep); let task = spawn take(a); task.join();",
+            "fn keep(a: Array<i64>) { let saved = || a[0]; } fn relay(a: Array<i64>, f: fn(Array<i64>) -> void) { f(a); } fn take(a: Array<i64>) {}",
+        );
+        assert!(
+            errors.iter().any(|error| error.code == ErrorCode::E2402),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn ordinary_call_escape_components_scale_linearly() {
+        let mut measured = Vec::new();
+        for size in [16usize, 64, 256] {
+            let mut body = String::from("let a = [1];");
+            for i in 0..size {
+                body.push_str(&format!("one(a); let t{i} = spawn one(a); t{i}.join();"));
+            }
+            body.push_str("let m = Mutex::new(a);");
+            TOTAL_COUNTS.with(|counts| counts.set((0, 0, 0)));
+            let errors = check(&body, "fn one(a: Array<i64>) { println(a[0]); }");
+            assert!(errors.is_empty(), "{errors:?}");
+            let counts = TOTAL_COUNTS.with(|counts| counts.get());
+            eprintln!(
+                "conditional ownership n={size}: events={} nodes={} root_steps={}",
+                counts.0, counts.1, counts.2
+            );
+            measured.push((size, counts));
+        }
+        // Compare marginal work per added element: a union-find root omits one
+        // parent traversal, so total-count ratios alone can reject linear work
+        // with a negative constant term.
+        let [(n0, c0), (n1, c1), (n2, c2)] = measured.as_slice() else {
+            unreachable!();
+        };
+        for (v0, v1, v2) in [(c0.0, c1.0, c2.0), (c0.1, c1.1, c2.1), (c0.2, c1.2, c2.2)] {
+            assert!(
+                (v2 - v1) * (n1 - n0) <= (v1 - v0) * (n2 - n1),
+                "conditional ownership is superlinear: {measured:?}"
+            );
+        }
+    }
+
+    #[test]
     fn task_loans_owned_classes_and_field_aliases() {
-        let extra = "class Buffer { pub a: Array<i64>; pub async fn change(self) { self.a[0] = 2; await sleep(0); } } class Outer { pub b: Buffer; } async fn change(b: Buffer) { b.a[0] = 2; await sleep(0); } async fn array(a: Array<i64>) { a[0] = 3; } fn opaque(b: Buffer) {}";
+        let extra = "class Buffer { pub a: Array<i64>; pub fn change(self) { self.a[0] = 2; sleep(0); } } class Outer { pub b: Buffer; } fn change(b: Buffer) { b.a[0] = 2; sleep(0); } fn array(a: Array<i64>) { a[0] = 3; } fn opaque(b: Buffer) { let retained = || b.a[0]; }";
         for (body, bad) in [
             (
-                "let b = new Buffer([1]); await spawn change(b); println(b.a[0]);",
+                "let b = new Buffer([1]); (spawn change(b)).join(); println(b.a[0]);",
                 false,
             ),
-            ("await spawn change(new Buffer([1]));", false),
+            ("(spawn change(new Buffer([1]))).join();", false),
             (
-                "let b = new Buffer([1]); let a = b.a; await spawn change(b); println(a[0]);",
-                false,
-            ),
-            (
-                "let b = new Buffer([1]); await spawn array(b.a); println(b.a[0]);",
+                "let b = new Buffer([1]); let a = b.a; (spawn change(b)).join(); println(a[0]);",
                 false,
             ),
             (
-                "let b = new Buffer([1]); await spawn b.change(); println(b.a[0]);",
+                "let b = new Buffer([1]); (spawn array(b.a)).join(); println(b.a[0]);",
                 false,
             ),
             (
-                "let b = new Buffer([1]); let c = new Buffer([2]); let t = spawn b.change(); let u = spawn change(c); await t; println(b.a[0]); await u; println(c.a[0]);",
+                "let b = new Buffer([1]); (spawn b.change()).join(); println(b.a[0]);",
                 false,
             ),
             (
-                "let o = new Outer(new Buffer([1])); await spawn array(o.b.a); println(o.b.a[0]);",
+                "let b = new Buffer([1]); let c = new Buffer([2]); let t = spawn b.change(); let u = spawn change(c); t.join(); println(b.a[0]); u.join(); println(c.a[0]);",
                 false,
             ),
             (
-                "let b = new Buffer([1]); let a = b.a; let t = spawn change(b); println(a[0]); await t;",
+                "let o = new Outer(new Buffer([1])); (spawn array(o.b.a)).join(); println(o.b.a[0]);",
+                false,
+            ),
+            (
+                "let b = new Buffer([1]); let a = b.a; let t = spawn change(b); println(a[0]); t.join();",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let t = spawn array(b.a); println(b.a[0]); await t;",
+                "let b = new Buffer([1]); let t = spawn array(b.a); println(b.a[0]); t.join();",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let t = spawn b.change(); println(b.a[0]); await t;",
+                "let b = new Buffer([1]); let t = spawn b.change(); println(b.a[0]); t.join();",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let c = b; let t = spawn change(b); let u = spawn change(c); await t; await u;",
+                "let b = new Buffer([1]); let c = b; let t = spawn change(b); let u = spawn change(c); t.join(); u.join();",
                 true,
             ),
             (
-                "let a = [1]; let b = new Buffer(a); let c = new Buffer(a); let t = spawn change(b); let u = spawn change(c); await t; await u;",
+                "let a = [1]; let b = new Buffer(a); let c = new Buffer(a); let t = spawn change(b); let u = spawn change(c); t.join(); u.join();",
                 true,
             ),
             (
-                "let b = new Buffer([1]); opaque(b); await spawn change(b);",
+                "let b = new Buffer([1]); opaque(b); (spawn change(b)).join();",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let m = Mutex::new(b); await spawn change(b);",
+                "let b = new Buffer([1]); let m = Mutex::new(b); (spawn change(b)).join();",
                 true,
             ),
             (
-                "let b = new Buffer([1]); let t = spawn change(b); let m = Mutex::new(b.a); await t;",
+                "let b = new Buffer([1]); let t = spawn change(b); let m = Mutex::new(b.a); t.join();",
                 true,
             ),
         ] {
@@ -1619,9 +2061,9 @@ mod tests {
             }
         }
         for body in [
-            "await spawn change(b);",
-            "await spawn b.change();",
-            "await spawn array(b.a);",
+            "(spawn change(b)).join();",
+            "(spawn b.change()).join();",
+            "(spawn array(b.a)).join();",
             "let m = Mutex::new(b);",
             "let m = Mutex::new(b.a);",
             "opaque(b);",
@@ -1629,8 +2071,8 @@ mod tests {
             "let f: fn() -> i64 = || b.a[0];",
         ] {
             let errors = check(
-                "",
-                &format!("{extra} async fn borrowed(b: Buffer) {{ {body} }}"),
+                "let task = spawn borrowed(new Buffer([1])); task.join();",
+                &format!("{extra} fn borrowed(b: Buffer) {{ {body} }}"),
             );
             assert!(
                 errors.iter().any(|e| e.code == ErrorCode::E2402),
@@ -1642,8 +2084,8 @@ mod tests {
     #[test]
     fn task_loans_generic_class_and_nested_collections() {
         let errors = check(
-            "let b = new Generic<i64>(1); await change_generic(b); println(b.v); let arrays = [[1]]; await nested(arrays); println(arrays[0][0]);",
-            "class Generic<T> { pub v: T; pub fn set(self, v: T) { self.v = v; } } async fn change_generic(b: Generic<i64>) { b.v = 3; } async fn nested(a: Array<Array<i64>>) { a[0][0] = 2; }",
+            "let b = new Generic<i64>(1); change_generic(b); println(b.v); let arrays = [[1]]; nested(arrays); println(arrays[0][0]);",
+            "class Generic<T> { pub v: T; pub fn set(self, v: T) { self.v = v; } } fn change_generic(b: Generic<i64>) { b.v = 3; } fn nested(a: Array<Array<i64>>) { a[0][0] = 2; }",
         );
         assert!(errors.is_empty(), "{errors:?}");
     }
@@ -1654,14 +2096,15 @@ mod tests {
             "functions",
             "aliases",
             "tasks",
+            "free_join",
             "class_tasks",
             "field_aliases",
         ] {
             for size in [16, 64, 256] {
                 let mut body = String::new();
-                let mut extra = String::from("async fn take(a: Array<i64>) { println(a[0]); }");
+                let mut extra = String::from("fn take(a: Array<i64>) { println(a[0]); }");
                 if matches!(shape, "class_tasks" | "field_aliases") {
-                    extra.push_str("class LoanBuffer { pub a: Array<i64>; pub async fn change(self) { self.a[0] = 2; } }");
+                    extra.push_str("class LoanBuffer { pub a: Array<i64>; pub fn change(self) { self.a[0] = 2; } }");
                 }
                 match shape {
                     "class_tasks" => {
@@ -1671,7 +2114,7 @@ mod tests {
                             ));
                         }
                         for i in 0..size {
-                            body.push_str(&format!("await t{i}; println(b{i}.a[0]);"));
+                            body.push_str(&format!("t{i}.join(); println(b{i}.a[0]);"));
                         }
                     }
                     "field_aliases" => {
@@ -1679,14 +2122,14 @@ mod tests {
                         for i in 1..size {
                             body.push_str(&format!("let a{i} = a{};", i - 1));
                         }
-                        body.push_str("let t = spawn b.change(); await t;");
+                        body.push_str("let t = spawn b.change(); t.join();");
                         for i in 0..size {
                             body.push_str(&format!("println(a{i}[0]);"));
                         }
                     }
                     "functions" => {
                         for i in 0..size {
-                            extra.push_str(&format!("async fn work{i}() {{ let a = [1]; await spawn take(a); println(a[0]); }}"));
+                            extra.push_str(&format!("fn work{i}() {{ let a = [1]; (spawn take(a)).join(); println(a[0]); }}"));
                         }
                     }
                     "aliases" => {
@@ -1694,7 +2137,7 @@ mod tests {
                         for i in 1..size {
                             body.push_str(&format!("let b{i} = b{};", i - 1));
                         }
-                        body.push_str("let t = spawn take(a); await t;");
+                        body.push_str("let t = spawn take(a); t.join();");
                         for i in 0..size {
                             body.push_str(&format!("println(b{i}[0]);"));
                         }
@@ -1703,8 +2146,21 @@ mod tests {
                         for i in 0..size {
                             body.push_str(&format!("let a{i} = [1]; let t{i} = spawn take(a{i});"));
                         }
+                        if shape == "free_join" {
+                            body.push_str("join(");
+                            for i in 0..size {
+                                if i != 0 {
+                                    body.push(',');
+                                }
+                                body.push_str(&format!("t{i}"));
+                            }
+                            body.push_str(");");
+                        }
                         for i in 0..size {
-                            body.push_str(&format!("await t{i}; println(a{i}[0]);"));
+                            if shape != "free_join" {
+                                body.push_str(&format!("t{i}.join();"));
+                            }
+                            body.push_str(&format!("println(a{i}[0]);"));
                         }
                     }
                 }
@@ -1807,7 +2263,7 @@ mod tests {
             (
                 "lock return",
                 "",
-                "async fn bad(m: Mutex<Box>) -> Box { lock m as b { return b; } }",
+                "fn bad(m: Mutex<Box>) -> Box { lock m as b { return b; } }",
                 true,
             ),
             (
@@ -1825,7 +2281,7 @@ mod tests {
             (
                 "lock call escape",
                 "let m = Mutex::new(new Box(0)); lock m as b { keep(b); }",
-                "fn keep(b: Box) {}",
+                "fn keep(b: Box) { let retained = || b.n; }",
                 true,
             ),
             (
@@ -1855,7 +2311,7 @@ mod tests {
             (
                 "escaped local",
                 "let b = new Box(0); keep(b); let m = Mutex::new(b);",
-                "fn keep(b: Box) {}",
+                "fn keep(b: Box) { let retained = || b.n; }",
                 true,
             ),
             (
@@ -1905,7 +2361,7 @@ mod tests {
             (
                 "lock aggregate return",
                 "",
-                "async fn bad(m: Mutex<Box>) -> Array<Box> { lock m as b { return [b]; } }",
+                "fn bad(m: Mutex<Box>) -> Array<Box> { lock m as b { return [b]; } }",
                 true,
             ),
             (

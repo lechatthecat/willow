@@ -119,6 +119,7 @@ thread_local! {
     /// Final CLIF of every function placed while a test capture is active.
     static CAPTURE: std::cell::RefCell<Option<Vec<Function>>> = const { std::cell::RefCell::new(None) };
     static ENTRY_CAPTURE_START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENTRY_FUNCTION_IDS: std::cell::RefCell<std::collections::HashMap<String, u32>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 #[cfg(test)]
@@ -126,6 +127,15 @@ pub(super) fn mark_entry_capture_start() {
     CAPTURE.with(|capture| {
         ENTRY_CAPTURE_START.with(|start| start.set(capture.borrow().as_ref().map_or(0, Vec::len)));
     });
+}
+
+#[cfg(test)]
+pub(super) fn mark_entry_function_id(name: &str, id: u32) {
+    if CAPTURE.with(|capture| capture.borrow().is_some()) {
+        ENTRY_FUNCTION_IDS.with(|ids| {
+            ids.borrow_mut().insert(name.to_owned(), id);
+        });
+    }
 }
 
 /// Loop nesting of each LIR block.
@@ -270,6 +280,7 @@ mod tests {
 
     fn compiled_function_scopes(source: &str) -> (Vec<Function>, Vec<Function>) {
         ENTRY_CAPTURE_START.with(|start| start.set(0));
+        ENTRY_FUNCTION_IDS.with(|ids| ids.borrow_mut().clear());
         CAPTURE.with(|capture| *capture.borrow_mut() = Some(Vec::new()));
         super::super::emit_interface::tests::compile_fixture_with(
             source,
@@ -279,6 +290,22 @@ mod tests {
             CAPTURE.with(|capture| capture.borrow_mut().take().expect("capture active"));
         let entry = modules.split_off(ENTRY_CAPTURE_START.with(|start| start.get()));
         (modules, entry)
+    }
+
+    /// Inspect the declared native body, excluding task init/spawn adapters
+    /// and the main driver. Resolve identity from declarations, not emission order.
+    fn compiled_named_function(source: &str, name: &str) -> Vec<Function> {
+        let functions = compiled_functions(source);
+        let id = ENTRY_FUNCTION_IDS.with(|ids| ids.borrow()[name]);
+        let functions: Vec<_> = functions
+            .into_iter()
+            .filter(|function| {
+                matches!(&function.name, cranelift_codegen::ir::UserFuncName::User(symbol)
+                if symbol.index == id)
+            })
+            .collect();
+        assert_eq!(functions.len(), 1, "one native body for {name}");
+        functions
     }
 
     fn helper_publication_symbols(function: &Function) -> Vec<cranelift_codegen::ir::GlobalValue> {
@@ -326,11 +353,12 @@ mod tests {
                 fn fib(n: i64) -> i64 {{
                     if n < 2 {{ return n; }} return fib(n - 1) + fib(n - 2);
                 }}
-                fn main() {{ let xs: Array<i64> = []; xs.push(1);
+                fn probe() {{ let xs: Array<i64> = []; xs.push(1);
                     let mut total = fib(4); let mut i = 0; {} println(total); }}",
                 "i = 0; while i < xs.len() { total = total + xs[i]; i = i + 1; }".repeat(sites)
             );
-            let functions = compiled_functions(&source);
+            let source = format!("{source} fn main() {{ probe(); }}");
+            let functions = compiled_named_function(&source, "probe");
             let mut publications = 0;
             for function in &functions {
                 let symbols = helper_publication_symbols(function);
@@ -339,6 +367,22 @@ mod tests {
                 assert!(unique.len() <= 1, "{sites} sites: {unique:?}");
             }
             assert!(publications > sites, "cold publications were not exercised");
+            let main_source = source
+                .replace("fn main() { probe(); }", "")
+                .replace("fn probe()", "fn main()");
+            let main_functions = compiled_named_function(&main_source, "main");
+            let main_publications: usize = main_functions
+                .iter()
+                .map(|function| {
+                    let symbols = helper_publication_symbols(function);
+                    assert!(symbols.iter().collect::<HashSet<_>>().len() <= 1);
+                    symbols.len()
+                })
+                .sum();
+            assert_eq!(
+                main_publications, publications,
+                "main preserves cold publications"
+            );
         }
     }
 
@@ -347,18 +391,27 @@ mod tests {
         for sites in [1, 8, 32] {
             let source = format!(
                 "import std::collections::Array;
-                fn main() {{ let xs: Array<i64> = []; {}
+                fn probe() {{ let xs: Array<i64> = []; {}
                     let mut i = 0;
                     while i < xs.len() {{ xs[i] = xs[i] + 1; i = i + 1; }}
                     println(xs[0]); }}",
                 "xs.push(1);".repeat(sites)
             );
-            let functions = compiled_functions(&source);
+            let source = format!("{source} fn main() {{ probe(); }}");
+            let functions = compiled_named_function(&source, "probe");
             let publications: usize = functions
                 .iter()
                 .map(|function| helper_publication_symbols(function).len())
                 .sum();
             assert_eq!(publications, 1, "{sites} source Array.push sites");
+            let main_source = source
+                .replace("fn main() { probe(); }", "")
+                .replace("fn probe()", "fn main()");
+            let main_publications: usize = compiled_named_function(&main_source, "main")
+                .iter()
+                .map(|function| helper_publication_symbols(function).len())
+                .sum();
+            assert_eq!(main_publications, 1, "{sites} main Array.push sites");
         }
     }
 
@@ -416,7 +469,7 @@ mod tests {
                     "n = n + v.get();".repeat(sites)
                 );
                 INTERFACE_WORK.with(|w| w.set([0; 2]));
-                let functions = compiled_functions(&source);
+                let functions = compiled_named_function(&source, "probe");
                 assert_eq!(INTERFACE_WORK.with(|w| w.get()), [sites, targets]);
                 let indirect = functions
                     .iter()
@@ -700,12 +753,38 @@ mod tests {
     }
 
     fn assert_compact_loops(source: &str, expected_loops: usize) -> Vec<LoopShape> {
-        let shapes: Vec<LoopShape> = compiled_functions(source)
+        let native_source = format!(
+            "{} fn main() {{ probe(); }}",
+            source.replace("fn main()", "fn probe()")
+        );
+        let shapes: Vec<LoopShape> = compiled_named_function(&native_source, "probe")
             .iter()
             .flat_map(loop_shapes)
             .collect();
         assert_eq!(shapes.len(), expected_loops, "{source}");
-        for shape in &shapes {
+        let main_shapes: Vec<_> = compiled_named_function(source, "main")
+            .iter()
+            .flat_map(loop_shapes)
+            .collect();
+        assert_eq!(main_shapes.len(), expected_loops, "main: {source}");
+        for (native, main) in shapes.iter().zip(&main_shapes) {
+            assert_eq!(
+                (
+                    main.hot_loads,
+                    main.hot_stores,
+                    main.unsigned_bounds,
+                    main.signed_remainders
+                ),
+                (
+                    native.hot_loads,
+                    native.hot_stores,
+                    native.unsigned_bounds,
+                    native.signed_remainders
+                ),
+                "nonwaiting main must preserve native loop costs: {source}"
+            );
+        }
+        for shape in shapes.iter().chain(&main_shapes) {
             assert!(shape.hot_blocks > 0);
             assert!(
                 shape.contiguous,

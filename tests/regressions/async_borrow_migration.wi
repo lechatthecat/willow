@@ -2,24 +2,24 @@
 // borrow-migration-probe runtime recognizes it and forces each resumed poll
 // onto a different worker while checking the generated borrow cell. The
 // fixtures are spawned so each one is a task-owned frame.
-async fn increment(marker: i64, value: &mut i64) {
+fn increment(marker: i64, value: &mut i64) {
     let mut i = 0;
     while i < 8 {
-        await sleep(10);
+        sleep(10);
         value = value + 1;
         i = i + 1;
     }
 }
 
-async fn forward(marker: i64, value: &mut i64) {
-    await sleep(10);
+fn forward(marker: i64, value: &mut i64) {
+    sleep(10);
     let task = spawn increment(marker, &value);
-    await task;
+    task.join();
 }
 
-async fn main() {
+fn main() {
     let mut value = 34;
     let task = spawn forward(731207731, &value);
-    await task;
+    task.join();
     println(value);
 }

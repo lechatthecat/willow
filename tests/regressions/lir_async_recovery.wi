@@ -23,14 +23,14 @@ import std::collections::Array;
 
 // A local whose only surviving read is on the recovery path, one per
 // representation: a scalar, a heap string, a heap array, and an object.
-async fn scalar(fail: bool) -> i64 {
+fn scalar(fail: bool) -> i64 {
     let mut count = 7;
     if true {
         defer match recover() {
             Some(info) => println("scalar: " + info.message),
             None => println("scalar: clean")
         }
-        await sleep(1);
+        sleep(1);
         if fail {
             panic("no count");
         }
@@ -39,14 +39,14 @@ async fn scalar(fail: bool) -> i64 {
     return count;
 }
 
-async fn text(fail: bool) -> String {
+fn text(fail: bool) -> String {
     let mut label = "kept";
     if true {
         defer match recover() {
             Some(info) => println("text: " + info.message),
             None => println("text: clean")
         }
-        await sleep(1);
+        sleep(1);
         if fail {
             panic("no label");
         }
@@ -55,14 +55,14 @@ async fn text(fail: bool) -> String {
     return label;
 }
 
-async fn items(fail: bool) -> i64 {
+fn items(fail: bool) -> i64 {
     let mut values: Array<i64> = [2, 3, 4];
     if true {
         defer match recover() {
             Some(info) => println("items: " + info.message),
             None => println("items: clean")
         }
-        await sleep(1);
+        sleep(1);
         if fail {
             panic("no items");
         }
@@ -82,14 +82,14 @@ class Account {
     pub balance: i64;
 }
 
-async fn holder(fail: bool) -> String {
+fn holder(fail: bool) -> String {
     let mut account = new Account("Alice", 10);
     if true {
         defer match recover() {
             Some(info) => println("holder: " + info.message),
             None => println("holder: clean")
         }
-        await sleep(1);
+        sleep(1);
         if fail {
             panic("no account");
         }
@@ -100,7 +100,7 @@ async fn holder(fail: bool) -> String {
 
 // Nested scopes. The inner `defer` recovers, so an inner panic never reaches
 // the outer one; the outer scope's own continuation still runs.
-async fn nested(step: i64) -> i64 {
+fn nested(step: i64) -> i64 {
     let mut trail = 0;
     if true {
         defer match recover() {
@@ -112,13 +112,13 @@ async fn nested(step: i64) -> i64 {
                 Some(info) => println("inner: " + info.message),
                 None => println("inner: clean")
             }
-            await sleep(1);
+            sleep(1);
             if step == 1 {
                 panic("inner stop");
             }
             trail = trail + 1;
         }
-        await yield();
+        yield();
         if step == 2 {
             panic("outer stop");
         }
@@ -130,7 +130,7 @@ async fn nested(step: i64) -> i64 {
 // A recovery scope inside a loop is re-entered every iteration: the panic on
 // one iteration must not end the loop, and the counter carried across the
 // suspension must survive the recovered poll.
-async fn looped(n: i64) -> i64 {
+fn looped(n: i64) -> i64 {
     let mut done = 0;
     let mut i = 0;
     while i < n {
@@ -139,7 +139,7 @@ async fn looped(n: i64) -> i64 {
                 Some(info) => println("loop: " + info.message),
                 None => println("loop: ok")
             }
-            await sleep(1);
+            sleep(1);
             if i == 1 {
                 panic("iteration " + i.to_string());
             }
@@ -152,13 +152,13 @@ async fn looped(n: i64) -> i64 {
 
 // The scope suspends on a channel rather than a timer, so the recovery
 // continuation is reached from a channel resume state.
-async fn feed(ch: Channel<i64>) -> i64 {
-    await sleep(1);
+fn feed(ch: Channel<i64>) -> i64 {
+    sleep(1);
     ch.send(5);
     return 0;
 }
 
-async fn piped(fail: bool) -> i64 {
+fn piped(fail: bool) -> i64 {
     let mut seen = -1;
     let ch = Channel<i64>::new();
     let producer = spawn feed(ch);
@@ -173,42 +173,42 @@ async fn piped(fail: bool) -> i64 {
         }
         seen = got;
     }
-    await producer;
+    producer.join();
     return seen;
 }
 
 // A task that recovers must not disturb a task running beside it.
-async fn neighbour(rounds: i64) -> i64 {
+fn neighbour(rounds: i64) -> i64 {
     let mut i = 0;
     while i < rounds {
-        await sleep(1);
+        sleep(1);
         i = i + 1;
     }
     return rounds;
 }
 
-async fn main() {
-    println(await scalar(false));
-    println(await scalar(true));
-    println(await text(false));
-    println(await text(true));
-    println(await items(false));
-    println(await items(true));
-    println(await holder(false));
-    println(await holder(true));
+fn main() {
+    println(scalar(false));
+    println(scalar(true));
+    println(text(false));
+    println(text(true));
+    println(items(false));
+    println(items(true));
+    println(holder(false));
+    println(holder(true));
 
-    println(await nested(0));
-    println(await nested(1));
-    println(await nested(2));
+    println(nested(0));
+    println(nested(1));
+    println(nested(2));
 
-    println(await looped(3));
+    println(looped(3));
 
-    println(await piped(false));
-    println(await piped(true));
+    println(piped(false));
+    println(piped(true));
 
     let quiet = spawn neighbour(3);
-    println(await scalar(true));
-    println(await quiet);
+    println(scalar(true));
+    println(quiet.join());
 
     println("done");
 }

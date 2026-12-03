@@ -32,7 +32,7 @@ fn heavy(n: i64) -> i64 {
     return i;
 }
 
-pub async fn run() -> i64 {
+pub fn run() -> i64 {
     return heavy(10);
 }
 
@@ -89,7 +89,7 @@ fn wrapper(n: i64) -> i64 {
     return heavy(n);
 }
 
-pub async fn run() -> i64 {
+pub fn run() -> i64 {
     return wrapper(10);
 }
 
@@ -120,7 +120,7 @@ fn add_one(n: i64) -> i64 {
     return n + 1;
 }
 
-pub async fn run() -> i64 {
+pub fn run() -> i64 {
     return add_one(41);
 }
 
@@ -167,12 +167,12 @@ pub fn heavy(n: i64) -> i64 {
     let main = r#"
 import worker;
 
-async fn run() -> i64 {
+fn run() -> i64 {
     return worker::heavy(10);
 }
 
-async fn main() {
-    await run();
+fn main() {
+    run();
 }
 "#;
     let stderr =
@@ -221,12 +221,12 @@ pub fn wrapper(n: i64) -> i64 {
     let main = r#"
 import worker;
 
-async fn run() -> i64 {
+fn run() -> i64 {
     return worker::wrapper(10);
 }
 
-async fn main() {
-    await run();
+fn main() {
+    run();
 }
 "#;
     let stderr =
@@ -249,12 +249,12 @@ pub fn add_one(n: i64) -> i64 {
     let main = r#"
 import worker;
 
-async fn run() -> i64 {
+fn run() -> i64 {
     return worker::add_one(41);
 }
 
-async fn main() {
-    println(await run());
+fn main() {
+    println(run());
 }
 "#;
     let (out, ok) =
@@ -292,12 +292,12 @@ pub fn heavy(n: i64) -> i64 {
     let main = r#"
 import worker::heavy;
 
-async fn run() -> i64 {
+fn run() -> i64 {
     return heavy(10);
 }
 
-async fn main() {
-    await run();
+fn main() {
+    run();
 }
 "#;
     let stderr =
@@ -324,12 +324,12 @@ pub fn add_one(n: i64) -> i64 {
     let main = r#"
 import worker::add_one;
 
-async fn run() -> i64 {
+fn run() -> i64 {
     return add_one(41);
 }
 
-async fn main() {
-    println(await run());
+fn main() {
+    println(run());
 }
 "#;
     let (out, ok) =
@@ -369,7 +369,7 @@ pub fn heavy(n: i64) -> i64 {
     let a = r#"
 import b;
 
-pub async fn run() -> i64 {
+pub fn run() -> i64 {
     return b::heavy(10);
 }
 "#;
@@ -410,7 +410,7 @@ pub fn add_one(n: i64) -> i64 {
     let a = r#"
 import b;
 
-pub async fn run() -> i64 {
+pub fn run() -> i64 {
     return b::add_one(41);
 }
 

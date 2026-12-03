@@ -46,8 +46,8 @@ use crate::diagnostics::span::Span;
 #[cfg(test)]
 use crate::ir::dump::binop_str;
 use crate::ir::lowered::{
-    BlockId, LirBlock, LirFunction, LirInst, LirLocalId, LirLockSlots, LirSelectOp, SuspendOp,
-    Terminator,
+    BlockId, LirBlock, LirFunction, LirInst, LirLocalId, LirLockSlots, LirSelectOp,
+    LirSelectWaitOp, SuspendOp, Terminator,
 };
 #[cfg(test)]
 use crate::ir::typed_ast::{
@@ -59,8 +59,6 @@ use crate::semantic::ids::{FunctionId, TypeId};
 #[cfg(test)]
 use crate::semantic::intrinsics;
 use crate::semantic::intrinsics::{AdtMethod, Intrinsic};
-#[cfg(test)]
-use crate::semantic::type_checker::types::await_output_type;
 use crate::semantic::type_checker::types::type_name;
 
 use super::emit_interface::{collection_elem_kind, is_self_or_descendant};
@@ -72,8 +70,8 @@ use super::type_helpers::{
     runtime_stat_builtin_runtime_name,
 };
 use super::{
-    FRAME_SLOT_TASK_ID, FuncGen, VarStorage, array_element_type, async_frame_slot_offset,
-    channel_runtime_symbol,
+    CoopSuspendPoints, FRAME_SLOT_TASK_ID, FuncGen, VarStorage, array_element_type,
+    async_frame_slot_offset, channel_runtime_symbol,
 };
 
 mod cleanup_emission;
@@ -132,7 +130,8 @@ struct NormalCleanupKey {
 struct NormalCleanup {
     entries: HashMap<usize, cranelift_codegen::ir::Block>,
     dispatch: cranelift_codegen::ir::Block,
-    slots: cranelift_codegen::ir::StackSlot,
+    slots: Option<cranelift_codegen::ir::StackSlot>,
+    selector_offset: Option<i32>,
     continuations: Vec<cranelift_codegen::ir::Block>,
 }
 
@@ -186,7 +185,7 @@ pub(super) fn lir_block_successors(block: &LirBlock) -> Vec<usize> {
 /// Function entry covers recursion; DFS backedge targets cover every cycle,
 /// including irreducible control flow and recovery edges. Polling ordinary
 /// forward blocks adds overhead without covering additional unbounded work.
-fn lir_sync_poll_blocks(f: &LirFunction) -> Vec<bool> {
+pub(super) fn lir_sync_poll_blocks(f: &LirFunction) -> Vec<bool> {
     let mut poll = vec![false; f.blocks.len()];
     if let Some(entry) = poll.first_mut() {
         *entry = true;
@@ -255,7 +254,7 @@ fn lir_defer_entry_poll(
                 | Type::Bool
         )
     };
-    if f.is_async
+    if f.has_suspension()
         || f.params.iter().any(|p| p.by_reference)
         || f.locals.iter().any(|l| l.is_gc_owner() || !scalar(&l.ty))
         || poll.iter().skip(1).any(|p| *p)
@@ -537,9 +536,10 @@ fn lir_reference_scope_entries(
 /// instructions carry no span of their own, so this takes the span of the
 /// sub-expression that actually runs the fault-capable code: the indexed array
 /// for an element store, the stored value otherwise.
-fn lir_inst_span(inst: &LirInst) -> Option<Span> {
+pub(super) fn lir_inst_span(inst: &LirInst) -> Option<Span> {
     match inst {
         LirInst::Compute { span, .. }
+        | LirInst::SelectProbe { span, .. }
         | LirInst::Let { span, .. }
         | LirInst::Defer { span, .. }
         | LirInst::MatchTest { span, .. }
@@ -548,7 +548,7 @@ fn lir_inst_span(inst: &LirInst) -> Option<Span> {
         ir_variants!(
             LirInst;
             Assign, EnterDeferScope, LeaveDeferScope, FlushDefers, RestoreCallPreparation, ClearScopeRoots, SelectInit,
-            SelectProbe, SelectPick, SelectUnregister, SelectCommit, ReleaseLock
+            SelectPick, SelectUnregister, SelectCommit, ReleaseLock
         ) => None,
     }
 }
@@ -675,100 +675,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             self.diagnostics.stack_helper_established =
                 super::root_effect::preserves_stack_helper(f);
         }
-        self.emit_lock_frame(f);
-        self.emit_lir_function_inner(f);
-    }
-
-    /// Give a native-stack body's `lock` sections their lock frame.
-    ///
-    /// A critical section's handle, token, phase and protected value live in
-    /// one GC-managed, non-moving frame per invocation, the layout the runtime
-    /// lock hooks, walk handoff and every cleanup path address by offset. The
-    /// frame is rooted for the whole invocation, so a parked acquisition and
-    /// every exit (fallthrough, `return`, `break`, `continue`, panic and
-    /// cancellation) find the same slots. Bodies without a `lock` allocate
-    /// nothing. Cost: one allocation per invocation, sized by the function's
-    /// lock sites (linear in their slot count).
-    fn emit_lock_frame(&mut self, f: &LirFunction) {
-        use crate::ir::lowered::{SuspendOp, Terminator};
-        let mut locals = Vec::new();
-        let mut seen = HashSet::new();
-        for block in &f.blocks {
-            if let Terminator::Suspend {
-                operation: SuspendOp::LockAcquire { slots, .. },
-                ..
-            } = &block.terminator
-            {
-                for local in slots.all_locals() {
-                    if seen.insert(local) {
-                        locals.push(local);
-                    }
-                }
-            }
-        }
-        if locals.is_empty() {
-            return;
-        }
-        let pointer_bytes = reference_type(self.module.target_config()).bytes();
-        let mut reserved = Vec::with_capacity(locals.len());
-        let mut offsets = HashMap::with_capacity(locals.len());
-        for id in locals {
-            let local = &f.locals[id.0 as usize];
-            offsets.insert(id, async_frame_slot_offset(reserved.len(), pointer_bytes));
-            reserved.push(super::AsyncFrameSlot {
-                storage_kind: local.storage_kind,
-                source_span: local.source_span,
-                name: local.name.clone(),
-                ty: local.ty.clone(),
-            });
-            if !local.is_gc_owner() && self.is_inline_pair(&local.ty) {
-                reserved.push(super::AsyncFrameSlot::scalar_padding());
-            }
-        }
-        let layout = super::AsyncFrameLayout::try_new(reserved, self.enum_infos)
-            .expect("lock frame slots have frame-representable types");
-        let frame = if layout
-            .gc_payload_bitmap
-            .iter()
-            .skip(1)
-            .any(|word| *word != 0)
-        {
-            let alloc = self.func_id(rt::willow_gc_alloc_bitmap);
-            let payload_size = willow_abi::async_frame::data_slot_offset(
-                layout.slot_count() as u32,
-                pointer_bytes,
-            ) as i64;
-            super::gc_codegen::emit_bitmap_alloc(
-                self.module,
-                self.gc_bitmap_descriptors,
-                self.builder,
-                alloc,
-                0,
-                payload_size,
-                &layout.gc_payload_bitmap,
-            )
-        } else {
-            let count = self
-                .builder
-                .ins()
-                .iconst(types::I64, layout.slot_count() as i64);
-            let mask = self
-                .builder
-                .ins()
-                .iconst(types::I64, layout.gc_slot_mask as i64);
-            self.emit_value_runtime_call(rt::willow_async_frame_alloc, &[count, mask])
-        };
-        // Frames never move, so the SSA pointer stays valid; the root only
-        // keeps the frame (and the handles and values it holds) alive.
-        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            pointer_bytes,
-            0,
-        ));
-        self.stack_store(frame, slot);
-        self.emit_push_root_slot(slot);
-        self.suspension.async_frame = Some(frame);
-        self.suspension.lir_frame_offsets = offsets;
+        self.emit_lir_function_inner(f, None);
     }
 
     /// Replay a cleanup graph with fresh region storage and the enclosing
@@ -776,6 +683,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     pub(super) fn emit_lir_cleanup_region(&mut self, region: &LirFunction) {
         let vars = self.locals.vars.clone();
         let roots = self.roots.gc_root_count;
+        let active_roots = self
+            .roots
+            .coop_shadow_roots
+            .as_ref()
+            .map(|roots| roots.active.clone());
         let defers = self.cleanup.defer_stack.clone();
         let panic_scopes = self.cleanup.panic_scopes.clone();
         let flags = self.cleanup.sync_defer_flags.clone();
@@ -788,7 +700,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         for local in region.locals.iter().filter(|local| !local.parameter) {
             self.locals.vars.remove(&local.name);
         }
-        self.emit_lir_function_inner(region);
+        self.emit_lir_function_inner(region, None);
         let reached = self
             .cleanup
             .lir_cleanup_exit
@@ -801,6 +713,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.cleanup.panic_scopes = panic_scopes;
         self.cleanup.sync_defer_flags = flags;
         self.suspension.lir_frame_offsets = frame_offsets;
+        if let (Some(active), Some(state)) = (active_roots, self.roots.coop_shadow_roots.as_mut()) {
+            state.active = active;
+        }
         if reached {
             self.builder.switch_to_block(exit);
             self.builder.seal_block(exit);
@@ -808,8 +723,25 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.locals.terminated = !reached;
     }
 
-    fn emit_lir_function_inner(&mut self, f: &LirFunction) {
-        let proof = if self.suspension.lir_frame_offsets.is_empty() {
+    /// Emit an async poll body from LIR while retaining the established
+    /// cooperative ABI. Each instruction boundary gets a cancellable
+    /// preemption transition; locals selected
+    /// by async liveness are read from their heap-frame slots after resume.
+    pub(super) fn emit_coop_lir_function(
+        &mut self,
+        f: &LirFunction,
+        suspends: &mut CoopSuspendPoints,
+        frame: cranelift_codegen::ir::Value,
+    ) {
+        self.emit_lir_function_inner(f, Some((suspends, frame)));
+    }
+
+    fn emit_lir_function_inner(
+        &mut self,
+        f: &LirFunction,
+        mut coop: Option<(&mut CoopSuspendPoints, cranelift_codegen::ir::Value)>,
+    ) {
+        let proof = if coop.is_none() && self.suspension.lir_frame_offsets.is_empty() {
             super::nonnegative::analyze(f)
         } else {
             Default::default()
@@ -840,12 +772,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let loop_depths = super::block_layout::lir_loop_depths(f);
         // A bounded body that cannot reach a safepoint needs no poll at all;
         // the caller's polls already bound the work around it.
-        let unpolled = super::root_effect::is_safepoint_free_leaf(f, self.overflow_checks());
+        let unpolled =
+            coop.is_none() && super::root_effect::is_safepoint_free_leaf(f, self.overflow_checks());
         if unpolled {
             poll_blocks.fill(false);
         }
-        let deferred_poll =
-            !unpolled && lir_defer_entry_poll(f, &mut poll_blocks, self.overflow_checks());
+        let deferred_poll = coop.is_none()
+            && !unpolled
+            && lir_defer_entry_poll(f, &mut poll_blocks, self.overflow_checks());
         // SSA carries the delayed activity lookup through later joins and
         // inlined recursive bodies. The zero entry value is used only on the
         // bounded return path; every path containing calls crosses a poll.
@@ -857,16 +791,25 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             var
         });
         let loop_polls = (0..f.blocks.len()).any(|i| poll_blocks[i] && loop_depths.all[i] > 0);
-        let poll_spare = (!unpolled && loop_polls).then(|| self.emit_sync_poll_spare());
-        let sync_poll =
-            (!deferred_poll && !unpolled).then(|| self.emit_sync_poll_gates(poll_spare));
-        let unrooted = super::transient_roots::unrooted_transient_temps(f);
-        if !self.suspension.lir_frame_offsets.is_empty() {
-            // Lock-frame slots of the body (see `emit_lock_frame`).
-            self.bind_lock_frame_locals(f);
+        let poll_spare =
+            (coop.is_none() && !unpolled && loop_polls).then(|| self.emit_sync_poll_spare());
+        let sync_poll = (coop.is_none() && !deferred_poll && !unpolled)
+            .then(|| self.emit_sync_poll_gates(poll_spare));
+        let unrooted = if coop.is_none() {
+            super::transient_roots::unrooted_transient_temps(f)
+        } else {
+            HashSet::new()
+        };
+        if coop.is_some() {
+            self.bind_coop_lir_locals(f);
+            // GC locals that are dead at every suspension deliberately stay
+            // out of the heap frame, but still need a native shadow-stack
+            // root while the current poll invocation can allocate.
+            self.bind_lir_gc_locals(f);
+        } else {
+            self.bind_lir_reused_roots(f, &unrooted);
+            self.bind_lir_gc_locals(f);
         }
-        self.bind_lir_reused_roots(f, &unrooted);
-        self.bind_lir_gc_locals(f);
         self.bind_lir_locals(f, &unrooted);
         let mut blocks = vec![entry];
         for _ in 1..f.blocks.len() {
@@ -875,7 +818,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
         let cleanup_graph = crate::ir::lowered::cleanup::CleanupGraph::lower(f)
             .expect("validated cleanup control-flow graph");
-        let mut cleanup_bindings = self.prepare_lir_cleanup(f, &cleanup_graph, &blocks);
+        let mut cleanup_bindings =
+            self.prepare_lir_cleanup(f, &cleanup_graph, &blocks, coop.is_some());
         let reuse_preds = super::transient_roots::sole_predecessors(f);
         let mut reuse_exits: Vec<Option<super::transient_roots::LirReuse>> =
             (0..f.blocks.len()).map(|_| None).collect();
@@ -912,6 +856,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 .append(incoming_frames[i].clone());
             self.diagnostics.callstack_frame_depth =
                 outer_frame_depth + self.diagnostics.lir_call_frames.len() - outer_frames.len();
+            let mut block_coop = coop
+                .as_mut()
+                .map(|(suspends, frame)| (&mut **suspends, *frame));
             let mut defer_ctx = LirBlockDeferCtx {
                 block_index: i,
                 cleanup: &cleanup_graph,
@@ -946,6 +893,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 }
                 reuse.comparison = None;
             }
+            if poll_blocks[i]
+                && let Some((suspends, frame)) = block_coop.as_mut()
+            {
+                // Liveness already frames values crossing these entry/cycle
+                // boundaries. Resume after the check to guarantee progress at
+                // budget one without changing the lowered source CFG.
+                self.emit_coop_statement_safepoint(suspends, *frame);
+            }
             self.emit_lir_block(
                 LirBlockLayout {
                     function: f,
@@ -954,6 +909,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     preparation_depths: &preparation_depths,
                 },
                 block,
+                block_coop,
                 block_poll.map(|poll| (poll, loop_depths.all[i] > 0)),
                 super::block_layout::prefer_then_fallthrough(f, &loop_depths, i),
                 &mut defer_ctx,
@@ -990,7 +946,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             for (index, &continuation) in cleanup.continuations.iter().enumerate() {
                 switch.set_entry(index as u128, continuation);
             }
-            let selector = self.load_cleanup_control(cleanup.slots, 0);
+            let selector = self.load_cleanup_control(cleanup.slots, cleanup.selector_offset, 0);
             switch.emit(self.builder, selector, cleanup.continuations[0]);
             for continuation in cleanup.continuations {
                 self.builder.seal_block(continuation);
@@ -1009,7 +965,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
     /// Pre-bind the locals selected by LIR liveness to their LIR-owned frame
     /// slots. Source spans are intentionally absent from this lookup.
-    fn bind_lock_frame_locals(&mut self, f: &LirFunction) {
+    fn bind_coop_lir_locals(&mut self, f: &LirFunction) {
         for local in &f.locals {
             if let Some(offset) = self.suspension.lir_frame_offsets.get(&local.id).copied() {
                 self.locals
@@ -1202,6 +1158,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             self.builder.ins().stack_store(ptr_ty, zero, slot, 8);
         }
         self.emit_push_root_slot(slot);
+        self.track_coop_binding_root(slot);
         self.locals.vars.insert(
             name.to_string(),
             VarStorage::Stack {
@@ -1287,7 +1244,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// `match` arm's pattern bindings. They are written by
     /// [`LirInst::Assign`] or by [`LirInst::MatchBind`] and never by a
     /// [`LirInst::Let`], so neither [`FuncGen::bind_lir_gc_locals`] nor
-    /// [`FuncGen::bind_lock_frame_locals`] sees them.
+    /// [`FuncGen::bind_coop_lir_locals`] sees them.
     ///
     /// The rest are ordinary `let`s whose [`LirInst::Let`] is EMITTED after a
     /// block that names them. A block index is not a position in any order
@@ -1382,6 +1339,317 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 /// so the bit is never part of the address, and an untagged word is the code
 /// address itself.
 pub(super) const FUNCTION_CODE_MAY_PANIC: i64 = willow_abi::FUNCTION_CODE_MAY_PANIC as i64;
+
+/// User calls can run synchronous safepoints. Builtin scalar/collection
+/// operations and task creation remain on the ordinary poll stack.
+/// Frame slots consumed by one callback, including reference owners/indices.
+/// The physical layout guarantees parent slots for these locals. Print-only
+/// boundaries retain liveness narrowing and add just missing operand slots.
+pub(super) fn task_boundary_locals(
+    function: &LirFunction,
+    result: Option<LirLocalId>,
+    value: &crate::ir::lowered::LirRvalue,
+) -> Vec<LirLocalId> {
+    let mut seen = HashSet::new();
+    value
+        .operands()
+        .into_iter()
+        .flat_map(|operand| operand.locals())
+        .chain(result)
+        .filter(|id| {
+            let local = &function.locals[id.0 as usize];
+            (local.is_gc_owner() || !matches!(local.ty, Type::Void | Type::Never))
+                && seen.insert(*id)
+        })
+        .collect()
+}
+
+pub(super) fn task_stack_boundary(value: &crate::ir::lowered::LirRvalue) -> bool {
+    use crate::ir::lowered::LirRvalue as R;
+    if matches!(
+        value,
+        R::MethodCall { spawn: true, .. }
+            | R::StaticCall { spawn: true, .. }
+            | R::IndirectCall { spawn: true, .. }
+    ) {
+        return false;
+    }
+    let params = match value {
+        R::StaticCall { arg_types, .. }
+        | R::ConstructorCall { arg_types, .. }
+        | R::MethodCall { arg_types, .. }
+        | R::EnumMethod { arg_types, .. }
+        | R::IntrinsicCall { arg_types, .. } => arg_types.as_slice(),
+        R::BuiltinCall { params, .. } => params.as_slice(),
+        ir_variants!(
+            R;
+            BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
+            CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
+            StaticStore, EnumAlloc, EnumPayloadStore, Range, FormatScalar, Panic, Recover,
+            ReferenceDebug, RebindResultError, IntoError, PrepareMethod, StringLiteral,
+            FunctionRef, Closure, Print, DirectCall, IndirectCall, Unary, Binary, StringConcat
+        ) => &[],
+    };
+    if params
+        .iter()
+        .any(|ty| matches!(ty, Type::Fn(..) | Type::Closure(..)))
+    {
+        return true;
+    }
+    // Locks and ranges retain ordinary call boundaries even though their
+    // nominal heads now have builtin identities.
+    match value {
+        R::BuiltinCall { callee, .. } => {
+            callee.is_free_named("sleep") || callee.is_free_named("yield")
+        }
+        R::IntrinsicCall { intrinsic, .. } => intrinsic.is_suspension_point(),
+        R::DirectCall { .. }
+        | R::IndirectCall { .. }
+        | R::IntoError { .. }
+        | R::Print { .. }
+        | R::AwaitFuture { .. }
+        | R::JoinTask { .. }
+        | R::SelectIdleWait { .. } => true,
+        R::StaticCall { class, .. } | R::ConstructorCall { class, .. } => {
+            crate::semantic::builtin_types::resolve(&Type::Named(*class))
+                .is_none_or(|ty| matches!(ty.id, B::Mutex | B::RwLock | B::Range))
+        }
+        R::MethodCall { receiver_ty, .. } | R::EnumMethod { receiver_ty, .. } => {
+            crate::semantic::builtin_types::resolve(receiver_ty)
+                .is_none_or(|ty| matches!(ty.id, B::Mutex | B::RwLock | B::Range))
+        }
+        ir_variants!(
+            R;
+            BeginReferenceCall, Use, StartTask, Coerce, ArrayAlloc,
+            CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
+            StaticStore, EnumAlloc, EnumPayloadStore, Range, FormatScalar, Panic,
+            Recover, ReferenceDebug, RebindResultError, PrepareMethod, StringLiteral, FunctionRef,
+            Closure, Unary, Binary, StringConcat
+        ) => false,
+    }
+}
+
+pub(super) fn task_boundary_symbol(
+    function: &LirFunction,
+    block: usize,
+    instruction: usize,
+) -> String {
+    format!("{}$task_boundary.{block}.{instruction}", function.name)
+}
+
+/// A bounded cleanup can run directly on the cooperative poll stack. Calls
+/// into user code and cycles need a resumable native stack, including those
+/// nested inside another deferred region.
+pub(super) fn cleanup_needs_task_stack(function: &LirFunction) -> bool {
+    let mut pending = vec![function];
+    while let Some(region) = pending.pop() {
+        if lir_sync_poll_blocks(region)
+            .iter()
+            .skip(1)
+            .any(|poll| *poll)
+            || region.blocks.iter().any(|block| {
+                lir_block_successors(block).contains(&0)
+                    || block.recovery.iter().any(|target| target.0 == 0)
+            })
+        {
+            return true;
+        }
+        for instruction in region.blocks.iter().flat_map(|block| &block.instrs) {
+            match instruction {
+                LirInst::RestoreCallPreparation { .. } => {}
+                LirInst::Compute { value, .. } if task_stack_boundary(value) => return true,
+                LirInst::Defer { body, .. } => pending.push(&body.function),
+                ir_variants!(
+                    LirInst;
+                    Compute, Let, Assign, EnterDeferScope, LeaveDeferScope, FlushDefers,
+                    ClearScopeRoots, SelectInit, SelectProbe, SelectPick, SelectUnregister,
+                    SelectCommit, ReleaseLock, MatchTest, MatchBind, Unsupported
+                ) => {}
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn task_cleanup_symbol(poll: u32, flag: i32, recovery: bool) -> String {
+    format!("__willow_task_cleanup.{poll}.{flag}.{}", u8::from(recovery))
+}
+
+impl FuncGen<'_, '_> {
+    pub(super) fn emit_task_cleanup_callback(&mut self, region: &LirFunction, recovery: bool) {
+        self.cleanup.recover_eligible_depth = usize::from(recovery);
+        let panic_exit = self.builder.create_block();
+        self.cleanup.panic_return_block = Some(panic_exit);
+        self.emit_lir_cleanup_region(region);
+        if !self.locals.terminated {
+            let ready = self.builder.ins().iconst(types::I32, 1);
+            self.builder.ins().return_(&[ready]);
+        }
+        self.builder.switch_to_block(panic_exit);
+        let depth = self.emit_value_runtime_call(rt::willow_root_depth, &[]);
+        let baseline = self
+            .cleanup
+            .panic_function_root_depth
+            .expect("cleanup root baseline");
+        let count = self.builder.ins().isub(depth, baseline);
+        self.emit_void_runtime_call(rt::willow_pop_roots, &[count]);
+        let panicked = self
+            .builder
+            .ins()
+            .iconst(types::I32, willow_abi::RuntimePollResult::Panicked as i64);
+        self.builder.ins().return_(&[panicked]);
+    }
+
+    pub(super) fn emit_task_boundary_callback(
+        &mut self,
+        function: &LirFunction,
+        local: Option<LirLocalId>,
+        value: &crate::ir::lowered::LirRvalue,
+        span: Span,
+    ) {
+        use crate::ir::lowered::{LirOperand, LirRvalue as R};
+        for id in task_boundary_locals(function, local, value) {
+            let binding = &function.locals[id.0 as usize];
+            let offset = self.suspension.lir_frame_offsets[&id];
+            self.locals.vars.insert(
+                binding.name.clone(),
+                VarStorage::async_local(binding, offset),
+            );
+            #[cfg(test)]
+            super::async_codegen::count_callback_binding();
+        }
+        let panic_exit = self.builder.create_block();
+        self.cleanup.panic_return_block = Some(panic_exit);
+        if let R::MethodCall { method, .. } = value
+            && self.flat_method_frame_enabled(method)
+        {
+            self.diagnostics
+                .lir_call_frames
+                .push_back((method.clone(), span));
+            self.diagnostics.callstack_frame_depth = 1;
+        }
+        if value
+            .operands()
+            .iter()
+            .any(|arg| matches!(arg, LirOperand::Reference { .. }))
+        {
+            self.diagnostics
+                .lir_reference_scopes
+                .push_back(im::Vector::new());
+        }
+        self.diagnostics.fault_site_span = Some(span);
+        self.suspension.initializing_callee =
+            local.is_some_and(|local| self.suspension.direct_await_tasks.contains(&local));
+        let result = self.emit_lir_rvalue(function, value, span);
+        self.suspension.initializing_callee = false;
+        if !self.locals.terminated {
+            if let Some(local) = local
+                && (function.locals[local.0 as usize].is_gc_owner()
+                    || !matches!(
+                        function.locals[local.0 as usize].ty,
+                        Type::Void | Type::Never
+                    ))
+            {
+                self.store_lir_local(function, local, result);
+            }
+            let ready = self.builder.ins().iconst(types::I32, 1);
+            self.builder.ins().return_(&[ready]);
+        }
+        self.builder.switch_to_block(panic_exit);
+        let depth = self.emit_value_runtime_call(rt::willow_root_depth, &[]);
+        let baseline = self
+            .cleanup
+            .panic_function_root_depth
+            .expect("boundary root baseline");
+        let count = self.builder.ins().isub(depth, baseline);
+        self.emit_void_runtime_call(rt::willow_pop_roots, &[count]);
+        let ready = self
+            .builder
+            .ins()
+            .iconst(types::I32, willow_abi::RuntimePollResult::Panicked as i64);
+        self.builder.ins().return_(&[ready]);
+    }
+
+    pub(super) fn emit_task_boundary(
+        &mut self,
+        value: Option<&crate::ir::lowered::LirRvalue>,
+        symbol: &str,
+        suspends: &mut CoopSuspendPoints,
+        frame: cranelift_codegen::ir::Value,
+    ) {
+        use crate::ir::lowered::{LirOperand, LirRvalue as R};
+        let resume = self.builder.create_block();
+        self.builder.ins().jump(resume, &[]);
+        self.builder.switch_to_block(resume);
+        let callback = self.func_ids[symbol];
+        let callback = self
+            .module
+            .declare_func_in_func(callback, self.builder.func);
+        let address = self
+            .builder
+            .ins()
+            .func_addr(reference_type(self.module.target_config()), callback);
+        // Explicitly handle suspension before panic propagation or observing
+        // the result slot. Runtime-call wrappers cannot express this split.
+        self.emit_fault_site();
+        let enter = self.func_ids[rt::willow_task_stack_enter];
+        let enter = self.module.declare_func_in_func(enter, self.builder.func);
+        let call = self.builder.ins().call(enter, &[address, frame]);
+        let status = self.builder.inst_results(call)[0];
+        self.emit_void_runtime_call(rt::willow_task_stack_leave, &[]);
+        let ready = self.builder.create_block();
+        let pending = self.builder.create_block();
+        let ready_status = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+        let panic_status = self.builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            status,
+            willow_abi::RuntimePollResult::Panicked as i64,
+        );
+        let done = self.builder.ins().bor(ready_status, panic_status);
+        self.builder.ins().brif(done, ready, &[], pending, &[]);
+        self.builder.switch_to_block(pending);
+        let state = self
+            .builder
+            .ins()
+            .iconst(types::I64, (suspends.len() + 1) as i64);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), state, frame, 0);
+        self.emit_coop_unwind_poll_roots();
+        self.builder.ins().return_(&[status]);
+        self.record_coop_suspend(suspends, resume);
+        self.builder.switch_to_block(ready);
+        if let Some(R::MethodCall { method, .. }) = value
+            && self.flat_method_frame_enabled(method)
+        {
+            self.diagnostics
+                .lir_call_frames
+                .pop_back()
+                .expect("prepared boundary method");
+            self.emit_callstack_pop();
+        }
+        if value.is_some_and(|value| {
+            value
+                .operands()
+                .iter()
+                .any(|arg| matches!(arg, LirOperand::Reference { .. }))
+        }) {
+            self.emit_flat_reference_call_end();
+        }
+        // The callback reports an unwind explicitly. Comparing TLS depth
+        // here would lose a panic raised before an earlier suspension.
+        let panicked = self.builder.create_block();
+        let normal = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(panic_status, panicked, &[], normal, &[]);
+        self.builder.switch_to_block(panicked);
+        self.emit_sync_panic_unwind();
+        self.builder.switch_to_block(normal);
+        self.locals.terminated = false;
+        self.cleanup.panic_depth_snapshot = None;
+    }
+}
 
 #[cfg(test)]
 #[path = "assignable_repr_tests.rs"]

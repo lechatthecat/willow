@@ -23,7 +23,7 @@ fn static_task_sharing_synchronized_example_runs() {
 
 #[test]
 fn static_task_sharing_rejection_does_not_depend_on_compiler_workers() {
-    let source = "import std::collections::Array; class G { pub static data: Array<i64> = [1]; } fn helper() { G::data.push(2); } async fn main() { helper(); }";
+    let source = "import std::collections::Array; class G { pub static data: Array<i64> = [1]; } fn helper() { G::data.push(2); } fn main() { spawn helper(); }";
     for workers in ["1", "4", "invalid"] {
         let (ok, diagnostics) = compile_with_compiler_env(source, &[("WILLOW_WORKERS", workers)]);
         assert!(!ok, "{diagnostics}");

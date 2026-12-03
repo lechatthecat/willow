@@ -821,7 +821,7 @@ fn test_runtime_lib_cli_override_links_program() {
     if n == 0 { return 0; }
     return n + sum(n - 1);
 }
-async fn main() {
+fn main() {
     defer { println("override"); }
     println(sum(10));
 }"#,
@@ -864,7 +864,7 @@ fn test_runtime_lib_env_override_links_program() {
     if n == 0 { return 0; }
     return n + sum(n - 1);
 }
-async fn main() {
+fn main() {
     defer { println(env::args_len()); }
     println(sum(10));
 }"#,
@@ -1369,7 +1369,7 @@ fn fib(n: i64) -> i64 {
     if n < 2 { return n; }
     return fib(n - 1) + fib(n - 2);
 }
-async fn main() {
+fn main() {
     defer { println(7); }
     println(fib(10));
     println(power(2.0, 3.0));
@@ -1474,7 +1474,7 @@ fn task_migration_allocation_context_has_linear_generated_size() {
                 "fn f{i}(x: i64) -> Cell {{ return new Cell(x); }}\n"
             ));
         }
-        source.push_str("async fn main() {");
+        source.push_str("fn main() {");
         for i in 0..count {
             source.push_str(&format!("println(f{i}({i}).value);"));
         }
@@ -1506,7 +1506,7 @@ fn task_migration_allocation_context_has_linear_generated_size() {
 fn abi_handshake_covers_empty_async_and_static_entry_paths() {
     for source in [
         "fn main() {}",
-        "async fn main() { println(42); }",
+        "fn main() { println(42); }",
         "class C { pub static x: i64 = 42; } fn main() { println(C::x); }",
     ] {
         let targets = compile_and_collect_relocation_targets_all(source, &[]);

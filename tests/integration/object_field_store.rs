@@ -171,7 +171,7 @@ fn object_field_store_during_concurrent_marking_preserves_snapshot() {
     let source = r#"
 class Node { pub value: i64; }
 class Pair { pub a: Node; pub b: Node; pub maybe: Option<Node>; }
-async fn churn(seed: i64) -> i64 {
+fn churn(seed: i64) -> i64 {
     let p = new Pair(new Node(0), new Node(0), Option::None);
     let mut i = 0;
     while i < 20000 {
@@ -183,19 +183,19 @@ async fn churn(seed: i64) -> i64 {
     }
     return p.a.value % 1000 + p.b.value % 1000;
 }
-async fn main() {
+fn main() {
     let a = spawn churn(0);
     let b = spawn churn(1000000);
     let c = spawn churn(2000000);
     let mut k = 0;
     while k < 20 {
         gc_collect();
-        await sleep(1);
+        sleep(1);
         k = k + 1;
     }
-    let x = await a;
-    let y = await b;
-    let z = await c;
+    let x = a.join();
+    let y = b.join();
+    let z = c.join();
     println(x == y && y == z);
 }
 "#;
@@ -275,16 +275,16 @@ fn old_string_and_array_owner_stores_keep_heap_consistent() {
 import std::collections::Array;
 class Holder { pub text: String; }
 fn bump(x: &mut i64) { x = x + 1; }
-async fn frame_stores(old: String) -> i64 {
+fn frame_stores(old: String) -> i64 {
     let mut text = old;
     let mut counts: Array<i64> = [0, 0, 0];
     let mut i = 0;
     while i < 40 {
         text = old;
-        await sleep(0);
+        sleep(0);
         bump(&counts[i % 3]);
         text = text + "!";
-        await sleep(0);
+        sleep(0);
         if i % 10 == 0 {
             gc_minor_collect();
         }
@@ -295,7 +295,7 @@ async fn frame_stores(old: String) -> i64 {
     }
     return text.len() * 1000 + counts[0] * 100 + counts[1] * 10 + counts[2];
 }
-async fn main() {
+fn main() {
     let h = new Holder("seed");
     let old = "o" + "ld";
     let mut i = 0;
@@ -310,7 +310,7 @@ async fn main() {
     h.text = old + "-young";
     gc_minor_collect();
     println(h.text);
-    println(await frame_stores(old));
+    println(frame_stores(old));
 }
 "#;
     const EXPECTED: &str = "old\nold-young\n5543\n";

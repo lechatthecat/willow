@@ -1,6 +1,6 @@
 import std::collections::Array;
 
-async fn parked_worker(wake: Channel<i64>, done: Channel<i64>) {
+fn parked_worker(wake: Channel<i64>, done: Channel<i64>) {
     wake.recv();
     done.send(1);
 }
@@ -14,7 +14,7 @@ fn benchmark_count() -> i64 {
     return 1000;
 }
 
-async fn main() {
+fn main() {
     let count = benchmark_count();
     let wakes: Array<Channel<i64>> = [];
     let done = Channel<i64>::new();
@@ -26,7 +26,7 @@ async fn main() {
         i = i + 1;
     }
 
-    await sleep(1000);
+    sleep(1000);
     let before_local_pop_hits = sched_local_pop_hits();
     let before_global_pop_hits = sched_global_pop_hits();
     let before_global_pop_attempts = sched_global_pop_attempts();

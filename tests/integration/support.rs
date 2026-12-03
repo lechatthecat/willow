@@ -585,6 +585,27 @@ pub(super) fn collect_codegen_events_with_overflow(
     inline_reads: bool,
     overflow_checks: Option<bool>,
 ) -> Vec<(String, String)> {
+    collect_codegen_events_detail(source, env, release, inline_reads, overflow_checks, false)
+}
+
+/// Attribute text relocations to their emitting function, while data retains
+/// its section role. This separates user-body duplication from ABI adapters.
+pub(super) fn compile_and_collect_relocations_by_function(
+    source: &str,
+    env: &[(&str, &str)],
+    release: bool,
+) -> Vec<(String, String)> {
+    collect_codegen_events_detail(source, env, release, false, None, true)
+}
+
+fn collect_codegen_events_detail(
+    source: &str,
+    env: &[(&str, &str)],
+    release: bool,
+    inline_reads: bool,
+    overflow_checks: Option<bool>,
+    function_roles: bool,
+) -> Vec<(String, String)> {
     use object::read::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 
     let id = unique_test_id();
@@ -624,6 +645,23 @@ pub(super) fn collect_codegen_events_with_overflow(
     let object = object::File::parse(&*bytes)
         .unwrap_or_else(|err| panic!("intermediate object {obj_path} unparseable: {err}"));
 
+    let mut definitions: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
+    if function_roles {
+        for symbol in object.symbols() {
+            if symbol.kind() == object::SymbolKind::Text
+                && let Some(section) = symbol.section_index()
+                && let Ok(name) = symbol.name()
+            {
+                definitions
+                    .entry(section)
+                    .or_default()
+                    .push((symbol.address(), name));
+            }
+        }
+        for symbols in definitions.values_mut() {
+            symbols.sort_unstable();
+        }
+    }
     let mut names: Vec<(String, String)> = Vec::new();
     for section in object.sections() {
         let role = if section.kind() == object::SectionKind::Text {
@@ -631,7 +669,7 @@ pub(super) fn collect_codegen_events_with_overflow(
         } else {
             "data"
         };
-        for (_offset, relocation) in section.relocations() {
+        for (offset, relocation) in section.relocations() {
             // AArch64 Mach-O PIC address loads have two relocation records.
             if object.architecture() == object::Architecture::Aarch64
                 && matches!(
@@ -650,7 +688,16 @@ pub(super) fn collect_codegen_events_with_overflow(
                 continue;
             };
             if let Ok(name) = symbol.name() {
-                names.push((role.to_string(), name.trim_start_matches('_').to_string()));
+                let owner = if function_roles && role == "text" {
+                    let symbols = &definitions[&section.index()];
+                    let address = section.address() + offset;
+                    let after = symbols.partition_point(|(start, _)| *start <= address);
+                    assert!(after > 0, "text relocation has no owning function");
+                    symbols[after - 1].1.trim_start_matches('_')
+                } else {
+                    role
+                };
+                names.push((owner.to_string(), name.trim_start_matches('_').to_string()));
             }
         }
     }
@@ -1813,15 +1860,15 @@ fn main() {
     #[test]
     fn env_runner_reports_async_binary_failure() {
         let source = r#"
-async fn work() -> i64 {
-    await sleep(1);
+fn work() -> i64 {
+    sleep(1);
     panic("async boom");
     return 1;
 }
 
-async fn main() {
+fn main() {
     println("started");
-    let value = await work();
+    let value = work();
     println(value);
 }
 "#;
@@ -2138,7 +2185,23 @@ pub fn test_set_time(millis: i64) {
     for (name, module) in modules {
         fs::write(root.join("src").join(name), module).unwrap();
     }
+    // This fixture links an explicit runtime built in the compiler workspace.
+    // Keep its Rust bridge on that exact toolchain even when the user's rustup
+    // default differs from the workspace override.
+    let toolchain = Command::new("rustc")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    assert!(
+        toolchain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&toolchain.stderr)
+    );
+    let toolchain = String::from_utf8(toolchain.stdout).unwrap();
+    let toolchain = toolchain.trim();
     let review = Command::new(env!("CARGO_BIN_EXE_willow"))
+        .env("RUSTUP_TOOLCHAIN", toolchain)
         .current_dir(&root)
         .args(["query", "rust-bridge", "--offline", "--format", "json"])
         .output()
@@ -2163,7 +2226,12 @@ pub fn test_set_time(millis: i64) {
         "program"
     });
     let mut compiler = Command::new(env!("CARGO_BIN_EXE_willow"));
-    compiler.arg("build").arg(&root).arg("-o").arg(&binary);
+    compiler
+        .env("RUSTUP_TOOLCHAIN", toolchain)
+        .arg("build")
+        .arg(&root)
+        .arg("-o")
+        .arg(&binary);
     if release {
         compiler.arg("--release");
     }

@@ -399,19 +399,19 @@ fn super_16_an_async_override_awaits_its_base() {
         r#"
 open class A {
     pub v: i64;
-    pub open async fn delayed(self, extra: i64) -> i64 { await sleep(1); return self.v + extra; }
+    pub open fn delayed(self, extra: i64) -> i64 { sleep(1); return self.v + extra; }
 }
 class B extends A {
-    pub override async fn delayed(self, extra: i64) -> i64 {
-        let base = await super.delayed(extra);
+    pub override fn delayed(self, extra: i64) -> i64 {
+        let base = super.delayed(extra);
         return base * 2;
     }
 }
-async fn main() {
+fn main() {
     let b = new B(4);
-    println(await b.delayed(1));
+    println(b.delayed(1));
     let t = spawn b.delayed(2);
-    println(await t);
+    println(t.join());
 }
 "#,
         "10\n12\n",

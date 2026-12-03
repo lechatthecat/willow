@@ -2,15 +2,15 @@
 // scheduling opportunity without registering a timer. With five workers the
 // two tasks may interleave in either order, while each task's own order holds.
 
-async fn worker(id: i64) -> i64 {
+fn worker(id: i64) -> i64 {
     println(id);
-    await yield();
+    yield();
     println(id + 10);
     return id;
 }
 
-async fn main() {
+fn main() {
     let a = spawn worker(1);
     let b = spawn worker(2);
-    println(await a + await b);
+    println(a.join() + b.join());
 }

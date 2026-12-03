@@ -80,10 +80,10 @@ pub enum Intrinsic {
     /// `Task<T>::is_cancelled()` — answered from the frame header, not the
     /// scheduler's task table.
     TaskIsCancelled,
-    /// `Task<T>::result()` → `TaskResult<T>`, a cancellation-aware view of the
-    /// same frame. Represented by the same pointer, so it lowers to the
-    /// identity.
-    TaskResult,
+    /// `Task<T>::join()`: park until the task ends and read its value.
+    TaskJoin,
+    /// `Task<T>::join_result()`: like `join` but yields `Result<T, Cancelled>`.
+    TaskJoinResult,
 
     /// `CancellationToken::is_cancelled()`.
     TokenIsCancelled,
@@ -321,7 +321,8 @@ impl Intrinsic {
         Intrinsic::StringStartsWith,
         Intrinsic::TaskCancel,
         Intrinsic::TaskIsCancelled,
-        Intrinsic::TaskResult,
+        Intrinsic::TaskJoin,
+        Intrinsic::TaskJoinResult,
         Intrinsic::TokenIsCancelled,
         Intrinsic::TokenCancel,
         Intrinsic::TokenChild,
@@ -438,7 +439,8 @@ impl Intrinsic {
             StringStartsWith => &["starts_with"],
             TaskCancel | TokenCancel | ScopeCancel => &["cancel"],
             TaskIsCancelled | TokenIsCancelled | ScopeIsCancelled => &["is_cancelled"],
-            TaskResult => &["result"],
+            TaskJoin => &["join"],
+            TaskJoinResult => &["join_result"],
             TokenChild | ScopeChild => &["child"],
             TokenAttach => &["attach"],
             ScopeAdd => &["add"],
@@ -471,8 +473,10 @@ impl Intrinsic {
         }
     }
 
-    pub(crate) fn channel_wait_name(self) -> Option<&'static str> {
+    pub(crate) fn wait_name(self) -> Option<&'static str> {
         match self {
+            Self::TaskJoin => Some("Task.join"),
+            Self::TaskJoinResult => Some("Task.join_result"),
             Self::ChannelSend => Some("Channel.send"),
             Self::ChannelRecv => Some("Channel.recv"),
             Self::ChannelRecvOpt => Some("Channel.recv_opt"),
@@ -491,7 +495,11 @@ impl Intrinsic {
     pub fn is_suspension_point(self) -> bool {
         matches!(
             self,
-            Intrinsic::ChannelSend | Intrinsic::ChannelRecv | Intrinsic::ChannelRecvOpt
+            Intrinsic::ChannelSend
+                | Intrinsic::ChannelRecv
+                | Intrinsic::ChannelRecvOpt
+                | Intrinsic::TaskJoin
+                | Intrinsic::TaskJoinResult
         )
     }
 
@@ -517,6 +525,7 @@ impl Intrinsic {
             | StringFind => (IntrinsicWrite::None, true),
             MapRemove => (IntrinsicWrite::Receiver, true),
             ChannelRecvOpt => (IntrinsicWrite::External, true),
+            TaskJoin | TaskJoinResult => (IntrinsicWrite::None, false),
             TaskCancel | TokenCancel | TokenChild | TokenAttach | ScopeCancel | ScopeChild
             | ScopeAdd | ScopeFinish | ChannelSend | ChannelRecv | ChannelClose => {
                 (IntrinsicWrite::External, false)
@@ -555,7 +564,6 @@ impl Intrinsic {
             | StringRepeat
             | StringStartsWith
             | TaskIsCancelled
-            | TaskResult
             | TokenIsCancelled
             | ScopeIsCancelled
             | AtomicLoad
@@ -587,11 +595,7 @@ impl Intrinsic {
             ScalarToString => &[rt::willow_scalar_to_string],
             F64ToString => &[rt::willow_f64_to_string],
             BoolToString => &[rt::willow_bool_to_string],
-            IntegerConvert
-            | IntegerWrappingConvert
-            | IntegerCheckedConvert
-            | StringToString
-            | TaskResult => &[],
+            IntegerConvert | IntegerWrappingConvert | IntegerCheckedConvert | StringToString => &[],
             I64WrappingAdd | I64WrappingSub | I64WrappingMul | I64WrappingNeg | I64CheckedAdd
             | I64CheckedSub | I64CheckedMul | I64CheckedNeg => &[],
             StringLen => &[],
@@ -611,6 +615,7 @@ impl Intrinsic {
             StringStartsWith => &[rt::willow_string_starts_with],
 
             TaskCancel => &[rt::willow_sched_cancel],
+            TaskJoin | TaskJoinResult => &[rt::willow_task_join],
             TaskIsCancelled => &[rt::willow_frame_is_cancelled],
             TokenIsCancelled => &[rt::willow_cancellation_token_is_cancelled],
             TokenCancel => &[rt::willow_cancellation_token_cancel],
@@ -740,7 +745,16 @@ pub(crate) fn builtin_target_effects(target: &FunctionId) -> Option<RuntimeEffec
         );
     }
     if let Some(intrinsic) = Intrinsic::from_function_id(target) {
-        return Some(intrinsic.runtime_effects());
+        let effects = intrinsic.runtime_effects();
+        // Language joins are compiler suspension points. The runtime adapter
+        // also serves foreign frames and therefore has a wider blocking ABI.
+        return Some(
+            if matches!(intrinsic, Intrinsic::TaskJoin | Intrinsic::TaskJoinResult) {
+                effects.difference(RuntimeEffects::MAY_BLOCK)
+            } else {
+                effects
+            },
+        );
     }
     if let Some(method) = target.adt_method() {
         return (!method.callback()).then(|| {
@@ -756,6 +770,7 @@ pub(crate) fn builtin_target_effects(target: &FunctionId) -> Option<RuntimeEffec
     }
     match target.name().as_ref() {
         "panic" => Some(RuntimeEffects::MAY_PANIC),
+        "sleep" | "yield" => Some(RuntimeEffects::MAY_SUSPEND),
         // String formatting allocates the result and can panic on a failed
         // conversion; argument evaluation is attributed at its own sites.
         "format" => Some(RuntimeEffects::MAY_PANIC.union(RuntimeEffects::MAY_ALLOCATE)),
@@ -901,12 +916,6 @@ pub enum BuiltinMethod {
     Adt(AdtMethod),
 }
 
-impl BuiltinMethod {
-    pub(crate) fn is_suspension_point(self) -> bool {
-        matches!(self, Self::Intrinsic(id) if id.is_suspension_point())
-    }
-}
-
 macro_rules! method_names {
     (adt {
         option { $($opt:ident => $opt_name:literal $(+ $also:ident)?),+ $(,)? }
@@ -1008,6 +1017,7 @@ method_names! {
         Insert => "insert",
         IsCancelled => "is_cancelled",
         Join => "join",
+        JoinResult => "join_result",
         Keys => "keys",
         Len => LENGTH,
         Load => "load",
@@ -1034,7 +1044,6 @@ method_names! {
         ToString => "to_string",
         ToUpper => "to_upper",
         Trim => "trim",
-        TryJoin => "try_join",
         TrimEnd => "trim_end",
         TrimStart => "trim_start",
         Values => "values",
@@ -1075,10 +1084,6 @@ impl AdtMethod {
     }
 }
 impl MethodName {
-    pub(crate) fn is_retired_wait(self) -> bool {
-        matches!(self, Self::Join | Self::TryJoin)
-    }
-
     /// Private storage operations the compiler lowers itself.
     pub(crate) fn is_abi_storage(self) -> bool {
         matches!(
@@ -1124,10 +1129,6 @@ pub(crate) enum Lookup<S> {
 pub(crate) type MethodLookup<N> = Lookup<ResolvedMethod<N>>;
 
 impl<N> MethodLookup<N> {
-    pub(crate) fn is_retired_wait(&self) -> bool {
-        matches!(self, Self::Missing(name) if name.is_retired_wait())
-    }
-
     pub(crate) fn into_signature(self) -> Option<ResolvedMethod<N>> {
         if let Self::Intrinsic(sig) = self {
             Some(sig)
@@ -1423,7 +1424,8 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
         (B::Task | B::JoinHandle, [item]) => methods!(
             MethodName::Cancel => TaskCancel: (0, P::Void),
             MethodName::IsCancelled => TaskIsCancelled: (0, P::Bool),
-            MethodName::Result => TaskResult: (0, P::Generic(B::TaskResult.source_name(), &[P::Borrowed(item)])),
+            MethodName::Join => TaskJoin: (0, P::Borrowed(item)),
+            MethodName::JoinResult => TaskJoinResult: (0, P::Generic(B::Result.source_name(), &[P::Borrowed(item), P::Named(B::Cancelled)])),
         ),
         (B::BlockingCell, [item]) => methods!(
             MethodName::Get => CellGet: (0, P::Borrowed(item)),
@@ -1556,8 +1558,8 @@ pub(crate) fn builtin_call_runtime_name(callee: &str) -> Option<&'static str> {
         "gc_old_region_reuses" => Some(rt::willow_gc_old_region_reuses),
         "gc_old_regions_released" => Some(rt::willow_gc_old_regions_released),
         "gc_major_collections" => Some(rt::willow_gc_major_collections),
-        "sleep" => Some(rt::willow_timer_value_sleep),
-        "yield" => Some(rt::willow_timer_value_yield),
+        "sleep" => Some(rt::willow_task_sleep),
+        "yield" => Some(rt::willow_task_yield),
         _ => None,
     }
 }

@@ -72,7 +72,7 @@ fn contextual_constructor_twenty_perspectives_and_gc() {
 fn contextual_channel_constructor_preserves_gc_element_kind() {
     let source = r#"
 class Inbox { pub messages: Channel<String>; }
-async fn main() {
+fn main() {
     let inbox = new Inbox(Channel::with_capacity(1));
     inbox.messages.send("retained message");
     let mut i = 0;

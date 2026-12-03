@@ -369,13 +369,7 @@ fn integer_overflow_19_unused_binding_is_checked_by_default() {
 
 #[test]
 fn integer_overflow_20_async_task_faults() {
-    let source = "async fn bump(a: i64) -> i64 {\n\
-                      return a + 1;\n\
-                  }\n\
-                  async fn main() {\n\
-                      let task = spawn bump(9223372036854775807);\n\
-                      println(await task);\n\
-                  }\n";
+    let source = "fn bump(a: i64) -> i64 {\nreturn a + 1;\n}\nfn main() {\nlet task = spawn bump(9223372036854775807);\nprintln(task.join());\n}\n";
     let (out, err, ok) = run_mode(source, false);
     assert!(!ok, "{out}");
     assert!(err.contains("integer overflow: `+` at "), "{err}");
@@ -739,7 +733,7 @@ fn main() {
 
 #[test]
 fn overflow_override_async_fault_and_uncaught_location() {
-    let source = "async fn bump(a: i64) -> i64 { return a + 1; } async fn main() { println(await bump(9223372036854775807)); }";
+    let source = "fn bump(a: i64) -> i64 { return a + 1; } fn main() { println(bump(9223372036854775807)); }";
     for &(release, checks) in POLICIES {
         let (out, err, ok) = run_policy(source, release, checks);
         if checks.unwrap_or(true) {

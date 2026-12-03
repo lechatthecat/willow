@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 fn task_print_values_survive_gc_and_preserve_order() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn worker() {
+fn worker() {
     let text = "managed" + " bytes";
     print(42); print(true); print(1.5); println(text);
     defer println("cleanup");
     gc_collect();
     println(text);
 }
-async fn main() { await worker(); }
+fn main() { worker(); }
 "#,
         &[
             ("WILLOW_WORKERS", "1"),
@@ -144,20 +144,20 @@ fn assert_full_stdout_progress(writers: usize) {
     let starts: String = (0..writers)
         .map(|i| format!("let w{i} = spawn writer();"))
         .collect();
-    let joins: String = (0..writers).map(|i| format!("await w{i};")).collect();
+    let joins: String = (0..writers).map(|i| format!("w{i}.join();")).collect();
     let source = format!(
         r#"
 import std::fs;
-async fn writer() {{
+fn writer() {{
     let mut i = 0;
     while i < 4096 {{ println("{}"); i = i + 1; }}
 }}
-async fn progress() {{
-    while !fs::exists({release_literal}) {{ await yield(); }}
+fn progress() {{
+    while !fs::exists({release_literal}) {{ yield(); }}
     gc_collect();
     match fs::write_string({}, "progress") {{ Ok(_) => {{}}, Err(_) => {{}} }}
 }}
-async fn main() {{ {starts} let p = spawn progress(); await p; {joins} }}
+fn main() {{ {starts} let p = spawn progress(); p.join(); {joins} }}
 "#,
         "x".repeat(4096),
         marker_literal
@@ -236,10 +236,9 @@ fn concurrent_stdout_writers_complete_without_losing_lines() {
     let starts: String = (0..64)
         .map(|i| format!("let w{i} = spawn writer({i});"))
         .collect();
-    let joins: String = (0..64).map(|i| format!("await w{i};")).collect();
+    let joins: String = (0..64).map(|i| format!("w{i}.join();")).collect();
     let source = format!(
-        "async fn writer(n: i64) {{ let mut i = 0; while i < 8 {{ println(n); i = i + 1; }} }}
-         async fn main() {{ {starts} {joins} }}"
+        "fn writer(n: i64) {{ let mut i = 0; while i < 8 {{ println(n); i = i + 1; }} }}\n         fn main() {{ {starts} {joins} }}"
     );
     for workers in ["1", "5"] {
         let (out, ok, timed_out) = compile_and_run_with_env_timeout(
@@ -262,19 +261,19 @@ fn concurrent_stdout_writers_complete_without_losing_lines() {
 #[test]
 fn task_print_completion_does_not_complete_the_next_await() {
     let source = r#"
-async fn value(n: i64, printed: AtomicBool, waiter: i64) -> i64 {
-    while !printed.load() { await yield(); }
-    while !test_task_parked(waiter) { await yield(); }
+fn value(n: i64, printed: AtomicBool, waiter: i64) -> i64 {
+    while !printed.load() { yield(); }
+    while !test_task_parked(waiter) { yield(); }
     return n;
 }
-async fn main() {
+fn main() {
     let mut i = 1;
     while i <= 256 {
         let printed = AtomicBool::new(false);
         let task = spawn value(i, printed, test_current_task());
         println(i);
         printed.store(true);
-        println(await task);
+        println(task.join());
         i = i + 1;
     }
 }
@@ -294,14 +293,13 @@ async fn main() {
 fn task_await_rechecks_share_one_call_site_per_suspension() {
     for awaits in [1, 8, 64] {
         let source = format!(
-            "async fn value() -> i64 {{ return 42; }} \
-             async fn main() {{ let task = spawn value(); {} }}",
-            "println(await task);".repeat(awaits)
+            "fn value() -> i64 {{ return 42; }} fn main() {{ let task = spawn value(); {} }}",
+            "println(task.join());".repeat(awaits)
         );
         let targets = compile_and_collect_relocation_targets_all(&source, &[]);
         let calls = targets
             .iter()
-            .filter(|name| *name == "willow_task_join")
+            .filter(|name| *name == "willow_frame_await")
             .count();
         assert_eq!(calls, awaits);
         println!("awaits={awaits} join_call_sites={calls}");
@@ -311,14 +309,15 @@ fn task_await_rechecks_share_one_call_site_per_suspension() {
 #[test]
 fn task_sleep_deadline_checks_have_linear_code_size() {
     for sleeps in [1, 8, 64] {
-        let source = format!("async fn main() {{ {} }}", "await sleep(1);".repeat(sleeps));
+        let source = format!("fn main() {{ {} }}", "sleep(1);".repeat(sleeps));
         let targets = compile_and_collect_relocation_targets_all(&source, &[]);
         let count = |symbol| targets.iter().filter(|name| *name == symbol).count();
-        // The runtime owns the deadline and its re-checks after early wakes:
-        // one deadline and one wait call per `sleep`, no generated clock reads.
-        assert_eq!(count("willow_timer_value_sleep"), sleeps);
-        assert_eq!(count("willow_timer_value_await"), sleeps);
-        assert_eq!(count("willow_monotonic_millis"), 0);
+        // Each initial arm computes its rounded absolute deadline in one call.
+        // Resumes reuse one clock/check and one bounded timer rearm site.
+        assert_eq!(count("willow_sched_sleep_start"), sleeps);
+        assert_eq!(count("willow_sched_sleep"), sleeps);
+        assert_eq!(count("willow_monotonic_millis"), sleeps);
+        assert_eq!(count("willow_timer_value_await"), 0);
         println!("sleeps={sleeps} sleep_sites={sleeps}");
     }
 }
@@ -327,17 +326,17 @@ fn task_sleep_deadline_checks_have_linear_code_size() {
 fn task_sleep_nonpositive_and_repeated_operands_preserve_values() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-async fn main() {
+fn main() {
     let millis = 1;
     let mut i = 0;
     while i < 3 {
-        await sleep(millis);
+        sleep(millis);
         println(millis);
         i = i + 1;
     }
-    await sleep(0);
-    await sleep(-1);
-    await sleep(-9223372036854775807 - 1);
+    sleep(0);
+    sleep(-1);
+    sleep(-9223372036854775807 - 1);
     println("done");
 }
 "#,

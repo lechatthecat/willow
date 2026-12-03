@@ -208,21 +208,15 @@ impl TypeChecker {
 
 #[willow_continuations::checker]
 impl TypeChecker {
-    /// Missing members normally report the receiver first. The retired waits
-    /// historically report independent argument errors before the receiver.
+    /// Report independent operand errors before the missing enclosing call.
+    /// Each operand is checked once, without a nonexistent parameter context.
     pub(super) fn report_missing_method_with_args(
         &mut self,
         diagnostic: Diagnostic,
         args: &[CallArg],
-        args_first: bool,
     ) {
-        if args_first {
-            self.check_discarded_builtin_args(args);
-            self.push(diagnostic);
-        } else {
-            self.push(diagnostic);
-            self.check_discarded_builtin_args(args);
-        }
+        self.check_discarded_builtin_args(args);
+        self.push(diagnostic);
     }
 
     /// Check independent argument errors when there is no parameter context.

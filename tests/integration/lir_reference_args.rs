@@ -822,11 +822,11 @@ fn reference_capture_survives_resize_collection_and_await() {
 import std::collections::Array;
 class Point { pub n: i64; }
 fn grow(a: Array<Point>) -> i64 { a.push(new Point(23)); return 0; }
-async fn pause(n: i64) -> i64 { await yield(); gc_minor_collect(); return n; }
+fn pause(n: i64) -> i64 { yield(); gc_minor_collect(); return n; }
 fn read(p: & Point, ignored: i64) -> i64 { gc_minor_collect(); return p.n; }
-async fn main() {
+fn main() {
     let a: Array<Point> = [new Point(17)];
-    println(read(&a[0], await pause(grow(a))));
+    println(read(&a[0], pause(grow(a))));
 }
 "#;
     let (out, ok) = compile_and_run_with_env(source, &[("WILLOW_GC_STRESS", "all")]);

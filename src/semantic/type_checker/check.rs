@@ -27,24 +27,10 @@ thread_local! {
 
 #[willow_continuations::checker]
 impl TypeChecker {
-    /// Async Rust adapters create a foreign wait even when their returned task
-    /// is not immediately awaited. Seed this at the call site so ordinary
-    /// async-constructor effect masking cannot erase the foreign wait.
-    pub(super) fn check_foreign_call(&mut self, span: Span, is_async: bool) {
-        self.record_direct_lock_effect(span, "extern rust", LockEffectKind::Suspend);
-        if is_async && !self.local.current_async_context {
-            self.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0801,
-                    "an async Rust bridge can only be called inside an async function",
-                )
-                .with_label(Label::primary(
-                    span,
-                    "async Rust call in a non-async function",
-                ))
-                .with_help("make the enclosing function `async` and await the returned task"),
-            );
+    /// A Rust bridge call is a foreign wait for the lock-effect analysis.
+    pub(super) fn check_foreign_call(&mut self, id: ExprId, span: Span) {
+        if !self.local.spawned_calls.contains(&id) {
+            self.record_direct_lock_effect(span, "extern rust", LockEffectKind::Suspend);
         }
     }
 
@@ -286,6 +272,7 @@ impl TypeChecker {
         // Helper effects depend on checked call resolution. Collect their
         // diagnostic sites while checking; solve and replay them afterward.
         self.task_method_calls.clear();
+        self.loan_retention.clear();
 
         // Pass 0: enum identities. Normalizing a written type canonicalizes a
         // bare enum name by lookup, so every enum must be findable before any
@@ -582,18 +569,12 @@ impl TypeChecker {
                 if let Some((id, _)) = checked_argument {
                     self.prechecked_array_args.remove(&id);
                 }
-                let direct = self.is_direct_await(s.id, method.is_async());
-                self.check_async_call_captures(&params, &s.args, method.is_async(), direct);
-                self.note_async_call(s.id, method.is_async());
+                self.check_spawn_captures(s.id, &params, &s.args);
                 self.record_method_use(&s.method, "method", s.span, method.span, &s.args);
                 let result =
                     crate::semantic::generic_inference::substitute(&method.return_type, &bindings);
                 let result = self.normalize_type(&result, s.span);
-                return if method.is_async() {
-                    B::Task.apply(vec![result])
-                } else {
-                    result
-                };
+                return result;
             }
             let Some(Type::Named(ref owner)) =
                 self.instantiate_class("$std::collections::Array", arguments, s.span)
@@ -617,9 +598,10 @@ impl TypeChecker {
             if let Some((id, _)) = checked_argument {
                 self.prechecked_array_args.remove(&id);
             }
-            self.record_lock_effect_call(
+            self.record_spawnable_lock_effect_call(
                 FunctionId::method(TypeId::from_source_name(owner), &s.method),
                 s.span,
+                s.spawn.is_some(),
             );
             return result;
         }
@@ -659,7 +641,7 @@ impl TypeChecker {
             context,
         );
         if let Some(callee) = callee {
-            self.record_lock_effect_call(callee, s.span);
+            self.record_spawnable_lock_effect_call(callee, s.span, s.spawn.is_some());
         }
         result
     }
@@ -805,7 +787,7 @@ impl TypeChecker {
     }
 
     pub(super) fn record_checked_expr(&mut self, expr: &Expr, ty: Type, generation: usize) -> Type {
-        self.check_task_start_site(expr, generation);
+        let ty = self.finish_spawn_site(expr, ty, generation);
         self.record_callable_join(expr, &ty);
         if self.error_generation != 0 {
             self.record_check_failure(
@@ -885,6 +867,9 @@ impl TypeChecker {
             Expr::Call(call) if self.enum_variant_resolutions.contains_key(&call.id) => return,
             // Quantifiers bind a predicate in this callable; there is no call or closure.
             Expr::Call(call) if matches!(call.callee.as_str(), "forall" | "exists") => return,
+            Expr::Call(call) if self.builtin_calls.get(&call.id) == Some(&Intrinsic::TaskJoin) => {
+                vec![Intrinsic::TaskJoin.function_id()]
+            }
             Expr::Call(call) => {
                 if self.symbols.lookup_var(&call.callee).is_some() {
                     Vec::new()
@@ -963,6 +948,14 @@ impl TypeChecker {
             _ => return,
         };
         self.record_indirect_uses(expr, &targets);
+        if self.enforce_send_sync
+            && matches!(
+                expr,
+                Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)
+            )
+        {
+            self.local.call_targets.insert(expr.id(), targets.clone());
+        }
         // Constructors always record them: E0842 refinement looks up each
         // call's panic fact by expression id.
         if self.capture_call_sites || self.local.in_constructor {
@@ -1008,35 +1001,12 @@ impl TypeChecker {
             None
         };
         use crate::semantic::call_graph::UnsupportedInitialization;
-        let unsupported = if let Expr::StaticCall(call) = expr {
-            let class = self
-                .static_call_classes
-                .get(&call.id)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| call.class.clone());
-            self.imported_std_modules
-                .get(&class)
-                .filter(|module| {
-                    // Inspect the borrowed schema, without rebuilding builtin
-                    // parameter types at every call site.
-                    matches!(crate::stdlib_schema::item(&module.module, &call.method).map(|item| &item.kind),
-                        Some(crate::stdlib_schema::StdItemKind::Function { params, .. })
-                        if params.iter().any(|ty| matches!(ty, crate::stdlib_schema::StdType::Fn(_, _))))
-                })
-                .map(|_| UnsupportedInitialization::RuntimeCallback)
-        } else if targets.is_empty() {
-            Some(if inline_callback {
-                UnsupportedInitialization::InlineCallback
-            } else if matches!(expr, Expr::Call(_)) {
-                UnsupportedInitialization::IndirectCall
-            } else if virtual_call.is_some() {
-                UnsupportedInitialization::UnresolvedVirtualCall
-            } else {
-                UnsupportedInitialization::UnresolvedCall
-            })
-        } else {
-            None
-        };
+        let unsupported = self.unsupported_call_initialization(
+            expr,
+            targets.is_empty(),
+            inline_callback,
+            virtual_call.is_some(),
+        );
         for target in &mut targets {
             *target = self.effect_index.local_target(*target);
         }
@@ -1055,8 +1025,13 @@ impl TypeChecker {
         }
         if let Some(target) = virtual_call {
             sites.virtual_spans.entry(target).or_insert(expr.span());
-        } else {
-            for &target in &targets {
+        }
+        // Keep one actual source edge per resolved target, including virtual
+        // expansion. Effect witness paths must not lose the dispatch call site.
+        for &target in &targets {
+            if expr.spawn_keyword().is_none() && sites.spawned_only.contains(&target) {
+                sites.call_spans.insert(target, expr.span());
+            } else {
                 sites.call_spans.entry(target).or_insert(expr.span());
             }
         }
@@ -1066,7 +1041,48 @@ impl TypeChecker {
         // Keep canonical IDs in typed call-site/dispatch metadata, but connect
         // the unit effect graph to its source-local body IDs. Otherwise a
         // self call in an imported module queries its own unfinished effects.
-        sites.targets.extend(targets);
+        for target in targets {
+            sites.record_target(target, expr.spawn_keyword().is_some());
+        }
+    }
+
+    fn unsupported_call_initialization(
+        &self,
+        expr: &Expr,
+        empty_targets: bool,
+        inline_callback: bool,
+        virtual_call: bool,
+    ) -> Option<crate::semantic::call_graph::UnsupportedInitialization> {
+        use crate::semantic::call_graph::UnsupportedInitialization;
+        if let Expr::StaticCall(call) = expr {
+            let class = self
+                .static_call_classes
+                .get(&call.id)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| call.class.clone());
+            self.imported_std_modules
+                .get(&class)
+                .filter(|module| {
+                    // Inspect the borrowed schema, without rebuilding builtin
+                    // parameter types at every call site.
+                    matches!(crate::stdlib_schema::item(&module.module, &call.method).map(|item| &item.kind),
+                        Some(crate::stdlib_schema::StdItemKind::Function { params, .. })
+                        if params.iter().any(|ty| matches!(ty, crate::stdlib_schema::StdType::Fn(_, _))))
+                })
+                .map(|_| UnsupportedInitialization::RuntimeCallback)
+        } else if empty_targets {
+            Some(if inline_callback {
+                UnsupportedInitialization::InlineCallback
+            } else if matches!(expr, Expr::Call(_)) {
+                UnsupportedInitialization::IndirectCall
+            } else if virtual_call {
+                UnsupportedInitialization::UnresolvedVirtualCall
+            } else {
+                UnsupportedInitialization::UnresolvedCall
+            })
+        } else {
+            None
+        }
     }
 
     /// `LIMIT()` where `LIMIT` is a module-level `const`: a
@@ -1218,7 +1234,6 @@ impl TypeChecker {
             Expr::StaticField(s) => self.resolve_static_field_read(&s.class, &s.field, s.span),
             Expr::New(_) => unreachable!("construction handled above"),
             Expr::ObjectLiteral(o) => self.check_object_literal(o),
-            Expr::Await(a) => self.check_await_expr(a),
             Expr::Select(s) => {
                 self.record_direct_lock_effect(s.span, "select", LockEffectKind::Suspend);
                 self.check_select(s);
@@ -1233,6 +1248,15 @@ impl TypeChecker {
             Expr::ArrayLiteral(elements, _span, _) => self.check_array_literal(elements),
             Expr::Index(arr, index, span, _) => self.check_index(arr, index, *span),
         }
+    }
+
+    pub(super) fn reject_reference_function_value(&mut self, name: &str, span: Span) {
+        self.push(Self::error_at(
+            ErrorCode::E1012,
+            format!("`{name}` has reference parameters and cannot be used as a function value"),
+            span,
+            "function value signatures accept value parameters only",
+        ).with_help("call this function directly, or use a value-parameter lambda that calls it with explicit references"));
     }
 
     fn check_variable_value(&mut self, expr: &Expr, name: &str, span: &Span) -> Type {
@@ -1277,7 +1301,7 @@ impl TypeChecker {
             } else {
                 self.local.callable_causes.remove(span);
             }
-            if let Some((uses, _)) = self.local.inferred_maps.get_mut(&info.declaration_span) {
+            if let Some(uses) = self.local.inferred_maps.get_mut(&info.declaration_span) {
                 uses.push(expr.id());
                 self.local.pending_map_uses.insert(expr.id());
             }
@@ -1292,15 +1316,18 @@ impl TypeChecker {
             }
             let params = info.params.clone();
             let ret = info.return_type.clone();
-            // An async function has no plain entry point (a call
-            // creates its Task), and a builtin is lowered inline at
-            // each call site, so neither has an address to take. Builtins are the functions without a
-            //
-            // source declaration; a few are defined as real functions.
-            let is_async = info.is_async;
-            let not_addressable = if is_async {
-                Some("an async function")
-            } else if info.declaration_span == Span::dummy()
+            if info
+                .param_infos
+                .iter()
+                .any(|param| matches!(param.mode, ParamMode::Reference { .. }))
+            {
+                self.reject_reference_function_value(name, *span);
+                return Self::error_type();
+            }
+            // A builtin is lowered inline at each call site, so it has no
+            // address to take. Builtins are the functions without a source
+            // declaration; a few are defined as real functions.
+            let not_addressable = if info.declaration_span == Span::dummy()
                 && !crate::semantic::intrinsics::ADDRESSABLE_BUILTINS.contains(&name)
             {
                 Some("a builtin function")
@@ -1326,17 +1353,11 @@ impl TypeChecker {
                     )
                     .with_label(Label::primary(*span, "named here as a value"))
                     .with_help(format!(
-                        "wrap the call in a lambda instead: `|{typed}| {}{name}({args})`",
-                        if is_async { "spawn " } else { "" }
+                        "wrap the call in a lambda instead: `|{typed}| {name}({args})`"
                     )),
                 );
                 // The type the call would have, so uses of the
                 // value do not report follow-on errors.
-                let ret = if is_async {
-                    Type::Generic("Task".into(), vec![ret])
-                } else {
-                    ret
-                };
                 return Type::Fn(params, Box::new(ret));
             }
             let arity = params.len();
@@ -1565,7 +1586,9 @@ impl TypeChecker {
                             .with_label(Label::primary(c.span, "wrong number of arguments")),
                         );
                     }
-                    self.check_value_call_args(param_types, &c.args);
+                    let params = value_param_infos(param_types);
+                    self.check_call_args_against_param_infos(&params, &c.args, false);
+                    self.check_spawn_captures(c.id, &params, &c.args);
                     return ret.as_ref().clone();
                 }
                 ty => {
@@ -1631,18 +1654,83 @@ impl TypeChecker {
                 );
             }
             if info.foreign {
-                self.check_foreign_call(c.span, info.is_async);
+                self.check_foreign_call(c.id, c.span);
             }
             self.check_call_args_against_param_infos(&info.param_infos, &c.args, false);
-            let direct = self.is_direct_await(c.id, info.is_async);
-            self.check_async_call_captures(&info.param_infos, &c.args, info.is_async, direct);
-            self.note_async_call(c.id, info.is_async);
+            self.check_spawn_captures(c.id, &info.param_infos, &c.args);
             self.record_sending_call(c.id, &info, &c.args);
+            if info.declaration_span == Span::dummy()
+                && info.module_path.is_none()
+                && c.spawn.is_none()
+                && matches!(c.callee.as_str(), "sleep" | "yield")
+            {
+                let operation = if c.callee == "sleep" {
+                    "sleep"
+                } else {
+                    "yield"
+                };
+                self.record_direct_lock_effect(c.span, operation, LockEffectKind::Suspend);
+            }
             if let Some(operation) = self.imported_blocking_std_functions.get(&c.callee).copied() {
                 self.record_direct_lock_effect(c.span, operation, LockEffectKind::Block);
             }
-            self.record_lock_effect_call(FunctionId::free_from_source_name(&c.callee), c.span);
+            self.record_spawnable_lock_effect_call(
+                FunctionId::free_from_source_name(&c.callee),
+                c.span,
+                c.spawn.is_some(),
+            );
             return function_call_return_type(&info);
+        }
+
+        // Join is variadic, but still resolved after local/imported/user
+        // functions. Parser spelling never determines its semantic identity.
+        if c.callee == "join" {
+            self.reject_reference_args("join", &c.args);
+            let mut outputs = Vec::with_capacity(c.args.len());
+            for arg in &c.args {
+                let task = self.check_expr(&arg.expr);
+                if let Some(output) = builtin_types::unary_arg(&task, B::Task) {
+                    outputs.push(output.clone());
+                } else {
+                    self.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            ErrorCode::E0201,
+                            "join expects task arguments",
+                        )
+                        .with_label(Label::primary(arg.span, "expected Task<T>")),
+                    );
+                    outputs.push(Self::error_type());
+                }
+            }
+            if outputs.is_empty() {
+                self.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0201,
+                        "join expects at least one task",
+                    )
+                    .with_label(Label::primary(c.span, "missing task argument")),
+                );
+                return Self::error_type();
+            }
+            self.builtin_calls.record(
+                c.id,
+                crate::semantic::intrinsics::BuiltinMethod::Intrinsic(Intrinsic::TaskJoin),
+                c.args.len(),
+                c.args.len(),
+            );
+            if c.spawn.is_none() {
+                self.record_direct_lock_effect(c.span, "join", LockEffectKind::Suspend);
+            }
+            return if outputs.len() == 1 {
+                outputs.pop().unwrap()
+            } else {
+                self.normalize_type(
+                    &Type::Generic(crate::parser::tuples::name(outputs.len()), outputs),
+                    c.span,
+                )
+            };
         }
 
         // Prelude constructors can infer their payload without an outer
@@ -1718,76 +1806,6 @@ impl TypeChecker {
             .iter()
             .find(|name| name.as_ref() == head)
             .map(|name| name.to_string())
-    }
-
-    fn check_await_expr(&mut self, a: &AwaitExpr) -> Type {
-        self.record_direct_lock_effect(a.span, "await", LockEffectKind::Suspend);
-        let errors_before = self.error_generation;
-        let outer_operand = self.local.awaited_operand.replace(a.expr.id());
-        let awaited_ty = self.check_expr(&a.expr);
-        self.local.awaited_operand = outer_operand;
-        if !self.local.current_async_context {
-            self.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0801,
-                    "`await` can only be used inside an async function",
-                )
-                .with_label(Label::primary(
-                    a.span,
-                    "`await` used in a non-async function",
-                ))
-                .with_help("make the enclosing function `async`"),
-            );
-            return Type::Void;
-        }
-        if Self::contains_error_type(&awaited_ty) || self.error_generation != errors_before {
-            return Self::error_type();
-        }
-        // `Task<T>`/`JoinHandle<T>` yield `T`; `Future<T>` yields `T`;
-        // `await task.result()` is the same wait, same
-        // frame and same waiter registration as `await task` — only the
-        // cancelled mapping differs, so `TaskResult<T>` yields
-        // `Result<T, Cancelled>`. `JoinHandle<T>` must be here because
-        // it is what E0812 tells users to migrate `join()` to.
-        match await_output_type(&awaited_ty) {
-            Some(ty) => ty,
-            None => {
-                let other = awaited_ty;
-                if let Some(replacement) = self.sync_fs_await_replacement(&a.expr) {
-                    self.push(
-                        Diagnostic::new(
-                            Severity::Error,
-                            ErrorCode::E0803,
-                            "synchronous filesystem operations cannot be awaited",
-                        )
-                        .with_label(Label::primary(
-                            a.expr.span(),
-                            format!(
-                                "this call returns `{}` immediately",
-                                self.diagnostic_type_name(&other)
-                            ),
-                        ))
-                        .with_help(format!(
-                            "use `await {replacement}(...)` to run on the blocking pool, or remove `await` to keep the synchronous call"
-                        )),
-                    );
-                    return Type::Void;
-                }
-                self.push(
-                    Diagnostic::new(
-                        Severity::Error,
-                        ErrorCode::E0803,
-                        format!("cannot await value of type `{}`", self.diagnostic_type_name(&other)),
-                    )
-                    .with_label(Label::primary(a.expr.span(), "expected an awaitable"))
-                    .with_help(
-                        "await only `Task<T>` values returned by async functions or `Future<T>` runtime APIs",
-                    ),
-                );
-                Type::Void
-            }
-        }
     }
 
     pub(super) fn check_print_expr(&mut self, arg: &Expr, newline: &bool) -> Type {
@@ -1943,18 +1961,18 @@ impl TypeChecker {
             Intrinsic::CellSet => Some(("BlockingCell.set", LockEffectKind::Block)),
             Intrinsic::RwCellRead => Some(("BlockingRwCell.read", LockEffectKind::Block)),
             Intrinsic::RwCellWrite => Some(("BlockingRwCell.write", LockEffectKind::Block)),
-            _ => id
-                .channel_wait_name()
-                .map(|name| (name, LockEffectKind::Suspend)),
+            _ => id.wait_name().map(|name| (name, LockEffectKind::Suspend)),
         });
-        if let Some((operation, kind)) = effect {
+        if let Some((operation, kind)) = effect
+            && !(call.spawn.is_some() && kind == LockEffectKind::Suspend)
+        {
             self.record_direct_lock_effect(call.span, operation, kind);
         }
     }
 
     /// Synchronous compatibility file APIs execute on the current native
     /// worker. Their `_async` counterparts only create a Task here and suspend
-    /// later at `await`, so they are intentionally absent.
+    /// later when joined, so they are intentionally absent.
     fn record_static_builtin_lock_effect(&mut self, call: &StaticCallExpr) {
         let is_fs = call.class == "fs"
             || call.class == "std::fs"
@@ -1974,42 +1992,6 @@ impl TypeChecker {
         };
         if let Some(operation) = operation {
             self.record_direct_lock_effect(call.span, operation, LockEffectKind::Block);
-        }
-    }
-
-    /// Migration target when `await` is applied to an unsuffixed synchronous
-    /// std::fs call. The explicit suffix keeps sync compatibility and makes the
-    /// scheduling effect visible at the call site.
-    fn sync_fs_await_replacement(&self, expr: &Expr) -> Option<String> {
-        let sync_method = |method: &str| {
-            matches!(
-                method,
-                "read_to_string" | "write_string" | "exists" | "remove_file"
-            )
-        };
-        match expr {
-            Expr::StaticCall(call) => {
-                let is_fs = call.class == "fs"
-                    || call.class == "std::fs"
-                    || self
-                        .imported_std_modules
-                        .get(&call.class)
-                        .is_some_and(|module| module.module == "fs");
-                (is_fs && sync_method(&call.method)).then(|| {
-                    QualifiedName::join(&call.class, format_args!("{}_async", call.method))
-                })
-            }
-            Expr::Call(call) => self
-                .imported_blocking_std_functions
-                .get(&call.callee)
-                .and_then(|operation| {
-                    QualifiedName::new(operation)
-                        .split_last()
-                        .map(|(_, method)| method)
-                })
-                .filter(|method| sync_method(method))
-                .map(|method| QualifiedName::join("fs", format_args!("{method}_async"))),
-            _ => None,
         }
     }
 
@@ -2073,7 +2055,6 @@ impl TypeChecker {
         {
             return self.check_super_method_call(m, *super_span);
         }
-        let outer_receiver = self.local.receiver_operand.replace(m.object.id());
         let obj_ty = match expected_receiver {
             Some(expected) => self.check_argument_expecting(&m.object, expected, checked),
             // A method can resolve an omitted enum parameter (for example
@@ -2081,7 +2062,6 @@ impl TypeChecker {
             // use the ordinary inference boundary.
             None => self.check_branch_value(&m.object),
         };
-        self.local.receiver_operand = outer_receiver;
         if Self::contains_error_type(&obj_ty) {
             for arg in &m.args {
                 self.check_expr(&arg.expr);
@@ -2235,7 +2215,7 @@ impl TypeChecker {
             MethodLookup::Intrinsic(sig)
                 if matches!(
                     sig.intrinsic,
-                    Intrinsic::TaskResult | Intrinsic::TaskCancel | Intrinsic::TaskIsCancelled
+                    Intrinsic::TaskCancel | Intrinsic::TaskIsCancelled
                 ) =>
             {
                 self.check_builtin_arity(
@@ -2265,11 +2245,6 @@ impl TypeChecker {
                 );
                 return sig.return_type(|_| None);
             }
-            MethodLookup::Missing(wait)
-                if wait.is_retired_wait() && is_task_handle_type(obj_ty) =>
-            {
-                return self.check_retired_task_wait(obj_ty, m, spelling, wait);
-            }
             MethodLookup::Missing(name) => {
                 if let Some(attempted) = name.channel()
                     && !matches!(obj_ty, Type::Named(class) if self.symbols.lookup_class(class).is_some())
@@ -2296,15 +2271,9 @@ impl TypeChecker {
         }
         self.check_task_method_call(obj_ty, m, spelling);
         for callee in self.method_effect_ids(obj_ty, spelling) {
-            self.record_lock_effect_call(callee, m.span);
+            self.record_spawnable_lock_effect_call(callee, m.span, m.spawn.is_some());
         }
-        self.resolve_method(
-            obj_ty,
-            m,
-            spelling,
-            true,
-            Some((name, lookup.into_signature())),
-        )
+        self.resolve_method(obj_ty, m, spelling, Some((name, lookup.into_signature())))
     }
 
     fn report_renamed_method(&mut self, obj_ty: &Type, m: &MethodCallExpr, current: &str) {
@@ -2396,14 +2365,6 @@ fn defer_control_flow_violations(body: &DeferBody) -> Vec<(Span, &'static str)> 
     stmt_violations
 }
 
-fn defer_body_contains_suspend(body: &DeferBody) -> bool {
-    let mut contains = false;
-    walk_defer_body(body, &mut |_| {}, &mut |expr| {
-        contains |= matches!(expr, Expr::Await(_) | Expr::Select(_));
-    });
-    contains
-}
-
 /// Whether this deferred AST directly contains the compiler-known
 /// `recover()` builtin. The generic defer walker deliberately treats lambdas
 /// as opaque, so a helper/lambda cannot inherit the caller's recovery
@@ -2414,73 +2375,6 @@ pub(crate) fn defer_body_contains_direct_recover(body: &DeferBody) -> bool {
         contains |= matches!(expr, Expr::Call(call) if call.callee == "recover");
     });
     contains
-}
-
-const DEFER_ASYNC_HELP: &str =
-    "perform the async cleanup explicitly, or defer a synchronous helper";
-
-fn defer_async_call_span(body: &DeferBody, expr_types: &HashMap<ExprId, Type>) -> Option<Span> {
-    let mut found = None;
-    // An awaited call is already reported by the suspension error; the walk
-    // visits each `await` before its operand.
-    let mut awaited: Option<ExprId> = None;
-    walk_defer_body(body, &mut |_| {}, &mut |expr| {
-        if let Expr::Await(a) = expr {
-            awaited = Some(a.expr.id());
-            return;
-        }
-        if awaited.take() == Some(expr.id()) {
-            return;
-        }
-        if found.is_some()
-            || !matches!(
-                expr,
-                Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)
-            )
-        {
-            return;
-        }
-        if expr_types.get(&expr.id()).is_some_and(|ty| {
-            builtin_types::resolve(ty)
-                .is_some_and(|resolved| matches!(resolved.id, B::Task | B::Future))
-        }) {
-            found = Some(expr.span());
-        }
-    });
-    found
-}
-
-fn defer_scheduler_drive_span(
-    body: &DeferBody,
-    builtin_calls: &crate::semantic::intrinsics::BuiltinCalls,
-) -> Option<(Span, &'static str)> {
-    let mut statement = None;
-    let mut expression = None;
-    walk_defer_body(
-        body,
-        &mut |stmt| {
-            if statement.is_none()
-                && let Stmt::Lock(lock) = stmt
-            {
-                statement = Some((lock.span, "lock"));
-            }
-        },
-        &mut |expr| {
-            if expression.is_some() {
-                return;
-            }
-            let Expr::MethodCall(call) = expr else {
-                return;
-            };
-            if let Some(name) = builtin_calls
-                .candidate(&call.id)
-                .and_then(|id| id.channel_wait_name())
-            {
-                expression = Some((call.span, name));
-            }
-        },
-    );
-    statement.or(expression)
 }
 
 /// Perspectives for the checker's virtual-dispatch resolution in the E2604

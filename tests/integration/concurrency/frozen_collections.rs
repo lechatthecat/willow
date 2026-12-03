@@ -73,8 +73,8 @@ fn test_frozen_array_is_sync_passable_to_async() {
     let (ok, stderr) = compile_with_data_race_check(
         r#"
 import std::collections::Array;
-async fn t(fa: FrozenArray<i64>) -> i64 { await sleep(1); return fa.len(); }
-async fn main() { let fa = [1, 2, 3].freeze(); println(await t(fa)); }
+fn t(fa: FrozenArray<i64>) -> i64 { sleep(1); return fa.len(); }
+fn main() { let fa = [1, 2, 3].freeze(); println(t(fa)); }
 "#,
     );
     assert!(ok, "FrozenArray<i64> should be Sync: {stderr}");
@@ -85,8 +85,8 @@ fn test_frozen_array_string_is_sync() {
     let (ok, _) = compile_with_data_race_check(
         r#"
 import std::collections::Array;
-async fn t(fa: FrozenArray<String>) -> i64 { await sleep(1); return fa.len(); }
-async fn main() { let fa: Array<String> = ["a", "b"]; println(await t(fa.freeze())); }
+fn t(fa: FrozenArray<String>) -> i64 { sleep(1); return fa.len(); }
+fn main() { let fa: Array<String> = ["a", "b"]; println(t(fa.freeze())); }
 "#,
     );
     assert!(ok);
@@ -98,12 +98,12 @@ fn test_frozen_array_of_array_not_sync_rejected() {
     let (ok, _) = compile_with_data_race_check(
         r#"
 import std::collections::Array;
-async fn t(fa: FrozenArray<Array<i64>>) -> i64 { await sleep(1); return fa.len(); }
-async fn main() {
+fn t(fa: FrozenArray<Array<i64>>) -> i64 { sleep(1); return fa.len(); }
+fn main() {
     let inner: Array<i64> = [1];
     let outer: Array<Array<i64>> = [inner];
     let h = spawn t(outer.freeze());
-    println(await h);
+    println(h.join());
 }
 "#,
     );
@@ -168,11 +168,11 @@ fn test_frozen_map_is_sync_passable_to_async() {
     let (ok, stderr) = compile_with_data_race_check(
         r#"
 import std::collections::Map;
-async fn t(fm: FrozenMap<String, i64>) -> i64 { await sleep(1); return fm.len(); }
-async fn main() {
+fn t(fm: FrozenMap<String, i64>) -> i64 { sleep(1); return fm.len(); }
+fn main() {
     let m: Map<String, i64> = Map::new();
     m.insert("a", 1);
-    println(await t(m.freeze()));
+    println(t(m.freeze()));
 }
 "#,
     );

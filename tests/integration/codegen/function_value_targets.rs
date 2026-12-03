@@ -1,32 +1,9 @@
 use super::*;
 
-// ── Which functions are function values ───────────────────────
-//
-// A named function used as a value compiles to the address of its symbol. An
-// item-imported function has one too, under the name its import binds; an
-// async function (a call creates its Task) and a builtin lowered inline at
-// each call have none, so the checker rejects them with E1012 instead of
-// leaving code generation to fail. `pow`/`powf` are real functions.
-//
-// 23 perspectives:
-//   1 local function value (baseline)      13 E1012: imported async function
-//   2 imported value bound to a local      14 E1012: builtin `sleep`
-//   3 imported value to imported apply     15 E1012: zero-parameter builtin
-//   4 imported value to local apply        16 `pow`/`powf` stay values
-//   5 imported value returned from a fn    17 E1012: async passed as argument
-//   6 imported String function value      18 E1012 alone, no follow-on error
-//   7 imported zero-parameter value        19 async call through a lambda runs
-//   8 imported value to Option.map         20 builtin through a lambda runs
-//   9 imported value in an async frame     21 zero-arg builtin through a lambda
-//  10 same name in two units               22 direct async/builtin calls stay
-//  11 imported value inside a library      23 imported value under a lock
-//  12 E1012: local async function
+// Named functions retain ordinary and explicit-spawn entries even when they
+// suspend. Inline-only builtins require a lambda; pow/powf are addressable.
 
-const WORKER: &str = "pub fn twice(x: i64) -> i64 { return x * 2; }\n\
-pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\n\
-pub fn shout(s: String) -> String { return s + \"!\"; }\n\
-pub fn seven() -> i64 { return 7; }\n\
-pub async fn later(x: i64) -> i64 { await sleep(1); return x; }\n";
+const WORKER: &str = "pub fn twice(x: i64) -> i64 { return x * 2; }\npub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\npub fn shout(s: String) -> String { return s + \"!\"; }\npub fn seven() -> i64 { return 7; }\npub fn later(x: i64) -> i64 { sleep(1); return x; }\n";
 
 fn run_project(name: &str, files: &[(&str, &str)]) -> (String, String) {
     let project = TestProject::new(name, files);
@@ -129,7 +106,7 @@ fn fn_value_target_08_imported_value_to_option_map() {
 fn fn_value_target_09_imported_value_in_async_frame() {
     let out = run_with_worker(
         "fvt09",
-        "import worker::twice;\nasync fn run(f: fn(i64) -> i64) -> i64 { await sleep(1); return f(3); }\nasync fn main() { let f = twice; println(await run(f)); }\n",
+        "import worker::twice;\nfn run(f: fn(i64) -> i64) -> i64 { sleep(1); return f(3); }\nfn main() { let f = twice; println(run(f)); }\n",
     );
     assert_eq!(out, "6\n");
 }
@@ -174,44 +151,28 @@ fn fn_value_target_11_imported_value_inside_library() {
 }
 
 #[test]
-fn fn_value_target_12_local_async_function_rejected() {
-    let out = rejected_e1012(
-        "fvt12",
-        &[(
-            "main.wi",
-            "async fn work(x: i64) -> i64 { await sleep(1); return x + 1; }\nasync fn main() { let f = work; println(1); }\n",
-        )],
+fn fn_value_target_12_local_waiting_function_value() {
+    let (out, ok) = compile_and_run(
+        "fn work(x: i64) -> i64 { yield(); return x + 1; } fn main() { let f = work; println(f(40)); println((spawn f(41)).join()); }",
     );
-    assert!(
-        out.contains("`work` is an async function and cannot be used as a function value"),
-        "{out}"
-    );
-    assert!(out.contains("`|a0: i64| spawn work(a0)`"), "{out}");
+    assert!(ok, "{out}");
+    assert_eq!(out, "41\n42\n");
 }
 
 #[test]
-fn fn_value_target_13_imported_async_function_rejected() {
-    let out = rejected_e1012(
+fn fn_value_target_13_imported_waiting_function_value() {
+    let out = run_with_worker(
         "fvt13",
-        &[
-            ("worker.wi", WORKER),
-            (
-                "main.wi",
-                "import worker::later;\nasync fn main() { let f = later; println(1); }\n",
-            ),
-        ],
+        "import worker::later; fn main() { let f = later; println(f(40)); println((spawn f(41)).join()); }",
     );
-    assert!(out.contains("`later` is an async function"), "{out}");
+    assert_eq!(out, "40\n41\n");
 }
 
 #[test]
 fn fn_value_target_14_builtin_sleep_rejected() {
     let out = rejected_e1012(
         "fvt14",
-        &[(
-            "main.wi",
-            "async fn main() { let s = sleep; await s(1); }\n",
-        )],
+        &[("main.wi", "fn main() { let s = sleep; s(1); }\n")],
     );
     assert!(
         out.contains("`sleep` is a builtin function and cannot be used as a function value"),
@@ -233,42 +194,36 @@ fn fn_value_target_15_zero_parameter_builtin_rejected() {
 #[test]
 fn fn_value_target_16_pow_builtins_stay_values() {
     let (out, ok) = compile_and_run(
-        "fn main() { let p = pow; let q: fn(f64, f64) -> f64 = powf; println(p(2.0, 3.0) == q(2.0, 3.0)); }\n",
+        "fn main() { let p = pow; let q: fn(f64, f64) -> f64 = powf; println(p(2.0, 3.0) == q(2.0, 3.0)); println((spawn p(2.0, 3.0)).join() == (spawn q(2.0, 3.0)).join()); }\n",
     );
     assert!(ok, "{out}");
-    assert_eq!(out, "true\n");
+    assert_eq!(out, "true\ntrue\n");
 }
 
 #[test]
-fn fn_value_target_17_async_passed_as_argument_rejected() {
-    let out = rejected_e1012(
-        "fvt17",
-        &[(
-            "main.wi",
-            "async fn work(x: i64) -> i64 { return x; }\nfn apply(f: fn(i64) -> Task<i64>, x: i64) -> Task<i64> { return f(x); }\nasync fn main() { println(await apply(work, 1)); }\n",
-        )],
+fn fn_value_target_17_waiting_function_passed_as_argument() {
+    let (out, ok) = compile_and_run(
+        "fn work(x: i64) -> i64 { yield(); return x; } fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); } fn main() { println(apply(work, 1)); println((spawn apply(work, 2)).join()); }",
     );
-    assert!(out.contains("`work` is an async function"), "{out}");
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n2\n");
 }
 
-/// The rejected value keeps the call's type, so awaiting its result reports
-/// nothing further.
 #[test]
-fn fn_value_target_18_rejection_has_no_follow_on_errors() {
-    let out = rejected_e1012(
-        "fvt18",
-        &[(
-            "main.wi",
-            "async fn work(x: i64) -> i64 { return x; }\nasync fn main() { let f = work; let t = f(1); println(await t); }\n",
-        )],
+fn fn_value_target_18_function_result_does_not_implicitly_become_task() {
+    let (ok, stderr) = compile_with_compiler_env(
+        "fn work(x: i64) -> i64 { yield(); return x; } fn main() { let f: fn(i64) -> Task<i64> = work; }",
+        &[],
     );
-    assert_eq!(out.matches("error[").count(), 1, "{out}");
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("mismatched types"), "{stderr}");
+    assert_eq!(stderr.matches("error[").count(), 1, "{stderr}");
 }
 
 #[test]
 fn fn_value_target_19_async_call_through_lambda_runs() {
     let (out, ok) = compile_and_run(
-        "async fn work(x: i64) -> i64 { await sleep(1); return x + 1; }\nasync fn main() { let f = |a0: i64| spawn work(a0); println(await f(41)); }\n",
+        "fn work(x: i64) -> i64 { sleep(1); return x + 1; }\nfn main() { let f = |a0: i64| spawn work(a0); println(f(41).join()); }\n",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "42\n");
@@ -277,7 +232,7 @@ fn fn_value_target_19_async_call_through_lambda_runs() {
 #[test]
 fn fn_value_target_20_builtin_through_lambda_runs() {
     let (out, ok) = compile_and_run(
-        "async fn main() { let s = |a0: i64| sleep(a0); await s(1); let p = |a0: f64, a1: f64| pow(a0, a1); println(p(2.0, 3.0) == 8.0); }\n",
+        "fn main() { let s = |a0: i64| sleep(a0); s(1); let p = |a0: f64, a1: f64| pow(a0, a1); println(p(2.0, 3.0) == 8.0); }\n",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\n");
@@ -294,7 +249,7 @@ fn fn_value_target_21_zero_argument_builtin_through_lambda_runs() {
 #[test]
 fn fn_value_target_22_direct_async_and_builtin_calls_unaffected() {
     let (out, ok) = compile_and_run(
-        "async fn work(x: i64) -> i64 { await sleep(1); return x; }\nasync fn main() { println(await work(5)); gc_collect(); println(pow(2.0, 2.0) == 4.0); }\n",
+        "fn work(x: i64) -> i64 { sleep(1); return x; }\nfn main() { println(work(5)); gc_collect(); println(pow(2.0, 2.0) == 4.0); }\n",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "5\ntrue\n");
@@ -304,7 +259,7 @@ fn fn_value_target_22_direct_async_and_builtin_calls_unaffected() {
 fn fn_value_target_23_imported_value_under_lock() {
     let out = run_with_worker(
         "fvt23",
-        "import worker::twice;\nimport worker::apply;\nasync fn main() { let m = Mutex::new(20); lock m as v { println(apply(twice, v + 1)); } }\n",
+        "import worker::twice;\nimport worker::apply;\nfn main() { let m = Mutex::new(20); lock m as v { println(apply(twice, v + 1)); } }\n",
     );
     assert_eq!(out, "42\n");
 }

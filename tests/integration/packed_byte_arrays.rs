@@ -82,16 +82,16 @@ fn packed_byte_arrays_async_and_captured_owner() {
     modes(
         r#"
 import std::collections::Array;
-async fn modify(values: Array<u8>) {
- await sleep(1); values.push(255); gc_minor_collect(); values[0] = 128;
+fn modify(values: Array<u8>) {
+ sleep(1); values.push(255); gc_minor_collect(); values[0] = 128;
 }
-async fn produce() -> Array<u8> { await sleep(1); return [0, 200, 255]; }
+fn produce() -> Array<u8> { sleep(1); return [0, 200, 255]; }
 fn growing(values: Array<u8>) -> u8 { values.push(9); gc_minor_collect(); gc_collect(); return 77; }
 fn set(value: &mut u8, next: u8) { gc_minor_collect(); value = next; }
-async fn main() {
- let fresh: Array<u8> = [0]; await modify(fresh);
+fn main() {
+ let fresh: Array<u8> = [0]; modify(fresh);
  println(fresh.to_string());
- let returned = await produce(); println(returned.to_string());
+ let returned = produce(); println(returned.to_string());
  let one: Array<u8> = [1];
  set(&one[0], growing(one));
  // An element borrow retains the captured buffer, not the grown handle.

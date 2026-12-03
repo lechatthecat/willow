@@ -325,7 +325,7 @@ fn rust_panic_stops_before_continuation_without_crossing_ffi() {
 fn scheduler_task_routes_foreign_call_and_continues() {
     let f = Fixture::new();
     f.sources(
-        "import native::touch; async fn main() { touch(); println(987654321); }",
+        "import native::touch; fn main() { touch(); println(987654321); }",
         "pub fn touch() { assert!(std::thread::current().name().unwrap_or(\"\").starts_with(\"willow-rust-blocking\")); }",
     );
     let output = f.successful(&["run", "--offline"]);
@@ -485,7 +485,7 @@ fn direct_and_indirect_foreign_calls_are_rejected_under_mutex_lock() {
         ),
     ] {
         let f = Fixture::new();
-        f.sources(&format!("{declaration} async fn main() {{ let m = Mutex::new(0); {binding} lock m as value {{ {call}; }} }}"), "pub fn touch() {}");
+        f.sources(&format!("{declaration} fn main() {{ let m = Mutex::new(0); {binding} lock m as value {{ {call}; }} }}"), "pub fn touch() {}");
         let output = f.command(&["check", "--offline"]);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -789,7 +789,7 @@ fn independent_project_archives_keep_same_named_rust_functions_distinct() {
 #[test]
 fn imported_foreign_call_is_rejected_under_mutex_lock() {
     let f = Fixture::new();
-    f.sources("import foreign; async fn main() { let m = Mutex::new(0); lock m as value { foreign::touch(); } }", "pub fn touch() {}");
+    f.sources("import foreign; fn main() { let m = Mutex::new(0); lock m as value { foreign::touch(); } }", "pub fn touch() {}");
     fs::write(
         f.root.join("src/foreign.wi"),
         "import native; pub fn touch() { native::touch(); }",
@@ -1202,8 +1202,11 @@ fn packed_byte_bridge_gc_task_and_panic_release_exactly_once() {
     for kind in ["sync", "task", "async"] {
         for fail in [false, true] {
             let f = Fixture::new();
-            let asynchronous = if kind == "sync" { "" } else { "async " };
-            let wait = if kind == "async" { "await " } else { "" };
+            let invoke = if kind == "task" {
+                "(spawn work()).join();"
+            } else {
+                "work();"
+            };
             let entry = if kind == "async" {
                 "owned"
             } else {
@@ -1224,9 +1227,9 @@ fn packed_byte_bridge_gc_task_and_panic_release_exactly_once() {
             };
             let willow = format!(
                 "import std::collections::Array; import native::{entry}; import native::{done};
-                 {asynchronous}fn main() {{ let bytes: Array<u8> = [0, 128, 255]; gc_minor_collect();
-                 let output = {wait}{entry}({input}, {fail}); gc_collect();
-                 println(output.content_equals(bytes)); println({wait}{done}()); }}"
+                 fn work() {{ let bytes: Array<u8> = [0, 128, 255]; gc_minor_collect();
+                 let output = {entry}({input}, {fail}); gc_collect();
+                 println(output.content_equals(bytes)); println({done}()); }} fn main() {{ {invoke} }}"
             );
             if kind == "task" {
                 f.reviewed_sources(&willow, &rust);
@@ -1873,7 +1876,7 @@ fn nonblocking_task_scalar_aggregate_indirect_lock_and_no_wait() {
         r#"
         import native;
         @effects(no_wait) fn helper()->i64 { return native::add(20,22); }
-        async fn main() {
+        fn main() {
             println(helper());
             let f = native::add; println(f(-2, 3));
             println(native::echo("task string"));
@@ -1909,7 +1912,7 @@ fn nonblocking_task_scalar_aggregate_indirect_lock_and_no_wait() {
 #[test]
 fn nonblocking_reviews_expire_on_source_manifest_and_dependency_changes() {
     let f = Fixture::new();
-    let template = r#"import native::add; async fn main() {println(add(20,22));}"#;
+    let template = r#"import native::add; fn main() {println(add(20,22));}"#;
     let source = f.reviewed_sources(template, ADD);
     f.successful(&["check", "--offline"]);
     // Bridge edits, dependency version updates, and feature changes all require review.
@@ -1975,7 +1978,7 @@ fn nonblocking_malformed_and_pure_assertions_fail_closed() {
 fn nonblocking_task_panic_is_contained() {
     let f = Fixture::new();
     f.reviewed_sources(
-        r#"import native::fail; async fn main() {fail(); println(987654321);}"#,
+        r#"import native::fail; fn main() {fail(); println(987654321);}"#,
         "pub fn fail() {panic!(\"task bridge panic\");}",
     );
     let output = f.command(&["run", "--offline"]);
@@ -2053,18 +2056,18 @@ fn nonblocking_many_tasks_gc_and_native_stack() {
         r#"
         import std::collections::Array;
         import native::work; import native::collect_during_call;
-        async fn worker(value:i64)->i64 { return work(value); }
-        async fn heartbeat()->i64 { await yield(); return 99; }
-        async fn main() {
+        fn worker(value:i64)->i64 { return work(value); }
+        fn heartbeat()->i64 { yield(); return 99; }
+        fn main() {
             let beat = spawn heartbeat();
             let tasks: Array<Task<i64>> = [];
             let mut i = 0;
             while i < 128 { tasks.push(spawn worker(i)); i = i + 1; }
             let mut total = 0;
             let mut j = 0;
-            while j < tasks.len() { total = total + await tasks[j]; j = j + 1; }
+            while j < tasks.len() { total = total + tasks[j].join(); j = j + 1; }
             println(total);
-            println(await beat);
+            println(beat.join());
             println(collect_during_call("root survives collection"));
         }
     "#,
@@ -2085,7 +2088,7 @@ fn nonblocking_many_tasks_gc_and_native_stack() {
 #[test]
 fn nonblocking_and_default_entry_validate_revision_on_tasks() {
     let f = Fixture::new();
-    f.reviewed_sources(r#"import native::attempt; async fn main() {attempt();}"#,
+    f.reviewed_sources(r#"import native::attempt; fn main() {attempt();}"#,
         &format!("pub fn attempt() {{ unsafe extern \"C\" {{ fn willow_rust_bridge_enter(revision:u32); }} unsafe {{ willow_rust_bridge_enter({}); }} }}", willow_abi::ffi::WILLOW_RUST_BRIDGE_ABI_REVISION));
     f.successful(&["run", "--offline"]);
 }
@@ -2094,7 +2097,7 @@ fn nonblocking_and_default_entry_validate_revision_on_tasks() {
 fn nonblocking_imported_declaration_under_lock_and_no_wait() {
     let f = Fixture::new();
     fs::write(f.root.join("src/foreign.wi"), "import native; @effects(no_wait) pub fn add(a:i64,b:i64)->i64 { return native::add(a,b); }").unwrap();
-    f.reviewed_sources("import foreign; @effects(no_wait) fn invoke()->i64 { return foreign::add(20,22); } async fn main() { let m = Mutex::new(0); lock m as value { println(invoke()); } }", ADD);
+    f.reviewed_sources("import foreign; @effects(no_wait) fn invoke()->i64 { return foreign::add(20,22); } fn main() { let m = Mutex::new(0); lock m as value { println(invoke()); } }", ADD);
     assert_eq!(
         String::from_utf8_lossy(&f.successful(&["run", "--offline"]).stdout),
         "42\n"
@@ -2129,9 +2132,9 @@ fn nonblocking_foreign_body_allows_other_worker_and_gc_progress() {
     f.reviewed_sources(
         r#"
         import native::started; import native::notify; import native::hold;
-        async fn held()->i64 { return hold(); }
-        async fn other() { while !started() { await yield(); } notify(); }
-        async fn main() { let h = spawn held(); let o = spawn other(); await o; println(await h); }
+        fn held()->i64 { return hold(); }
+        fn other() { while !started() { yield(); } notify(); }
+        fn main() { let h = spawn held(); let o = spawn other(); o.join(); println(h.join()); }
     "#,
         &rust,
     );
@@ -2538,19 +2541,19 @@ fn nonblocking_opaque_close_runs_on_task_cancel() {
     f.reviewed_sources(
         r#"
 import native::Resource; import native::resource; import native::drops; import native::created; import native::mark; import native::Resource_close;
-async fn hold() {
+fn hold() {
     let resource = resource();
     defer Resource_close(resource);
     // Signal only once the cleanup is registered: a cancel requested
     // between `resource()` and the `defer` would rightly skip it.
     mark();
-    await sleep(100000);
+    sleep(100000);
 }
-async fn main() {
+fn main() {
     let task = spawn hold();
-    while !created() { await yield(); }
+    while !created() { yield(); }
     task.cancel();
-    await task.result();
+    task.join_result();
     println(drops());
 }
 "#,
@@ -2585,11 +2588,11 @@ fn main() { let resource = resource(); Resource_close(resource); }
     let source = source.replace(
         "fn main() { let resource = resource(); Resource_close(resource); }",
         r#"
-async fn wait(listener: TcpListener) { await net::accept_async(listener); }
-async fn main() {
+fn wait(listener: TcpListener) { net::accept_async(listener).join(); }
+fn main() {
     let m = Mutex::new(0);
     let listener = net::bind("127.0.0.1:0").unwrap();
-    lock m as value { await wait(listener); }
+    lock m as value { wait(listener); }
 }
 "#,
     );
@@ -2608,7 +2611,7 @@ fn nonblocking_opaque_close_review_controls_direct_execution() {
     let f = Fixture::new();
     let rust = "pub struct Resource; pub fn resource() -> Box<Resource> {Box::new(Resource)}";
     let template = r#"import native::Resource; import native::resource; import native::Resource_close;
-    async fn main() { let r = resource(); defer Resource_close(r); }
+    fn main() { let r = resource(); defer Resource_close(r); }
     "#;
     f.reviewed_sources(template, rust);
     let reviewed_rust = fs::read_to_string(f.root.join("src/native.rs")).unwrap();

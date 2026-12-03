@@ -1,5 +1,7 @@
 //! Runtime proof that Never coercion does not fabricate a value.
-use super::support::{assert_compile_error_contains, compile_and_run};
+use super::support::{
+    assert_compile_error_contains, compile_and_run, compile_and_run_gc_stress_mode,
+};
 
 #[test]
 fn never_values_reachable_branches() {
@@ -58,6 +60,35 @@ fn main() {
 }
 
 #[test]
+fn never_values_recovered_combinator_callback_preserves_assignment() {
+    let (out, ok) = compile_and_run_gc_stress_mode(
+        r#"
+fn stop(n: i64) -> String { yield(); return panic("callback"); }
+fn main() {
+    let mut value = "kept:" + 7.to_string();
+    if true {
+        defer match recover() { Some(info) => println(info.message), None => {} };
+        let input: Option<i64> = Some(1);
+        value = input.map(stop).unwrap();
+    }
+    gc_collect();
+    println(value);
+    if true {
+        defer match recover() { Some(info) => println(info.message), None => {} };
+        let input: Result<i64, bool> = Ok(1);
+        value = input.map(stop).unwrap();
+    }
+    gc_collect();
+    println(value);
+}
+"#,
+        "relocate",
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "callback\nkept:7\ncallback\nkept:7\n");
+}
+
+#[test]
 fn never_values_recovered_constructor_is_rejected() {
     assert_compile_error_contains(
         r#"
@@ -95,13 +126,13 @@ fn never_values_async_recovery_preserves_field() {
     let (out, ok) = compile_and_run(
         r#"
 class C { pub x: i64; }
-async fn main() {
+fn main() {
     let c = new C(42);
     if true {
         defer match recover() { Some(_) => {}, None => {} };
         c.x = false ? panic("first") : panic("second");
     }
-    await yield();
+    yield();
     println(c.x);
     let x: f64 = false ? panic("stop") : 2.5;
     println(x);
@@ -153,11 +184,11 @@ fn main() {
 
 #[test]
 fn never_values_nested_preparations_recover_sync_and_async() {
-    for mode in ["", "async "] {
+    for mode in ["", "yield();"] {
         let source = format!(
             r#"
 class C {{ pub fn take(self, x: &i64, y: i64) -> i64 {{ println("called"); return y; }} }}
-{mode}fn main() {{
+fn main() {{ {mode}
     let c = new C(); let x = 42;
     if true {{
         defer match recover() {{ Some(_) => {{}}, None => {{}} }};

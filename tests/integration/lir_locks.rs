@@ -77,15 +77,15 @@ fn assert_walker_owns(source: &str, functions: &[&str]) {
 fn lir_locks_01_read_modify_write_commits() {
     assert_locks(
         r#"
-async fn bump(m: Mutex<i64>, by: i64) {
+fn bump(m: Mutex<i64>, by: i64) {
     lock m as mut value {
         value = value + by;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await bump(m, 5);
-    await bump(m, 7);
+    bump(m, 5);
+    bump(m, 7);
     lock m as value { println(value); }
 }
 "#,
@@ -101,7 +101,7 @@ async fn main() {
 fn lir_locks_02_fallthrough_releases() {
     assert_locks(
         r#"
-async fn main() {
+fn main() {
     let m = Mutex::new(1);
     lock m as mut value { value = value + 1; }
     lock m as mut value { value = value + 1; }
@@ -119,7 +119,7 @@ async fn main() {
 fn lir_locks_03_return_out_of_the_section_commits_and_releases() {
     assert_locks(
         r#"
-async fn take(m: Mutex<i64>, amount: i64) -> bool {
+fn take(m: Mutex<i64>, amount: i64) -> bool {
     lock m as mut value {
         if value < amount {
             return false;
@@ -128,10 +128,10 @@ async fn take(m: Mutex<i64>, amount: i64) -> bool {
         return true;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(10);
-    println(await take(m, 3));
-    println(await take(m, 100));
+    println(take(m, 3));
+    println(take(m, 100));
     lock m as value { println(value); }
 }
 "#,
@@ -146,7 +146,7 @@ async fn main() {
 fn lir_locks_04_break_out_of_the_section_releases() {
     assert_locks(
         r#"
-async fn until(m: Mutex<i64>, limit: i64) -> i64 {
+fn until(m: Mutex<i64>, limit: i64) -> i64 {
     let mut rounds = 0;
     while true {
         lock m as mut value {
@@ -159,9 +159,9 @@ async fn until(m: Mutex<i64>, limit: i64) -> i64 {
     }
     return rounds;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(3);
-    println(await until(m, 40));
+    println(until(m, 40));
     lock m as value { println(value); }
 }
 "#,
@@ -175,7 +175,7 @@ async fn main() {
 fn lir_locks_05_continue_out_of_the_section_releases() {
     assert_locks(
         r#"
-async fn skipping(m: Mutex<i64>, times: i64) -> i64 {
+fn skipping(m: Mutex<i64>, times: i64) -> i64 {
     let mut i = 0;
     let mut skipped = 0;
     while i < times {
@@ -190,9 +190,9 @@ async fn skipping(m: Mutex<i64>, times: i64) -> i64 {
     }
     return skipped;
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    println(await skipping(m, 6));
+    println(skipping(m, 6));
     lock m as value { println(value); }
 }
 "#,
@@ -209,7 +209,7 @@ async fn main() {
 fn lir_locks_06_loop_inside_the_section_keeps_the_lock() {
     assert_locks(
         r#"
-async fn saturate(m: Mutex<i64>) {
+fn saturate(m: Mutex<i64>) {
     lock m as mut value {
         let mut i = 0;
         while i < 100 {
@@ -221,9 +221,9 @@ async fn saturate(m: Mutex<i64>) {
         }
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await saturate(m);
+    saturate(m);
     lock m as value { println(value); }
 }
 "#,
@@ -240,7 +240,7 @@ async fn main() {
 fn lir_locks_07_defers_run_inside_then_the_lock_goes_back() {
     assert_locks(
         r#"
-async fn traced(m: Mutex<i64>) {
+fn traced(m: Mutex<i64>) {
     defer println("4. outside the section");
     lock m as mut value {
         defer println("2. still holding the lock");
@@ -249,9 +249,9 @@ async fn traced(m: Mutex<i64>) {
     }
     println("3. lock released");
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await traced(m);
+    traced(m);
     lock m as value { println(value); }
 }
 "#,
@@ -269,7 +269,7 @@ async fn main() {
 fn lir_locks_08_panic_recovered_outside_the_section_releases() {
     assert_locks(
         r#"
-async fn risky(m: Mutex<i64>, boom: bool) {
+fn risky(m: Mutex<i64>, boom: bool) {
     defer match recover() {
         Some(info) => println("recovered"),
         None => println("clean"),
@@ -281,10 +281,10 @@ async fn risky(m: Mutex<i64>, boom: bool) {
         }
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await risky(m, true);
-    await risky(m, false);
+    risky(m, true);
+    risky(m, false);
     lock m as value { println(value); }
 }
 "#,
@@ -301,7 +301,7 @@ async fn main() {
 fn lir_locks_09_panic_recovered_inside_the_section_releases() {
     assert_locks(
         r#"
-async fn risky(m: Mutex<i64>) {
+fn risky(m: Mutex<i64>) {
     lock m as mut value {
         defer match recover() {
             Some(info) => println("recovered"),
@@ -311,9 +311,9 @@ async fn risky(m: Mutex<i64>) {
         panic("inside the section");
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    await risky(m);
+    risky(m);
     lock m as mut value { value = value + 10; }
     lock m as value { println(value); }
 }
@@ -330,18 +330,18 @@ async fn main() {
 fn lir_locks_10_repeated_sections_reuse_the_frame_slots() {
     assert_locks(
         r#"
-async fn bump_many(m: Mutex<i64>, times: i64) {
+fn bump_many(m: Mutex<i64>, times: i64) {
     let mut i = 0;
     while i < times {
         lock m as mut value { value = value + 1; }
         i = i + 1;
     }
 }
-async fn main() {
+fn main() {
     let left = Mutex::new(0);
     let right = Mutex::new(100);
-    await bump_many(left, 30);
-    await bump_many(right, 4);
+    bump_many(left, 30);
+    bump_many(right, 4);
     lock left as value { println(value); }
     lock right as value { println(value); }
 }
@@ -362,7 +362,7 @@ fn maybe(fail: bool) -> Result<i64, Boom> {
     if fail { return Result::Err(new Boom(9)); }
     return Result::Ok(5);
 }
-async fn bump(m: Mutex<i64>, fail: bool) -> Result<i64, Boom> {
+fn bump(m: Mutex<i64>, fail: bool) -> Result<i64, Boom> {
     lock m as mut value {
         value = value + 1;
         let extra = maybe(fail)?;
@@ -370,13 +370,13 @@ async fn bump(m: Mutex<i64>, fail: bool) -> Result<i64, Boom> {
         return Result::Ok(value);
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
-    match await bump(m, true) {
+    match bump(m, true) {
         Result::Ok(v) => println(v),
         Result::Err(e) => println(e.code),
     }
-    match await bump(m, false) {
+    match bump(m, false) {
         Result::Ok(v) => println(v),
         Result::Err(e) => println(e.code),
     }
@@ -395,14 +395,14 @@ async fn main() {
 fn lir_locks_12_rwlock_write_section_commits() {
     assert_locks(
         r#"
-async fn publish(l: RwLock<i64>, next: i64) {
+fn publish(l: RwLock<i64>, next: i64) {
     lock write l as mut value {
         value = value + next;
     }
 }
-async fn main() {
+fn main() {
     let l = RwLock::new(1);
-    await publish(l, 41);
+    publish(l, 41);
     lock read l as value { println(value); }
 }
 "#,
@@ -417,15 +417,15 @@ async fn main() {
 fn lir_locks_13_rwlock_read_section_is_shared() {
     assert_locks(
         r#"
-async fn observe(l: RwLock<i64>) -> i64 {
+fn observe(l: RwLock<i64>) -> i64 {
     lock read l as value {
         return value;
     }
 }
-async fn main() {
+fn main() {
     let l = RwLock::new(7);
-    println(await observe(l));
-    println(await observe(l));
+    println(observe(l));
+    println(observe(l));
 }
 "#,
         "7\n7\n",
@@ -439,20 +439,20 @@ async fn main() {
 #[test]
 fn lir_locks_14_concurrent_readers_are_admitted_together() {
     let source = r#"
-async fn reader(l: RwLock<i64>, mine: AtomicBool, theirs: AtomicBool) -> i64 {
+fn reader(l: RwLock<i64>, mine: AtomicBool, theirs: AtomicBool) -> i64 {
     lock read l as value {
         mine.store(true);
         while !theirs.load() { }
         return value;
     }
 }
-async fn main() {
+fn main() {
     let l = RwLock::new(4);
     let first = AtomicBool::new(false);
     let second = AtomicBool::new(false);
     let a = spawn reader(l, first, second);
     let b = spawn reader(l, second, first);
-    println(await a + await b);
+    println(a.join() + b.join());
 }
 "#;
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
@@ -473,23 +473,23 @@ async fn main() {
 fn lir_locks_15_contended_increments_lose_nothing() {
     assert_locks(
         r#"
-async fn bump_many(m: Mutex<i64>, times: i64) {
+fn bump_many(m: Mutex<i64>, times: i64) {
     let mut i = 0;
     while i < times {
         lock m as mut value { value = value + 1; }
         i = i + 1;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let t0 = spawn bump_many(m, 200);
     let t1 = spawn bump_many(m, 200);
     let t2 = spawn bump_many(m, 200);
     let t3 = spawn bump_many(m, 200);
-    await t0;
-    await t1;
-    await t2;
-    await t3;
+    t0.join();
+    t1.join();
+    t2.join();
+    t3.join();
     lock m as value { println(value); }
 }
 "#,
@@ -507,21 +507,21 @@ fn lir_locks_16_handle_in_a_class_field() {
         r#"
 class Account {
     pub balance: Mutex<i64>;
-    pub async fn deposit(self, amount: i64) {
+    pub fn deposit(self, amount: i64) {
         lock self.balance as mut value {
             value = value + amount;
         }
     }
-    pub async fn read_balance(self) -> i64 {
+    pub fn read_balance(self) -> i64 {
         lock self.balance as value {
             return value;
         }
     }
 }
-async fn main() {
+fn main() {
     let account = new Account(Mutex::new(100));
-    await account.deposit(15);
-    println(await account.read_balance());
+    account.deposit(15);
+    println(account.read_balance());
 }
 "#,
         "115\n",
@@ -536,14 +536,14 @@ async fn main() {
 fn lir_locks_17_gc_managed_protected_value_survives_collection() {
     assert_locks(
         r#"
-async fn rename(l: RwLock<String>, name: String) {
+fn rename(l: RwLock<String>, name: String) {
     lock write l as mut value {
         value = name + "!";
     }
 }
-async fn main() {
+fn main() {
     let l = RwLock::new("draft");
-    await rename(l, "published");
+    rename(l, "published");
     gc_collect();
     lock read l as value { println(value); }
 }
@@ -563,15 +563,15 @@ fn lir_locks_18_protected_object_is_mutated_through_the_binding() {
 class Meter {
     pub reads: i64;
 }
-async fn touch(m: Mutex<Meter>) {
+fn touch(m: Mutex<Meter>) {
     lock m as mut value {
         value.reads = value.reads + 1;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(new Meter(0));
-    await touch(m);
-    await touch(m);
+    touch(m);
+    touch(m);
     gc_collect();
     lock m as value { println(value.reads); }
 }
@@ -588,31 +588,31 @@ async fn main() {
 #[test]
 fn lir_locks_19_cancelled_waiter_does_not_wedge_the_lock() {
     let source = r#"
-async fn holder(m: Mutex<i64>, entered: AtomicBool, release: AtomicBool) {
+fn holder(m: Mutex<i64>, entered: AtomicBool, release: AtomicBool) {
     lock m as mut value {
         entered.store(true);
         while !release.load() { }
         value = value + 1;
     }
 }
-async fn waiter(m: Mutex<i64>) {
+fn waiter(m: Mutex<i64>) {
     lock m as mut value {
         value = value + 100;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let entered = AtomicBool::new(false);
     let release = AtomicBool::new(false);
     let held = spawn holder(m, entered, release);
     while !entered.load() {
-        await yield();
+        yield();
     }
     let parked = spawn waiter(m);
     parked.cancel();
     release.store(true);
-    await held;
-    match await parked.result() {
+    held.join();
+    match parked.join_result() {
         Ok(_) => { }
         Err(Cancelled) => { }
     }
@@ -647,7 +647,7 @@ async fn main() {
 #[test]
 fn lir_locks_20_cancelled_holder_commits_then_releases_then_defers() {
     let source = r#"
-async fn victim(m: Mutex<i64>, entered: AtomicBool) {
+fn victim(m: Mutex<i64>, entered: AtomicBool) {
     defer println("outer");
     lock m as mut value {
         defer {
@@ -661,25 +661,25 @@ async fn victim(m: Mutex<i64>, entered: AtomicBool) {
         }
     }
 }
-async fn contender(m: Mutex<i64>) {
+fn contender(m: Mutex<i64>) {
     lock m as mut value {
         value = value + 1;
     }
 }
-async fn main() {
+fn main() {
     let m = Mutex::new(0);
     let victim_entered = AtomicBool::new(false);
     let stopped = spawn victim(m, victim_entered);
     while !victim_entered.load() {
-        await yield();
+        yield();
     }
     let next = spawn contender(m);
     stopped.cancel();
-    match await stopped.result() {
+    match stopped.join_result() {
         Ok(_) => println("unexpected completion"),
         Err(Cancelled) => { }
     }
-    await next;
+    next.join();
     lock m as value { println(value); }
 }
 "#;

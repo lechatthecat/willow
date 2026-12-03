@@ -139,7 +139,7 @@ impl LirOperand {
                 HirExprKind;
                 Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index, Ternary, New,
                 FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg,
-                Range, Await, TryPropagate, Lambda, Match, Select
+                Range, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
         }
     }
@@ -295,11 +295,9 @@ pub enum LirRvalue {
     StaticCall {
         class: TypeId,
         method: String,
-        is_async: bool,
-        /// `await` of this call without `spawn`; `result` is the task's
-        /// output. A declared-async target runs on the caller's stack;
-        /// otherwise the returned task is joined.
-        direct: bool,
+        /// `spawn` of this call: the resolved target starts as a new task and
+        /// the destination is `Task<result>`.
+        spawn: bool,
         args: Vec<LirOperand>,
         arg_types: Vec<Type>,
         result: Type,
@@ -375,13 +373,9 @@ pub enum LirRvalue {
         receiver: LirOperand,
         receiver_ty: Type,
         method: String,
-        /// Can dispatch to an async declaration (including an override).
-        /// A synchronous Task-returning method alone does not set this bit.
-        is_async: bool,
-        /// `await` of this call without `spawn`; `result` is the task's
-        /// output. A declared-async slot runs its resolved target on the
-        /// caller's stack; otherwise the returned task is joined.
-        direct: bool,
+        /// `spawn` of this call: the target is dispatched here and starts as
+        /// a new task; the destination is `Task<result>`.
+        spawn: bool,
         args: Vec<LirOperand>,
         arg_types: Vec<Type>,
         result: Type,
@@ -422,6 +416,9 @@ pub enum LirRvalue {
     IndirectCall {
         callee: LirOperand,
         name: FunctionId,
+        /// `spawn` of this call: the callee starts as a new task and the
+        /// destination is `Task<result>`.
+        spawn: bool,
         args: Vec<LirOperand>,
         params: Vec<Type>,
         result: Type,
@@ -472,6 +469,16 @@ pub fn is_overflow_checked_unary(op: &UnaryOp, operand: &LirOperand, ty: &Type) 
             let layout = ty.integer_layout().unwrap();
             layout.contains(-layout.value(n))
         })
+}
+
+/// The destination of a call rvalue: the call's own result, or `Task<result>`
+/// when the call is spawned.
+fn call_destination(spawn: bool, result: &Type, destination: &Type) -> bool {
+    if spawn {
+        builtin_types::unary_arg(destination, Builtin::Task) == Some(result)
+    } else {
+        destination == result
+    }
 }
 
 impl LirRvalue {
@@ -535,8 +542,8 @@ impl LirRvalue {
             Self::Use(operand) => plain_ty(operand) == Some(&destination.ty),
             Self::StartTask { args, params, output, .. } => matches!(&destination.ty, Type::Generic(name, payloads) if builtin_types::resolve_name(name) == Some(Builtin::Task) && payloads == std::slice::from_ref(output)) && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| arg.ty(locals).as_ref() == Some(param)),
             Self::JoinTask { task, result_ty, cancel_aware, result } => destination.ty == *result
-                && plain_ty(task).is_some_and(|task| crate::semantic::type_checker::types::awaitable_task_type(task) == Some((result_ty.clone(), *cancel_aware))
-                    && crate::semantic::type_checker::types::await_output_type(task).as_ref() == Some(result)),
+                && plain_ty(task).is_some_and(|task| builtin_types::unary_arg(task, Builtin::Task) == Some(result_ty))
+                && *result == if *cancel_aware { Builtin::Result.apply(vec![result_ty.clone(), Builtin::Cancelled.apply(vec![])]) } else { result_ty.clone() },
             Self::AwaitFuture { future, result } => destination.ty == *result && matches!(plain_ty(future), Some(Type::Generic(name, payloads)) if builtin_types::resolve_name(name) == Some(Builtin::Future) && payloads == std::slice::from_ref(result)),
             Self::SelectIdleWait { deadlines, quiescent } => destination.ty == Type::Bool && plain_ty(quiescent) == Some(&Type::Bool) && deadlines.iter().all(|operand| plain_ty(operand) == Some(&Type::I64)),
             Self::Coerce { value, source, target } => plain_ty(value) == Some(source) && destination.ty == *target,
@@ -552,7 +559,7 @@ impl LirRvalue {
             Self::Range { start, end } => plain_ty(start) == Some(&Type::I64) && plain_ty(end) == Some(&Type::I64) && matches!(&destination.ty, Type::Generic(name, payloads) if builtin_types::resolve_name(name) == Some(Builtin::Range) && payloads == &[Type::I64]),
             Self::EnumMethod { receiver, receiver_ty, args, arg_types, result, .. } => plain_ty(receiver) == Some(receiver_ty) && destination.ty == *result && args.len() == arg_types.len() && args.iter().zip(arg_types).all(|(arg, expected)| plain_ty(arg) == Some(expected)),
             Self::BuiltinCall { args, params, result, .. } => destination.ty == *result && args.len() == params.len() && args.iter().zip(params).all(|(arg, expected)| plain_ty(arg) == Some(expected)),
-            Self::StaticCall { args, arg_types, result, .. } => destination.ty == *result && args.len() == arg_types.len() && args.iter().zip(arg_types).all(|(arg, expected)| arg.ty(locals).as_ref() == Some(expected)),
+            Self::StaticCall { args, arg_types, result, spawn, .. } => call_destination(*spawn, result, &destination.ty) && args.len() == arg_types.len() && args.iter().zip(arg_types).all(|(arg, expected)| arg.ty(locals).as_ref() == Some(expected)),
             Self::EnumAlloc { enum_ty, .. } => destination.ty == *enum_ty,
             Self::EnumPayloadStore { object, value, source, enum_ty, .. } => plain_ty(object) == Some(enum_ty) && plain_ty(value) == Some(source) && destination.ty == *enum_ty,
             Self::FormatScalar { value, ty: expected, format } => plain_ty(value) == Some(expected) && destination.ty == Type::String && if format.is_some() { *expected == Type::F64 } else { matches!(expected, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String) },
@@ -560,7 +567,7 @@ impl LirRvalue {
             Self::Recover => destination.ty == Type::Generic(TypeId::local(Builtin::Option.source_name()), vec![Type::Named(TypeId::local("PanicInfo"))]),
             Self::RebindResultError { value, source, target } | Self::IntoError { value, source, target } => plain_ty(value) == Some(source) && destination.ty == *target,
             Self::PrepareMethod { receiver, receiver_ty, .. } => plain_ty(receiver) == Some(receiver_ty) && destination.ty == *receiver_ty,
-            Self::MethodCall { receiver, receiver_ty, args, arg_types, result, .. } => plain_ty(receiver) == Some(receiver_ty) && destination.ty == *result && args.len() == arg_types.len() && args.iter().zip(arg_types).all(|(arg, expected)| arg.ty(locals).as_ref() == Some(expected)),
+            Self::MethodCall { receiver, receiver_ty, args, arg_types, result, spawn, .. } => plain_ty(receiver) == Some(receiver_ty) && call_destination(*spawn, result, &destination.ty) && args.len() == arg_types.len() && args.iter().zip(arg_types).all(|(arg, expected)| arg.ty(locals).as_ref() == Some(expected)),
             Self::IntrinsicCall { intrinsic, method, receiver, receiver_ty, args, arg_types, result } => {
                 plain_ty(receiver) == Some(receiver_ty) && destination.ty == *result
                     && args.len() == arg_types.len() && args.iter().zip(arg_types).all(|(arg, expected)| plain_ty(arg) == Some(expected))
@@ -574,7 +581,7 @@ impl LirRvalue {
                 && plain_ty(value) == Some(expected) && matches!(expected, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String),
             Self::DirectCall { args, params, result, .. } => destination.ty == *result
                 && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| arg.ty(locals).as_ref() == Some(param)),
-            Self::IndirectCall { callee, args, params, result, .. } => destination.ty == *result
+            Self::IndirectCall { callee, args, params, result, spawn, .. } => call_destination(*spawn, result, &destination.ty)
                 && plain_ty(callee).is_some_and(|callee| matches!(callee, Type::Fn(expected, output) | Type::Closure(expected, output) if expected == params && **output == *result))
                 && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| plain_ty(arg) == Some(param)),
             Self::Unary {
@@ -1035,6 +1042,7 @@ mod tests {
         let call = LirRvalue::IndirectCall {
             callee: local(0),
             name: FunctionId::free_from_source_name("callee"),
+            spawn: false,
             params: vec![Type::I64; args.len()],
             args,
             result: Type::Void,
@@ -1052,6 +1060,80 @@ mod tests {
         ] {
             let ids = value.iter_operands().flat_map(LirOperand::iter_locals);
             assert!(ids.eq(expected.into_iter().map(LirLocalId)));
+        }
+    }
+
+    #[test]
+    fn call_verifier_preserves_spawn_destination_and_nested_task_results() {
+        let class = TypeId::local("Worker");
+        for result in [Type::Void, Type::I64, Builtin::Task.apply(vec![Type::I64])] {
+            for spawn in [false, true] {
+                let expected = if spawn {
+                    Builtin::Task.apply(vec![result.clone()])
+                } else {
+                    result.clone()
+                };
+                for destination in [
+                    result.clone(),
+                    Builtin::Task.apply(vec![result.clone()]),
+                    Builtin::Task.apply(vec![Builtin::Task.apply(vec![result.clone()])]),
+                    Type::Bool,
+                ] {
+                    for kind in ["method", "static", "function", "closure"] {
+                        let signature = if kind == "closure" {
+                            Type::Closure(vec![Type::I64], Box::new(result.clone()))
+                        } else {
+                            Type::Fn(vec![Type::I64], Box::new(result.clone()))
+                        };
+                        let locals = [
+                            value_local(0, destination.clone()),
+                            value_local(1, Type::Named(class)),
+                            value_local(2, signature),
+                            value_local(3, Type::I64),
+                        ];
+                        let args = vec![LirOperand::Local(LirLocalId(3))];
+                        let call = match kind {
+                            "method" => LirRvalue::MethodCall {
+                                receiver: LirOperand::Local(LirLocalId(1)),
+                                receiver_ty: Type::Named(class),
+                                method: "run".into(),
+                                spawn,
+                                args,
+                                arg_types: vec![Type::I64],
+                                result: result.clone(),
+                                super_class: None,
+                            },
+                            "static" => LirRvalue::StaticCall {
+                                class,
+                                method: "run".into(),
+                                spawn,
+                                args,
+                                arg_types: vec![Type::I64],
+                                result: result.clone(),
+                            },
+                            _ => LirRvalue::IndirectCall {
+                                callee: LirOperand::Local(LirLocalId(2)),
+                                name: FunctionId::free("run"),
+                                spawn,
+                                args,
+                                params: vec![Type::I64],
+                                result: result.clone(),
+                            },
+                        };
+                        assert_eq!(
+                            call.is_well_typed(&locals, LirLocalId(0)),
+                            destination == expected,
+                            "{kind} spawn={spawn} result={result:?} destination={destination:?}"
+                        );
+                        let mut wrong_argument = locals.clone();
+                        wrong_argument[3].ty = Type::Bool;
+                        assert!(
+                            !call.is_well_typed(&wrong_argument, LirLocalId(0)),
+                            "{kind} spawn={spawn} must still validate arguments"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1125,8 +1207,7 @@ mod tests {
                 receiver,
                 receiver_ty: Type::Named(class),
                 method: "read".into(),
-                is_async: false,
-                direct: false,
+                spawn: false,
                 args: vec![reference_to(1)],
                 arg_types: vec![Type::I64],
                 result: Type::Void,

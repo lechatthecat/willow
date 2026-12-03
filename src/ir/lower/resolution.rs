@@ -61,7 +61,6 @@ fn lower_source_declarations(
     let signature = |params: &[crate::parser::ast::Param],
                      result: &Type,
                      is_static,
-                     is_async,
                      bound: Option<&BoundNames<'_>>| HirSignature {
         params: params
             .iter()
@@ -70,7 +69,6 @@ fn lower_source_declarations(
         param_modes: params.iter().map(|p| p.mode.clone()).collect(),
         return_type: tables.normalize_declared(result, bound).into(),
         is_static,
-        is_async,
     };
     // Preserve declaration order for builtin enum discriminants too.
     static PRELUDE: std::sync::OnceLock<Program> = std::sync::OnceLock::new();
@@ -114,7 +112,7 @@ fn lower_source_declarations(
             Item::Function(f) => {
                 out.functions.insert(
                     FunctionId::free_from_source_name(&f.name),
-                    signature(&f.params, &f.return_type, true, f.is_async(), None),
+                    signature(&f.params, &f.return_type, true, None),
                 );
             }
             Item::Class(c) => {
@@ -144,7 +142,7 @@ fn lower_source_declarations(
                 info.constructor = c
                     .constructors
                     .first()
-                    .map(|ctor| signature(&ctor.params, &Type::Void, false, false, None));
+                    .map(|ctor| signature(&ctor.params, &Type::Void, false, None));
                 for method in &c.methods {
                     info.methods.insert(
                         method.name.clone(),
@@ -152,7 +150,6 @@ fn lower_source_declarations(
                             &method.params,
                             &method.return_type,
                             method.is_static(),
-                            method.is_async(),
                             None,
                         ),
                     );
@@ -188,7 +185,6 @@ fn lower_source_declarations(
                                         &method.params,
                                         &method.return_type,
                                         method.is_static,
-                                        false,
                                         Some(&bound),
                                     ),
                                 )
@@ -263,7 +259,6 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
                              infos: &[symbols::ParamInfo],
                              result: &Type,
                              is_static,
-                             is_async,
                              bound: Option<&BoundNames<'_>>| {
         HirSignature {
             params: params
@@ -277,7 +272,6 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
                 .collect(),
             return_type: tables.normalize_declared(result, bound).into(),
             is_static,
-            is_async,
         }
     };
     if let Some(symbols) = tables.symbols {
@@ -297,7 +291,6 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
                             &function.param_infos,
                             &function.return_type,
                             true,
-                            function.is_async,
                             None,
                         ),
                     )
@@ -314,7 +307,6 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
                     &function.param_infos,
                     &function.return_type,
                     true,
-                    function.is_async,
                     None,
                 ),
             );
@@ -353,7 +345,6 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
                                     &method.param_infos,
                                     &method.return_type,
                                     method.is_static,
-                                    false,
                                     Some(&bound),
                                 ),
                             )
@@ -390,14 +381,7 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
                         .map(|(name, field)| (name.clone(), tables.normalize(&field.ty).into()))
                         .collect(),
                     constructor: class.constructor.as_ref().map(|ctor| {
-                        checked_signature(
-                            &ctor.params,
-                            &ctor.param_infos,
-                            &Type::Void,
-                            false,
-                            false,
-                            None,
-                        )
+                        checked_signature(&ctor.params, &ctor.param_infos, &Type::Void, false, None)
                     }),
                     methods: class
                         .methods
@@ -410,7 +394,6 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
                                     &method.param_infos,
                                     &method.return_type,
                                     method.is_static,
-                                    method.is_async,
                                     None,
                                 ),
                             )

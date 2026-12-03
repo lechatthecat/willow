@@ -1,7 +1,7 @@
-// std::fs file I/O with Result<_, IoError> errors. Unsuffixed operations are
-// synchronous compatibility APIs. In async code, use the `_async` operations:
-// they run in the scheduler's blocking pool and do not block a worker.
-// fs::temp_path yields a process-unique path, so parallel runs do not collide.
+// std::fs file I/O with Result<_, IoError> errors. Ordinary operations return
+// values in the current task; the blocking pool keeps its worker available.
+// The explicit _async APIs return Task handles, which are joined below.
+// temp_path yields a process-unique path so parallel runs do not collide.
 
 import std::fs;
 
@@ -12,7 +12,7 @@ fn save_and_load(path: String) -> Result<String, IoError> {
     return Ok(text);
 }
 
-async fn main() {
+fn main() {
     let path = fs::temp_path("willow_file_io_demo");
     match save_and_load(path) {
         Ok(text) => println(text),
@@ -31,17 +31,17 @@ async fn main() {
     println(fs::exists(path));
 
     let async_path = fs::temp_path("willow_file_io_async_demo");
-    match await fs::write_string_async(async_path, "saved asynchronously") {
+    match fs::write_string_async(async_path, "saved asynchronously").join() {
         Ok(value) => {}
         Err(error) => println("async write failed"),
     }
-    match await fs::read_to_string_async(async_path) {
+    match fs::read_to_string_async(async_path).join() {
         Ok(text) => println(text),
         Err(error) => println("async read failed"),
     }
-    match await fs::remove_file_async(async_path) {
+    match fs::remove_file_async(async_path).join() {
         Ok(value) => {}
         Err(error) => println("async remove failed"),
     }
-    println(await fs::exists_async(async_path));
+    println(fs::exists_async(async_path).join());
 }

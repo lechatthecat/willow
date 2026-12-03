@@ -127,14 +127,14 @@ fn numeric_conversions_example() {
 fn numeric_conversions_call_paths() {
     let source = r#"
 fn convert(x: i64) -> i64 { return f64::trunc_to_i64(f64::from_i64(x) * 1.5); }
-async fn later(x: i64) -> i64 { return convert(x); }
-async fn main() {
+fn later(x: i64) -> i64 { return convert(x); }
+fn main() {
     let convert_again = |x: i64| { return f64::trunc_to_i64(f64::from_i64(x)); };
     let mut total = 0;
     let mut i = 0;
     while i < 10 { total = total + convert_again(i); i = i + 1; }
     println(total);
-    println(await later(3));
+    println(later(3));
 }
 "#;
     let (out, ok) = compile_and_run(source);

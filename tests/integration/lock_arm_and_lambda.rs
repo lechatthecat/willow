@@ -56,13 +56,7 @@ const APPLY: &str = "fn apply(m: Mutex<i64>, f: fn(Mutex<i64>) -> void) { f(m); 
 // 1. The original report now compiles and resumes through LIR.
 #[test]
 fn lock_arm_e2e_01_lock_in_a_match_arm_resumes() {
-    let source = "async fn pick(m: Mutex<i64>, which: i64) -> i64 {
-             match which {
-                 1 => { lock m as mut v { v = v + 1; } return 1; }
-                 _ => { return 0; }
-             }
-         }
-         async fn main() { let m = Mutex::new(0); println(await pick(m, 1)); }";
+    let source = "fn pick(m: Mutex<i64>, which: i64) -> i64 {\n             match which {\n                 1 => { lock m as mut v { v = v + 1; } return 1; }\n                 _ => { return 0; }\n             }\n         }\n         fn main() { let m = Mutex::new(0); println(pick(m, 1)); }";
     let (out, ok) = compile_and_run_with_env(source, &[]);
     assert!(ok, "{out}");
     assert_eq!(out, "1\n");
@@ -73,18 +67,7 @@ fn lock_arm_e2e_01_lock_in_a_match_arm_resumes() {
 #[test]
 fn lock_arm_e2e_02_lock_in_an_arms_lambda_runs() {
     let source = format!(
-        "{APPLY}
-         async fn outer(m: Mutex<i64>, x: i64) {{
-             match x {{
-                 1 => {{ apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); }}
-                 _ => {{}}
-             }}
-         }}
-         async fn main() {{
-             let m = Mutex::new(41);
-             await outer(m, 1);
-             lock m as v {{ println(v); }}
-         }}"
+        "{APPLY}\n         fn outer(m: Mutex<i64>, x: i64) {{\n             match x {{\n                 1 => {{ apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); }}\n                 _ => {{}}\n             }}\n         }}\n         fn main() {{\n             let m = Mutex::new(41);\n             outer(m, 1);\n             lock m as v {{ println(v); }}\n         }}"
     );
     let (out, ok) = compile_and_run_with_env(&source, &[]);
     assert!(ok, "{out}");
@@ -97,15 +80,7 @@ fn lock_arm_e2e_02_lock_in_an_arms_lambda_runs() {
 #[test]
 fn lock_arm_e2e_03_lock_in_a_lambda_runs() {
     let source = format!(
-        "{APPLY}
-         async fn outer(m: Mutex<i64>) {{
-             apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }});
-         }}
-         async fn main() {{
-             let m = Mutex::new(6);
-             await outer(m);
-             lock m as v {{ println(v); }}
-         }}"
+        "{APPLY}\n         fn outer(m: Mutex<i64>) {{\n             apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }});\n         }}\n         fn main() {{\n             let m = Mutex::new(6);\n             outer(m);\n             lock m as v {{ println(v); }}\n         }}"
     );
     let (out, ok) = compile_and_run_with_env(&source, &[]);
     assert!(ok, "{out}");
@@ -115,13 +90,7 @@ fn lock_arm_e2e_03_lock_in_a_lambda_runs() {
 // 4. `lock write` takes the same resumable arm path as the Mutex form.
 #[test]
 fn lock_arm_e2e_04_rwlock_write_in_a_match_arm_resumes() {
-    let source = "async fn pick(l: RwLock<i64>, which: i64) -> i64 {
-             match which {
-                 1 => { lock write l as mut v { v = v + 1; } return 1; }
-                 _ => { return 0; }
-             }
-         }
-         async fn main() { let l = RwLock::new(0); println(await pick(l, 1)); }";
+    let source = "fn pick(l: RwLock<i64>, which: i64) -> i64 {\n             match which {\n                 1 => { lock write l as mut v { v = v + 1; } return 1; }\n                 _ => { return 0; }\n             }\n         }\n         fn main() { let l = RwLock::new(0); println(pick(l, 1)); }";
     let (out, ok) = compile_and_run_with_env(source, &[]);
     assert!(ok, "{out}");
     assert_eq!(out, "1\n");
@@ -133,79 +102,27 @@ fn lock_arm_e2e_04_rwlock_write_in_a_match_arm_resumes() {
 #[test]
 fn lock_arm_e2e_05_lock_taking_call_in_a_section_is_rejected() {
     let source = format!(
-        "{APPLY}
-         async fn outer(m: Mutex<i64>, n: Mutex<i64>) {{
-             lock m as mut a {{
-                 a = a + 1;
-                 apply(n, |c| {{ lock c as mut v {{ v = v + 1; }} }});
-             }}
-         }}
-         async fn main() {{
-             let m = Mutex::new(0);
-             let n = Mutex::new(0);
-             await outer(m, n);
-         }}"
+        "{APPLY}\n         fn outer(m: Mutex<i64>, n: Mutex<i64>) {{\n             lock m as mut a {{\n                 a = a + 1;\n                 apply(n, |c| {{ lock c as mut v {{ v = v + 1; }} }});\n             }}\n         }}\n         fn main() {{\n             let m = Mutex::new(0);\n             let n = Mutex::new(0);\n             outer(m, n);\n         }}"
     );
     assert_rejected_without_aborting(&source, "E2604");
 }
 
-// 6. `await` rode the same lambda leak into a different abort -- `a LIR
-// value-position await reached emission unsplit` -- so it is the second half
-// of the same regression.
+// 6. Waiting inside a lambda must preserve the argument across its child call.
 #[test]
-fn lock_arm_e2e_06_await_in_a_lambda_is_reported_not_aborted() {
-    assert_rejected_without_aborting(
-        "async fn helper() -> i64 { await sleep(1); return 7; }
-         fn call(f: fn(i64) -> i64) -> i64 { return f(1); }
-         async fn outer() -> i64 { return call(|n| n + await helper()); }
-         async fn main() { println(await outer()); }",
-        "E0801",
+fn lock_arm_e2e_06_waiting_lambda_resumes() {
+    let (out, ok) = compile_and_run_with_env(
+        "fn helper() -> i64 { sleep(1); return 7; } fn call(f: fn(i64) -> i64) -> i64 { return f(1); } fn outer() -> i64 { return call(|n| n + helper()); } fn main() { println(outer()); }",
+        &[],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "8\n");
 }
 
 // 7. Rejecting is only half a fix. The three rewrites the E2606 help names
 // have to actually compile and run, or the diagnostic points nowhere.
 #[test]
 fn lock_arm_e2e_07_the_named_rewrites_compile_and_run() {
-    let source = "
-        async fn add_to(m: Mutex<i64>, amount: i64) -> i64 {
-            lock m as mut v { v = v + amount; }
-            return amount;
-        }
-        // Rewrite 1: the `match` moves inside the critical section.
-        async fn inside(m: Mutex<i64>, which: i64) -> i64 {
-            lock m as mut v {
-                match which { 1 => { v = v + 1; } _ => { v = v + 2; } }
-                return v;
-            }
-        }
-        // Rewrite 2: `if`/`else`, whose statements stay in the enclosing
-        // sequence and keep their resume point.
-        async fn branch(m: Mutex<i64>, which: i64) -> i64 {
-            if which == 1 {
-                lock m as mut v { v = v + 10; }
-                return 1;
-            } else {
-                lock m as mut v { v = v + 20; }
-                return 2;
-            }
-        }
-        // Rewrite 3: an `async fn` that takes the lock at its own top level,
-        // awaited from the arm.
-        async fn dispatch(m: Mutex<i64>, which: i64) -> i64 {
-            match which {
-                1 => { return await add_to(m, 100); }
-                _ => { return await add_to(m, 3); }
-            }
-        }
-        async fn main() {
-            let m = Mutex::new(0);
-            println(await inside(m, 1));
-            println(await branch(m, 1));
-            println(await dispatch(m, 1));
-            println(await dispatch(m, 9));
-            lock m as v { println(v); }
-        }";
+    let source = "\n        fn add_to(m: Mutex<i64>, amount: i64) -> i64 {\n            lock m as mut v { v = v + amount; }\n            return amount;\n        }\n        // Rewrite 1: the `match` moves inside the critical section.\n        fn inside(m: Mutex<i64>, which: i64) -> i64 {\n            lock m as mut v {\n                match which { 1 => { v = v + 1; } _ => { v = v + 2; } }\n                return v;\n            }\n        }\n        // Rewrite 2: `if`/`else`, whose statements stay in the enclosing\n        // sequence and keep their resume point.\n        fn branch(m: Mutex<i64>, which: i64) -> i64 {\n            if which == 1 {\n                lock m as mut v { v = v + 10; }\n                return 1;\n            } else {\n                lock m as mut v { v = v + 20; }\n                return 2;\n            }\n        }\n        // Rewrite 3: an `async fn` that takes the lock at its own top level,\n        // awaited from the arm.\n        fn dispatch(m: Mutex<i64>, which: i64) -> i64 {\n            match which {\n                1 => { return add_to(m, 100); }\n                _ => { return add_to(m, 3); }\n            }\n        }\n        fn main() {\n            let m = Mutex::new(0);\n            println(inside(m, 1));\n            println(branch(m, 1));\n            println(dispatch(m, 1));\n            println(dispatch(m, 9));\n            lock m as v { println(v); }\n        }";
     let (out, ok) = compile_and_run_with_env(source, &[]);
     assert!(ok, "{out}");
     assert_eq!(out, "1\n1\n100\n3\n114\n");

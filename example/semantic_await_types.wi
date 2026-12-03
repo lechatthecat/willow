@@ -1,5 +1,5 @@
 // Inspect this program with `willow effects semantic_await_types::main --source
-// example/semantic_await_types.wi --explain` to see readable nested await types.
+// example/semantic_await_types.wi --explain` to see readable nested call and join types.
 class Item {
     pub value: i64;
 }
@@ -8,17 +8,17 @@ class Box<T> {
     pub value: T;
 }
 
-async fn make() -> Result<Box<Item>, String> {
+fn make() -> Result<Box<Item>, String> {
     return Ok(new Box<Item>(new Item(42)));
 }
 
-async fn relay() -> Result<Box<Item>, String> {
-    return await make();
+fn relay() -> Result<Box<Item>, String> {
+    return make();
 }
 
-async fn main() {
+fn main() {
     let task = spawn relay();
-    let result = await task;
+    let result = task.join();
     match result {
         Ok(item) => { println(item.value.value); },
         Err(message) => { println(message); },

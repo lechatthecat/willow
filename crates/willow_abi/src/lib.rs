@@ -46,7 +46,7 @@ pub mod schema;
 pub mod settings;
 pub use schema::RUNTIME_ABI;
 // Keep the existing descriptor-type import path available to ABI consumers.
-pub use runtime_type_ids::GC_BITMAP_TYPE_ID;
+pub use runtime_type_ids::{GC_BITMAP_FRAME_TYPE_ID, GC_BITMAP_TYPE_ID, is_bitmap_type};
 
 /// Reserved non-null value while a compiler-owned string literal slot is being
 /// initialized. GC payloads are aligned and cannot have this address. Readers
@@ -300,6 +300,8 @@ pub enum RuntimePollResult {
     Preempted = 3,
     Panicked = 4,
     BlockedSyscall = 5,
+    /// Internal continuation driver transition, never a scheduler park.
+    Call = 6,
 }
 
 impl RuntimePollResult {
@@ -319,6 +321,8 @@ pub enum FrameTerminalStatus {
 }
 
 pub mod frame_status {
+    /// Frame belongs to an ordinary same-task call.
+    pub const NESTED: i64 = 1 << 11;
     pub const TERMINAL_MASK: i64 = 0b111;
     pub const CANCEL_REQUESTED: i64 = 1 << 8;
     /// Runtime-only: a publication reached this task's handle, so its result
@@ -510,8 +514,9 @@ pub const GC_ARRAY_CARD_BYTES: usize = 512;
 
 /// Pointer-only interface boxes and dispatch tables. Scalar class identifiers
 /// keep their fixed i64 representation even when table entries are narrower.
-/// Interface tables contain composed method pointers (at least one word),
-/// followed by direct-super table pointers in declaration order. Supertables
+/// Interface tables contain native, same-task init and spawn entries for each
+/// composed method (at least one four-word callable), followed by direct-super
+/// table pointers in declaration order. Supertables
 /// are shared static symbols; widening follows these pointers. The interface
 /// box and its GC mask remain two words with only the object traced.
 pub mod dispatch_layout {
@@ -531,12 +536,24 @@ pub mod dispatch_layout {
         slot * pointer_bytes
     }
 
-    /// Words per class-descriptor method slot: the dispatch entry, then the
-    /// direct entry (the synchronous body of an `async` method, else null).
-    pub const CLASS_SLOT_WORDS: u32 = 2;
+    /// Every callable exposes native, same-task initialization and task publication entries.
+    pub const NATIVE_ENTRY: u32 = 0;
+    pub const INIT_ENTRY: u32 = 1;
+    pub const SPAWN_ENTRY: u32 = 2;
+    /// 0: resumable, 1: native, >=2: consult this virtual class slot (value - 2).
+    pub const CAPABILITY_WORD: u32 = 3;
+    pub const RESUMABLE: u64 = 0;
+    pub const NATIVE: u64 = 1;
+    pub const VIRTUAL_SLOT_BASE: u64 = 2;
+    pub const CALLABLE_WORDS: u32 = 4;
+    pub const CLASS_SLOT_WORDS: u32 = CALLABLE_WORDS;
+
+    pub const fn method_entry_offset(slot: u32, entry: u32, pointer_bytes: u32) -> u32 {
+        table_slot_offset(CALLABLE_WORDS * slot + entry, pointer_bytes)
+    }
 
     pub const fn class_slot_offset(slot: u32, pointer_bytes: u32) -> u32 {
-        CLASS_ID_BYTES + table_slot_offset(CLASS_SLOT_WORDS * slot, pointer_bytes)
+        CLASS_ID_BYTES + method_entry_offset(slot, NATIVE_ENTRY, pointer_bytes)
     }
 
     pub const fn class_direct_slot_offset(slot: u32, pointer_bytes: u32) -> u32 {
@@ -751,8 +768,8 @@ mod tests {
 
     #[test]
     fn dispatch_layout_preserves_scalar_ids_and_scales_pointer_slots() {
-        // Box size, vtable offset and nine dispatch slots (table, class
-        // dispatch and class direct entries) on the 32- and 64-bit models.
+        // Box size, vtable offset and nine callable slots (native, same-task
+        // init and spawn entries) on the 32- and 64-bit models.
         for pointer_bytes in [4, 8] {
             assert_eq!(
                 dispatch_layout::interface_bytes(pointer_bytes),
@@ -766,14 +783,46 @@ mod tests {
                 );
                 assert_eq!(
                     dispatch_layout::class_slot_offset(slot, pointer_bytes),
-                    8 + 2 * slot * pointer_bytes
+                    8 + 4 * slot * pointer_bytes
                 );
                 assert_eq!(
                     dispatch_layout::class_direct_slot_offset(slot, pointer_bytes),
-                    8 + (2 * slot + 1) * pointer_bytes
+                    8 + (4 * slot + 1) * pointer_bytes
+                );
+                for (entry, word) in [
+                    (dispatch_layout::NATIVE_ENTRY, 0),
+                    (dispatch_layout::INIT_ENTRY, 1),
+                    (dispatch_layout::SPAWN_ENTRY, 2),
+                    (dispatch_layout::CAPABILITY_WORD, 3),
+                ] {
+                    assert_eq!(
+                        dispatch_layout::method_entry_offset(slot, entry, pointer_bytes),
+                        (4 * slot + word) * pointer_bytes
+                    );
+                    assert_eq!(
+                        dispatch_layout::CLASS_ID_BYTES
+                            + dispatch_layout::method_entry_offset(slot, entry, pointer_bytes),
+                        dispatch_layout::class_slot_offset(slot, pointer_bytes)
+                            + word * pointer_bytes
+                    );
+                }
+                assert_eq!(
+                    dispatch_layout::method_entry_offset(
+                        slot,
+                        dispatch_layout::CAPABILITY_WORD,
+                        pointer_bytes
+                    ) + pointer_bytes,
+                    dispatch_layout::method_entry_offset(
+                        slot + 1,
+                        dispatch_layout::NATIVE_ENTRY,
+                        pointer_bytes
+                    )
                 );
             }
         }
+        assert_eq!(dispatch_layout::CLASS_ID_BYTES, 8);
+        assert_eq!(dispatch_layout::CALLABLE_WORDS, 4);
+        assert_eq!(dispatch_layout::CLASS_SLOT_WORDS, 4);
         assert_eq!(dispatch_layout::OBJECT_OFFSET, 0);
         assert_eq!(dispatch_layout::INTERFACE_GC_REF_MASK, 1);
     }
@@ -1060,3 +1109,22 @@ pub mod barrier_buffer {
 }
 
 pub mod handle_debug;
+
+/// Compiler continuation prefix in async frame data slots. Result and task id
+/// retain their existing offsets; slot two reserves the second result word.
+pub mod continuation_frame {
+    pub const NATIVE_CLEANUP: i64 = 1;
+    pub const NATIVE_POLL: i64 = 2;
+    /// A same-task heap activation owns a runtime root until its result is consumed.
+    pub const NESTED_ROOT: i64 = 4;
+    pub const POLL_SLOT: usize = 3;
+    pub const CANCEL_SLOT: usize = 4;
+    pub const FLAGS_SLOT: usize = 5;
+    pub const CHILD_SLOT: usize = 6;
+    /// Exact allocation base and runtime trace state; embedded addresses are never GC roots.
+    pub const OWNER_SLOT: usize = 7;
+    pub const TRACE_SLOT: usize = 8;
+    /// This activation's immutable [own_bytes, bitmap_words, bits...] descriptor.
+    pub const LAYOUT_SLOT: usize = 9;
+    pub const PARAMETER_SLOT: usize = 10;
+}

@@ -1394,7 +1394,9 @@ impl SyntaxQueries {
 // A compiler-version-bound derived wire; bump when its payload contract changes.
 // Semantic static targets are now total for checked static expressions;
 // constructor summaries append base/self-use flags to the field bits.
-const DERIVED_WIRE_VERSION: u8 = 3;
+// Includes direct-child capture retention and continuation callable inventory.
+// Canonical spans preserve optional-marker presence (including spawn).
+const DERIVED_WIRE_VERSION: u8 = 6;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct DerivedValue {

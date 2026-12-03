@@ -108,7 +108,7 @@ pub(crate) struct UnitEffects {
     pub(crate) facts: EffectFacts<EffectWitness>,
     pub(crate) helpers: Arc<super::HelperSummary>,
     loop_bodies: im::HashSet<BodyId>,
-    callables: im::HashMap<FunctionId, bool>,
+    callables: im::HashSet<FunctionId>,
     may_io: im::HashSet<FunctionId>,
     pub(crate) preemption_bodies: im::HashSet<FunctionId>,
     pub(crate) preemption_loops: im::HashSet<FunctionId>,
@@ -266,6 +266,11 @@ pub(crate) struct EffectQueries {
     pub(crate) purity_facts: std::cell::RefCell<
         HashMap<UnitId, HashMap<FunctionId, crate::semantic::type_checker::purity::PuritySummary>>,
     >,
+    /// Resolved argument retention of each checked unit's callables: the
+    /// first retaining span, or `None` for a callable proven not to retain.
+    /// A callable missing here is unknown and treated as retaining.
+    pub(crate) loan_retention_facts:
+        std::cell::RefCell<HashMap<UnitId, HashMap<FunctionId, Option<Span>>>>,
     /// Verified contract proofs for this checking session only. Never restored
     /// from persistent runtime summaries or copied across source revisions.
     pub(crate) contract_facts: std::cell::RefCell<HashMap<UnitId, Arc<EffectFacts<EffectWitness>>>>,
@@ -313,6 +318,7 @@ impl Default for EffectQueries {
         Self {
             proofs: Default::default(),
             purity_facts: Default::default(),
+            loan_retention_facts: Default::default(),
             contract_facts: Default::default(),
             static_initializers: Default::default(),
             lock_orders: Default::default(),
@@ -366,7 +372,7 @@ struct StoredEffectUnit {
     ambiguous: bool,
     helpers: Vec<(FunctionId, crate::diagnostics::Span, NonpreemptibleReason)>,
     loop_bodies: Vec<BodyId>,
-    callables: Vec<(FunctionId, bool)>,
+    callables: Vec<FunctionId>,
     may_io: Vec<FunctionId>,
     own: Vec<FunctionId>,
     preemption_loops: Vec<FunctionId>,
@@ -408,7 +414,7 @@ impl StoredEffectUnit {
                 .map(|(&id, h)| (id, h.span, h.reason))
                 .collect(),
             loop_bodies: unit.loop_bodies.iter().copied().collect(),
-            callables: unit.callables.iter().map(|(&id, &a)| (id, a)).collect(),
+            callables: unit.callables.iter().copied().collect(),
             may_io: unit.may_io.iter().copied().collect(),
             own: unit.preemption_bodies.iter().copied().collect(),
             preemption_loops: unit.preemption_loops.iter().copied().collect(),
@@ -1193,7 +1199,7 @@ impl EffectQueries {
         consumer: UnitId,
         target: &FunctionId,
         imports: &HashMap<String, String>,
-    ) -> Option<(UnitId, FunctionId, bool)> {
+    ) -> Option<(UnitId, FunctionId)> {
         let (unit, id) = self.external_target(consumer, target, imports)?;
         if consumer != unit && self.tracking.borrow().upgrade().is_some() {
             self.source_reads
@@ -1202,12 +1208,7 @@ impl EffectQueries {
                 .or_default()
                 .insert(unit);
         }
-        let is_async = self
-            .units
-            .ready(&unit)
-            .and_then(|effects| effects.callables.get(&id).copied())
-            .unwrap_or(false);
-        Some((unit, id, is_async))
+        Some((unit, id))
     }
 
     fn lookup_external_capabilities(
@@ -1287,7 +1288,7 @@ pub(crate) fn solve_unit<N: std::fmt::Display>(
     graph: &CallGraph,
     types: &HashMap<ExprId, Type<N>>,
     origins: Option<(&super::ids::BodyIndex, &EffectQueries)>,
-    callables: &HashMap<FunctionId, bool>,
+    callables: &HashSet<FunctionId>,
     direct: &HashMap<FunctionId, DirectLockEffects>,
     external: impl Fn(&FunctionId) -> RuntimeEffects,
 ) -> UnitEffects {
@@ -1343,7 +1344,7 @@ pub(crate) fn solve_unit<N: std::fmt::Display>(
     solve.propagate_io(&graphs.io_graph, &graphs.io_callers);
     crate::query_stats::add(crate::query_stats::Counter::EffectEdges, solve.edge_visits);
     crate::query_stats::add(crate::query_stats::Counter::EffectSolve, 1);
-    let facts = solve.solve_facts(&graphs.lock_graph);
+    let facts = solve.solve_facts(&graphs.lock_graph, &helpers);
     solve.finish(facts, helpers, callables)
 }
 
@@ -1435,7 +1436,7 @@ struct UnitInventory<'a> {
 }
 
 impl<'a> UnitInventory<'a> {
-    fn collect(program: &'a Program, callables: &HashMap<FunctionId, bool>) -> Self {
+    fn collect(program: &'a Program, callables: &HashSet<FunctionId>) -> Self {
         let mut inventory = Self {
             contract_spans: HashMap::new(),
             pending: Vec::new(),
@@ -1463,9 +1464,7 @@ impl<'a> UnitInventory<'a> {
                         continue;
                     }
                     inventory.pending.push((id, f.body.id, &f.body));
-                    if !f.is_async() {
-                        inventory.helpers.insert(id, f.span);
-                    }
+                    inventory.helpers.insert(id, f.span);
                 }
                 Item::Class(c) => {
                     let owner = TypeId::local(&c.name);
@@ -1480,9 +1479,7 @@ impl<'a> UnitInventory<'a> {
                             inventory.reused.insert(m.body.id);
                         }
                         inventory.pending.push((id, m.body.id, &m.body));
-                        if !m.is_async() {
-                            inventory.helpers.insert(id, m.span);
-                        }
+                        inventory.helpers.insert(id, m.span);
                     }
                     for init in &c.constructors {
                         inventory.pending.push((
@@ -1508,7 +1505,7 @@ impl<'a> UnitInventory<'a> {
                             crate::qualified_name::SyntheticKind::InterfaceDefault,
                         );
                         if let Some(body) = &m.default_body
-                            && (i.type_params.is_empty() || callables.contains_key(&id))
+                            && (i.type_params.is_empty() || callables.contains(&id))
                         {
                             // Generic default bodies are included only when the abstract
                             // checker explicitly registered their typed evidence.
@@ -1903,7 +1900,7 @@ impl<'a> ColdUnitSolve<'a> {
                         .iter()
                         .filter(|id| {
                             self.edge_visits += 1;
-                            helpers.contains_key(id)
+                            helpers.contains_key(id) && !sites.spawned_only.contains(id)
                         })
                         .copied()
                         .collect()
@@ -1944,16 +1941,14 @@ impl<'a> ColdUnitSolve<'a> {
     fn set_transmit_masks(
         &mut self,
         graph: &CallGraph,
-        callables: &HashMap<FunctionId, bool>,
+        callables: &HashSet<FunctionId>,
         helpers: &HashMap<FunctionId, crate::diagnostics::Span>,
     ) {
-        for id in graph.ids().chain(callables.keys()).chain(helpers.keys()) {
+        for id in graph.ids().chain(callables).chain(helpers.keys()) {
             let mut mask = ANY_PANIC
                 .union(LOCK_EFFECT_WAIT)
                 .union(RuntimeEffects::MAY_ALLOCATE);
-            if callables.get(id) == Some(&true) {
-                mask = ANY_PANIC.union(RuntimeEffects::MAY_ALLOCATE);
-            } else if helpers.contains_key(id) {
+            if helpers.contains_key(id) {
                 mask = mask.union(NO_PREEMPT);
             }
             self.problem = std::mem::take(&mut self.problem).transmit(*id, mask);
@@ -2001,7 +1996,7 @@ impl<'a> ColdUnitSolve<'a> {
     fn classify_external_targets(
         &mut self,
         graph: &CallGraph,
-        callables: &HashMap<FunctionId, bool>,
+        callables: &HashSet<FunctionId>,
         imports: &HashMap<String, String>,
         external: &impl Fn(&FunctionId) -> RuntimeEffects,
         io_callers: &mut HashMap<FunctionId, Vec<FunctionId>>,
@@ -2056,9 +2051,8 @@ impl<'a> ColdUnitSolve<'a> {
                     self.may_io.insert(*target);
                 }
                 if let Some((queries, unit)) = resolved
-                    && let Some((declaring, id, is_async)) =
+                    && let Some((declaring, id)) =
                         queries.external_lock_callable(unit, target, imports)
-                    && !is_async
                 {
                     let evidence = queries.effect_evidence(declaring, id);
                     let waiting = evidence.as_ref().map_or(LOCK_EFFECT_WAIT, |summary| {
@@ -2132,16 +2126,21 @@ impl<'a> ColdUnitSolve<'a> {
     }
 
     /// Solves the helper/lock/panic fixpoint, retaining it for later deltas.
-    fn solve_facts(&mut self, lock_graph: &CallGraph) -> EffectFacts<EffectWitness> {
+    fn solve_facts(
+        &mut self,
+        lock_graph: &CallGraph,
+        helpers: &HashMap<FunctionId, crate::diagnostics::Span>,
+    ) -> EffectFacts<EffectWitness> {
         let problem = std::mem::take(&mut self.problem);
         match (self.origins, self.consumer) {
             (Some((_, queries)), Some(unit)) => {
                 let mut solutions = queries.solutions.borrow_mut();
-                let solution = problem.solve_incremental_by(
+                let mut solution = problem.solve_incremental_by(
                     lock_graph,
                     solutions.get(&unit).map(Arc::as_ref),
                     same_seed,
                 );
+                delta::suppress_stackless_helper_seeds(&mut solution, helpers.keys().copied());
                 queries
                     .compared
                     .set(queries.compared.get() + solution.compared);
@@ -2162,7 +2161,9 @@ impl<'a> ColdUnitSolve<'a> {
                     queries.solutions.borrow_mut().remove(&unit);
                     queries.io_solutions.borrow_mut().remove(&unit);
                 }
-                problem.solve(lock_graph)
+                let mut solution = problem.solve_incremental(lock_graph, None);
+                delta::suppress_stackless_helper_seeds(&mut solution, helpers.keys().copied());
+                solution.facts
             }
         }
     }
@@ -2171,7 +2172,7 @@ impl<'a> ColdUnitSolve<'a> {
         mut self,
         facts: EffectFacts<EffectWitness>,
         helpers: HashMap<FunctionId, crate::diagnostics::Span>,
-        callables: &HashMap<FunctionId, bool>,
+        callables: &HashSet<FunctionId>,
     ) -> UnitEffects {
         for &(_, provider, source) in &self.preemption_copies {
             self.plan
@@ -2199,7 +2200,7 @@ impl<'a> ColdUnitSolve<'a> {
             facts,
             helpers: Arc::new(helpers),
             loop_bodies: self.loop_bodies.into_iter().collect(),
-            callables: callables.iter().map(|(&id, &a)| (id, a)).collect(),
+            callables: callables.iter().copied().collect(),
             may_io: self.may_io.into_iter().collect(),
             preemption_bodies: self.own.into_iter().collect(),
             preemption_loops: self.preemption_loops.into_iter().collect(),
@@ -2371,10 +2372,10 @@ fn same_seed(a: &EffectSummary<EffectWitness>, b: &EffectSummary<EffectWitness>)
 /// Empty or incomplete slots still require conservative external evidence.
 fn complete_dispatch_target(
     graph: &CallGraph,
-    callables: &HashMap<FunctionId, bool>,
+    callables: &HashSet<FunctionId>,
     target: &FunctionId,
 ) -> bool {
-    callables.contains_key(target)
+    callables.contains(target)
         && graph
             .get(target)
             .is_some_and(|sites| !sites.has_unknown && !sites.targets.is_empty())
@@ -2416,7 +2417,7 @@ pub(crate) fn analyze(
         &graph,
         expr_types,
         None,
-        &HashMap::new(),
+        &HashSet::new(),
         &HashMap::new(),
         external,
     );
@@ -2599,10 +2600,6 @@ impl<N> HazardVisitor<'_, N> {
                     });
                 self.mark_checked(expression.span(), enabled);
             }
-            // Strict await can turn cancellation into a language panic.
-            // TaskResult awaits are intentionally not distinguished here:
-            // retaining a check is conservative.
-            Expr::Await(_) => self.mark_direct(expression.span()),
             Expr::Select(_) => self.mark_direct(expression.span()),
             // Object/interface display may invoke user `to_string` code.
             Expr::Print(..) => self.mark_direct(expression.span()),
@@ -2643,6 +2640,46 @@ pub(crate) struct TaskMethodCall {
     pub(crate) callee: FunctionId,
     pub(crate) span: Span,
     pub(crate) diagnostic_index: usize,
+    /// A non-Sync value lent to the spawned callee (its type, as written in
+    /// diagnostics). The callee must not retain its arguments.
+    pub(crate) loan: Option<crate::parser::ast::Type>,
+}
+
+/// How a body may retain a non-Sync argument beyond its own return: `span` is
+/// the first retaining operation of its own, `via` the statically known
+/// callees that receive such an argument (each retains it only if that callee
+/// does).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ConditionalOwnership {
+    pub(crate) callees: Vec<FunctionId>,
+    pub(crate) diagnostics: Vec<crate::diagnostics::Diagnostic>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LoanRetention {
+    pub(crate) span: Option<Span>,
+    pub(crate) via: Vec<(FunctionId, Span)>,
+    /// Alias components whose escape depends on final callee retention facts.
+    pub(crate) pending_escapes: Vec<ConditionalOwnership>,
+}
+
+impl LoanRetention {
+    /// Keep the earliest retaining operation of the body itself.
+    pub(crate) fn retain_at(&mut self, span: Span) {
+        if self.span.is_none_or(|old| span.start < old.start) {
+            self.span = Some(span);
+        }
+    }
+
+    pub(crate) fn via(&mut self, callee: FunctionId, span: Span) {
+        self.via.push((callee, span));
+    }
+
+    /// One edge per callee, at its first call. Linear in the edges.
+    pub(crate) fn dedup(&mut self) {
+        let mut seen = HashSet::new();
+        self.via.retain(|(callee, _)| seen.insert(*callee));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2731,12 +2768,12 @@ pub(crate) const LOCK_EFFECT_WAIT: RuntimeEffects =
 /// Which callable's direct wait explains a propagated lock effect.
 ///
 /// This is the witness carried through [`crate::semantic::effects`]. Witnesses
-/// there join by `min`, and ordering by owner alone reproduces the rule this
-/// analysis has always used: report the lexicographically smallest reachable
-/// owner, so diagnostics do not depend on hash iteration order.
+/// there join by `min`: proven roots precede conservative bounds, then the
+/// lexicographically smallest reachable owner wins independently of hash order.
+/// A nearby unresolved call must not hide an actual reachable blocking operation.
 ///
-/// `Eq` is deliberately owner-only too, keeping `Ord` consistent with it. That
-/// preserves the first seeded cause per effect and owner. Acquisition seeds
+/// Equality uses the same certainty/owner key, preserving the first seeded
+/// cause per effect and owner within each certainty class. Acquisition seeds
 /// precede other direct waits, making their precise lock location canonical.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LockEffectWitness {
@@ -2746,7 +2783,7 @@ pub(crate) struct LockEffectWitness {
 
 impl PartialEq for LockEffectWitness {
     fn eq(&self, other: &Self) -> bool {
-        self.owner == other.owner
+        self.cause.is_conservative == other.cause.is_conservative && self.owner == other.owner
     }
 }
 
@@ -2760,7 +2797,7 @@ impl PartialOrd for LockEffectWitness {
 
 impl Ord for LockEffectWitness {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.owner.cmp(&other.owner)
+        (self.cause.is_conservative, self.owner).cmp(&(other.cause.is_conservative, other.owner))
     }
 }
 
@@ -2794,7 +2831,7 @@ mod tests;
 /// Immutable callable declarations shared by body evaluators.
 #[derive(Default, Clone)]
 pub(crate) struct CallableIndex {
-    pub(crate) callables: HashMap<FunctionId, bool>,
+    pub(crate) callables: HashSet<FunctionId>,
     /// Canonical declaration IDs mapped to this unit's body graph IDs.
     pub(crate) local_methods: HashMap<FunctionId, FunctionId>,
     pub(crate) hierarchy: Arc<ClassHierarchy>,

@@ -36,11 +36,11 @@ fn check_frame(count: usize, main: bool) {
         .map(|i| format!("println(v{i});"))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = format!("{locals} await sleep(0); gc_minor_collect(); gc_collect(); {reads}");
+    let body = format!("{locals} sleep(0); gc_minor_collect(); gc_collect(); {reads}");
     let source = if main {
-        format!("async fn main() {{ {body} }}")
+        format!("fn main() {{ {body} }}")
     } else {
-        format!("async fn worker() {{ {body} }} async fn main() {{ await worker(); }}")
+        format!("fn worker() {{ {body} }} fn main() {{ worker(); }}")
     };
     let expected = (0..count).map(|i| format!("v{i}!\n")).collect::<String>();
     let (out, ok) = compile_and_run_with_env(

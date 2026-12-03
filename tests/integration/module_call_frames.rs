@@ -642,7 +642,7 @@ fn module_frames_21_an_awaited_module_async_call_reports_the_async_stack() {
         (
             "jobs.wi",
             r#"
-pub async fn scaled(n: i64) -> i64 {
+pub fn scaled(n: i64) -> i64 {
     let mut total = 0;
     let mut i = 0;
     while i < n {
@@ -661,9 +661,9 @@ pub async fn scaled(n: i64) -> i64 {
             r#"
 import jobs;
 
-async fn main() {
-    println(await jobs::scaled(3));
-    println(await jobs::scaled(6));
+fn main() {
+    println(jobs::scaled(3));
+    println(jobs::scaled(6));
 }
 "#,
         ),
@@ -677,7 +677,7 @@ async fn main() {
     // call frame, and the single task row is main's.
     assert_eq!(
         frames(&report),
-        ["scaled at jobs.wi:10:9", "main at main.wi:6:19"],
+        ["scaled at jobs.wi:10:9", "main at main.wi:6:13"],
         "{report}"
     );
     assert!(report.contains("0: async main at "), "{report}");
@@ -695,13 +695,13 @@ fn module_frames_22_a_module_call_inside_a_spawned_task_is_framed() {
             r#"
 import checks;
 
-async fn work(n: i64) -> i64 {
+fn work(n: i64) -> i64 {
     return checks::checked(n);
 }
 
-async fn main() {
+fn main() {
     let task = spawn work(-1);
-    println(await task);
+    println(task.join());
 }
 "#,
         ),
@@ -799,17 +799,15 @@ fn panic_frames_async_method_locations_debug_and_release() {
     let files = [
         (
             "worker.wi",
-            "pub class Worker {\n    pub async fn fail(self) -> i64 {\n        await yield();\n        defer println(42);\n        panic(\"async method\");\n    }\n}\n",
+            "pub class Worker {\n    pub fn fail(self) -> i64 {\n        yield();\n        defer println(42);\n        panic(\"async method\");\n    }\n}\n",
         ),
         (
             "main.wi",
-            "import worker::Worker;\nasync fn middle(w: Worker) -> i64 {\n    return await w.fail();\n}\nasync fn main() {\n    let w = new Worker();\n    println(await middle(w));\n}\n",
+            "import worker::Worker;\nfn middle(w: Worker) -> i64 {\n    return w.fail();\n}\nfn main() {\n    let w = new Worker();\n    println(middle(w));\n}\n",
         ),
     ];
-    // `await w.fail()` publishes the callee task before `middle` registers as
-    // its awaiter, and `yield()` requeues it at once: with several workers it
-    // can resume and panic on another thread first, legitimately rendering a
-    // one-frame chain. One worker makes the awaiter links deterministic.
+    // The same task retains every logical caller across the callee's yield.
+    // Both builds retain the root task name and the innermost panic site.
     for release in [false, true] {
         let (ok, report) =
             compile_temp_project_run_stderr_under(&files, "main.wi", release, &ONE_WORKER);
@@ -823,8 +821,8 @@ fn panic_frames_async_method_locations_debug_and_release() {
             normalized.contains("runtime panic: async method at worker.wi:5:9"),
             "{report}"
         );
-        // Direct awaits run on main's task: the task row carries the panic
-        // site and, in debug builds, the call stack names each awaited call.
+        // Ordinary calls stay on main's task. Its name is stable while the
+        // panic site and debug call stack retain the nested failing method.
         assert!(
             normalized.contains("0: async main at worker.wi:5:9 [task 1]"),
             "{report}"
@@ -834,8 +832,8 @@ fn panic_frames_async_method_locations_debug_and_release() {
                 frames(&report),
                 [
                     "worker::Worker::fail at worker.wi:5:9",
-                    "middle at main.wi:3:20",
-                    "main at main.wi:7:19"
+                    "middle at main.wi:3:14",
+                    "main at main.wi:7:13"
                 ],
                 "{report}"
             );
@@ -846,10 +844,7 @@ fn panic_frames_async_method_locations_debug_and_release() {
 
 #[test]
 fn panic_frames_release_async_main_has_location() {
-    let files = [(
-        "main.wi",
-        "async fn main() {\n    panic(\"release main\");\n}\n",
-    )];
+    let files = [("main.wi", "fn main() {\n    panic(\"release main\");\n}\n")];
     let (ok, report) = compile_temp_project_release_run_stderr(&files, "main.wi");
     assert!(ok, "{report}");
     let normalized = report
@@ -884,7 +879,7 @@ fn panic_frames_recursion_has_one_frame_per_activation() {
 fn panic_frames_release_sync_helper_does_not_inherit_async_leaf() {
     let files = [(
         "main.wi",
-        "fn fail() { panic(\"sync after task\"); }\nasync fn main() {\n    await yield();\n    fail();\n}\n",
+        "fn fail() { panic(\"sync after task\"); }\nfn main() {\n    yield();\n    fail();\n}\n",
     )];
     let (ok, report) = compile_temp_project_release_run_stderr(&files, "main.wi");
     assert!(ok, "{report}");
@@ -912,7 +907,7 @@ fn panic_frames_original_method_overflow_pairs_names_and_locations() {
 
 #[test]
 fn panic_frames_cancel_cleanup_explicit_panic_debug_and_release() {
-    let worker = "pub async fn waiting(ready: AtomicBool) {\n    defer println(42);\n    defer panic(\"cancel-unhandled\");\n    ready.store(true);\n    await sleep(10000);\n}\n";
+    let worker = "pub fn waiting(ready: AtomicBool) {\n    defer println(42);\n    defer panic(\"cancel-unhandled\");\n    ready.store(true);\n    sleep(10000);\n}\n";
     assert_cancel_cleanup_frames(
         worker,
         "spawn worker::waiting(ready)",
@@ -924,7 +919,7 @@ fn panic_frames_cancel_cleanup_explicit_panic_debug_and_release() {
 
 #[test]
 fn panic_frames_cancel_cleanup_method_runtime_fault_debug_and_release() {
-    let worker = "import std::collections::Array;\npub class Worker {\n    pub async fn waiting(self, ready: AtomicBool) {\n        let xs: Array<i64> = [1];\n        defer {\n            println(xs[2]);\n        }\n        ready.store(true);\n        await sleep(10000);\n    }\n}\n";
+    let worker = "import std::collections::Array;\npub class Worker {\n    pub fn waiting(self, ready: AtomicBool) {\n        let xs: Array<i64> = [1];\n        defer {\n            println(xs[2]);\n        }\n        ready.store(true);\n        sleep(10000);\n    }\n}\n";
     assert_cancel_cleanup_frames(
         worker,
         "spawn new worker::Worker().waiting(ready)",
@@ -936,7 +931,7 @@ fn panic_frames_cancel_cleanup_method_runtime_fault_debug_and_release() {
 
 fn assert_cancel_cleanup_frames(worker: &str, call: &str, name: &str, message: &str, line: usize) {
     let main = format!(
-        "import worker;\nasync fn main() {{\n    let ready = AtomicBool::new(false);\n    let task = {call};\n    while !ready.load() {{ await yield(); }}\n    task.cancel();\n    await task.result();\n}}\n"
+        "import worker;\nfn main() {{\n    let ready = AtomicBool::new(false);\n    let task = {call};\n    while !ready.load() {{ yield(); }}\n    task.cancel();\n    task.join_result();\n}}\n"
     );
     let files = [("worker.wi", worker), ("main.wi", main.as_str())];
     for release in [false, true] {
@@ -1058,17 +1053,17 @@ fn source_runtime_names_generic_call_paths() {
 fn source_runtime_names_generic_async() {
     for (declarations, call, expected) in [
         (
-            "async fn fail<T>(x: i64) { await yield(); panic(\"async named\"); }",
-            "await fail<i64>(1);",
+            "fn fail<T>(x: i64) { yield(); panic(\"async named\"); }",
+            "fail<i64>(1);",
             "fail<i64>",
         ),
         (
-            "class Box<T> { pub value: i64; pub async fn fail(self) { await yield(); panic(\"async named\"); } }",
-            "await new Box<i64>(1).fail();",
+            "class Box<T> { pub value: i64; pub fn fail(self) { yield(); panic(\"async named\"); } }",
+            "new Box<i64>(1).fail();",
             "Box<i64>::fail",
         ),
     ] {
-        let source = format!("{declarations} async fn main() {{ {call} }}");
+        let source = format!("{declarations} fn main() {{ {call} }}");
         for release in [false, true] {
             let files = [("main.wi", source.as_str())];
             let (ok, report) = if release {
@@ -1095,14 +1090,14 @@ fn source_runtime_names_generic_async() {
 #[test]
 fn source_runtime_names_generic_cancellation() {
     assert_cancel_cleanup_frames(
-        "pub async fn waiting<T>(ready: AtomicBool) {\n    defer panic(\"cancel-named\");\n    ready.store(true);\n    await sleep(10000);\n}\n",
+        "pub fn waiting<T>(ready: AtomicBool) {\n    defer panic(\"cancel-named\");\n    ready.store(true);\n    sleep(10000);\n}\n",
         "spawn worker::waiting<i64>(ready)",
         "waiting<i64>",
         "cancel-named",
         2,
     );
     assert_cancel_cleanup_frames(
-        "pub class Worker<T> {\n    pub async fn waiting(self, ready: AtomicBool) {\n        defer panic(\"cancel-named\");\n        ready.store(true);\n        await sleep(10000);\n    }\n}\n",
+        "pub class Worker<T> {\n    pub fn waiting(self, ready: AtomicBool) {\n        defer panic(\"cancel-named\");\n        ready.store(true);\n        sleep(10000);\n    }\n}\n",
         "spawn new worker::Worker<i64>().waiting(ready)",
         "worker::Worker<i64>::waiting",
         "cancel-named",

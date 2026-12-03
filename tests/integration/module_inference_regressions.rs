@@ -117,7 +117,7 @@ class Impl implements {interface}<{ty}> {{
     pub fn get(self) -> {ty} {{ return {value}; }}
     pub fn echo(self, value: {ty}) -> {ty} {{ return value; }}
 }}
-async fn main() {{ let s: {interface}<{ty}> = new Impl(); await yield();
+fn main() {{ let s: {interface}<{ty}> = new Impl(); yield();
     println(match s.echo(s.get()) {{ Value(n) => n }});
 }}"#
             );
@@ -231,12 +231,15 @@ fn imported_contract_and_nominal_identity_negative_controls() {
             ("iface.wi", "pub interface Source { fn get(self) -> i64; }"),
             (
                 "main.wi",
-                "import iface::Source; class Impl implements Source { pub fn get(self) -> i64 { return 1; } } async fn main() { let s: Source = new Impl(); await yield(); println(s.get()); }",
+                "import iface::Source; class Impl implements Source { pub fn get(self) -> i64 { return 1; } } fn main() { let s: Source = new Impl(); let t = spawn s.get(); println(t.join()); }",
             ),
         ],
         "main.wi",
     );
-    assert!(errors.contains("E2402"), "{errors}");
+    assert!(
+        errors.contains("E2404") && errors.contains("not `Send`"),
+        "{errors}"
+    );
     let errors = compile_temp_project_error_stderr(
         &[
             ("expr.wi", "pub enum Expr { Value(i64) }"),
@@ -297,7 +300,7 @@ fn nested_generic_enum_argument_and_transitive_contract() {
             ),
             (
                 "main.wi",
-                "import expr::Expr; import iface::Source; class Impl implements Source<Option<Expr>> { pub fn get(self) -> Option<Expr> { return Some(Expr::Value(42)); } } async fn main() { let s: Source<Option<Expr>> = new Impl(); await yield(); let n = match s.get() { Some(e) => (match e { Value(n) => n }), None => 0 }; println(n); }",
+                "import expr::Expr; import iface::Source; class Impl implements Source<Option<Expr>> { pub fn get(self) -> Option<Expr> { return Some(Expr::Value(42)); } } fn main() { let s: Source<Option<Expr>> = new Impl(); yield(); let n = match s.get() { Some(e) => (match e { Value(n) => n }), None => 0 }; println(n); }",
             ),
         ],
         "main.wi",
@@ -381,7 +384,7 @@ pub fn unbox(b: Box) -> i64 { return b.get() * 2; }\n";
         (
             "14 async main",
             vec![],
-            "import a::Op;\nasync fn main() { await yield(); println(a::twice(21)); }\n".into(),
+            "import a::Op;\nfn main() { yield(); println(a::twice(21)); }\n".into(),
             "42\n",
         ),
         (

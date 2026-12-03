@@ -76,8 +76,8 @@ fn callee_tokens_report_signatures() {
             ("parts.len", "len", "fn() -> i64"),
             ("parts[0].trim", "trim", "fn() -> String"),
             ("trim().len", "len", "fn() -> i64"),
-            ("sleep(0)", "sleep", "fn(i64) -> Future<void>"),
-            ("yield()", "yield", "fn() -> Future<void>"),
+            ("sleep(0)", "sleep", "fn(i64) -> void"),
+            ("yield()", "yield", "fn() -> void"),
             ("print(1)", "print", "fn(i64) -> void"),
             ("println(t)", "println", "fn(String) -> void"),
         ] {

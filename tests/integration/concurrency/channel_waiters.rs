@@ -13,7 +13,7 @@ use super::*;
 fn manywait_29_hundreds_of_consumers_share_one_channel() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn consume(work: Channel<i64>, done: Channel<i64>, ready: Channel<i64>) {
+fn consume(work: Channel<i64>, done: Channel<i64>, ready: Channel<i64>) {
     ready.send(test_current_task());
     let mut total = 0;
     let mut value = work.recv();
@@ -24,7 +24,7 @@ async fn consume(work: Channel<i64>, done: Channel<i64>, ready: Channel<i64>) {
     done.send(total);
 }
 
-async fn main() {
+fn main() {
     let work = Channel<i64>::new();
     let done = Channel<i64>::new();
 
@@ -38,7 +38,7 @@ async fn main() {
     let mut registered = 0;
     while registered < 200 {
         let id = ready.recv();
-        while !test_task_parked(id) { await yield(); }
+        while !test_task_parked(id) { yield(); }
         registered = registered + 1;
     }
     let mut i = 1;
@@ -75,17 +75,17 @@ async fn main() {
 fn manywait_30_cancelled_waiters_do_not_swallow_wakes() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn park_forever(work: Channel<i64>, ready: Channel<i64>) {
+fn park_forever(work: Channel<i64>, ready: Channel<i64>) {
     ready.send(test_current_task());
     work.recv();
 }
 
-async fn take_one(work: Channel<i64>, done: Channel<i64>, ready: Channel<i64>) {
+fn take_one(work: Channel<i64>, done: Channel<i64>, ready: Channel<i64>) {
     ready.send(test_current_task());
     done.send(work.recv());
 }
 
-async fn main() {
+fn main() {
     let work = Channel<i64>::new();
     let done = Channel<i64>::new();
 
@@ -100,23 +100,23 @@ async fn main() {
     let mut registered = 0;
     while registered < 100 {
         let id = ready.recv();
-        while !test_task_parked(id) { await yield(); }
+        while !test_task_parked(id) { yield(); }
         registered = registered + 1;
     }
     let mut i = 0;
     while i < 100 {
         parked[i].cancel();
-        await parked[i].result();
+        parked[i].join_result();
         i = i + 1;
     }
 
     // One live consumer must still be woken by the send.
     let live = spawn take_one(work, done, ready);
     let live_id = ready.recv();
-    while !test_task_parked(live_id) { await yield(); }
+    while !test_task_parked(live_id) { yield(); }
     work.send(7);
     println(done.recv());
-    await live;
+    live.join();
 }
 "#,
         &[("WILLOW_WORKERS", "5")],
@@ -131,12 +131,12 @@ async fn main() {
 fn manywait_31_many_producers_park_on_one_bounded_channel() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn produce(work: Channel<i64>, ready: Channel<i64>, value: i64) {
+fn produce(work: Channel<i64>, ready: Channel<i64>, value: i64) {
     ready.send(test_current_task());
     work.send(value);
 }
 
-async fn main() {
+fn main() {
     let work = Channel<i64>::with_capacity(2);
     let ready = Channel<i64>::new();
     work.send(0);
@@ -151,7 +151,7 @@ async fn main() {
     let mut registered = 0;
     while registered < 150 {
         let id = ready.recv();
-        while !test_task_parked(id) { await yield(); }
+        while !test_task_parked(id) { yield(); }
         registered = registered + 1;
     }
     // Drain the two setup values only after every producer is parked.
@@ -179,18 +179,18 @@ async fn main() {
 fn manywait_32_repeated_select_registration_stays_correct() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-async fn feed(ch: Channel<i64>, rounds: Channel<i64>, count: i64) {
+fn feed(ch: Channel<i64>, rounds: Channel<i64>, count: i64) {
     let mut i = 0;
     while i < count {
         let selecting = rounds.recv();
-        while !test_task_parked(selecting) { await yield(); }
+        while !test_task_parked(selecting) { yield(); }
         ch.send(1);
         i = i + 1;
     }
     ch.close();
 }
 
-async fn main() {
+fn main() {
     let live = Channel<i64>::new();
     let idle = Channel<i64>::new();
 
@@ -208,7 +208,7 @@ async fn main() {
             let v = idle.recv() => { spins = spins + v; }
         }
     }
-    await feeder;
+    feeder.join();
     println(taken);
     println(spins);
 }
