@@ -446,3 +446,114 @@ fn hir_and_lir_entry_points_own_and_release_symbols() {
     assert!(!crate::emit_lir_text(fixture.path()).unwrap().is_empty());
     assert_eq!(OWNERS.with(|owners| owners.borrow().len()), before);
 }
+
+#[test]
+fn registry_read_does_not_acquire_an_owner_reference() {
+    let owner = SymbolInterner::new();
+    let id = owner.intern_type("borrowed");
+    let references = Rc::strong_count(&owner.inner);
+    for _ in 0..1024 {
+        id.0.with_table(|table| {
+            assert_eq!(table.types[id.0.index as usize].name.as_ref(), "borrowed");
+            assert_eq!(Rc::strong_count(&owner.inner), references);
+        });
+    }
+}
+
+#[test]
+fn final_clone_and_active_scope_release_registry_ownership() {
+    let owner = SymbolInterner::new();
+    let id = owner.intern_type("retained_by_scope");
+    let weak = Rc::downgrade(&owner.inner);
+    let clone = owner.clone();
+    let scope = owner.enter();
+    drop(owner);
+    drop(clone);
+    assert_eq!(id.name().as_ref(), "retained_by_scope");
+    drop(scope);
+    assert!(weak.upgrade().is_none());
+    assert!(panics(|| {
+        id.name();
+    }));
+}
+
+#[test]
+fn registry_borrow_is_released_after_read_panic() {
+    let owner = SymbolInterner::new();
+    let id = owner.intern_type("survives");
+    assert!(panics(|| id.0.with_table(|_| panic!("read failed"))));
+    let next = SymbolInterner::new();
+    assert_eq!(next.intern_type("next").name().as_ref(), "next");
+    assert_eq!(id.name().as_ref(), "survives");
+    drop(owner);
+    assert!(panics(|| {
+        id.name();
+    }));
+}
+
+#[test]
+fn long_session_churn_reclaims_names_and_bounds_registry_storage() {
+    // Keep an old analysis alive throughout fragmented create/drop cycles.
+    let retained = SymbolInterner::new();
+    let retained_id = retained.intern_type("retained");
+    let before = OWNERS.with(|owners| owners.borrow().len());
+    for width in [1, 16, 64] {
+        let mut maximum_capacity = 0;
+        for round in 0..128 {
+            let mut owners: Vec<_> = (0..width).map(|_| Some(SymbolInterner::new())).collect();
+            let mut names = Vec::new();
+            let mut records = Vec::new();
+            for (i, owner) in owners.iter().enumerate() {
+                let scope = owner.as_ref().unwrap().enter();
+                for n in 0..32 {
+                    let ty = TypeId::local(format!("session_{round}_{i}_{n}"));
+                    names.push(Arc::downgrade(&ty.name()));
+                    FunctionId::method(ty, "visit");
+                }
+                records.push(Arc::downgrade(&module().spelling()));
+                drop(scope);
+            }
+            assert_eq!(OWNERS.with(|owners| owners.borrow().len()), before + width);
+            // Drop interleaved entries, rather than a stack-shaped workload.
+            for parity in 0..2 {
+                for i in (parity..width).step_by(2) {
+                    drop(owners[i].take());
+                }
+            }
+            assert!(names.iter().all(|name| name.upgrade().is_none()));
+            assert!(records.iter().all(|record| record.upgrade().is_none()));
+            let (live, capacity) = OWNERS.with(|owners| {
+                let owners = owners.borrow();
+                (owners.len(), owners.capacity())
+            });
+            assert_eq!(live, before);
+            maximum_capacity = maximum_capacity.max(capacity);
+            // HashMap may compact tombstones; its allocation stays proportional
+            // to peak simultaneous owners, not the number of completed sessions.
+            assert!(capacity <= 8 * (before + width));
+            assert_eq!(retained_id.name().as_ref(), "retained");
+        }
+        eprintln!(
+            "churn width={width} sessions={} max_capacity={maximum_capacity} live={before}",
+            width * 128
+        );
+    }
+}
+
+#[test]
+fn thread_exit_releases_registry_and_active_scope_storage() {
+    let name = std::thread::spawn(|| {
+        thread_local! {
+            static RETAINED: SymbolInterner = SymbolInterner::new();
+        }
+        RETAINED.with(|owner| {
+            let id = owner.intern_type("thread_owned");
+            // Leave an active session until TLS teardown, as well as its owner.
+            std::mem::forget(owner.enter());
+            Arc::downgrade(&id.name())
+        })
+    })
+    .join()
+    .unwrap();
+    assert!(name.upgrade().is_none());
+}

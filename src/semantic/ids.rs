@@ -10,7 +10,7 @@ use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Index;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -264,27 +264,29 @@ impl fmt::Debug for Handle {
 impl Handle {
     fn owner(self) -> SymbolInterner {
         let inner = OWNERS
-            .with(|owners| owners.borrow().get(&self.owner).and_then(Weak::upgrade))
+            .with(|owners| owners.borrow().get(&self.owner).cloned())
             .expect("symbol owner was dropped or belongs to another thread");
         SymbolInterner { inner }
     }
     fn with_table<R>(self, f: impl FnOnce(&SymbolTable) -> R) -> R {
-        f(&self.owner().inner.table.borrow())
+        // Read adapters borrow the registry entry directly: no weak upgrade or
+        // reference-count traffic. These private callbacks only read the table;
+        // they must not create/drop owners while the registry is borrowed.
+        OWNERS.with(|owners| {
+            let owners = owners.borrow();
+            let owner = owners
+                .get(&self.owner)
+                .expect("symbol owner was dropped or belongs to another thread");
+            f(&owner.table.borrow())
+        })
     }
 }
 struct InternerOwner {
     id: u32,
     table: RefCell<SymbolTable>,
 }
-impl Drop for InternerOwner {
-    fn drop(&mut self) {
-        let _ = OWNERS.try_with(|owners| {
-            owners.borrow_mut().remove(&self.id);
-        });
-    }
-}
 thread_local! {
-    static OWNERS: RefCell<HashMap<u32, Weak<InternerOwner>>> = RefCell::new(HashMap::new());
+    static OWNERS: RefCell<HashMap<u32, Rc<InternerOwner>>> = RefCell::new(HashMap::new());
     static ACTIVE: RefCell<Vec<SymbolInterner>> = const { RefCell::new(Vec::new()) };
     // Standalone unit tests exercise compiler phases without a driver. Their
     // arena is reclaimed with each test thread, never used by production code.
@@ -299,6 +301,19 @@ static NEXT_OWNER: AtomicU32 = AtomicU32::new(1);
 #[derive(Clone)]
 pub struct SymbolInterner {
     inner: Rc<InternerOwner>,
+}
+impl Drop for SymbolInterner {
+    fn drop(&mut self) {
+        // Exactly one registry reference plus this final session reference.
+        // All owning references outside OWNERS are wrapped in SymbolInterner,
+        // including active scopes and retained artifacts. The registry itself
+        // contains no SymbolInterner, so removal cannot recursively borrow it.
+        if Rc::strong_count(&self.inner) == 2 {
+            let _ = OWNERS.try_with(|owners| {
+                owners.borrow_mut().remove(&self.inner.id);
+            });
+        }
+    }
 }
 impl fmt::Debug for SymbolInterner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -325,7 +340,7 @@ impl SymbolInterner {
             }),
         });
         OWNERS.with(|owners| {
-            owners.borrow_mut().insert(id, Rc::downgrade(&inner));
+            owners.borrow_mut().insert(id, Rc::clone(&inner));
         });
         {
             let mut table = inner.table.borrow_mut();
