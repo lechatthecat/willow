@@ -150,7 +150,7 @@ fn private_stressed_refills_collect_and_allocate_in_the_selected_runtime() {
     let first = owner();
     let second = owner();
     for runtime in [&first, &second] {
-        *runtime.diagnostics.stress_override.lock().unwrap() = Some(vec!["alloc".into()]);
+        *runtime.diagnostics.stress_override.lock().unwrap() = Some(parse_gc_stress_modes("alloc"));
         let mut tlab = GcTlabState::new();
         let registration = MutatorRegistration::new_in(runtime);
         let mut retained = std::ptr::null_mut();

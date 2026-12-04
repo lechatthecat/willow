@@ -71,7 +71,6 @@ const NAMES: &[&str] = &[
     "WILLOW_PANIC_EFFECTS_LOG",
     "WILLOW_QUERY_STATS",
     "WILLOW_QUERY_LOG",
-    "WILLOW_QUERY_TRACE",
     "WILLOW_QUERY_CACHE_STATS",
     "WILLOW_RETAIN_PROFILE",
     "WILLOW_INCREMENTAL_VERIFY",
@@ -86,14 +85,13 @@ fn check(case: usize) {
     let unicode = present && case != 10;
     let one = case == 3;
     let nonzero = present && case != 2;
+    assert_eq!(*QUERY_LOG, if one { QueryLog::Text } else { QueryLog::Off });
     let flags = [
         (&LIR_LOG, unicode),
         (&VERIFY_DEBUG, unicode),
         (&PANIC_DEPTH_LOAD_LOG, present),
         (&PANIC_EFFECTS_LOG, present),
         (&QUERY_STATS, one),
-        (&QUERY_LOG, one),
-        (&QUERY_TRACE, one),
         (&QUERY_CACHE_STATS, one),
         (&RETAIN_PROFILE, one),
         (&INCREMENTAL_VERIFY, one),
@@ -111,5 +109,50 @@ fn check(case: usize) {
                 LazyLock::get(flag).unwrap()
             ));
         }
+    }
+}
+
+#[test]
+fn unified_query_log_selects_formats_and_ignores_retired_switch() {
+    const CHILD: &str = "WILLOW_QUERY_LOG_TEST_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let expected = match mode.as_str() {
+            "1" | "text" => (true, false),
+            "json" => (false, true),
+            "both" => (true, true),
+            _ => (false, false),
+        };
+        assert_eq!((QUERY_LOG.text(), QUERY_LOG.json()), expected);
+        let _session = crate::query_stats::Session::enter();
+        crate::query_stats::tracked_event(
+            &crate::compiler_db::tracked::QueryNode::CompilerEnvironment,
+            "probe",
+            1,
+        );
+        return;
+    }
+    for mode in [
+        "unset", "", "0", "1", "text", "json", "both", "false", " text ",
+    ] {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "diagnostic_settings::tests::unified_query_log_selects_formats_and_ignores_retired_switch", "--nocapture"])
+            .env(CHILD, mode).env("WILLOW_QUERY_TRACE", "1")
+            .env_remove("WILLOW_QUERY_STATS");
+        if mode == "unset" {
+            cmd.env_remove("WILLOW_QUERY_LOG");
+        } else {
+            cmd.env("WILLOW_QUERY_LOG", mode);
+        }
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode}: {stderr}");
+        assert_eq!(
+            stderr.contains("[query-log] probe"),
+            matches!(mode, "1" | "text" | "both")
+        );
+        assert_eq!(
+            stderr.contains("\"event\":\"probe\""),
+            matches!(mode, "json" | "both")
+        );
     }
 }

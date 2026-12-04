@@ -167,7 +167,7 @@ impl Fixture {
 
     fn verifier_on(&self, on: bool) {
         *self.owner.diagnostics.stress_override.lock().unwrap() =
-            on.then(|| vec!["scheduler".into()]);
+            on.then(|| parse_gc_stress_modes("scheduler"));
     }
 }
 

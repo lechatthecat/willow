@@ -1,3 +1,12 @@
+// Shared catalogue is also compiled by the build script, which uses one input.
+#[allow(
+    dead_code,
+    reason = "build script shares the complete configuration catalogue"
+)]
+#[path = "crates/willow_abi/src/environment.rs"]
+mod environment;
+use environment::Setting;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -78,7 +87,7 @@ fn main() {
     } else {
         None
     };
-    let commit = std::env::var("WILLOW_BUILD_COMMIT").ok().or(commit);
+    let commit = Setting::BuildCommit.unicode().ok().or(commit);
     let commit =
         commit.filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()));
     println!(

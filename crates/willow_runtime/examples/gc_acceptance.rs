@@ -2,6 +2,7 @@
 #![no_main]
 use std::cell::Cell;
 use std::time::Instant;
+use willow_abi::environment::Setting;
 #[path = "gc_acceptance/input.rs"]
 mod input;
 #[path = "probe_support/output.rs"]
@@ -116,7 +117,7 @@ impl Observer {
     fn start() -> Self {
         // Only the V4 drainer consumes observations; without it the runtime sink
         // keeps flushing even when a spool path is configured.
-        let v4 = std::env::var("WILLOW_GC_TRACE_VERSION").as_deref() == Ok("4");
+        let v4 = Setting::GcTraceVersion.unicode().as_deref() == Ok("4");
         t::acceptance_external_observation_consumer(
             v4 && std::env::var_os("GC_ACCEPTANCE_EVENT_SPOOL").is_some(),
         );
@@ -159,7 +160,7 @@ pub extern "C" fn willow_user_main() {
                 .unwrap_or_else(|_| input_error("arguments must be UTF-8"))
         })
         .collect();
-    let workers = std::env::var("WILLOW_WORKERS").unwrap_or_else(|_| "1".into());
+    let workers = Setting::Workers.unicode().unwrap_or_else(|_| "1".into());
     let work = std::env::var("GC_ACCEPTANCE_OPERATIONS").unwrap_or_else(|_| "1024".into());
     let parsed = input::parse(&args, &workers, &work).unwrap_or_else(|error| input_error(error));
     let input::Plan {

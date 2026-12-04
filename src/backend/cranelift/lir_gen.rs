@@ -35,6 +35,7 @@ use crate::semantic::ids::SemanticType as Type;
 use crate::semantic::intrinsics::FreeBuiltin;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use willow_abi::environment::Setting;
 use willow_abi::runtime_symbols::names as rt;
 
 use cranelift_codegen::ir::{
@@ -822,7 +823,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let mut reuse_exits: Vec<Option<super::transient_roots::LirReuse>> =
             (0..f.blocks.len()).map(|_| None).collect();
         let mut order = cleanup_graph.order.clone();
-        match std::env::var("WILLOW_TEST_LIR_BLOCK_ORDER").as_deref() {
+        match Setting::TestLirBlockOrder.unicode().as_deref() {
             Ok("reverse") => {
                 order = (1..f.blocks.len()).rev().collect();
                 order.insert(0, 0);

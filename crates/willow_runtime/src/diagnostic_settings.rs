@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::sync::{LazyLock, OnceLock};
+use willow_abi::environment::Setting;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Presence {
@@ -33,7 +34,7 @@ pub(crate) struct RuntimeDiagnostics {
     pub(crate) sched_trace: LazyLock<bool>,
     pub(crate) task_trace: LazyLock<bool>,
     pub(crate) gc_trace_version: LazyLock<u8>,
-    pub(crate) gc_stress_modes: LazyLock<Vec<String>>,
+    pub(crate) gc_stress_modes: LazyLock<StressModes>,
     pub(crate) stress_override: RuntimeStressOverride,
     pub(crate) gc_verify_no_pin: LazyLock<bool>,
     pub(crate) gc_log: LazyLock<Presence>,
@@ -43,16 +44,21 @@ pub(crate) struct RuntimeDiagnostics {
     /// Whether barriers count per-variant telemetry. Follows the presence of
     /// `WILLOW_GC_VERIFY_BARRIER`; a test fixture runtime enables it directly,
     /// so production barriers carry no test-build branch.
-    pub(crate) barrier_counting: LazyLock<bool>,
+    pub(crate) barrier_counting: OnceLock<bool>,
     /// Scan the heap at every minor stop for task-ownership violations
     /// (`WILLOW_GC_VERIFY_PUBLICATION`; stress modes enable it too, see
     /// `publication_verifier_enabled`).
-    pub(crate) verify_publication: LazyLock<bool>,
+    pub(crate) verify_publication: OnceLock<bool>,
     /// `WILLOW_GC_PUBLICATION_STATS=1`: print one publication/GC summary line
     /// to stderr when the main task finishes.
     pub(crate) publication_stats: LazyLock<bool>,
 }
 impl RuntimeDiagnostics {
+    #[inline]
+    pub(crate) fn barrier_counting(&self) -> bool {
+        *self.barrier_counting.get_or_init(|| self.verify_barrier.os)
+    }
+
     pub(crate) fn trace_stops(&self) -> bool {
         *self
             .trace_stops
@@ -78,7 +84,7 @@ impl RuntimeDiagnostics {
         Self {
             gc_trace_capacity: LazyLock::new(|| {
                 use crate::gc_telemetry::observations::{CAPACITY, MAX_CAPACITY};
-                env_capacity("WILLOW_GC_TRACE_CAPACITY", CAPACITY, MAX_CAPACITY)
+                env_capacity(Setting::GcTraceCapacity, CAPACITY, MAX_CAPACITY)
             }),
             gc_handshake_timeout: LazyLock::new(|| {
                 let seconds =
@@ -91,13 +97,13 @@ impl RuntimeDiagnostics {
             gc_observations: OnceLock::new(),
             #[cfg(any(test, feature = "gc-notification-prototype"))]
             gc_notify: LazyLock::new(|| {
-                std::env::var_os("WILLOW_GC_NOTIFY").as_deref() == Some(std::ffi::OsStr::new("1"))
+                Setting::GcNotify.os().as_deref() == Some(std::ffi::OsStr::new("1"))
             }),
-            gc_measure: LazyLock::new(|| std::env::var("WILLOW_GC_MEASURE").as_deref() == Ok("1")),
-            sched_trace: LazyLock::new(|| std::env::var_os("WILLOW_SCHED_TRACE").is_some()),
-            task_trace: LazyLock::new(|| std::env::var_os("WILLOW_TASK_TRACE").is_some()),
+            gc_measure: LazyLock::new(|| Setting::GcMeasure.unicode().as_deref() == Ok("1")),
+            sched_trace: LazyLock::new(|| Setting::SchedTrace.os().is_some()),
+            task_trace: LazyLock::new(|| Setting::TaskTrace.os().is_some()),
             gc_trace_version: LazyLock::new(|| {
-                match std::env::var("WILLOW_GC_TRACE_VERSION").as_deref() {
+                match Setting::GcTraceVersion.unicode().as_deref() {
                     Ok("2") => 2,
                     Ok("3") => 3,
                     Ok("4") => 4,
@@ -106,30 +112,21 @@ impl RuntimeDiagnostics {
             }),
             stress_override: new_stress_override(),
             gc_stress_modes: LazyLock::new(|| {
-                parse_gc_stress_modes(&std::env::var("WILLOW_GC_STRESS").unwrap_or_default())
+                parse_gc_stress_modes(&Setting::GcStress.unicode().unwrap_or_default())
             }),
             gc_verify_no_pin: LazyLock::new(|| {
-                verify_no_pin_enabled(std::env::var_os("WILLOW_GC_VERIFY_NO_PIN").as_deref())
+                verify_no_pin_enabled(Setting::GcVerifyNoPin.os().as_deref())
             }),
-            gc_log: LazyLock::new(|| Presence::parse(std::env::var_os("WILLOW_GC_LOG").as_deref())),
-            gc_profile: LazyLock::new(|| {
-                Presence::parse(std::env::var_os("WILLOW_GC_PROFILE").as_deref())
-            }),
-            verify_regions: LazyLock::new(|| std::env::var("WILLOW_GC_VERIFY_REGIONS").is_ok()),
+            gc_log: LazyLock::new(|| Presence::parse(Setting::GcLog.os().as_deref())),
+            gc_profile: LazyLock::new(|| Presence::parse(Setting::GcProfile.os().as_deref())),
+            verify_regions: LazyLock::new(|| Setting::GcVerifyRegions.unicode().is_ok()),
             verify_barrier: LazyLock::new(|| {
-                Presence::parse(std::env::var_os("WILLOW_GC_VERIFY_BARRIER").as_deref())
+                Presence::parse(Setting::GcVerifyBarrier.os().as_deref())
             }),
-            barrier_counting: LazyLock::new(|| {
-                std::env::var_os("WILLOW_GC_VERIFY_BARRIER").is_some()
-            }),
-            verify_publication: LazyLock::new(|| {
-                std::env::var_os("WILLOW_GC_VERIFY_PUBLICATION").is_some()
-                    || parse_gc_stress_modes(&std::env::var("WILLOW_GC_STRESS").unwrap_or_default())
-                        .iter()
-                        .any(|mode| PUBLICATION_VERIFIER_STRESS_MODES.contains(&mode.as_str()))
-            }),
+            barrier_counting: OnceLock::new(),
+            verify_publication: OnceLock::new(),
             publication_stats: LazyLock::new(|| {
-                std::env::var("WILLOW_GC_PUBLICATION_STATS").as_deref() == Ok("1")
+                Setting::GcPublicationStats.unicode().as_deref() == Ok("1")
             }),
         }
     }
@@ -138,25 +135,57 @@ impl RuntimeDiagnostics {
 // The trace sink's LazyLock calls this once. Do not cache the path separately:
 // opening the sink consumes it, so even a long path leaves no retained copy.
 pub(crate) fn gc_trace_path() -> Option<OsString> {
-    std::env::var_os("WILLOW_GC_TRACE").filter(|p| !p.is_empty())
+    Setting::GcTrace.os().filter(|p| !p.is_empty())
 }
 
-pub(crate) fn parse_gc_stress_modes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// Supported modes occupy one fixed byte; duplicates and unknown tokens retain no state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StressModes(u8);
+
+impl StressModes {
+    const ALL: u8 = 1 << 5;
+
+    #[inline]
+    fn bit(kind: &str) -> u8 {
+        #[cfg(test)]
+        tests::record_stress_classification();
+        match kind {
+            "alloc" => 1,
+            "minor" => 1 << 1,
+            "relocate" => 1 << 2,
+            "await" => 1 << 3,
+            "scheduler" => 1 << 4,
+            "all" => Self::ALL,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn enabled(self, kind: &str) -> bool {
+        self.0 & (Self::ALL | Self::bit(kind)) != 0
+    }
+
+    #[inline]
+    fn verifies_publication(self) -> bool {
+        self.0 != 0
+    }
+}
+
+pub(crate) fn parse_gc_stress_modes(value: &str) -> StressModes {
+    StressModes(
+        value
+            .split(',')
+            .fold(0, |bits, mode| bits | StressModes::bit(mode.trim())),
+    )
 }
 
 pub(crate) fn verify_no_pin_enabled(value: Option<&OsStr>) -> bool {
     value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Reads `var` for [`bounded_capacity`]; a non-Unicode value is invalid.
-fn env_capacity(var: &str, default: usize, max: usize) -> Option<usize> {
-    match std::env::var(var) {
+/// Reads `setting` for [`bounded_capacity`]; a non-Unicode value is invalid.
+fn env_capacity(setting: Setting, default: usize, max: usize) -> Option<usize> {
+    match setting.unicode() {
         Ok(value) => bounded_capacity(Some(&value), default, max),
         Err(std::env::VarError::NotPresent) => bounded_capacity(None, default, max),
         Err(std::env::VarError::NotUnicode(_)) => None,
@@ -182,7 +211,7 @@ const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 120;
 pub(crate) fn stop_trace_capacity() -> Option<usize> {
     use crate::gc_telemetry::stops::{EVENT_CAPACITY, MAX_EVENT_CAPACITY};
     env_capacity(
-        "WILLOW_GC_STOP_TRACE_CAPACITY",
+        Setting::GcStopTraceCapacity,
         EVENT_CAPACITY,
         MAX_EVENT_CAPACITY,
     )
@@ -208,28 +237,27 @@ impl StressOverride for RuntimeStressOverride {
 }
 
 #[cfg(test)]
-pub(crate) type RuntimeStressOverride = std::sync::Mutex<Option<Vec<String>>>;
+pub(crate) type RuntimeStressOverride = std::sync::Mutex<Option<StressModes>>;
 #[cfg(test)]
 impl StressOverride for RuntimeStressOverride {
     fn enabled(&self, kind: &str, configured: impl FnOnce() -> bool) -> bool {
         let modes = self.lock().unwrap_or_else(|p| p.into_inner());
         match &*modes {
-            Some(modes) => modes.iter().any(|mode| mode == "all" || mode == kind),
+            Some(modes) => modes.enabled(kind),
             None => configured(),
         }
     }
 }
-
-/// Stress modes that also turn on the publication verifier.
-const PUBLICATION_VERIFIER_STRESS_MODES: [&str; 6] =
-    ["all", "alloc", "await", "minor", "relocate", "scheduler"];
 
 impl RuntimeDiagnostics {
     /// The publication verifier runs on request and under every stress mode.
     /// Decided once from the environment; test builds also honour a stress
     /// override set on the runtime.
     pub(crate) fn publication_verifier_enabled(&self) -> bool {
-        *self.verify_publication || self.publication_verifier_overridden()
+        *self.verify_publication.get_or_init(|| {
+            Setting::GcVerifyPublication.os().is_some()
+                || self.gc_stress_modes.verifies_publication()
+        }) || self.publication_verifier_overridden()
     }
 
     #[cfg(not(test))]
@@ -243,19 +271,13 @@ impl RuntimeDiagnostics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .is_some_and(|modes| {
-                modes.iter().any(|mode| {
-                    mode == "all" || PUBLICATION_VERIFIER_STRESS_MODES.contains(&mode.as_str())
-                })
-            })
+            .is_some_and(|modes| modes.verifies_publication())
     }
 
+    #[inline]
     pub(crate) fn stress_enabled(&self, kind: &str) -> bool {
-        self.stress_override.enabled(kind, || {
-            self.gc_stress_modes
-                .iter()
-                .any(|mode| mode == "all" || mode == kind)
-        })
+        self.stress_override
+            .enabled(kind, || self.gc_stress_modes.enabled(kind))
     }
 }
 

@@ -6,6 +6,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+use willow_abi::environment::Setting;
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
@@ -35,7 +36,7 @@ pub(super) struct SourceCache {
 impl SourceCache {
     pub fn new(url: &str, offline: bool, expected: Option<String>) -> Result<Self, PackageError> {
         let home = home_from(
-            std::env::var_os("WILLOW_HOME").map(PathBuf::from),
+            Setting::Home.os().map(PathBuf::from),
             std::env::var_os("HOME").map(PathBuf::from),
             std::env::var_os("USERPROFILE").map(PathBuf::from),
             cfg!(windows),

@@ -98,8 +98,8 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn enter() -> Self {
         let session = Self::start(*crate::diagnostic_settings::QUERY_STATS, true);
-        LOG.with(|log| log.set(*crate::diagnostic_settings::QUERY_LOG));
-        TRACE.with(|trace| trace.set(*crate::diagnostic_settings::QUERY_TRACE));
+        LOG.with(|log| log.set(crate::diagnostic_settings::QUERY_LOG.text()));
+        TRACE.with(|trace| trace.set(crate::diagnostic_settings::QUERY_LOG.json()));
         session
     }
 

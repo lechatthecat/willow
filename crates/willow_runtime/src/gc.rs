@@ -1674,12 +1674,12 @@ pub(crate) fn gc_stress_enabled(kind: &str) -> bool {
 }
 
 #[cfg(test)]
-use crate::diagnostic_settings::parse_gc_stress_modes;
+use crate::diagnostic_settings::{StressModes, parse_gc_stress_modes};
 
 /// Default-runtime stress-mode override for tests that cannot restart the process
 /// with a different `WILLOW_GC_STRESS`. `None` restores the environment value.
 #[cfg(test)]
-fn gc_stress_override() -> &'static Mutex<Option<Vec<String>>> {
+fn gc_stress_override() -> &'static Mutex<Option<StressModes>> {
     &crate::runtime::current().diagnostics.stress_override
 }
 
@@ -1692,7 +1692,7 @@ pub(crate) fn set_gc_stress_for_test(modes: Option<&str>) {
 
 /// Scoped override; callers must hold `isolated_runtime` until this drops.
 #[cfg(test)]
-struct GcStressTestScope(Option<Vec<String>>);
+struct GcStressTestScope(Option<StressModes>);
 
 #[cfg(test)]
 impl GcStressTestScope {
@@ -1706,7 +1706,7 @@ impl GcStressTestScope {
         let mut modes = gc_stress_override()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self(modes.replace(Vec::new()))
+        Self(modes.replace(StressModes::default()))
     }
 }
 

@@ -1537,7 +1537,6 @@ fn compile_with_compiler_env_mode(
     let mut cmd = Command::new(compiler);
     cmd.args(["build", &src_path, "-o", &bin_path])
         .args(build_args);
-    cmd.env_remove("WILLOW_DATA_RACE_CHECK");
     cmd.env_remove("WILLOW_WORKERS");
     // The only backend switch left is the log (the lowered-IR cutover retired the
     // kill-switch and the require mode along with the AST fallback), and a test
@@ -1558,10 +1557,9 @@ fn compile_with_compiler_env_mode(
     )
 }
 
-/// Compile with the Send/Sync async checks enabled
-/// (`WILLOW_DATA_RACE_CHECK=1`), returning `(compiled_ok, stderr)`.
+/// Compile with the mandatory Send/Sync checks, returning `(compiled_ok, stderr)`.
 pub(super) fn compile_with_data_race_check(source: &str) -> (bool, String) {
-    compile_with_compiler_env(source, &[("WILLOW_DATA_RACE_CHECK", "1")])
+    compile_with_compiler_env(source, &[])
 }
 
 // ── Basic output ─────────────────────────────────────────────────────────────

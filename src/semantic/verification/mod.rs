@@ -16,6 +16,7 @@ mod encode;
 mod error;
 pub use cache::ProofCache;
 use data::*;
+use willow_abi::environment::Setting;
 mod presentation;
 mod solver;
 pub use presentation::{DisplayInput, Presentation};
@@ -114,13 +115,15 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            solver: std::env::var_os("WILLOW_Z3")
+            solver: Setting::Z3
+                .os()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "z3".into()),
             timeout_ms: willow_abi::settings::verification_timeout_ms(),
             resource_limit: willow_abi::settings::verification_resource_limit(),
             artifacts: Some(
-                std::env::var_os("WILLOW_VERIFICATION_DIR")
+                Setting::VerificationDir
+                    .os()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| "target/willow-verification".into()),
             ),

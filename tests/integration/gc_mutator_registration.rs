@@ -554,11 +554,7 @@ fn gcreg_19_two_net_exchanges_under_stress() {
     // allocation collects.
     assert_env(
         NET_TWO_EXCHANGES,
-        &[
-            ("WILLOW_LIR_BACKEND", "1"),
-            ("WILLOW_LIR_REQUIRE", "1"),
-            ("WILLOW_GC_STRESS", "alloc"),
-        ],
+        &[("WILLOW_GC_STRESS", "alloc")],
         "first\nsecond\n",
     );
 }

@@ -4,6 +4,78 @@ use std::process::Command;
 
 const CHILD: &str = "WILLOW_DIAGNOSTIC_SETTINGS_TEST_CASE";
 
+thread_local! {
+    static STRESS_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_stress_classification() {
+    STRESS_CLASSIFICATIONS.with(|count| count.set(count.get() + 1));
+}
+
+fn classifications() -> usize {
+    STRESS_CLASSIFICATIONS.with(std::cell::Cell::get)
+}
+
+#[test]
+fn stress_membership_preserves_all_supported_combinations() {
+    let names = ["alloc", "minor", "relocate", "await", "scheduler", "all"];
+    for selected in 0..64 {
+        let mut tokens = vec!["unknown", "", "ALLoC", " alligator ", "不明"];
+        for (index, name) in names.iter().enumerate() {
+            if selected & (1 << index) != 0 {
+                tokens.extend([name, name]);
+            }
+        }
+        let modes = parse_gc_stress_modes(&tokens.join(", \t"));
+        let all = selected & 32 != 0;
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(modes.enabled(name), all || selected & (1 << index) != 0);
+        }
+        assert_eq!(modes.enabled("unknown"), all);
+        assert_eq!(modes.verifies_publication(), selected != 0);
+    }
+}
+
+#[test]
+fn stress_enabled_work_is_independent_of_configured_token_count() {
+    use crate::scheduler::scaling_measurements::counting_allocator as allocations;
+
+    assert_eq!(std::mem::size_of::<StressModes>(), 1);
+    for tokens in [1, 8, 64, 1024] {
+        for repeated in ["unknown,", "alloc,"] {
+            let text = format!("{}scheduler", repeated.repeat(tokens));
+            let before = classifications();
+            let allocated = allocations::thread_allocations();
+            let modes = parse_gc_stress_modes(&text);
+            assert_eq!(allocations::thread_allocations() - allocated, 0);
+            assert_eq!(classifications() - before, tokens + 1);
+            let mut configured = RuntimeDiagnostics::new();
+            configured.gc_stress_modes = LazyLock::new(StressModes::default);
+            *LazyLock::force_mut(&mut configured.gc_stress_modes) = modes;
+            let mut overridden = RuntimeDiagnostics::new();
+            overridden.gc_stress_modes = LazyLock::new(|| panic!("override must bypass source"));
+            *overridden.stress_override.lock().unwrap() = Some(modes);
+            for reads in [1, 8, 64, 1024] {
+                for diagnostics in [&configured, &overridden] {
+                    let before = classifications();
+                    let allocated = allocations::thread_allocations();
+                    for _ in 0..reads {
+                        assert!(diagnostics.stress_enabled(std::hint::black_box("scheduler")));
+                        assert!(!diagnostics.stress_enabled(std::hint::black_box("relocate")));
+                    }
+                    assert_eq!(classifications() - before, 2 * reads);
+                    assert_eq!(allocations::thread_allocations() - allocated, 0);
+                }
+                println!(
+                    "stress-membership tokens={} reads={reads} classifications={} per_owner",
+                    tokens + 1,
+                    2 * reads
+                );
+            }
+        }
+    }
+}
+
 fn cases() -> Vec<Option<OsString>> {
     let mut cases: Vec<_> = [
         None,
@@ -70,6 +142,8 @@ const NAMES: &[&str] = &[
     "WILLOW_GC_PROFILE",
     "WILLOW_GC_VERIFY_BARRIER",
     "WILLOW_GC_VERIFY_REGIONS",
+    "WILLOW_GC_VERIFY_PUBLICATION",
+    "WILLOW_GC_PUBLICATION_STATS",
     "WILLOW_GC_NOTIFY",
     "WILLOW_GC_MEASURE",
     "WILLOW_SCHED_TRACE",
@@ -86,6 +160,18 @@ fn check(case: usize) {
     let present = case != 0;
     let unicode = present && case != 10;
     let one = case == 3;
+    assert_eq!(
+        *crate::runtime::current().diagnostics.publication_stats,
+        one
+    );
+    assert_eq!(
+        crate::runtime::current()
+            .diagnostics
+            .publication_verifier_enabled(),
+        present
+    );
+    // Test runtimes explicitly enable barrier counters; fresh diagnostic owners follow the flag.
+    assert_eq!(RuntimeDiagnostics::new().barrier_counting(), present);
     let expected = Presence {
         os: present,
         unicode,
@@ -114,17 +200,10 @@ fn check(case: usize) {
         _ => Some(120),
     }
     .map(std::time::Duration::from_secs);
-    let modes: Vec<&str> = match case {
-        0 | 1 | 10 => vec![],
-        2 => vec!["0"],
-        3 => vec!["1"],
-        4 => vec!["false"],
-        5 => vec!["2"],
-        6 => vec!["3"],
-        7 => vec!["4"],
-        8 => vec!["alloc", "relocate", "alloc"],
-        9 => vec!["524289"],
-        _ => unreachable!(),
+    let modes = if case == 8 {
+        parse_gc_stress_modes("alloc,relocate")
+    } else {
+        StressModes::default()
     };
     for reads in [1, 8, 64, 1024] {
         for _ in 0..reads {
@@ -255,8 +334,8 @@ fn private_runtime_trace_settings_keep_sources_and_owned_modes_separate() {
     }
     first.gc_trace_version = LazyLock::new(|| 1);
     second.gc_trace_version = LazyLock::new(|| 4);
-    first.gc_stress_modes = LazyLock::new(|| vec!["minor".into()]);
-    second.gc_stress_modes = LazyLock::new(|| vec!["major".into()]);
+    first.gc_stress_modes = LazyLock::new(|| parse_gc_stress_modes("minor"));
+    second.gc_stress_modes = LazyLock::new(|| parse_gc_stress_modes("scheduler"));
     std::thread::scope(|scope| {
         for (owner, expected) in [(&first, false), (&second, true)] {
             scope.spawn(crate::runtime::serving(move || {
@@ -276,8 +355,10 @@ fn private_runtime_trace_settings_keep_sources_and_owned_modes_separate() {
     });
     assert_eq!(*first.gc_trace_version, 1);
     assert_eq!(*second.gc_trace_version, 4);
-    assert_eq!(*first.gc_stress_modes, ["minor"]);
-    assert_eq!(*second.gc_stress_modes, ["major"]);
+    assert!(first.stress_enabled("minor"));
+    assert!(!first.stress_enabled("scheduler"));
+    assert!(second.stress_enabled("scheduler"));
+    assert!(!second.stress_enabled("minor"));
 }
 
 #[test]
@@ -342,15 +423,88 @@ fn private_stress_overrides_do_not_change_other_runtime_settings() {
             scope.spawn(crate::runtime::serving(move || {
                 let first = RuntimeDiagnostics::new();
                 let second = RuntimeDiagnostics::new();
-                *first.stress_override.lock().unwrap() = Some(vec![mode.into()]);
-                *second.stress_override.lock().unwrap() = Some(Vec::new());
+                *first.stress_override.lock().unwrap() = Some(parse_gc_stress_modes(mode));
+                *second.stress_override.lock().unwrap() = Some(StressModes::default());
                 assert!(first.stress_enabled(mode));
                 assert!(!second.stress_enabled(mode));
                 assert!(!first.stress_enabled("alloc"));
-                *first.stress_override.lock().unwrap() = Some(vec!["all".into()]);
+                *first.stress_override.lock().unwrap() = Some(parse_gc_stress_modes("all"));
                 assert!(first.stress_enabled("alloc"));
                 assert!(!second.stress_enabled("alloc"));
             }));
         }
     });
+}
+
+#[test]
+fn derived_diagnostics_share_cached_sources() {
+    let mut diagnostics = RuntimeDiagnostics::new();
+    diagnostics.verify_barrier = LazyLock::new(|| Presence::parse(None));
+    assert!(!diagnostics.barrier_counting());
+    diagnostics.verify_barrier = LazyLock::new(|| Presence::parse(Some(OsStr::new("1"))));
+    assert!(
+        !diagnostics.barrier_counting(),
+        "derived value stays cached"
+    );
+}
+
+#[test]
+fn publication_stress_implication_without_explicit_flag() {
+    const CHILD: &str = "WILLOW_PUBLICATION_SETTINGS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // Increasing input/read counts: one parsed source and one derived result.
+        // Replacing all modes after initialization must never trigger a rescan.
+        for count in [1, 8, 64, 1024] {
+            let source = format!("{}alloc", "unknown,".repeat(count - 1));
+            let modes = parse_gc_stress_modes(&source);
+            assert_eq!(modes, parse_gc_stress_modes("alloc"));
+            let mut diagnostics = RuntimeDiagnostics::new();
+            *LazyLock::force_mut(&mut diagnostics.gc_stress_modes) = modes;
+            assert!(diagnostics.publication_verifier_enabled());
+            *LazyLock::force_mut(&mut diagnostics.gc_stress_modes) = StressModes::default();
+            for _ in 0..count {
+                assert!(diagnostics.publication_verifier_enabled());
+            }
+        }
+        for (mode, expected) in [
+            ("all", true),
+            ("alloc", true),
+            ("await", true),
+            ("minor", true),
+            ("relocate", true),
+            ("scheduler", true),
+            ("unknown", false),
+        ] {
+            let mut diagnostics = RuntimeDiagnostics::new();
+            *LazyLock::force_mut(&mut diagnostics.gc_stress_modes) = parse_gc_stress_modes(mode);
+            assert_eq!(
+                diagnostics.publication_verifier_enabled(),
+                expected,
+                "{mode}"
+            );
+            *LazyLock::force_mut(&mut diagnostics.gc_stress_modes) = StressModes::default();
+            assert_eq!(
+                diagnostics.publication_verifier_enabled(),
+                expected,
+                "cached {mode}"
+            );
+        }
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "diagnostic_settings::tests::publication_stress_implication_without_explicit_flag",
+        ])
+        .env(CHILD, "1")
+        .env_remove("WILLOW_GC_VERIFY_PUBLICATION")
+        .env_remove("WILLOW_GC_STRESS")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

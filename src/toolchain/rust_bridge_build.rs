@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use willow_abi::environment::Setting;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -377,7 +378,7 @@ impl BridgeCargo<'_> {
         let mut cmd = Command::new(&self.toolchain.cargo);
         cmd.current_dir(self.root)
             .env("RUSTC", &self.toolchain.rustc);
-        if let Some(home) = std::env::var_os("WILLOW_CARGO_HOME") {
+        if let Some(home) = Setting::CargoHome.os() {
             cmd.env("CARGO_HOME", home);
         }
         cmd

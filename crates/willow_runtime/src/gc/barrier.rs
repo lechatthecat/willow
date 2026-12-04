@@ -37,7 +37,7 @@ impl BarrierCounts {
         diagnostics: &crate::diagnostic_settings::RuntimeDiagnostics,
     ) -> ([u64; 13], u64, bool) {
         let (destinations, deletions) = self.snapshot();
-        (destinations, deletions, *diagnostics.barrier_counting)
+        (destinations, deletions, diagnostics.barrier_counting())
     }
 }
 pub(super) fn reset_barrier_variant_counts() {
@@ -321,7 +321,7 @@ pub(crate) fn satb_delete_in(owner: &crate::runtime::Runtime, old: *mut u8) {
     }
     // Looked up only past the inactive-phase exit.
     let default_owner = std::ptr::eq(owner, crate::runtime::current());
-    if *owner.diagnostics.barrier_counting {
+    if owner.diagnostics.barrier_counting() {
         count(&owner.barrier_counts.deletions);
     }
     let gc = &*owner.gc;
@@ -630,7 +630,7 @@ pub(crate) unsafe fn write_barrier_in(
     if value.is_null() && (old_value.is_null() || !marking_active) {
         return;
     }
-    if *runtime_owner.diagnostics.barrier_counting
+    if runtime_owner.diagnostics.barrier_counting()
         && let Some(counter) = destination_kind
             .checked_sub(1)
             .and_then(|i| usize::try_from(i).ok())

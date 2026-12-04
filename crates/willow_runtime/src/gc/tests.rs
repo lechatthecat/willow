@@ -49,10 +49,10 @@ fn gc_stress_mode_checks_are_allocation_free_after_first_use() {
 #[test]
 fn gc_stress_modes_parse_lists_and_override_replaces_the_environment() {
     let _guard = isolated_runtime();
-    assert!(parse_gc_stress_modes("").is_empty());
+    assert_eq!(parse_gc_stress_modes(""), StressModes::default());
     assert_eq!(
         parse_gc_stress_modes(" alloc , minor,,await"),
-        ["alloc", "minor", "await"]
+        parse_gc_stress_modes("alloc,minor,await")
     );
     set_gc_stress_for_test(Some("minor, scheduler"));
     assert!(gc_stress_enabled("minor"));
@@ -73,10 +73,29 @@ fn gc_stress_modes_parse_lists_and_override_replaces_the_environment() {
         .unwrap_or_default();
     assert_eq!(
         gc_stress_enabled("alloc"),
-        from_environment
-            .iter()
-            .any(|mode| mode == "all" || mode == "alloc")
+        from_environment.enabled("alloc")
     );
+}
+
+#[test]
+fn gc_stress_scoped_overrides_restore_membership_after_unwind() {
+    let _guard = isolated_runtime();
+    set_gc_stress_for_test(Some("scheduler,unknown,scheduler"));
+    let result = std::panic::catch_unwind(|| {
+        let _all = GcStressTestScope::with_modes("all");
+        assert!(gc_stress_enabled("alloc"));
+        {
+            let _normal = GcStressTestScope::normal();
+            assert!(!gc_stress_enabled("scheduler"));
+            assert!(!gc_stress_enabled("alloc"));
+        }
+        assert!(gc_stress_enabled("alloc"));
+        panic!("exercise override restoration");
+    });
+    assert!(result.is_err());
+    assert!(gc_stress_enabled("scheduler"));
+    assert!(!gc_stress_enabled("alloc"));
+    set_gc_stress_for_test(None);
 }
 
 #[test]

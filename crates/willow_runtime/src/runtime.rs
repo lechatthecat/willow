@@ -294,9 +294,9 @@ pub(crate) fn isolated_runtime() -> IsolatedRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop()
             .unwrap_or_else(|| {
-                let mut runtime = Runtime::new(crate::scheduler::environment_worker_config);
+                let runtime = Runtime::new(crate::scheduler::environment_worker_config);
                 // Tests assert per-variant barrier telemetry.
-                runtime.diagnostics.barrier_counting = std::sync::LazyLock::new(|| true);
+                runtime.diagnostics.barrier_counting.set(true).unwrap();
                 Box::leak(Box::new(runtime))
             });
         runtime.select_for_thread();

@@ -36,6 +36,11 @@ pub mod integer_overflow {
     }
 }
 
+#[doc = include_str!("../ENVIRONMENT.md")]
+pub mod environment;
+#[cfg(test)]
+#[path = "environment/tests.rs"]
+mod environment_tests;
 pub mod ffi;
 pub mod fingerprint;
 pub mod native;

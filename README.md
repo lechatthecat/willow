@@ -587,3 +587,5 @@ cases yourself.
 - The guarantees depend on the compiler, runtime and GC being correct.
 
 MIT licensed. See [LICENSE](LICENSE).
+
+Compiler and runtime environment options, defaults and migration notes: [configuration catalogue](crates/willow_abi/ENVIRONMENT.md).

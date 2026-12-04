@@ -1166,8 +1166,8 @@ fn private_allocation_policy_publishes_only_owner_headroom() {
 fn private_allocation_gate_uses_owner_stress_and_busy_state() {
     let first = crate::runtime::Runtime::new(crate::scheduler::environment_worker_config);
     let second = crate::runtime::Runtime::new(crate::scheduler::environment_worker_config);
-    *first.diagnostics.stress_override.lock().unwrap() = Some(vec!["alloc".into()]);
-    *second.diagnostics.stress_override.lock().unwrap() = Some(Vec::new());
+    *first.diagnostics.stress_override.lock().unwrap() = Some(parse_gc_stress_modes("alloc"));
+    *second.diagnostics.stress_override.lock().unwrap() = Some(StressModes::default());
     first.gc.collection_busy.store(true, Ordering::Release);
     second.gc.collection_busy.store(true, Ordering::Release);
     assert!(allocation_should_collect_with_sync_in(&first, false));

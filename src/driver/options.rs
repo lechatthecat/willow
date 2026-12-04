@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use willow_abi::environment::Setting;
 use willow_abi::workers::default_worker_count;
 #[cfg(test)]
 use willow_abi::workers::parse_worker_count;
@@ -91,7 +92,7 @@ impl CompilerEnvironment {
             workers: Some(
                 willow_abi::settings::worker_count().unwrap_or_else(default_worker_count),
             ),
-            runtime_lib: std::env::var_os("WILLOW_RUNTIME_LIB").map(PathBuf::from),
+            runtime_lib: Setting::RuntimeLib.os().map(PathBuf::from),
             cargo_target_dir: std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
         }
     }

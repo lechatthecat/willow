@@ -1,10 +1,10 @@
 # Runtime and compiler tuning settings
 
-`willow_abi::settings` owns environment reads and parsing for runtime and compiler
-tuning. Both consumers already depend on this crate; the module defines no ABI
-symbols or layouts. Diagnostic output switches remain in `diagnostic_settings`;
-paths, tool locations, application environment access and test-harness controls
-remain with their owners.
+[ENVIRONMENT.md](ENVIRONMENT.md) lists every supported compiler/runtime option.
+`willow_abi::environment` owns process reads; `settings` owns tuning parsers.
+Diagnostic owners keep their caches; path/tool owners keep their fallback and
+precedence policies. Application environment access and private test protocols
+remain with their consumers.
 
 ## Invalid-value policy
 

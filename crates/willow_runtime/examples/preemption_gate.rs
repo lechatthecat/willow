@@ -17,6 +17,7 @@ use std::ffi::c_void;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use willow_abi::environment::Setting;
 use willow_runtime::{async_frame, gc, preempt, scheduler};
 
 struct Work {
@@ -194,7 +195,7 @@ pub extern "C" fn willow_user_main() {
                 .unwrap_or_else(|_| input_error("arguments must be UTF-8"))
         })
         .collect();
-    let workers = std::env::var("WILLOW_WORKERS").ok();
+    let workers = Setting::Workers.unicode().ok();
     let (mode, iterations) =
         input::parse(&args, workers.as_deref()).unwrap_or_else(|error| input_error(error));
     // SAFETY: The standalone driver exclusively controls this heap between workloads; no

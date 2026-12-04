@@ -24,6 +24,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
+use willow_abi::environment::Setting;
 
 // Version 4 prefixes payloads with compact input-admission metadata.
 const FORMAT: u32 = 4;
@@ -110,7 +111,8 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", crate::hex::Hex(&Sha256::digest(bytes)))
 }
 fn cache_path(root: &Path, entry: &Path) -> PathBuf {
-    std::env::var_os("WILLOW_QUERY_CACHE_DIR")
+    Setting::QueryCacheDir
+        .os()
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target").join("willow-query-cache"))
         .join(format!(
