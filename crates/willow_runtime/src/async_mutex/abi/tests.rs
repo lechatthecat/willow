@@ -1930,8 +1930,7 @@ fn fast_mutex_publication_window_does_not_report_false_recursion() {
     );
     assert_eq!(mutex.load(previous, 3), None);
     let waiting = queue_on(&mutex, previous);
-    mutex.fast_owner.store(next, Ordering::Relaxed);
-    mutex.fast_published.store(3, Ordering::Release);
+    mutex.publish_fast_owner(next, 3);
     assert_eq!(
         mutex.release(next, 3),
         MutexRelease::Released {
@@ -1942,6 +1941,112 @@ fn fast_mutex_publication_window_does_not_report_false_recursion() {
     assert_eq!(
         mutex.release(previous, waiting),
         MutexRelease::Released { handed_to: None }
+    );
+}
+
+#[test]
+fn fast_mutex_owner_waits_for_publication_with_gc_cooperation() {
+    let _guard = isolated_runtime();
+    let _watchdog = crate::test_sync::Watchdog::new("mutex owner publication wait");
+    reset_global_scheduler_for_test();
+    let owner = parked_task();
+    let contender = parked_task();
+    for observers in [1, 4, 16] {
+        let mutex = AsyncMutex::new(0, false);
+        assert_eq!(
+            mutex
+                .fast
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed),
+            Ok(0)
+        );
+        // A queued acquire can return before owner identity is published. The
+        // observer must still return that owner, never an unowned state.
+        let queued = queue_on(&mutex, contender);
+        let before = crate::test_sync::count("mutex_publication_enrolled");
+        std::thread::scope(|scope| {
+            let mutex = &mutex;
+            for _ in 0..observers {
+                scope.spawn(crate::runtime::serving(move || {
+                    let _mutator = crate::gc::MutatorRegistration::new();
+                    assert_eq!(mutex.owner(), Some((owner, 1)));
+                }));
+            }
+            crate::test_sync::until("mutex observers parked before publication", || {
+                crate::test_sync::count("mutex_publication_enrolled") >= before + observers
+            });
+            let waits = crate::test_sync::count("mutex_publication_waiting");
+            {
+                let waiters = crate::runtime::current()
+                    .mutex_publication_waiters
+                    .lock()
+                    .unwrap();
+                assert_eq!(waiters.len(), 1);
+                waiters.values().next().unwrap().notify_all();
+            }
+            crate::test_sync::until("mutex observer reparks after spurious notification", || {
+                crate::test_sync::count("mutex_publication_waiting") > waits
+            });
+            willow_gc_collect();
+            mutex.publish_fast_owner(owner, 1);
+        });
+        assert!(
+            crate::runtime::current()
+                .mutex_publication_waiters
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            mutex.release(owner, 1),
+            MutexRelease::Released {
+                handed_to: Some(contender)
+            }
+        );
+        assert_eq!(mutex.poll_acquire(contender, queued), MutexResume::Acquired);
+        mutex.release(contender, queued);
+        assert_eq!(mutex.owner(), None);
+        println!("observers={observers} events=1 retained_events=0");
+    }
+}
+
+#[test]
+fn fast_mutex_notification_bit_preserves_ownership_and_ready_publication() {
+    let _guard = isolated_runtime();
+    let _watchdog = crate::test_sync::Watchdog::new("already published mutex");
+    reset_global_scheduler_for_test();
+    let mutex = AsyncMutex::new(41, false);
+    let owner = parked_task();
+    let token = acquire_now(&mutex, owner);
+    let before = crate::test_sync::count("mutex_publication_enrolled");
+    // A late observer can leave a request for the next publisher. Its bit is
+    // separate from the token and must not invalidate any ownership proof.
+    mutex
+        .fast_published
+        .fetch_or(crate::async_mutex::SLOW, Ordering::AcqRel);
+    mutex.wait_for_publication(token);
+    assert_eq!(mutex.owner(), Some((owner, token)));
+    assert_eq!(mutex.acquire(owner), MutexAcquire::Recursive);
+    assert_eq!(mutex.load(owner, token), Some(41));
+    assert_eq!(mutex.poll_acquire(owner, token), MutexResume::Acquired);
+    // SAFETY: The mutex stores a scalar, not a managed reference.
+    assert!(unsafe { mutex.commit(owner, token, 42) });
+    assert_eq!(
+        mutex.release(owner, token),
+        MutexRelease::Released { handed_to: None }
+    );
+    let next = acquire_now(&mutex, owner);
+    assert_eq!(mutex.load(owner, next), Some(42));
+    mutex.release(owner, next);
+    assert!(
+        crate::runtime::current()
+            .mutex_publication_waiters
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        crate::test_sync::count("mutex_publication_enrolled"),
+        before
     );
 }
 

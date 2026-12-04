@@ -13,6 +13,9 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 use crate::scheduler::RuntimeWorkerConfig;
 
+pub(crate) type PublicationWaiters =
+    std::collections::HashMap<usize, std::sync::Arc<std::sync::Condvar>>;
+
 pub(crate) struct Runtime {
     #[cfg(test)]
     pub(crate) scheduler_hooks: crate::observation::SchedulerHooks,
@@ -43,6 +46,8 @@ pub(crate) struct Runtime {
     pub(crate) diagnostic_ready: std::sync::atomic::AtomicBool,
     /// Generated literal slots this runtime initialized, cleared on heap reset.
     pub(crate) literal_slots: Mutex<Vec<&'static std::sync::atomic::AtomicPtr<u8>>>,
+    pub(crate) mutex_publication_waiters: LazyLock<Mutex<PublicationWaiters>>,
+    pub(crate) literal_waiters: LazyLock<Mutex<PublicationWaiters>>,
     pub(crate) events: crate::observability::RuntimeEvents,
     pub(crate) barrier_counts: crate::gc::BarrierCounts,
     pub(crate) diagnostics: crate::diagnostic_settings::RuntimeDiagnostics,
@@ -88,6 +93,8 @@ impl Runtime {
             fatal_panic_pending: std::sync::atomic::AtomicBool::new(false),
             diagnostic_ready: std::sync::atomic::AtomicBool::new(false),
             literal_slots: Mutex::new(Vec::new()),
+            mutex_publication_waiters: LazyLock::new(|| Mutex::new(PublicationWaiters::new())),
+            literal_waiters: LazyLock::new(|| Mutex::new(PublicationWaiters::new())),
             events: crate::observability::RuntimeEvents::new(),
             barrier_counts: crate::gc::BarrierCounts::new(),
             diagnostics: crate::diagnostic_settings::RuntimeDiagnostics::new(),

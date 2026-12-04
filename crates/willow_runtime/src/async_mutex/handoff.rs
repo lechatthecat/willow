@@ -17,8 +17,7 @@ impl AsyncMutex {
         self.fast
             .compare_exchange(fast, fast + 1, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
-        self.fast_owner.store(task, Ordering::Relaxed);
-        self.fast_published.store(fast + 1, Ordering::Release);
+        self.publish_fast_owner(task, fast + 1);
         Some(fast + 1)
     }
 }

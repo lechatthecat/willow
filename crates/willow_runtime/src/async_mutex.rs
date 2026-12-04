@@ -209,8 +209,8 @@ impl AsyncMutex {
             let fast = self.fast.load(Ordering::Acquire);
             if fast & 1 != 0 {
                 let token = fast & !SLOW;
-                if self.fast_published.load(Ordering::Acquire) != token {
-                    std::hint::spin_loop();
+                if self.fast_published.load(Ordering::Acquire) & !SLOW != token {
+                    self.wait_for_publication(token);
                     continue;
                 }
                 let owner = self.fast_owner.load(Ordering::Relaxed);
@@ -223,6 +223,79 @@ impl AsyncMutex {
                 return None;
             }
         }
+    }
+
+    #[inline]
+    fn publish_fast_owner(&self, task: RuntimeTaskId, token: RegistrationToken) {
+        self.fast_owner.store(task, Ordering::Relaxed);
+        // SLOW in this separate word is a notification request, not admission
+        // state. One RMW pairs publication with enrollment, so neither side
+        // can miss the other. No lock or event allocation without an observer.
+        if self.fast_published.swap(token, Ordering::Release) & SLOW != 0 {
+            self.notify_publication();
+        }
+    }
+
+    #[cold]
+    fn notify_publication(&self) {
+        let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+        let key = std::ptr::from_ref(&self.fast_published) as usize;
+        let mut waiters = crate::runtime::current()
+            .mutex_publication_waiters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(changed) = waiters.remove(&key) {
+            changed.notify_all();
+        }
+    }
+
+    #[cold]
+    fn wait_for_publication(&self, token: RegistrationToken) {
+        let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+        let key = std::ptr::from_ref(&self.fast_published) as usize;
+        let mut waiters = crate::runtime::current()
+            .mutex_publication_waiters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let published = self.fast_published.load(Ordering::Acquire);
+        if published & !SLOW == token
+            || self.fast.load(Ordering::Acquire) & !SLOW != token
+            || self
+                .fast_published
+                .compare_exchange(
+                    published,
+                    published | SLOW,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let changed = waiters.entry(key).or_default().clone();
+        // SAFETY: From here through guard drop only native map/event state is
+        // accessed, never self or managed roots. The caller's relocation mode
+        // is inherited; arbitrary runtime frames keep their raw roots pinned.
+        let idle = unsafe { crate::gc::IdleMutator::enter() };
+        // Declare the guard after idle so unwinding also unlocks before reentry.
+        let mut waiters = waiters;
+        #[cfg(test)]
+        crate::test_sync::reached("mutex_publication_enrolled");
+        loop {
+            #[cfg(test)]
+            crate::test_sync::reached("mutex_publication_waiting");
+            waiters = changed.wait(waiters).unwrap_or_else(|p| p.into_inner());
+            if !waiters
+                .get(&key)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &changed))
+            {
+                break;
+            }
+        }
+        // Reentry may wait for a collector; never retain the native wait lock
+        // while doing so, since an active publisher needs it to finish.
+        drop(waiters);
+        drop(idle);
     }
 
     pub fn queued_waiters(&self) -> Vec<RuntimeTaskId> {
@@ -253,8 +326,7 @@ impl AsyncMutex {
                 .compare_exchange(fast, fast + 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         {
-            self.fast_owner.store(task, Ordering::Relaxed);
-            self.fast_published.store(fast + 1, Ordering::Release);
+            self.publish_fast_owner(task, fast + 1);
             return MutexAcquire::Acquired(fast + 1);
         }
         self.acquire_slow(task)
@@ -305,8 +377,7 @@ impl AsyncMutex {
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        self.fast_owner.store(task, Ordering::Relaxed);
-                        self.fast_published.store(fast + 1, Ordering::Release);
+                        self.publish_fast_owner(task, fast + 1);
                         return MutexAcquire::Acquired(fast + 1);
                     }
                     Err(current) => {
@@ -315,7 +386,7 @@ impl AsyncMutex {
                     }
                 }
             }
-            if self.fast_published.load(Ordering::Acquire) == fast
+            if self.fast_published.load(Ordering::Acquire) & !SLOW == fast
                 && self.fast_owner.load(Ordering::Relaxed) == task
             {
                 return MutexAcquire::Recursive;
@@ -350,7 +421,7 @@ impl AsyncMutex {
     fn is_fast_owner(&self, task: RuntimeTaskId) -> bool {
         let fast = self.fast.load(Ordering::Acquire);
         fast & 1 != 0
-            && self.fast_published.load(Ordering::Acquire) == fast & !SLOW
+            && self.fast_published.load(Ordering::Acquire) & !SLOW == fast & !SLOW
             && self.fast_owner.load(Ordering::Relaxed) == task
         // Slow owner/queue recursion is checked under the admission lock.
     }
@@ -394,7 +465,7 @@ impl AsyncMutex {
         if token < SLOW {
             token & 1 != 0
                 && self.fast.load(Ordering::Acquire) & !SLOW == token
-                && self.fast_published.load(Ordering::Acquire) == token
+                && self.fast_published.load(Ordering::Acquire) & !SLOW == token
                 && self.fast_owner.load(Ordering::Relaxed) == task
         } else {
             self.validated_state().exclusive_owner_is(task, token)

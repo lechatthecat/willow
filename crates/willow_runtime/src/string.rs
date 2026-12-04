@@ -148,6 +148,56 @@ fn initialized_literal_slots() -> std::sync::MutexGuard<'static, Vec<&'static At
 const INITIALIZING: *mut u8 =
     std::ptr::without_provenance_mut(willow_abi::STRING_LITERAL_INITIALIZING);
 
+// Only contended, currently initializing slots have an event. Lookup and
+// publication share this lock, so a notification cannot slip between checking
+// INITIALIZING and enrolling a waiter. Per-slot events avoid waking unrelated
+// initializers; removal on publication bounds live events by active contention.
+fn slot_waiters() -> &'static std::sync::Mutex<crate::runtime::PublicationWaiters> {
+    &crate::runtime::current().literal_waiters
+}
+
+fn publish_rooted_slot(slot: &AtomicPtr<u8>, value: *mut u8) {
+    let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+    let mut waiters = slot_waiters().lock().unwrap_or_else(|p| p.into_inner());
+    slot.store(value, Ordering::Release);
+    if let Some(changed) = waiters.remove(&(slot as *const _ as usize)) {
+        changed.notify_all();
+    }
+}
+
+fn wait_for_rooted_slot(slot: &AtomicPtr<u8>) {
+    let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+    // Called directly from generated code, with only a static native slot and
+    // native literal/code bytes live in this frame. Generated roots may move.
+    let _relocation = crate::gc::RelocationSafeScope::enter();
+    // SAFETY: The region only reads the native atomic and waits on native
+    // synchronization. Drop the wait-map guard before rejoining the mutators.
+    let _idle = unsafe { crate::gc::IdleMutator::enter() };
+    let mut waiters = slot_waiters().lock().unwrap_or_else(|p| p.into_inner());
+    if slot.load(Ordering::Acquire) != INITIALIZING {
+        return;
+    }
+    let changed = waiters
+        .entry(slot as *const _ as usize)
+        .or_default()
+        .clone();
+    #[cfg(test)]
+    crate::test_sync::reached("rooted_slot_enrolled");
+    loop {
+        #[cfg(test)]
+        crate::test_sync::reached("rooted_slot_waiting");
+        waiters = changed.wait(waiters).unwrap_or_else(|p| p.into_inner());
+        // Publication removed this event. Return even if another initializer
+        // already claimed a failed slot; the outer loop enrolls on its event.
+        if !waiters
+            .get(&(slot as *const _ as usize))
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &changed))
+        {
+            return;
+        }
+    }
+}
+
 /// Reset is quiescent: no compiled code or literal initializer may be running.
 /// Registered slots have process lifetime, including across GC lifetimes.
 pub(crate) fn clear_string_literal_slots() {
@@ -227,14 +277,11 @@ pub(crate) unsafe fn initialize_rooted_slot(
             }
             // Root and fully initialized contents become visible together. A
             // failed allocation restores empty storage so a later call retries.
-            slot.store(ptr, Ordering::Release);
+            publish_rooted_slot(slot, ptr);
             return ptr;
         }
-        // The winning mutator may allocate/collect. Losers must participate in
-        // safepoints rather than block a collector waiting for them to park.
-        // Only generated code calls this, and the spin holds no managed pointer.
-        crate::gc::relocatable_safepoint();
-        std::thread::yield_now();
+        // Stay visible to the collector while blocked on the winner's event.
+        wait_for_rooted_slot(slot);
     }
 }
 
@@ -1067,35 +1114,137 @@ mod tests {
     #[test]
     fn literal_slots_waiters_cooperate_with_gc() {
         use crate::gc::*;
-        use std::sync::atomic::AtomicBool;
         let _guard = isolated_runtime();
-        // SAFETY: The test controls its isolated runtime at this reset boundary; no other
-        // mutator or subsequent access relies on the discarded heap.
-        unsafe { willow_gc_init() };
+        let _watchdog = crate::test_sync::Watchdog::new("rooted slot contention");
         static SLOT: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
-        SLOT.store(INITIALIZING, Ordering::Release);
-        let ready = AtomicBool::new(false);
+        for workers in [1, 4, 16] {
+            // SAFETY: Every previous worker has joined before the quiescent reset.
+            unsafe { willow_gc_init() };
+            SLOT.store(INITIALIZING, Ordering::Release);
+            let before = crate::test_sync::count("rooted_slot_enrolled");
+            let allocations = telemetry_heap_snapshot().0.allocation_count;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(crate::runtime::serving(|| {
+                        let _mutator = MutatorRegistration::new();
+                        // SAFETY: The dedicated static slot and bytes outlive this runtime.
+                        let ptr =
+                            unsafe { willow_string_literal_slot(&SLOT, b"waiting".as_ptr(), 7) };
+                        // SAFETY: The returned literal is permanently rooted and nonmoving.
+                        assert_eq!(unsafe { willow_string_as_str(ptr) }, "waiting");
+                    }));
+                }
+                crate::test_sync::until("all literal waiters enrolled", || {
+                    crate::test_sync::count("rooted_slot_enrolled") >= before + workers
+                });
+                // Spurious notification must recheck the same event and park.
+                let waits = crate::test_sync::count("rooted_slot_waiting");
+                {
+                    let waiters = slot_waiters().lock().unwrap();
+                    assert_eq!(waiters.len(), 1);
+                    waiters[&(&SLOT as *const _ as usize)].notify_all();
+                }
+                crate::test_sync::until("waiters repark after spurious signal", || {
+                    crate::test_sync::count("rooted_slot_waiting") > waits
+                });
+                // Waiters stay GC-cooperative across repeated stops without
+                // polling. Failed initialization wakes all of them to retry.
+                willow_gc_collect();
+                willow_gc_collect();
+                publish_rooted_slot(&SLOT, std::ptr::null_mut());
+            });
+            assert_eq!(initialized_literal_slots().len(), 1);
+            assert_eq!(
+                telemetry_heap_snapshot().0.allocation_count - allocations,
+                1
+            );
+            assert!(slot_waiters().lock().unwrap().is_empty());
+            println!("waiters={workers} events=1 allocations=1 retained_events=0");
+        }
+    }
+
+    #[test]
+    fn literal_slots_wait_preserves_relocatable_generated_roots() {
+        use crate::gc::*;
+        let _guard = isolated_runtime();
+        let _watchdog = crate::test_sync::Watchdog::new("literal wait root relocation");
+        // SAFETY: The isolated runtime has no active mutators or live handles.
+        unsafe { willow_gc_init() };
+        let slot = AtomicPtr::new(INITIALIZING);
+        let before_waits = crate::test_sync::count("rooted_slot_enrolled");
         std::thread::scope(|scope| {
             scope.spawn(crate::runtime::serving(|| {
-                let mutator = crate::gc::MutatorRegistration::new();
-                ready.store(true, Ordering::Release);
-                // SAFETY: The static atomic is dedicated to this literal. The static bytes cover
-                // the requested prefix.
-                let ptr = unsafe { willow_string_literal_slot(&SLOT, b"waiting".as_ptr(), 7) };
-                // SAFETY: The string ABI permits null or a live UTF-8 payload throughout this
-                // borrow.
-                assert_eq!(unsafe { willow_string_as_str(ptr) }, "waiting");
-                drop(mutator);
+                let _mutator = MutatorRegistration::new();
+                let tls = tlab_state_for_test();
+                // SAFETY: The fixture owns this TLAB and reserves one scalar word.
+                let mut root = unsafe { willow_gc_alloc_slow(tls.as_ptr(), 1, 0, 8, 0) };
+                // SAFETY: The fresh allocation is word-aligned and the root
+                // slot stays in this frame until its matching pop below.
+                unsafe {
+                    root.cast::<u64>().write(123456);
+                    willow_push_root(&raw mut root);
+                }
+                let before = root as usize;
+                wait_for_rooted_slot(&slot);
+                assert_ne!(root as usize, before);
+                // SAFETY: GC rewrote the registered root; reload only after
+                // leaving the idle region and rejoining the mutators.
+                unsafe {
+                    assert_eq!(root.cast::<u64>().read(), 123456);
+                    willow_pop_roots(1);
+                }
             }));
-            while !ready.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            // The only safepoint available to the registered worker is the
-            // slot wait loop. This collection must finish before we release it.
+            crate::test_sync::until("rooted literal waiter enrolled", || {
+                crate::test_sync::count("rooted_slot_enrolled") > before_waits
+            });
+            minor_collect_pinning_for_test();
             willow_gc_collect();
-            SLOT.store(std::ptr::null_mut(), Ordering::Release);
+            publish_rooted_slot(&slot, std::ptr::null_mut());
         });
-        assert_eq!(initialized_literal_slots().len(), 1);
+        assert!(slot_waiters().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn literal_slots_publication_before_enrollment_needs_no_notification() {
+        let _guard = isolated_runtime();
+        let slot = AtomicPtr::new(std::ptr::null_mut());
+        let before = crate::test_sync::count("rooted_slot_waiting");
+        wait_for_rooted_slot(&slot);
+        assert!(slot_waiters().lock().unwrap().is_empty());
+        assert_eq!(crate::test_sync::count("rooted_slot_waiting"), before);
+    }
+
+    #[test]
+    fn literal_slots_notify_only_the_published_slot() {
+        let _guard = isolated_runtime();
+        let _watchdog = crate::test_sync::Watchdog::new("independent slot events");
+        let slots = [AtomicPtr::new(INITIALIZING), AtomicPtr::new(INITIALIZING)];
+        let before = crate::test_sync::count("rooted_slot_enrolled");
+        let (done, completed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for (index, slot) in slots.iter().enumerate() {
+                let done = done.clone();
+                scope.spawn(crate::runtime::serving(move || {
+                    let _mutator = crate::gc::MutatorRegistration::new();
+                    wait_for_rooted_slot(slot);
+                    done.send(index).unwrap();
+                }));
+            }
+            crate::test_sync::until("two independent slot waiters", || {
+                crate::test_sync::count("rooted_slot_enrolled") >= before + 2
+            });
+            publish_rooted_slot(&slots[0], std::ptr::null_mut());
+            assert_eq!(completed.recv().unwrap(), 0);
+            {
+                let waiters = slot_waiters().lock().unwrap();
+                assert_eq!(waiters.len(), 1);
+                assert!(waiters.contains_key(&(&slots[1] as *const _ as usize)));
+            }
+            crate::gc::willow_gc_collect();
+            publish_rooted_slot(&slots[1], std::ptr::null_mut());
+            assert_eq!(completed.recv().unwrap(), 1);
+        });
+        assert!(slot_waiters().lock().unwrap().is_empty());
     }
 
     #[test]
