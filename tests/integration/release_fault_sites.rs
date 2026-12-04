@@ -13,6 +13,31 @@ use std::process::Command;
 
 const TRACE_SITE: &str = "willow_trace_site_set";
 
+#[test]
+fn release_async_ping_pong_has_no_trace_sites() {
+    let source = include_str!("../../benches/go_vs_willow/willow/ping_pong.wi");
+    assert_eq!(trace_site_calls(source, true), 0);
+    assert!(trace_site_calls(source, false) > 0);
+}
+
+#[test]
+fn release_async_trace_sites_stay_zero_as_suspending_calls_grow() {
+    let mut debug_counts = Vec::new();
+    for count in [1, 8, 32] {
+        let calls = "    yield();\n".repeat(count);
+        let source = format!(
+            "fn work() {{\n{calls}}}\nfn main() {{ let task = spawn work(); task.join(); }}\n"
+        );
+        assert_eq!(trace_site_calls(&source, true), 0, "count {count}");
+        debug_counts.push(trace_site_calls(&source, false));
+    }
+    assert!(debug_counts[0] > 0, "{debug_counts:?}");
+    assert!(
+        debug_counts.windows(2).all(|pair| pair[0] < pair[1]),
+        "debug sites must retain the additional positions: {debug_counts:?}"
+    );
+}
+
 fn trace_site_calls(source: &str, release: bool) -> usize {
     compile_and_collect_relocations_by_section(source, &[], release)
         .into_iter()

@@ -1369,12 +1369,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     }
 
     /// Publish the executing function and location before a call that can raise.
-    /// Debug builds retain the synchronous leaf; async tasks retain their own
-    /// location in every mode. Release synchronous code publishes only the
-    /// separate overflow name: ordinary faults remain location-free, without the full
-    /// trace-site call. An async site cannot
-    /// leak into it because the runtime drops the fault location when async
-    /// code enters a Willow call and at every poll boundary.
+    /// Debug builds and `--debug-info` retain synchronous and async locations.
+    /// Ordinary release builds publish only the separate overflow name:
+    /// ordinary faults remain location-free, without a trace-site call.
     pub(super) fn emit_fault_site(&mut self) {
         self.emit_fault_site_for(false);
     }

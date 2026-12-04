@@ -306,10 +306,11 @@ pub extern "C" fn willow_callstack_activate() {
 
 /// Publish the executing function separately from suspended caller frames.
 /// Keeping it in the exchanged trace also isolates native task stacks.
+/// Codegen emits this call only for debug builds or `--debug-info`, with bit 1
+/// set. Ordinary release code, including async bodies, publishes no sites.
 /// Flags: bit 0 identifies async source code; bit 1 enables the debug call chain;
-/// bit 2 marks a call into generated code. Release builds publish no fault
-/// location for such a call: an async callee publishes its own, and a
-/// synchronous callee's faults stay location-free.
+/// bit 2 marks a call into generated code. For callers without the debug call
+/// chain, such a call retains the async site but clears the fault location.
 ///
 /// # Safety
 /// For each non-null pointer with a positive length, provide that many initialized immutable
@@ -333,14 +334,6 @@ pub unsafe extern "C" fn willow_trace_site_set(
 ) {
     let asynchronous = flags & 1 != 0;
     let debug = flags & 2 != 0;
-    if !asynchronous && !debug {
-        // Release synchronous code keeps runtime faults location-free; drop any site an async
-        // caller published. Current
-        // codegen does not publish release synchronous sites at all.
-        crate::panic_context::willow_fault_site_clear();
-        CALL_STACK.with(|slot| slot.borrow_mut().current = None);
-        return;
-    }
     // SAFETY: generated code passes its static string data (see the ABI doc).
     let site = unsafe { TraceSite::from_static(function, function_len, file, file_len, line, col) };
     let calling = flags & 4 != 0 && !debug;
@@ -516,15 +509,22 @@ mod tests {
     }
 
     #[test]
-    fn release_site_does_not_inherit_a_previous_debug_leaf() {
+    fn debug_sync_site_replaces_the_previous_leaf_and_fault_location() {
         let previous = replace_current(Default::default());
         // SAFETY: The nonempty diagnostic names are byte literals with process lifetime and
         // the supplied lengths fit those literals.
         unsafe { willow_trace_site_set(b"debug".as_ptr(), 5, b"old.wi".as_ptr(), 6, 2, 1, 2) };
         // SAFETY: The nonempty diagnostic names are byte literals with process lifetime and
         // the supplied lengths fit those literals.
-        unsafe { willow_trace_site_set(b"release".as_ptr(), 7, b"new.wi".as_ptr(), 6, 4, 1, 0) };
-        assert_eq!(panic_call_stack_text("new.wi", 4, 1), "");
+        unsafe { willow_trace_site_set(b"next".as_ptr(), 4, b"new.wi".as_ptr(), 6, 4, 1, 2) };
+        assert_eq!(
+            panic_call_stack_text("", 0, 0),
+            "call stack (most recent call first):\n  0: next at new.wi:4:1"
+        );
+        assert_eq!(
+            crate::panic_context::current_fault_site(),
+            ("new.wi".to_string(), 4, 1)
+        );
         replace_current(previous);
     }
 
