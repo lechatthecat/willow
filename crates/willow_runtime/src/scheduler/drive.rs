@@ -287,15 +287,26 @@ pub(super) fn drain_terminal_cleanups() {
     drain_terminal_cleanups_in(crate::runtime::current(), global_components());
 }
 
+#[inline]
 pub(super) fn drain_terminal_cleanups_in(
     owner: &crate::runtime::Runtime,
     components: &SchedulerComponents,
 ) {
+    if components
+        .retirements
+        .cleanups_pending
+        .load(Ordering::Acquire)
+    {
+        drain_terminal_cleanups_slow(owner, components);
+    }
+}
+
+// Keep the empty check inline without duplicating the cleanup machinery at
+// every dispatch boundary. The claim marker still precedes the winning swap.
+#[inline(never)]
+fn drain_terminal_cleanups_slow(owner: &crate::runtime::Runtime, components: &SchedulerComponents) {
     let retirements = &components.retirements;
     let pending = &retirements.cleanups_pending;
-    if !pending.load(Ordering::Acquire) {
-        return;
-    }
     let mut in_flight = ClaimInFlight::enter_in(&components.claims);
     if !pending.swap(false, Ordering::AcqRel) {
         return;
@@ -323,6 +334,7 @@ pub(crate) fn release_quiescent_frame_roots(force: bool) {
     release_quiescent_frame_roots_in(owner, global_components(), force);
 }
 
+#[inline]
 pub(super) fn release_quiescent_frame_roots_in(
     owner: &crate::runtime::Runtime,
     components: &SchedulerComponents,
@@ -334,6 +346,15 @@ pub(super) fn release_quiescent_frame_roots_in(
     if !due && !force {
         return;
     }
+    release_quiescent_frame_roots_slow(owner, components);
+}
+
+#[inline(never)]
+fn release_quiescent_frame_roots_slow(
+    owner: &crate::runtime::Runtime,
+    components: &SchedulerComponents,
+) {
+    let retirements = &components.retirements;
     let bound = retirements.reclaim.release_bound();
     let frames = retirements.take_quiescent_frames(bound, &components.frame_roots);
     #[cfg(test)]
@@ -1008,10 +1029,21 @@ pub(super) fn claim_global_ready_for_worker(
     claim_ready_for_worker_in(crate::runtime::current().scheduler(), worker, shared)
 }
 
+#[cfg(test)]
 pub(super) fn claim_ready_for_worker_in(
     services: &SchedulerServices,
     worker: usize,
     shared: Option<&ParallelRunState>,
+) -> Option<(RuntimeTaskId, ClaimedTaskWork)> {
+    let scope = crate::preempt::HandoffScope::enter();
+    claim_ready_with_handoff(services, worker, shared, &scope)
+}
+
+fn claim_ready_with_handoff(
+    services: &SchedulerServices,
+    worker: usize,
+    shared: Option<&ParallelRunState>,
+    scope: &crate::preempt::HandoffScope,
 ) -> Option<(RuntimeTaskId, ClaimedTaskWork)> {
     enum Claim {
         Work(ClaimedTaskWork, Arc<crate::panic_context::PanicContext>),
@@ -1029,7 +1061,17 @@ pub(super) fn claim_ready_for_worker_in(
         // keep it published until the claim has resolved into an active poll or
         // a requeue.
         let mut in_flight = ClaimInFlight::enter_in(&components.claims);
-        let id = queues.pop_for_worker(worker)?;
+        let next = if scope.is_live() {
+            queues.pop_runnext(worker)
+        } else {
+            None
+        };
+        let id = if let Some(id) = next {
+            id
+        } else {
+            scope.clear();
+            queues.pop_for_worker(worker)?
+        };
         in_flight.popped();
         // Only a stop decision in progress sends the claim through the gate. Outside one, the
         // in-flight word already makes the
@@ -1093,6 +1135,7 @@ pub(super) fn claim_ready_for_worker_in(
                 return Some((id, work));
             }
             Claim::FinalizeCancelled => {
+                scope.clear();
                 SchedulerServices::with_scheduler(
                     || services,
                     |sched| sched.finalize_cancelled(id),
@@ -1113,17 +1156,21 @@ pub(super) fn claim_ready_for_worker_in(
                 queues.parking.notify_worker(0);
             }
             Claim::Reroute(owner) => {
+                scope.clear();
                 queues.push_rerouted(owner, id);
                 return None;
             }
             Claim::Spread => {
+                scope.clear();
                 // The queue token is still set because no claim occurred.
                 queues.push_global(id);
                 queues.notify_idle();
                 queues.defer_global_pop(worker);
                 return None;
             }
-            Claim::Drop => {}
+            Claim::Drop => {
+                scope.clear();
+            }
         }
     }
 }
@@ -1551,6 +1598,7 @@ pub(super) fn scheduler_run_loop_in(
     let components = services.components();
     let frame_participant = components.retirements.reclaim.participant();
     let mut completed = 0i64;
+    let handoff_scope = crate::preempt::HandoffScope::enter();
     let mut target_watch = TargetWatch::new_in(
         &components.tasks,
         target,
@@ -1644,7 +1692,7 @@ pub(super) fn scheduler_run_loop_in(
         let next = if shared.is_some_and(|state| state.stop.load(Ordering::Acquire)) {
             None
         } else {
-            claim_ready_for_worker_in(services, worker, shared)
+            claim_ready_with_handoff(services, worker, shared, &handoff_scope)
         };
         // A claim can finalize a cancel-requested task. Purge its captured
         // external registrations outside the scheduler lock before selecting
@@ -1727,6 +1775,7 @@ pub(super) fn scheduler_run_loop_in(
         let _poll_lifetime =
             crate::frame_lifetime::PollLifetime::enter_in(&owner.frame_lifetime, frame_identity);
         if let Some((cancel_fn, cancel_frame)) = cancel_work {
+            handoff_scope.clear();
             #[cfg(any(
                 all(
                     target_os = "linux",
@@ -1857,6 +1906,7 @@ pub(super) fn scheduler_run_loop_in(
             continue;
         }
         let Some((poll, frame, preempt_flag)) = work.poll else {
+            handoff_scope.clear();
             // Placeholder task with no executable work: just complete it.
             SchedulerServices::with_scheduler(
                 || services,
@@ -1889,7 +1939,9 @@ pub(super) fn scheduler_run_loop_in(
         );
         // SAFETY: The running task owns its stable flag until the poll or cleanup quantum is
         // unbound, including nested drives.
-        unsafe { crate::preempt::willow_preempt_begin(preempt_flag) };
+        unsafe {
+            handoff_scope.begin(preempt_flag);
+        };
         #[cfg(any(
             all(
                 target_os = "linux",
@@ -1956,6 +2008,13 @@ pub(super) fn scheduler_run_loop_in(
             false,
             false,
         );
+        if result == RUNTIME_POLL_PENDING
+            && work.direct_poll
+            && !suspended
+            && components.run_queues.sole_runnext(worker)
+        {
+            handoff_scope.capture();
+        }
         crate::preempt::willow_preempt_end();
         // Native runtime polls (e.g. parallel-map chunks) need not implement
         // the generated async cancellation epilogue. Preserve their registered

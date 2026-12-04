@@ -1376,3 +1376,7 @@ mod tests {
         unsafe { willow_preempt_flag_free(flag) };
     }
 }
+
+#[path = "preempt_handoff.rs"]
+mod handoff;
+pub(crate) use handoff::HandoffScope;

@@ -29,12 +29,14 @@ pub(super) struct LocalRunQueue {
     /// Tasks spawned by this worker's polls, newest first. A spawn tree then
     /// runs depth-first, so its live tasks stay near its depth times fan-out
     /// instead of its size, while thieves take the oldest (largest) subtrees.
-    /// Wakes, yields and preemptions stay on the FIFO deque above.
+    /// Wakes with a backlog, yields and preemptions use the FIFO deque above.
     pub(super) spawned_owner: Mutex<Option<Worker<RuntimeTaskId>>>,
     pub(super) spawned_stealer: Stealer<RuntimeTaskId>,
     /// Tasks only this worker may poll (a suspended native stack or a
     /// preemption lease). Never stolen: a thief would only reroute them back.
     pub(super) pinned: Injector<RuntimeTaskId>,
+    /// One channel handoff, stolen only after the ordinary lanes. Zero is empty.
+    pub(super) runnext: AtomicU64,
     pub(super) len: AtomicUsize,
     pub(super) prefer_global: AtomicBool,
 }
@@ -53,6 +55,7 @@ impl LocalRunQueue {
             spawned_owner: Mutex::new(Some(spawned)),
             spawned_stealer,
             pinned: Injector::new(),
+            runnext: AtomicU64::new(0),
             len: AtomicUsize::new(0),
             prefer_global: AtomicBool::new(false),
         }
@@ -111,6 +114,25 @@ impl LocalRunQueue {
         })
     }
 
+    /// Only the active owner calls this, after observing an empty local queue.
+    /// Foreign publishers cannot fill the slot; a thief clears it before
+    /// decrementing the queue count. Thus zero count implies an empty slot.
+    fn publish_runnext(&self, id: RuntimeTaskId) -> usize {
+        let backlog = self.len.fetch_add(1, Ordering::AcqRel) + 1;
+        debug_assert_eq!(self.runnext.load(Ordering::Relaxed), 0);
+        self.runnext.store(id, Ordering::Release);
+        backlog
+    }
+
+    fn take_runnext(&self) -> Option<RuntimeTaskId> {
+        // Avoid a locked instruction on the overwhelmingly common empty path.
+        if self.runnext.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let id = self.runnext.swap(0, Ordering::AcqRel);
+        (id != 0).then_some(id)
+    }
+
     pub(super) fn steal(&self) -> Option<RuntimeTaskId> {
         let id = self.steal_without_count();
         if id.is_some() {
@@ -156,6 +178,15 @@ impl LocalRunQueue {
                 .filter(|context| context.queue == self as *const _ as usize)?;
             let turn = owner.pops.get().wrapping_add(1);
             owner.pops.set(turn);
+            // A non-inherited slot gets a bounded turn without adding another
+            // source to every FIFO/pinned selection. Backlog prevents refilling
+            // the slot, so this cannot monopolize ordinary lanes.
+            if self.runnext.load(Ordering::Relaxed) != 0
+                && turn % RUNNEXT_TURN == 0
+                && let Some(id) = self.take_runnext()
+            {
+                return Some(id);
+            }
             let pinned = || steal_retry(&self.pinned, &self.retry_observation);
             let inbox = || steal_retry_batch(&self.inbox, &owner.worker, &self.retry_observation);
             // Pinned tasks share the FIFO lane's turns; alternating which of
@@ -193,8 +224,11 @@ impl LocalRunQueue {
         steal_retry(&self.spawned_stealer, &self.retry_observation)
             .or_else(|| steal_retry(&self.stealer, &self.retry_observation))
             .or_else(|| steal_retry(&self.inbox, &self.retry_observation))
+            .or_else(|| self.take_runnext())
     }
 }
+
+pub(super) const RUNNEXT_TURN: u32 = 8;
 
 /// Every this many owner pops the oldest spawned task goes first. It bounds
 /// starvation inside the lane; each such turn starts a subtree out of depth
@@ -492,6 +526,63 @@ impl RunQueues {
         }
     }
 
+    /// Channel-only publication. A backlog retains FIFO batching: replacing
+    /// its next task on every send would serialize a multi-producer fan-in.
+    /// Only an active owner with an empty local queue installs a handoff.
+    pub(super) fn push_channel_wake(&self, id: RuntimeTaskId, allow_handoff: bool) {
+        let worker = SCHED_RUN_DEPTH.with(|depth| (depth.get() > 0).then(current_worker));
+        let Some(worker) = worker.filter(|&worker| worker < self.locals.len()) else {
+            return self.push_global(id);
+        };
+        let queue = &self.locals[worker];
+        let previous = queue.len.load(Ordering::Acquire);
+        let backlog = if allow_handoff
+            && previous == 0
+            && LOCAL_QUEUE_OWNER.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|owner| owner.queue == queue as *const _ as usize)
+            }) {
+            queue.publish_runnext(id)
+        } else {
+            // Keep the single-wake fallback here: re-entering the batch path
+            // would reload TLS, queue length and metrics on every busy wake.
+            queue.publish(id);
+            previous + 1
+        };
+        self.worker_metrics[worker]
+            .local_pushes
+            .fetch_add(1, Ordering::Relaxed);
+        if backlog >= 32 {
+            self.parking.notify_local(backlog);
+        } else if backlog > 1 {
+            LOCAL_WAKE_NOTIFICATION_PENDING.with(|pending| pending.set(true));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_runnext(&self, worker: usize) -> bool {
+        self.locals
+            .get(worker)
+            .is_some_and(|queue| queue.runnext.load(Ordering::Relaxed) != 0)
+    }
+
+    pub(super) fn sole_runnext(&self, worker: usize) -> bool {
+        self.locals.get(worker).is_some_and(|queue| {
+            queue.len.load(Ordering::Relaxed) == 1 && queue.runnext.load(Ordering::Relaxed) != 0
+        })
+    }
+
+    pub(super) fn pop_runnext(&self, worker: usize) -> Option<RuntimeTaskId> {
+        let queue = self.locals.get(worker)?;
+        let id = queue.take_runnext()?;
+        queue.len.fetch_sub(1, Ordering::AcqRel);
+        self.worker_metrics[worker]
+            .local_pop_hits
+            .fetch_add(1, Ordering::Relaxed);
+        Some(id)
+    }
+
     pub(super) fn push_woken_batch(&self, ids: &[RuntimeTaskId]) {
         if ids.is_empty() {
             return;
@@ -593,7 +684,15 @@ impl RunQueues {
         let prefer_global = self
             .locals
             .get(worker)
-            .map(|queue| queue.prefer_global.fetch_xor(true, Ordering::Relaxed))
+            .map(|queue| {
+                // This worker alone selects its local/global turns. Publishers
+                // and thieves do not rotate this hint; defer_global_pop is
+                // called by the same driver after spreading a claim. No atomic
+                // read-modify-write is needed to choose the next preference.
+                let previous = queue.prefer_global.load(Ordering::Relaxed);
+                queue.prefer_global.store(!previous, Ordering::Relaxed);
+                previous
+            })
             .unwrap_or(true);
         if prefer_global {
             if let Some(id) = self.pop_global(worker, metrics, false) {
@@ -652,6 +751,14 @@ impl RunQueues {
             return true;
         }
         self.locals.iter().any(|queue| {
+            if queue
+                .runnext
+                .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                queue.len.fetch_sub(1, Ordering::AcqRel);
+                return true;
+            }
             // Only an accessible owner can rotate its deque in place. Never
             // drain a foreign active owner's deque into its newer inbox.
             let removed_from_owner = LOCAL_QUEUE_OWNER.with(|slot| {
@@ -773,6 +880,10 @@ impl RunQueues {
             &mut ids,
         );
         for queue in &self.locals {
+            let next = queue.runnext.load(Ordering::Acquire);
+            if next != 0 {
+                ids.push(next);
+            }
             // Test-only, quiescent inspection: restore each source in place.
             // A Stealer cannot restore an active foreign owner's deque.
             let inspect_owner = |worker: &Worker<RuntimeTaskId>, ids: &mut Vec<RuntimeTaskId>| {

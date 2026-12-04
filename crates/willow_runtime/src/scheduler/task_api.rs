@@ -183,7 +183,21 @@ pub(crate) fn try_wake_parked_task(id: u64) -> bool {
 /// this wake. Only terminal owners may lose it; exact cleanup handles races.
 pub(crate) fn wake_channel_owner(id: u64) -> bool {
     crate::gc::stress_collect(StressKind::Scheduler);
-    let outcome = wake_global_task_outcome(id);
+    let components = global_components();
+    let tasks = &components.tasks;
+    let queues = &components.run_queues;
+    let outcome = tasks
+        .with_mut(id, |task| {
+            let (before, outcome) = wake_task_state(task);
+            if outcome == WakeOutcome::Enqueue {
+                // A multi-channel waiter has no single handoff partner. Keep
+                // select's producers batched instead of favoring the last one.
+                queues.push_channel_wake(id, task.wait_channels().len() <= 1);
+            }
+            tasks.reconcile_blocked_transition(before, task.state.lifecycle());
+            outcome
+        })
+        .unwrap_or(WakeOutcome::Terminal);
     if outcome == WakeOutcome::Enqueue {
         crate::observability::record(
             crate::observability::RuntimeEventKind::TaskWake,

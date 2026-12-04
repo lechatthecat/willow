@@ -2542,3 +2542,7 @@ mod select_tests;
 
 #[path = "scheduler_deadlock.rs"]
 mod deadlock;
+
+#[cfg(test)]
+#[path = "scheduler_runnext_tests.rs"]
+mod runnext_tests;

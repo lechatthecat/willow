@@ -1,0 +1,311 @@
+//! A channel handoff borrows the remainder of a cooperative poll's quantum.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(crate) struct HandoffQuantum {
+    budget: u64,
+    deadline: Instant,
+    check_interval: Duration,
+}
+
+impl HandoffQuantum {
+    /// Capture before unbinding. Partial generated inline grants are debt, not
+    /// extra budget. Native suspended polls cannot lend their stack's grant.
+    pub(crate) fn capture() -> Option<Self> {
+        // A nested cooperative drive can still be running on its caller's
+        // native stack. Its inline debt belongs to that stack, not this Cell.
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(
+                target_os = "macos",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
+        ))]
+        if crate::native_stack::is_active() {
+            return None;
+        }
+        QUANTUM.with(|q| {
+            let debt = (i64::from(q.direct_granted.get()) - i64::from(q.direct_countdown.get()))
+                .max(0) as u64;
+            let budget = q.budget.get().saturating_sub(debt);
+            (budget > 0).then_some(Self {
+                budget,
+                deadline: q.deadline.get()?,
+                check_interval: q.check_interval.get(),
+            })
+        })
+    }
+
+    pub(crate) fn is_live(self) -> bool {
+        QuantumClock::now() < self.deadline
+    }
+
+    /// Safety: same flag lifetime requirement as `begin_quantum`.
+    #[inline(never)]
+    pub(crate) unsafe fn begin(self, flag: *const c_void) {
+        QUANTUM.with(|q| {
+            q.flag.set(flag.cast());
+            q.budget.set(self.budget);
+            q.deadline.set(Some(self.deadline));
+            q.checked_at.set(None);
+            q.check_interval.set(self.check_interval);
+            q.poll_stride.set(SYNC_POLL_STRIDE);
+            q.no_preempt_depth.set(0);
+            q.direct_countdown.set(0);
+            q.direct_granted.set(0);
+        });
+        // SAFETY: The caller retains this flag until unbinding the quantum.
+        if let Some(flag) = unsafe { flag_ref(flag) } {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static HANDOFF: Cell<Option<HandoffQuantum>> = const { Cell::new(None) };
+}
+
+/// Keep the snapshot out of the ordinary poll loop's live register set. Save
+/// once per drive, so a nested drive cannot consume its enclosing handoff.
+pub(crate) struct HandoffScope {
+    saved: Option<HandoffQuantum>,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl HandoffScope {
+    pub(crate) fn enter() -> Self {
+        Self {
+            saved: HANDOFF.replace(None),
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn capture(&self) -> bool {
+        let next = HandoffQuantum::capture();
+        HANDOFF.set(next);
+        next.is_some()
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        HANDOFF.get().is_some_and(HandoffQuantum::is_live)
+    }
+
+    /// Safety: The selected task retains its flag until end of poll.
+    #[inline(never)]
+    pub(crate) unsafe fn begin(&self, flag: *const c_void) {
+        // Keep both dispatch targets as tail calls. An empty snapshot must not
+        // reserve a stack frame or copy the quantum merely to begin normally.
+        if HANDOFF.get().is_some() {
+            // SAFETY: The selected task retains the bound flag.
+            unsafe { Self::begin_inherited(flag) };
+        } else {
+            // SAFETY: The selected task retains the bound flag.
+            unsafe { willow_preempt_begin(flag) };
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn begin_inherited(flag: *const c_void) {
+        let next = HANDOFF.take().expect("live handoff on the owning thread");
+        // SAFETY: The caller retains the bound flag.
+        unsafe { next.begin(flag) };
+    }
+
+    pub(crate) fn clear(&self) {
+        HANDOFF.set(None);
+    }
+}
+
+impl Drop for HandoffScope {
+    fn drop(&mut self) {
+        HANDOFF.set(self.saved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runnext_inherits_deadline_and_cannot_refresh_it() {
+        let _clock = test_clock::TestClock::new();
+        let config = PreemptConfig::from_env_values(Some("1000"), Some("10"));
+        // SAFETY: Null flags have no allocation lifetime requirement.
+        unsafe {
+            begin_quantum(config, std::ptr::null());
+        }
+        let original = HandoffQuantum::capture().unwrap();
+        for _ in 0..9 {
+            test_clock::TestClock::advance(Duration::from_millis(1));
+            assert!(original.is_live());
+            willow_preempt_end();
+            // SAFETY: No task flag is bound in this deterministic fixture.
+            unsafe {
+                original.begin(std::ptr::null());
+            }
+            assert_eq!(
+                HandoffQuantum::capture().unwrap().deadline,
+                original.deadline
+            );
+        }
+        test_clock::TestClock::advance(Duration::from_millis(1));
+        assert!(!original.is_live());
+        assert_eq!(willow_preempt_check(), 1);
+        willow_preempt_end();
+    }
+
+    #[test]
+    fn runnext_inherits_budget_including_partial_inline_debt() {
+        let _clock = test_clock::TestClock::new();
+        // SAFETY: Null flags require no retained allocation.
+        unsafe {
+            begin_quantum(
+                PreemptConfig::from_env_values(Some("10"), Some("1000")),
+                std::ptr::null(),
+            );
+        }
+        QUANTUM.with(|q| {
+            q.direct_granted.set(8);
+            q.direct_countdown.set(2);
+        });
+        let handoff = HandoffQuantum::capture().unwrap();
+        assert_eq!(handoff.budget, 4);
+        willow_preempt_end();
+        // SAFETY: Null flag and a live copied quantum.
+        unsafe {
+            handoff.begin(std::ptr::null());
+        }
+        assert_eq!(charge_safepoints(3), 0);
+        assert_eq!(charge_safepoints(1), 1);
+        assert!(HandoffQuantum::capture().is_none());
+        willow_preempt_end();
+        assert!(HandoffQuantum::capture().is_none());
+        assert_eq!(willow_preempt_check(), 0);
+    }
+
+    #[test]
+    fn runnext_binds_new_flag_and_honors_explicit_preemption() {
+        let _clock = test_clock::TestClock::new();
+        let first = AtomicBool::new(false);
+        let next = AtomicBool::new(true);
+        let pointer = |flag: &AtomicBool| std::ptr::from_ref(flag).cast::<c_void>();
+        // SAFETY: Both flags live until the quantum is unbound below.
+        unsafe {
+            begin_quantum(PreemptConfig::from_env_values(None, None), pointer(&first));
+        }
+        let handoff = HandoffQuantum::capture().unwrap();
+        willow_preempt_end();
+        // SAFETY: The next flag remains alive through end.
+        unsafe {
+            handoff.begin(pointer(&next));
+        }
+        assert!(!next.load(Ordering::Acquire));
+        first.store(true, Ordering::Release);
+        assert_eq!(willow_preempt_check(), 0);
+        next.store(true, Ordering::Release);
+        assert_eq!(willow_preempt_check(), 1);
+        willow_preempt_end();
+    }
+    #[test]
+    fn runnext_nested_drives_restore_only_their_own_snapshot() {
+        let _clock = test_clock::TestClock::new();
+        let outer = HandoffScope::enter();
+        // SAFETY: No allocated flag is bound by this test.
+        unsafe {
+            begin_quantum(
+                PreemptConfig::from_env_values(Some("10"), Some("10")),
+                std::ptr::null(),
+            );
+        }
+        assert!(outer.capture());
+        let deadline = HANDOFF.get().unwrap().deadline;
+        willow_preempt_end();
+        {
+            let inner = HandoffScope::enter();
+            assert!(!inner.is_live());
+            // SAFETY: Null flag, unbound before leaving the nested drive.
+            unsafe {
+                begin_quantum(
+                    PreemptConfig::from_env_values(Some("20"), Some("20")),
+                    std::ptr::null(),
+                );
+            }
+            assert!(inner.capture());
+            assert_ne!(HANDOFF.get().unwrap().deadline, deadline);
+            willow_preempt_end();
+        }
+        assert!(outer.is_live());
+        assert_eq!(HANDOFF.get().unwrap().deadline, deadline);
+        assert_eq!(HANDOFF.get().unwrap().budget, 10);
+        std::thread::spawn(|| {
+            let independent = HandoffScope::enter();
+            assert!(!independent.is_live());
+        })
+        .join()
+        .unwrap();
+        // SAFETY: The restored snapshot binds no allocation.
+        unsafe {
+            outer.begin(std::ptr::null());
+        }
+        assert_eq!(charge_safepoints(10), 1);
+        willow_preempt_end();
+        assert!(!outer.is_live());
+        drop(outer);
+        assert!(HANDOFF.get().is_none());
+    }
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "macos",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn runnext_nested_native_drive_keeps_stack_debt_out_of_handoff() {
+        unsafe extern "C" fn probe(frame: *mut c_void) -> i32 {
+            let scope = HandoffScope::enter();
+            crate::native_stack::poll_refill(8);
+            // SAFETY: Resume owns the active stack, and the test retains its
+            // result word until this callback returns on that same thread.
+            unsafe {
+                *crate::native_stack::poll_counter() -= 3;
+                *frame.cast::<bool>() = !scope.capture()
+                    && !scope.is_live()
+                    && crate::native_stack::poll_pending() == 3;
+            }
+            crate::task::RUNTIME_POLL_READY
+        }
+        let _runtime = crate::gc::isolated_runtime();
+        let mut observed = false;
+        let mut stack = crate::native_stack::NativeStack::acquire(
+            probe,
+            std::ptr::from_mut(&mut observed).cast(),
+        );
+        // SAFETY: Null flag; the stack and result word remain exclusively
+        // owned by this thread until resume returns.
+        unsafe {
+            begin_quantum(
+                PreemptConfig::from_env_values(Some("100"), Some("1000")),
+                std::ptr::null(),
+            );
+            assert_eq!(
+                crate::native_stack::NativeStack::resume(&mut *stack),
+                crate::task::RUNTIME_POLL_READY
+            );
+        }
+        assert!(observed);
+        assert_eq!(QUANTUM.with(|q| q.budget.get()), 97);
+        willow_preempt_end();
+        crate::native_stack::NativeStack::recycle(stack);
+    }
+}

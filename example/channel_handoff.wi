@@ -1,0 +1,30 @@
+// Channel handoffs share a scheduling quantum with unrelated runnable tasks.
+fn pong(input: Channel<i64>, output: Channel<i64>) {
+    let mut i = 0;
+    while i < 10000 {
+        let value = input.recv();
+        output.send(value + 1);
+        i = i + 1;
+    }
+}
+
+fn observer() -> i64 {
+    return 42;
+}
+
+fn main() {
+    let request = Channel<i64>::with_capacity(1);
+    let response = Channel<i64>::with_capacity(1);
+    let peer = spawn pong(request, response);
+    let progress = spawn observer();
+    let mut value = 0;
+    let mut i = 0;
+    while i < 10000 {
+        request.send(value);
+        value = response.recv();
+        i = i + 1;
+    }
+    peer.join();
+    println(value);
+    println(progress.join());
+}
