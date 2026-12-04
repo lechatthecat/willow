@@ -716,6 +716,62 @@ mod inline_root_tests {
     use super::*;
 
     #[test]
+    fn fixed_compiler_frames_skip_empty_initial_scans_and_retain_reference_obligations() {
+        for words in [16usize, 64, 65, 1024] {
+            for count in [1, 8, 64] {
+                let _guard = isolated_runtime();
+                let bitmap_words = words.div_ceil(64);
+                let mut descriptor = vec![0u64; bitmap_words + 4];
+                descriptor[0] = (words * 8) as u64;
+                descriptor[1] = bitmap_words as u64;
+                descriptor[2 + (words - 1) / 64] = 1 << ((words - 1) % 64);
+                descriptor[2 + bitmap_words] = (words * 8) as u64;
+                descriptor[3 + bitmap_words] = 1;
+                let descriptor = Box::leak(descriptor.into_boxed_slice());
+                // Exercise the initial-scan decision even without nursery pressure.
+                runtime().tlab_ever_allocated.store(true, Ordering::Release);
+                let frames: Vec<_> = (0..count)
+                    .map(|_| {
+                        // SAFETY: This fixed descriptor has valid dimensions and static lifetime.
+                        let frame = unsafe {
+                            crate::compiler_frame::willow_compiler_frame_prepare(
+                                std::ptr::null_mut(),
+                                descriptor.as_ptr(),
+                            )
+                        };
+                        GcRootHandle::new(frame)
+                    })
+                    .collect();
+                for frame in &frames {
+                    add_task_frame_root_in(crate::runtime::current(), frame.load());
+                }
+                let mut pending = 0;
+                runtime().runtime_roots.drain_pending(|_| pending += 1);
+                assert_eq!(pending, if words <= 64 { 0 } else { count });
+                for frame in &frames {
+                    remove_runtime_root_in(crate::runtime::current(), frame.load());
+                    // SAFETY: These initialized frames remain private and rooted. Store an
+                    // old managed referent like a constructor, before registering the task.
+                    unsafe {
+                        frame
+                            .load()
+                            .cast::<*mut u8>()
+                            .add(words - 1)
+                            .write(frame.load());
+                    }
+                    add_task_frame_root_in(crate::runtime::current(), frame.load());
+                }
+                pending = 0;
+                runtime().runtime_roots.drain_pending(|_| pending += 1);
+                assert_eq!(pending, count);
+                for frame in &frames {
+                    remove_runtime_root_in(crate::runtime::current(), frame.load());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_root_pop_preserves_prefix_at_wide_counts() {
         let signed_limit = i32::MAX as usize;
         let largest_part_count = isize::MAX as usize / size_of::<[u64; 2]>();

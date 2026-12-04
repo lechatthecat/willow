@@ -1253,23 +1253,25 @@ fn lower_method_call_expr(
         });
     }
     let object = lower_expr(&m.object, ctx)?;
-    // Partial lowering also serves standalone callers that have no checker facts.
-    let standalone = ctx
-        .tables
-        .builtin_calls
-        .is_none()
-        .then(|| m.method.kind().lookup(&object.ty));
+    // The standalone adapter supplies resolved builtin identities without
+    // supplying expression types. Recover a builtin's result type in that
+    // case, but never reinterpret a checker-resolved user method as a builtin.
     let builtin = ctx
         .tables
         .builtin_calls
-        .and_then(|calls| calls.checked(&m.id))
-        .or_else(|| {
-            standalone
-                .as_ref()?
-                .identity()
-                .filter(|(_, arity)| *arity == m.args.len())
-                .map(|(id, _)| id)
-        });
+        .and_then(|calls| calls.checked(&m.id));
+    let standalone = (!ctx.tables.checked
+        && checked_type.is_none()
+        && (builtin.is_some() || ctx.tables.builtin_calls.is_none()))
+    .then(|| m.method.kind().lookup(&object.ty));
+    let builtin = builtin.or_else(|| {
+        ctx.tables.builtin_calls.is_none().then_some(())?;
+        standalone
+            .as_ref()?
+            .identity()
+            .filter(|(_, arity)| *arity == m.args.len())
+            .map(|(id, _)| id)
+    });
     use crate::semantic::intrinsics::{IntrinsicReturn, MethodLookup};
     let result = checked_type
         .map(IntrinsicReturn::Fixed)

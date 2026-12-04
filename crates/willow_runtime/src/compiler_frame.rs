@@ -14,9 +14,40 @@ const WORD_BYTES: usize = 8;
 const HEADER_WORDS: usize = 3;
 const PREFIX_WORDS: usize = HEADER_WORDS + abi::PARAMETER_SLOT;
 
+// Embedded reservations up to 512 bytes keep their bitmap in the
+// sidecar instead of making a second allocation for a single word.
+enum ActiveBits {
+    Inline(u64),
+    Wide(Box<[u64]>),
+}
+
+impl ActiveBits {
+    fn new(words: usize) -> Self {
+        if words <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Wide(vec![0; words.div_ceil(64)].into_boxed_slice())
+        }
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(bits) => std::slice::from_ref(bits),
+            Self::Wide(bits) => bits,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(bits) => std::slice::from_mut(bits),
+            Self::Wide(bits) => bits,
+        }
+    }
+}
+
 struct TraceState {
     capacity_words: usize,
-    active: Mutex<Vec<u64>>,
+    active: Mutex<ActiveBits>,
     #[cfg(test)]
     drop_probe: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
@@ -26,7 +57,7 @@ impl TraceState {
         let capacity_words = capacity_bytes / WORD_BYTES;
         Self {
             capacity_words,
-            active: Mutex::new(vec![0; capacity_words.div_ceil(64)]),
+            active: Mutex::new(ActiveBits::new(capacity_words)),
             #[cfg(test)]
             drop_probe: None,
         }
@@ -49,10 +80,18 @@ struct Layout<'a> {
     bits: &'a [u64],
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAYOUT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INACTIVE_WORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Layout<'_> {
     /// # Safety
     /// Descriptor storage is immutable, aligned and covers its declared words.
     unsafe fn read<'a>(descriptor: *const u64) -> Layout<'a> {
+        #[cfg(test)]
+        LAYOUT_READS.set(LAYOUT_READS.get() + 1);
         assert!(!descriptor.is_null());
         assert_eq!(descriptor.addr() % std::mem::align_of::<u64>(), 0);
         // SAFETY: The descriptor contract supplies the two header words.
@@ -164,7 +203,7 @@ pub(crate) unsafe fn result_is_reference(allocation: *mut u8) -> bool {
         .active
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    active[0] & (1 << HEADER_WORDS) != 0
+    active.as_slice()[0] & (1 << HEADER_WORDS) != 0
 }
 
 /// # Safety
@@ -257,6 +296,25 @@ const TYPES: &[NativeGcType] = &[
     },
 ];
 
+/// Check each intersecting bitmap word once, preserving neighboring activations
+/// in the first and last word. The caller bounds a nonempty payload range.
+fn assert_inactive(active: &[u64], first: usize, end: usize) {
+    let first_word = first / 64;
+    let last_word = (end - 1) / 64;
+    for (offset, &bits) in active[first_word..=last_word].iter().enumerate() {
+        #[cfg(test)]
+        INACTIVE_WORD_READS.set(INACTIVE_WORD_READS.get() + 1);
+        let low = if offset == 0 { first % 64 } else { 0 };
+        let high = if first_word + offset == last_word {
+            (end - 1) % 64 + 1
+        } else {
+            64
+        };
+        let mask = (u64::MAX << low) & (u64::MAX >> (64 - high));
+        assert_eq!(bits & mask, 0, "compiler frame storage is still active");
+    }
+}
+
 /// Initialize one inactive segment while excluding snapshots of reused words.
 ///
 /// # Safety
@@ -279,13 +337,8 @@ unsafe fn initialize(
         .active
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for index in first..end {
-        assert_eq!(
-            active[index / 64] & (1 << (index % 64)),
-            0,
-            "compiler frame storage is still active"
-        );
-    }
+    let active = active.as_mut_slice();
+    assert_inactive(active, first, end);
     // SAFETY: This inactive segment is exclusively owned, initialized before
     // activation and bounded above. No safepoint or GC call occurs under the lock.
     unsafe {
@@ -317,18 +370,49 @@ pub unsafe extern "C" fn willow_compiler_frame_alloc(
     let capacity = usize::try_from(capacity_bytes).expect("compiler frame capacity is nonnegative");
     assert!(capacity <= isize::MAX as usize && capacity % WORD_BYTES == 0);
     assert!(capacity >= parsed.capacity_bytes);
-    // SAFETY: This registration group always uses the same compiler-frame ABI.
-    unsafe { NativeGcRegistration::CompilerFrame.ensure(TYPES) };
-    let state =
+    // SAFETY: The descriptor and explicit capacity were validated above.
+    unsafe { allocate_with_layout(capacity, layout, &parsed) }
+}
+
+/// Allocate from an already validated descriptor without re-entering the ABI.
+///
+/// # Safety
+/// `layout` describes `parsed`; `capacity` is word aligned, fits isize/i64 and
+/// covers parsed.capacity_bytes. The caller retains the allocation boundary.
+unsafe fn allocate_with_layout(
+    capacity: usize,
+    layout: *const u64,
+    parsed: &Layout<'_>,
+) -> *mut u8 {
+    let mut state =
         (capacity > parsed.own_words * WORD_BYTES).then(|| Box::new(TraceState::new(capacity)));
-    // SAFETY: Registered custom tracing matches the initialized sidecar below;
-    // AsyncFrame allocations are nonmoving old-generation storage.
+    let (type_id, mask) = if state.is_some() {
+        // SAFETY: Reusable embedded storage uses the allocation-owned active bitmap.
+        unsafe { NativeGcRegistration::CompilerFrame.ensure(TYPES) };
+        (COMPILER_FRAME_TYPE_ID, 0)
+    } else if parsed.own_words <= 64 {
+        // Reuse inline frame tracing, including its initial-reference check:
+        // an empty frame owes no minor scan merely because it was registered.
+        // The fixed layout never reinterprets these reference slots.
+        (0, parsed.bits[0])
+    } else {
+        // Fixed frames never reinterpret their slots. The descriptor's suffix
+        // already has the collector's [word_count, bits...] bitmap format;
+        // use its direct tracing path, with no native callback or finalizer.
+        (
+            willow_abi::GC_BITMAP_FRAME_TYPE_ID,
+            // SAFETY: Layout::read validated this immutable process-lifetime suffix.
+            unsafe { layout.add(1) as u64 },
+        )
+    };
+    // SAFETY: Both descriptors exactly describe the initialized payload below.
+    // AsyncFrame allocations remain nonmoving old-generation storage.
     let frame = unsafe {
         crate::gc::willow_alloc_with_layout(
             crate::gc::GcObjectKind::AsyncFrame,
-            COMPILER_FRAME_TYPE_ID,
-            capacity_bytes,
-            0,
+            type_id,
+            capacity as i64,
+            mask,
         )
     };
     if frame.is_null() {
@@ -336,18 +420,23 @@ pub unsafe extern "C" fn willow_compiler_frame_alloc(
     }
     // SAFETY: Fresh allocation is entirely inactive and uniquely owned. Nothing
     // between allocation and completed initialization can safepoint.
-    if let Some(state) = state {
-        // SAFETY: The fresh allocation's entire reserved tail is inactive.
-        unsafe { initialize(frame, frame, &state, layout, &parsed) };
-        let _ = Box::into_raw(state);
-    } else {
-        // SAFETY: Fixed storage is uniquely owned, zeroed before publication,
-        // and never reused for a different layout. No call here can safepoint.
-        unsafe {
-            std::ptr::write_bytes(frame, 0, capacity);
-            *prefix_slot(frame, abi::OWNER_SLOT) = frame as usize;
-            *prefix_slot(frame, abi::LAYOUT_SLOT) = layout as usize;
-        }
+    // A fresh sidecar is exclusively owned: no snapshot can observe it yet.
+    // Copy bitmap words directly; embedded reuse still takes initialize's lock.
+    if let Some(state) = &mut state {
+        let active = state
+            .active
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.as_mut_slice()[..parsed.bits.len()].copy_from_slice(parsed.bits);
+    }
+    // SAFETY: Own storage is uniquely owned and zeroed before publication.
+    // Reserved descendants remain inactive until initialize clears them.
+    unsafe {
+        std::ptr::write_bytes(frame, 0, parsed.own_words * WORD_BYTES);
+        *prefix_slot(frame, abi::OWNER_SLOT) = frame as usize;
+        *prefix_slot(frame, abi::LAYOUT_SLOT) = layout as usize;
+        *prefix_slot(frame, abi::TRACE_SLOT) =
+            state.map_or(0, |state| Box::into_raw(state) as usize);
     }
     crate::frame_lifetime::record(
         crate::frame_lifetime::FrameEventKind::Created,
@@ -373,16 +462,35 @@ pub unsafe extern "C" fn willow_compiler_frame_enter(
     layout: *const u64,
 ) -> *mut u8 {
     // SAFETY: Forwarded live parent and immutable child descriptor contracts.
-    let (allocation, state, parent_layout, child_layout) = unsafe {
+    let (parent_layout, child_layout) = unsafe {
         (
-            owner(parent),
-            trace_state(parent).expect("embedded child requires reserved parent storage"),
             Layout::read(*prefix_slot(parent, abi::LAYOUT_SLOT) as *const u64),
             Layout::read(layout),
         )
     };
     let offset = usize::try_from(offset).expect("compiler child offset is nonnegative");
-    assert!(offset % WORD_BYTES == 0 && offset / WORD_BYTES >= parent_layout.own_words);
+    // SAFETY: Forwarded parent contract and validated descriptors/offset.
+    unsafe { enter_with_layout(parent, offset, layout, &parent_layout, &child_layout) }
+}
+
+/// # Safety
+/// The caller supplies the enter ABI's live parent/inactive storage contract,
+/// a nonnegative offset and the already validated parent and child layouts.
+unsafe fn enter_with_layout(
+    parent: *mut u8,
+    offset: usize,
+    layout: *const u64,
+    parent_layout: &Layout<'_>,
+    child_layout: &Layout<'_>,
+) -> *mut u8 {
+    // SAFETY: The parent is live and has an initialized prefix.
+    let (allocation, state) = unsafe {
+        (
+            owner(parent),
+            trace_state(parent).expect("embedded child requires reserved parent storage"),
+        )
+    };
+    assert!(offset.is_multiple_of(WORD_BYTES) && offset / WORD_BYTES >= parent_layout.own_words);
     let first = (parent as usize - allocation as usize)
         .checked_add(offset)
         .expect("compiler child offset overflow");
@@ -394,7 +502,7 @@ pub unsafe extern "C" fn willow_compiler_frame_enter(
     // SAFETY: The complete child reservation fits the retained allocation.
     let frame = unsafe { allocation.add(first) };
     // SAFETY: The caller exclusively owns the inactive child segment.
-    unsafe { initialize(frame, allocation, state, layout, &child_layout) };
+    unsafe { initialize(frame, allocation, state, layout, child_layout) };
     frame
 }
 
@@ -422,16 +530,18 @@ pub unsafe extern "C" fn willow_compiler_frame_prepare(
         Some(parent_layout) if parent_layout.scc != parsed.scc => {
             // SAFETY: Compiler planning reserves this acyclic child's full extent.
             unsafe {
-                willow_compiler_frame_enter(
+                enter_with_layout(
                     parent,
-                    (parent_layout.own_words * WORD_BYTES) as i64,
+                    parent_layout.own_words * WORD_BYTES,
                     layout,
+                    &parent_layout,
+                    &parsed,
                 )
             }
         }
         _ => {
             // SAFETY: Recursive/erased entry owns a fresh complete reservation.
-            unsafe { willow_compiler_frame_alloc(parsed.capacity_bytes as i64, layout) }
+            unsafe { allocate_with_layout(parsed.capacity_bytes, layout, &parsed) }
         }
     }
 }
@@ -473,6 +583,7 @@ pub unsafe extern "C" fn willow_compiler_frame_retire(frame: *mut u8) {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = active.as_mut_slice();
         for index in layout.reference_words().map(|index| first + index) {
             active[index / 64] &= !(1 << (index % 64));
         }
@@ -531,6 +642,120 @@ mod tests {
             .into_iter()
             .map(|slot| (slot as usize - frame as usize) / WORD_BYTES)
             .collect()
+    }
+
+    #[test]
+    fn compiler_frame_bitmap_storage_scales_without_small_heap_buffers() {
+        for capacity in [16, 32, 63, 64, 65, 128, 129, 1024, 4096] {
+            let mut state = TraceState::new(capacity * WORD_BYTES);
+            let bits = state.active.get_mut().unwrap();
+            assert_eq!(matches!(bits, ActiveBits::Inline(_)), capacity <= 64);
+            assert_eq!(bits.as_slice().len(), capacity.div_ceil(64));
+            assert!(bits.as_slice().iter().all(|&word| word == 0));
+            for index in 0..capacity {
+                bits.as_mut_slice()[index / 64] |= 1 << (index % 64);
+            }
+            assert_eq!(
+                bits.as_slice()
+                    .iter()
+                    .map(|word| word.count_ones() as usize)
+                    .sum::<usize>(),
+                capacity
+            );
+        }
+    }
+
+    #[test]
+    fn compiler_frame_inactivity_checks_scale_by_bitmap_words_and_preserve_neighbors() {
+        for first in [0usize, 1, 31, 63] {
+            for length in [1, 16, 64, 65, 128, 1024] {
+                let end = first + length;
+                let mut active = vec![u64::MAX; end.div_ceil(64) + 1];
+                for index in first..end {
+                    active[index / 64] &= !(1 << (index % 64));
+                }
+                INACTIVE_WORD_READS.set(0);
+                assert_inactive(&active, first, end);
+                assert_eq!(INACTIVE_WORD_READS.get(), (end - 1) / 64 - first / 64 + 1);
+                for index in [first, end - 1] {
+                    active[index / 64] |= 1 << (index % 64);
+                    assert!(
+                        std::panic::catch_unwind(|| assert_inactive(&active, first, end)).is_err()
+                    );
+                    active[index / 64] &= !(1 << (index % 64));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiler_frame_preparation_validates_each_descriptor_once() {
+        let _runtime = isolated_runtime();
+        for capacity in [32, 64, 128, 1024] {
+            LAYOUT_READS.set(0);
+            let outer = allocate(descriptor(16, capacity, 1, &[3]));
+            assert_eq!(LAYOUT_READS.get(), 1);
+            let child_layout = descriptor(capacity - 16, capacity - 16, 2, &[3, 13]);
+            for repetitions in [1, 8, 32, 128] {
+                LAYOUT_READS.set(0);
+                for _ in 0..repetitions {
+                    // SAFETY: Each prior child is retired before reusing its reservation.
+                    let child = unsafe {
+                        willow_compiler_frame_prepare(outer.load(), child_layout.as_ptr())
+                    };
+                    // SAFETY: The child is complete and has no outstanding borrowers.
+                    unsafe { willow_compiler_frame_retire(child) };
+                }
+                // Two descriptors for entry, one for retirement, independent of width.
+                assert_eq!(LAYOUT_READS.get(), repetitions * 3);
+            }
+            LAYOUT_READS.set(0);
+            // SAFETY: Equal SCCs require a separate owner, with an immediately rooted result.
+            let recursive = GcRootHandle::new(unsafe {
+                willow_compiler_frame_prepare(outer.load(), descriptor(16, 16, 1, &[]).as_ptr())
+            });
+            assert_eq!(LAYOUT_READS.get(), 2);
+            assert_ne!(recursive.load(), outer.load());
+        }
+    }
+
+    #[test]
+    fn fresh_compiler_frame_bitmaps_trace_only_initialized_own_storage() {
+        let _runtime = isolated_runtime();
+        for own in [16, 63, 64, 65, 128, 513] {
+            let references = [3, own - 1];
+            let outer = allocate(descriptor(own, own + 16, 1, &references));
+            assert_eq!(slots(outer.load()), references);
+            for &word in &references {
+                assert!(
+                    // SAFETY: These initialized reference slots belong to the retained owner.
+                    unsafe {
+                        crate::gc::load_gc_reference(outer.load().add(word * WORD_BYTES).cast())
+                    }
+                    .is_null()
+                );
+            }
+            let mut children = Vec::new();
+            assert!(matches!(
+                // SAFETY: Live, unmodified owner with a budget covering its entire reservation.
+                unsafe { trace_slice(outer.load(), 0, own + 16, &mut children) },
+                TraceSliceProgress::Done
+            ));
+            assert_eq!(children.len(), references.len());
+            willow_gc_collect();
+            // SAFETY: The parent's entire inactive suffix fits this child.
+            let child = unsafe {
+                willow_compiler_frame_enter(
+                    outer.load(),
+                    (own * WORD_BYTES) as i64,
+                    descriptor(16, 16, 2, &[3]).as_ptr(),
+                )
+            };
+            assert_eq!(slots(outer.load()), [3, own - 1, own + 3]);
+            // SAFETY: Completed child, no borrows or result to retain.
+            unsafe { willow_compiler_frame_retire(child) };
+            assert_eq!(slots(outer.load()), references);
+        }
     }
 
     #[test]
@@ -707,6 +932,16 @@ mod tests {
         let _runtime = isolated_runtime();
         for words in [16, 64, 1024] {
             let frame = allocate(descriptor(words, words, 1, &[3, words - 1]));
+            // SAFETY: The retained exact payload has a live GC header.
+            let object = unsafe { crate::gc::GcHeader::live_descriptor(frame.load()) };
+            assert_eq!(
+                object.type_id,
+                if words <= 64 {
+                    0
+                } else {
+                    u64::from(willow_abi::GC_BITMAP_FRAME_TYPE_ID)
+                }
+            );
             // SAFETY: Both objects are rooted before any subsequent collection.
             let leaf = GcRootHandle::new(unsafe { crate::gc::willow_alloc_object(0, 8) });
             // SAFETY: The descriptor marks both slots as references. The owner
