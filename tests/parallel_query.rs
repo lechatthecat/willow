@@ -99,26 +99,23 @@ fn parallel_query_formats_share_facts_and_revision() {
     }
 }
 #[test]
-fn parallel_query_scalar_independence_keeps_rewrite_unknown() {
+fn parallel_query_scalar_bindings_prove_snapshot_rewrite() {
     let f = Fixture::new(
         "fn id(x:i64)->i64{return x;} fn test(a:i64,b:i64){let x=id(a);let y=id(b);let z=a&b;let p=x|z;let q=y^z;} fn main(){}",
     );
     let value = f.query("test", &[]);
     let g = groups(&value);
-    assert_eq!(g.len(), 3, "{value}");
+    assert_eq!(g.len(), 2, "{value}");
     assert_eq!(value["result"]["segments"][0]["unordered_pairs"], "proven");
-    assert_eq!(g[0]["rewrite_safety"], "proven");
-    assert_eq!(g[0]["transformation"], "spawn_join");
-    assert_eq!(g[1]["operations"], serde_json::json!(["o0", "o1", "o2"]));
-    assert_eq!(g[2]["operations"], serde_json::json!(["o3", "o4"]));
-    assert_eq!(g[2]["requires"], serde_json::json!(["o0", "o1", "o2"]));
-    for group in &g[1..] {
+    assert_eq!(g[0]["operations"], serde_json::json!(["o0", "o1", "o2"]));
+    assert_eq!(g[1]["operations"], serde_json::json!(["o3", "o4"]));
+    assert_eq!(g[1]["requires"], serde_json::json!(["o0", "o1", "o2"]));
+    for group in &g {
         assert_eq!(group["independence"], "proven");
-        assert_eq!(group["rewrite_safety"], "unknown");
-        assert_eq!(group["transformation"], "none");
-        assert_eq!(group["recommendation"], "sequential");
-        assert_eq!(group["reasons"][0]["code"], "rewrite.unsupported");
-        assert_eq!(group["reasons"][0]["certainty"], "unknown");
+        assert_eq!(group["rewrite_safety"], "proven");
+        assert_eq!(group["transformation"], "snapshot_spawn_join");
+        assert_eq!(group["recommendation"], "consider_spawn_join");
+        assert!(group["reasons"].as_array().unwrap().is_empty());
     }
     for extra in [vec![], vec!["--explain"]] {
         let mut args = vec!["parallel", "test", "--source", "main.wi"];
@@ -127,10 +124,12 @@ fn parallel_query_scalar_independence_keeps_rewrite_unknown() {
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(
-            text.contains("transformation: none; recommendation: sequential"),
+            text.contains(
+                "transformation: snapshot_spawn_join; recommendation: consider_spawn_join"
+            ),
             "{text}"
         );
-        assert!(text.contains("rewrite.unsupported"), "{text}");
+        assert!(!text.contains("rewrite.unsupported"), "{text}");
         assert!(
             text.contains("unordered_pairs (no dependency path in either direction): proven"),
             "{text}"
@@ -403,6 +402,181 @@ fn parallel_query_exact_proven_transform_matches_native_behavior() {
         assert_eq!(output, "1\n-1\n1\n-1\n");
     }
 }
+
+#[test]
+fn parallel_query_immediate_split_model_formats_and_native_equivalence() {
+    let source = include_str!("../example/parallel_overlap.wi");
+    let f = Fixture::new(source);
+    for selector in ["ordinary", "immediate"] {
+        let value = f.query(selector, &[]);
+        assert_eq!(groups(&value).len(), 1, "{value}");
+        assert_eq!(groups(&value)[0]["rewrite_safety"], "proven");
+        let region = &value["result"]["segments"][0];
+        assert_eq!(region["event_dependencies"].as_array().unwrap().len(), 5);
+        let output = f.run(&[
+            "parallel",
+            selector,
+            "--source",
+            "main.wi",
+            "--all",
+            "--format",
+            "ndjson",
+            "--explain",
+        ]);
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            value
+        );
+        let human = f.run(&[
+            "parallel",
+            selector,
+            "--source",
+            "main.wi",
+            "--all",
+            "--explain",
+        ]);
+        let text = String::from_utf8(human.stdout).unwrap();
+        assert!(
+            text.contains("phase o0.start -> o0.join: task.completion"),
+            "{text}"
+        );
+        let absolute = f.query(selector, &["--absolute-paths"]);
+        let path = absolute["result"]["segments"][0]["operations"][0]["execution"]["start_location"]["path"].as_str().unwrap();
+        assert!(std::path::Path::new(path).is_absolute());
+    }
+    let dependent = f.query("dependent", &[]);
+    assert!(groups(&dependent).is_empty());
+    assert!(
+        dependent["result"]["segments"][0]["event_dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == "o0.join"
+                && e["to"] == "o1.arguments"
+                && e["reason"]["code"] == "data.raw")
+    );
+    for workers in ["1", "2", "4"] {
+        let (output, ok) =
+            support::compile_and_run_with_env(source, &[("WILLOW_WORKERS", workers)]);
+        assert!(ok, "{output}");
+        assert_eq!(output, "1\n766\n1\n766\n1\n766\n1\n254\n");
+    }
+}
+
+#[test]
+fn parallel_query_scalar_snapshot_transform_matches_native_behavior() {
+    let source = include_str!("../example/parallel_scalar.wi");
+    let value = Fixture::new(source).query("sequential", &[]);
+    assert_eq!(groups(&value).len(), 1, "{value}");
+    assert_eq!(groups(&value)[0]["rewrite_safety"], "proven");
+    assert_eq!(groups(&value)[0]["transformation"], "snapshot_spawn_join");
+    for workers in ["1", "2", "4"] {
+        let (output, ok) =
+            support::compile_and_run_with_env(source, &[("WILLOW_WORKERS", workers)]);
+        assert!(ok, "{output}");
+        assert_eq!(output, "1\ntrue\n1\ntrue\n");
+    }
+}
+
+#[test]
+fn parallel_query_dependency_level_transform_matches_native_behavior() {
+    let source = include_str!("../example/parallel_dependency_levels.wi");
+    let fixture = Fixture::new(source);
+    for function in ["ordinary", "immediate"] {
+        let value = fixture.query(function, &[]);
+        let groups = groups(&value);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["operations"], serde_json::json!(["o0", "o2"]));
+        assert_eq!(groups[0]["rewrite_safety"], "proven");
+        let edges = value["result"]["segments"][0]["event_dependencies"]
+            .as_array()
+            .unwrap();
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["from"] == "o0.join" && e["to"] == "o1.arguments")
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["from"] == "o0.arguments" && e["to"] == "o2.arguments")
+        );
+    }
+    for workers in ["1", "2", "4"] {
+        let (output, ok) =
+            support::compile_and_run_with_env(source, &[("WILLOW_WORKERS", workers)]);
+        assert!(ok, "{output}");
+        assert_eq!(output, "1\n1\n2\n1\n1\n2\n1\n1\n2\n");
+    }
+}
+
+#[test]
+fn parallel_query_immediate_retains_capture_lifetime_and_dispatch_limits() {
+    for (source, code) in [
+        (
+            "class Cell{pub x:i64;}fn read(c:Cell)->i64{return c.x;}fn test(c:Cell){let a=(spawn read(c)).join();let b=(spawn read(c)).join();}fn main(){}",
+            "ownership.capture",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;}fn test(){let f=|x:i64| x;let a=(spawn f(1)).join();let b=(spawn id(2)).join();}fn main(){}",
+            "ownership.capture",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;}fn test(){let t=spawn id(1);let a=t.join();let b=(spawn id(2)).join();}fn main(){}",
+            "task.join",
+        ),
+        (
+            "class Fake{pub fn join(self)->i64{return 1;}}fn test(x:Fake){let a=x.join();let b=x.join();}fn main(){}",
+            "ownership.capture",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;}fn test(){let a=(spawn id(1)).join();defer println(0);let b=(spawn id(2)).join();}fn main(){}",
+            "cleanup.defer",
+        ),
+    ] {
+        let value = Fixture::new(source).query("test", &[]);
+        assert!(
+            groups(&value)
+                .iter()
+                .all(|g| g["rewrite_safety"] != "proven"),
+            "{value}"
+        );
+        assert!(has_code(&value, code), "{value}");
+    }
+}
+
+#[test]
+fn parallel_query_immediate_loan_and_nested_spawn_never_prove() {
+    let source = "import std::collections::Array;fn mutate(xs:Array<i64>)->i64{xs[0]=1;return 1;}fn test(){let xs=[0];let alias=xs;let task=spawn mutate(xs);let a=alias[0];let b=task.join();}fn main(){}";
+    let fixture = Fixture::new(source);
+    let output = fixture.run(&[
+        "parallel", "test", "--source", "main.wi", "--format", "json", "--all",
+    ]);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if output.status.success() {
+        assert!(
+            groups(&value)
+                .iter()
+                .all(|g| g["rewrite_safety"] != "proven")
+        );
+        assert!(has_code(&value, "memory.alias-unknown"));
+    } else {
+        assert_eq!(output.status.code(), Some(1));
+        assert_ne!(value["status"], "ok");
+    }
+    let nested = Fixture::new(
+        "fn id(x:i64)->i64{return x;}fn test(){let a=(spawn (spawn id(1)).join()).join();let b=(spawn id(2)).join();}fn main(){}",
+    );
+    let output = nested.run(&[
+        "parallel", "test", "--source", "main.wi", "--format", "json", "--all",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("E2402"));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "error");
+    assert!(value.get("result").is_none());
+}
 #[test]
 fn parallel_query_argument_effects_prevent_overlap() {
     for (arg, code) in [
@@ -415,11 +589,13 @@ fn parallel_query_argument_effects_prevent_overlap() {
         ));
         let value = f.query("test", &[]);
         assert!(has_code(&value, code), "{value}");
-        assert!(
-            groups(&value)
-                .iter()
-                .all(|g| g["rewrite_safety"] != "proven")
-        );
+        assert!(groups(&value).iter().all(|g| {
+            g["rewrite_safety"] != "proven"
+                || !g["operations"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!("o1"))
+        }));
     }
 }
 #[test]

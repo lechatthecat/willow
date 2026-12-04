@@ -19,6 +19,15 @@ pub(super) struct RawOperation {
     pub barrier: bool,
     pub finite: bool,
 }
+impl RawOperation {
+    fn intrinsic_join_bound(&self, reason: &Reason) -> bool {
+        self.value.execution.as_ref().is_some_and(|execution| {
+            execution.model == "immediate_join"
+                && matches!(reason.code, "effect.panic" | "progress.unknown")
+                && reason.location == execution.join_location
+        })
+    }
+}
 pub(super) struct Body {
     pub operations: Vec<RawOperation>,
     pub location: Location,
@@ -214,6 +223,12 @@ pub(super) fn capture(frontend: &crate::Frontend, snapshot: &Snapshot) -> Result
                         && reason.location.end <= op.value.location.end
                         && !op.value.reasons.iter().any(|old| old.code == reason.code)
                     {
+                        // The intrinsic join's failure/suspension bound is
+                        // discharged by the child proof below. Keep every
+                        // argument/child cause, and all other effect categories.
+                        if op.intrinsic_join_bound(reason) {
+                            continue;
+                        }
                         op.value.reasons.push(reason.clone());
                     }
                 }
@@ -277,6 +292,7 @@ pub(super) fn capture(frontend: &crate::Frontend, snapshot: &Snapshot) -> Result
                 },
                 reasons: effect_reasons(snapshot, f),
                 complete: !f.unknown,
+                execution: None,
                 call: false,
             };
             let calls = f
@@ -400,6 +416,7 @@ impl Builder<'_, '_> {
                 },
                 reasons: vec![],
                 complete: true,
+                execution: None,
                 call: false,
             },
             calls: vec![],
@@ -497,7 +514,12 @@ impl Builder<'_, '_> {
         let mut op = self.empty(stmt.span(), ordinal);
         match stmt {
             Stmt::Let(s) => {
-                self.expression(&mut op, &s.init);
+                let immediate = self.immediate_join(&s.init);
+                let computation = immediate.unwrap_or(&s.init);
+                if immediate.is_some() {
+                    op.value.kind = "immediate_join";
+                }
+                self.expression(&mut op, computation);
                 self.binding(&mut op, s);
                 op.value.result_type = self.ty(&s.init).cloned();
                 if !op.value.result_type.as_ref().is_some_and(scalar) {
@@ -505,9 +527,31 @@ impl Builder<'_, '_> {
                     self.reason(&mut op, "cleanup.resource", Certainty::Policy, s.span);
                 }
                 op.value.call = matches!(
-                    s.init,
+                    computation,
                     Expr::Call(_) | Expr::StaticCall(_) | Expr::MethodCall(_)
-                ) && s.init.spawn_keyword().is_none();
+                ) && (immediate.is_some() || computation.spawn_keyword().is_none());
+                let scalar_binding = !op.value.call
+                    && op.value.result_type.as_ref().is_some_and(scalar)
+                    && !op.barrier;
+                if scalar_binding {
+                    op.value.kind = "scalar_binding";
+                }
+                if op.value.call || scalar_binding {
+                    op.value.execution = Some(CallExecution {
+                        model: if immediate.is_some() {
+                            "immediate_join"
+                        } else if scalar_binding {
+                            "scalar_expression"
+                        } else {
+                            "call_result"
+                        },
+                        arguments: format!("o{ordinal}.arguments"),
+                        start: format!("o{ordinal}.start"),
+                        join: format!("o{ordinal}.join"),
+                        start_location: location(self.path, computation.span()),
+                        join_location: location(self.path, s.init.span()),
+                    });
+                }
             }
             Stmt::Assign(s) => {
                 self.expression(&mut op, &s.value);
@@ -569,7 +613,28 @@ impl Builder<'_, '_> {
             .get(&(self.owner, s.start, s.end))
             .and_then(|e| e.ty.as_ref())
     }
-    fn call(&self, op: &mut RawOperation, expr: &Expr, args: &[CallArg], receiver: Option<&Expr>) {
+    fn immediate_join<'e>(&self, expression: &'e Expr) -> Option<&'e Expr> {
+        use crate::semantic::intrinsics::{Intrinsic, resolve_intrinsic};
+        let Expr::MethodCall(join) = expression else {
+            return None;
+        };
+        if !join.args.is_empty() || join.object.spawn_keyword().is_none() {
+            return None;
+        }
+        matches!(
+            resolve_intrinsic(self.ty(&join.object)?, &join.method, 0),
+            Some(Intrinsic::TaskJoin)
+        )
+        .then_some(&join.object)
+    }
+    fn call(
+        &self,
+        op: &mut RawOperation,
+        expr: &Expr,
+        args: &[CallArg],
+        receiver: Option<&Expr>,
+        immediate: bool,
+    ) {
         let span = expr.span();
         if matches!(expr, Expr::Call(_)) {
             let binding = self
@@ -589,7 +654,9 @@ impl Builder<'_, '_> {
                 self.unknown_memory(op, span);
             }
         }
-        if let Some(spawn) = expr.spawn_keyword() {
+        if let Some(spawn) = expr.spawn_keyword()
+            && !immediate
+        {
             op.value.kind = "task_start";
             op.barrier = true;
             self.reason(op, "task.spawn", Certainty::Policy, spawn);
@@ -740,15 +807,33 @@ impl Builder<'_, '_> {
                     stack.push(&u.expr);
                 }
                 Expr::Call(c) => {
-                    self.call(op, e, &c.args, None);
+                    self.call(
+                        op,
+                        e,
+                        &c.args,
+                        None,
+                        op.value.kind == "immediate_join" && e.span() == root.span(),
+                    );
                     stack.extend(c.args.iter().rev().map(|a| &a.expr));
                 }
                 Expr::StaticCall(c) => {
-                    self.call(op, e, &c.args, None);
+                    self.call(
+                        op,
+                        e,
+                        &c.args,
+                        None,
+                        op.value.kind == "immediate_join" && e.span() == root.span(),
+                    );
                     stack.extend(c.args.iter().rev().map(|a| &a.expr));
                 }
                 Expr::MethodCall(c) => {
-                    self.call(op, e, &c.args, Some(&c.object));
+                    self.call(
+                        op,
+                        e,
+                        &c.args,
+                        Some(&c.object),
+                        op.value.kind == "immediate_join" && e.span() == root.span(),
+                    );
                     stack.extend(c.args.iter().rev().map(|a| &a.expr));
                     stack.push(&c.object);
                 }

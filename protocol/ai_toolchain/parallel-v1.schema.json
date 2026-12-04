@@ -117,7 +117,10 @@
             "progress.unknown",
             "analysis.budget",
             "rewrite.contract",
-            "rewrite.unsupported"
+            "rewrite.unsupported",
+            "task.arguments",
+            "task.completion",
+            "evaluation.order"
           ]
         },
         "certainty": {
@@ -285,6 +288,9 @@
         },
         "complete": {
           "type": "boolean"
+        },
+        "execution": {
+          "$ref": "#/$defs/call_execution"
         }
       },
       "required": [
@@ -372,7 +378,8 @@
         "transformation": {
           "enum": [
             "spawn_join",
-            "none"
+            "none",
+            "snapshot_spawn_join"
           ]
         },
         "reasons": {
@@ -457,6 +464,13 @@
         "unordered_pairs": {
           "$ref": "#/$defs/proof",
           "description": "Data independence for distinct operations in this region with no dependency path in either direction; never a rewrite proof. Ordering paths remain binding."
+        },
+        "event_dependencies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dependency"
+          },
+          "description": "Proof-gated phase schedule. evaluation.order preserves input order within a dependency level; data edges order producer joins before consumer inputs. Only proven groups may evaluate their finite pure inputs before intervening dependent statements."
         }
       },
       "required": [
@@ -584,6 +598,10 @@
             "contract_scope_events": {
               "type": "integer",
               "minimum": 0
+            },
+            "event_edges": {
+              "type": "integer",
+              "minimum": 0
             }
           },
           "required": [
@@ -667,6 +685,41 @@
         "cancellation_policy",
         "segments",
         "budget"
+      ]
+    },
+    "call_execution": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "enum": [
+            "call_result",
+            "immediate_join",
+            "scalar_expression"
+          ]
+        },
+        "arguments": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string"
+        },
+        "join": {
+          "type": "string"
+        },
+        "start_location": {
+          "$ref": "#/$defs/location"
+        },
+        "join_location": {
+          "$ref": "#/$defs/location"
+        }
+      },
+      "required": [
+        "model",
+        "arguments",
+        "start",
+        "join",
+        "start_location",
+        "join_location"
       ]
     }
   }

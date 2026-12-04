@@ -41,6 +41,7 @@ impl Fixture {
         let DirectQueryData::Parallel(report) = result.data else {
             panic!("{result:?}")
         };
+        assert!(phase_schedule_is_feasible(&report), "{report:#?}");
         *report
     }
 }
@@ -76,6 +77,187 @@ fn codes(r: &Report) -> Vec<&str> {
         .map(|r| r.code)
         .collect()
 }
+
+/// Force every proven group's starts before any of its joins using a gate.
+/// A topological order then witnesses simultaneous in-flight children, not
+/// merely valid endpoints or the absence of a direct completion-to-start edge.
+fn phase_schedule_is_feasible(report: &Report) -> bool {
+    use std::collections::{HashMap, VecDeque};
+    report.segments.iter().all(|segment| {
+        let Segment::Region {
+            operations,
+            event_dependencies,
+            groups,
+            ..
+        } = segment
+        else {
+            return true;
+        };
+        let mut nodes = HashMap::new();
+        for op in operations {
+            nodes.insert(op.id.as_str(), nodes.len());
+            if let Some(execution) = &op.execution {
+                for id in [&execution.arguments, &execution.start, &execution.join] {
+                    nodes.insert(id.as_str(), nodes.len());
+                }
+            }
+        }
+        let proven: Vec<_> = groups
+            .iter()
+            .filter(|g| g.rewrite_safety == Proof::Proven)
+            .collect();
+        for group in &proven {
+            nodes.insert(group.id.as_str(), nodes.len());
+        }
+        let mut children = vec![Vec::new(); nodes.len()];
+        let mut incoming = vec![0; nodes.len()];
+        let mut connect = |from: &str, to: &str| {
+            children[nodes[from]].push(nodes[to]);
+            incoming[nodes[to]] += 1;
+        };
+        for edge in event_dependencies {
+            connect(&edge.from, &edge.to);
+        }
+        let by_id: HashMap<_, _> = operations.iter().map(|op| (op.id.as_str(), op)).collect();
+        for group in proven {
+            for id in &group.operations {
+                let execution = by_id[id.as_str()]
+                    .execution
+                    .as_ref()
+                    .expect("proven task binding");
+                connect(&execution.start, &group.id);
+                connect(&group.id, &execution.join);
+            }
+        }
+        let mut ready: VecDeque<_> = incoming
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &n)| (n == 0).then_some(i))
+            .collect();
+        let mut visited = 0;
+        while let Some(node) = ready.pop_front() {
+            visited += 1;
+            for &child in &children[node] {
+                incoming[child] -= 1;
+                if incoming[child] == 0 {
+                    ready.push_back(child);
+                }
+            }
+        }
+        visited == nodes.len()
+    })
+}
+
+#[test]
+fn parallel_query_phase_schedule_allows_overlap_around_dependent_arguments() {
+    let r =
+        report("let a=(spawn id(1)).join();let b=(spawn id(a)).join();let c=(spawn id(2)).join();");
+    assert_eq!(groups(&r)[0].operations, ["o0", "o2"]);
+    assert_eq!(groups(&r)[0].rewrite_safety, Proof::Proven);
+    let Segment::Region {
+        event_dependencies, ..
+    } = &r.segments[0]
+    else {
+        panic!()
+    };
+    assert!(
+        event_dependencies
+            .iter()
+            .any(|e| e.from == "o0.join" && e.to == "o1.arguments" && e.reason.code == "data.raw")
+    );
+    assert!(event_dependencies.iter().any(|e| e.from == "o0.arguments"
+        && e.to == "o2.arguments"
+        && e.reason.code == "evaluation.order"));
+
+    // The checker must detect indirect ordering contradictions, including the
+    // former global argument chain. A valid endpoint alone is insufficient.
+    let mut invalid = r.clone();
+    let Segment::Region {
+        event_dependencies, ..
+    } = &mut invalid.segments[0]
+    else {
+        panic!()
+    };
+    let mut edge = event_dependencies
+        .iter()
+        .find(|e| e.from == "o0.arguments" && e.to == "o2.arguments")
+        .unwrap()
+        .clone();
+    edge.from = "o1.arguments".into();
+    event_dependencies.push(edge);
+    assert!(!phase_schedule_is_feasible(&invalid));
+}
+
+#[test]
+fn parallel_query_phase_schedule_scales_across_interleaved_chains() {
+    for count in [8, 32, 128] {
+        let mut body = String::new();
+        for i in 0..count {
+            // A long chain occurs textually before its independent sibling.
+            body.push_str(&format!("let a{i}=(spawn id({i})).join();"));
+            body.push_str(&format!("let b{i}=(spawn id(a{i})).join();"));
+            body.push_str(&format!("let c{i}=(spawn id(b{i})).join();"));
+            body.push_str(&format!("let d{i}=(spawn id({i})).join();"));
+        }
+        let r = report(&body);
+        assert_eq!(groups(&r).len(), 3);
+        assert!(groups(&r).iter().all(|g| g.rewrite_safety == Proof::Proven));
+        // N=4*count, D=2*count, L=3. Two phase edges per binding plus
+        // N-L argument edges plus D completion-to-use edges: 3N-L+D.
+        assert_eq!(r.budget.work.event_edges, 14 * count - 3);
+        println!(
+            "phase operations={} levels=3 dependencies={} event_edges={}",
+            4 * count,
+            2 * count,
+            r.budget.work.event_edges
+        );
+    }
+    for body in [
+        "let a=id(1);let b=id(a);let c=2&7;let d=id(b);let e=c^3;",
+        "let mut a=1;let b=id(a);a=2;let c=id(3);let d=id(a);",
+        "let a=id(1);let b=id(a+1);let c=id(2);let d=id(b);",
+    ] {
+        // Also covers mixed scalar inputs, WAR/WAW and an unsafe intervening
+        // expression; the shared report helper checks the entire phase DAG.
+        report(body);
+    }
+}
+
+#[test]
+fn parallel_query_phase_schedule_preserves_panic_and_progress_order() {
+    for unsafe_body in ["return x+1;", "return risky(x);"] {
+        let r = Fixture::new(&format!(
+            "fn id(x:i64)->i64{{return x;}}fn risky(x:i64)->i64{{{unsafe_body}}}fn test(){{let p=id(1);let a=id(p);let b=risky(a);let c=risky(2);let d=id(c);}}fn main(){{}}"
+        )).report("test");
+        // a and d have no memory dependency, but overlapping them would need
+        // the second risky call to precede the first. Keep its join ordering.
+        let Segment::Region {
+            dependencies,
+            event_dependencies,
+            unordered_pairs,
+            ..
+        } = &r.segments[0]
+        else {
+            panic!("{r:#?}")
+        };
+        assert_eq!(*unordered_pairs, Proof::Proven);
+        assert!(
+            !dependencies
+                .iter()
+                .any(|edge| edge.from == "o1" && edge.to == "o4")
+        );
+        assert!(event_dependencies.iter().any(|edge| edge.from == "o2.join"
+            && edge.to == "o3.arguments"
+            && edge.reason.code == "evaluation.order"));
+        assert!(
+            groups(&r)
+                .iter()
+                .all(|group| group.rewrite_safety != Proof::Proven
+                    || !(group.operations.contains(&"o1".into())
+                        && group.operations.contains(&"o4".into())))
+        );
+    }
+}
 #[test]
 fn parallel_query_finite_scalar_calls_have_exact_safe_group() {
     let r = report("let a = id(1); let b = id(2); let c = id(a); println(b); println(c);");
@@ -99,6 +281,105 @@ fn parallel_query_finite_scalar_calls_have_exact_safe_group() {
             .all(|e| e.from_location.start < e.to_location.start)
     );
 }
+
+#[test]
+fn parallel_query_immediate_join_has_split_phases_and_join_to_use() {
+    let r =
+        report("let a=(spawn id(1)).join();let b=(spawn id(2)).join();let c=(spawn id(a)).join();");
+    let g = groups(&r);
+    assert_eq!(g.len(), 1, "{r:#?}");
+    assert_eq!(g[0].operations, ["o0", "o1"]);
+    assert_eq!(g[0].rewrite_safety, Proof::Proven, "{r:#?}");
+    let Segment::Region {
+        operations,
+        event_dependencies,
+        ..
+    } = &r.segments[0]
+    else {
+        panic!("{r:#?}")
+    };
+    assert!(
+        operations
+            .iter()
+            .all(|op| op.execution.as_ref().unwrap().model == "immediate_join")
+    );
+    for (from, to, code) in [
+        ("o0.arguments", "o0.start", "task.arguments"),
+        ("o0.start", "o0.join", "task.completion"),
+        ("o0.arguments", "o1.arguments", "evaluation.order"),
+        ("o0.join", "o2.arguments", "data.raw"),
+    ] {
+        assert!(
+            event_dependencies
+                .iter()
+                .any(|e| e.from == from && e.to == to && e.reason.code == code),
+            "{r:#?}"
+        );
+    }
+    assert!(
+        !event_dependencies
+            .iter()
+            .any(|e| e.from == "o0.join" && e.to == "o1.arguments")
+    );
+}
+
+#[test]
+fn parallel_query_immediate_join_preserves_child_and_argument_hazards() {
+    for (callee, argument, code) in [
+        ("fn job(x:i64)->i64{return x+1;}", "1", "effect.panic"),
+        ("fn job(x:i64)->i64{return x;}", "x+1", "effect.panic"),
+        ("fn job(x:i64)->i64{println(x);return x;}", "1", "effect.io"),
+        (
+            "fn job(x:i64)->i64{return job(x);}",
+            "1",
+            "progress.unknown",
+        ),
+        (
+            "fn job(x:i64)->i64{sleep(x);return x;}",
+            "1",
+            "progress.unknown",
+        ),
+        (
+            "@pure @verified fn job(x:i64)->i64 requires x>0{return x;}",
+            "x",
+            "effect.panic",
+        ),
+    ] {
+        let r = Fixture::new(&format!("{callee} fn test(x:i64){{let a=(spawn job({argument})).join();let b=(spawn job(2)).join();}}fn main(){{}}" )).report("test");
+        assert!(codes(&r).contains(&code), "{r:#?}");
+        assert!(
+            groups(&r).iter().all(|g| g.rewrite_safety != Proof::Proven),
+            "{r:#?}"
+        );
+    }
+}
+
+#[test]
+fn parallel_query_immediate_phase_expansion_is_linear() {
+    for count in [16, 64, 256] {
+        let mut source = String::from("fn id(x:i64)->i64{return x;}fn test(){");
+        for i in 0..count {
+            source.push_str(&format!("let v{i}=(spawn id({i})).join();"));
+        }
+        source.push_str("}fn main(){}");
+        let r = Fixture::new(&source).report("test");
+        let Segment::Region {
+            event_dependencies,
+            operations,
+            ..
+        } = &r.segments[0]
+        else {
+            panic!("{r:#?}")
+        };
+        assert_eq!(operations.len(), count);
+        assert_eq!(event_dependencies.len(), 3 * count - 1);
+        assert_eq!(groups(&r)[0].rewrite_safety, Proof::Proven);
+        println!(
+            "immediate operations={count} phase_edges={}",
+            event_dependencies.len()
+        );
+    }
+}
 #[test]
 fn parallel_query_scalar_levels_and_mixed_call_subgroups() {
     let r = Fixture::new(
@@ -106,34 +387,37 @@ fn parallel_query_scalar_levels_and_mixed_call_subgroups() {
     )
     .report("test");
     let g = groups(&r);
-    assert_eq!(g.len(), 3, "{r:#?}");
-    assert_eq!(g[0].operations, ["o0", "o1"]);
-    assert_eq!(g[0].rewrite_safety, Proof::Proven);
-    assert_eq!(g[0].transformation, "spawn_join");
-    for (group, operations) in [(g[1], vec!["o0", "o1", "o2"]), (g[2], vec!["o3", "o4"])] {
+    assert_eq!(g.len(), 2, "{r:#?}");
+    for (group, operations) in [(g[0], vec!["o0", "o1", "o2"]), (g[1], vec!["o3", "o4"])] {
         assert_eq!(group.operations, operations);
         assert_eq!(group.independence, Proof::Proven);
-        assert_eq!(group.rewrite_safety, Proof::Unknown);
-        assert_eq!(group.transformation, "none");
-        assert_eq!(group.recommendation, "sequential");
-        assert!(
-            group
-                .reasons
-                .iter()
-                .any(|r| r.code == "rewrite.unsupported")
-        );
+        assert_eq!(group.rewrite_safety, Proof::Proven);
+        assert_eq!(group.transformation, "snapshot_spawn_join");
+        assert_eq!(group.recommendation, "consider_spawn_join");
+        assert!(group.reasons.is_empty());
     }
-    assert_eq!(g[2].requires, ["o0", "o1", "o2"]);
+    assert_eq!(g[1].requires, ["o0", "o1", "o2"]);
 
     // Independent assignments remain visible without suggesting task captures
     // of mutable locals. Same-local read/write dependencies still order them.
     let r = report("let mut x=1;let mut y=2;x=3;y=4;let a=x;let b=y;x=a;");
     let g = groups(&r);
     assert_eq!(g.len(), 3, "{r:#?}");
-    for (group, expected) in g.iter().zip([["o0", "o1"], ["o2", "o3"], ["o4", "o5"]]) {
+    for (index, (group, expected)) in g
+        .iter()
+        .zip([["o0", "o1"], ["o2", "o3"], ["o4", "o5"]])
+        .enumerate()
+    {
         assert_eq!(group.operations, expected);
         assert_eq!(group.independence, Proof::Proven);
-        assert_eq!(group.rewrite_safety, Proof::Unknown);
+        assert_eq!(
+            group.rewrite_safety,
+            if index == 1 {
+                Proof::Unknown
+            } else {
+                Proof::Proven
+            }
+        );
     }
 }
 
@@ -188,11 +472,10 @@ fn parallel_query_mixed_levels_have_linear_output_size() {
             .collect();
         let r = report(&body);
         let g = groups(&r);
-        assert_eq!(g.len(), 2);
-        assert_eq!(g[0].operations.len(), size);
-        assert_eq!(g[1].operations.len(), 2 * size);
-        assert_eq!(g[1].independence, Proof::Proven);
-        assert_eq!(g[1].rewrite_safety, Proof::Unknown);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].operations.len(), 2 * size);
+        assert_eq!(g[0].independence, Proof::Proven);
+        assert_eq!(g[0].rewrite_safety, Proof::Proven);
         assert_eq!(r.budget.work.access_visits, 2 * size);
         assert_eq!(r.budget.work.dependency_edges, 0);
         println!(
@@ -235,13 +518,20 @@ fn parallel_query_empty_and_singleton_have_no_groups() {
 }
 #[test]
 fn parallel_query_panicking_operands_and_callees_are_not_safe() {
-    for body in [
-        "let zero = 0; let a = id(1 / zero); let b = id(2);",
-        "let a = id(1 + 2); let b = id(2);",
+    for (body, unsafe_id) in [
+        ("let zero = 0; let a = id(1 / zero); let b = id(2);", "o1"),
+        ("let a = id(1 + 2); let b = id(2);", "o0"),
     ] {
         let r = report(body);
         assert!(codes(&r).contains(&"effect.panic"));
-        assert!(groups(&r).iter().all(|g| g.rewrite_safety != Proof::Proven));
+        assert!(
+            groups(&r).iter().all(|g| g.rewrite_safety != Proof::Proven
+                || !g.operations.iter().any(|id| id == unsafe_id))
+        );
+        if unsafe_id == "o1" {
+            assert_eq!(groups(&r)[0].operations, ["o0", "o2"]);
+            assert_eq!(groups(&r)[0].rewrite_safety, Proof::Proven);
+        }
     }
     let r = Fixture::new(
         "fn bad(x:i64)->i64{return x+1;} fn test(){let a=bad(1);let b=bad(2);} fn main(){}",

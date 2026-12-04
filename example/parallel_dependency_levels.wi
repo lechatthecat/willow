@@ -1,0 +1,42 @@
+// The independent third call can overlap the first, even though the second
+// call must consume the first result. Evaluate each proven group's inputs
+// in source order; keep evaluation order inside every call unchanged.
+fn id(value: i64) -> i64 { return value; }
+
+fn ordinary() {
+    let a = id(1);
+    let b = id(a);
+    let c = id(2);
+    println(a);
+    println(b);
+    println(c);
+}
+
+fn immediate() {
+    let a = (spawn id(1)).join();
+    let b = (spawn id(a)).join();
+    let c = (spawn id(2)).join();
+    println(a);
+    println(b);
+    println(c);
+}
+
+fn overlapped() {
+    let first_argument = 1;
+    let third_argument = 2;
+    let first = spawn id(first_argument);
+    let third = spawn id(third_argument);
+    let a = first.join();
+    let c = third.join();
+    // This argument must remain after the first join.
+    let b = (spawn id(a)).join();
+    println(a);
+    println(b);
+    println(c);
+}
+
+fn main() {
+    ordinary();
+    immediate();
+    overlapped();
+}

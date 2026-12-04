@@ -79,11 +79,37 @@ still needs its own authorization and focused behavioral validation. Re-query
 after changing code, configuration or dependencies. The direct response schema
 is [parallel-v1.schema.json](parallel-v1.schema.json).
 
-Groups include independent scalar expressions and local assignments. A group
-with `transformation: none` and `rewrite.unsupported` proves only independence;
-keep its execution sequential. A mixed topological level may also contain a
-call-only subgroup with its own rewrite proof. These are overlapping views of
-the same operations, not two rewrites to apply together.
+For `execution.model: immediate_join`, inspect the separate argument/start/join
+events and the region's `event_dependencies`. This represents
+`(spawn f(args)).join()` in the colorless language. A normal call-result binding
+uses `call_result` for the proposed task form. Keep argument expressions in the
+parent and in source order within the selected group; copy their values before
+starting children. A proven finite/pure group can evaluate its inputs before
+intervening dependent statements. Preserve evaluation order inside every call
+and expression. Preserve source execution order for operations with possible
+failure, unknown progress or incomplete evidence; their completion-to-input
+edges are required even when their scalar memory is independent. For
+`a=f(x); b=f(a); c=f(y)`, the `a,c` group can start together; `b` still waits
+for `a`'s join. See `example/parallel_dependency_levels.wi`.
+Keep every completion-to-use dependency, then start the proven independent group
+and join all its results before their uses. Do not delay a producer's join past
+a consumer's argument evaluation. Do not infer safety for existing handles or
+arbitrary waits. Finite progress requires supported straight-line bodies and
+acyclic callees; `no_wait` and `@verified` alone do not suffice.
+
+After an authorized edit, re-query the new revision, use the existing
+edit prepare/preview/validate/apply workflow, and run compiler checks plus focused
+behavioral comparisons at multiple worker counts. Preserve signatures and caller
+contracts. See `example/parallel_overlap.wi` for ordinary, immediate-wait and
+explicit-overlap forms; a proven result is not a patch or review approval.
+
+Groups include independent scalar expressions and local assignments. A proven
+`snapshot_spawn_join` group snapshots scalar inputs in the parent, then computes
+pure expressions in child closures over those immutable copies. Never capture
+the original mutable bindings. See `example/parallel_scalar.wi`. A group with
+`transformation: none` and `rewrite.unsupported` proves only independence; keep
+its execution sequential. A mixed level may also contain a supported binding
+subgroup. These are overlapping views, not two rewrites to apply together.
 
 `unordered_pairs: proven` applies only to two distinct operations in the same
 region when neither reaches the other through dependency edges. It covers

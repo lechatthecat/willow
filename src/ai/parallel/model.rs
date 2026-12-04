@@ -56,6 +56,16 @@ pub struct Footprint {
     pub ownership: Proof,
 }
 #[derive(Debug, Clone, Serialize)]
+pub struct CallExecution {
+    /// Source immediate join, or the proposed task form of an ordinary call.
+    pub model: &'static str,
+    pub arguments: String,
+    pub start: String,
+    pub join: String,
+    pub start_location: Location,
+    pub join_location: Location,
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct Operation {
     pub id: String,
     pub kind: &'static str,
@@ -68,6 +78,8 @@ pub struct Operation {
     pub footprint: Footprint,
     pub reasons: Vec<Reason>,
     pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<CallExecution>,
     #[serde(skip)]
     pub(super) call: bool,
 }
@@ -103,6 +115,8 @@ pub enum Segment {
         location: Location,
         operations: Vec<Operation>,
         dependencies: Vec<Dependency>,
+        /// Phase edges describe only the indicated, proof-gated task model.
+        event_dependencies: Vec<Dependency>,
         /// Applies only to distinct operations with no dependency path in
         /// either direction, including pairs in different topological levels.
         /// This proves data independence, never a task rewrite.
@@ -139,6 +153,7 @@ pub struct Work {
     pub contract_edges: usize,
     pub access_visits: usize,
     pub dependency_edges: usize,
+    pub event_edges: usize,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct Budget {
@@ -220,6 +235,10 @@ impl Report {
             for r in &mut o.reasons {
                 reason(r, map)?;
             }
+            if let Some(execution) = &mut o.execution {
+                map(&mut execution.start_location)?;
+                map(&mut execution.join_location)?;
+            }
             Ok(())
         }
         for segment in &mut self.segments {
@@ -228,6 +247,7 @@ impl Report {
                     location,
                     operations,
                     dependencies,
+                    event_dependencies,
                     groups,
                     ..
                 } => {
@@ -235,7 +255,7 @@ impl Report {
                     for o in operations {
                         op(o, &mut map)?;
                     }
-                    for e in dependencies {
+                    for e in dependencies.iter_mut().chain(event_dependencies) {
                         map(&mut e.from_location)?;
                         map(&mut e.to_location)?;
                         reason(&mut e.reason, &mut map)?;
@@ -277,6 +297,7 @@ impl Report {
                     dependencies,
                     groups,
                     unordered_pairs,
+                    event_dependencies,
                     ..
                 } => {
                     lines.push(format!(
@@ -348,6 +369,14 @@ impl Report {
                         }
                     }
                     if explain {
+                        for e in event_dependencies {
+                            lines.push(format!(
+                                "    phase {} -> {}: {}",
+                                e.from,
+                                e.to,
+                                reason_text(&e.reason)
+                            ));
+                        }
                         for e in dependencies {
                             lines.push(format!(
                                 "    {} -> {}: {} ({} -> {})",

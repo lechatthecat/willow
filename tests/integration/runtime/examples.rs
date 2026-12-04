@@ -102,6 +102,15 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "user:42\nbuiltin:42\nrecovered:message 42\n42\n",
         ),
         ("example/parallel_query.wi", "1\n-1\n1\n-1\n"),
+        (
+            "example/parallel_dependency_levels.wi",
+            "1\n1\n2\n1\n1\n2\n1\n1\n2\n",
+        ),
+        ("example/parallel_scalar.wi", "1\ntrue\n1\ntrue\n"),
+        (
+            "example/parallel_overlap.wi",
+            "1\n766\n1\n766\n1\n766\n1\n254\n",
+        ),
         ("example/contextual_open.wi", "5\n8\n1\n3\n3\n3\n3\n3\n"),
         (
             "example/array_utilities.wi",

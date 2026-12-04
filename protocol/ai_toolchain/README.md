@@ -241,6 +241,31 @@ no apply mode. The command does not build or run the selected program.
 
 [parallel-v1.schema.json](parallel-v1.schema.json) describes the response.
 Source-ordered segments contain indivisible statements or conservative barriers.
+Call-result bindings additionally expose `execution`: parent `arguments`, child
+`start` and completion `join` event IDs, plus exact call/join locations. Its
+`model` is `call_result` for a proposed task version of an ordinary call, or
+`immediate_join` for `(spawn f(args)).join()`, or `scalar_expression` for a
+pure scalar binding. The immediate join is the current
+colorless language's immediate task wait. Recognition uses the checked Task
+receiver and join intrinsic, never a user method's spelling alone.
+Region `event_dependencies` expand the statement graph into these phases.
+`task.arguments` orders evaluation before start, `task.completion` orders start
+before join, and `evaluation.order` preserves parent argument source order
+within each execution level (the levels used for proven candidate groups).
+For a proven finite/pure group, its inputs may be evaluated before intervening
+dependent statements. For example, `a=f(x); b=f(a); c=f(y)` can evaluate the
+inputs of `a,c`, start both children, join them, then evaluate `b`'s input.
+Evaluation order inside each expression/call stays unchanged. There is no
+unconditional source-order chain from `b`'s input to `c`'s input: that would
+incorrectly prevent their proven group's overlap. Evaluations that may fail,
+diverge or lack complete evidence also have source-ordered completion-to-input
+edges; these ordering prerequisites contribute to downstream candidate levels.
+Pure operations remain subject to their data edges. Unknown/blocked groups may
+show memory independence without permitting overlap or reordered execution.
+Data edges leave the producing join and enter the consuming argument event;
+unsplit statements retain their operation IDs. These edges describe a proposed
+schedule and authorize overlap only for a group with proven rewrite safety.
+They never authorize moving work across a barrier or dropping statement edges.
 Operation ranges include the entire statement; operand and dependency locations
 identify the compiler's exact expression/access sites. `cfg_flow` and `cfg_node`
 refer to captured compiler flow facts; null means unavailable. Memory identities
@@ -257,17 +282,27 @@ caller's actual argument reads. Reference arguments and unmodeled heap paths
 remain conservative. Recursive summaries reach a bounded monotone fixed point;
 recursion does not establish termination. Native/unknown dispatch cannot supply
 an absent effect or footprint by omission.
+Termination requires supported straight-line operations and acyclic resolved
+calls for every child. Neither `no_wait` nor `@verified` alone is a termination
+proof. Verified loop variants are not consumed by this policy. The intrinsic
+failure/suspension bound of an immediate join is discharged only by the same
+finite, nonpanicking child proof; argument and child failure evidence stays
+binding. Existing task handles, multi-task joins and opaque waits retain their
+lifetime boundaries. Ordinary check/build and generated program code are unchanged.
 
 `independence`, `rewrite_safety` and `benefit` answer different questions.
 A candidate identifies an exact group of at least two operations, result bindings,
 and prerequisite operations. Topological levels include plain scalar expressions
 and local assignments and preserve dependent chains; they are not a claim of
-maximum parallelism. A mixed level also retains its call-result subgroup when
+maximum parallelism. A mixed level also retains its supported result-binding subgroup when
 that subgroup has at least two members. There are at most two groups per level,
-without enumerating pairs or subsets. Groups containing non-call operations have
-`transformation: none` and `rewrite.unsupported` evidence: their independence is
-proven but no rewrite is specified. Only `rewrite_safety: proven`
-supports considering the indicated `spawn_join` transformation. Other operations
+without enumerating pairs or subsets. Groups containing assignments or unsupported
+operations have `transformation: none` and `rewrite.unsupported` evidence.
+Only `rewrite_safety: proven` supports considering the indicated `spawn_join` or
+`snapshot_spawn_join` transformation. The latter snapshots scalar reads in the
+parent and evaluates pure expressions in child closures that capture only those
+immutable copies; never capture the original mutable bindings. Call arguments
+also remain in the parent. See `example/parallel_scalar.wi`. Other operations
 must retain their dependency order and region boundaries. A blocked capture or
 unknown progress property never authorizes an alternative execution mode.
 Benefit currently remains `unknown`; no speedup or cost estimate is implied.

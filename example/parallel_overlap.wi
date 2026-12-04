@@ -1,0 +1,43 @@
+// Inspect: willow parallel immediate --source example/parallel_overlap.wi --all --explain
+fn low(value: i64) -> i64 { return value & 255; }
+fn high(value: i64) -> i64 { return value ^ 255; }
+
+fn ordinary(word: i64) {
+    let a = low(word);
+    let b = high(word);
+    println(a);
+    println(b);
+}
+
+fn immediate(word: i64) {
+    let a = (spawn low(word)).join();
+    let b = (spawn high(word)).join();
+    println(a);
+    println(b);
+}
+
+fn overlapped(word: i64) {
+    // Evaluate arguments in the parent, then start both children before joining.
+    let left = word;
+    let right = word;
+    let a_task = spawn low(left);
+    let b_task = spawn high(right);
+    let a = a_task.join();
+    let b = b_task.join();
+    println(a);
+    println(b);
+}
+
+fn dependent(word: i64) {
+    let a = (spawn low(word)).join();
+    let b = (spawn high(a)).join();
+    println(a);
+    println(b);
+}
+
+fn main() {
+    ordinary(513);
+    immediate(513);
+    overlapped(513);
+    dependent(513);
+}

@@ -1,0 +1,25 @@
+// Scalar-expression tasks capture immutable snapshots, never mutable bindings.
+fn sequential(word: i64) {
+    let payload = word & 255;
+    let marked = (word & 768) != 0;
+    println(payload);
+    println(marked);
+}
+
+fn concurrent(word: i64) {
+    let first = word;
+    let second = word;
+    let payload_fn = || first & 255;
+    let marked_fn = || (second & 768) != 0;
+    let payload_task = spawn payload_fn();
+    let marked_task = spawn marked_fn();
+    let payload = payload_task.join();
+    let marked = marked_task.join();
+    println(payload);
+    println(marked);
+}
+
+fn main() {
+    sequential(769);
+    concurrent(769);
+}

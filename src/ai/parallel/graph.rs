@@ -306,7 +306,10 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
     let mut frontiers: HashMap<&str, Frontier> = HashMap::new();
     let mut dependencies = Vec::new();
     let mut levels = vec![0; operations.len()];
+    let mut candidate_levels = vec![0; operations.len()];
     let mut prerequisites = vec![BTreeSet::new(); operations.len()];
+    let mut ordered_evaluations = Vec::new();
+    let mut previous_observable: Option<usize> = None;
     for (index, op) in operations.iter().enumerate() {
         let begin = dependencies.len();
         for read in &op.footprint.reads {
@@ -366,21 +369,37 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
         for e in &dependencies[begin..] {
             prerequisites[index].insert(e.from.clone());
         }
+        // Preserve independence-only candidates for unsafe computations; their
+        // own uncertainty/failure reasons prohibit an overlap proof. Proven
+        // members have no such reasons, so their candidate/execution levels
+        // are identical, including ordering inherited from prerequisites.
+        candidate_levels[index] = levels[index];
+        // Pure finite operations may commute subject to their data edges.
+        // Potential failure, divergence or incomplete evidence must retain
+        // source execution order, including between different data levels.
+        if !op.complete || !op.reasons.is_empty() {
+            if let Some(previous) = previous_observable {
+                ordered_evaluations.push((previous, index));
+                levels[index] = levels[index].max(levels[previous] + 1);
+                prerequisites[index].insert(operations[previous].id.clone());
+            }
+            previous_observable = Some(index);
+        }
     }
     work.dependency_edges += dependencies.len();
     let mut by_level = vec![Vec::new(); operations.len()];
     for index in 0..operations.len() {
-        by_level[levels[index]].push(index);
+        by_level[candidate_levels[index]].push(index);
     }
     let mut groups = Vec::new();
     // Each level is an independence proof, including plain scalar operations.
-    // Preserve the supported call-only rewrite as a subgroup of mixed levels.
+    // Preserve task-result bindings as a subgroup of mixed levels.
     // At most two groups per level: never enumerate pairs or arbitrary subsets.
     let candidates = by_level.iter().flat_map(|indices| {
         let calls: Vec<_> = indices
             .iter()
             .copied()
-            .filter(|&index| operations[index].call)
+            .filter(|&index| operations[index].execution.is_some())
             .collect();
         let mixed = calls.len() != indices.len();
         [
@@ -399,7 +418,9 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
             }
             requires.extend(prerequisites[index].iter().cloned());
         }
-        let noncall = indices.iter().find(|&&index| !operations[index].call);
+        let noncall = indices
+            .iter()
+            .find(|&&index| operations[index].execution.is_none());
         if let Some(&index) = noncall {
             let mut reason = Reason::new(
                 "rewrite.unsupported",
@@ -407,7 +428,7 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
                 operations[index].location.clone(),
             );
             reason.detail = Some(
-                "Independence is established, but the spawn/join proof supports only call-result bindings; no transformation is specified for this group.".into(),
+                "Independence is established, but the task proof supports only scalar result bindings; no transformation is specified for assignments or this group.".into(),
             );
             merge_reason(&mut reasons, reason);
         }
@@ -434,6 +455,11 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
             benefit_reason: "No workload or scheduling cost estimate was measured.",
             transformation: if noncall.is_some() {
                 "none"
+            } else if indices
+                .iter()
+                .any(|&i| operations[i].kind == "scalar_binding")
+            {
+                "snapshot_spawn_join"
             } else {
                 "spawn_join"
             },
@@ -451,11 +477,14 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
     location.end = operations.last().expect("nonempty").location.end;
     let total = operations.len();
     let complete = operations.iter().all(|o| o.complete);
+    let event_dependencies = phase_edges(&operations, &dependencies, &levels, &ordered_evaluations);
+    work.event_edges += event_dependencies.len();
     Segment::Region {
         id: format!("r{ordinal}"),
         location,
         operations,
         dependencies,
+        event_dependencies,
         unordered_pairs: if complete {
             Proof::Proven
         } else {
@@ -466,6 +495,96 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
         total,
         shown: total,
         truncated: false,
+    }
+}
+
+/// Linear expansion of the statement DAG. No pair enumeration or closure.
+/// Keep argument order within each candidate level, not across intervening
+/// dependent statements: a proven finite/pure group may evaluate its inputs
+/// before those statements. Intra-expression order and all data edges remain.
+/// Data/observable-order edges increase the level; argument edges keep it unchanged and leave
+/// input events, never joins. Thus no member's join can reach another member's
+/// start in the same level. This is the same layering used to select groups.
+fn phase_edges(
+    operations: &[Operation],
+    dependencies: &[Dependency],
+    levels: &[usize],
+    ordered_evaluations: &[(usize, usize)],
+) -> Vec<Dependency> {
+    let mut edges = Vec::new();
+    let by_id: HashMap<_, _> = operations.iter().map(|op| (op.id.as_str(), op)).collect();
+    let mut previous = vec![None::<(&str, &crate::ai::Location)>; operations.len()];
+    for (index, op) in operations.iter().enumerate() {
+        let (entry, at) = op
+            .execution
+            .as_ref()
+            .map_or((op.id.as_str(), &op.location), |execution| {
+                (execution.arguments.as_str(), &execution.start_location)
+            });
+        if let Some((before, location)) = previous[levels[index]] {
+            edges.push(phase_edge(before, entry, location, at, "evaluation.order"));
+        }
+        previous[levels[index]] = Some((entry, at));
+        if let Some(execution) = &op.execution {
+            edges.push(phase_edge(
+                &execution.arguments,
+                &execution.start,
+                at,
+                at,
+                "task.arguments",
+            ));
+            edges.push(phase_edge(
+                &execution.start,
+                &execution.join,
+                at,
+                &execution.join_location,
+                "task.completion",
+            ));
+        }
+    }
+    for dependency in dependencies {
+        let mut edge = dependency.clone();
+        if let Some(execution) = &by_id[dependency.from.as_str()].execution {
+            edge.from.clone_from(&execution.join);
+        }
+        if let Some(execution) = &by_id[dependency.to.as_str()].execution {
+            edge.to.clone_from(&execution.arguments);
+        }
+        edges.push(edge);
+    }
+    for &(before, after) in ordered_evaluations {
+        let source = &operations[before];
+        let target = &operations[after];
+        let mut edge = phase_edge(
+            source.execution.as_ref().map_or(&source.id, |e| &e.join),
+            target
+                .execution
+                .as_ref()
+                .map_or(&target.id, |e| &e.arguments),
+            &source.location,
+            &target.location,
+            "evaluation.order",
+        );
+        edge.reason.detail = Some("Potential failure, nontermination or incomplete evidence requires source execution order.".into());
+        edges.push(edge);
+    }
+    edges
+}
+fn phase_edge(
+    from: &str,
+    to: &str,
+    before: &crate::ai::Location,
+    after: &crate::ai::Location,
+    code: &'static str,
+) -> Dependency {
+    let mut reason = Reason::new(code, Certainty::Known, after.clone());
+    reason.origin = Some(before.clone());
+    Dependency {
+        from: from.into(),
+        to: to.into(),
+        reason,
+        from_location: before.clone(),
+        to_location: after.clone(),
     }
 }
 pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work: Work) -> Report {
