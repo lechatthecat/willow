@@ -307,7 +307,7 @@ pub struct TypeChecker {
 /// collide with a source declaration. Keeping this distinct from the interface
 /// dispatch union means an unused default (all implementations override it)
 /// does not taint the interface method.
-fn interface_default_effect_id(interface: &str, method: &str) -> FunctionId {
+pub(crate) fn interface_default_effect_id(interface: &str, method: &str) -> FunctionId {
     FunctionId::synthetic_method(
         TypeId::from_source_name(interface),
         format!("$default${method}"),

@@ -392,10 +392,10 @@ impl Options {
     }
 }
 
-struct WarningFilter<'a> {
-    inner: &'a mut dyn willow_compiler::diagnostics::DiagnosticEmitter,
-    show: bool,
-    count: &'a mut usize,
+pub(super) struct WarningFilter<'a> {
+    pub(super) inner: &'a mut dyn willow_compiler::diagnostics::DiagnosticEmitter,
+    pub(super) show: bool,
+    pub(super) count: &'a mut usize,
 }
 impl willow_compiler::diagnostics::DiagnosticEmitter for WarningFilter<'_> {
     fn emit(

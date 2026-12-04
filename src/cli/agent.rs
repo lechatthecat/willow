@@ -20,6 +20,7 @@ pub(super) fn capabilities() -> AgentCapabilities {
         direct_type: Some("willow type src/main.wi:1:1"),
         direct_effects: Some("willow effects module::function"),
         direct_parallel: Some("willow parallel module::function --format json --all --explain"),
+        suggest_parallel: Some("willow suggest parallel --format json --all --explain"),
         direct_impact: Some("willow impact module::function"),
         direct_rename: Some("willow rename module::function new_name"),
         machine_check: Some(super::protocol::CHECK_COMMAND),

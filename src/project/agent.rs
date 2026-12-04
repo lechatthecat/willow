@@ -49,6 +49,8 @@ pub struct AgentCapabilities {
     #[serde(serialize_with = "available")]
     pub direct_parallel: Option<&'static str>,
     #[serde(serialize_with = "available")]
+    pub suggest_parallel: Option<&'static str>,
+    #[serde(serialize_with = "available")]
     pub direct_impact: Option<&'static str>,
     #[serde(serialize_with = "available")]
     pub direct_rename: Option<&'static str>,
@@ -82,6 +84,7 @@ impl AgentCapabilities {
             self.direct_type,
             self.direct_effects,
             self.direct_parallel,
+            self.suggest_parallel,
             self.direct_impact,
             self.direct_rename,
         ]
@@ -135,11 +138,15 @@ pub fn render_agent_instructions(agent: Agent, caps: AgentCapabilities) -> Strin
         for (label, command) in [
             ("Effects", caps.direct_effects),
             ("Parallel opportunities", caps.direct_parallel),
+            ("Safe parallel suggestions", caps.suggest_parallel),
             ("Impact", caps.direct_impact),
         ] {
             if let Some(command) = command {
                 text.push_str(&format!("- {label}: `{command}`.\n"));
             }
+        }
+        if caps.suggest_parallel.is_some() {
+            text.push_str("\nSuggestions use willow.suggest.parallel.v1. ELIGIBLE means all safety obligations are discharged in the stated model; profitability remains independent and may be UNKNOWN. BLOCKED/UNKNOWN never authorizes edits. Keep candidate IDs and revision together. Explicitly prepare with `willow suggest parallel --prepare ID --revision REV`, preserving source/project scope; inspect edit preview, validate, then explicitly apply. Validation recompiles and rechecks the original proof and exact transformation; compilation alone is not equivalence. Re-query and run focused behavior checks after apply. No automatic fix or source writes occur during a suggestion query.\n");
         }
         if caps.direct_parallel.is_some() {
             text.push_str("\nParallel is read-only. Inspect revision, independence, rewrite_safety, coverage, budget, phase edges and assumptions. Only a proven exact spawn_join or snapshot_spawn_join group supports an edit. Evaluate arguments and snapshot scalar inputs in the parent; preserve input order within the selected group, evaluation order inside each expression/call, and every join-to-use edge. A proven finite/pure group may evaluate inputs before intervening dependent statements; potentially failing, nonterminating or incompletely analyzed operations retain their source execution order. Child closures capture immutable snapshots, never original mutable bindings. Unknown or blocked never authorizes a rewrite; no_wait and @verified alone do not prove termination. Benefit is independent of safety. Re-query after edits, preserve signatures and caller contracts, use edit prepare/preview/validate/apply for an authorized change, then run compiler checks and compare behavior at multiple worker counts.\n");

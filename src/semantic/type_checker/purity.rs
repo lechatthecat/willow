@@ -250,6 +250,114 @@ mod tests {
     }
 
     #[test]
+    fn pure_colorless_migration() {
+        // Ordinary calls execute in the current task. Purity describes the
+        // checked body; creating or observing another task is not pure.
+        for (name, declarations, rejected) in [
+            (
+                "ordinary call",
+                "fn leaf(x:i64)->i64{return x;} @effects(pure) fn f(x:i64)->i64{return leaf(x);}",
+                false,
+            ),
+            (
+                "branch",
+                "@effects(pure) fn f(x:i64)->i64{if x>0{return x;}return 0;}",
+                false,
+            ),
+            (
+                "string",
+                "@effects(pure) fn f(s:String)->i64{return s.len();}",
+                false,
+            ),
+            (
+                "frozen",
+                "@effects(pure) fn f(a:FrozenArray<i64>)->i64{return a.len();}",
+                false,
+            ),
+            (
+                "immutable",
+                "class Value {pub x:i64;} @effects(pure) fn f(v:Value)->i64{return v.x;}",
+                false,
+            ),
+            (
+                "inherited",
+                "open class Base {pub fn value(self)->i64{return 1;}} class Derived extends Base {} @effects(pure) fn f(v:Derived)->i64{return v.value();}",
+                false,
+            ),
+            (
+                "callable creation",
+                "@effects(pure) fn f(){let function=|| 1;}",
+                false,
+            ),
+            (
+                "verified",
+                "@verified @effects(pure) fn f(x:i64)->i64 ensures result==x {return x;}",
+                false,
+            ),
+            ("sleep", "@effects(pure) fn f(){sleep(1);}", true),
+            (
+                "clock",
+                "import std::time; @effects(pure) fn f()->i64{return time::now_ns();}",
+                true,
+            ),
+            (
+                "channel",
+                "@effects(pure) fn f(c:Channel<i64>)->i64{return c.recv();}",
+                true,
+            ),
+            (
+                "select",
+                "@effects(pure) fn f(c:Channel<i64>){select {let v=c.recv()=>{} sleep(1)=>{}}}",
+                true,
+            ),
+            (
+                "lock",
+                "@effects(pure) fn f(m:Mutex<i64>){lock m as n {let x=n;}}",
+                true,
+            ),
+            (
+                "task handle",
+                "@effects(pure) fn f(t:Task<i64>)->i64{return t.join();}",
+                true,
+            ),
+            (
+                "explicit spawn",
+                "fn leaf()->i64{return 1;} @effects(pure) fn f()->i64{let t=spawn leaf();return t.join();}",
+                true,
+            ),
+            (
+                "open override dispatch",
+                "open class Base {pub open fn value(self)->i64{return 1;}} class Derived extends Base {pub override fn value(self)->i64{return 2;}} @effects(pure) fn f(v:Base)->i64{return v.value();}",
+                true,
+            ),
+            (
+                "unknown callable",
+                "@effects(pure) fn f(g:fn()->i64)->i64{return g();}",
+                true,
+            ),
+            (
+                "shared field",
+                "class Value {pub x:i64;} fn change(v:Value){v.x=2;} @effects(pure) fn f(v:Value)->i64{return v.x;}",
+                true,
+            ),
+        ] {
+            let errors: Vec<_> = check_source(&format!("{declarations} fn main(){{}}"))
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+            assert_eq!(
+                errors.iter().any(|d| d.code == ErrorCode::E2620),
+                rejected,
+                "{name}: {errors:?}"
+            );
+            assert!(
+                errors.iter().all(|d| d.code == ErrorCode::E2620),
+                "{name}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn purity_immutable_data_reads() {
         for (name, source, rejected) in [
             (
@@ -692,6 +800,75 @@ fn propagate(
     work
 }
 
+/// Shared immutable-type proof over the compiler's checked symbol table.
+/// Query clients keep their own cache; no extra work is added to checking.
+pub(crate) fn immutable_type(
+    symbols: &crate::semantic::symbols::SymbolTable,
+    ty: &Type,
+    cache: &mut HashMap<Type, bool>,
+) -> bool {
+    immutable_type_at(symbols, ty, cache, 0)
+}
+fn immutable_type_at(
+    symbols: &crate::semantic::symbols::SymbolTable,
+    ty: &Type,
+    cache: &mut HashMap<Type, bool>,
+    depth: usize,
+) -> bool {
+    if depth > 128 {
+        return false;
+    }
+    if let Some(&known) = cache.get(ty) {
+        return known;
+    }
+    cache.insert(ty.clone(), false);
+    use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
+    let result = match ty {
+        Type::I8
+        | Type::I16
+        | Type::I32
+        | Type::U16
+        | Type::U32
+        | Type::U64
+        | Type::Char
+        | Type::U8
+        | Type::I64
+        | Type::Bool
+        | Type::String => true,
+        Type::Generic(name, args) if Builtin::from_name(name) == Some(Builtin::FrozenArray) => {
+            args.len() == 1 && immutable_type_at(symbols, &args[0], cache, depth + 1)
+        }
+        Type::Named(name) | Type::Generic(name, _) if Builtin::from_name(name).is_none() => {
+            if let Some(en) = symbols.lookup_enum(name) {
+                let args = match ty {
+                    Type::Generic(_, args) => args.as_slice(),
+                    _ => &[],
+                };
+                en.type_params.len() == args.len()
+                    && en.instantiate(args).variants.iter().all(|variant| {
+                        variant
+                            .payload_types
+                            .iter()
+                            .all(|payload| immutable_type_at(symbols, payload, cache, depth + 1))
+                    })
+            } else if let Some(class) = symbols.lookup_class(name) {
+                matches!(ty, Type::Named(_))
+                    && !class.is_open
+                    && class.base_class.is_none()
+                    && class.instance_field_order.iter().all(|(field, _)| {
+                        let field = &class.fields[field];
+                        !field.reassigned && immutable_type_at(symbols, &field.ty, cache, depth + 1)
+                    })
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    cache.insert(ty.clone(), result);
+    result
+}
+
 impl TypeChecker {
     /// Immutable proof data is narrower than Sync: atomics and locks are Sync
     /// but their reads are not mathematical values. Cache failures as well as
@@ -701,67 +878,7 @@ impl TypeChecker {
         ty: &Type,
         cache: &mut HashMap<Type, bool>,
     ) -> bool {
-        self.verification_immutable_type_at(ty, cache, 0)
-    }
-
-    fn verification_immutable_type_at(
-        &self,
-        ty: &Type,
-        cache: &mut HashMap<Type, bool>,
-        depth: usize,
-    ) -> bool {
-        if depth > 128 {
-            return false;
-        }
-        if let Some(&known) = cache.get(ty) {
-            return known;
-        }
-        cache.insert(ty.clone(), false);
-        use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
-        let result = match ty {
-            Type::I8
-            | Type::I16
-            | Type::I32
-            | Type::U16
-            | Type::U32
-            | Type::U64
-            | Type::Char
-            | Type::U8
-            | Type::I64
-            | Type::Bool
-            | Type::String => true,
-            Type::Generic(name, args) if Builtin::from_name(name) == Some(Builtin::FrozenArray) => {
-                args.len() == 1 && self.verification_immutable_type_at(&args[0], cache, depth + 1)
-            }
-            Type::Named(name) | Type::Generic(name, _) if Builtin::from_name(name).is_none() => {
-                if let Some(en) = self.symbols.lookup_enum(name) {
-                    let args = match ty {
-                        Type::Generic(_, args) => args.as_slice(),
-                        _ => &[],
-                    };
-                    en.type_params.len() == args.len()
-                        && en.instantiate(args).variants.iter().all(|variant| {
-                            variant.payload_types.iter().all(|payload| {
-                                self.verification_immutable_type_at(payload, cache, depth + 1)
-                            })
-                        })
-                } else if let Some(class) = self.symbols.lookup_class(name) {
-                    matches!(ty, Type::Named(_))
-                        && !class.is_open
-                        && class.base_class.is_none()
-                        && class.instance_field_order.iter().all(|(field, _)| {
-                            let field = &class.fields[field];
-                            !field.reassigned
-                                && self.verification_immutable_type_at(&field.ty, cache, depth + 1)
-                        })
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        cache.insert(ty.clone(), result);
-        result
+        immutable_type(&self.symbols, ty, cache)
     }
 
     fn purity_body(

@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone)]
 pub(super) struct Summary {
-    complete: bool,
-    finite: bool,
-    scalar_result: bool,
-    reasons: BTreeMap<&'static str, Reason>,
+    pub(super) complete: bool,
+    pub(super) finite: bool,
+    pub(super) scalar_result: bool,
+    pub(super) reasons: BTreeMap<&'static str, Reason>,
 }
 fn merge_reason(reasons: &mut BTreeMap<&'static str, Reason>, reason: Reason) {
     match reasons.entry(reason.code) {
@@ -16,15 +16,70 @@ fn merge_reason(reasons: &mut BTreeMap<&'static str, Reason>, reason: Reason) {
         }
         std::collections::btree_map::Entry::Occupied(mut entry) => {
             let old = entry.get_mut();
-            old.evidence_truncated |= reason.evidence_truncated
+            let truncated = old.evidence_truncated
+                || reason.evidence_truncated
                 || old.location != reason.location
                 || old.origin != reason.origin;
+            // An incomplete enclosing summary must not hide a concrete local
+            // or transitive cause. Certainty and source-origin upgrades are bounded per category.
+            if (old.certainty == Certainty::Unknown && reason.certainty != Certainty::Unknown)
+                || (old.certainty == reason.certainty
+                    && old.location == reason.location
+                    && old.origin.is_none()
+                    && reason.origin.is_some())
+            {
+                *old = reason;
+            }
+            old.evidence_truncated = truncated;
         }
     }
 }
 pub(super) fn summaries(
     bodies: &HashMap<String, Body>,
+    work: Work,
+) -> (HashMap<String, Summary>, Work) {
+    summaries_with_facts(bodies, work, None)
+}
+
+pub(super) fn summaries_checked(
+    bodies: &HashMap<String, Body>,
+    work: Work,
+    facts: &HashMap<String, super::checked::Checked>,
+) -> (HashMap<String, Summary>, Work) {
+    summaries_with_facts(bodies, work, Some(facts))
+}
+
+/// Apply compiler proofs before callers consume a summary, and after each
+/// propagation step. Otherwise raw branch/dispatch placeholders survive in
+/// callers even though the checked callee discharges them.
+fn apply_checked(summary: &mut Summary, body: &Body, fact: Option<&super::checked::Checked>) {
+    let Some(fact) = fact.filter(|fact| fact.pure) else {
+        return;
+    };
+    summary.complete = !body.exhausted;
+    summary.finite = fact.finite;
+    summary.scalar_result = fact.immutable_result;
+    let previous = std::mem::take(&mut summary.reasons);
+    for (needed, code) in [
+        (!fact.no_panic, "effect.panic"),
+        (!fact.finite, "progress.unknown"),
+        (body.exhausted, "analysis.budget"),
+    ] {
+        if needed {
+            summary.reasons.insert(
+                code,
+                previous.get(code).cloned().unwrap_or_else(|| {
+                    Reason::new(code, Certainty::Unknown, body.location.clone())
+                }),
+            );
+        }
+    }
+}
+
+fn summaries_with_facts(
+    bodies: &HashMap<String, Body>,
     mut work: Work,
+    facts: Option<&HashMap<String, super::checked::Checked>>,
 ) -> (HashMap<String, Summary>, Work) {
     let mut summaries = HashMap::new();
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -60,6 +115,7 @@ pub(super) fn summaries(
             work.summary_edges += 1;
         }
         remaining.insert(name, targets.len());
+        apply_checked(&mut summary, body, facts.and_then(|facts| facts.get(name)));
         summaries.insert(name.to_owned(), summary);
     }
     // First isolate unresolved/recursive progress using a linear DAG peel.
@@ -82,7 +138,11 @@ pub(super) fn summaries(
         }
     }
     for &name in &names {
-        if !completed.contains(name) {
+        if !completed.contains(name)
+            && !facts
+                .and_then(|facts| facts.get(name))
+                .is_some_and(|fact| fact.pure && fact.finite)
+        {
             let summary = summaries.get_mut(name).expect("summary");
             summary.finite = false;
             summary.reasons.insert(
@@ -104,7 +164,7 @@ pub(super) fn summaries(
         }
     }
     // Bounded monotone fixed point: each body can lose completeness/finite at
-    // most once and gain at most one witness per finite reason category.
+    // most once and gain/upgrade at most one witness per finite reason category.
     // Recursive pure scalar reads can stay independent while progress is unknown.
     let mut queued: HashSet<_> = names.iter().copied().collect();
     let mut queue: VecDeque<_> = names.into_iter().collect();
@@ -121,6 +181,16 @@ pub(super) fn summaries(
                     .reasons
                     .values()
                     .filter(|r| r.evidence_truncated)
+                    .count(),
+                value
+                    .reasons
+                    .values()
+                    .filter(|r| r.certainty != Certainty::Unknown)
+                    .count(),
+                value
+                    .reasons
+                    .values()
+                    .filter(|r| r.origin.is_some())
                     .count(),
             ),
         );
@@ -150,6 +220,11 @@ pub(super) fn summaries(
                 }
             }
         }
+        apply_checked(
+            &mut value,
+            &bodies[name],
+            facts.and_then(|facts| facts.get(name)),
+        );
         let changed = before
             != (
                 value.complete,
@@ -161,6 +236,16 @@ pub(super) fn summaries(
                         .reasons
                         .values()
                         .filter(|r| r.evidence_truncated)
+                        .count(),
+                    value
+                        .reasons
+                        .values()
+                        .filter(|r| r.certainty != Certainty::Unknown)
+                        .count(),
+                    value
+                        .reasons
+                        .values()
+                        .filter(|r| r.origin.is_some())
                         .count(),
                 ),
             );
@@ -183,7 +268,7 @@ fn transitive(cause: &Reason, site: &crate::ai::Location) -> Reason {
         ..cause.clone()
     }
 }
-fn resolved(
+pub(super) fn resolved(
     raw: &RawOperation,
     summaries: &HashMap<String, Summary>,
     work: &mut Work,

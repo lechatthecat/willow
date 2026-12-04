@@ -1,0 +1,693 @@
+//! Query-only projections of already checked purity, data and proof facts.
+//! No annotation is inferred from spelling and no solver is started here.
+use crate::{
+    Frontend,
+    ai::Snapshot,
+    module::UnitId,
+    parser::{
+        ast::*,
+        iter::{AstEvent, AstWalk},
+    },
+    semantic::{
+        ids::{FunctionId, TypeId},
+        type_checker::purity,
+    },
+};
+use anyhow::{Context, Result};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+use willow_abi::RuntimeEffects as Effects;
+
+/// Query values include the compiler's shareable callable kind. This proves
+/// ownership of the value, never purity or progress of invoking it; invocation
+/// still requires complete resolved targets and their independent summaries.
+pub(super) fn immutable_value(ty: &Type, types: &HashMap<Type, bool>) -> bool {
+    super::capture::scalar(ty) || matches!(ty, Type::Fn(..)) || types.get(ty) == Some(&true)
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Checked {
+    pub pure: bool,
+    pub shareable_callable: bool,
+    dispatch: bool,
+    /// Unconditional absence of panic, never a proof conditional on requires.
+    pub no_panic: bool,
+    pub immutable_result: bool,
+    /// All callees terminate, or an unconditional checked verification proves it.
+    pub finite: bool,
+    pub local_finite: bool,
+    local_no_panic: bool,
+    pub verified_total: bool,
+    /// Shared per checked module, including false entries. Scalar F64/Void are
+    /// handled by the query's scalar predicate, outside the proof-data subset.
+    pub immutable_types: Arc<HashMap<Type, bool>>,
+    pub lambda_captures: Arc<
+        crate::id_collections::IdMap<ExprId, Vec<crate::semantic::type_checker::LambdaCapture>>,
+    >,
+}
+
+/// Compiler-owned unions contain no executable body of their own.
+pub(super) fn target_union(kind: crate::qualified_name::SyntheticKind) -> bool {
+    matches!(
+        kind,
+        crate::qualified_name::SyntheticKind::Dispatch
+            | crate::qualified_name::SyntheticKind::Indirect { .. }
+    )
+}
+
+/// Enumerate nested callables using the compiler's contextual body identities.
+/// Each AST subtree is walked once; children become independent queue entries.
+pub(super) fn lambda_bodies<'a>(
+    program: &'a Program,
+    index: &crate::compiler_db::ids::BodyIndex,
+) -> Vec<(BodyId, BodyId, &'a LambdaExpr)> {
+    let mut pending: Vec<_> = crate::ai::capture_body_roots(program, Some(index))
+        .into_iter()
+        .map(|(_, _, id, event)| (id, event))
+        .collect();
+    let mut found = Vec::new();
+    while let Some((parent, event)) = pending.pop() {
+        let mut walk = AstWalk::new(event);
+        while let Some(event) = walk.next() {
+            if let AstEvent::Lambda(lambda) = event {
+                if let Some(child) = index.lambda_in(parent, lambda.id) {
+                    found.push((parent, child, lambda));
+                    pending.push((
+                        child,
+                        match &lambda.body {
+                            LambdaBody::Block(body) => AstEvent::Block(body),
+                            LambdaBody::Expr(expr) => AstEvent::Expr(expr),
+                        },
+                    ));
+                }
+                walk.skip_children();
+            }
+        }
+    }
+    found
+}
+
+fn loop_free(body: AstEvent<'_>) -> bool {
+    let mut walk = AstWalk::new(body);
+    while let Some(event) = walk.next() {
+        match event {
+            AstEvent::Expr(Expr::Lambda(_)) => walk.skip_children(),
+            AstEvent::Stmt(Stmt::While(_) | Stmt::For(_)) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn visit_return_types(program: &Program, mut visit: impl FnMut(&Type)) {
+    for item in &program.items {
+        match item {
+            Item::Function(f) => visit(&f.return_type),
+            Item::Class(c) => {
+                for m in &c.methods {
+                    visit(&m.return_type);
+                }
+            }
+            Item::Interface(i) => {
+                for m in &i.methods {
+                    visit(&m.return_type);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Named callable bodies use normalized signatures; only free functions with
+/// no precondition can seed an unconditional verification proof here.
+fn visit_named_bodies(
+    program: &Program,
+    mut visit: impl FnMut(FunctionId, &Block, &Type, Option<crate::diagnostics::Span>),
+) {
+    for item in &program.items {
+        match item {
+            Item::Function(f) => visit(
+                FunctionId::free(&f.name),
+                &f.body,
+                &f.return_type,
+                f.requires.is_empty().then_some(f.span),
+            ),
+            Item::Class(c) => {
+                for method in &c.methods {
+                    visit(
+                        FunctionId::method(TypeId::local(&c.name), &method.name),
+                        &method.body,
+                        &method.return_type,
+                        None,
+                    );
+                }
+            }
+            Item::Interface(i) => {
+                for method in &i.methods {
+                    if let Some(body) = &method.default_body {
+                        visit(
+                            crate::semantic::type_checker::interface_default_effect_id(
+                                &i.name,
+                                &method.name,
+                            ),
+                            body,
+                            &method.return_type,
+                            None,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn capture(
+    frontend: &Frontend,
+    snapshot: &Snapshot,
+) -> Result<HashMap<String, Checked>> {
+    let _symbols = frontend.db.enter_symbols();
+    let artifacts = frontend
+        .module_graph
+        .artifacts
+        .as_ref()
+        .context("checked query artifacts unavailable")?;
+    let bodies: HashMap<_, _> = snapshot
+        .functions
+        .iter()
+        .filter_map(|f| Some((f.body_id?, f)))
+        .collect();
+    let result_types: HashMap<_, _> = snapshot
+        .semantic
+        .symbols
+        .iter()
+        .filter_map(|symbol| {
+            if !matches!(
+                symbol.kind,
+                crate::ai::SymbolKind::Function | crate::ai::SymbolKind::Method
+            ) {
+                return None;
+            }
+            let Type::Fn(_, result) = symbol.ty.as_ref()? else {
+                return None;
+            };
+            Some((symbol.id.as_str(), result.as_ref()))
+        })
+        .collect();
+    let purity = frontend.db.effects.purity_facts.borrow();
+    let proofs = frontend.db.effects.proofs.borrow();
+    let proven: HashSet<_> = proofs
+        .reports
+        .iter()
+        .filter(|r| r.status == crate::semantic::verification::Status::Proven)
+        .map(|r| (r.location.file_id, r.location.start, r.location.end))
+        .collect();
+    let mut types_by_path: HashMap<&str, HashSet<Type>> = HashMap::new();
+    let expression_types: HashMap<_, _> = snapshot
+        .semantic
+        .expressions
+        .iter()
+        .filter_map(|e| {
+            Some((
+                (e.function.as_str(), e.location.start, e.location.end),
+                e.ty.as_ref()?,
+            ))
+        })
+        .collect();
+    for expression in &snapshot.semantic.expressions {
+        if let Some(ty) = &expression.ty {
+            types_by_path
+                .entry(&expression.location.path)
+                .or_default()
+                .insert(ty.clone());
+        }
+    }
+    let mut checked = HashMap::new();
+    let mut finite_intrinsics = HashSet::new();
+    for (unit, summary, path) in std::iter::once((
+        UnitId::ENTRY,
+        &frontend.program,
+        frontend
+            .module_graph
+            .entry_path
+            .as_deref()
+            .context("checked query entry unavailable")?,
+    ))
+    .chain(
+        frontend
+            .module_graph
+            .files
+            .iter()
+            .map(|m| (m.id, &m.program, m.path.as_path())),
+    ) {
+        let program = artifacts.hydrate(summary, unit.file_id())?;
+        let declarations = frontend.db.checked_unit(unit, artifacts)?;
+        let lambdas = lambda_bodies(&program, &artifacts.bodies);
+        let captures = Arc::new(declarations.lambda_captures.clone());
+        let mut immutable = HashMap::new();
+        let path = crate::ai::source_path(path)?;
+        if let Some(types) = types_by_path.get(path.to_string_lossy().as_ref()) {
+            for ty in types {
+                purity::immutable_type(&declarations.symbols, ty, &mut immutable);
+            }
+        }
+        for intrinsic in [
+            crate::semantic::intrinsics::Intrinsic::StringLen,
+            crate::semantic::intrinsics::Intrinsic::FrozenArrayLen,
+        ] {
+            finite_intrinsics.insert(crate::ai::node_id(
+                path.to_string_lossy().as_ref(),
+                &intrinsic.function_id().to_string(),
+            ));
+        }
+        visit_return_types(&program, |ty| {
+            purity::immutable_type(&declarations.symbols, ty, &mut immutable);
+        });
+        let immutable = Arc::new(immutable);
+        let mut add = |id: FunctionId,
+                       body_id: BodyId,
+                       body: AstEvent<'_>,
+                       result: &Type,
+                       verified_total: bool,
+                       shareable_callable: bool| {
+            let Some(function) = bodies.get(&body_id) else {
+                return;
+            };
+            // Use the checked, normalized signature, including callable-kind
+            // refinement. Written fn annotations alone can be task-local.
+            let result = result_types
+                .get(function.id.as_str())
+                .copied()
+                .unwrap_or(result);
+            let pure = purity
+                .get(&unit)
+                .and_then(|p| p.get(&id))
+                .is_some_and(|p| *p == Default::default());
+            let no_panic = function.runtime_effects
+                & Effects::MAY_PANIC.union(Effects::MAY_CHECKED_PANIC).bits()
+                == 0
+                || verified_total;
+            let local_no_panic = pure
+                && !function.unknown
+                && frontend
+                    .db
+                    .effects
+                    .effect_seed(unit, id)
+                    .is_some_and(|seed| {
+                        !seed.intersects(Effects::MAY_PANIC.union(Effects::MAY_CHECKED_PANIC))
+                    });
+            let no_wait = function.runtime_effects
+                & Effects::MAY_BLOCK.union(Effects::MAY_SUSPEND).bits()
+                == 0;
+            checked.insert(
+                function.id.clone(),
+                Checked {
+                    pure,
+                    shareable_callable,
+                    dispatch: false,
+                    no_panic,
+                    immutable_result: immutable_value(result, &immutable),
+                    finite: verified_total && pure,
+                    local_finite: pure && no_wait && loop_free(body) && !function.unknown,
+                    local_no_panic,
+                    verified_total,
+                    immutable_types: Arc::clone(&immutable),
+                    lambda_captures: Arc::clone(&captures),
+                },
+            );
+        };
+        visit_named_bodies(&program, |id, body, result, verification_span| {
+            let verified_total = verification_span
+                .is_some_and(|span| proven.contains(&(span.file_id, span.start, span.end)));
+            add(
+                id,
+                body.id,
+                AstEvent::Block(body),
+                result,
+                verified_total,
+                true,
+            );
+        });
+        for (parent, child, lambda) in lambdas {
+            let Some(parent) = bodies.get(&parent) else {
+                continue;
+            };
+            let Some(callable @ (Type::Fn(_, result) | Type::Closure(_, result))) =
+                expression_types
+                    .get(&(parent.id.as_str(), lambda.span.start, lambda.span.end))
+                    .copied()
+            else {
+                continue;
+            };
+            let event = match &lambda.body {
+                LambdaBody::Block(body) => AstEvent::Block(body),
+                LambdaBody::Expr(expr) => AstEvent::Expr(expr),
+            };
+            add(
+                FunctionId::lambda(child),
+                child,
+                event,
+                result,
+                false,
+                matches!(callable, Type::Fn(..)),
+            );
+        }
+    }
+    let _visits = finish_facts(snapshot, &mut checked, &finite_intrinsics);
+    #[cfg(test)]
+    {
+        let edges: usize = snapshot.functions.iter().map(|f| f.callees.len()).sum();
+        assert!(_visits <= 5 * snapshot.functions.len() + 10 * edges);
+        eprintln!(
+            "checked functions={} edges={edges} graph_visits={_visits}",
+            snapshot.functions.len()
+        );
+    }
+    Ok(checked)
+}
+
+#[derive(Clone, Copy)]
+enum Property {
+    ShareableCallable,
+    Pure,
+    ImmutableResult,
+    Finite,
+    NoPanic,
+}
+impl Property {
+    fn known(self, fact: &Checked) -> bool {
+        match self {
+            Self::ShareableCallable => fact.shareable_callable,
+            Self::Pure => fact.pure,
+            Self::ImmutableResult => fact.immutable_result,
+            Self::Finite => fact.verified_total && fact.pure,
+            Self::NoPanic => fact.no_panic,
+        }
+    }
+    fn local(self, fact: &Checked) -> bool {
+        match self {
+            Self::ShareableCallable | Self::Pure | Self::ImmutableResult => fact.dispatch,
+            Self::Finite => fact.local_finite,
+            Self::NoPanic => fact.local_no_panic,
+        }
+    }
+    fn prove(self, fact: &mut Checked) {
+        match self {
+            Self::ShareableCallable => fact.shareable_callable = true,
+            Self::Pure => fact.pure = true,
+            Self::ImmutableResult => fact.immutable_result = true,
+            Self::Finite => fact.finite = true,
+            Self::NoPanic => fact.no_panic = true,
+        }
+    }
+}
+fn finish_facts(
+    snapshot: &Snapshot,
+    checked: &mut HashMap<String, Checked>,
+    typed_leaves: &HashSet<String>,
+) -> usize {
+    // A resolved dispatch union performs no work of its own. Prove each
+    // property only when every compiler-resolved target proves it; never infer
+    // purity from a zero effect mask or treat an empty/unknown bucket as safe.
+    let empty_types = Arc::new(HashMap::new());
+    for function in &snapshot.functions {
+        if target_union(function.synthetic_kind)
+            && !function.unknown
+            && !function.callees.is_empty()
+            && !checked.contains_key(&function.id)
+        {
+            checked.insert(
+                function.id.clone(),
+                Checked {
+                    pure: false,
+                    shareable_callable: false,
+                    dispatch: true,
+                    no_panic: false,
+                    immutable_result: false,
+                    finite: false,
+                    local_finite: true,
+                    local_no_panic: true,
+                    verified_total: false,
+                    immutable_types: Arc::clone(&empty_types),
+                    lambda_captures: Default::default(),
+                },
+            );
+        }
+    }
+    // Existing local effect seeds contain arithmetic, bounds and contract
+    // guards. Only the resolved immutable-length intrinsics are narrowed:
+    // their ABI panic path accepts null/malformed raw storage, outside the
+    // compiler's valid typed-data model. The ABI and ordinary checker retain
+    // those guards. No representative witness is used to erase other causes.
+    // Five monotone DAG peels visit each node/edge a constant number of times.
+    let mut visits = 0;
+    for property in [
+        Property::ShareableCallable,
+        Property::Pure,
+        Property::ImmutableResult,
+        Property::Finite,
+        Property::NoPanic,
+    ] {
+        let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut remaining = HashMap::new();
+        let mut queue = VecDeque::new();
+        for function in &snapshot.functions {
+            visits += 1;
+            let Some(fact) = checked.get(&function.id) else {
+                continue;
+            };
+            let targets: Vec<_> = function
+                .callees
+                .iter()
+                .filter(|id| {
+                    visits += 1;
+                    !typed_leaves.contains(*id)
+                })
+                .collect();
+            if property.known(fact) || (property.local(fact) && targets.is_empty()) {
+                queue.push_back(function.id.as_str());
+            }
+            remaining.insert(function.id.as_str(), targets.len());
+            if property.local(fact) {
+                for target in targets {
+                    reverse
+                        .entry(target.as_str())
+                        .or_default()
+                        .push(function.id.as_str());
+                }
+            }
+        }
+        let mut completed = HashSet::new();
+        while let Some(id) = queue.pop_front() {
+            if !completed.insert(id) {
+                continue;
+            }
+            property.prove(checked.get_mut(id).expect("indexed checked body"));
+            for caller in reverse.get(id).into_iter().flatten() {
+                visits += 1;
+                let count = remaining.get_mut(caller).expect("indexed caller");
+                *count -= 1;
+                if *count == 0 {
+                    queue.push_back(caller);
+                }
+            }
+        }
+    }
+    visits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(source: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "willow-checked-parallel-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("main.wi"), source).unwrap();
+            Self(path)
+        }
+        fn facts(&self) -> HashMap<String, Checked> {
+            let path = fs::canonicalize(self.0.join("main.wi")).unwrap();
+            let source = fs::read_to_string(&path).unwrap();
+            let map = crate::diagnostics::SourceMap::new(path.to_str().unwrap(), &source);
+            let mut inputs = crate::compiler_db::inputs::CompilerInputs::native(
+                crate::CompilerOptions::debug(),
+                self.0.clone(),
+            );
+            inputs.capture_analysis = true;
+            let frontend = crate::run_frontend_with_inputs(
+                &source,
+                &self.0,
+                &map,
+                inputs,
+                &mut crate::diagnostics::HumanEmitter,
+            )
+            .unwrap();
+            let snapshot = crate::ai::snapshot(&frontend, &path, &source, None).unwrap();
+            let mut captured = capture(&frontend, &snapshot).unwrap();
+            snapshot
+                .functions
+                .iter()
+                .filter_map(|f| Some((f.name.clone(), captured.remove(&f.id)?)))
+                .collect()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn checked_parallel_callable_capture_tables() {
+        let facts = Fixture::new("fn run(f:fn(i64)->i64,x:i64)->i64{return f(x);} fn subject(mask:i64){let a=run(|x:i64| x & mask,1);let b=run(|x:i64| x,2);} fn main(){}").facts();
+        assert_eq!(facts["subject"].lambda_captures.len(), 2);
+        assert!(Arc::ptr_eq(
+            &facts["subject"].lambda_captures,
+            &facts["run"].lambda_captures
+        ));
+        let lambdas: Vec<_> = facts
+            .iter()
+            .filter(|(name, _)| name.starts_with("<lambda "))
+            .collect();
+        assert_eq!(lambdas.len(), 2);
+        assert!(lambdas.iter().all(|(_, fact)| fact.shareable_callable));
+        let local = Fixture::new("fn subject(){let mut value=0;let f=|x:i64|->i64{value=x;return x;};let a=f(1);} fn main(){}").facts();
+        let lambdas: Vec<_> = local
+            .iter()
+            .filter(|(name, _)| name.starts_with("<lambda "))
+            .collect();
+        assert_eq!(lambdas.len(), 1);
+        assert!(lambdas.iter().all(|(_, fact)| !fact.shareable_callable));
+    }
+
+    #[test]
+    fn checked_parallel_reuses_inferred_purity_and_finite_branches() {
+        let facts = Fixture::new("class Record {pub value:i64;} fn read(r:Record)->i64 {return r.value;} fn choose(x:i64)->i64 {if x>0 {return x;} return 0;} fn outer(x:i64)->i64 {return choose(x);} fn recursive(x:i64)->i64 {return recursive(x);} fn indirect(f:fn()->i64)->i64{return f();} fn output(){println(1);} fn main(){}").facts();
+        for name in ["read", "choose", "outer"] {
+            assert!(facts[name].pure, "{name}: {:?}", facts[name]);
+            assert!(facts[name].no_panic, "{name}: {:?}", facts[name]);
+            assert!(facts[name].finite, "{name}: {:?}", facts[name]);
+        }
+        assert_eq!(
+            facts["read"]
+                .immutable_types
+                .get(&Type::Named("Record".into())),
+            Some(&true)
+        );
+        assert!(facts["recursive"].pure);
+        assert!(!facts["recursive"].finite);
+        assert!(!facts["indirect"].pure);
+        assert!(!facts["output"].pure);
+    }
+
+    #[test]
+    fn checked_parallel_rejects_shared_mutation_and_conditional_proofs() {
+        let facts = Fixture::new("class Record {pub value:i64;} fn change(r:Record){r.value=1;} fn read(r:Record)->i64{return r.value;} @pure @verified fn bounded(n:i64)->i64 requires n>=0 ensures result==0 {let mut x=n;while x>0 invariant x>=0 variant x {x=x-1;}return x;} @pure @verified fn total()->i64 ensures result==0 {let mut x=3;while x>0 invariant x>=0 variant x {x=x-1;}return x;} fn main(){}").facts();
+        assert!(!facts["read"].pure);
+        assert_eq!(
+            facts["read"]
+                .immutable_types
+                .get(&Type::Named("Record".into())),
+            Some(&false)
+        );
+        assert!(!facts["bounded"].verified_total);
+        assert!(!facts["bounded"].no_panic);
+        assert!(!facts["bounded"].finite);
+        assert!(facts["total"].pure);
+        assert!(facts["total"].verified_total);
+        assert!(facts["total"].no_panic);
+        assert!(facts["total"].finite);
+    }
+
+    #[test]
+    fn checked_parallel_finite_dag_scaling() {
+        for size in [8, 32, 128] {
+            let mut source = String::from("fn leaf(x:i64)->i64{return x;} fn main(){}");
+            for index in 0..size {
+                let callee = if index == 0 {
+                    "leaf".into()
+                } else {
+                    format!("chain{}", index - 1)
+                };
+                source.push_str(&format!(
+                    "fn chain{index}(x:i64)->i64{{if x>0{{return {callee}(x);}}return 0;}}"
+                ));
+            }
+            let facts = Fixture::new(&source).facts();
+            assert_eq!(facts.len(), size + 2);
+            assert!(facts.values().all(|f| f.pure && f.finite && f.no_panic));
+        }
+    }
+
+    #[test]
+    fn checked_parallel_shares_immutable_type_results() {
+        let facts = Fixture::new("class A {pub x:i64;} class B {pub a:A;} fn first(b:B)->i64{return b.a.x;} fn second(b:B)->i64{return b.a.x;} fn frozen(a:FrozenArray<i64>)->i64{return a.len();} fn forward(a:FrozenArray<i64>)->i64{return frozen(a);} fn overflow(a:FrozenArray<i64>,x:i64)->i64{return a.len()+x;} fn contract(a:FrozenArray<i64>)->i64 requires a.len()>0 {return a.len();} fn main(){}").facts();
+        assert!(Arc::ptr_eq(
+            &facts["first"].immutable_types,
+            &facts["second"].immutable_types
+        ));
+        assert_eq!(
+            facts["first"].immutable_types.get(&Type::Named("B".into())),
+            Some(&true)
+        );
+        assert_eq!(
+            facts["first"]
+                .immutable_types
+                .get(&Type::Generic("FrozenArray".into(), vec![Type::I64])),
+            Some(&true)
+        );
+        assert!(facts["frozen"].pure);
+        assert!(facts["frozen"].no_panic);
+        assert!(facts["frozen"].finite);
+        assert!(facts["forward"].no_panic);
+        assert!(facts["forward"].finite);
+        assert!(!facts["overflow"].no_panic);
+        assert!(!facts["contract"].no_panic);
+    }
+    #[test]
+    fn checked_parallel_instance_dispatch_chain_scaling() {
+        for size in [8, 32, 128] {
+            let mut source =
+                String::from("class Value {pub x:i64; pub fn leaf(self)->i64{return self.x;}");
+            for index in 0..size {
+                let callee = if index == 0 {
+                    "leaf".into()
+                } else {
+                    format!("step{}", index - 1)
+                };
+                source.push_str(&format!(
+                    "pub fn step{index}(self)->i64{{return self.{callee}();}}"
+                ));
+            }
+            source.push_str(&format!(
+                "}} fn read(v:Value)->i64{{return v.step{}();}} fn main(){{}}",
+                size - 1
+            ));
+            let facts = Fixture::new(&source).facts();
+            assert!(facts["read"].pure && facts["read"].finite && facts["read"].no_panic);
+            assert_eq!(
+                facts.values().filter(|fact| fact.dispatch).count(),
+                size + 1
+            );
+            assert!(
+                facts
+                    .values()
+                    .all(|fact| fact.pure && fact.finite && fact.no_panic && fact.immutable_result)
+            );
+            eprintln!(
+                "instance chain={size} dispatch_unions={} all_finite=true",
+                size + 1
+            );
+        }
+    }
+}

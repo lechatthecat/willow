@@ -118,6 +118,17 @@ impl<'a> CompilerSession<'a> {
         })
     }
 
+    /// Query-only proof capture with the complete structured-edit input policy.
+    pub fn suggest_parallel_with_emitter(
+        self,
+        emitter: &mut dyn diagnostics::DiagnosticEmitter,
+    ) -> Result<(ai::Snapshot, ai::parallel::Inputs)> {
+        self.analysis_with_consumer(emitter, AnalysisMode::Edit, |frontend, snapshot| {
+            let inputs = ai::parallel::Inputs::capture_suggestions(frontend, &snapshot)?;
+            Ok((snapshot, inputs))
+        })
+    }
+
     fn analysis_with_policy(
         self,
         emitter: &mut dyn diagnostics::DiagnosticEmitter,

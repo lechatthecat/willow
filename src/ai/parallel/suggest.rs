@@ -1,0 +1,503 @@
+//! Adjacent-call suggestions reuse checked parallel summaries and edit transactions.
+use super::*;
+use crate::ai::{Location, edit};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Clone)]
+pub(super) struct CallSite {
+    pub expression: Location,
+    pub call: Location,
+    pub spawn: Option<Location>,
+    pub immediate: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Eligibility {
+    Eligible,
+    Blocked,
+    Unknown,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Obligation {
+    pub kind: &'static str,
+    pub status: &'static str,
+    pub reason_code: &'static str,
+    pub witness: Location,
+    pub origin: Option<Location>,
+    pub detail: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Candidate {
+    pub id: String,
+    pub function: String,
+    pub selector: String,
+    pub kind: &'static str,
+    pub eligibility: Eligibility,
+    pub profitability: &'static str,
+    pub spans: Vec<Location>,
+    pub obligations: Vec<Obligation>,
+    pub edit_available: bool,
+    #[serde(skip)]
+    sites: Vec<CallSite>,
+}
+
+#[derive(Serialize)]
+pub struct Suggestions {
+    pub schema: &'static str,
+    pub compiler: String,
+    pub configuration: String,
+    pub revision: String,
+    pub coverage: &'static str,
+    pub total: usize,
+    pub eligible: usize,
+    pub shown: usize,
+    pub truncated: bool,
+    pub assumptions: Vec<&'static str>,
+    pub candidates: Vec<Candidate>,
+    pub work: Work,
+}
+
+fn code(reason: &Reason) -> &'static str {
+    match reason.code {
+        "data.raw" | "data.war" | "data.waw" => "DATA_DEPENDENCY",
+        "effect.panic" => "PANIC_ORDER",
+        "effect.io" => "IO_ORDER",
+        "progress.unknown" => "MAY_NOT_TERMINATE",
+        "analysis.budget" => "ANALYSIS_LIMIT",
+        "memory.alias-unknown" => "ALIAS_UNKNOWN",
+        "ownership.loan" => "LOAN_CONFLICT",
+        "ownership.capture" => "TASK_ESCAPE",
+        "rewrite.contract" => "CONTRACT_CHANGE",
+        "sync.lock" | "rewrite.lock" => "LOCK_CONTEXT",
+        "cleanup.defer" | "cleanup.resource" | "cleanup.unwind" | "rewrite.cleanup" => {
+            "LIFETIME_CHANGE"
+        }
+        "native.boundary" => "NATIVE_UNKNOWN",
+        "sync.wait" | "task.join" | "sync.channel" | "sync.atomic" | "task.select"
+        | "task.lifetime" => "WAIT_PROTOCOL",
+        "control.branch" | "control.loop" | "control.exit" => "CONTROL_FLOW",
+        _ => "UNSUPPORTED_PATTERN",
+    }
+}
+
+/// Each adjacent statement pair is considered once. No pair/subset enumeration.
+pub fn query(
+    snapshot: &Snapshot,
+    inputs: &mut Inputs,
+    selected: Option<&HashSet<String>>,
+) -> Result<Suggestions> {
+    ensure!(
+        inputs.revision == snapshot.revision,
+        "stale suggestion inputs"
+    );
+    let mut candidates = Vec::new();
+    let mut complete = true;
+    let mut work = inputs.work.clone();
+    let names: HashMap<_, _> = snapshot
+        .semantic
+        .symbols
+        .iter()
+        .map(|s| (s.id.as_str(), s.name.as_str()))
+        .collect();
+    let mut functions: Vec<_> = inputs
+        .bodies
+        .iter()
+        .filter(|(id, b)| b.selectable && selected.is_none_or(|s| s.contains(*id)))
+        .collect();
+    functions.sort_by_key(|(_, b)| (&b.location.path, b.location.start));
+    for (function, body) in functions {
+        complete &= !body.exhausted;
+        let operations: Vec<_> = body
+            .operations
+            .iter()
+            .map(|raw| graph::resolved(raw, &inputs.summaries, &mut work).0)
+            .collect();
+        let mut cleanup = None;
+        for (index, pair) in body.operations.windows(2).enumerate() {
+            if pair[0]
+                .value
+                .reasons
+                .iter()
+                .any(|r| r.code == "cleanup.defer")
+            {
+                cleanup = Some(pair[0].value.location.clone());
+            }
+            let (Some(left), Some(right)) = (&pair[0].rewrite, &pair[1].rewrite) else {
+                continue;
+            };
+            let ops = [&operations[index], &operations[index + 1]];
+            let mut reasons = Vec::new();
+            for op in ops {
+                reasons.extend(op.reasons.iter().cloned());
+            }
+            if let Some(restrictions) = inputs.restrictions.get(function) {
+                reasons.extend(restrictions.iter().cloned());
+            }
+            if let Some(at) = &cleanup {
+                reasons.push(Reason::new("cleanup.defer", Certainty::Policy, at.clone()));
+            }
+            if body.exhausted {
+                reasons.push(Reason::new(
+                    "analysis.budget",
+                    Certainty::Unknown,
+                    body.location.clone(),
+                ));
+            }
+            for (i, site) in [left, right].iter().enumerate() {
+                // A bare spawn returns a task, rather than the original call's value.
+                if site.spawn.is_some() && !site.immediate {
+                    reasons.push(Reason::new(
+                        "task.lifetime",
+                        Certainty::Policy,
+                        ops[i].location.clone(),
+                    ));
+                }
+                if !ops[i].footprint.complete && ops[i].reasons.is_empty() {
+                    reasons.push(Reason::new(
+                        "memory.alias-unknown",
+                        Certainty::Unknown,
+                        ops[i].location.clone(),
+                    ));
+                }
+            }
+            work.access_visits += ops
+                .iter()
+                .map(|op| op.footprint.reads.len() + op.footprint.writes.len())
+                .sum::<usize>();
+            let writes: HashMap<_, _> = ops[0]
+                .footprint
+                .writes
+                .iter()
+                .map(|a| (a.memory.as_str(), &a.location))
+                .collect();
+            let reads: HashMap<_, _> = ops[0]
+                .footprint
+                .reads
+                .iter()
+                .map(|a| (a.memory.as_str(), &a.location))
+                .collect();
+            for (access, origin) in ops[1]
+                .footprint
+                .reads
+                .iter()
+                .map(|a| (a, writes.get(a.memory.as_str())))
+                .chain(ops[1].footprint.writes.iter().map(|a| {
+                    (
+                        a,
+                        writes
+                            .get(a.memory.as_str())
+                            .or_else(|| reads.get(a.memory.as_str())),
+                    )
+                }))
+            {
+                if let Some(origin) = origin {
+                    let mut r = Reason::new("data.raw", Certainty::Known, access.location.clone());
+                    r.origin = Some((*origin).clone());
+                    reasons.push(r);
+                }
+            }
+            // Fixed reason categories keep evidence bounded; retain a concrete representative.
+            let mut obligations = BTreeMap::new();
+            for reason in reasons {
+                let reason_code = code(&reason);
+                let status = if reason.certainty == Certainty::Unknown {
+                    "UNKNOWN"
+                } else {
+                    "FAILED"
+                };
+                let item = Obligation {
+                    kind: "safety",
+                    status,
+                    reason_code,
+                    witness: reason.location,
+                    origin: reason.origin,
+                    detail: reason.detail.unwrap_or_else(|| reason.code.to_owned()),
+                };
+                let entry = obligations
+                    .entry(reason_code)
+                    .or_insert_with(|| item.clone());
+                if entry.status == "UNKNOWN" && status == "FAILED" {
+                    *entry = item;
+                }
+            }
+            let eligibility = if obligations.values().any(|o| o.status == "FAILED") {
+                Eligibility::Blocked
+            } else if !obligations.is_empty() {
+                Eligibility::Unknown
+            } else {
+                Eligibility::Eligible
+            };
+            let mut obligations: Vec<_> = obligations.into_values().collect();
+            if eligibility == Eligibility::Eligible {
+                for kind in [
+                    "independence",
+                    "purity",
+                    "panic_order",
+                    "progress",
+                    "lifetime",
+                    "contracts",
+                ] {
+                    obligations.push(Obligation { kind, status: "DISCHARGED", reason_code: "PROVEN", witness: ops[1].location.clone(), origin: Some(ops[0].location.clone()), detail: "Checked immutable inputs, finite effect-free callees, source-order joins and compatible caller context.".into() });
+                }
+            }
+            candidates.push(Candidate {
+                id: crate::ai::hash(format!(
+                    "{}:{function}:{}:{}",
+                    snapshot.revision, left.expression.start, right.expression.end
+                )),
+                function: function.clone(),
+                selector: names
+                    .get(function.as_str())
+                    .copied()
+                    .unwrap_or(function)
+                    .to_owned(),
+                kind: "overlap_adjacent_calls",
+                eligibility,
+                profitability: "UNKNOWN",
+                spans: ops.iter().map(|op| op.location.clone()).collect(),
+                obligations,
+                edit_available: eligibility == Eligibility::Eligible,
+                sites: vec![left.clone(), right.clone()],
+            });
+        }
+    }
+    let total = candidates.len();
+    Ok(Suggestions {
+        schema: "willow.suggest.parallel.v1",
+        compiler: snapshot.compiler.clone(),
+        configuration: snapshot.compatibility.clone(),
+        revision: snapshot.revision.clone(),
+        coverage: if complete { "complete" } else { "incomplete" },
+        total,
+        eligible: candidates.iter().filter(|c| c.edit_available).count(),
+        shown: total,
+        truncated: false,
+        assumptions: vec![
+            "wall_clock_and_scheduler_bookkeeping_excluded",
+            "runtime_exhaustion_and_external_faults_excluded",
+            "pure_finite_children_have_no_observable_detached_completion",
+            "compiler_body_proofs_only_no_trusted_native",
+        ],
+        candidates,
+        work,
+    })
+}
+
+impl Suggestions {
+    pub fn present(&mut self, all: bool, include_unknown: bool, explain: bool) {
+        self.candidates.retain(|c| {
+            c.edit_available || explain || include_unknown && c.eligibility == Eligibility::Unknown
+        });
+        if !all {
+            self.candidates.truncate(50);
+        }
+        self.shown = self.candidates.len();
+        self.truncated = self.shown < self.total;
+    }
+}
+
+/// Generate one body replacement per function from exact compiler-owned ranges.
+/// Every identifier and input hash is checked before creating a transaction.
+pub fn prepare_request(
+    snapshot: &Snapshot,
+    inputs: &mut Inputs,
+    candidate_ids: &[String],
+    revision: &str,
+) -> Result<edit::Request> {
+    ensure!(revision == snapshot.revision, "stale suggestion revision");
+    ensure!(!candidate_ids.is_empty(), "no candidates selected");
+    let wanted: HashSet<_> = candidate_ids.iter().collect();
+    ensure!(
+        wanted.len() == candidate_ids.len(),
+        "duplicate candidate selection"
+    );
+    let report = query(snapshot, inputs, None)?;
+    let selected: Vec<_> = report
+        .candidates
+        .into_iter()
+        .filter(|c| wanted.contains(&c.id))
+        .collect();
+    ensure!(selected.len() == wanted.len(), "unknown or stale candidate");
+    ensure!(
+        selected.iter().all(|c| c.edit_available),
+        "only ELIGIBLE candidates may be prepared"
+    );
+    let mut by_function: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
+    for candidate in selected {
+        by_function
+            .entry(candidate.function.clone())
+            .or_default()
+            .push(candidate);
+    }
+    let mut files = HashMap::new();
+    let mut operations = Vec::new();
+    for (function, candidates) in by_function {
+        let body = &inputs.bodies[&function].location;
+        if !files.contains_key(&body.path) {
+            let source = std::fs::read_to_string(&body.path)?;
+            ensure!(
+                snapshot.sources.get(&body.path) == Some(&crate::ai::hash(&source)),
+                "source changed during preparation"
+            );
+            let names: HashSet<String> = source
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let ranges = SourceRanges::new(&source)?;
+            files.insert(body.path.clone(), (source, names, 0usize, ranges));
+        }
+        let (source, names, ordinal, ranges) = files.get_mut(&body.path).unwrap();
+        // query emits each body in source order; filtering and grouping retain it.
+        ensure!(
+            candidates
+                .windows(2)
+                .all(|p| p[0].spans[1].end <= p[1].spans[0].start),
+            "overlapping candidates"
+        );
+        let mut edits = Vec::new();
+        for candidate in candidates {
+            let mut starts = String::new();
+            let mut joins = Vec::with_capacity(2);
+            for (site, statement) in candidate.sites.into_iter().zip(&candidate.spans) {
+                let name = loop {
+                    let name = format!("__willow_parallel_task_{}", *ordinal);
+                    *ordinal += 1;
+                    if names.insert(name.clone()) {
+                        break name;
+                    }
+                };
+                let (expression, call_range) = ranges.call(statement, &site)?;
+                let call = source
+                    .get(call_range.0..call_range.1)
+                    .context("invalid call range")?;
+                starts.push_str(&format!("let {name} = spawn {};\n", call.trim()));
+                joins.push((expression.0, expression.1, format!("{name}.join()")));
+            }
+            edits.push((candidate.spans[0].start, candidate.spans[0].start, starts));
+            edits.extend(joins);
+        }
+        // Insertion then the two source-order joins, for source-ordered disjoint pairs.
+        let mut text = String::new();
+        let mut cursor = body.start;
+        for (start, end, replacement) in edits {
+            ensure!(
+                start >= cursor && end <= body.end,
+                "overlapping or invalid transformation ranges"
+            );
+            text.push_str(
+                source
+                    .get(cursor..start)
+                    .context("invalid statement range")?,
+            );
+            text.push_str(&replacement);
+            cursor = end;
+        }
+        text.push_str(source.get(cursor..body.end).context("invalid body range")?);
+        operations.push(edit::Operation::ReplaceBody {
+            function,
+            body: text,
+        });
+    }
+    Ok(edit::Request {
+        revision: revision.into(),
+        operations,
+    })
+}
+
+/// Lexer ranges supply exact edit boundaries for already resolved AST calls.
+/// This never decides eligibility or resolves a name. Delimiters are indexed once.
+struct SourceRanges {
+    tokens: Vec<crate::lexer::token::Token>,
+    closes: Vec<usize>,
+}
+impl SourceRanges {
+    fn new(source: &str) -> Result<Self> {
+        use crate::lexer::token::TokenKind as K;
+        let tokens = crate::lexer::Lexer::new(source)
+            .tokenize()
+            .map_err(|_| anyhow::anyhow!("source no longer lexes"))?;
+        let mut closes = vec![usize::MAX; tokens.len()];
+        let mut stack = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            match token.kind {
+                K::LParen => stack.push(i),
+                K::RParen => {
+                    let open = stack.pop().context("unmatched call delimiter")?;
+                    closes[open] = i;
+                }
+                _ => {}
+            }
+        }
+        ensure!(stack.is_empty(), "unmatched call delimiter");
+        Ok(Self { tokens, closes })
+    }
+    fn ungroup(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        while start < end && self.closes[start] == end - 1 {
+            start += 1;
+            end -= 1;
+        }
+        (start, end)
+    }
+    fn call(
+        &self,
+        statement: &Location,
+        site: &CallSite,
+    ) -> Result<((usize, usize), (usize, usize))> {
+        use crate::lexer::token::TokenKind as K;
+        let mut start = self
+            .tokens
+            .partition_point(|t| t.span.start < statement.start);
+        let mut end = self.tokens.partition_point(|t| t.span.end <= statement.end);
+        ensure!(start < end, "empty statement range");
+        if self.tokens[start].kind == K::Let {
+            start += self.tokens[start..end]
+                .iter()
+                .position(|t| t.kind == K::Eq)
+                .context("missing checked initializer")?
+                + 1;
+        }
+        if self.tokens[end - 1].kind == K::Semicolon {
+            end -= 1;
+        }
+        ensure!(start < end, "empty expression range");
+        let expression = (self.tokens[start].span.start, self.tokens[end - 1].span.end);
+        (start, end) = self.ungroup(start, end);
+        if site.immediate {
+            ensure!(
+                end >= start + 4
+                    && self.tokens[end - 2].kind == K::LParen
+                    && self.tokens[end - 1].kind == K::RParen
+                    && self.tokens[end - 4].kind == K::Dot,
+                "checked join range mismatch"
+            );
+            end -= 4;
+            (start, end) = self.ungroup(start, end);
+            ensure!(
+                self.tokens[start].kind == K::Spawn
+                    && site
+                        .spawn
+                        .as_ref()
+                        .is_some_and(|s| s.start == self.tokens[start].span.start),
+                "checked spawn range mismatch"
+            );
+            start += 1;
+        }
+        (start, end) = self.ungroup(start, end);
+        ensure!(
+            start < end
+                && self.tokens[start].span.start <= site.call.start
+                && site.call.end <= self.tokens[end - 1].span.end,
+            "call identity outside edit range"
+        );
+        Ok((
+            expression,
+            (self.tokens[start].span.start, self.tokens[end - 1].span.end),
+        ))
+    }
+}

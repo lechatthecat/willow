@@ -126,3 +126,8 @@ Treat `cleanup.unwind` as a limit on the proposed spawn/join rewrite even when
 independence is proven: a deferred caller can execute during panic unwinding.
 Inspect its origin and certainty. A visible recovery call does not establish a
 safe suspension proof in this query; retain sequential code when safety is unknown.
+
+
+## Adjacent-call suggestions
+
+The `suggest_parallel` capability exposes `willow suggest parallel [SELECTOR]` and explicit revision-bound preparation. Use `--format json --all --explain` to inspect eligibility, benefit, coverage and witnesses. Only ELIGIBLE may be prepared; UNKNOWN/BLOCKED is never edit authorization. Preparation requires `--prepare ID --revision REV` with matching source/project scope and no selector. Preview, cold validate, explicit apply and requery remain separate steps. See [the suggestion protocol](PARALLEL_SUGGESTIONS.md) and [schema](suggest-parallel-v1.schema.json). Compilation is necessary but does not establish behavioral equivalence.

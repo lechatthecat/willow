@@ -1,0 +1,24 @@
+// willow suggest parallel inspect --source example/parallel_suggestions.wi --all --explain
+fn opcode(word: i64) -> i64 { return word & 15; }
+fn urgent(word: i64) -> bool { return (word & 128) != 0; }
+
+fn inspect(word: i64) {
+    let code = opcode(word);
+    let priority = urgent(word);
+    println(code);
+    println(priority);
+}
+
+fn explicit(word: i64) {
+    let code_task = spawn opcode(word);
+    let priority_task = spawn urgent(word);
+    let code = code_task.join();
+    let priority = priority_task.join();
+    println(code);
+    println(priority);
+}
+
+fn main() {
+    inspect(129);
+    explicit(129);
+}

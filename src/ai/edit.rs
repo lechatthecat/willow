@@ -4,6 +4,8 @@
 //! operations refuse to proceed until explicit recovery; committed journals retain
 //! the new state, otherwise recovery restores old bytes unless a conflict is found.
 //! Non-cooperating writers have a check/replacement race; see STRUCTURED_EDITS.md.
+mod suggestions;
+
 use super::{Snapshot, hash};
 use crate::ai::SymbolKind;
 use crate::qualified_name::QualifiedName;
@@ -143,6 +145,8 @@ struct Plan {
     verification_baseline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verification_modules: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parallel_suggestion: Option<suggestions::Provenance>,
     absent: Vec<String>,
     work: EditWork,
 }
@@ -498,6 +502,17 @@ impl Workspace {
         format: ChangeFormat,
         snapshot: Snapshot,
     ) -> Result<PreparedPreview> {
+        self.prepare_input(entry, project, (request, snapshot), format, None)
+    }
+    fn prepare_input(
+        &self,
+        entry: &Path,
+        project: bool,
+        input: (Request, Snapshot),
+        format: ChangeFormat,
+        parallel_suggestion: Option<suggestions::Provenance>,
+    ) -> Result<PreparedPreview> {
+        let (request, snapshot) = input;
         self.ensure_recovered()?;
         let entry = fs::canonicalize(entry)?;
         let context = snapshot
@@ -585,6 +600,7 @@ impl Workspace {
                     })
                     .collect::<Result<_>>()?,
             ),
+            parallel_suggestion,
             absent,
             work,
         };
@@ -880,20 +896,27 @@ impl Workspace {
             "compiler options/environment changed"
         );
         self.check_candidate(id, &plan)?;
+        self.reprove_parallel(&plan, emitter)?;
         let root = self.directory.join(id);
+        let overlay = self.parallel_overlay(&plan)?;
+        let analysis_root = if overlay.is_some() { &self.root } else { &root };
         let checked = CompilerSession::new(
-            root.join(&plan.entry).to_str().context("non UTF-8 entry")?,
+            analysis_root
+                .join(&plan.entry)
+                .to_str()
+                .context("non UTF-8 entry")?,
             "",
             &CompilerOptions::debug(),
-            plan.project.then_some(root.clone()),
+            plan.project.then_some(analysis_root.clone()),
         )
-        .analysis_for_edit_with_emitter(&mut CandidatePaths::new(emitter, &root))?;
+        .analysis_for_edit_with_emitter(&mut CandidatePaths::new(emitter, analysis_root))?;
+        drop(overlay);
         for (path, digest) in &checked.sources {
             if verified_bundled_source(path, digest)? {
                 continue;
             }
             let relative = Path::new(path)
-                .strip_prefix(&root)
+                .strip_prefix(analysis_root)
                 .context("candidate imported a source outside isolation")?
                 .to_str()
                 .context("non UTF-8 candidate")?;
@@ -906,13 +929,16 @@ impl Workspace {
                 "candidate changed during validation"
             );
         }
+        let verification = self.validate_parallel_result(id, &plan, &checked)?;
         self.check_candidate(id, &plan)?;
         self.current(&plan)?;
         plan.state = PlanState::Validated;
         self.store(id, &plan)?;
-        Ok(
-            serde_json::json!({"kind":"edit.validated", "transaction":id, "candidate":plan.candidate}),
-        )
+        let mut result = serde_json::json!({"kind":"edit.validated", "transaction":id, "candidate":plan.candidate});
+        if let Some(report) = verification {
+            result["verification"] = serde_json::to_value(report)?;
+        }
+        Ok(result)
     }
     pub fn apply(
         &self,
@@ -1015,6 +1041,11 @@ impl Workspace {
         );
         self.check_candidate(id, &plan)?;
         self.current(&plan)?;
+        if plan.parallel_suggestion.is_some() {
+            self.reprove_parallel(&plan, emitter)?;
+            self.check_candidate(id, &plan)?;
+            self.current(&plan)?;
+        }
         // Persist all undo data before the first workspace write. The applying
         // state is also the recovery marker if this process dies mid-operation.
         durable_write(&self.directory.join("active"), id.as_bytes())?;
@@ -1173,11 +1204,17 @@ fn candidate(plan: &Plan) -> Result<String> {
         &plan.changes,
         &plan.absent,
     ))?);
-    match &plan.verification_baseline {
+    let base = match &plan.verification_baseline {
         Some(baseline) => match &plan.verification_modules {
-            Some(modules) => Ok(hash(serde_json::to_vec(&(base, baseline, modules))?)),
-            None => Ok(hash(serde_json::to_vec(&(base, baseline))?)),
+            Some(modules) => hash(serde_json::to_vec(&(base, baseline, modules))?),
+            None => hash(serde_json::to_vec(&(base, baseline))?),
         },
+        None => base,
+    };
+    // Existing plans retain their digest; suggestion provenance is inseparable
+    // from the exact replacement and checked original inputs of new plans.
+    match &plan.parallel_suggestion {
+        Some(provenance) => Ok(hash(serde_json::to_vec(&(base, provenance))?)),
         None => Ok(base),
     }
 }

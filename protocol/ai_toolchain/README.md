@@ -378,3 +378,8 @@ keeps this uncertainty even after a visible `recover()` or for normal-return
 cleanup because recovery and execution-order facts are not available in its
 snapshot. The compiler and runtime still permit supported recovered cleanup;
 the query does not infer that permission from missing context facts.
+
+
+## Adjacent-call suggestions
+
+The `suggest_parallel` capability exposes `willow suggest parallel [SELECTOR]` and explicit revision-bound preparation. Use `--format json --all --explain` to inspect eligibility, benefit, coverage and witnesses. Only ELIGIBLE may be prepared; UNKNOWN/BLOCKED is never edit authorization. Preparation requires `--prepare ID --revision REV` with matching source/project scope and no selector. Preview, cold validate, explicit apply and requery remain separate steps. See [the suggestion protocol](PARALLEL_SUGGESTIONS.md) and [schema](suggest-parallel-v1.schema.json). Compilation is necessary but does not establish behavioral equivalence.

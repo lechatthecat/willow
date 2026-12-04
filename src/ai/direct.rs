@@ -838,6 +838,42 @@ impl DirectSession {
         }
         Ok(reason)
     }
+    fn matches_filter(&self, symbol: &symbols::Symbol, filter: &SelectorFilter) -> bool {
+        !(filter.kind.as_ref().is_some_and(|k| k != &symbol.kind)
+            || filter.module.as_ref().is_some_and(|m| {
+                symbol
+                    .identity
+                    .as_ref()
+                    .map(|i| i.module.clone())
+                    .or_else(|| {
+                        symbol
+                            .location
+                            .as_ref()
+                            .map(|l| source_module(&l.path, self.workspace()))
+                    })
+                    .as_ref()
+                    != Some(m)
+            })
+            || filter.package.as_ref().is_some_and(|p| {
+                symbol
+                    .identity
+                    .as_ref()
+                    .is_none_or(|i| &i.package.name != p)
+            }))
+    }
+    /// One indexed-source pass for project-wide callable query selection.
+    pub fn callable_symbols(&self, filter: &SelectorFilter) -> Vec<(String, String)> {
+        self.snapshot()
+            .semantic
+            .symbols
+            .iter()
+            .filter(|s| {
+                matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                    && self.matches_filter(s, filter)
+            })
+            .map(|s| (s.id.clone(), self.selector(s)))
+            .collect()
+    }
     pub fn resolve(&mut self, selector: &str, filter: &SelectorFilter) -> Result<Value> {
         Ok(serde_json::to_value(self.resolve_typed(selector, filter)?)?)
     }
@@ -944,28 +980,7 @@ impl DirectSession {
             if located.is_none() && symbol.kind == SymbolKind::BuiltinMethod {
                 continue;
             }
-            if filter.kind.as_ref().is_some_and(|k| k != &symbol.kind)
-                || filter.module.as_ref().is_some_and(|m| {
-                    symbol
-                        .identity
-                        .as_ref()
-                        .map(|i| i.module.clone())
-                        .or_else(|| {
-                            symbol
-                                .location
-                                .as_ref()
-                                .map(|l| source_module(&l.path, self.workspace()))
-                        })
-                        .as_ref()
-                        != Some(m)
-                })
-                || filter.package.as_ref().is_some_and(|p| {
-                    symbol
-                        .identity
-                        .as_ref()
-                        .is_none_or(|i| &i.package.name != p)
-                })
-            {
+            if !self.matches_filter(symbol, filter) {
                 continue;
             }
             let qualified = self.selector(symbol);

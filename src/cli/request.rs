@@ -80,6 +80,7 @@ impl ErrorOutput {
 
 pub(super) enum Request<'a> {
     Help(String),
+    Suggest(Vec<String>),
     Human(Result<CliCommand>),
     ProtocolHuman(Result<CliCommand>),
     Machine(CommandErrorFamily, Result<CliCommand>),
@@ -135,6 +136,7 @@ impl<'a> Request<'a> {
             })
             .fuse();
         let request = match name.as_str() {
+            "suggest" => Self::Suggest(args.by_ref().cloned().collect()),
             "overview" => {
                 let mut output = ErrorOutput::default();
                 let mut tokens = args.by_ref().inspect(|arg| output.observe(arg));
@@ -175,7 +177,11 @@ impl<'a> Request<'a> {
         // Help can override even a command that failed on its first argument.
         args.for_each(drop);
         if help {
-            Self::Help(help_text((!name.starts_with('-')).then_some(name)))
+            Self::Help(if name == "suggest" {
+                suggest::HELP.into()
+            } else {
+                help_text((!name.starts_with('-')).then_some(name))
+            })
         } else {
             request
         }
@@ -289,6 +295,7 @@ impl<'a> Request<'a> {
 
     pub(super) fn execute(self) -> Result<i32> {
         match self {
+            Self::Suggest(args) => suggest::run(&args),
             Self::Help(text) => {
                 println!("{text}");
                 Ok(0)

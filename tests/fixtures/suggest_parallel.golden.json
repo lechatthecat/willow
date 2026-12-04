@@ -1,0 +1,5 @@
+[
+  {"selector":"main::safe","eligibility":"ELIGIBLE","profitability":"UNKNOWN","edit_available":true,"codes":["PROVEN","PROVEN","PROVEN","PROVEN","PROVEN","PROVEN"]},
+  {"selector":"main::dependent","eligibility":"BLOCKED","profitability":"UNKNOWN","edit_available":false,"codes":["DATA_DEPENDENCY"]},
+  {"selector":"main::fallible","eligibility":"BLOCKED","profitability":"UNKNOWN","edit_available":false,"codes":["PANIC_ORDER"]}
+]

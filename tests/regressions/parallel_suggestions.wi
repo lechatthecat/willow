@@ -1,0 +1,15 @@
+fn value(x:i64)->i64 { return x & 7; }
+fn increment(x:i64)->i64 { return x + 1; }
+fn safe(x:i64) {
+    let first=value(x);
+    let second=value(x);
+}
+fn dependent(x:i64) {
+    let first=value(x);
+    let second=value(first);
+}
+fn fallible(x:i64) {
+    let first=increment(x);
+    let second=value(x);
+}
+fn main() { safe(3); dependent(3); fallible(3); }

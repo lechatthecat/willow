@@ -1,9 +1,13 @@
-//! Read-only, revision-local dependence queries over checked compiler bodies.
-//! No parser, native execution, or source-editing facility is used here.
+//! Revision-local dependence queries and suggestions over checked compiler bodies.
+//! Queries never execute user code; edits require explicit transaction preparation.
 mod capture;
+mod checked;
 mod contracts;
 mod graph;
 mod model;
+pub mod suggest;
+#[cfg(test)]
+mod suggest_tests;
 #[cfg(test)]
 mod tests;
 use super::Snapshot;
@@ -29,6 +33,27 @@ impl Inputs {
             scoped,
         } = capture::capture(frontend, snapshot)?;
         let (summaries, mut work) = graph::summaries(&bodies, work);
+        let restrictions = contracts::capture(snapshot, &bodies, scoped, &mut work);
+        Ok(Self {
+            revision: snapshot.revision.clone(),
+            bodies,
+            cache: HashMap::new(),
+            summaries,
+            work,
+            restrictions,
+        })
+    }
+    pub(crate) fn capture_suggestions(
+        frontend: &crate::Frontend,
+        snapshot: &Snapshot,
+    ) -> anyhow::Result<Self> {
+        let facts = checked::capture(frontend, snapshot)?;
+        let capture::Captured {
+            bodies,
+            work,
+            scoped,
+        } = capture::capture_mode(frontend, snapshot, Some(&facts))?;
+        let (summaries, mut work) = graph::summaries_checked(&bodies, work, &facts);
         let restrictions = contracts::capture(snapshot, &bodies, scoped, &mut work);
         Ok(Self {
             revision: snapshot.revision.clone(),

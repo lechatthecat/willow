@@ -2485,6 +2485,78 @@ fn earliest(slot: &mut Option<crate::diagnostics::Span>, span: crate::diagnostic
     }
 }
 
+/// Profile-independent hazard of one typed operator, excluding its operands.
+/// Shared by compiler body effects and read-only query argument analysis.
+/// Callers visit children independently; missing types remain conservative.
+pub(crate) fn operator_panic_effect<N>(expression: &Expr, ty: Option<&Type<N>>) -> RuntimeEffects {
+    match expression {
+        Expr::Binary(expr) => {
+            // Reuse checked expression types; unknown additions remain
+            // conservative for direct backend users without artifacts.
+            let concat = expr.op == BinOp::Add
+                && !matches!(
+                    ty,
+                    Some(
+                        Type::I8
+                            | Type::I16
+                            | Type::I32
+                            | Type::U16
+                            | Type::U32
+                            | Type::U64
+                            | Type::Char
+                            | Type::U8
+                            | Type::I64
+                            | Type::F64
+                    )
+                );
+            // Only integer division keeps a zero/overflow guard, and a
+            // literal divisor other than 0 and -1 can trip neither.
+            let guarded_division = matches!(expr.op, BinOp::Div | BinOp::Rem)
+                && !matches!(ty, Some(Type::F64))
+                && !matches!(expr.rhs, Expr::Integer(divisor, ..) if divisor != 0 && divisor != -1);
+            // `f64 **` lowers to a plain float power with no guard. Integer
+            // `**` guards a runtime exponent's sign; a literal exponent
+            // unrolls into a multiplication chain, which only debug builds
+            // check, and `0`/`1` multiply nothing (see `emit_pow`).
+            let float_pow = matches!(ty, Some(Type::F64));
+            let pow_literal = match expr.rhs {
+                Expr::Integer(exponent, ..) if exponent >= 0 => Some(exponent),
+                _ => None,
+            };
+            let integer = ty.and_then(Type::integer_layout);
+            let guarded_pow = expr.op == BinOp::Pow
+                && !float_pow
+                && integer.is_none_or(|layout| layout.signed)
+                && pow_literal.is_none();
+            // Checked builds test integer `+ - *` for overflow and a shift
+            // amount outside `0..64` unless it is an in-range literal.
+            let checked = matches!(expr.op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                && !matches!(ty, Some(Type::F64))
+                || matches!(expr.op, BinOp::Shl | BinOp::Shr)
+                    && !matches!(expr.rhs, Expr::Integer(amount, ..) if (0..i128::from(integer.map_or(64, |layout| layout.bits))).contains(&amount))
+                || expr.op == BinOp::Pow
+                    && !float_pow
+                    && (pow_literal.is_some_and(|exponent| exponent >= 2)
+                        || integer.is_some_and(|layout| !layout.signed) && pow_literal.is_none());
+            if concat || guarded_division || guarded_pow {
+                PANIC
+            } else if checked {
+                CHECKED_PANIC
+            } else {
+                RuntimeEffects::NONE
+            }
+        }
+        Expr::Unary(unary)
+            if unary.op == UnaryOp::Neg
+                && !matches!(unary.expr, Expr::Integer(..))
+                && !matches!(ty, Some(Type::F64)) =>
+        {
+            CHECKED_PANIC
+        }
+        _ => RuntimeEffects::NONE,
+    }
+}
+
 impl<N> HazardVisitor<'_, N> {
     #[cfg(test)]
     fn visit_block(&mut self, block: &Block) {
@@ -2527,86 +2599,23 @@ impl<N> HazardVisitor<'_, N> {
 
     fn visit_expr(&mut self, expression: &Expr) {
         match expression {
-            Expr::Binary(expr) => {
-                // Reuse checked expression types; unknown additions remain
-                // conservative for direct backend users without artifacts.
-                let ty = self.expr_types.get(&expr.id);
-                let concat = expr.op == BinOp::Add
-                    && !matches!(
-                        ty,
-                        Some(
-                            Type::I8
-                                | Type::I16
-                                | Type::I32
-                                | Type::U16
-                                | Type::U32
-                                | Type::U64
-                                | Type::Char
-                                | Type::U8
-                                | Type::I64
-                                | Type::F64
-                        )
-                    );
-                // Only integer division keeps a zero/overflow guard, and a
-                // literal divisor other than 0 and -1 can trip neither.
-                let guarded_division = matches!(expr.op, BinOp::Div | BinOp::Rem)
-                    && !matches!(ty, Some(Type::F64))
-                    && !matches!(expr.rhs, Expr::Integer(divisor, ..) if divisor != 0 && divisor != -1);
-                // `f64 **` lowers to a plain float power with no guard. Integer
-                // `**` guards a runtime exponent's sign; a literal exponent
-                // unrolls into a multiplication chain, which only debug builds
-                // check, and `0`/`1` multiply nothing (see `emit_pow`).
-                let float_pow = matches!(ty, Some(Type::F64));
-                let pow_literal = match expr.rhs {
-                    Expr::Integer(exponent, ..) if exponent >= 0 => Some(exponent),
-                    _ => None,
-                };
-                let integer = ty.and_then(Type::integer_layout);
-                let guarded_pow = expr.op == BinOp::Pow
-                    && !float_pow
-                    && integer.is_none_or(|layout| layout.signed)
-                    && pow_literal.is_none();
-                // Checked builds test integer `+ - *` for overflow and a shift
-                // amount outside `0..64` unless it is an in-range literal.
-                let checked = matches!(expr.op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                    && !matches!(ty, Some(Type::F64))
-                    || matches!(expr.op, BinOp::Shl | BinOp::Shr)
-                        && !matches!(expr.rhs, Expr::Integer(amount, ..) if (0..i128::from(integer.map_or(64, |layout| layout.bits))).contains(&amount))
-                    || expr.op == BinOp::Pow
-                        && !float_pow
-                        && (pow_literal.is_some_and(|exponent| exponent >= 2)
-                            || integer.is_some_and(|layout| !layout.signed)
-                                && pow_literal.is_none());
-                if concat || guarded_division || guarded_pow {
+            Expr::Binary(_) | Expr::Unary(_) => {
+                let ty = self.expr_types.get(&expression.id());
+                let effect = operator_panic_effect(expression, ty);
+                if effect.intersects(PANIC) {
                     self.mark_direct(expression.span());
-                } else if checked {
-                    self.mark_checked(
-                        expression.span(),
-                        if matches!(expr.op, BinOp::Shl | BinOp::Shr) {
-                            self.overflow_checks.other
-                        } else {
-                            integer.map_or(self.overflow_checks.i64_arithmetic, |layout| {
+                } else if effect.intersects(CHECKED_PANIC) {
+                    let enabled = if matches!(expression, Expr::Binary(b) if matches!(b.op, BinOp::Shl | BinOp::Shr))
+                    {
+                        self.overflow_checks.other
+                    } else {
+                        ty.and_then(Type::integer_layout)
+                            .map_or(self.overflow_checks.i64_arithmetic, |layout| {
                                 self.overflow_checks.arithmetic(layout)
                             })
-                        },
-                    );
+                    };
+                    self.mark_checked(expression.span(), enabled);
                 }
-            }
-            // Checked builds test integer negation of `i64::MIN`; a negated
-            // literal is at least `-i64::MAX` and cannot overflow.
-            Expr::Unary(unary)
-                if unary.op == UnaryOp::Neg
-                    && !matches!(unary.expr, Expr::Integer(..))
-                    && !matches!(self.expr_types.get(&unary.id), Some(Type::F64)) =>
-            {
-                let enabled = self
-                    .expr_types
-                    .get(&unary.id)
-                    .and_then(Type::integer_layout)
-                    .map_or(self.overflow_checks.i64_arithmetic, |layout| {
-                        self.overflow_checks.arithmetic(layout)
-                    });
-                self.mark_checked(expression.span(), enabled);
             }
             Expr::Select(_) => self.mark_direct(expression.span()),
             // Object/interface display may invoke user `to_string` code.
@@ -2629,7 +2638,6 @@ impl<N> HazardVisitor<'_, N> {
             | Expr::String(..)
             | Expr::Var(..)
             | Expr::StaticField(_)
-            | Expr::Unary(_)
             | Expr::ObjectLiteral(_)
             | Expr::Ternary(_)
             | Expr::Range(_)

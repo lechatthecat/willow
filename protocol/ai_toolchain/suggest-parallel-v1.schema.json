@@ -1,0 +1,323 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "willow.suggest.parallel.v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "kind",
+    "status",
+    "diagnostics"
+  ],
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "kind": {
+      "const": "suggest.parallel"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "unknown",
+        "ambiguous",
+        "error",
+        "invalid"
+      ]
+    },
+    "revision": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    },
+    "diagnostics": {
+      "type": "object",
+      "required": [
+        "warnings"
+      ],
+      "properties": {
+        "warnings": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "result": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "ok"
+          },
+          "result": {
+            "required": [
+              "candidates"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "result": {
+            "$ref": "#/$defs/report"
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "location": {
+      "type": "object",
+      "required": [
+        "path",
+        "start",
+        "end"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "obligation": {
+      "type": "object",
+      "required": [
+        "kind",
+        "status",
+        "reason_code",
+        "witness",
+        "origin",
+        "detail"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "DISCHARGED",
+            "FAILED",
+            "UNKNOWN"
+          ]
+        },
+        "reason_code": {
+          "enum": [
+            "PROVEN",
+            "DATA_DEPENDENCY",
+            "PANIC_ORDER",
+            "IO_ORDER",
+            "MAY_NOT_TERMINATE",
+            "ANALYSIS_LIMIT",
+            "ALIAS_UNKNOWN",
+            "LOAN_CONFLICT",
+            "TASK_ESCAPE",
+            "CONTRACT_CHANGE",
+            "LOCK_CONTEXT",
+            "LIFETIME_CHANGE",
+            "NATIVE_UNKNOWN",
+            "WAIT_PROTOCOL",
+            "CONTROL_FLOW",
+            "UNSUPPORTED_PATTERN"
+          ]
+        },
+        "witness": {
+          "$ref": "#/$defs/location"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/location"
+            }
+          ]
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "candidate": {
+      "type": "object",
+      "required": [
+        "id",
+        "function",
+        "selector",
+        "kind",
+        "eligibility",
+        "profitability",
+        "spans",
+        "obligations",
+        "edit_available"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "function": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "overlap_adjacent_calls"
+        },
+        "eligibility": {
+          "enum": [
+            "ELIGIBLE",
+            "BLOCKED",
+            "UNKNOWN"
+          ]
+        },
+        "profitability": {
+          "enum": [
+            "UNKNOWN"
+          ]
+        },
+        "spans": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/location"
+          }
+        },
+        "obligations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/obligation"
+          }
+        },
+        "edit_available": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "eligibility": {
+                "const": "ELIGIBLE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "edit_available": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "edit_available": {
+                "const": false
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "report": {
+      "type": "object",
+      "required": [
+        "schema",
+        "compiler",
+        "configuration",
+        "revision",
+        "coverage",
+        "total",
+        "eligible",
+        "shown",
+        "truncated",
+        "assumptions",
+        "candidates",
+        "work"
+      ],
+      "properties": {
+        "schema": {
+          "const": "willow.suggest.parallel.v1"
+        },
+        "compiler": {
+          "type": "string"
+        },
+        "configuration": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "coverage": {
+          "enum": [
+            "complete",
+            "incomplete"
+          ]
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "shown": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/candidate"
+          }
+        },
+        "work": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

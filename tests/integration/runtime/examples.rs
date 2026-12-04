@@ -101,6 +101,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "example/builtin_name_resolution.wi",
             "user:42\nbuiltin:42\nrecovered:message 42\n42\n",
         ),
+        ("example/parallel_suggestions.wi", "1\ntrue\n1\ntrue\n"),
         ("example/parallel_query.wi", "1\n-1\n1\n-1\n"),
         (
             "example/parallel_dependency_levels.wi",
