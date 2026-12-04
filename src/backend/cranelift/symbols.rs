@@ -60,6 +60,42 @@ pub(crate) fn is_mangled_symbol(symbol: &str) -> bool {
     symbol.contains(PATH_SEP) || symbol.contains(ROLE_SEP)
 }
 
+/// Lexical namespace decoded at the linker-name boundary. This is a naming
+/// reservation, including future ABI names, not the origin of a declaration:
+/// compiler/bridge provenance is supplied separately by the declaration owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkerNamespace {
+    User,
+    Runtime,
+    Compiler,
+}
+
+impl LinkerNamespace {
+    pub(super) fn of(symbol: &str) -> Self {
+        if symbol == USER_MAIN_SYMBOL || is_mangled_symbol(symbol) {
+            return Self::User;
+        }
+        // Decode underscore-separated namespace components once. An empty
+        // component after `willow` denotes the explicitly allowed `willow__`.
+        let mut components = symbol.split('_');
+        match (components.next(), components.next()) {
+            (Some("willow"), Some(next)) if !next.is_empty() || symbol == "willow_" => {
+                Self::Runtime
+            }
+            (Some(""), Some(""))
+                if components.next() == Some("willow") && components.next().is_some() =>
+            {
+                Self::Compiler
+            }
+            _ => Self::User,
+        }
+    }
+
+    pub(super) fn is_reserved(self) -> bool {
+        matches!(self, Self::Runtime | Self::Compiler)
+    }
+}
+
 /// Join already-mangled path components with [`PATH_SEP`].
 ///
 /// This is the one join in the backend, and injectivity rests on it: no

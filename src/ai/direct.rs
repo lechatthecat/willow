@@ -371,7 +371,7 @@ impl DirectSession {
         let mut function_names = HashMap::new();
         let mut lambda_symbols = HashMap::new();
         for f in &snapshot.functions {
-            if f.name.starts_with("<lambda ")
+            if f.synthetic_kind == crate::qualified_name::SyntheticKind::Lambda
                 && let Some(location) = f.locations.first()
             {
                 lambda_symbols.insert(
@@ -2178,7 +2178,7 @@ mod tests {
                     .map(|i| {
                         let start = i * "日|| 1;\r\n".len() + "日".len();
                         Function {
-                            synthetic_kind: crate::qualified_name::SyntheticKind::Source,
+                            synthetic_kind: crate::qualified_name::SyntheticKind::Lambda,
                             identity: None,
                             source_name: None,
                             body_id: None,

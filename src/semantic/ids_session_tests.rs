@@ -23,13 +23,14 @@ fn panics(f: impl FnOnce()) -> bool {
 fn owner_borrows_names_and_reuses_indices() {
     let owner = SymbolInterner::new();
     let _scope = owner.enter();
+    let builtin_types = owner.inner.table.borrow().types.len();
     let ty = TypeId::local("T");
     let function = FunctionId::free("f");
     assert_eq!(ty, TypeId::local("T"));
     assert_eq!(function, FunctionId::free("f"));
     assert_eq!(&*owner.type_name(ty), "T");
     assert_eq!(&*owner.function_name(function), "f");
-    assert_eq!(owner.inner.table.borrow().types.len(), 1);
+    assert_eq!(owner.inner.table.borrow().types.len(), builtin_types + 1);
     assert_eq!(owner.inner.table.borrow().functions.len(), 1);
 }
 
@@ -334,6 +335,10 @@ fn repeated_requests_have_linear_work_and_unique_storage() {
         for repetitions in [1, 8, 32] {
             let owner = SymbolInterner::new();
             let _scope = owner.enter();
+            let (builtin_types, builtin_strings) = {
+                let table = owner.inner.table.borrow();
+                (table.types.len(), table.strings.len())
+            };
             for _ in 0..repetitions {
                 for n in 0..width {
                     let ty = TypeId::local(format!("T{n}"));
@@ -342,9 +347,9 @@ fn repeated_requests_have_linear_work_and_unique_storage() {
             }
             let table = owner.inner.table.borrow();
             assert_eq!(table.requests, 2 * width * repetitions);
-            assert_eq!(table.types.len(), width);
+            assert_eq!(table.types.len(), builtin_types + width);
             assert_eq!(table.functions.len(), width);
-            assert_eq!(table.strings.len(), width + 1);
+            assert_eq!(table.strings.len(), builtin_strings + width + 1);
             eprintln!(
                 "width={width} repetitions={repetitions} requests={} strings={}",
                 table.requests,

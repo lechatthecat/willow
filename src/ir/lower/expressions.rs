@@ -1,5 +1,6 @@
 //! Expression lowering and pattern binding.
 use super::*;
+use crate::semantic::ids::is_self_type_name;
 use crate::semantic::intrinsics::FreeBuiltin;
 
 #[willow_continuations::function(
@@ -365,7 +366,7 @@ fn normalized_static_class(
     class: crate::semantic::ids::TypeId,
     ctx: &LowerCtx,
 ) -> crate::semantic::ids::TypeId {
-    let source = if class == crate::semantic::ids::TypeId::local("Self") {
+    let source = if class.is_self_type() {
         ctx.current_class
             .as_deref()
             .map(str::to_owned)
@@ -1408,7 +1409,7 @@ fn lower_static_field_expr(
     }
     // `Enum::Variant` (fieldless) parses like a static property read.
     let resolved = ctx.tables.static_call_class(&s.id, &s.class);
-    let class = if resolved == "Self" {
+    let class = if is_self_type_name(&resolved) {
         ctx.current_class.as_deref().unwrap_or(&resolved)
     } else {
         &resolved
@@ -1481,7 +1482,7 @@ fn lower_static_call_expr(
     // lowercase StaticField. Keep explicit `Member()` calls distinct.
     if s.is_bare_member() {
         let resolved = ctx.tables.static_call_class(&s.id, &s.class);
-        let class = if resolved == "Self" {
+        let class = if is_self_type_name(&resolved) {
             ctx.current_class.as_deref().unwrap_or(&resolved)
         } else {
             &resolved
@@ -1505,7 +1506,7 @@ fn lower_static_call_expr(
         }
     }
     // `Enum::Variant(args)` construction parses like a static call.
-    let class = if s.class == "Self" {
+    let class = if is_self_type_name(&s.class) {
         ctx.current_class.as_deref().unwrap_or(&s.class)
     } else {
         &s.class

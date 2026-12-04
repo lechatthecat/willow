@@ -1,3 +1,4 @@
+use crate::semantic::ids::is_self_type_name;
 mod contracts;
 #[cfg(test)]
 mod contracts_tests;
@@ -2138,7 +2139,7 @@ impl TypeChecker {
         // An interface default's opaque receiver converts to its interface,
         // and on from there.
         if let (Type::Named(name), Some(interface)) = (actual, &self.local.self_interface)
-            && name == "Self"
+            && is_self_type_name(name)
         {
             return self.types_compatible(expected, interface);
         }

@@ -369,7 +369,7 @@ fn public_builtin_and_std_names_follow_the_naming_rule() {
         for name in intrinsic.source_names() {
             // `__abi_*` names are compiler-internal hooks used only by the
             // bundled `std` sources, never public API.
-            if !name.starts_with("__abi_") {
+            if !crate::semantic::intrinsics::MethodName::classify(name).is_abi_storage() {
                 check(name, false, "intrinsic method");
             }
         }

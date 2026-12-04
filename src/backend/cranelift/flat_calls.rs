@@ -429,7 +429,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.emit_post_willow_call_panic_check(panic_depth);
         // `-> Self` yields a bare object of the receiver's own class. Pair it
         // only after the panic edge has rejected the neutral placeholder.
-        if matches!(&ret_type, Type::Named(n) if n == &TypeId::local("Self")) {
+        if matches!(&ret_type, Type::Named(n) if n.is_self_type()) {
             result = self.emit_box_with_vtable(result, vtable);
         }
         result

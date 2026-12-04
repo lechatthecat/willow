@@ -3,6 +3,7 @@ use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::id_collections::IdMap;
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
+use crate::semantic::ids::is_self_type_name;
 use crate::semantic::ids::{FunctionId, TypeId};
 use crate::semantic::intrinsics::{BuiltinCalls, Intrinsic, MethodName};
 use std::collections::{HashMap, HashSet};
@@ -454,7 +455,7 @@ impl ConcurrencyAnalyzer {
                     if static_call.spawn.is_none() {
                         continue;
                     }
-                    let callee = if static_call.class == "Self" {
+                    let callee = if is_self_type_name(&static_call.class) {
                         FunctionId::method(
                             self.current_class.unwrap_or_else(|| TypeId::local("Self")),
                             static_call.method.as_str(),

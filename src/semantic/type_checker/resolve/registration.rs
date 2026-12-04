@@ -1,4 +1,5 @@
 use super::*;
+use crate::semantic::ids::is_self_type_name;
 
 #[willow_continuations::checker]
 impl TypeChecker {
@@ -587,7 +588,7 @@ impl TypeChecker {
                     let mut declaration = i.clone();
                     let qualify_bound = |ty: &Type| {
                         let ty = ty.map_names(|n| {
-                            if n == "Self" || i.type_params.contains(n) {
+                            if is_self_type_name(n) || i.type_params.contains(n) {
                                 return n.clone();
                             }
                             let Type::Named(ref result) = qualify(&Type::Named(n.clone())) else {

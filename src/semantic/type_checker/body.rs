@@ -936,7 +936,7 @@ mod tests {
         // lambdas use syntax identities. Named callables' edges must agree.
         let named_edges = |checker: &TypeChecker| {
             let mut edges = checker.effect_inputs.edges.clone();
-            edges.retain(|caller, _| !caller.name().starts_with("<lambda "));
+            edges.retain(|caller, _| !caller.is_lambda());
             edges
         };
         assert_eq!(named_edges(&cached), named_edges(&standalone));

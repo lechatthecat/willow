@@ -1,4 +1,5 @@
 use super::*;
+use crate::semantic::ids::is_self_type_name;
 
 #[willow_continuations::checker]
 impl TypeChecker {
@@ -645,8 +646,7 @@ impl TypeChecker {
         method: &str,
     ) -> Vec<FunctionId> {
         if matches!(obj_ty, Type::Array(_) | Type::FixedArray(..))
-            && !(method.starts_with("__abi_")
-                && crate::semantic::intrinsics::MethodName::classify(method).is_abi_storage())
+            && !crate::semantic::intrinsics::MethodName::classify(method).is_abi_storage()
             && let Some(owner) = self.array_storage_method_class(obj_ty)
         {
             return vec![FunctionId::method(TypeId::from_source_name(owner), method)];
@@ -657,7 +657,7 @@ impl TypeChecker {
         };
         // Default bodies check `self` as opaque Self. Dispatch still belongs
         // to the current (possibly instantiated) interface, not an unknown type.
-        let class = if class == "Self" && self.local.self_interface.is_some() {
+        let class = if is_self_type_name(class) && self.local.self_interface.is_some() {
             self.local.current_class.as_ref().unwrap_or(class)
         } else {
             class
@@ -701,7 +701,7 @@ impl TypeChecker {
         class: &str,
         method: &str,
     ) -> Option<FunctionId> {
-        let class = if class == "Self" {
+        let class = if is_self_type_name(class) {
             self.local.current_class.as_deref()?
         } else {
             class

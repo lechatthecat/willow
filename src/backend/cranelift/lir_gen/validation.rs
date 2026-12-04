@@ -921,7 +921,7 @@ pub(super) fn flat_method_signature(
     };
     let (params, ret) = if (ctx.is_interface)(name) {
         let sig = (ctx.iface_method)(receiver, method)?;
-        let ret = if matches!(&sig.ret, Type::Named(name) if *name == TypeId::local("Self")) {
+        let ret = if matches!(&sig.ret, Type::Named(name) if name.is_self_type()) {
             receiver.clone()
         } else {
             sig.ret

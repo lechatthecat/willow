@@ -2,6 +2,7 @@
 
 use crate::parser::ast::Modifiers;
 use crate::qualified_name::QualifiedName;
+use crate::semantic::ids::is_self_type_name;
 use crate::{diagnostics, module, parser};
 
 #[cfg(test)]
@@ -549,7 +550,7 @@ fn build_module_iface_index_with_imports(
                     ty.map_names(|name| {
                         #[cfg(test)]
                         PROVIDER_SIGNATURE_NAMES.with(|count| count.set(count.get() + 1));
-                        if name == "Self" || bound.contains(name.as_str()) {
+                        if is_self_type_name(name) || bound.contains(name.as_str()) {
                             name.clone()
                         } else if local.contains(name.as_str()) && !parser::tuples::is_tuple(name) {
                             QualifiedName::join(m.registration_name(), name)

@@ -324,11 +324,10 @@ mod task_boundary_callback_tests {
             let (layout, _, _, scratch, _) = codegen.lir_async_layout(&lir, Vec::new(), 0).unwrap();
             assert_eq!(scratch.len(), count);
             assert_eq!(
-                layout
-                    .slots
-                    .iter()
-                    .filter(|slot| slot.name.starts_with("__send_box_"))
-                    .count(),
+                scratch
+                    .values()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
                 count
             );
             for offset in scratch.values() {

@@ -1,6 +1,7 @@
 use crate::id_collections::{IdMap, IdSet};
 use crate::ir::ir_variants;
 use crate::qualified_name::QualifiedName;
+use crate::semantic::ids::is_self_type_name;
 use anyhow::Result;
 use cranelift_codegen::ir::{
     AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, TrapCode, UserFuncName,
@@ -280,18 +281,9 @@ pub struct UnitCodegenContext<'a> {
 ///   entry-file free function reaches the linker as a bare name, which makes
 ///   that the only declaration this check can fire on.
 /// * `willow__*` with two underscores, which no runtime symbol uses.
+#[cfg(test)]
 fn is_reserved_symbol(symbol: &str) -> bool {
-    if symbol == USER_MAIN_SYMBOL || symbols::is_mangled_symbol(symbol) {
-        return false;
-    }
-    if abi::RUNTIME_SYMBOLS
-        .iter()
-        .any(|runtime| runtime.name == symbol)
-    {
-        return true;
-    }
-    symbol.starts_with("__willow_")
-        || (symbol.starts_with("willow_") && !symbol.starts_with("willow__"))
+    symbols::LinkerNamespace::of(symbol).is_reserved()
 }
 
 /// The source item that claimed a linker symbol.
@@ -604,7 +596,7 @@ impl UnitCodegenContext<'_> {
             span,
         };
 
-        let kind = if !compiler_generated && is_reserved_symbol(symbol) {
+        let kind = if !compiler_generated && symbols::LinkerNamespace::of(symbol).is_reserved() {
             Some(SymbolConflictKind::Reserved)
         } else {
             self.output
@@ -2259,7 +2251,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     }
 
     fn static_call_class_name(&self, class_name: &str) -> String {
-        if class_name == "Self" {
+        if is_self_type_name(class_name) {
             self.locals.current_class.unwrap_or(class_name).to_string()
         } else {
             class_name.to_string()

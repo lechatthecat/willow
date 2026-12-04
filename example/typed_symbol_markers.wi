@@ -1,0 +1,32 @@
+// Receiver and generated-function identities survive generic and default-method lowering.
+import std::collections::Array;
+
+interface Value {
+    fn get(self) -> i64;
+    fn duplicate(self) -> Self;
+    fn doubled(self) -> i64 { return self.get() * 2; }
+}
+
+class Counter implements Value {
+    pub value: i64;
+    pub static mut total: i64 = 0;
+    pub static fn make(value: i64) -> Counter {
+        Self::total = Self::total + 1;
+        return new Counter(value);
+    }
+    pub fn get(self) -> i64 { return self.value; }
+    pub fn duplicate(self) -> Counter { return Self::make(self.value); }
+}
+
+fn identity<T>(value: T) -> T { return value; }
+fn willow__user_helper(value: i64) -> i64 { return value; }
+
+fn main() {
+    let original = Counter::make(21);
+    let value: Value = original;
+    let copy = value.duplicate();
+    let values: Array<i64> = [identity(copy.doubled())];
+    let add = |n: i64| n + Counter::total;
+    println(willow__user_helper(values[0]));
+    println(add(values[0]));
+}

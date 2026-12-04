@@ -2,6 +2,7 @@
 //! conformance methods for the type checker (extracted from `mod.rs`). The
 //! `register_*` entry points stay `pub`; the rest are `pub(super)`.
 
+use crate::semantic::ids::is_self_type_name;
 mod registration;
 
 use crate::qualified_name::QualifiedName;
@@ -167,14 +168,14 @@ impl TypeChecker {
         span: Span,
     ) -> Option<Diagnostic> {
         let m = iface.methods.get(method)?;
-        let is_self = |n: &str| n == "Self";
+        let is_self = |n: &str| is_self_type_name(n);
         let position = if m
             .params
             .iter()
             .any(|ty| super::generics::mentions(ty, is_self))
         {
             "a parameter"
-        } else if m.return_type != Type::Named("Self".into())
+        } else if !matches!(&m.return_type, Type::Named(name) if is_self_type_name(name))
             && super::generics::mentions(&m.return_type, is_self)
         {
             "its result"
@@ -324,7 +325,7 @@ impl TypeChecker {
         };
         // An interface default's receiver is any implementing class, so it
         // has only the interface's methods.
-        if class_name == "Self"
+        if is_self_type_name(&class_name)
             && let Some(interface) = &self.local.self_interface
         {
             let interface = self.diagnostic_type_name(interface);
@@ -607,7 +608,7 @@ impl TypeChecker {
         }
         // An interface default's opaque receiver reaches its interface's
         // methods, whose `Self` stays the receiver.
-        if matches!(obj_ty, Type::Named(n) if n == "Self")
+        if matches!(obj_ty, Type::Named(n) if is_self_type_name(n))
             && let Some((name, type_args)) = match &self.local.self_interface {
                 Some(Type::Named(name)) => Some((name.clone(), Vec::new())),
                 Some(Type::Generic(name, args)) => Some((name.clone(), args.clone())),
@@ -670,7 +671,7 @@ impl TypeChecker {
             // selected return, without traversing every interface signature or
             // broadening the rules for concrete `Self` parameters.
             if let Some(method) = iface.methods.get_mut(method_name)
-                && method.return_type == Type::Named("Self".into())
+                && matches!(&method.return_type, Type::Named(name) if is_self_type_name(name))
             {
                 method.return_type = obj_ty.clone();
             }
@@ -1951,7 +1952,7 @@ impl TypeChecker {
     /// keeps the written spelling while the node's type carries the identity,
     /// and the LIR walker rejects the call as outside its subset.
     pub(super) fn resolve_static_call_class_quiet(&self, class_name: &str) -> Option<String> {
-        if class_name == "Self" {
+        if is_self_type_name(class_name) {
             return self.local.current_class.clone();
         }
         if let Some(receiver) = self.enclosing_static_receiver(class_name) {
@@ -2000,7 +2001,7 @@ impl TypeChecker {
         if let Some(receiver) = self.enclosing_static_receiver(class_name) {
             return Some(receiver.to_string());
         }
-        if class_name != "Self" {
+        if !is_self_type_name(class_name) {
             // The same answer [`Self::resolve_static_call_class_quiet`] gives,
             // with the diagnostics a bad std path owes. `check_expr` records
             // what the written class resolved to, per expression, so HIR

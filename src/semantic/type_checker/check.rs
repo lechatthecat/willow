@@ -2,6 +2,7 @@
 //! stays `pub` (the entry point); the rest are `pub(super)`. As a child module
 //! these reach `TypeChecker`'s private fields/methods.
 
+use crate::semantic::ids::is_self_type_name;
 mod effects;
 mod statements;
 
@@ -965,7 +966,7 @@ impl TypeChecker {
                 let (Type::Named(name) | Type::Generic(name, _)) = ty else {
                     return None;
                 };
-                let name = if name == "Self" && self.local.self_interface.is_some() {
+                let name = if is_self_type_name(name) && self.local.self_interface.is_some() {
                     self.local.current_class.as_ref().unwrap_or(name)
                 } else {
                     name

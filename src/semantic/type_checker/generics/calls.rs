@@ -1,5 +1,6 @@
 //! Generic function argument checking, inference and specialization.
 use super::*;
+use crate::semantic::ids::is_self_type_name;
 
 struct GenericCallArguments {
     params: Vec<Type>,
@@ -57,10 +58,10 @@ impl TypeChecker {
         let Some(interface) = self.local.self_interface.clone() else {
             return Some(ty);
         };
-        if matches!(&ty, Type::Named(name) if name == "Self") {
+        if matches!(&ty, Type::Named(name) if is_self_type_name(name)) {
             return Some(interface);
         }
-        if !mentions(&ty, |name| name == "Self") {
+        if !mentions(&ty, is_self_type_name) {
             return Some(ty);
         }
         let interface = self.diagnostic_type_name(&interface);

@@ -1,3 +1,5 @@
+use crate::qualified_name::SyntheticKind;
+use crate::semantic::ids::synthetic_name_kind;
 use crate::{parser::ast::Type, semantic::symbols::SymbolTable};
 
 /// Full invariant signature. Capturing and noncapturing values share a key
@@ -19,7 +21,10 @@ pub(crate) fn type_key(symbols: &SymbolTable, ty: &Type) -> Option<String> {
                 append(symbols, ret, depth + 1, out)?;
             }
             Type::Generic(name, args) => {
-                if name.contains("$mono$") {
+                if matches!(
+                    synthetic_name_kind(name),
+                    SyntheticKind::Monomorph | SyntheticKind::NominalAlias
+                ) {
                     return None;
                 }
                 let nominal = Type::Named(name.clone());
@@ -51,11 +56,18 @@ pub(crate) fn type_key(symbols: &SymbolTable, ty: &Type) -> Option<String> {
             Type::Never => out.push('!'),
             // An argument alias names one declaration exactly, unless it
             // aliases another instantiation whose key drops type arguments.
-            Type::Named(name) if name.contains("$mono$") => {
-                if !name.starts_with("$type$mono$")
-                    || symbols.nominal_declared_name(name)?.contains("$mono$")
-                {
-                    return None;
+            Type::Named(name) => {
+                match synthetic_name_kind(name) {
+                    SyntheticKind::Monomorph => return None,
+                    SyntheticKind::NominalAlias
+                        if matches!(
+                            synthetic_name_kind(symbols.nominal_declared_name(name)?),
+                            SyntheticKind::Monomorph | SyntheticKind::NominalAlias
+                        ) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
                 }
                 out.push_str(&symbols.type_key(ty)?);
             }
@@ -71,6 +83,61 @@ pub(crate) fn type_key(symbols: &SymbolTable, ty: &Type) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn function_flow_signature_uses_creation_markers_not_monomorph_spelling() {
+        use crate::diagnostics::Span;
+        use crate::semantic::ids::{SymbolInterner, register_synthetic_name};
+        use crate::semantic::symbols::EnumInfo;
+        let owner = SymbolInterner::new();
+        let _scope = owner.enter();
+        let mut symbols = SymbolTable::default();
+        let mut declare = |alias: &str, name: &str, offset| {
+            symbols.define_enum(
+                alias.into(),
+                EnumInfo {
+                    name: name.into(),
+                    public: true,
+                    type_params: vec![],
+                    variants: vec![],
+                    declaration_span: Span::new(offset, offset + 1, 1, 1),
+                },
+            );
+        };
+        declare("Plain", "Plain", 1);
+        declare("$type$mono$unregistered", "$type$mono$unregistered", 2);
+        declare("alias_without_prefix", "Plain", 1);
+        declare("instance_without_prefix", "instance_without_prefix", 3);
+        declare("alias_of_instance", "instance_without_prefix", 3);
+        register_synthetic_name("alias_without_prefix", "Plain", SyntheticKind::NominalAlias);
+        register_synthetic_name(
+            "instance_without_prefix",
+            "Template",
+            SyntheticKind::Monomorph,
+        );
+        register_synthetic_name(
+            "alias_of_instance",
+            "instance_without_prefix",
+            SyntheticKind::NominalAlias,
+        );
+        let named = |name: &str| Type::Named(name.into());
+        assert_eq!(
+            type_key(&symbols, &named("Plain")),
+            type_key(&symbols, &named("alias_without_prefix"))
+        );
+        assert!(type_key(&symbols, &named("Plain")).is_some());
+        assert!(type_key(&symbols, &named("$type$mono$unregistered")).is_some());
+        assert!(type_key(&symbols, &named("instance_without_prefix")).is_none());
+        assert!(type_key(&symbols, &named("alias_of_instance")).is_none());
+        for name in ["instance_without_prefix", "alias_without_prefix"] {
+            assert!(type_key(&symbols, &Type::Generic(name.into(), vec![Type::I64])).is_none());
+        }
+        let nested = Type::Fn(
+            vec![named("alias_without_prefix")],
+            Box::new(named("alias_of_instance")),
+        );
+        assert!(type_key(&symbols, &nested).is_none());
+    }
+
     #[test]
     fn function_flow_signature_preserves_all_dimensions() {
         let symbols = SymbolTable::default();

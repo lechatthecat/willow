@@ -1,5 +1,6 @@
 //! Exact subtree keys for the checker's whole-type annotation rewrites.
 use super::{HashMap, PartialCheckerTables, Type};
+use crate::semantic::ids::is_self_type_name;
 use std::borrow::Cow;
 use std::mem::{Discriminant, discriminant};
 use std::sync::{Arc, OnceLock};
@@ -244,12 +245,12 @@ impl<'a> Output<'a> {
             // Whole-type rewrites can introduce Self anywhere in their output.
             Self::Copy(ty) => match receiver {
                 Some(receiver) => {
-                    ty.substitute_names(|name| (name == "Self").then(|| receiver.clone()))
+                    ty.substitute_names(|name| (is_self_type_name(name)).then(|| receiver.clone()))
                 }
                 None => ty.clone(),
             },
             Self::Named(name) => match receiver {
-                Some(receiver) if name == "Self" => receiver.clone(),
+                Some(receiver) if is_self_type_name(&name) => receiver.clone(),
                 _ => Type::Named(name.into_owned()),
             },
             Self::Array => Type::Array(Box::new(values.pop().expect("element"))),

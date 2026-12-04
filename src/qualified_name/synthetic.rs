@@ -21,6 +21,7 @@ use std::collections::HashMap;
 pub enum SyntheticKind {
     #[default]
     Source,
+    Lambda,
     InterfaceDefault,
     ContractArity,
     ContractInto,

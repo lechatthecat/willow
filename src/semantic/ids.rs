@@ -38,6 +38,16 @@ pub fn package_namespace(package: &crate::package::PackageIdentity) -> String {
     format!("$pkg{hash:032x}")
 }
 
+/// Resolve the source adapter through the session's typed receiver identity.
+/// Qualified declarations named `Self` remain ordinary nominal types.
+pub(crate) fn is_self_type_name(name: &str) -> bool {
+    let symbols = SymbolInterner::current();
+    let table = symbols.inner.table.borrow();
+    table
+        .find_type(None, None, name)
+        .is_some_and(|id| table.self_type == Some(id))
+}
+
 /// Register provenance at the point a compiler spelling is created.
 pub(crate) fn register_synthetic_name(name: &str, source: &str, kind: SyntheticKind) {
     SymbolInterner::current().with_table_mut(|table| table.names.register(name, source, kind));
@@ -243,6 +253,9 @@ struct SymbolTable {
     strings: HashSet<Arc<str>>,
     types: Vec<TypeName>,
     type_ids: HashMap<TypeName, TypeId>,
+    /// Reserved receiver identities, seeded once per session.
+    self_type: Option<TypeId>,
+    self_value: Option<TypeId>,
     functions: Vec<FunctionName>,
     // Only synthetic Option/Result leaf targets have entries. Decode their
     // canonical symbol once, including when a persisted graph is restored.
@@ -349,6 +362,8 @@ impl SymbolInterner {
         });
         {
             let mut table = inner.table.borrow_mut();
+            table.self_type = Some(table.type_id(None, None, "Self"));
+            table.self_value = Some(table.type_id(None, None, "self"));
             table
                 .names
                 .register(LOCAL_NAMESPACE, "", SyntheticKind::LocalNamespace);
@@ -593,6 +608,11 @@ impl TypeId {
         self.0
             .with_table(|table| table.types[self.0.index as usize].clone())
     }
+    /// Whether this identity is the unqualified receiver placeholder.
+    pub(crate) fn is_self_type(self) -> bool {
+        self.0.with_table(|table| table.self_type == Some(self))
+    }
+
     pub fn local(name: impl AsRef<str>) -> Self {
         Self::intern(None, name.as_ref())
     }
@@ -819,11 +839,11 @@ impl FunctionId {
     /// are process-unique and the spelling is not a legal identifier, so it
     /// cannot collide with a source function.
     pub fn lambda(body: crate::parser::ast::BodyId) -> Self {
-        Self::free(format!("<lambda {body}>"))
+        Self::synthetic_free(format!("<lambda {body}>"), SyntheticKind::Lambda)
     }
     /// Whether this is the identity of a lambda body ([`Self::lambda`]).
     pub fn is_lambda(&self) -> bool {
-        self.name().starts_with("<lambda ")
+        self.synthetic_kind() == SyntheticKind::Lambda
     }
     /// Legacy spelling qualification. Resolved declarations retain their identity;
     /// consumer aliases belong in the scope, not in the canonical symbol.
@@ -916,7 +936,9 @@ impl FunctionId {
         }
     }
     pub fn resolve_self_owner(self, owner: &TypeId) -> Self {
-        if matches!(self.owner().as_deref(), Some("Self" | "self")) {
+        if self.owner_type().is_some_and(|id| {
+            id.0.with_table(|table| table.self_type == Some(id) || table.self_value == Some(id))
+        }) {
             Self::synthetic_method(*owner, self.name(), self.synthetic_kind())
         } else {
             self
@@ -1743,6 +1765,71 @@ mod codegen_scope_tests {
 #[cfg(test)]
 mod synthetic_identity_tests {
     use super::*;
+
+    #[test]
+    fn typed_receiver_identity_preserves_scope_and_roundtrips() {
+        for _ in 0..2 {
+            let symbols = SymbolInterner::new();
+            let _scope = symbols.enter();
+            let receiver = TypeId::local("Self");
+            assert!(receiver.is_self_type());
+            for spelling in ["self", "Selfish", "m::Self", "Self::Member", "Other", ""] {
+                assert!(!is_self_type_name(spelling), "{spelling}");
+            }
+            assert!(!receiver.in_namespace("m").is_self_type());
+            let wire = serde_json::to_string(&receiver).unwrap();
+            let restored: TypeId = serde_json::from_str(&wire).unwrap();
+            assert!(restored.is_self_type());
+            let target = TypeId::local("Concrete");
+            for name in ["Self", "self"] {
+                assert_eq!(
+                    FunctionId::method(TypeId::local(name), "run").resolve_self_owner(&target),
+                    FunctionId::method(target, "run")
+                );
+            }
+            let ordinary = FunctionId::method(TypeId::local("Selfish"), "run");
+            assert_eq!(ordinary.resolve_self_owner(&target), ordinary);
+        }
+    }
+
+    #[test]
+    fn typed_lambda_identity_ignores_spelling_and_survives_rebinding() {
+        let lambda = FunctionId::lambda(crate::parser::ast::BodyId::fresh());
+        assert!(lambda.is_lambda());
+        assert!(!FunctionId::free(lambda.name()).is_lambda());
+        assert!(!FunctionId::free("<lambda forged>").is_lambda());
+        let ordinary_spelling = FunctionId::synthetic_free("ordinary", SyntheticKind::Lambda);
+        assert!(ordinary_spelling.is_lambda());
+        assert!(lambda.in_namespace("module").is_lambda());
+        let encoded = serde_json::to_string(&lambda).unwrap();
+        let other = SymbolInterner::new();
+        let _scope = other.enter();
+        let restored: FunctionId = serde_json::from_str(&encoded).unwrap();
+        assert!(restored.is_lambda());
+        assert_eq!(restored.to_string(), lambda.to_string());
+        assert_ne!(restored, lambda);
+    }
+
+    #[test]
+    fn typed_marker_queries_do_not_grow_the_interner() {
+        for count in [1, 16, 128, 1024] {
+            let symbols = SymbolInterner::new();
+            let _scope = symbols.enter();
+            let receiver = TypeId::local("Self");
+            let lambda = FunctionId::lambda(crate::parser::ast::BodyId::fresh());
+            let before = symbols.inner.table.borrow().requests;
+            for _ in 0..count {
+                assert!(receiver.is_self_type());
+                assert!(lambda.is_lambda());
+                assert!(is_self_type_name("Self"));
+                assert!(!is_self_type_name("unregistered"));
+            }
+            let table = symbols.inner.table.borrow();
+            assert_eq!(table.requests, before);
+            assert_eq!(table.types.len(), 2);
+            assert_eq!(table.functions.len(), 1);
+        }
+    }
 
     #[test]
     fn synthetic_identity_twenty_creation_and_rebinding_perspectives() {

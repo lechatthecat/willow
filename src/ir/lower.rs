@@ -21,6 +21,7 @@
 //! rather than silently dropping work, so later slices can extend coverage
 //! incrementally without changing behavior.
 
+use crate::semantic::ids::is_self_type_name;
 pub(super) mod defer_stability;
 mod expressions;
 mod normalization;
@@ -1129,9 +1130,9 @@ impl<'a, 'unit> LowerCtx<'a, 'unit> {
     fn expr_type(&self, id: &ExprId) -> Option<Type> {
         let ty = self.tables.expr_types?.get(id)?;
         Some(match &self.receiver {
-            Some(receiver) => {
-                ty.array_storage_type_with(|name| (name == "Self").then(|| receiver.clone()))
-            }
+            Some(receiver) => ty.array_storage_type_with(|name| {
+                (is_self_type_name(name)).then(|| receiver.clone())
+            }),
             None => ty.array_storage_type(),
         })
     }
@@ -1613,7 +1614,7 @@ fn lower_stmt(stmt: &Stmt, ctx: &mut LowerCtx) -> Result<HirStmt, Diagnostic> {
         }
         Stmt::StaticFieldAssign(s) => {
             let value = lower_expr(&s.value, ctx)?;
-            let source = if s.class == "Self" {
+            let source = if is_self_type_name(&s.class) {
                 ctx.current_class.as_deref().unwrap_or(&s.class)
             } else {
                 &s.class

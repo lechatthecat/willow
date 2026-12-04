@@ -1,6 +1,7 @@
 //! Type representation and layout eligibility.
 
 use super::*;
+use crate::semantic::ids::is_self_type_name;
 
 pub(super) fn scalar(ty: &Type) -> bool {
     matches!(
@@ -471,7 +472,7 @@ impl LirTypeCtx<'_> {
     /// the emitter will go on to resolve it to. Outside a class body, and in
     /// any other spelling, the name is returned unchanged.
     pub(super) fn resolved_class<'n>(&'n self, class: &'n str) -> &'n str {
-        if class == "Self" {
+        if is_self_type_name(class) {
             self.self_class.unwrap_or(class)
         } else {
             class
