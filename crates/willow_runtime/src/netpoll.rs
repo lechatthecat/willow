@@ -1,3 +1,4 @@
+use crate::diagnostic_settings::StressKind;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -526,7 +527,7 @@ pub(crate) fn wait_and_wake(timeout: Option<Duration>) -> usize {
         crate::scheduler::willow_sched_wake(task_id);
     }
     if count > 0 {
-        crate::gc::stress_collect("scheduler");
+        crate::gc::stress_collect(StressKind::Scheduler);
     }
     count
 }
@@ -561,7 +562,7 @@ pub extern "C" fn willow_netpoll_register(fd: i64, interest: i32) -> i32 {
             i64::from(interest_bits),
         );
     }
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     result
 }
 
@@ -584,7 +585,7 @@ pub extern "C" fn willow_netpoll_reregister(fd: i64, interest: i32) -> i32 {
             i64::from(interest_bits),
         );
     }
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     result
 }
 

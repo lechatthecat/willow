@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostic_settings::StressKind;
 
 /// # Safety
 /// A non-null address must be exclusive header-aligned space for the complete header and
@@ -75,7 +76,7 @@ pub(super) fn allocation_should_collect_with_sync_in(
     owner: &crate::runtime::Runtime,
     sync: bool,
 ) -> bool {
-    let stress = owner.diagnostics.stress_enabled("alloc");
+    let stress = owner.diagnostics.stress_enabled(StressKind::Alloc);
     if !stress && owner.gc.collection_busy.load(Ordering::Acquire) {
         return false;
     }
@@ -130,7 +131,9 @@ pub(super) fn allocation_policy_due_in(
 }
 
 pub(super) fn minor_stress_enabled_in(owner: &crate::runtime::Runtime) -> bool {
-    owner.diagnostics.stress_enabled("minor") || owner.diagnostics.stress_enabled("relocate")
+    owner
+        .diagnostics
+        .stress_enabled(StressKind::MinorOrRelocate)
 }
 
 pub(super) fn allocation_should_minor_collect_in(owner: &crate::runtime::Runtime) -> bool {
@@ -235,6 +238,7 @@ pub extern "C" fn willow_gc_set_memory_limit(bytes: u64) -> u64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub unsafe extern "C" fn willow_gc_init() {
+    crate::runtime::current().diagnostics.initialize_stress();
     // SAFETY: The caller has quiesced this runtime and relinquished access to its old heap.
     unsafe { reset_internal() };
     // Generated array fast paths can allocate a reference buffer before any
@@ -457,7 +461,7 @@ pub(super) unsafe fn tlab_alloc_slow_in(
     else {
         crate::failure::resource_exhausted(format_args!("TLAB allocation size overflow"));
     };
-    let stress = owner.diagnostics.stress_enabled("alloc");
+    let stress = owner.diagnostics.stress_enabled(StressKind::Alloc);
     let small = total_size <= GC_TLAB_MAX_OBJECT_SIZE;
     let (fast_bytes, minor_due, cached, major_due, storage_allocator) = {
         let mut state = owner
@@ -593,7 +597,7 @@ pub(super) unsafe fn tlab_alloc_slow_in(
     let tls = unsafe { tlab_state_at(state_address) };
     // Relocation stress closes the TLAB after one object, so every generated
     // allocation returns here and runs a moving minor collection first.
-    let limit = if owner.diagnostics.stress_enabled("relocate") {
+    let limit = if owner.diagnostics.stress_enabled(StressKind::Relocate) {
         total_size
     } else {
         GC_TLAB_CHUNK_SIZE
@@ -749,7 +753,7 @@ pub(super) unsafe fn allocate_object(
     let owner = crate::runtime::current();
     sweep::assist_in(owner);
     assist_concurrent_mark_in(owner, total_size);
-    let stress = owner.diagnostics.stress_enabled("alloc");
+    let stress = owner.diagnostics.stress_enabled(StressKind::Alloc);
     // A due check charges the chunk it covers against the lock-free headroom
     // first; only an exhausted headroom consults the policy under the lock.
     if (stress

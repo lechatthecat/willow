@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostic_settings::StressKind;
 
 const SMALL_OBJECT_SIZE: usize = GC_HEADER_SIZE + 8;
 
@@ -23,7 +24,7 @@ fn new_tlab_state() -> TestTlab {
 // that count allocator reuse, or root tens of thousands of objects while
 // allocating, measure something else under it (or become quadratic).
 fn skip_under_alloc_stress(test_name: &str, reason: &str) -> bool {
-    if gc_stress_enabled("alloc") {
+    if gc_stress_enabled(StressKind::Alloc) {
         eprintln!("SKIP {test_name}: WILLOW_GC_STRESS=alloc (including all) {reason}");
         return true;
     }
@@ -34,7 +35,7 @@ fn skip_under_alloc_stress(test_name: &str, reason: &str) -> bool {
 // the slow allocation directly to old regions and leaves no TLAB to fill.
 // Keep stress enabled for the process; skip only these incompatible fixtures.
 fn skip_nursery_tlab_fixture(test_name: &str) -> bool {
-    if gc_stress_enabled("alloc") {
+    if gc_stress_enabled(StressKind::Alloc) {
         eprintln!(
             "SKIP {test_name}: WILLOW_GC_STRESS=alloc (including all) bypasses TLABs; \
              rerun without alloc/all to exercise nursery-chunk assertions"
@@ -50,7 +51,7 @@ fn skip_filled_tlab_fixture(test_name: &str) -> bool {
     if skip_nursery_tlab_fixture(test_name) {
         return true;
     }
-    if gc_stress_enabled("relocate") {
+    if gc_stress_enabled(StressKind::Relocate) {
         eprintln!(
             "SKIP {test_name}: WILLOW_GC_STRESS=relocate limits TLABs to one object; \
              rerun without relocate/all to exercise filled-chunk assertions"
@@ -173,7 +174,7 @@ fn stress_region_01_middle_hole_churn_reuses_one_region() {
         willow_gc_old_region_allocations() - initial_allocations,
         200_000
     );
-    if gc_stress_enabled("alloc") {
+    if gc_stress_enabled(StressKind::Alloc) {
         // Collection before every allocation (also in `all`) reclaims the
         // setup garbage before `right` exists. The two roots are adjacent,
         // so churn recycles the bump tail, not an interior free span. Sweep
@@ -538,7 +539,7 @@ fn stress_region_07_deterministic_random_graph_matches_reachability_model() {
     reset_gc();
     // Allocation stress collects before every allocation: retaining N roots
     // necessarily visits 1 + ... + N objects. Bound that mode's fixture size.
-    let objects_count = if gc_stress_enabled("alloc") {
+    let objects_count = if gc_stress_enabled(StressKind::Alloc) {
         512
     } else {
         18_000

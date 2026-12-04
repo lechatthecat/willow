@@ -1,6 +1,7 @@
 //! C ABI entry points for channels and select.
 
 use super::*;
+use crate::diagnostic_settings::StressKind;
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
@@ -294,7 +295,7 @@ fn park_receiver(
         );
     }
     if current != 0 {
-        crate::gc::stress_collect("scheduler");
+        crate::gc::stress_collect(StressKind::Scheduler);
     }
     0
 }

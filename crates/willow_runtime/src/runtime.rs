@@ -227,6 +227,7 @@ impl Runtime {
     /// mix instances. Test fixtures may switch a thread between runtimes; the
     /// served old-generation buffer is retired from the previous runtime first.
     pub(crate) fn select_for_thread(&'static self) {
+        self.diagnostics.initialize_stress();
         assert!(
             crate::gc::registration_permits_selection(self),
             "a registered mutator thread cannot change the runtime it serves"

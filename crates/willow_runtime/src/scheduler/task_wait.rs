@@ -18,6 +18,7 @@
 //! and unwinds the caller's chain through its cleanup edges.
 
 use super::*;
+use crate::diagnostic_settings::StressKind;
 
 /// Whether the caller runs on a scheduler-managed native task stack.
 #[inline]
@@ -170,7 +171,7 @@ pub extern "C" fn willow_task_yield() {
         return;
     }
     // The Yield poll code itself requeues the task; no task-table flag needed.
-    crate::gc::stress_collect("await");
+    crate::gc::stress_collect(StressKind::Await);
     park(RUNTIME_POLL_YIELD);
 }
 

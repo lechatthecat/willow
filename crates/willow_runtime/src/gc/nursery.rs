@@ -254,7 +254,7 @@ mod tests {
             // size and tracing metadata describe the object initialized here.
             assert!(!unsafe { willow_gc_alloc_slow(tls.as_ptr(), 0, 0, 8, 0) }.is_null());
         }
-        if gc_stress_enabled("alloc") {
+        if gc_stress_enabled(StressKind::Alloc) {
             assert_eq!(runtime().heap.lock().unwrap().major_collections - before, 8);
         }
         crate::gc::minor_collect_internal();

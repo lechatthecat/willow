@@ -1,6 +1,7 @@
 //! Lazily sampled, runtime-owned diagnostic options.
 
 use std::ffi::{OsStr, OsString};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use willow_abi::environment::Setting;
 
@@ -35,6 +36,8 @@ pub(crate) struct RuntimeDiagnostics {
     pub(crate) task_trace: LazyLock<bool>,
     pub(crate) gc_trace_version: LazyLock<u8>,
     pub(crate) gc_stress_modes: LazyLock<StressModes>,
+    // Published during runtime startup, before any mutator can allocate.
+    stress_bits: AtomicU8,
     pub(crate) stress_override: RuntimeStressOverride,
     pub(crate) gc_verify_no_pin: LazyLock<bool>,
     pub(crate) gc_log: LazyLock<Presence>,
@@ -111,6 +114,7 @@ impl RuntimeDiagnostics {
                 }
             }),
             stress_override: new_stress_override(),
+            stress_bits: AtomicU8::new(0),
             gc_stress_modes: LazyLock::new(|| {
                 parse_gc_stress_modes(&Setting::GcStress.unicode().unwrap_or_default())
             }),
@@ -142,27 +146,38 @@ pub(crate) fn gc_trace_path() -> Option<OsString> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StressModes(u8);
 
-impl StressModes {
-    const ALL: u8 = 1 << 5;
+/// Compile-time masks for stress sites; strings are confined to configuration parsing.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub(crate) enum StressKind {
+    Alloc = 1,
+    Minor = 1 << 1,
+    Relocate = 1 << 2,
+    Await = 1 << 3,
+    Scheduler = 1 << 4,
+    MinorOrRelocate = (1 << 1) | (1 << 2),
+}
 
-    #[inline]
+impl StressModes {
+    const ALL: u8 = (1 << 5) - 1;
+
     fn bit(kind: &str) -> u8 {
         #[cfg(test)]
         tests::record_stress_classification();
         match kind {
-            "alloc" => 1,
-            "minor" => 1 << 1,
-            "relocate" => 1 << 2,
-            "await" => 1 << 3,
-            "scheduler" => 1 << 4,
+            "alloc" => StressKind::Alloc as u8,
+            "minor" => StressKind::Minor as u8,
+            "relocate" => StressKind::Relocate as u8,
+            "await" => StressKind::Await as u8,
+            "scheduler" => StressKind::Scheduler as u8,
             "all" => Self::ALL,
             _ => 0,
         }
     }
 
-    #[inline]
-    pub(crate) fn enabled(self, kind: &str) -> bool {
-        self.0 & (Self::ALL | Self::bit(kind)) != 0
+    #[inline(always)]
+    pub(crate) fn enabled(self, kind: StressKind) -> bool {
+        self.0 & kind as u8 != 0
     }
 
     #[inline]
@@ -218,7 +233,7 @@ pub(crate) fn stop_trace_capacity() -> Option<usize> {
 }
 
 trait StressOverride {
-    fn enabled(&self, kind: &str, configured: impl FnOnce() -> bool) -> bool;
+    fn enabled(&self, kind: StressKind, configured: impl FnOnce() -> bool) -> bool;
 }
 
 #[cfg(not(test))]
@@ -231,7 +246,7 @@ impl RuntimeStressOverride {
 }
 #[cfg(not(test))]
 impl StressOverride for RuntimeStressOverride {
-    fn enabled(&self, _kind: &str, configured: impl FnOnce() -> bool) -> bool {
+    fn enabled(&self, _kind: StressKind, configured: impl FnOnce() -> bool) -> bool {
         configured()
     }
 }
@@ -240,7 +255,7 @@ impl StressOverride for RuntimeStressOverride {
 pub(crate) type RuntimeStressOverride = std::sync::Mutex<Option<StressModes>>;
 #[cfg(test)]
 impl StressOverride for RuntimeStressOverride {
-    fn enabled(&self, kind: &str, configured: impl FnOnce() -> bool) -> bool {
+    fn enabled(&self, kind: StressKind, configured: impl FnOnce() -> bool) -> bool {
         let modes = self.lock().unwrap_or_else(|p| p.into_inner());
         match &*modes {
             Some(modes) => modes.enabled(kind),
@@ -274,10 +289,18 @@ impl RuntimeDiagnostics {
             .is_some_and(|modes| modes.verifies_publication())
     }
 
-    #[inline]
-    pub(crate) fn stress_enabled(&self, kind: &str) -> bool {
-        self.stress_override
-            .enabled(kind, || self.gc_stress_modes.enabled(kind))
+    /// Called by `willow_gc_init` before generated code and by test runtime selection.
+    /// The source is sampled only once, including across heap resets.
+    pub(crate) fn initialize_stress(&self) {
+        self.stress_bits
+            .store(self.gc_stress_modes.0, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn stress_enabled(&self, kind: StressKind) -> bool {
+        self.stress_override.enabled(kind, || {
+            StressModes(self.stress_bits.load(Ordering::Relaxed)).enabled(kind)
+        })
     }
 }
 

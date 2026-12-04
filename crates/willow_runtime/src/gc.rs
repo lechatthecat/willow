@@ -1,4 +1,5 @@
 mod allocation;
+use crate::diagnostic_settings::StressKind;
 pub use allocation::*;
 
 // GC Runtime — non-moving old generation + copying young generation
@@ -1669,7 +1670,8 @@ pub extern "C" fn willow_gc_minor_collect() {
 /// The variable is read once: every slow-path allocation asks for it several
 /// times, and `std::env::var` costs a `getenv` scan plus, on Windows, a heap
 /// allocation for the key on each call.
-pub(crate) fn gc_stress_enabled(kind: &str) -> bool {
+#[inline(always)]
+pub(crate) fn gc_stress_enabled(kind: StressKind) -> bool {
     crate::runtime::current().diagnostics.stress_enabled(kind)
 }
 
@@ -1719,11 +1721,13 @@ impl Drop for GcStressTestScope {
     }
 }
 
-pub(crate) fn stress_collect(kind: &str) {
+#[inline(always)]
+pub(crate) fn stress_collect(kind: StressKind) {
     stress_collect_in(crate::runtime::current(), kind);
 }
 
-pub(crate) fn stress_collect_in(owner: &crate::runtime::Runtime, kind: &str) {
+#[inline(always)]
+pub(crate) fn stress_collect_in(owner: &crate::runtime::Runtime, kind: StressKind) {
     if owner.diagnostics.stress_enabled(kind) {
         let _ = try_collect_internal_in(owner);
     }

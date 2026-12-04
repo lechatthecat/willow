@@ -1,5 +1,6 @@
 //! Shard-grouped wake publication.
 use super::*;
+use crate::diagnostic_settings::StressKind;
 
 /// Reuse the buffers across channel notifications. Results last until the next batch.
 #[derive(Default)]
@@ -126,7 +127,7 @@ pub(crate) fn wake_channel_owners(ids: &[u64], scratch: &mut WakeBatchScratch) {
         scratch.terminal.clear();
         return;
     }
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     wake_tasks_outcome_in(global_task_table(), global_run_queues(), ids, scratch);
     let worker = current_task_id().map(|_| current_worker());
     for &id in &scratch.enqueued {
@@ -137,7 +138,7 @@ pub(crate) fn wake_channel_owners(ids: &[u64], scratch: &mut WakeBatchScratch) {
             0,
         );
     }
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
 }
 
 #[cfg(test)]

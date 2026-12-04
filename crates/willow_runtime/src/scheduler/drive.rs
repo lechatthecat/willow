@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostic_settings::StressKind;
 
 // Drive the global scheduler until no task is ready (idle). Each ready task is
 // polled once: `Ready` completes it (and unroots its frame); `Pending` parks it
@@ -1258,7 +1259,7 @@ pub(super) fn wake_netpoll_in(
         wake_task_in(&components.tasks, &components.run_queues, task);
     }
     if count > 0 {
-        crate::gc::stress_collect_in(owner, "scheduler");
+        crate::gc::stress_collect_in(owner, StressKind::Scheduler);
     }
     count
 }
@@ -1329,7 +1330,7 @@ pub(super) fn scheduler_idle_step(
                 (None, None) => None,
             };
             if wake_netpoll_in(owner, components, timeout) > 0 {
-                crate::gc::stress_collect_in(owner, "scheduler");
+                crate::gc::stress_collect_in(owner, StressKind::Scheduler);
                 return true;
             }
             // Parallel polling uses a bounded wait so worker 0 can also service
@@ -1364,7 +1365,7 @@ pub(super) fn scheduler_idle_step(
             }
             let woken = wake_due_timers_in(components, crate::timer::scheduler_now());
             for _ in 0..woken {
-                crate::gc::stress_collect_in(owner, "scheduler");
+                crate::gc::stress_collect_in(owner, StressKind::Scheduler);
             }
             true
         }
@@ -1653,7 +1654,7 @@ pub(super) fn scheduler_run_loop_in(
         // holds back the frames retired during it.
         release_quiescent_frame_roots_in(owner, components, false);
         for _ in 0..woken_timers {
-            crate::gc::stress_collect_in(owner, "scheduler");
+            crate::gc::stress_collect_in(owner, StressKind::Scheduler);
         }
         let Some((id, work)) = next else {
             crate::observation::SchedulerHooks::idle(|| owner, 0);
@@ -1843,7 +1844,7 @@ pub(super) fn scheduler_run_loop_in(
                 0,
             );
             drain_terminal_cleanups_in(owner, components);
-            crate::gc::stress_collect_in(owner, "scheduler");
+            crate::gc::stress_collect_in(owner, StressKind::Scheduler);
             drop(unit);
             finish_active_poll(shared);
             owner.parking.notify_worker(0);
@@ -1871,15 +1872,15 @@ pub(super) fn scheduler_run_loop_in(
                 0,
             );
             drain_terminal_cleanups_in(owner, components);
-            crate::gc::stress_collect_in(owner, "await");
-            crate::gc::stress_collect_in(owner, "scheduler");
+            crate::gc::stress_collect_in(owner, StressKind::Await);
+            crate::gc::stress_collect_in(owner, StressKind::Scheduler);
             drop(unit);
             finish_active_poll(shared);
             owner.parking.notify_worker(0);
             record_completed_task(&mut completed, shared);
             continue;
         };
-        crate::gc::stress_collect_in(owner, "await");
+        crate::gc::stress_collect_in(owner, StressKind::Await);
         crate::observability::record(
             crate::observability::RuntimeEventKind::TaskPoll,
             Some(worker),
@@ -2068,8 +2069,8 @@ pub(super) fn scheduler_run_loop_in(
             // off the scheduler metadata mutex.
             drain_terminal_cleanups_in(owner, components);
         }
-        crate::gc::stress_collect_in(owner, "await");
-        crate::gc::stress_collect_in(owner, "scheduler");
+        crate::gc::stress_collect_in(owner, StressKind::Await);
+        crate::gc::stress_collect_in(owner, StressKind::Scheduler);
         // Keep this worker visible as active through the post-poll GC
         // boundaries. Otherwise worker 0 can leave the scoped pool and wait to
         // join this worker while its collection is waiting for worker 0 to

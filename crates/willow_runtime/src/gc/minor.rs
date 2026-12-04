@@ -1,5 +1,6 @@
 //! Stop-the-world minor collection, survivor copying, and tenuring.
 
+use crate::diagnostic_settings::StressKind;
 use std::alloc::{Layout, dealloc};
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
@@ -2127,7 +2128,7 @@ impl Drop for SurvivorAdmission<'_> {
 /// Debug builds and relocation stress poison every moved source payload,
 /// which needs the per-object sweep walk of each source chunk.
 fn moved_sources_poisoned(diagnostics: &crate::diagnostic_settings::RuntimeDiagnostics) -> bool {
-    cfg!(debug_assertions) || diagnostics.stress_enabled("relocate")
+    cfg!(debug_assertions) || diagnostics.stress_enabled(StressKind::Relocate)
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostic_settings::StressKind;
 
 /// Spawn a cooperative task on the global scheduler. The frame is rooted with
 /// the GC so it (and the values it references) survives collection while the
@@ -98,7 +99,7 @@ pub(super) unsafe fn spawn_global_task_initialized_inner(
         id,
         0,
     );
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     id
 }
 
@@ -163,7 +164,7 @@ pub unsafe extern "C" fn willow_sched_wake_many(ids: *const u64, len: usize) {
 /// parked task becomes Ready, avoiding both lost capacity and a thundering
 /// herd when a bounded channel frees one slot.
 pub(crate) fn try_wake_parked_task(id: u64) -> bool {
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     let transitioned = wake_global_task(id);
     if transitioned {
         crate::observability::record(
@@ -173,7 +174,7 @@ pub(crate) fn try_wake_parked_task(id: u64) -> bool {
             0,
         );
     }
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     transitioned
 }
 
@@ -181,7 +182,7 @@ pub(crate) fn try_wake_parked_task(id: u64) -> bool {
 /// a live task that is queued or polling: it may have observed readiness before
 /// this wake. Only terminal owners may lose it; exact cleanup handles races.
 pub(crate) fn wake_channel_owner(id: u64) -> bool {
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     let outcome = wake_global_task_outcome(id);
     if outcome == WakeOutcome::Enqueue {
         crate::observability::record(
@@ -191,7 +192,7 @@ pub(crate) fn wake_channel_owner(id: u64) -> bool {
             0,
         );
     }
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     outcome != WakeOutcome::Terminal
 }
 
@@ -446,9 +447,9 @@ pub(crate) fn task_waiter_count_for_test(task_id: RuntimeTaskId) -> usize {
 /// task state word (a wake landing during a poll is recorded and consumed at the
 /// poll boundary rather than lost).
 pub(crate) fn wake_lock_waiter(task_id: RuntimeTaskId) -> WakeOutcome {
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     let outcome = wake_global_task_outcome(task_id);
-    crate::gc::stress_collect("scheduler");
+    crate::gc::stress_collect(StressKind::Scheduler);
     outcome
 }
 
@@ -850,7 +851,7 @@ pub extern "C" fn willow_sched_frame_root_count() -> u64 {
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_sched_sleep(millis: i64) {
     set_global_wake_after_millis(millis);
-    crate::gc::stress_collect("await");
+    crate::gc::stress_collect(StressKind::Await);
 }
 
 /// Cooperatively yield the currently-running task. The compiler emits this from
@@ -861,7 +862,7 @@ pub extern "C" fn willow_sched_yield() {
     if let Some(id) = current_task_id() {
         global_task_table().with_mut(id, |task| task.yield_requested = true);
     }
-    crate::gc::stress_collect("await");
+    crate::gc::stress_collect(StressKind::Await);
 }
 
 /// Await another task's completion (for `task.join()`): returns 1 if `awaitee`
@@ -877,7 +878,7 @@ pub extern "C" fn willow_sched_await(awaitee: u64) -> i32 {
         Some(_) => 1,
         None => i32::from(tasks.with(awaitee, |_| ()).is_none()),
     };
-    crate::gc::stress_collect("await");
+    crate::gc::stress_collect(StressKind::Await);
     ready
 }
 
@@ -905,7 +906,7 @@ pub unsafe extern "C" fn willow_frame_await(frame: *mut c_void, awaitee: u64) ->
     // SAFETY: The frame owner retains the initialized ABI status word through this atomic
     // access.
     if unsafe { crate::async_frame::frame_is_terminal(frame) } {
-        crate::gc::stress_collect("await");
+        crate::gc::stress_collect(StressKind::Await);
         return 1;
     }
     willow_sched_await(awaitee)

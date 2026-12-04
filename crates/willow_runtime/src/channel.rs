@@ -1,5 +1,6 @@
 //! Channel state, GC integration, ownership cleanup, and wake dispatch.
 
+use crate::diagnostic_settings::StressKind;
 mod abi;
 mod deferred;
 #[cfg(test)]
@@ -982,7 +983,7 @@ fn publish_first_waiter_bounded(
     let (first, count, closed, exhausted) = first;
     // Publication is non-safepointing except for the explicit scheduler stress
     // hook. Keep its optional relocation visible before creating a deferred job.
-    let root = (count != 0 && crate::gc::gc_stress_enabled("scheduler"))
+    let root = (count != 0 && crate::gc::gc_stress_enabled(StressKind::Scheduler))
         .then(|| crate::gc::GcRootHandle::new(raw.cast()));
     let released = publish_waiter_batch(channel, &first[..count], &mut Default::default());
     let raw = root.as_ref().map_or(raw, |root| root.load().cast());

@@ -28,10 +28,22 @@ fn stress_membership_preserves_all_supported_combinations() {
         }
         let modes = parse_gc_stress_modes(&tokens.join(", \t"));
         let all = selected & 32 != 0;
-        for (index, name) in names.iter().enumerate() {
-            assert_eq!(modes.enabled(name), all || selected & (1 << index) != 0);
+        for (index, kind) in [
+            StressKind::Alloc,
+            StressKind::Minor,
+            StressKind::Relocate,
+            StressKind::Await,
+            StressKind::Scheduler,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(modes.enabled(kind), all || selected & (1 << index) != 0);
         }
-        assert_eq!(modes.enabled("unknown"), all);
+        assert_eq!(
+            modes.enabled(StressKind::MinorOrRelocate),
+            all || selected & 6 != 0
+        );
         assert_eq!(modes.verifies_publication(), selected != 0);
     }
 }
@@ -52,6 +64,7 @@ fn stress_enabled_work_is_independent_of_configured_token_count() {
             let mut configured = RuntimeDiagnostics::new();
             configured.gc_stress_modes = LazyLock::new(StressModes::default);
             *LazyLock::force_mut(&mut configured.gc_stress_modes) = modes;
+            configured.initialize_stress();
             let mut overridden = RuntimeDiagnostics::new();
             overridden.gc_stress_modes = LazyLock::new(|| panic!("override must bypass source"));
             *overridden.stress_override.lock().unwrap() = Some(modes);
@@ -60,16 +73,19 @@ fn stress_enabled_work_is_independent_of_configured_token_count() {
                     let before = classifications();
                     let allocated = allocations::thread_allocations();
                     for _ in 0..reads {
-                        assert!(diagnostics.stress_enabled(std::hint::black_box("scheduler")));
-                        assert!(!diagnostics.stress_enabled(std::hint::black_box("relocate")));
+                        assert!(
+                            diagnostics.stress_enabled(std::hint::black_box(StressKind::Scheduler))
+                        );
+                        assert!(
+                            !diagnostics.stress_enabled(std::hint::black_box(StressKind::Relocate))
+                        );
                     }
-                    assert_eq!(classifications() - before, 2 * reads);
+                    assert_eq!(classifications() - before, 0);
                     assert_eq!(allocations::thread_allocations() - allocated, 0);
                 }
                 println!(
-                    "stress-membership tokens={} reads={reads} classifications={} per_owner",
-                    tokens + 1,
-                    2 * reads
+                    "stress-membership tokens={} reads={reads} classifications=0 per_owner",
+                    tokens + 1
                 );
             }
         }
@@ -336,6 +352,8 @@ fn private_runtime_trace_settings_keep_sources_and_owned_modes_separate() {
     second.gc_trace_version = LazyLock::new(|| 4);
     first.gc_stress_modes = LazyLock::new(|| parse_gc_stress_modes("minor"));
     second.gc_stress_modes = LazyLock::new(|| parse_gc_stress_modes("scheduler"));
+    first.initialize_stress();
+    second.initialize_stress();
     std::thread::scope(|scope| {
         for (owner, expected) in [(&first, false), (&second, true)] {
             scope.spawn(crate::runtime::serving(move || {
@@ -355,10 +373,10 @@ fn private_runtime_trace_settings_keep_sources_and_owned_modes_separate() {
     });
     assert_eq!(*first.gc_trace_version, 1);
     assert_eq!(*second.gc_trace_version, 4);
-    assert!(first.stress_enabled("minor"));
-    assert!(!first.stress_enabled("scheduler"));
-    assert!(second.stress_enabled("scheduler"));
-    assert!(!second.stress_enabled("minor"));
+    assert!(first.stress_enabled(StressKind::Minor));
+    assert!(!first.stress_enabled(StressKind::Scheduler));
+    assert!(second.stress_enabled(StressKind::Scheduler));
+    assert!(!second.stress_enabled(StressKind::Minor));
 }
 
 #[test]
@@ -419,18 +437,21 @@ fn private_runtime_history_limits_and_timeout_are_independent() {
 #[test]
 fn private_stress_overrides_do_not_change_other_runtime_settings() {
     std::thread::scope(|scope| {
-        for mode in ["minor", "relocate"] {
+        for (mode, kind) in [
+            ("minor", StressKind::Minor),
+            ("relocate", StressKind::Relocate),
+        ] {
             scope.spawn(crate::runtime::serving(move || {
                 let first = RuntimeDiagnostics::new();
                 let second = RuntimeDiagnostics::new();
                 *first.stress_override.lock().unwrap() = Some(parse_gc_stress_modes(mode));
                 *second.stress_override.lock().unwrap() = Some(StressModes::default());
-                assert!(first.stress_enabled(mode));
-                assert!(!second.stress_enabled(mode));
-                assert!(!first.stress_enabled("alloc"));
+                assert!(first.stress_enabled(kind));
+                assert!(!second.stress_enabled(kind));
+                assert!(!first.stress_enabled(StressKind::Alloc));
                 *first.stress_override.lock().unwrap() = Some(parse_gc_stress_modes("all"));
-                assert!(first.stress_enabled("alloc"));
-                assert!(!second.stress_enabled("alloc"));
+                assert!(first.stress_enabled(StressKind::Alloc));
+                assert!(!second.stress_enabled(StressKind::Alloc));
             }));
         }
     });
@@ -505,6 +526,61 @@ fn publication_stress_implication_without_explicit_flag() {
         output.status.success(),
         "{} {}",
         String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn stress_startup_samples_once_and_publishes_to_workers() {
+    const CHILD: &str = "WILLOW_STRESS_STARTUP_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let owner = crate::runtime::current();
+        let before = classifications();
+        // SAFETY: this subprocess has no live heap, roots, or worker threads.
+        unsafe { crate::gc::willow_gc_init() };
+        assert_eq!(classifications() - before, 3);
+        assert!(owner.diagnostics.stress_enabled(StressKind::Alloc));
+        assert!(owner.diagnostics.stress_enabled(StressKind::Scheduler));
+        assert!(
+            !owner
+                .diagnostics
+                .stress_enabled(StressKind::MinorOrRelocate)
+        );
+        // SAFETY: this subprocess is still single-threaded; its configuration is cached.
+        unsafe { std::env::set_var("WILLOW_GC_STRESS", "minor,relocate") };
+        // SAFETY: no allocations or workers have been created since initialization.
+        unsafe { crate::gc::willow_gc_init() };
+        assert_eq!(classifications() - before, 3);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(crate::runtime::serving(move || {
+                    for _ in 0..1024 {
+                        assert!(owner.diagnostics.stress_enabled(StressKind::Alloc));
+                        assert!(owner.diagnostics.stress_enabled(StressKind::Scheduler));
+                        assert!(
+                            !owner
+                                .diagnostics
+                                .stress_enabled(StressKind::MinorOrRelocate)
+                        );
+                    }
+                    assert_eq!(classifications(), 0);
+                }));
+            }
+        });
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "diagnostic_settings::tests::stress_startup_samples_once_and_publishes_to_workers",
+        ])
+        .env(CHILD, "1")
+        .env("WILLOW_GC_STRESS", "alloc,unknown,scheduler")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
