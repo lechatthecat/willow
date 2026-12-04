@@ -609,6 +609,7 @@ fn every_intrinsic_is_reachable_from_resolve() {
         "checked_to_u8",
         "__abi_len",
         "__abi_resize",
+        "__abi_init",
         "__abi_copy",
         "__abi_concat",
         "__abi_debug",
@@ -706,7 +707,7 @@ fn all_variants_are_listed() {
     assert_eq!(unique.len(), Intrinsic::ALL.len(), "duplicate in ALL");
     assert_eq!(
         Intrinsic::ALL.len(),
-        78,
+        79,
         "Intrinsic::ALL must list every variant; update the count when adding one"
     );
 }
@@ -721,4 +722,32 @@ fn resolution_is_deterministic() {
         assert_eq!(resolve_intrinsic(&map, "get", 1), Some(Intrinsic::MapGet));
     }
     assert_eq!(resolve(&map, "get", 1), resolve(&map, "get", 1));
+}
+
+#[test]
+fn array_bulk_initialization_contract() {
+    for element in [Type::I64, Type::String, generic("Option", vec![Type::I64])] {
+        let receiver = array(element.clone());
+        assert_eq!(
+            resolve_intrinsic(&receiver, "__abi_init", 2),
+            Some(Intrinsic::ArrayInit)
+        );
+        assert_eq!(ret_of(&receiver, "__abi_init", 2), Some(Type::Void));
+        for arity in [0, 1, 3] {
+            assert_eq!(resolve(&receiver, "__abi_init", arity), None);
+        }
+        assert_eq!(
+            resolve(
+                &Type::FixedArray(Box::new(element.clone()), 2),
+                "__abi_init",
+                2
+            ),
+            None
+        );
+        assert_eq!(
+            resolve(&generic("FrozenArray", vec![element]), "__abi_init", 2),
+            None
+        );
+    }
+    assert!(MethodName::classify("__abi_init").is_abi_storage());
 }

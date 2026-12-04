@@ -343,6 +343,19 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().iconst(types::I8, 0)
             }
             ArrayLen | FrozenArrayLen => self.emit_array_access(receiver, None, None),
+            ArrayInit => {
+                let element = array_element_type(receiver_ty);
+                let value = self.coerce_to_target(args[1], &arg_types[1], &element);
+                let word = self.emit_to_storage_word(value, &element);
+                let receiver = self.emit_reload_operand(roots.receiver, receiver);
+                let pairs = i64::from(self.is_inline_pair(&element));
+                let pairs = self.builder.ins().iconst(types::I64, pairs);
+                self.emit_void_runtime_call(
+                    rt::willow_array_init,
+                    &[receiver, args[0], word, pairs],
+                );
+                self.builder.ins().iconst(types::I8, 0)
+            }
             ArrayResize => {
                 let element = array_element_type(receiver_ty);
                 let mask = if self.is_interface_pair(&element) {

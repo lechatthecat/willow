@@ -651,6 +651,9 @@ pub(super) fn flat_intrinsic_supported(
     }
     match intrinsic {
         ArrayResize => args == [Type::I64],
+        ArrayInit => {
+            matches!(receiver, Type::Array(element) if args.len() == 2 && args[0] == Type::I64 && ctx.storable(element, &args[1]))
+        }
         ChannelSend => {
             let element = match receiver {
                 Type::Array(element) => &**element,

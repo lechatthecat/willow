@@ -611,6 +611,7 @@ mod alloc_effects_tests {
         rt::willow_array_element_addr,
         rt::willow_array_reference_owner,
         rt::willow_array_resize,
+        rt::willow_array_init,
         rt::willow_map_new,
         rt::willow_map_new_local,
         rt::willow_map_contains,

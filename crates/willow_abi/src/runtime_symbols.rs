@@ -170,6 +170,7 @@ runtime_abi_schema! {
     NONE; willow_string_len => ([Ptr] -> Some(I64));
     PANIC_ALLOC; willow_string_byte_at => ([Ptr, I64] -> Some(I64));
     PANIC_ALLOC; willow_string_substring => ([Ptr, I64, I64] -> Some(Ptr));
+    PANIC_ALLOC; willow_array_init => ([Ptr, I64, I64, I64] -> None);
     PANIC_ALLOC; willow_array_resize => ([Ptr, I64, I64] -> None);
     PANIC_ALLOC; willow_string_concat_array => ([Ptr] -> Some(Ptr));
     PANIC_ALLOC; willow_string_debug => ([Ptr] -> Some(Ptr));

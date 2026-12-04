@@ -25,6 +25,9 @@
 //! buffer**. A `push` that grows the array reallocates the buffer, so any
 //! element address taken before such a `push` is invalidated.
 
+mod init;
+pub use init::willow_array_init;
+
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::gc::{
@@ -1174,6 +1177,7 @@ pub unsafe extern "C" fn willow_array_pop_scalar_pair_into(arr: *mut u8, out: *m
 }
 
 fn check_bounds(arr: *mut u8, index: i64) -> bool {
+    crate::observation::record(crate::observation::Event::ArrayBoundsChecks, 1);
     if arr.is_null() {
         raise_with("cannot index a null array");
         return false;

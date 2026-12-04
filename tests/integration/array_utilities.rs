@@ -312,3 +312,76 @@ fn main() {
     assert!(ok, "{out}");
     assert_eq!(out, "-1.0\n0.0\n3.0\ntrue\ntrue\nfalse\n");
 }
+
+#[test]
+fn array_bulk_init_generated_operations_do_not_grow() {
+    for release in [false, true] {
+        for n in [0, 1, 16, 257, 4096] {
+            for value in ["7", "true", "1.5", "Option::Some(9)", "\"held\""] {
+                let source = format!(
+                    "import std::collections::Array; fn main() {{ let xs = Array::with_len({n}, {value}); println(xs.len()); }}"
+                );
+                let calls = compile_and_collect_relocation_targets_mode(&source, &[], release);
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|name| name.as_str() == "willow_array_init")
+                        .count(),
+                    1,
+                    "n={n} value={value}: {calls:?}"
+                );
+                for forbidden in [
+                    "willow_array_resize",
+                    "willow_array_set",
+                    "willow_array_get",
+                    "willow_array_element_addr",
+                ] {
+                    assert!(
+                        !calls.iter().any(|name| name == forbidden),
+                        "n={n} value={value}: {forbidden}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn array_bulk_init_example_all_representations() {
+    let source = include_str!("../../example/array_bulk_init.wi");
+    for run in [
+        compile_and_run,
+        compile_and_run_release,
+        compile_and_run_gc_stress_all,
+    ] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "bulk initialization ok\n");
+    }
+}
+
+#[test]
+fn array_bulk_init_private_abi_and_overflow() {
+    for source in [
+        "fn main() { [1].__abi_init(2, 3); }",
+        "fn main() { let a: [i64; 1] = [1]; a.__abi_init(2, 3); }",
+        "fn main() { [1].freeze().__abi_init(2, 3); }",
+    ] {
+        assert!(expect_compile_error(source), "{source}");
+    }
+    for length in ["-1", "9223372036854775807"] {
+        let source = format!(
+            "import std::collections::Array; fn main() {{ Array::with_len({length}, 7); }}"
+        );
+        let (out, ok) = compile_and_run_check_exit(&source);
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains(if length == "-1" {
+                "array length must be non-negative"
+            } else {
+                "array capacity too large"
+            }),
+            "{out}"
+        );
+    }
+}

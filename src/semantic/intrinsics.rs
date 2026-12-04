@@ -148,6 +148,8 @@ pub enum Intrinsic {
     StringConcatArray,
     /// Allocate or release logical array slots, retaining the handle.
     ArrayResize,
+    /// Bulk initialize fresh array storage, preserving reference/pair semantics.
+    ArrayInit,
     /// Scalar string debug formatting (including quotes/escapes).
     StringDebug,
     /// Allocate independent immutable array storage.
@@ -364,6 +366,7 @@ impl Intrinsic {
         Intrinsic::ArrayLen,
         Intrinsic::StringConcatArray,
         Intrinsic::ArrayResize,
+        Intrinsic::ArrayInit,
         Intrinsic::StringDebug,
         Intrinsic::ArrayCopy,
         Intrinsic::FrozenArrayLen,
@@ -477,6 +480,7 @@ impl Intrinsic {
             ArrayLen => &["__abi_len"],
             StringConcatArray => &["__abi_concat"],
             ArrayResize => &["__abi_resize"],
+            ArrayInit => &["__abi_init"],
             StringDebug => &["__abi_debug"],
             ArrayCopy => &["__abi_copy"],
             MapInsert => &["insert"],
@@ -553,6 +557,7 @@ impl Intrinsic {
             | CellSet
             | RwCellWrite
             | ArrayResize
+            | ArrayInit
             | MapInsert => (IntrinsicWrite::Receiver, false),
             I64ToString
             | IntegerConvert
@@ -671,6 +676,7 @@ impl Intrinsic {
             StringConcatArray => &[rt::willow_string_concat_array],
             ArrayLen | FrozenArrayLen => &[rt::willow_array_len],
             ArrayResize => &[rt::willow_array_resize],
+            ArrayInit => &[rt::willow_array_init],
             StringDebug => &[rt::willow_string_debug],
             ArrayCopy => &[rt::willow_array_copy, rt::willow_array_copy_scalar_pairs],
             MapRemove => &[rt::willow_map_remove_into],
@@ -1013,6 +1019,7 @@ method_names! {
         AbiDebug => "__abi_debug",
         AbiLen => ARRAY_LENGTH,
         AbiResize => ARRAY_RESIZE,
+        AbiInit => "__abi_init",
         Add => "add",
         Attach => "attach",
         ByteAt => "byte_at",
@@ -1105,7 +1112,12 @@ impl MethodName {
     pub(crate) fn is_abi_storage(self) -> bool {
         matches!(
             self,
-            Self::AbiConcat | Self::AbiCopy | Self::AbiDebug | Self::AbiLen | Self::AbiResize
+            Self::AbiConcat
+                | Self::AbiCopy
+                | Self::AbiDebug
+                | Self::AbiLen
+                | Self::AbiResize
+                | Self::AbiInit
         )
     }
 
@@ -1394,6 +1406,7 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
                 MethodName::AbiConcat => StringConcatArray if (matches!(**elem, Type::String)): (0, P::String),
                 MethodName::AbiLen => ArrayLen: (0, P::Scalar(ScalarTarget::I64)),
                 MethodName::AbiResize => ArrayResize if (matches!(recv, Type::Array(_))): (1, P::Void),
+                MethodName::AbiInit => ArrayInit if (matches!(recv, Type::Array(_))): (2, P::Void),
                 MethodName::AbiCopy => ArrayCopy: (0, P::Generic(B::FrozenArray.source_name(), &[P::Borrowed(elem)])),
             );
         }

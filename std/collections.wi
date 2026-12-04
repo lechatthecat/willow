@@ -8,8 +8,7 @@ pub class Array<T> {
     pub static fn with_len(length: i64, value: T) -> Array<T> {
         if length < 0 { panic("array length must be non-negative"); }
         let result: Array<T> = [];
-        result.__abi_resize(length);
-        result.fill(value);
+        result.__abi_init(length, value);
         return result;
     }
     pub fn fill(value: T) {

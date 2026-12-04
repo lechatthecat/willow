@@ -379,6 +379,8 @@ impl TypeChecker {
         };
         let params: &[Type] = if sig.intrinsic == Intrinsic::ArrayResize {
             &[Type::I64]
+        } else if sig.intrinsic == Intrinsic::ArrayInit {
+            &[Type::I64, elem.clone()]
         } else {
             &[]
         };

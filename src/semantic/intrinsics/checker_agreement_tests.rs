@@ -546,7 +546,8 @@ fn p51_every_intrinsic_is_cross_checked() {
     reached.extend(assert_agrees_with_access(
         r#"
 fn f() {
-    let xs = [1];
+    let xs: Array<i64> = [];
+    xs.__abi_init(1, 7);
     xs.__abi_resize(2);
     let n = xs.__abi_len();
     let frozen = xs.__abi_copy();
@@ -554,7 +555,7 @@ fn f() {
     let quoted = "x".__abi_debug();
 }
 "#,
-        5,
+        6,
         true,
     ));
     let missing: Vec<Intrinsic> = Intrinsic::ALL
