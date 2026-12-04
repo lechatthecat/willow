@@ -790,7 +790,10 @@ fn parallel_query_repeated_opaque_calls_have_linear_resolution_and_bounded_evide
         let location = body.operations[0].value.location.clone();
         body.operations[0].calls = (0..n)
             .map(|i| capture::Call {
+                task_body: true,
+                immutable_result: false,
                 target: format!("missing{i}"),
+                arguments: Vec::new(),
                 location: crate::ai::Location {
                     start: location.start + i,
                     end: location.end + i,

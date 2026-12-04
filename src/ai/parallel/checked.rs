@@ -30,6 +30,10 @@ pub(super) fn immutable_value(ty: &Type, types: &HashMap<Type, bool>) -> bool {
 #[derive(Debug, Clone)]
 pub(super) struct Checked {
     pub pure: bool,
+    pub nonretaining: bool,
+    pub loan_types: Arc<HashSet<Type>>,
+    /// Proven fresh allocation types; the value records an explicit initializer.
+    pub fresh_types: Arc<HashMap<Type, bool>>,
     pub shareable_callable: bool,
     dispatch: bool,
     /// Unconditional absence of panic, never a proof conditional on requires.
@@ -43,6 +47,9 @@ pub(super) struct Checked {
     /// Shared per checked module, including false entries. Scalar F64/Void are
     /// handled by the query's scalar predicate, outside the proof-data subset.
     pub immutable_types: Arc<HashMap<Type, bool>>,
+    pub expression_types: Arc<crate::id_collections::IdMap<ExprId, Type>>,
+    pub reference_arg_modes:
+        Arc<crate::id_collections::IdMap<ExprId, crate::semantic::async_borrows::ReferenceArgMode>>,
     pub lambda_captures: Arc<
         crate::id_collections::IdMap<ExprId, Vec<crate::semantic::type_checker::LambdaCapture>>,
     >,
@@ -135,6 +142,14 @@ fn visit_named_bodies(
                 f.requires.is_empty().then_some(f.span),
             ),
             Item::Class(c) => {
+                for ctor in &c.constructors {
+                    visit(
+                        FunctionId::method(TypeId::local(&c.name), "init"),
+                        &ctor.body,
+                        &Type::Void,
+                        None,
+                    );
+                }
                 for method in &c.methods {
                     visit(
                         FunctionId::method(TypeId::local(&c.name), &method.name),
@@ -164,22 +179,8 @@ fn visit_named_bodies(
     }
 }
 
-pub(super) fn capture(
-    frontend: &Frontend,
-    snapshot: &Snapshot,
-) -> Result<HashMap<String, Checked>> {
-    let _symbols = frontend.db.enter_symbols();
-    let artifacts = frontend
-        .module_graph
-        .artifacts
-        .as_ref()
-        .context("checked query artifacts unavailable")?;
-    let bodies: HashMap<_, _> = snapshot
-        .functions
-        .iter()
-        .filter_map(|f| Some((f.body_id?, f)))
-        .collect();
-    let result_types: HashMap<_, _> = snapshot
+fn result_types(snapshot: &Snapshot) -> HashMap<&str, &Type> {
+    snapshot
         .semantic
         .symbols
         .iter()
@@ -195,9 +196,80 @@ pub(super) fn capture(
             };
             Some((symbol.id.as_str(), result.as_ref()))
         })
+        .collect()
+}
+
+type RegionTypes = (Arc<HashSet<Type>>, Arc<HashMap<Type, bool>>);
+fn region_types(
+    symbols: &crate::semantic::symbols::SymbolTable,
+    immutable: &mut HashMap<Type, bool>,
+    nonretaining_constructor: impl Fn(&str) -> bool,
+) -> RegionTypes {
+    let loan_types = Arc::new(crate::semantic::type_checker::suggestion_loan_types(
+        symbols.fork_body_scope(),
+        immutable.keys().cloned(),
+    ));
+    let fresh_types = Arc::new(
+        loan_types
+            .iter()
+            .filter_map(|ty| {
+                let Type::Named(name) = ty else {
+                    return None;
+                };
+                let class = symbols.lookup_class(name)?;
+                let private = class
+                    .constructor
+                    .as_ref()
+                    .is_none_or(|ctor| ctor.isolated_body || nonretaining_constructor(name))
+                    && class.base_class.is_none()
+                    && class.fields.values().all(|field| {
+                        purity::immutable_type(symbols, &field.ty, immutable);
+                        immutable_value(&field.ty, immutable)
+                    });
+                private.then(|| (ty.clone(), class.constructor.is_some()))
+            })
+            .collect(),
+    );
+    (loan_types, fresh_types)
+}
+
+fn constructor_nonretaining(
+    frontend: &Frontend,
+    retention: &HashMap<UnitId, HashMap<FunctionId, Option<crate::diagnostics::Span>>>,
+    unit: UnitId,
+    name: &str,
+) -> bool {
+    let id = FunctionId::method(TypeId::from_source_name(name), "init");
+    let local = retention.get(&unit).and_then(|facts| facts.get(&id));
+    let fact = local.or_else(|| {
+        let (provider, target) = frontend
+            .db
+            .effects
+            .external_target(unit, &id, &HashMap::new())?;
+        retention.get(&provider)?.get(&target)
+    });
+    fact.is_some_and(Option::is_none)
+}
+
+pub(super) fn capture(
+    frontend: &Frontend,
+    snapshot: &Snapshot,
+) -> Result<HashMap<String, Checked>> {
+    let _symbols = frontend.db.enter_symbols();
+    let artifacts = frontend
+        .module_graph
+        .artifacts
+        .as_ref()
+        .context("checked query artifacts unavailable")?;
+    let bodies: HashMap<_, _> = snapshot
+        .functions
+        .iter()
+        .filter_map(|f| Some((f.body_id?, f)))
         .collect();
+    let result_types = result_types(snapshot);
     let purity = frontend.db.effects.purity_facts.borrow();
     let proofs = frontend.db.effects.proofs.borrow();
+    let retention = frontend.db.effects.loan_retention_facts.borrow();
     let proven: HashSet<_> = proofs
         .reports
         .iter()
@@ -246,12 +318,17 @@ pub(super) fn capture(
         let declarations = frontend.db.checked_unit(unit, artifacts)?;
         let lambdas = lambda_bodies(&program, &artifacts.bodies);
         let captures = Arc::new(declarations.lambda_captures.clone());
+        let reference_arg_modes = Arc::new(declarations.reference_arg_modes.clone());
+        let checked_types = Arc::new(declarations.expr_types.clone());
         let mut immutable = HashMap::new();
         let path = crate::ai::source_path(path)?;
         if let Some(types) = types_by_path.get(path.to_string_lossy().as_ref()) {
             for ty in types {
                 purity::immutable_type(&declarations.symbols, ty, &mut immutable);
             }
+        }
+        for ty in checked_types.values() {
+            purity::immutable_type(&declarations.symbols, ty, &mut immutable);
         }
         for intrinsic in [
             crate::semantic::intrinsics::Intrinsic::StringLen,
@@ -265,6 +342,10 @@ pub(super) fn capture(
         visit_return_types(&program, |ty| {
             purity::immutable_type(&declarations.symbols, ty, &mut immutable);
         });
+        let (loan_types, fresh_types) =
+            region_types(&declarations.symbols, &mut immutable, |name| {
+                constructor_nonretaining(frontend, &retention, unit, name)
+            });
         let immutable = Arc::new(immutable);
         let mut add = |id: FunctionId,
                        body_id: BodyId,
@@ -305,6 +386,12 @@ pub(super) fn capture(
                 function.id.clone(),
                 Checked {
                     pure,
+                    nonretaining: retention
+                        .get(&unit)
+                        .and_then(|m| m.get(&id))
+                        .is_some_and(Option::is_none),
+                    loan_types: Arc::clone(&loan_types),
+                    fresh_types: Arc::clone(&fresh_types),
                     shareable_callable,
                     dispatch: false,
                     no_panic,
@@ -315,6 +402,8 @@ pub(super) fn capture(
                     verified_total,
                     immutable_types: Arc::clone(&immutable),
                     lambda_captures: Arc::clone(&captures),
+                    reference_arg_modes: Arc::clone(&reference_arg_modes),
+                    expression_types: Arc::clone(&checked_types),
                 },
             );
         };
@@ -422,6 +511,9 @@ fn finish_facts(
                 function.id.clone(),
                 Checked {
                     pure: false,
+                    nonretaining: false,
+                    loan_types: Default::default(),
+                    fresh_types: Default::default(),
                     shareable_callable: false,
                     dispatch: true,
                     no_panic: false,
@@ -432,6 +524,8 @@ fn finish_facts(
                     verified_total: false,
                     immutable_types: Arc::clone(&empty_types),
                     lambda_captures: Default::default(),
+                    reference_arg_modes: Default::default(),
+                    expression_types: Default::default(),
                 },
             );
         }

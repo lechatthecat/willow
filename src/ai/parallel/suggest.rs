@@ -38,6 +38,7 @@ pub struct Candidate {
     pub selector: String,
     pub kind: &'static str,
     pub eligibility: Eligibility,
+    pub estimated_work: Option<usize>,
     pub profitability: &'static str,
     pub spans: Vec<Location>,
     pub obligations: Vec<Obligation>,
@@ -85,6 +86,87 @@ fn code(reason: &Reason) -> &'static str {
     }
 }
 
+fn resolve_operations(
+    body: &capture::Body,
+    summaries: &HashMap<String, graph::Summary>,
+    work: &mut Work,
+) -> Vec<Operation> {
+    body.operations
+        .iter()
+        .map(|raw| graph::resolved(raw, summaries, work).0)
+        .collect()
+}
+
+fn obligations(reasons: Vec<Reason>, ops: [&Operation; 2]) -> (Eligibility, Vec<Obligation>) {
+    // Fixed reason categories keep evidence bounded; retain a concrete representative.
+    let mut obligations = BTreeMap::new();
+    for reason in reasons {
+        let reason_code = code(&reason);
+        let status = if reason.certainty == Certainty::Unknown {
+            "UNKNOWN"
+        } else {
+            "FAILED"
+        };
+        let item = Obligation {
+            kind: "safety",
+            status,
+            reason_code,
+            witness: reason.location,
+            origin: reason.origin,
+            detail: reason.detail.unwrap_or_else(|| reason.code.to_owned()),
+        };
+        let entry = obligations
+            .entry(reason_code)
+            .or_insert_with(|| item.clone());
+        if entry.status == "UNKNOWN" && status == "FAILED" {
+            *entry = item;
+        }
+    }
+    let eligibility = if obligations.values().any(|o| o.status == "FAILED") {
+        Eligibility::Blocked
+    } else if !obligations.is_empty() {
+        Eligibility::Unknown
+    } else {
+        Eligibility::Eligible
+    };
+    let mut obligations: Vec<_> = obligations.into_values().collect();
+    if eligibility == Eligibility::Eligible {
+        for kind in [
+            "independence",
+            "effects",
+            "panic_order",
+            "progress",
+            "lifetime",
+            "contracts",
+        ] {
+            obligations.push(Obligation { kind, status: "DISCHARGED", reason_code: "PROVEN", witness: ops[1].location.clone(), origin: Some(ops[0].location.clone()), detail: "Checked disjoint private loans or immutable inputs, finite nonpanicking callees, source-order joins and compatible caller context.".into() });
+        }
+    }
+    (eligibility, obligations)
+}
+
+fn invalidate_previous(
+    previous: &capture::RawOperation,
+    summaries: &HashMap<String, graph::Summary>,
+    escaped: &mut HashSet<regions::Root>,
+) {
+    for call in &previous.calls {
+        if previous
+            .rewrite
+            .as_ref()
+            .is_some_and(|s| s.spawn.is_some() && !s.immediate)
+            || !summaries.get(&call.target).is_some_and(|s| s.nonretaining)
+        {
+            escaped.extend(
+                call.arguments
+                    .iter()
+                    .filter(|r| r.private())
+                    .map(|r| r.owner().clone()),
+            );
+        }
+    }
+}
+
 /// Each adjacent statement pair is considered once. No pair/subset enumeration.
 pub fn query(
     snapshot: &Snapshot,
@@ -112,13 +194,22 @@ pub fn query(
     functions.sort_by_key(|(_, b)| (&b.location.path, b.location.start));
     for (function, body) in functions {
         complete &= !body.exhausted;
-        let operations: Vec<_> = body
+        let region_footprints: Vec<_> = body
             .operations
             .iter()
-            .map(|raw| graph::resolved(raw, &inputs.summaries, &mut work).0)
+            .map(|op| regions::resolve(op, &inputs.summaries, &mut work))
             .collect();
+        let operations = resolve_operations(body, &inputs.summaries, &mut work);
         let mut cleanup = None;
+        let mut escaped = HashSet::new();
         for (index, pair) in body.operations.windows(2).enumerate() {
+            work.candidate_pairs += 1;
+            // A prior retaining/opaque call or outstanding task invalidates
+            // private ownership. Completed nonretaining calls preserve it.
+            if index > 0 {
+                let previous = &body.operations[index - 1];
+                invalidate_previous(previous, &inputs.summaries, &mut escaped);
+            }
             if pair[0]
                 .value
                 .reasons
@@ -131,7 +222,28 @@ pub fn query(
                 continue;
             };
             let ops = [&operations[index], &operations[index + 1]];
-            let mut reasons = Vec::new();
+            let mut reasons = regions::reasons(
+                &region_footprints[index],
+                &region_footprints[index + 1],
+                &escaped,
+                &mut work,
+            );
+            for raw in pair {
+                if (!raw.regions.loans.is_empty() || !raw.regions.shared_loans.is_empty())
+                    && raw.calls.iter().any(|call| {
+                        !inputs
+                            .summaries
+                            .get(&call.target)
+                            .is_some_and(|s| s.nonretaining)
+                    })
+                {
+                    reasons.push(Reason::new(
+                        "ownership.capture",
+                        Certainty::Unknown,
+                        raw.value.location.clone(),
+                    ));
+                }
+            }
             for op in ops {
                 reasons.extend(op.reasons.iter().cloned());
             }
@@ -175,76 +287,24 @@ pub fn query(
                 .iter()
                 .map(|a| (a.memory.as_str(), &a.location))
                 .collect();
-            let reads: HashMap<_, _> = ops[0]
-                .footprint
-                .reads
-                .iter()
-                .map(|a| (a.memory.as_str(), &a.location))
-                .collect();
-            for (access, origin) in ops[1]
-                .footprint
-                .reads
-                .iter()
-                .map(|a| (a, writes.get(a.memory.as_str())))
-                .chain(ops[1].footprint.writes.iter().map(|a| {
-                    (
-                        a,
-                        writes
-                            .get(a.memory.as_str())
-                            .or_else(|| reads.get(a.memory.as_str())),
-                    )
-                }))
-            {
-                if let Some(origin) = origin {
+            // Binding writes complete at the first join. Any use of that result
+            // in the second call (including taking its address) still depends on
+            // completion. Memory conflicts are checked with execution phases above.
+            for access in &ops[1].footprint.reads {
+                if let Some(origin) = writes.get(access.memory.as_str()) {
                     let mut r = Reason::new("data.raw", Certainty::Known, access.location.clone());
                     r.origin = Some((*origin).clone());
                     reasons.push(r);
                 }
             }
-            // Fixed reason categories keep evidence bounded; retain a concrete representative.
-            let mut obligations = BTreeMap::new();
-            for reason in reasons {
-                let reason_code = code(&reason);
-                let status = if reason.certainty == Certainty::Unknown {
-                    "UNKNOWN"
-                } else {
-                    "FAILED"
-                };
-                let item = Obligation {
-                    kind: "safety",
-                    status,
-                    reason_code,
-                    witness: reason.location,
-                    origin: reason.origin,
-                    detail: reason.detail.unwrap_or_else(|| reason.code.to_owned()),
-                };
-                let entry = obligations
-                    .entry(reason_code)
-                    .or_insert_with(|| item.clone());
-                if entry.status == "UNKNOWN" && status == "FAILED" {
-                    *entry = item;
-                }
-            }
-            let eligibility = if obligations.values().any(|o| o.status == "FAILED") {
-                Eligibility::Blocked
-            } else if !obligations.is_empty() {
-                Eligibility::Unknown
-            } else {
-                Eligibility::Eligible
-            };
-            let mut obligations: Vec<_> = obligations.into_values().collect();
-            if eligibility == Eligibility::Eligible {
-                for kind in [
-                    "independence",
-                    "purity",
-                    "panic_order",
-                    "progress",
-                    "lifetime",
-                    "contracts",
-                ] {
-                    obligations.push(Obligation { kind, status: "DISCHARGED", reason_code: "PROVEN", witness: ops[1].location.clone(), origin: Some(ops[0].location.clone()), detail: "Checked immutable inputs, finite effect-free callees, source-order joins and compatible caller context.".into() });
-                }
-            }
+            let (eligibility, obligations) = obligations(reasons, ops);
+            let estimated_work = pair.iter().try_fold(0usize, |total, op| {
+                op.calls
+                    .iter()
+                    .try_fold(total.saturating_add(op.cost), |n, call| {
+                        Some(n.saturating_add(inputs.summaries.get(&call.target)?.cost?))
+                    })
+            });
             candidates.push(Candidate {
                 id: crate::ai::hash(format!(
                     "{}:{function}:{}:{}",
@@ -258,7 +318,12 @@ pub fn query(
                     .to_owned(),
                 kind: "overlap_adjacent_calls",
                 eligibility,
-                profitability: "UNKNOWN",
+                estimated_work,
+                profitability: match estimated_work {
+                    Some(0..=32) => "LIKELY_NOT_BENEFICIAL",
+                    Some(256..) => "LIKELY_BENEFICIAL",
+                    _ => "UNKNOWN",
+                },
                 spans: ops.iter().map(|op| op.location.clone()).collect(),
                 obligations,
                 edit_available: eligibility == Eligibility::Eligible,
@@ -266,6 +331,14 @@ pub fn query(
             });
         }
     }
+    // Rank only by static work; safety is never affected. Source order breaks ties.
+    candidates.sort_by_key(|c| {
+        std::cmp::Reverse(match c.estimated_work {
+            Some(n @ 0..=32) => (0, n),
+            None => (1, 0),
+            Some(n) => (2, n),
+        })
+    });
     let total = candidates.len();
     Ok(Suggestions {
         schema: "willow.suggest.parallel.v1",
@@ -280,7 +353,7 @@ pub fn query(
         assumptions: vec![
             "wall_clock_and_scheduler_bookkeeping_excluded",
             "runtime_exhaustion_and_external_faults_excluded",
-            "pure_finite_children_have_no_observable_detached_completion",
+            "finite_children_have_no_observable_detached_completion_outside_private_regions",
             "compiler_body_proofs_only_no_trusted_native",
         ],
         candidates,
@@ -336,7 +409,8 @@ pub fn prepare_request(
     }
     let mut files = HashMap::new();
     let mut operations = Vec::new();
-    for (function, candidates) in by_function {
+    for (function, mut candidates) in by_function {
+        candidates.sort_by_key(|c| c.spans[0].start);
         let body = &inputs.bodies[&function].location;
         if !files.contains_key(&body.path) {
             let source = std::fs::read_to_string(&body.path)?;

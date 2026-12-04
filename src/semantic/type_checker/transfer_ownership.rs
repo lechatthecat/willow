@@ -2,8 +2,8 @@
 //!
 //! A union/find graph connects aliases and containing values. Each syntax node
 //! contributes a bounded number of edges; facts are reduced once per component.
-//! Assignments and branches deliberately join identities rather than assuming
-//! that a particular path or rebinding removes an alias.
+//! Straight-line local assignments version the binding without merging old and
+//! new values. Conditional assignments and mutable captures still join identities.
 use crate::id_collections::{IdMap, IdSet};
 use std::collections::{HashMap, HashSet};
 
@@ -102,6 +102,8 @@ struct Graph {
     scope_value: Vec<bool>,
     ranks: Vec<u8>,
     borrowed: Vec<bool>,
+    /// A reference call replaced this value without a checked points-to identity.
+    reference_unknown: Vec<bool>,
     escaped: Vec<bool>,
     unconditional_escaped: Vec<bool>,
     origins: Vec<usize>,
@@ -152,6 +154,12 @@ struct LoanScope {
 struct OwnershipState {
     graph: Graph,
     pending_bindings: HashMap<usize, ExprId>,
+    /// Captured mutable slots cannot be replaced by a new local value version.
+    captured_bindings: HashSet<usize>,
+    /// Possible sources of object-slot replacement values, retained for escape checks.
+    reference_inputs: Vec<usize>,
+    /// Per-body checked containment proof, shared by all allocations of a type.
+    constructor_contents: HashMap<String, bool>,
     lock_bindings: HashMap<usize, usize>,
     sync: super::send_sync::MarkerCache,
     select_sends: IdSet<ExprId>,
@@ -203,6 +211,54 @@ struct Loan {
 }
 
 impl OwnershipState {
+    fn expose_reference_inputs(&mut self) {
+        // Capturing an uncertain replacement can retain any input of a reference
+        // call. Collapse that uncertainty once per body; never rescan every
+        // input for every capture. Earlier copied values without such an escape
+        // keep their distinct components.
+        let replacement_escaped = (0..self.graph.parents.len()).any(|id| {
+            self.graph.parents[id] == id
+                && self.graph.reference_unknown[id]
+                && self.graph.unconditional_escaped[id]
+        });
+        if replacement_escaped {
+            for id in std::mem::take(&mut self.reference_inputs) {
+                let root = self.graph.root(id);
+                self.graph.escaped[root] = true;
+                self.graph.unconditional_escaped[root] = true;
+            }
+        }
+    }
+
+    fn assign(&mut self, assign: &AssignStmt) {
+        let target = self.graph.lookup(&assign.name);
+        let declaration = self.graph.declarations.get(&target).copied().unwrap_or(0);
+        if let Some(value) = self.graph.values.get(&assign.value.id()).copied() {
+            // Keep the original binding's scope for lock-escape checks, even
+            // though subsequent uses select a different owned value.
+            self.graph
+                .stores
+                .push((value, declaration, assign.value.span()));
+            if self.conditional == 0
+                && self.deferred == 0
+                && !self.graph.external[target]
+                && !self.captured_bindings.contains(&target)
+                && !self.graph.scope_value[target]
+                && !self.graph.scope_value[value]
+            {
+                *self
+                    .graph
+                    .names
+                    .get_mut(&assign.name)
+                    .unwrap()
+                    .last_mut()
+                    .unwrap() = value;
+                self.graph.declarations.insert(value, declaration);
+                return;
+            }
+        }
+        self.graph.alias(Some(target), &assign.value);
+    }
     fn local_scope(&mut self, expr: &Expr) -> Option<usize> {
         let value = *self.graph.values.get(&expr.id())?;
         let root = self.graph.root(value);
@@ -247,6 +303,7 @@ impl Graph {
         self.scope_identity.push(ScopeIdentity::Unknown);
         self.scope_value.push(false);
         self.borrowed.push(borrowed);
+        self.reference_unknown.push(false);
         self.escaped.push(false);
         self.unconditional_escaped.push(false);
         self.origins.push(self.loop_id);
@@ -286,6 +343,7 @@ impl Graph {
             _ => ScopeIdentity::Ambiguous,
         };
         self.borrowed[a] |= self.borrowed[b];
+        self.reference_unknown[a] |= self.reference_unknown[b];
         self.escaped[a] |= self.escaped[b];
         self.unconditional_escaped[a] |= self.unconditional_escaped[b];
         self.loan_unsupported[a] |= self.loan_unsupported[b];
@@ -364,6 +422,7 @@ impl Graph {
 
 #[cfg(test)]
 thread_local! {
+    static CONSTRUCTOR_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static ISOLATION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -522,17 +581,7 @@ impl TypeChecker {
                     }
                 }
                 AstEvent::ExitExpr(expr) => self.exit_transfer_expr(&mut state, expr),
-                AstEvent::ExitStmt(Stmt::Assign(assign)) => {
-                    let target = state.graph.lookup(&assign.name);
-                    if let Some(value) = state.graph.values.get(&assign.value.id()).copied() {
-                        state.graph.stores.push((
-                            value,
-                            state.graph.declarations.get(&target).copied().unwrap_or(0),
-                            assign.value.span(),
-                        ));
-                    }
-                    state.graph.alias(Some(target), &assign.value);
-                }
+                AstEvent::ExitStmt(Stmt::Assign(assign)) => state.assign(assign),
                 AstEvent::ExitStmt(Stmt::FieldAssign(assign)) => {
                     state.graph.use_value(&assign.object);
                     state.graph.escape(&assign.value);
@@ -603,6 +652,7 @@ impl TypeChecker {
     }
 
     fn finish_transfer_ownership(&mut self, state: &mut OwnershipState) {
+        state.expose_reference_inputs();
         // Reduce permanent transfers first: a payload can be read as an early
         // argument, then moved by a later argument before its task is scheduled.
         // Reuse this component index for both loan starts and later value uses.
@@ -669,9 +719,30 @@ impl TypeChecker {
             moved.entry(root).or_insert(tick);
         }
         let intervals = loan_intervals(state, &moved);
+        // Unknown replacements may point into any outstanding ownership region.
+        // Build one indexed timeline, rather than compare every use with every loan.
+        let uncertain_boundaries = reference_boundary_intervals(state, &intervals, &moved);
+        let mut uncertain_position = 0;
         let mut positions = HashMap::<usize, usize>::new();
         for (id, tick, span) in std::mem::take(&mut state.graph.uses) {
             let root = state.graph.root(id);
+            if state.graph.reference_unknown[root] {
+                while uncertain_position < uncertain_boundaries.len()
+                    && uncertain_boundaries[uncertain_position].0 < tick
+                {
+                    uncertain_position += 1;
+                }
+                if let Some(&(_, end, witness)) = uncertain_position
+                    .checked_sub(1)
+                    .and_then(|index| uncertain_boundaries.get(index))
+                    && tick < end
+                {
+                    state.witnesses.entry(span).or_insert(witness);
+                    state
+                        .loan_errors
+                        .push((span, OwnershipReason::LoanUnknownIdentity));
+                }
+            }
             if let Some(ranges) = intervals.get(&root) {
                 let pos = positions.entry(root).or_default();
                 while *pos < ranges.len() && ranges[*pos].1 <= tick {
@@ -1236,10 +1307,18 @@ impl TypeChecker {
             let captures = stored
                 .into_iter()
                 .flatten()
-                .map(|capture| (&capture.name, &capture.ty))
-                .chain(projected.into_iter().flatten().map(|(name, ty)| (name, ty)));
-            for (name, ty) in captures {
+                .map(|capture| (&capture.name, &capture.ty, capture.mutable))
+                .chain(
+                    projected
+                        .into_iter()
+                        .flatten()
+                        .map(|(name, ty, mutable)| (name, ty, *mutable)),
+                );
+            for (name, ty, mutable) in captures {
                 let id = state.graph.lookup(name);
+                if mutable {
+                    state.captured_bindings.insert(id);
+                }
                 let root = state.graph.root(id);
                 let payload = self.task_loan_type(ty, &mut state.sync);
                 state.graph.loan_payload[root] |= payload;
@@ -1259,6 +1338,143 @@ impl TypeChecker {
             return true;
         }
         false
+    }
+
+    fn transfer_constructor(
+        &self,
+        state: &mut OwnershipState,
+        expr: &Expr,
+        call: &NewExpr,
+        result: Option<usize>,
+    ) {
+        let class = match self.expr_types.get(&expr.id()) {
+            Some(Type::Named(class)) => class.as_str(),
+            _ => call.class_name.as_str(),
+        };
+        let isolated = self.symbols.lookup_class(class).is_some_and(|class| {
+            class
+                .constructor
+                .as_ref()
+                .is_none_or(|ctor| ctor.isolated_body)
+        });
+        let disjoint_contents = *state
+            .constructor_contents
+            .entry(class.to_owned())
+            .or_insert_with(|| {
+                self.symbols.lookup_class(class).is_some_and(|class| {
+                    class.base_class.is_none()
+                        && class.fields.values().all(|field| {
+                            #[cfg(test)]
+                            CONSTRUCTOR_FIELDS.with(|n| n.set(n.get() + 1));
+                            self.is_sync_cached(&field.ty, &mut state.sync)
+                        })
+                })
+            });
+        // Allocation itself is fresh. Resolve receiver/argument escapes using
+        // the same transitive retention facts as ordinary calls. Unknown
+        // targets remain unconditional escapes.
+        let callee = self.known_callee(state, expr);
+        if !isolated {
+            state.graph.escape_via(expr, callee);
+        }
+        for arg in &call.args {
+            // A class containing only Sync fields cannot contain a borrowed
+            // non-Sync argument. Preserve argument uses and escape checks, but
+            // do not fabricate containment between two such allocations.
+            if !disjoint_contents {
+                state.graph.alias(result, &arg.expr);
+            }
+            if !isolated {
+                state.graph.escape_via(&arg.expr, callee);
+            }
+        }
+    }
+
+    /// Mutable object reference calls may replace a binding's pointee. Keep
+    /// earlier evaluated value nodes intact; only later reads use an unknown
+    /// replacement. Preserve possible protected-input provenance for stores.
+    fn invalidate_reference_values(
+        &self,
+        state: &mut OwnershipState,
+        args: &[CallArg],
+        expr: &Expr,
+    ) {
+        let references: Vec<_> = args
+            .iter()
+            .filter(|arg| {
+                self.reference_arg_modes
+                    .get(&arg.expr.id())
+                    .is_some_and(|mode| mode.mutable)
+                    && self
+                        .expr_types
+                        .get(&arg.expr.id())
+                        .is_some_and(|ty| !self.is_sync_cached(ty, &mut state.sync))
+            })
+            .collect();
+        if references.is_empty() {
+            return;
+        }
+        let mut locks: Option<(usize, usize)> = None;
+        let mut borrowed_input = false;
+        let mut inputs = Vec::new();
+        let receiver = match expr {
+            Expr::MethodCall(call) => Some(&call.object),
+            _ => None,
+        };
+        for input in receiver.into_iter().chain(args.iter().map(|a| &a.expr)) {
+            if let Some(id) = state.graph.values.get(&input.id()).copied() {
+                inputs.push(id);
+                let root = state.graph.root(id);
+                borrowed_input |= state.graph.loan_borrowed[root];
+                if let Some(lock) = state.graph.locks[root] {
+                    locks = Some(locks.map_or(lock, |old| (old.0.max(lock.0), old.1.max(lock.1))));
+                }
+            }
+        }
+        let mut exposed_storage = false;
+        for arg in references {
+            if let Expr::Var(name, ..) = &arg.expr {
+                let old = state.graph.lookup(name);
+                let declaration = state.graph.declarations.get(&old).copied().unwrap_or(0);
+                let replacement = state.graph.node(true);
+                state.graph.reference_unknown[replacement] = true;
+                state.graph.external[replacement] = state.graph.external[old];
+                state.graph.loan_payload[replacement] = self
+                    .expr_types
+                    .get(&arg.expr.id())
+                    .is_some_and(|ty| self.task_loan_type(ty, &mut state.sync));
+                state.graph.loan_borrowed[replacement] = borrowed_input;
+                state.graph.locks[replacement] = locks;
+                state.graph.declarations.insert(replacement, declaration);
+                state
+                    .graph
+                    .stores
+                    .push((replacement, declaration, expr.span()));
+                if state.captured_bindings.contains(&old) || state.graph.external[old] {
+                    exposed_storage |= state.captured_bindings.contains(&old);
+                    state.graph.join(old, replacement);
+                    state.captured_bindings.insert(replacement);
+                }
+                *state.graph.names.get_mut(name).unwrap().last_mut().unwrap() = replacement;
+            } else if let Some(value) = state.graph.values.get(&arg.expr.id()).copied() {
+                // Projected storage is part of its owning object; mutation can
+                // change that owner's reachable graph, unlike a copied value.
+                exposed_storage = true;
+                let root = state.graph.root(value);
+                state.graph.borrowed[root] = true;
+                state.graph.reference_unknown[root] = true;
+                state.graph.loan_borrowed[root] |= borrowed_input;
+                state.graph.locks[root] = locks;
+            }
+        }
+        state.reference_inputs.extend(inputs);
+        if exposed_storage {
+            // Inputs may now be reachable through a mutable capture or an
+            // object field. Scan once even for several exposed slots.
+            for input in receiver.into_iter().chain(args.iter().map(|a| &a.expr)) {
+                state.graph.escape(input);
+            }
+        }
     }
 
     fn exit_transfer_expr(&mut self, state: &mut OwnershipState, expr: &Expr) {
@@ -1337,6 +1553,9 @@ impl TypeChecker {
             if let Some(task) = result {
                 state.graph.borrowed[task] = false;
             }
+            if let Some(args) = args {
+                self.invalidate_reference_values(state, args, expr);
+            }
             // The Task handle is not an alias of its captured payload.
             return;
         }
@@ -1392,27 +1611,7 @@ impl TypeChecker {
                 state.graph.alias(result, &ternary.then_expr);
                 state.graph.alias(result, &ternary.else_expr);
             }
-            Expr::New(c) => {
-                let (written, args) = (c.class_name.as_str(), c.args.as_slice());
-                let class = match self.expr_types.get(&expr.id()) {
-                    Some(Type::Named(class)) => class.as_str(),
-                    _ => written,
-                };
-                let implicit = self
-                    .symbols
-                    .lookup_class(class)
-                    .is_some_and(|c| c.constructor.as_ref().is_none_or(|ctor| ctor.isolated_body));
-                if !implicit && let Some(id) = result {
-                    let root = state.graph.root(id);
-                    state.graph.borrowed[root] = true;
-                }
-                for arg in args {
-                    state.graph.alias(result, &arg.expr);
-                    if !implicit {
-                        state.graph.escape(&arg.expr);
-                    }
-                }
-            }
+            Expr::New(c) => self.transfer_constructor(state, expr, c, result),
             Expr::StaticCall(call) => self.transfer_static_call(state, expr, call, result),
             Expr::MethodCall(call) => self.transfer_method_call(state, expr, call, result),
             Expr::Call(call)
@@ -1463,6 +1662,9 @@ impl TypeChecker {
                 }
             }
             _ => {}
+        }
+        if let Some(args) = args {
+            self.invalidate_reference_values(state, args, expr);
         }
         if state.select_sends.contains(&expr.id()) {
             state.graph.transfer(expr);
@@ -1559,6 +1761,48 @@ fn loan_intervals(
         ranges.push((start, end, elsewhere));
     }
     intervals
+}
+
+/// A single ownership timeline for values whose pointee changed through a
+/// reference call. Value snapshots with a known identity still use their own
+/// component intervals, so already-evaluated operands remain independent.
+fn reference_boundary_intervals(
+    state: &OwnershipState,
+    intervals: &HashMap<usize, Vec<(usize, usize, bool)>>,
+    moved: &HashMap<usize, usize>,
+) -> Vec<(usize, usize, Span)> {
+    if !state.graph.reference_unknown.iter().any(|unknown| *unknown) {
+        return Vec::new();
+    }
+    let mut ranges: Vec<_> = intervals
+        .iter()
+        .flat_map(|(root, ranges)| {
+            ranges
+                .iter()
+                .map(|&(start, end, _)| (start, end, state.boundary_spans[&(*root, start)]))
+        })
+        .chain(
+            moved
+                .iter()
+                .map(|(&root, &start)| (start, usize::MAX, state.boundary_spans[&(root, start)])),
+        )
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, end, span)| (start, end, span.start));
+    // Prefix maxima keep a witness whose loan is actually live at the
+    // queried tick. One witness for a merged union could name a loan that
+    // already joined while another overlapping loan remains outstanding.
+    let mut farthest = None;
+    for (_, end, span) in &mut ranges {
+        if let Some((previous_end, previous_span)) = farthest
+            && previous_end > *end
+        {
+            *end = previous_end;
+            *span = previous_span;
+        } else {
+            farthest = Some((*end, *span));
+        }
+    }
+    ranges
 }
 
 /// Fold scope completion into the existing task completion index. Parent scopes
@@ -2203,6 +2447,168 @@ mod tests {
             "class Generic<T> { pub v: T; pub fn set(self, v: T) { self.v = v; } } fn change_generic(b: Generic<i64>) { b.v = 3; } fn nested(a: Array<Array<i64>>) { a[0][0] = 2; }",
         );
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn ownership_reassignment_versions_and_guards() {
+        let extra = "fn change(b:Box){b.n=7;}";
+        for body in [
+            "let mut a=new Box(1);let b=a;a=new Box(2);let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
+            "let a=new Box(1);let mut b=a;b=new Box(2);let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
+            "let mut a=new Box(1);let b=new Box(2);a=b;a=new Box(3);let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
+            "let mut a=new Box(1);let x=spawn change(a);a=new Box(2);let y=spawn change(a);x.join();y.join();",
+            "let mut a=new Box(1);let f=||a.n;a=new Box(2);let x=spawn change(a);x.join();",
+        ] {
+            assert!(
+                check(body, extra).is_empty(),
+                "{body}: {:?}",
+                check(body, extra)
+            );
+        }
+        for body in [
+            "let mut a=new Box(1);let b=new Box(2);a=b;let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
+            "let mut a=new Box(1);let b=new Box(2);if true{a=b;}let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
+            "let mut a=new Box(1);let f=||{a=new Box(2);};a=new Box(3);let x=spawn change(a);x.join();",
+            "let mut a=new Box(1);let b=new Box(2);let m=Mutex::new(b);a=b;let x=spawn change(a);x.join();",
+            "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{a=b;}let x=spawn change(a);x.join();",
+            "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{a=b;a=new Box(3);}let x=spawn change(a);x.join();",
+        ] {
+            assert!(!check(body, extra).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn ownership_reference_replacement_versions_and_guards() {
+        let extra = "class Holder{pub item:Box;pub fn replace(self,x:&mut Box){x=self.item;}} fn replace(x:&mut Box,y:Box)->i64{x=y;return 0;} fn early(x:Box,n:i64){x.n=8;} fn late(n:i64,x:Box){x.n=8;} fn change(x:Box){x.n=7;}";
+        for body in [
+            "let mut a=new Box(1);let b=new Box(2);let t=spawn early(a,replace(&a,b));let u=spawn change(b);t.join();u.join();",
+            "let mut a=new Box(1);let b=new Box(2);let old=a;let t=spawn early(old,replace(&a,b));let u=spawn change(b);t.join();u.join();",
+            "let mut a=new Box(1);let b=new Box(2);replace(&a,b);a=new Box(3);let t=spawn change(a);let u=spawn change(b);t.join();u.join();",
+            "let mut a=new Box(1);let b=new Box(2);replace(&a,b);let t=spawn change(b);t.join();println(a.n);",
+            "let mut a=new Box(1);let b=new Box(2);let t=spawn early(a,true?replace(&a,b):0);let u=spawn change(b);t.join();u.join();",
+        ] {
+            let errors = check(body, extra);
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        }
+        for body in [
+            "let mut a=new Box(1);let b=new Box(2);let t=spawn late(replace(&a,b),a);let u=spawn change(b);t.join();u.join();",
+            "let mut a=new Box(1);let b=new Box(2);replace(&a,b);let t=spawn change(b);println(a.n);t.join();",
+            "let mut a=new Box(1);let b=new Box(2);if true{replace(&a,b);}let t=spawn change(a);t.join();",
+            "let mut a=new Box(1);let f=||{a=new Box(2);};replace(&a,new Box(3));a=new Box(4);let t=spawn change(a);t.join();",
+            "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{replace(&a,b);}println(a.n);",
+            "let mut a=new Box(1);let b=new Box(2);let f=||{a.n=9;a=new Box(3);};replace(&a,b);let t=spawn change(b);f();t.join();",
+            "let mut a=new Box(1);let b=new Box(2);replace(&a,b);let m=Mutex::new(b);println(a.n);",
+            "let mut a=new Box(1);let b=new Box(2);replace(&a,b);let alias=a;let f=||{alias.n=9;};let t=spawn change(b);f();t.join();",
+            "let h=new Holder(new Box(1));let b=new Box(2);replace(&h.item,b);let t=spawn change(b);println(h.item.n);t.join();",
+            "let mut a=new Box(1);let m=Mutex::new(new Holder(new Box(2)));lock m as h{h.replace(&a);}println(a.n);",
+        ] {
+            let errors = check(body, extra);
+            assert!(!errors.is_empty(), "{body}");
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e.code, ErrorCode::E2402 | ErrorCode::E2408)),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ownership_reference_replacement_witness_tracks_live_loan() {
+        let source = "class Cell{pub value:i64;} fn replace(x:&mut Cell,y:Cell){x=y;} fn put(c:Cell){c.value=7;} fn main(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);replace(&a,b);let first=spawn put(c);let second=spawn put(b);first.join();println(a.value);second.join();}";
+        let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.set_enforce_send_sync(true);
+        checker.check_program(&program);
+        let expected = source.find("spawn put(b)").unwrap() + "spawn put(".len();
+        let errors: Vec<_> = checker
+            .errors
+            .iter()
+            .filter(|e| e.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, ErrorCode::E2402);
+        assert!(
+            errors[0]
+                .labels
+                .iter()
+                .any(|label| label.span.start == expected
+                    && label.message.contains("earlier ownership boundary")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn ownership_reference_replacement_operation_counts() {
+        for n in [8, 32, 128] {
+            let mut body = String::new();
+            for i in 0..n {
+                body.push_str(&format!("let mut a{i}=new Box(0);let b{i}=new Box(1);let t{i}=spawn early(a{i},replace(&a{i},b{i}));let task_b{i}=spawn change(b{i});t{i}.join();task_b{i}.join();"));
+            }
+            let errors = check(
+                &body,
+                "fn replace(x:&mut Box,y:Box)->i64{x=y;return 0;} fn early(x:Box,n:i64){x.n=8;} fn change(x:Box){x.n=7;}",
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            let (events, nodes, steps) = COUNTS.with(std::cell::Cell::get);
+            assert!(events <= 120 * n + 32, "{events}");
+            assert!(nodes <= 24 * n + 8, "{nodes}");
+            assert!(steps <= 180 * n + 32, "{steps}");
+            eprintln!("reference-ownership n={n} events={events} nodes={nodes} root_steps={steps}");
+        }
+    }
+
+    #[test]
+    fn ownership_constructor_contents_work_scales() {
+        for n in [8, 32, 128] {
+            let fields = (0..n)
+                .map(|i| format!("pub field{i}:i64;"))
+                .collect::<String>();
+            let stores = (0..n)
+                .map(|i| format!("self.field{i}=s.n;"))
+                .collect::<String>();
+            let extra = format!(
+                "class Cell{{{fields}pub init(self,s:Box){{{stores}s.set(2);}}}} fn put(c:Cell){{c.field0=7;}}"
+            );
+            let mut body = String::from("let s=new Box(1);");
+            for i in 0..n {
+                body.push_str(&format!("let c{i}=new Cell(s);let t{i}=spawn put(c{i});"));
+            }
+            for i in 0..n {
+                body.push_str(&format!("t{i}.join();"));
+            }
+            CONSTRUCTOR_FIELDS.with(|count| count.set(0));
+            let errors = check(&body, &extra);
+            assert!(errors.is_empty(), "{errors:?}");
+            let fields = CONSTRUCTOR_FIELDS.with(std::cell::Cell::get);
+            let (events, nodes, roots) = COUNTS.with(std::cell::Cell::get);
+            assert!(fields <= n + 1, "{fields}");
+            assert!(events <= 80 * n + 32, "{events}");
+            assert!(nodes <= 16 * n + 8, "{nodes}");
+            assert!(roots <= 60 * n + 16, "{roots}");
+            eprintln!(
+                "constructor-ownership n={n} field_visits={fields} events={events} nodes={nodes} root_steps={roots}"
+            );
+        }
+    }
+
+    #[test]
+    fn ownership_reassignment_operation_counts() {
+        for n in [8, 32, 128] {
+            let mut body = String::from("let mut a=new Box(0);");
+            for i in 0..n {
+                body.push_str(&format!(
+                    "let old{i}=a;a=new Box(0);let t{i}=spawn change(old{i});t{i}.join();"
+                ));
+            }
+            assert!(check(&body, "fn change(b:Box){b.n=7;}").is_empty());
+            let (events, nodes, steps) = COUNTS.with(|counts| counts.get());
+            assert!(events <= 70 * n + 32, "{events}");
+            assert!(nodes <= 12 * n + 8, "{nodes}");
+            assert!(steps <= 50 * n + 16, "{steps}");
+            eprintln!("reassignment n={n} events={events} nodes={nodes} root_steps={steps}");
+        }
     }
 
     #[test]

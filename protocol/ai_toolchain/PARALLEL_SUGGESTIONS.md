@@ -32,7 +32,15 @@ project root unless `--absolute-paths` is requested.
 demonstrated dependency or incompatible policy; `UNKNOWN` lacks a required fact.
 Both forbid automatic preparation. Effect MAY is a conservative possibility,
 not a claim that every execution exhibits the effect. Profitability is separate;
-this version reports `UNKNOWN` rather than inventing a speedup estimate.
+`estimated_work` counts checked expression visits plus transitive callee work,
+using saturating arithmetic. It is a static heuristic, not a time or speedup
+measurement. Small straight-line pairs (at most 32 units) rank
+`LIKELY_NOT_BENEFICIAL`; pairs with at least 256 units rank
+`LIKELY_BENEFICIAL`; the middle range and unresolved costs remain `UNKNOWN`.
+Unresolved costs rank above tiny pairs but below larger known costs. Stable source
+order breaks ties. Allocation, worker availability, bandwidth, optimizer removal
+and spawn/join overhead can dominate these estimates; benchmark explicitly before
+claiming a speedup.
 
 Default presentation retains eligible candidates, up to 50. `--include-unknown`
 also exposes uncertainty; `--explain` includes blocked candidates and evidence.
@@ -47,7 +55,7 @@ are included. IDs change with the checked revision, scope and compiler inputs.
 Positive candidates are adjacent unconditional call statements or result
 bindings within a checked function's top-level basic block. Their arguments and
 results must be scalar or compiler-proven immutable data, with no overlapping
-data dependency. Bound and discarded results, including void calls, use the same
+data dependency. Arguments may also use proven private regions as described below. Bound and discarded results, including void calls, use the same
 execution proof. Immediate joins retain their resolved child's effects and
 progress evidence inside arguments, compound expressions and returned values,
 including calls through finite wrappers. Only the intrinsic join's conservative
@@ -69,12 +77,12 @@ an annotation alone, or a proof conditional on a requires clause, is insufficien
 Ordinary `@effects(pure)` is supported but not required. Purity alone does not
 establish absence of panic, termination, allocation or caller compatibility.
 
-Mutable aliases, task handles from callers, unresolved function values or
+Unresolved mutable aliases, task handles from callers, unresolved function values or
 dispatch, external native bodies, time, random/task identity, I/O, synchronization,
-unknown recursion, failing arithmetic/contracts, borrowed capture and cleanup
+unknown recursion, failing arithmetic/contracts, unproven borrowed capture and cleanup
 contexts fail closed. The analyzer does not turn Sync into immutability. It does
 not cross branches, loops or lock/defer boundaries, rewrite loops, introduce
-wrappers, alter signatures, or restore removed async/await syntax. E0816/E0817
+public wrappers, alter signatures, or restore removed async/await syntax. E0816/E0817
 remain normal diagnostics. Known contracts on the selected body and callers are
 checked against introduced task creation/join effects.
 
@@ -83,9 +91,9 @@ shared state, language panic, synchronization, cleanup and progress. It excludes
 wall-clock timing, unobserved scheduling/GC bookkeeping, runtime exhaustion and
 external faults. Both tasks and their argument expressions must be nonpanicking
 and finite. All created tasks are joined in source order on ordinary completion.
-If external cancellation interrupts the parent, finite pure children have no
-modeled observable detached completion; retained mutable/borrowed resources and
-cleanup-sensitive work are refused. No runtime instrumentation is added.
+If external cancellation interrupts the parent, finite children have no modeled observable detached completion outside their
+private regions. Escaped mutable storage and cleanup-sensitive work are refused;
+lexical reference loans remain subject to compiler lifetime checks. No runtime instrumentation is added.
 
 ## Explicit edits
 
@@ -143,3 +151,79 @@ ordinary purity annotations or caller contracts.
 Successful human reports print `revision`, `compiler`, and `configuration`,
 including queries with no candidates. Use the reported revision with candidate
 IDs when preparing an explicit edit.
+
+## Private regions and parameter summaries
+
+The query projects checked scalar-field reads/writes and scalar reference accesses
+into parameter-relative regions, then instantiates them at every resolved call
+site. Finite wrappers reuse the same summaries. Callee conditionals union the
+accesses of their condition and every arm, including nested branches, while
+retaining panic, effects and progress obligations. The caller's branches remain
+rewrite barriers; no calls are moved across them. Recursive or missing region
+summaries remain unknown. Field writes alone never prove object identity. Straight-line local assignment
+updates only the target binding: a fresh RHS supplies a new allocation identity,
+an alias RHS keeps that object's identity, and existing aliases still refer to
+the old allocation. Unaffected bindings keep their proofs. Conditional assignment
+joins and mutable captures cannot establish an unconditional replacement identity.
+Calls which may replace an object through a mutable reference invalidate the old
+pointee identity; that differs from the stable storage identity of an immutable
+value slot.
+
+Fresh class allocations with immutable contents (bound or directly
+passed as arguments), local aliases of
+those allocations, and local reference slots holding immutable values can establish independent
+regions. Explicit initializers retain allocation identity when checked receiver isolation or
+transitive nonretention proves that the receiver stays private. Completed parent
+initialization does not contribute effects to later task operations. Initializers
+inside call arguments retain their effects, panic/progress obligations, parameter
+accesses and reference loans in the parent evaluation phase. Escaping or unknown
+initializers never establish private identities. Instantiated generic classes use checked concrete field types and the same freshness
+and loan proofs as nongeneric classes. References to fields holding checked immutable values, including String, retain their owning
+allocation and field identity: sibling fields can be independent, aliases of one
+field conflict, and whole-object loans overlap that object's fields. Forming a
+reference evaluates its owner in the parent; it does not read the field value.
+
+The compiler's structural Send/loan classification and resolved argument
+retention facts govern object loans. Both tasks must have disjoint exclusive
+object loans, even for read-only methods on a non-Sync object. A live object loan
+also conflicts with later parent reads/writes of the owner or its fields;
+`LOAN_CONFLICT` identifies that ownership boundary. Checked reference
+modes independently establish slot loans even when the callee ignores or only
+reads the argument. Exclusive loans conflict with exclusive/shared loans of the
+same slot. Shared references to immutable slots can overlap. Actual slot writes also
+conflict with ordinary argument reads or closure captures of the same slot.
+Reference modes do not turn an unused argument into a memory write. Nonretaining
+completed calls preserve ownership. Nested argument calls finish their loans in
+the parent before that task starts; a later argument borrow still conflicts
+with an earlier task's live exclusive loan. Reads and writes use the same
+execution phases: completed first-argument accesses precede both tasks, while
+second-argument accesses are checked against the first task's body. Argument
+identities are captured after each argument evaluates, including the receiver
+before explicit method arguments. A nested reference replacement invalidates
+later binding reads; it cannot retroactively change an earlier copied value.
+Without a checked replacement identity, later object uses remain unknown. Callee
+summaries still include every access made inside the callee, including its own
+nested argument calls. Result bindings become available at joins; using the
+first result in the second call remains a dependency, including taking its
+address or capturing it in a closure. Checked instantiated result types also
+prove immutable results for generic calls; the unspecialized declaration alone
+is not the result type at a call site. Captured, retained, externally borrowed,
+or unknown storage cannot supply a private identity. Unsupported control/storage operations
+invalidate prior freshness. Nested mutable containers, mutable return aliases and unresolved field aliases stay
+unknown unless another supported compiler proof discharges the obligation.
+
+Ordinary synchronous computation already has a private task entry when written
+as `spawn call(...)`. Preparation uses that existing mechanism, with source-order
+joins; inner recursion remains ordinary calls. No async signature migration is
+needed in the colorless language. Public callable signatures remain unchanged,
+and existing caller-contract and lock/cleanup impact restrictions still apply.
+
+Adjacent statement windows are enumerated once, with no all-pairs subsets.
+`work.candidate_pairs`, `work.footprint_instantiations` and
+`work.region_access_visits` expose deterministic analysis counts. Summary storage
+is bounded by reachable parameter roots; evidence keeps concrete representative
+witnesses. Larger footprints cost more to instantiate, independently of the
+number of adjacent candidates. Fresh-root invalidation releases table capacity;
+repeated sparse refills do not rescan an earlier peak-sized table. Internal
+regression counters include discarded table capacity as well as syntax work.
+No analysis is added to normal execution.

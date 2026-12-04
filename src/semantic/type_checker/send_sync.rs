@@ -1630,3 +1630,18 @@ mod tests {
 #[cfg(test)]
 #[path = "interface_marker_tests.rs"]
 mod interface_marker_tests;
+
+/// Query-only projection using the same structural Send and loan predicates as spawn.
+/// One marker cache covers all types in a checked module.
+pub(crate) fn suggestion_loan_types(
+    symbols: crate::semantic::symbols::SymbolTable,
+    types: impl IntoIterator<Item = Type>,
+) -> std::collections::HashSet<Type> {
+    let mut checker = TypeChecker::new();
+    checker.symbols = symbols;
+    let mut markers = MarkerCache::default();
+    types
+        .into_iter()
+        .filter(|ty| checker.task_loan_type(ty, &mut markers))
+        .collect()
+}

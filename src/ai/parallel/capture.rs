@@ -1,3 +1,4 @@
+use super::regions::{Footprint as Regions, Root};
 use super::*;
 use crate::{
     ai::{Location, Snapshot, SymbolKind},
@@ -7,14 +8,61 @@ use crate::{
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
 
+#[derive(Clone, Copy)]
+struct Invocation<'a> {
+    expr: &'a Expr,
+    args: &'a [CallArg],
+    receiver: Option<&'a Expr>,
+    immediate: bool,
+    retain_arguments: bool,
+}
+enum ExpressionStep<'a> {
+    Visit(&'a Expr),
+    Argument(&'a Expr, bool),
+    Invoke(Invocation<'a>),
+}
+impl<'a> Invocation<'a> {
+    fn schedule(self, stack: &mut Vec<ExpressionStep<'a>>) {
+        stack.push(ExpressionStep::Invoke(self));
+        for arg in self.args.iter().rev() {
+            stack.push(ExpressionStep::Argument(
+                &arg.expr,
+                !matches!(arg.mode, CallArgMode::Value),
+            ));
+            stack.push(ExpressionStep::Visit(&arg.expr));
+        }
+        if let Some(receiver) = self.receiver {
+            stack.push(ExpressionStep::Argument(receiver, false));
+            // A constructor receiver denotes its new allocation, not another
+            // evaluation of the entire New expression.
+            if !matches!(self.expr, Expr::New(_)) {
+                stack.push(ExpressionStep::Visit(receiver));
+            }
+        }
+    }
+}
+#[cfg(test)]
+thread_local! {
+    pub(super) static ARGUMENT_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Invalidations, discarded entries, and cumulative table capacity visited.
+    pub(super) static ROOT_INVALIDATIONS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
 #[derive(Clone)]
 pub(super) struct Call {
+    /// The outer invocation runs in the proposed task; nested calls evaluate in the parent.
+    pub task_body: bool,
+    /// Checked instantiated result type, including generic call substitutions.
+    pub immutable_result: bool,
     pub target: String,
+    pub arguments: Vec<Root>,
     pub location: Location,
 }
 #[derive(Clone)]
 pub(super) struct RawOperation {
     pub value: Operation,
+    pub regions: Regions,
+    pub cost: usize,
     pub calls: Vec<Call>,
     pub barrier: bool,
     pub finite: bool,
@@ -30,6 +78,7 @@ impl RawOperation {
 }
 pub(super) struct Body {
     pub operations: Vec<RawOperation>,
+    pub nonretaining: bool,
     pub location: Location,
     pub scalar_result: bool,
     pub exhausted: bool,
@@ -243,7 +292,7 @@ pub(super) fn capture_mode(
         let program = artifacts.hydrate(summary, unit.file_id())?;
         let path = crate::ai::source_path(path)?;
         scopes.program(&program, &path.to_string_lossy(), &mut work);
-        let mut add = |block: &Block, result: &Type, params: &[Param]| {
+        let mut add = |block: &Block, result: &Type, params: &[Param], receiver: bool| {
             let Some(function) = ids.get(&block.id) else {
                 return;
             };
@@ -260,31 +309,25 @@ pub(super) fn capture_mode(
                     .filter(|p| !matches!(p.mode, ParamMode::Value))
                     .map(|p| p.name.as_str())
                     .collect(),
+                roots: HashMap::new(),
+                escaped_roots: Default::default(),
+                captured_bindings: Default::default(),
+                conditional: false,
+                parameters: params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.name.as_str(), i + usize::from(receiver)))
+                    .chain(receiver.then_some(("self", 0)))
+                    .collect(),
                 expressions: 0,
+                statements: 0,
+                budget_exhausted: false,
                 work: &mut work,
             };
-            let mut operations = Vec::new();
-            let mut terminated = false;
-            for statement in block.stmts.iter().take(OP_LIMIT) {
-                let mut operation = builder.statement(statement, operations.len());
-                if terminated {
-                    operation.barrier = true;
-                    operation.value.call = false;
-                    operation.value.kind = "unreachable";
-                    builder.reason(
-                        &mut operation,
-                        "control.exit",
-                        Certainty::Policy,
-                        statement.span(),
-                    );
-                }
-                terminated |= matches!(
-                    statement,
-                    Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_)
-                );
-                operations.push(operation);
-            }
-            let exhausted = block.stmts.len() > OP_LIMIT || builder.expressions >= EXPR_LIMIT;
+            let mut operations = builder.block_operations(block);
+            let exhausted = block.stmts.len() > OP_LIMIT
+                || builder.expressions >= EXPR_LIMIT
+                || builder.budget_exhausted;
             if exhausted {
                 let mut op = builder.empty(block.span, operations.len());
                 op.barrier = true;
@@ -303,6 +346,7 @@ pub(super) fn capture_mode(
             bodies.insert(
                 function.id.clone(),
                 Body {
+                    nonretaining: builder.checked.is_some_and(|f| f.nonretaining),
                     operations,
                     location: location(&function.module, block.span),
                     scalar_result: builder
@@ -318,16 +362,19 @@ pub(super) fn capture_mode(
         };
         for item in &program.items {
             match item {
-                Item::Function(f) => add(&f.body, &f.return_type, &f.params),
+                Item::Function(f) => add(&f.body, &f.return_type, &f.params, false),
                 Item::Class(c) => {
+                    for ctor in &c.constructors {
+                        add(&ctor.body, &Type::Void, &ctor.params, true);
+                    }
                     for m in &c.methods {
-                        add(&m.body, &m.return_type, &m.params);
+                        add(&m.body, &m.return_type, &m.params, !m.is_static());
                     }
                 }
                 Item::Interface(i) => {
                     for m in &i.methods {
                         if let Some(body) = &m.default_body {
-                            add(body, &m.return_type, &m.params);
+                            add(body, &m.return_type, &m.params, true);
                         }
                     }
                 }
@@ -348,17 +395,27 @@ pub(super) fn capture_mode(
                     owner: &function.id,
                     path: &function.module,
                     reference_params: Default::default(),
+                    parameters: HashMap::new(),
+                    roots: HashMap::new(),
+                    escaped_roots: Default::default(),
+                    captured_bindings: Default::default(),
+                    conditional: false,
                     expressions: 0,
+                    statements: 0,
+                    budget_exhausted: false,
                     work: &mut work,
                 };
                 let (mut operations, span, total) = builder.lambda_operations(lambda);
                 let mut effects = effect_reasons(snapshot, function);
                 attach_effect_reasons(&mut operations, &mut effects, &function.module, true);
-                let exhausted = total > OP_LIMIT || builder.expressions >= EXPR_LIMIT;
+                let exhausted = total > OP_LIMIT
+                    || builder.expressions >= EXPR_LIMIT
+                    || builder.budget_exhausted;
                 builder.work.bodies += 1;
                 bodies.insert(
                     function.id.clone(),
                     Body {
+                        nonretaining: fact.nonretaining,
                         operations,
                         location: location(&function.module, span),
                         scalar_result: fact.immutable_result,
@@ -429,14 +486,20 @@ fn union_body(snapshot: &Snapshot, f: &crate::ai::Function, at: Location) -> Bod
         .callees
         .iter()
         .map(|target| Call {
+            task_body: true,
+            immutable_result: false,
             target: target.clone(),
+            arguments: Vec::new(),
             location: at.clone(),
         })
         .collect();
 
     Body {
+        nonretaining: false,
         operations: vec![RawOperation {
             value,
+            regions: Regions::default(),
+            cost: 0,
             calls,
             barrier: f.unknown,
             finite: true,
@@ -631,12 +694,21 @@ struct Builder<'a, 'b> {
     owner: &'a str,
     path: &'a str,
     reference_params: std::collections::HashSet<&'a str>,
+    roots: HashMap<String, Root>,
+    escaped_roots: std::collections::HashSet<Root>,
+    captured_bindings: std::collections::HashSet<String>,
+    conditional: bool,
+    parameters: HashMap<&'a str, usize>,
     expressions: usize,
+    statements: usize,
+    budget_exhausted: bool,
     work: &'a mut Work,
 }
 impl Builder<'_, '_> {
     fn empty(&self, span: Span, ordinal: usize) -> RawOperation {
         RawOperation {
+            regions: Regions::default(),
+            cost: 0,
             value: Operation {
                 id: format!("o{ordinal}"),
                 kind: "computation",
@@ -694,7 +766,7 @@ impl Builder<'_, '_> {
         op.barrier = true;
         self.reason(op, "memory.alias-unknown", Certainty::Unknown, span);
     }
-    fn access(&self, op: &mut RawOperation, span: Span, write: bool) {
+    fn access(&self, op: &mut RawOperation, span: Span, write: bool, address: bool) {
         let reference = self
             .index
             .references
@@ -703,15 +775,33 @@ impl Builder<'_, '_> {
         let symbol = reference.and_then(|r| self.index.symbols.get(r.target.as_str()).copied());
         if let (Some(reference), Some(symbol)) = (reference, symbol) {
             if matches!(symbol.kind, SymbolKind::Binding | SymbolKind::Parameter) {
-                if symbol.kind == SymbolKind::Parameter
+                if !address
+                    && symbol.kind == SymbolKind::Parameter
                     && self.reference_params.contains(symbol.name.as_str())
                 {
-                    self.unknown_memory(op, span);
-                    self.reason(op, "ownership.loan", Certainty::Policy, span);
+                    if self.checked.is_some() {
+                        let root = self
+                            .parameters
+                            .get(symbol.name.as_str())
+                            .map_or(Root::Unknown, |i| Root::Parameter(*i));
+                        let accesses = if write {
+                            &mut op.regions.writes
+                        } else {
+                            &mut op.regions.reads
+                        };
+                        accesses
+                            .entry(root)
+                            .or_insert_with(|| reference.location.clone());
+                    } else {
+                        self.unknown_memory(op, span);
+                        self.reason(op, "ownership.loan", Certainty::Policy, span);
+                    }
                 }
                 let access = Access {
                     memory: symbol.id.clone(),
-                    kind: if symbol.kind == SymbolKind::Parameter {
+                    kind: if address {
+                        "address"
+                    } else if symbol.kind == SymbolKind::Parameter {
                         "parameter"
                     } else {
                         "local"
@@ -765,13 +855,141 @@ impl Builder<'_, '_> {
                             })
                 })
     }
-    fn binding(&self, op: &mut RawOperation, stmt: &LetStmt) {
+    fn symbol(&self, expression: &Expr) -> Option<&crate::ai::symbols::Symbol> {
+        let Expr::Var(_, span, _) = expression else {
+            return None;
+        };
+        self.index
+            .references
+            .get(&(self.path, span.start))?
+            .iter()
+            .find_map(|r| self.index.symbols.get(r.target.as_str()).copied())
+    }
+    fn root(&self, expression: &Expr, reference: bool) -> Root {
+        // Object-valued references can change pointees during later argument
+        // evaluation. A pre-evaluation value root is not a reference-slot proof.
+        if reference && !self.ty(expression).is_some_and(|ty| self.immutable(ty)) {
+            return Root::Unknown;
+        }
+        if reference
+            && let Expr::FieldAccess(object, field, ..) = expression
+            && self.ty(expression).is_some_and(|ty| self.immutable(ty))
+        {
+            return self.root(object, false).field(field);
+        }
+        if !reference && self.fresh(expression) {
+            return Root::Fresh(format!(
+                "{}:allocation:{}",
+                self.owner,
+                expression.span().start
+            ));
+        }
+        if let Some(symbol) = self.symbol(expression) {
+            if self.captured_bindings.contains(&symbol.id) {
+                return Root::Unknown;
+            }
+            // Immutable values can still occupy distinct mutable reference slots.
+            // The slot is not the identity of the value currently stored in it.
+            if reference
+                && self.ty(expression).is_some_and(|ty| self.immutable(ty))
+                && (symbol.kind == SymbolKind::Binding
+                    || symbol.kind == SymbolKind::Parameter
+                        && !self.reference_params.contains(symbol.name.as_str()))
+            {
+                return Root::Stack(symbol.id.clone());
+            }
+            if let Some(root) = self.roots.get(&symbol.id) {
+                return if self.escaped_roots.contains(root) {
+                    Root::Unknown
+                } else {
+                    root.clone()
+                };
+            }
+            if symbol.kind == SymbolKind::Parameter {
+                return self
+                    .parameters
+                    .get(symbol.name.as_str())
+                    .map_or(Root::Unknown, |i| Root::Parameter(*i));
+            }
+        }
+        if !reference && self.ty(expression).is_some_and(|ty| self.immutable(ty)) {
+            Root::Immutable
+        } else {
+            Root::Unknown
+        }
+    }
+    fn fresh(&self, expression: &Expr) -> bool {
+        matches!(expression, Expr::New(_))
+            && self
+                .ty(expression)
+                .is_some_and(|ty| self.checked.is_some_and(|f| f.fresh_types.contains_key(ty)))
+    }
+    fn region_access(&self, op: &mut RawOperation, object: &Expr, field: &str, write: bool) {
+        let root = self.root(object, false).field(field);
+        let at = location(self.path, object.span());
+        let accesses = if write {
+            &mut op.regions.writes
+        } else {
+            &mut op.regions.reads
+        };
+        accesses.entry(root).or_insert(at);
+    }
+    fn invalidate_roots(&mut self) {
+        #[cfg(test)]
+        ROOT_INVALIDATIONS.with(|counts| {
+            let (invalidations, entries, capacity) = counts.get();
+            counts.set((
+                invalidations + 1,
+                entries + self.roots.len(),
+                capacity + self.roots.capacity(),
+            ));
+        });
+        // clear() retains peak capacity and scans it on each sparse refill.
+        // Release the table so later invalidations cost only their own growth.
+        self.roots = HashMap::new();
+    }
+    fn invalidate_captures(&mut self, lambda: &LambdaExpr) -> bool {
+        let Some(captures) = self.checked.and_then(|f| f.lambda_captures.get(&lambda.id)) else {
+            return false;
+        };
+        let mut unknown_capture = false;
+        for capture in captures {
+            if let Some(symbol) = self.index.capture_bindings.get(&(
+                self.path,
+                capture.declaration_span,
+                capture.name.as_str(),
+            )) {
+                if capture.mutable {
+                    self.captured_bindings.insert(symbol.id.clone());
+                }
+                if let Some(root) = self.roots.get(&symbol.id) {
+                    unknown_capture |= matches!(root, Root::Unknown);
+                    self.escaped_roots.insert(root.clone());
+                }
+            }
+        }
+        if unknown_capture {
+            // Capturing an unknown replacement can retain any of its aliases.
+            // Drop the table once, avoiding repeated scans of retained capacity.
+            self.invalidate_roots();
+        }
+        true
+    }
+    fn binding(&mut self, op: &mut RawOperation, stmt: &LetStmt) {
         let found = self.index.declarations.get(self.path).and_then(|ds| {
             ds.range(stmt.span.start..=stmt.init.span().start)
                 .flat_map(|(_, values)| values)
                 .find(|s| s.name == stmt.name && s.kind == SymbolKind::Binding)
         });
         if let Some(symbol) = found {
+            let root = if self.fresh(&stmt.init) {
+                Root::Fresh(symbol.id.clone())
+            } else {
+                self.root(&stmt.init, false)
+            };
+            if root.private() || !symbol.ty.as_ref().is_some_and(|ty| self.immutable(ty)) {
+                self.roots.insert(symbol.id.clone(), root);
+            }
             op.value.binding = Some(symbol.id.clone());
             op.value.footprint.writes.push(Access {
                 memory: symbol.id.clone(),
@@ -782,25 +1000,67 @@ impl Builder<'_, '_> {
             self.unknown_memory(op, stmt.span);
         }
     }
+    fn assignment(&mut self, stmt: &AssignStmt) {
+        let symbol = self
+            .index
+            .references
+            .get(&(self.path, stmt.span.start))
+            .into_iter()
+            .flatten()
+            .filter_map(|r| self.index.symbols.get(r.target.as_str()).copied())
+            .find(|s| s.name == stmt.name);
+        let Some(symbol) = symbol else {
+            return;
+        };
+        // A reference parameter names caller storage, not a local binding version.
+        if symbol.kind != SymbolKind::Binding {
+            return;
+        }
+        let root = if self.conditional {
+            Root::Unknown
+        } else {
+            self.root(&stmt.value, false)
+        };
+        if self.captured_bindings.contains(&symbol.id) {
+            self.escaped_roots.insert(root.owner().clone());
+        }
+        self.roots.insert(symbol.id.clone(), root);
+    }
     fn immutable(&self, ty: &Type) -> bool {
         self.checked.map_or_else(
             || scalar(ty),
             |facts| super::checked::immutable_value(ty, &facts.immutable_types),
         )
     }
+    fn block_operations(&mut self, block: &Block) -> Vec<RawOperation> {
+        let mut operations = Vec::new();
+        let mut terminated = false;
+        for statement in block.stmts.iter().take(OP_LIMIT) {
+            let mut operation = self.statement(statement, operations.len());
+            if terminated {
+                operation.barrier = true;
+                operation.value.call = false;
+                operation.value.kind = "unreachable";
+                self.reason(
+                    &mut operation,
+                    "control.exit",
+                    Certainty::Policy,
+                    statement.span(),
+                );
+            }
+            terminated |= matches!(
+                statement,
+                Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_)
+            );
+            operations.push(operation);
+        }
+        operations
+    }
     fn lambda_operations(&mut self, lambda: &LambdaExpr) -> (Vec<RawOperation>, Span, usize) {
         match &lambda.body {
-            LambdaBody::Block(block) => (
-                block
-                    .stmts
-                    .iter()
-                    .take(OP_LIMIT)
-                    .enumerate()
-                    .map(|(i, s)| self.statement(s, i))
-                    .collect::<Vec<_>>(),
-                block.span,
-                block.stmts.len(),
-            ),
+            LambdaBody::Block(block) => {
+                (self.block_operations(block), block.span, block.stmts.len())
+            }
             LambdaBody::Expr(expr) => {
                 let mut op = self.empty(expr.span(), 0);
                 self.expression(&mut op, expr);
@@ -809,74 +1069,159 @@ impl Builder<'_, '_> {
         }
     }
     fn statement(&mut self, stmt: &Stmt, ordinal: usize) -> RawOperation {
-        self.work.statements += 1;
         let mut op = self.empty(stmt.span(), ordinal);
+        self.statement_into(&mut op, stmt, ordinal);
+        if op.value.call && op.value.kind == "computation" {
+            op.value.kind = "ordinary_call";
+        }
+        op
+    }
+    fn statement_into(&mut self, op: &mut RawOperation, stmt: &Stmt, ordinal: usize) {
+        if self.statements >= OP_LIMIT {
+            self.budget_exhausted = true;
+            self.reason(op, "analysis.budget", Certainty::Unknown, stmt.span());
+            self.unknown_memory(op, stmt.span());
+            return;
+        }
+        self.statements += 1;
+        self.work.statements += 1;
+        let precise_capture = if let Stmt::Let(s) = stmt
+            && let Expr::Lambda(lambda) = &s.init
+        {
+            self.invalidate_captures(lambda)
+        } else {
+            false
+        };
         match stmt {
             Stmt::Let(s) => {
-                self.value_expression(&mut op, &s.init, ordinal);
-                self.binding(&mut op, s);
+                self.value_expression(op, &s.init, ordinal);
+                self.binding(op, s);
             }
             Stmt::Assign(s) => {
-                self.expression(&mut op, &s.value);
-                self.access(&mut op, s.span, true);
+                self.expression(op, &s.value);
+                self.access(op, s.span, true, false);
+                if self.checked.is_some() {
+                    self.assignment(s);
+                }
+            }
+            Stmt::FieldAssign(s)
+                if self.checked.is_some()
+                    && self.ty(&s.value).is_some_and(|ty| self.immutable(ty)) =>
+            {
+                self.expression(op, &s.value);
+                self.expression(op, &s.object);
+                self.region_access(op, &s.object, &s.field, true);
             }
             Stmt::Expr(s) => {
                 if self.checked.is_some() {
-                    self.value_expression(&mut op, &s.expr, ordinal);
+                    self.value_expression(op, &s.expr, ordinal);
                 } else {
-                    self.expression(&mut op, &s.expr);
+                    self.expression(op, &s.expr);
                 }
             }
             Stmt::Return(s) => {
                 if let Some(e) = &s.value {
-                    self.expression(&mut op, e);
+                    self.expression(op, e);
                 }
                 op.barrier = true;
-                self.reason(&mut op, "control.exit", Certainty::Policy, s.span);
+                self.reason(op, "control.exit", Certainty::Policy, s.span);
+            }
+            Stmt::If(branch) if self.checked.is_some() => {
+                self.conditional(op, branch, ordinal);
             }
             Stmt::If(_) => {
                 op.barrier = true;
                 op.finite = false;
-                self.reason(&mut op, "control.branch", Certainty::Policy, stmt.span());
-                self.unknown_memory(&mut op, stmt.span());
+                self.reason(op, "control.branch", Certainty::Policy, stmt.span());
+                self.unknown_memory(op, stmt.span());
             }
             Stmt::While(_) | Stmt::For(_) => {
                 op.barrier = true;
                 op.finite = false;
-                self.reason(&mut op, "control.loop", Certainty::Policy, stmt.span());
+                self.reason(op, "control.loop", Certainty::Policy, stmt.span());
                 if self.checked.is_some() {
-                    self.reason(&mut op, "progress.unknown", Certainty::Unknown, stmt.span());
+                    self.reason(op, "progress.unknown", Certainty::Unknown, stmt.span());
                 }
                 if let Stmt::While(loop_) = stmt
                     && let Some(Stmt::Lock(lock)) = loop_.body.stmts.first()
                     && lock.walk
                 {
-                    self.reason(&mut op, "sync.lock", Certainty::Policy, lock.span);
+                    self.reason(op, "sync.lock", Certainty::Policy, lock.span);
                 }
-                self.unknown_memory(&mut op, stmt.span());
+                self.unknown_memory(op, stmt.span());
             }
             Stmt::Break(_) | Stmt::Continue(_) => {
                 op.barrier = true;
-                self.reason(&mut op, "control.exit", Certainty::Policy, stmt.span());
+                self.reason(op, "control.exit", Certainty::Policy, stmt.span());
             }
             Stmt::Defer(_) => {
                 op.barrier = true;
-                self.reason(&mut op, "cleanup.defer", Certainty::Policy, stmt.span());
-                self.unknown_memory(&mut op, stmt.span());
+                self.reason(op, "cleanup.defer", Certainty::Policy, stmt.span());
+                self.unknown_memory(op, stmt.span());
             }
             Stmt::Lock(_) => {
                 op.barrier = true;
-                self.reason(&mut op, "sync.lock", Certainty::Policy, stmt.span());
-                self.unknown_memory(&mut op, stmt.span());
+                self.reason(op, "sync.lock", Certainty::Policy, stmt.span());
+                self.unknown_memory(op, stmt.span());
             }
             _ => {
-                self.unknown_memory(&mut op, stmt.span());
+                self.unknown_memory(op, stmt.span());
             }
         }
-        if op.value.call && op.value.kind == "computation" {
-            op.value.kind = "ordinary_call";
+        // Unsupported control/storage can hide alias escape or rebinding. Future
+        // declarations may establish new freshness; prior identities cannot.
+        if self.checked.is_some()
+            && !op.value.footprint.complete
+            && !precise_capture
+            && !matches!(stmt, Stmt::Let(s) if self.fresh(&s.init) || matches!(s.init, Expr::Var(..)))
+        {
+            self.invalidate_roots();
         }
-        op
+    }
+    /// Union callee paths into one accumulator, never re-copy ancestor footprints.
+    /// Lexical binding IDs distinguish arm-local declarations. Conditional
+    /// rebindings lose only that binding's identity; escapes accumulate across arms.
+    fn conditional(&mut self, op: &mut RawOperation, branch: &IfStmt, ordinal: usize) {
+        let previous = std::mem::replace(&mut self.conditional, true);
+        self.expression(op, &branch.cond);
+        let mut blocks = Vec::new();
+        if let Some(block) = &branch.else_block {
+            blocks.push(block.stmts.iter());
+        }
+        blocks.push(branch.then_block.stmts.iter());
+        while let Some(block) = blocks.last_mut() {
+            let Some(stmt) = block.next() else {
+                blocks.pop();
+                continue;
+            };
+            if self.statements >= OP_LIMIT {
+                self.budget_exhausted = true;
+                self.reason(op, "analysis.budget", Certainty::Unknown, stmt.span());
+                self.unknown_memory(op, stmt.span());
+                break;
+            }
+            if let Stmt::If(nested) = stmt {
+                self.statements += 1;
+                self.work.statements += 1;
+                self.expression(op, &nested.cond);
+                if let Some(block) = &nested.else_block {
+                    blocks.push(block.stmts.iter());
+                }
+                blocks.push(nested.then_block.stmts.iter());
+            } else {
+                self.statement_into(op, stmt, ordinal);
+                if matches!(stmt, Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_)) {
+                    blocks.pop();
+                }
+            }
+        }
+        self.conditional = previous;
+        // Only summary facts cross a call boundary. The caller's conditional
+        // stays one barrier operation and can never supply a rewrite site.
+        op.value.kind = "conditional";
+        op.rewrite = None;
+        op.barrier = true;
+        self.reason(op, "control.branch", Certainty::Policy, branch.span);
     }
     /// Binding and discarded values have identical execution evidence. Only
     /// binding writes differ; neither result use nor statement syntax proves safety.
@@ -902,7 +1247,10 @@ impl Builder<'_, '_> {
             .result_type
             .as_ref()
             .is_some_and(|ty| self.immutable(ty));
-        if !immutable_result {
+        if !immutable_result
+            && !(self.checked.is_some()
+                && (self.fresh(expression) || matches!(expression, Expr::Var(..))))
+        {
             self.unknown_memory(op, expression.span());
             self.reason(op, "cleanup.resource", Certainty::Policy, expression.span());
         }
@@ -946,6 +1294,9 @@ impl Builder<'_, '_> {
         }
     }
     fn ty(&self, e: &Expr) -> Option<&Type> {
+        if let Some(ty) = self.checked.and_then(|f| f.expression_types.get(&e.id())) {
+            return Some(ty);
+        }
         let s = e.span();
         self.index
             .expressions
@@ -967,13 +1318,18 @@ impl Builder<'_, '_> {
         .then_some(&join.object)
     }
     fn call(
-        &self,
+        &mut self,
         op: &mut RawOperation,
-        expr: &Expr,
-        args: &[CallArg],
-        receiver: Option<&Expr>,
-        immediate: bool,
+        invocation: Invocation<'_>,
+        values: &HashMap<ExprId, Root>,
     ) {
+        let Invocation {
+            expr,
+            args,
+            receiver,
+            immediate,
+            retain_arguments,
+        } = invocation;
         let span = expr.span();
         if self.checked.is_some()
             && let (Expr::MethodCall(method), Some(receiver)) = (expr, receiver)
@@ -1012,7 +1368,7 @@ impl Builder<'_, '_> {
                 // Keep the binding read for dependency analysis. A shareable
                 // callable with a complete target set needs no unknown capture;
                 // target purity, panic and progress are checked by the graph.
-                self.access(op, span, false);
+                self.access(op, span, false, false);
                 let complete = self.checked.is_some()
                     && self
                         .index
@@ -1060,7 +1416,16 @@ impl Builder<'_, '_> {
                     op.barrier = true;
                 }
                 op.calls.push(Call {
+                    task_body: retain_arguments,
+                    immutable_result: matches!(expr, Expr::New(_))
+                        || self.checked.is_some()
+                            && self.ty(expr).is_some_and(|ty| self.immutable(ty)),
                     target: call.target.clone(),
+                    arguments: receiver
+                        .into_iter()
+                        .chain(args.iter().map(|a| &a.expr))
+                        .map(|e| values.get(&e.id()).cloned().unwrap_or(Root::Unknown))
+                        .collect(),
                     location: call.location.clone(),
                 });
             }
@@ -1082,17 +1447,68 @@ impl Builder<'_, '_> {
             self.reason(op, boundary, certainty, span);
             self.unknown_memory(op, span);
         }
+        let mut exposed_reference = false;
         for argument in receiver.into_iter().chain(args.iter().map(|a| &a.expr)) {
             op.value.operands.push(location(self.path, argument.span()));
+            if let Some(mode) = self
+                .checked
+                .and_then(|f| f.reference_arg_modes.get(&argument.id()))
+            {
+                let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
+                let loans = match (retain_arguments, mode.mutable) {
+                    (true, true) => &mut op.regions.loans,
+                    (true, false) => &mut op.regions.shared_loans,
+                    (false, true) => &mut op.regions.evaluation_loans,
+                    (false, false) => &mut op.regions.evaluation_shared_loans,
+                };
+                loans
+                    .entry(root)
+                    .or_insert_with(|| location(self.path, argument.span()));
+                // A mutable reference to an object-valued slot can replace its
+                // pointee. Do not reuse the caller's old object identity after
+                // the call; immutable value slots retain their storage identity.
+                if mode.mutable
+                    && !self.ty(argument).is_some_and(|ty| self.immutable(ty))
+                    && let Some(symbol) = self.symbol(argument)
+                {
+                    exposed_reference |= self.captured_bindings.contains(&symbol.id);
+                    self.roots.insert(symbol.id.clone(), Root::Unknown);
+                }
+                continue;
+            }
             match self.ty(argument) {
                 Some(Type::Closure(..)) => {
                     self.reason(op, "ownership.capture", Certainty::Policy, argument.span())
                 }
                 Some(ty) if self.immutable(ty) => {}
+                Some(ty) if self.checked.is_some_and(|f| f.loan_types.contains(ty)) => {
+                    let loans = if retain_arguments {
+                        &mut op.regions.loans
+                    } else {
+                        &mut op.regions.evaluation_loans
+                    };
+                    let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
+                    loans
+                        .entry(root.clone())
+                        .or_insert_with(|| location(self.path, argument.span()));
+                    if retain_arguments {
+                        op.regions
+                            .object_loans
+                            .entry(root)
+                            .or_insert_with(|| location(self.path, argument.span()));
+                    }
+                }
                 _ => self.reason(op, "ownership.capture", Certainty::Unknown, argument.span()),
             }
         }
-        if args.iter().any(|a| !matches!(a.mode, CallArgMode::Value)) {
+        if exposed_reference {
+            for argument in receiver.into_iter().chain(args.iter().map(|a| &a.expr)) {
+                if let Some(root) = values.get(&argument.id()) {
+                    self.escaped_roots.insert(root.owner().clone());
+                }
+            }
+        }
+        if self.checked.is_none() && args.iter().any(|a| !matches!(a.mode, CallArgMode::Value)) {
             self.reason(op, "ownership.loan", Certainty::Policy, span);
         }
     }
@@ -1225,6 +1641,56 @@ impl Builder<'_, '_> {
             self.reason(op, "ownership.capture", Certainty::Policy, lambda.span);
         }
     }
+    fn binary_expression(&self, op: &mut RawOperation, e: &Expr) {
+        let Expr::Binary(b) = e else {
+            unreachable!("binary expression")
+        };
+        // The rewrite preserves an argument's complete expression.
+        // Its short-circuit edges stay inside that argument; the
+        // outer adjacent calls remain unconditional. Visit both
+        // operands below so hazards never disappear with this rule.
+        if matches!(b.op, BinOp::And | BinOp::Or)
+            && !(self.checked.is_some()
+                && matches!(self.ty(&b.lhs), Some(Type::Bool))
+                && matches!(self.ty(&b.rhs), Some(Type::Bool)))
+        {
+            op.barrier = true;
+            self.reason(op, "control.branch", Certainty::Policy, b.span);
+        }
+        let immutable_comparison = self.checked.is_some()
+            && matches!(
+                b.op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            )
+            && matches!(self.ty(e), Some(Type::Bool))
+            && self.ty(&b.lhs).is_some_and(|ty| self.immutable(ty))
+            && self.ty(&b.rhs).is_some_and(|ty| self.immutable(ty));
+        if !immutable_comparison
+            && (!self.ty(&b.lhs).is_some_and(scalar) || !self.ty(&b.rhs).is_some_and(scalar))
+        {
+            self.unknown_memory(op, b.span);
+        }
+        if self.checked.is_some() {
+            self.operator_effect(op, e);
+        } else {
+            if !matches!(
+                b.op,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::And
+                    | BinOp::Or
+            ) {
+                self.reason(op, "effect.panic", Certainty::MayConflict, b.span);
+            }
+        }
+    }
     fn expression(&mut self, op: &mut RawOperation, root: &Expr) {
         let at = root.span();
         if op.value.cfg_node.is_none() {
@@ -1235,8 +1701,27 @@ impl Builder<'_, '_> {
                 self.reason(op, "effect.unknown", Certainty::Unknown, at);
             }
         }
-        let mut stack = vec![root];
-        while let Some(e) = stack.pop() {
+        let task_call = self.immediate_join(root).unwrap_or(root).id();
+        let mut stack = vec![ExpressionStep::Visit(root)];
+        let mut values = HashMap::new();
+        while let Some(step) = stack.pop() {
+            let e = match step {
+                ExpressionStep::Visit(e) => e,
+                ExpressionStep::Argument(e, reference) => {
+                    #[cfg(test)]
+                    ARGUMENT_SNAPSHOTS.with(|n| n.set(n.get() + 1));
+                    let reference = reference
+                        || self
+                            .checked
+                            .is_some_and(|f| f.reference_arg_modes.contains_key(&e.id()));
+                    values.insert(e.id(), self.root(e, reference));
+                    continue;
+                }
+                ExpressionStep::Invoke(invocation) => {
+                    self.call(op, invocation, &values);
+                    continue;
+                }
+            };
             if self.expressions >= EXPR_LIMIT {
                 op.barrier = true;
                 self.reason(op, "analysis.budget", Certainty::Unknown, e.span());
@@ -1245,6 +1730,7 @@ impl Builder<'_, '_> {
             }
             self.expressions += 1;
             self.work.expressions += 1;
+            op.cost += 1;
             let immediate = self
                 .checked
                 .is_some()
@@ -1261,56 +1747,17 @@ impl Builder<'_, '_> {
             match e {
                 Expr::String(..) if self.checked.is_some() => {}
                 Expr::Integer(..) | Expr::Char(..) | Expr::Float(..) | Expr::Bool(..) => {}
-                Expr::Var(_, s, _) => self.access(op, *s, false),
+                Expr::Var(_, s, _) => self.access(
+                    op,
+                    *s,
+                    false,
+                    self.checked
+                        .is_some_and(|f| f.reference_arg_modes.contains_key(&e.id())),
+                ),
                 Expr::Binary(b) => {
-                    // The rewrite preserves an argument's complete expression.
-                    // Its short-circuit edges stay inside that argument; the
-                    // outer adjacent calls remain unconditional. Visit both
-                    // operands below so hazards never disappear with this rule.
-                    if matches!(b.op, BinOp::And | BinOp::Or)
-                        && !(self.checked.is_some()
-                            && matches!(self.ty(&b.lhs), Some(Type::Bool))
-                            && matches!(self.ty(&b.rhs), Some(Type::Bool)))
-                    {
-                        op.barrier = true;
-                        self.reason(op, "control.branch", Certainty::Policy, b.span);
-                    }
-                    let immutable_comparison = self.checked.is_some()
-                        && matches!(
-                            b.op,
-                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        )
-                        && matches!(self.ty(e), Some(Type::Bool))
-                        && self.ty(&b.lhs).is_some_and(|ty| self.immutable(ty))
-                        && self.ty(&b.rhs).is_some_and(|ty| self.immutable(ty));
-                    if !immutable_comparison
-                        && (!self.ty(&b.lhs).is_some_and(scalar)
-                            || !self.ty(&b.rhs).is_some_and(scalar))
-                    {
-                        self.unknown_memory(op, b.span);
-                    }
-                    if self.checked.is_some() {
-                        self.operator_effect(op, e);
-                    } else {
-                        if !matches!(
-                            b.op,
-                            BinOp::Eq
-                                | BinOp::Ne
-                                | BinOp::Lt
-                                | BinOp::Le
-                                | BinOp::Gt
-                                | BinOp::Ge
-                                | BinOp::BitAnd
-                                | BinOp::BitOr
-                                | BinOp::BitXor
-                                | BinOp::And
-                                | BinOp::Or
-                        ) {
-                            self.reason(op, "effect.panic", Certainty::MayConflict, b.span);
-                        }
-                    }
-                    stack.push(&b.rhs);
-                    stack.push(&b.lhs);
+                    self.binary_expression(op, e);
+                    stack.push(ExpressionStep::Visit(&b.rhs));
+                    stack.push(ExpressionStep::Visit(&b.lhs));
                 }
                 Expr::Unary(u) => {
                     if self.checked.is_some() {
@@ -1318,41 +1765,85 @@ impl Builder<'_, '_> {
                     } else if !matches!(u.op, UnaryOp::Not) {
                         self.reason(op, "effect.panic", Certainty::MayConflict, u.span);
                     }
-                    stack.push(&u.expr);
+                    stack.push(ExpressionStep::Visit(&u.expr));
                 }
                 Expr::Call(c) => {
-                    self.call(op, e, &c.args, None, immediate);
-                    stack.extend(c.args.iter().rev().map(|a| &a.expr));
+                    Invocation {
+                        expr: e,
+                        args: &c.args,
+                        receiver: None,
+                        immediate,
+                        retain_arguments: e.id() == task_call,
+                    }
+                    .schedule(&mut stack);
                 }
                 Expr::StaticCall(c)
                     if c.is_bare_member() && c.spawn.is_none() && self.resolved_static_value(e) => {
                 }
                 Expr::StaticField(_) if self.resolved_static_value(e) => {}
                 Expr::StaticCall(c) => {
-                    self.call(op, e, &c.args, None, immediate);
-                    stack.extend(c.args.iter().rev().map(|a| &a.expr));
+                    Invocation {
+                        expr: e,
+                        args: &c.args,
+                        receiver: None,
+                        immediate,
+                        retain_arguments: e.id() == task_call,
+                    }
+                    .schedule(&mut stack);
                 }
                 Expr::MethodCall(c) => {
-                    self.call(op, e, &c.args, Some(&c.object), immediate);
-                    stack.extend(c.args.iter().rev().map(|a| &a.expr));
-                    stack.push(&c.object);
+                    Invocation {
+                        expr: e,
+                        args: &c.args,
+                        receiver: Some(&c.object),
+                        immediate,
+                        retain_arguments: e.id() == task_call,
+                    }
+                    .schedule(&mut stack);
                 }
                 Expr::Print(v, _, s, _) => {
                     op.barrier = true;
                     self.reason(op, "effect.io", Certainty::Known, *s);
-                    stack.push(v);
+                    stack.push(ExpressionStep::Visit(v));
                 }
-                Expr::FieldAccess(object, ..)
+                Expr::FieldAccess(object, field, ..)
                     if self.checked.is_some()
-                        && self.ty(object).is_some_and(|ty| self.immutable(ty)) =>
+                        && self.ty(e).is_some_and(|ty| self.immutable(ty)) =>
                 {
-                    stack.push(object);
+                    if !self.ty(object).is_some_and(|ty| self.immutable(ty))
+                        && !self
+                            .checked
+                            .is_some_and(|f| f.reference_arg_modes.contains_key(&e.id()))
+                    {
+                        self.region_access(op, object, field, false);
+                    }
+                    stack.push(ExpressionStep::Visit(object));
+                }
+                Expr::New(n) if self.fresh(e) => {
+                    // Explicit initializers execute in the parent. Preserve their
+                    // checked effects and receiver-relative accesses even though
+                    // their returned allocation has a private identity.
+                    if self.ty(e).is_some_and(|ty| {
+                        self.checked
+                            .is_some_and(|f| f.fresh_types.get(ty) == Some(&true))
+                    }) {
+                        Invocation {
+                            expr: e,
+                            args: &n.args,
+                            receiver: Some(e),
+                            immediate: false,
+                            retain_arguments: false,
+                        }
+                        .schedule(&mut stack);
+                    } else {
+                        stack.extend(n.args.iter().rev().map(|a| ExpressionStep::Visit(&a.expr)));
+                    }
                 }
                 Expr::Index(object, index, span, _) => {
                     self.unknown_memory(op, *span);
                     self.reason(op, "effect.panic", Certainty::MayConflict, *span);
-                    stack.push(index);
-                    stack.push(object);
+                    stack.push(ExpressionStep::Visit(index));
+                    stack.push(ExpressionStep::Visit(object));
                 }
                 Expr::Select(s) => {
                     op.value.kind = "select_readiness_commit";
@@ -1365,9 +1856,9 @@ impl Builder<'_, '_> {
                 // These branches are inside the preserved argument, not around
                 // the candidate call. Inspect every path, including guards.
                 Expr::Ternary(t) if self.checked.is_some() => {
-                    stack.push(&t.else_expr);
-                    stack.push(&t.then_expr);
-                    stack.push(&t.condition);
+                    stack.push(ExpressionStep::Visit(&t.else_expr));
+                    stack.push(ExpressionStep::Visit(&t.then_expr));
+                    stack.push(ExpressionStep::Visit(&t.condition));
                 }
                 Expr::Match(m) if self.checked.is_some() => {
                     if !self.ty(&m.scrutinee).is_some_and(|ty| self.immutable(ty)) {
@@ -1375,16 +1866,21 @@ impl Builder<'_, '_> {
                     }
                     for arm in m.arms.iter().rev() {
                         match &arm.body {
-                            MatchBody::Expr(body) => stack.push(body),
+                            MatchBody::Expr(body) => stack.push(ExpressionStep::Visit(body)),
                             MatchBody::Block(_) => {
                                 op.barrier = true;
                                 self.reason(op, "control.branch", Certainty::Policy, arm.span);
                                 self.unknown_memory(op, arm.span);
                             }
                         }
-                        stack.extend(arm.guard.iter().rev().map(Guard::expr));
+                        stack.extend(
+                            arm.guard
+                                .iter()
+                                .rev()
+                                .map(|g| ExpressionStep::Visit(g.expr())),
+                        );
                     }
-                    stack.push(&m.scrutinee);
+                    stack.push(ExpressionStep::Visit(&m.scrutinee));
                 }
                 Expr::Ternary(_) | Expr::Match(_) | Expr::TryPropagate(..) => {
                     op.barrier = true;

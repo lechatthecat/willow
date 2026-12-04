@@ -728,3 +728,808 @@ fn parallel_suggestion_edit_preserves_callable_values_and_qualified_constants() 
         assert!(!f.source().contains("spawn values::N"));
     }
 }
+
+#[test]
+fn parallel_suggestion_edit_private_regions_and_scalar_loans() {
+    for source in [
+        "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn forward(c:Cell){put(c);} fn main(){let a=new Cell(1);let alias=a;let b=new Cell(2);forward(alias);forward(b);println(a.value);println(b.value);}",
+        "fn set(x:&mut i64){x=7;} fn main(){let mut a=1;let mut b=2;set(&a);set(&b);println(a);println(b);}",
+        "fn get(x:&i64)->i64{return x;} fn main(){let a=7;let x=get(&a);let y=get(&a);println(x);println(y);}",
+        "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn main(){let a=new Cell(1);let b=new Cell(2);(spawn put(a)).join();(spawn put(b)).join();println(a.value);println(b.value);}",
+        "class Cell{pub value:i64;pub fn put(self){self.value=7;}} fn main(){let a=new Cell(1);let b=new Cell(2);a.put();b.put();println(a.value);println(b.value);}",
+        "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn main(){let a=new Cell(1);let b=new Cell(2);let c=new Cell(3);let capture=||a.value;put(b);put(c);println(b.value);println(c.value);}",
+        "class Cell{pub value:i64;} fn put(c:Cell)->i64{c.value=7;return c.value;} fn main(){let a=put(new Cell(1));let b=put(new Cell(2));println(a);println(b);}",
+    ] {
+        let f = Fixture::new(source);
+        let original = f.compile_and_observe("original");
+        assert_eq!(original, ["7\n7\n", "7\n7\n"]);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 1, "{query}");
+        let transaction = f.prepare(&query, &[0]);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        assert_eq!(
+            validated["verification"]["signatures"]["changed"],
+            json!([])
+        );
+        f.edit("apply", &transaction);
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_cost_order_restores_source_order() {
+    let steps = (0..128)
+        .map(|i| {
+            let input = if i == 0 {
+                "x".to_owned()
+            } else {
+                format!("v{}", i - 1)
+            };
+            format!("let v{i}={input}*{input};")
+        })
+        .collect::<String>();
+    let source = format!(
+        "fn small(x:f64)->f64{{return x;}} fn heavy(x:f64)->f64{{{steps}return v127;}} fn main(){{let a=small(1.0);let b=small(2.0);let c=heavy(1.0);let d=heavy(0.5);println(a);println(b);println(c);println(d);}}"
+    );
+    let f = Fixture::new(&source);
+    let query = f.query("main");
+    let candidates = query["result"]["candidates"].as_array().unwrap();
+    let indices: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let start = c["spans"][0]["start"].as_u64().unwrap() as usize;
+            [
+                source.find("let a=").unwrap(),
+                source.find("let c=").unwrap(),
+            ]
+            .contains(&start)
+            .then_some(i)
+        })
+        .collect();
+    assert_eq!(indices.len(), 2);
+    assert!(
+        candidates[indices[0]]["spans"][0]["start"].as_u64()
+            > candidates[indices[1]]["spans"][0]["start"].as_u64()
+    );
+    let transaction = f.prepare(&query, &indices);
+    f.edit("validate", &transaction);
+    let original = f.compile_and_observe("original");
+    f.edit("apply", &transaction);
+    assert_eq!(f.compile_and_observe("transformed"), original);
+}
+
+#[test]
+fn parallel_suggestion_edit_declared_loan_conflicts() {
+    for (definitions, first, second) in [
+        ("fn nop(x:&mut i64){}", "nop(&x)", "nop(&x)"),
+        (
+            "fn read(x:&mut i64)->i64{return x;}",
+            "read(&x)",
+            "read(&x)",
+        ),
+        (
+            "fn nop(x:&mut i64){} fn read(x:&i64)->i64{return x;}",
+            "nop(&x)",
+            "read(&x)",
+        ),
+        (
+            "fn nop(x:&mut i64){} fn read(x:&i64)->i64{return x;}",
+            "read(&x)",
+            "nop(&x)",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){}",
+            "nop(&x)",
+            "id(get(&x))",
+        ),
+    ] {
+        let source = format!("{definitions} fn main(){{let mut x=1;{first};{second};}}");
+        let f = Fixture::new(&source);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 0, "{query}");
+        let candidate = &query["result"]["candidates"][0];
+        assert!(
+            candidate["obligations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["reason_code"] == "LOAN_CONFLICT")
+        );
+        assert!(
+            !f.prepare_output(
+                &[candidate["id"].as_str().unwrap()],
+                query["revision"].as_str().unwrap()
+            )
+            .status
+            .success()
+        );
+        // Independently ask the compiler to validate the proposed overlap shape.
+        // This exercises the cold edit gate even though suggestion preparation refuses it.
+        let body =
+            format!("{{let mut x=1;let a=spawn {first};let b=spawn {second};a.join();b.join();}}");
+        let request = json!({"revision":query["revision"],"operations":[{"kind":"replace-body","function":candidate["function"],"body":body}]});
+        fs::write(
+            f.0.join("request.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        let prepared = f.run(&[
+            "edit",
+            "prepare",
+            "--entry",
+            "main.wi",
+            "--requests",
+            "request.json",
+        ]);
+        success(&prepared);
+        let prepared = protocol_result(&prepared);
+        let transaction = prepared["transaction"].as_str().unwrap();
+        let validation = f.edit_output("validate", transaction);
+        assert!(
+            !validation.status.success(),
+            "{first}; {second}: {}",
+            text(&validation)
+        );
+        rejected(&validation, "E1706");
+        rejected(&f.edit_output("apply", transaction), "validated");
+        assert_eq!(f.source(), source);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_conditional_regions() {
+    for (definitions, body, expected) in [
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell,flag:bool){if flag{c.value=7;}else{c.value=8;}}",
+            "let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);println(a.value);println(b.value);",
+            "7\n8\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){let alias=c;if flag{if flag{store(alias);}else{alias.value=8;}}else{alias.value=9;}}",
+            "let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);println(a.value);println(b.value);",
+            "7\n9\n",
+        ),
+        (
+            "fn put(x:&mut i64,flag:bool){if flag{x=7;}else{x=8;}}",
+            "let mut a=1;let mut b=2;put(&a,true);put(&b,false);println(a);println(b);",
+            "7\n8\n",
+        ),
+        (
+            "fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;}",
+            "let mut a=1;let mut b=2;let x=read(&a);let y=read(&b);println(x);println(y);",
+            "1\n2\n",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){}",
+            "let mut x=1;let a=id(get(&x));nop(&x);println(a);println(x);",
+            "1\n1\n",
+        ),
+    ] {
+        let source = format!("{definitions} fn main(){{{body}}}");
+        let f = Fixture::new(&source);
+        let original = f.compile_and_observe("original");
+        assert_eq!(original, [expected, expected]);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 1, "{query}");
+        let transaction = f.prepare(&query, &[0]);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        assert_eq!(
+            validated["verification"]["signatures"]["changed"],
+            json!([])
+        );
+        f.edit("apply", &transaction);
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_argument_access_phases() {
+    for (definitions, body, expected) in [
+        (
+            "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;}",
+            "let mut x=1;let a=id(get(&x));set(&x);println(a);println(x);",
+            "1\n7\n",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn write(x:&mut i64)->i64{x=7;return x;}",
+            "let mut x=1;let a=id(write(&x));let b=get(&x);println(a);println(b);",
+            "7\n7\n",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;} fn write(x:&mut i64,n:i64)->i64{x=n;return x;}",
+            "let mut x=1;let a=id(write(&x,3));let b=id(write(&x,5));println(a);println(b);println(x);",
+            "3\n5\n5\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;}",
+            "let c=new Cell(1);let a=id(c.value);put(c);println(a);println(c.value);",
+            "1\n7\n",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{if x>0{return x;}return 0;} fn set(x:&mut i64){x=7;}",
+            "let mut x=1;let a=(spawn id(get(&x))).join();(spawn set(&x)).join();println(a);println(x);",
+            "1\n7\n",
+        ),
+        (
+            "class Ops{pub static fn id(x:i64)->i64{return x;}} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;}",
+            "let mut x=1;let a=Ops::id(get(&x));set(&x);println(a);println(x);",
+            "1\n7\n",
+        ),
+        (
+            "fn id<T>(x:T)->T{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;}",
+            "let mut x=1;let a=id<i64>(get(&x));set(&x);println(a);println(x);",
+            "1\n7\n",
+        ),
+    ] {
+        let source = format!("{definitions} fn main(){{{body}}}");
+        let f = Fixture::new(&source);
+        let original = f.compile_and_observe("original");
+        assert_eq!(original, [expected, expected]);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 1, "{query}");
+        let transaction = f.prepare(&query, &[0]);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        assert_eq!(
+            validated["verification"]["signatures"]["changed"],
+            json!([])
+        );
+        f.edit("apply", &transaction);
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_argument_access_reverse_order() {
+    let defs = "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;}";
+    for (first, second) in [
+        ("set(&x)", "id(get(&x))"),
+        ("get(&x)", "id(write(&x))"),
+        ("set(&x)", "id(write(&x))"),
+    ] {
+        let source = format!("{defs} fn main(){{let mut x=1;{first};{second};}}");
+        let f = Fixture::new(&source);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 0, "{query}");
+        let candidate = &query["result"]["candidates"][0];
+        assert!(
+            candidate["obligations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["reason_code"] == "DATA_DEPENDENCY")
+        );
+        assert!(
+            !f.prepare_output(
+                &[candidate["id"].as_str().unwrap()],
+                query["revision"].as_str().unwrap()
+            )
+            .status
+            .success()
+        );
+        let body =
+            format!("{{let mut x=1;let a=spawn {first};let b=spawn {second};a.join();b.join();}}");
+        let request = json!({"revision":query["revision"],"operations":[{"kind":"replace-body","function":candidate["function"],"body":body}]});
+        fs::write(
+            f.0.join("request.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        let prepared = f.run(&[
+            "edit",
+            "prepare",
+            "--entry",
+            "main.wi",
+            "--requests",
+            "request.json",
+        ]);
+        success(&prepared);
+        let prepared = protocol_result(&prepared);
+        let transaction = prepared["transaction"].as_str().unwrap();
+        rejected(&f.edit_output("validate", transaction), "E1706");
+        rejected(&f.edit_output("apply", transaction), "validated");
+        assert_eq!(f.source(), source);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_generic_objects_and_fields() {
+    for (definitions, body, expected) in [
+        (
+            "class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;}",
+            "let a=new Cell<i64>(1);let b=new Cell<i64>(2);put(a);put(b);println(a.value);println(b.value);",
+            "7\n7\n",
+        ),
+        (
+            "class Cell<T>{pub value:T;} fn put(c:Cell<i64>,flag:bool){if flag{c.value=7;}else{c.value=8;}}",
+            "let a=new Cell<i64>(1);let b=new Cell<i64>(2);put(a,true);put(b,false);println(a.value);println(b.value);",
+            "7\n8\n",
+        ),
+        (
+            "class Cell<T>{pub value:T;pub fn set(self,x:T){self.value=x;}}",
+            "let a=new Cell<i64>(1);let b=new Cell<i64>(2);a.set(7);b.set(8);println(a.value);println(b.value);",
+            "7\n8\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;}",
+            "let a=new Cell(1);let b=new Cell(2);set(&a.value);set(&b.value);println(a.value);println(b.value);",
+            "7\n7\n",
+        ),
+        (
+            "class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;}",
+            "let a=new Pair(1,2);let b=a;set(&a.left);set(&b.right);println(a.left);println(a.right);",
+            "7\n7\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}",
+            "let a=new Cell(1);let copied=id(get(&a.value));set(&a.value);println(copied);println(a.value);",
+            "1\n7\n",
+        ),
+        (
+            "class Cell<T>{pub value:T;} fn set(x:&mut i64){x=7;} fn put(c:Cell<i64>){set(&c.value);}",
+            "let a=new Cell<i64>(1);let b=new Cell<i64>(2);put(a);put(b);println(a.value);println(b.value);",
+            "7\n7\n",
+        ),
+    ] {
+        let f = Fixture::new(&format!("{definitions} fn main(){{{body}}}"));
+        let original = f.compile_and_observe("original");
+        assert_eq!(original, [expected, expected]);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 1, "{query}");
+        let transaction = f.prepare(&query, &[0]);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        assert_eq!(
+            validated["verification"]["signatures"]["changed"],
+            json!([])
+        );
+        f.edit("apply", &transaction);
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_generic_and_field_conflicts() {
+    for (definitions, body) in [
+        (
+            "class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;}",
+            "let a=new Cell<i64>(1);let b=a;put(a);put(b);",
+        ),
+        (
+            "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;}",
+            "let a=new Cell(1);let b=a;set(&a.value);set(&b.value);",
+        ),
+        (
+            "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;} fn put(c:Cell){c.value=8;}",
+            "let a=new Cell(1);put(a);set(&a.value);",
+        ),
+        (
+            "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}",
+            "let a=new Cell(1);set(&a.value);id(get(&a.value));",
+        ),
+    ] {
+        let source = format!("{definitions} fn main(){{{body}}}");
+        let f = Fixture::new(&source);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 0, "{query}");
+        let candidate = &query["result"]["candidates"][0];
+        assert!(
+            !f.prepare_output(
+                &[candidate["id"].as_str().unwrap()],
+                query["revision"].as_str().unwrap()
+            )
+            .status
+            .success()
+        );
+        assert_eq!(f.source(), source);
+    }
+}
+
+#[test]
+fn parallel_suggestion_generic_method_loan_gates() {
+    let declarations = "class Cell<T>{pub value:T;pub fn set(self,x:T){self.value=x;} pub fn leak(self)->Cell<T>{return self;}}";
+    for body in [
+        "let a=new Cell<i64>(1);let x=spawn a.set(7);let y=spawn a.set(8);x.join();y.join();",
+        "let a=new Cell<i64>(1);a.set(0);let x=spawn a.leak();x.join();",
+    ] {
+        let f = Fixture::new(&format!("{declarations} fn main(){{{body}}}"));
+        let output = f.run(&["check", "main.wi"]);
+        rejected(&output, "E2402");
+        assert!(
+            !text(&output).contains("statically known callee"),
+            "{}",
+            text(&output)
+        );
+    }
+    let f = Fixture::new(
+        "open class Cell<T>{pub value:T;pub open fn set(self,x:T){self.value=x;}} fn main(){let a=new Cell<i64>(1);let t=spawn a.set(7);t.join();}",
+    );
+    rejected(&f.run(&["check", "main.wi"]), "E2402");
+}
+
+#[test]
+fn parallel_suggestion_edit_reference_slots_and_reassignment() {
+    for (defs, body, expected) in [
+        (
+            "class Value{pub n:i64;} fn set(x:&mut Value){x=new Value(7);}",
+            "let mut a=new Value(1);let mut b=a;set(&a);set(&b);println(a.n);println(b.n);",
+            "7\n7\n",
+        ),
+        (
+            "class Cell{pub value:String;} fn set(x:&mut String){x=\"ok\";}",
+            "let a=new Cell(\"a\");let b=new Cell(\"b\");set(&a.value);set(&b.value);println(a.value);println(b.value);",
+            "ok\nok\n",
+        ),
+        (
+            "class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x=\"ok\";}",
+            "let a=new Pair(\"a\",\"b\");set(&a.left);set(&a.right);println(a.left);println(a.right);",
+            "ok\nok\n",
+        ),
+        (
+            "fn set(x:&mut String){x=\"ok\";}",
+            "let mut a=\"a\";let mut b=a;set(&a);set(&b);println(a);println(b);",
+            "ok\nok\n",
+        ),
+        (
+            "class Cell<T>{pub value:T;} fn set(x:&mut String){x=\"ok\";}",
+            "let a=new Cell<String>(\"a\");let b=new Cell<String>(\"b\");set(&a.value);set(&b.value);println(a.value);println(b.value);",
+            "ok\nok\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;}",
+            "let mut a=new Cell(1);let b=new Cell(2);a=new Cell(3);put(a);put(b);println(a.value);println(b.value);",
+            "7\n7\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell,n:i64){c.value=n;}",
+            "let mut a=new Cell(1);let b=a;a=new Cell(3);put(a,7);put(b,8);println(a.value);println(b.value);",
+            "7\n8\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;}",
+            "let a=new Cell(1);let mut b=a;b=new Cell(3);put(a);put(b);println(a.value);println(b.value);",
+            "7\n7\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;}",
+            "let mut a=new Cell(1);let b=new Cell(2);a=b;a=new Cell(3);put(a);put(b);println(a.value);println(b.value);",
+            "7\n7\n",
+        ),
+    ] {
+        let f = Fixture::new(&format!("{defs} fn main(){{{body}}}"));
+        let original = f.compile_and_observe("original");
+        assert_eq!(original, [expected, expected]);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 1, "{query}");
+        let transaction = f.prepare(&query, &[0]);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        assert_eq!(
+            validated["verification"]["signatures"]["changed"],
+            json!([])
+        );
+        f.edit("apply", &transaction);
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_storage_alias_conflicts() {
+    for (defs, prefix, first, second, code) in [
+        (
+            "class Cell{pub value:String;} fn set(x:&mut String){x=\"ok\";}",
+            "let a=new Cell(\"a\");",
+            "set(&a.value)",
+            "set(&a.value)",
+            "E1706",
+        ),
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;}",
+            "let mut a=new Cell(1);let b=new Cell(2);a=b;",
+            "put(a)",
+            "put(b)",
+            "E2402",
+        ),
+    ] {
+        let f = Fixture::new(&format!("{defs} fn main(){{{prefix}{first};{second};}}"));
+        let source = f.source();
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 0, "{query}");
+        let candidate = &query["result"]["candidates"][0];
+        assert!(
+            !f.prepare_output(
+                &[candidate["id"].as_str().unwrap()],
+                query["revision"].as_str().unwrap()
+            )
+            .status
+            .success()
+        );
+        let body =
+            format!("{{{prefix}let x=spawn {first};let y=spawn {second};x.join();y.join();}}");
+        let request = json!({"revision":query["revision"],"operations":[{"kind":"replace-body","function":candidate["function"],"body":body}]});
+        fs::write(
+            f.0.join("request.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        let prepared = f.run(&[
+            "edit",
+            "prepare",
+            "--entry",
+            "main.wi",
+            "--requests",
+            "request.json",
+        ]);
+        success(&prepared);
+        let prepared = protocol_result(&prepared);
+        let transaction = prepared["transaction"].as_str().unwrap();
+        rejected(&f.edit_output("validate", transaction), code);
+        rejected(&f.edit_output("apply", transaction), "validated");
+        assert_eq!(f.source(), source);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_checked_constructors() {
+    for (defs, body, expected) in [
+        (
+            r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell,n:i64){c.value=n;}"#,
+            r#"let a=new Cell(1);let b=new Cell(2);put(a,7);put(b,8);println(a.value);println(b.value);"#,
+            "7\n8\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;initialise(self);}} fn initialise(c:Cell){write(c);} fn write(c:Cell){c.value=2;} fn put(c:Cell,n:i64){c.value=n;}"#,
+            r#"let a=new Cell(1);let b=new Cell(2);put(a,7);put(b,8);println(a.value);println(b.value);"#,
+            "7\n8\n",
+        ),
+        (
+            r#"class Cell<T>{pub value:T;pub init(self,n:T){self.value=n;}} fn put(c:Cell<i64>,n:i64){c.value=n;}"#,
+            r#"let a=new Cell<i64>(1);let b=new Cell<i64>(2);put(a,7);put(b,8);println(a.value);println(b.value);"#,
+            "7\n8\n",
+        ),
+        (
+            r#"class Cell{pub value:String;pub init(self,n:String){self.value=n;}} fn set(c:&mut String,n:String){c=n;}"#,
+            r#"let a=new Cell("a");let b=new Cell("b");set(&a.value,"left");set(&b.value,"right");println(a.value);println(b.value);"#,
+            "left\nright\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;pub init(self,n:&i64){self.value=n;}} fn put(c:Cell,n:i64){c.value=n;}"#,
+            r#"let n=1;let a=new Cell(&n);let b=new Cell(&n);put(a,7);put(b,8);println(a.value);println(b.value);"#,
+            "7\n8\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell,n:i64){c.value=n;}"#,
+            r#"let mut a=new Cell(1);let b=a;a=new Cell(2);put(a,7);put(b,8);println(a.value);println(b.value);"#,
+            "7\n8\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=id(n);}} fn id(n:i64)->i64{return n;} fn put(c:Cell,n:i64)->i64{c.value=n;return c.value;}"#,
+            r#"let a=put(new Cell(1),7);let b=put(new Cell(2),8);println(a);println(b);"#,
+            "7\n8\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;println(n);}} fn put(c:Cell,n:i64){c.value=n;}"#,
+            r#"let a=new Cell(1);let b=new Cell(2);put(a,7);put(b,8);println(a.value);println(b.value);"#,
+            "1\n2\n7\n8\n",
+        ),
+        (
+            r#"class State{pub value:i64;} fn touch(s:State){s.value=3;} class Cell{pub value:i64;pub init(self,s:State){self.value=s.value;touch(s);}} fn put(c:Cell,n:i64){c.value=n;}"#,
+            r#"let s=new State(1);let a=new Cell(s);let b=new Cell(s);put(a,7);put(b,8);println(a.value);println(b.value);println(s.value);"#,
+            "7\n8\n3\n",
+        ),
+    ] {
+        let f = Fixture::new(&format!("{defs} fn main(){{{body}}}"));
+        let original = f.compile_and_observe("original");
+        assert_eq!(original, [expected, expected]);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 1, "{query}");
+        let transaction = f.prepare(&query, &[0]);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        assert_eq!(
+            validated["verification"]["signatures"]["changed"],
+            json!([])
+        );
+        f.edit("apply", &transaction);
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_constructor_escape_conflicts() {
+    for (defs, prefix, first, second, code) in [
+        (
+            r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell){c.value=7;}"#,
+            r#"let a=new Cell(1);let b=a;"#,
+            r#"put(a)"#,
+            r#"put(b)"#,
+            r#"E2402"#,
+        ),
+        (
+            r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:Array<Cell>){self.value=n;save(self,sink);}} fn save(c:Cell,sink:Array<Cell>){sink.push(c);} fn put(c:Cell){c.value=7;}"#,
+            r#"let sink:Array<Cell>=[];let a=new Cell(1,sink);let b=new Cell(2,sink);"#,
+            r#"put(a)"#,
+            r#"put(b)"#,
+            r#"E2402"#,
+        ),
+    ] {
+        let f = Fixture::new(&format!("{defs} fn main(){{{prefix}{first};{second};}}"));
+        let source = f.source();
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 0, "{query}");
+        let candidate = &query["result"]["candidates"][0];
+        assert!(
+            !f.prepare_output(
+                &[candidate["id"].as_str().unwrap()],
+                query["revision"].as_str().unwrap()
+            )
+            .status
+            .success()
+        );
+        let body =
+            format!("{{{prefix}let x=spawn {first};let y=spawn {second};x.join();y.join();}}");
+        let request = json!({"revision":query["revision"],"operations":[{"kind":"replace-body","function":candidate["function"],"body":body}]});
+        fs::write(
+            f.0.join("request.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        let prepared = f.run(&[
+            "edit",
+            "prepare",
+            "--entry",
+            "main.wi",
+            "--requests",
+            "request.json",
+        ]);
+        success(&prepared);
+        let prepared = protocol_result(&prepared);
+        let transaction = prepared["transaction"].as_str().unwrap();
+        rejected(&f.edit_output("validate", transaction), code);
+        rejected(&f.edit_output("apply", transaction), "validated");
+        assert_eq!(f.source(), source);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_imported_constructor() {
+    let f = Fixture::new(
+        "import cells::{Cell,put}; fn main(){let a=new Cell(1);let b=new Cell(2);put(a,7);put(b,8);println(a.value);println(b.value);}",
+    );
+    fs::write(f.0.join("cells.wi"), "pub class Cell{pub value:i64;pub init(self,n:i64){self.value=n;initialise(self);}} fn initialise(c:Cell){c.value=2;} pub fn put(c:Cell,n:i64){c.value=n;}").unwrap();
+    let original = f.compile_and_observe("original");
+    assert_eq!(original, ["7\n8\n", "7\n8\n"]);
+    let query = f.query("main");
+    assert_eq!(query["result"]["eligible"], 1, "{query}");
+    let transaction = f.prepare(&query, &[0]);
+    assert_eq!(
+        f.edit("validate", &transaction)["verification"]["complete"],
+        true
+    );
+    f.edit("apply", &transaction);
+    assert_eq!(f.compile_and_observe("transformed"), original);
+}
+
+#[test]
+fn parallel_suggestion_edit_evaluated_values_and_parent_reads() {
+    for (defs, body, expected) in [
+        (
+            r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){}"#,
+            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,replace(&a,b));put(b);println(old.value);println(b.value);"#,
+            "8\n7\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){}"#,
+            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,id(replace(&a,b)));put(b);println(old.value);println(b.value);"#,
+            "8\n7\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;}"#,
+            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,true?replace(&a,b):0);put(b);println(old.value);println(b.value);"#,
+            "8\n7\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;pub fn use(self,n:i64){self.value=8;}} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){}"#,
+            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;a.use(replace(&a,b));put(b);println(old.value);println(b.value);"#,
+            "8\n7\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){}"#,
+            r#"let a=new Cell(1);let y=id(a.value);hold(a);println(y);"#,
+            "1\n",
+        ),
+        (
+            r#"fn nop(x:&mut i64){} fn id(n:i64)->i64{return n;}"#,
+            r#"let mut a=1;nop(&a);let y=id(a);println(y);"#,
+            "1\n",
+        ),
+        (
+            r#"class Cell{pub value:i64;} fn set(x:&mut i64)->i64{x=7;return 1;} fn put(c:Cell){c.value=8;}"#,
+            r#"let mut x=1;put(new Cell(set(&x)));set(&x);println(x);"#,
+            "7\n",
+        ),
+    ] {
+        let f = Fixture::new(&format!("{defs} fn main(){{{body}}}"));
+        let original = f.compile_and_observe("original");
+        assert_eq!(original, [expected, expected]);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 1, "{query}");
+        let transaction = f.prepare(&query, &[0]);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        assert_eq!(
+            validated["verification"]["signatures"]["changed"],
+            json!([])
+        );
+        f.edit("apply", &transaction);
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_late_value_and_object_read_conflicts() {
+    for (defs, prefix, first, second, observe, expected) in [
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn id(n:i64)->i64{return n;}",
+            "let mut a=new Cell(1);let b=new Cell(2);replace(&a,b);",
+            "put(b)",
+            "id(a.value)",
+            "println(b.value);",
+            "7\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;}",
+            "let mut a=new Cell(1);let b=new Cell(2);",
+            "use_value(replace(&a,b),a)",
+            "put(b)",
+            "println(b.value);",
+            "7\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn hold(c:Cell){} fn put(c:Cell){c.value=7;} fn id(n:i64)->i64{return n;}",
+            "let a=new Cell(1);",
+            "hold(a)",
+            "id(a.value)",
+            "println(a.value);",
+            "1\n",
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "{defs} fn main(){{{prefix}{first};{second};{observe}}}"
+        ));
+        assert_eq!(f.compile_and_observe("sequential"), [expected, expected]);
+        let source = f.source();
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 0, "{query}");
+        let candidate = &query["result"]["candidates"][0];
+        assert!(
+            !f.prepare_output(
+                &[candidate["id"].as_str().unwrap()],
+                query["revision"].as_str().unwrap()
+            )
+            .status
+            .success()
+        );
+        let body = format!(
+            "{{{prefix}let x=spawn {first};let y=spawn {second};x.join();y.join();{observe}}}"
+        );
+        fs::write(f.0.join("request.json"),serde_json::to_vec(&json!({"revision":query["revision"],"operations":[{"kind":"replace-body","function":candidate["function"],"body":body}]})).unwrap()).unwrap();
+        let prepared = f.run(&[
+            "edit",
+            "prepare",
+            "--entry",
+            "main.wi",
+            "--requests",
+            "request.json",
+        ]);
+        success(&prepared);
+        let prepared = protocol_result(&prepared);
+        let transaction = prepared["transaction"].as_str().unwrap();
+        rejected(&f.edit_output("validate", transaction), "E2402");
+        rejected(&f.edit_output("apply", transaction), "validated");
+        assert_eq!(f.source(), source);
+    }
+}

@@ -198,6 +198,8 @@
         },
         "profitability": {
           "enum": [
+            "LIKELY_BENEFICIAL",
+            "LIKELY_NOT_BENEFICIAL",
             "UNKNOWN"
           ]
         },
@@ -218,6 +220,13 @@
         },
         "edit_available": {
           "type": "boolean"
+        },
+        "estimated_work": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       },
       "allOf": [

@@ -414,3 +414,514 @@ fn suggestions_callable_target_budget_stays_closed() {
     assert!(suggest::prepare_request(&snapshot, &mut inputs, &[id], &snapshot.revision).is_err());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn suggestions_private_region_scaling_and_cost_order() {
+    let path =
+        std::env::temp_dir().join(format!("willow-private-regions-{}.wi", std::process::id()));
+    let analyze = |source: &str| {
+        std::fs::write(&path, source).unwrap();
+        let (snapshot, mut inputs) =
+            CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                .suggest_parallel_with_emitter(&mut HumanEmitter)
+                .unwrap();
+        suggest::query(&snapshot, &mut inputs, None).unwrap()
+    };
+    for shape in ["adjacent", "chain", "fanout"] {
+        for n in [8usize, 32, 128] {
+            let prefix = "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn main(){}";
+            let source = match shape {
+                "adjacent" => {
+                    let declarations = (0..n)
+                        .map(|i| format!("let a{i}=new Cell(0);"))
+                        .collect::<String>();
+                    let calls = (0..n).map(|i| format!("put(a{i});")).collect::<String>();
+                    format!("{prefix} fn subject(){{{declarations}{calls}}}")
+                }
+                "chain" => {
+                    let wrappers = (0..n)
+                        .map(|i| {
+                            let callee = if i == 0 {
+                                "put".to_owned()
+                            } else {
+                                format!("wrap{}", i - 1)
+                            };
+                            format!("fn wrap{i}(c:Cell){{{callee}(c);}}")
+                        })
+                        .collect::<String>();
+                    format!(
+                        "{prefix} {wrappers} fn subject(){{let a=new Cell(0);let b=new Cell(0);wrap{}(a);wrap{}(b);}}",
+                        n - 1,
+                        n - 1
+                    )
+                }
+                _ => {
+                    let calls = "put(c);".repeat(n);
+                    format!(
+                        "{prefix} fn wide(c:Cell){{{calls}}} fn subject(){{let a=new Cell(0);let b=new Cell(0);wide(a);wide(b);}}"
+                    )
+                }
+            };
+            let report = analyze(&source);
+            assert_eq!(
+                report.eligible,
+                if shape == "adjacent" { n - 1 } else { 1 },
+                "{shape} n={n}"
+            );
+            assert!(report.work.candidate_pairs <= 3 * n + 8);
+            assert!(report.work.footprint_instantiations <= 12 * n + 24);
+            assert!(report.work.region_access_visits <= 16 * n + 24);
+            eprintln!(
+                "region shape={shape} n={n} pairs={} instantiations={} accesses={} summary_edges={}",
+                report.work.candidate_pairs,
+                report.work.footprint_instantiations,
+                report.work.region_access_visits,
+                report.work.summary_edges
+            );
+        }
+    }
+    let body = (0..128)
+        .map(|i| {
+            let input = if i == 0 {
+                "x".to_owned()
+            } else {
+                format!("v{}", i - 1)
+            };
+            format!("let v{i}={input}*{input};")
+        })
+        .collect::<String>();
+    let report = analyze(&format!(
+        "fn small(x:f64)->f64{{return x;}} fn heavy(x:f64)->f64{{{body}return v127;}} fn light(x:f64)->f64{{let a=small(x);let b=small(x+0.5);return a+b;}} fn large(x:f64)->f64{{let a=heavy(x);let b=heavy(x+0.5);return a+b;}} fn main(){{}}"
+    ));
+    assert_eq!(report.eligible, 2);
+    assert!(report.candidates[0].selector.ends_with("large"));
+    assert_eq!(report.candidates[0].profitability, "LIKELY_BENEFICIAL");
+    assert_eq!(report.candidates[1].profitability, "LIKELY_NOT_BENEFICIAL");
+    assert!(report.candidates[0].estimated_work > report.candidates[1].estimated_work);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_branch_and_declared_loan_work_scales() {
+    let path = std::env::temp_dir().join(format!(
+        "willow-branch-loan-scaling-{}.wi",
+        std::process::id()
+    ));
+    for shape in ["nested", "wide", "loans"] {
+        for n in [8_usize, 32, 128] {
+            let source = if shape == "loans" {
+                let bindings = (0..n)
+                    .map(|i| format!("let mut x{i}=0;"))
+                    .collect::<String>();
+                let calls = (0..n).map(|i| format!("nop(&x{i});")).collect::<String>();
+                format!("fn nop(x:&mut i64){{}} fn subject(){{{bindings}{calls}}} fn main(){{}}")
+            } else {
+                let branches = if shape == "nested" {
+                    format!(
+                        "{}c.value=7;{}",
+                        "if flag{".repeat(n),
+                        "}else{c.value=8;}".repeat(n)
+                    )
+                } else {
+                    "if flag{c.value=7;}else{c.value=8;}".repeat(n)
+                };
+                format!(
+                    "class Cell{{pub value:i64;}} fn put(c:Cell,flag:bool){{{branches}}} fn subject(){{let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);}} fn main(){{}}"
+                )
+            };
+            std::fs::write(&path, source).unwrap();
+            let (snapshot, mut inputs) =
+                CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                    .suggest_parallel_with_emitter(&mut HumanEmitter)
+                    .unwrap();
+            let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+            assert_eq!(
+                report.eligible,
+                if shape == "loans" { n - 1 } else { 1 },
+                "{shape} n={n}"
+            );
+            assert!(report.work.statements <= 3 * n + 8, "{shape} n={n}");
+            assert!(report.work.expressions <= 8 * n + 16, "{shape} n={n}");
+            assert!(report.work.candidate_pairs <= 2 * n + 4, "{shape} n={n}");
+            assert!(
+                report.work.region_access_visits <= 12 * n + 24,
+                "{shape} n={n}"
+            );
+            eprintln!(
+                "review shape={shape} n={n} statements={} expressions={} pairs={} instantiations={} accesses={}",
+                report.work.statements,
+                report.work.expressions,
+                report.work.candidate_pairs,
+                report.work.footprint_instantiations,
+                report.work.region_access_visits
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_conditional_boundaries_and_budget() {
+    let path = std::env::temp_dir().join(format!(
+        "willow-conditional-boundaries-{}.wi",
+        std::process::id()
+    ));
+    for (source, eligible, budget) in [
+        ("fn id(x:i64)->i64{return x;} fn subject(flag:bool){id(1);if flag{id(2);id(3);}id(4);id(5);} fn main(){}".to_owned(), 1, false),
+        (format!("class Cell{{pub value:i64;}} fn put(c:Cell,flag:bool){{if flag{{{}}}}} fn subject(){{let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);}} fn main(){{}}", "c.value=7;".repeat(OP_LIMIT+1)), 0, true),
+    ] {
+        std::fs::write(&path, &source).unwrap();
+        let (snapshot, mut inputs) = CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+            .suggest_parallel_with_emitter(&mut HumanEmitter).unwrap();
+        let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+        assert_eq!(report.eligible, eligible);
+        assert_eq!(report.total, 1);
+        let candidate = &report.candidates[0];
+        if budget {
+            assert!(candidate.obligations.iter().any(|o| o.reason_code == "ANALYSIS_LIMIT"));
+            assert!(report.work.statements <= OP_LIMIT + 8);
+        } else {
+            assert_eq!(&source[candidate.spans[0].start..candidate.spans[0].end], "id(4);");
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_argument_access_phase_work_scales() {
+    let path =
+        std::env::temp_dir().join(format!("willow-argument-phases-{}.wi", std::process::id()));
+    for shape in ["arguments", "adjacent"] {
+        for n in [8_usize, 32, 128] {
+            let definitions = "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;}";
+            let body = if shape == "arguments" {
+                let declarations = (0..n)
+                    .map(|i| format!("let mut x{i}=1;"))
+                    .collect::<String>();
+                let reads = (0..n)
+                    .map(|i| format!("get(&x{i})"))
+                    .collect::<Vec<_>>()
+                    .join(" & ");
+                format!("{declarations}id({reads});set(&x0);")
+            } else {
+                format!("let mut x=1;{}", "id(get(&x));set(&x);".repeat(n))
+            };
+            std::fs::write(
+                &path,
+                format!("{definitions} fn subject(){{{body}}} fn main(){{}}"),
+            )
+            .unwrap();
+            let (snapshot, mut inputs) =
+                CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                    .suggest_parallel_with_emitter(&mut HumanEmitter)
+                    .unwrap();
+            let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+            assert_eq!(report.eligible, if shape == "arguments" { 1 } else { n });
+            assert!(report.work.candidate_pairs <= 2 * n + 4);
+            assert!(report.work.expressions <= 8 * n + 16);
+            assert!(report.work.footprint_instantiations <= 8 * n + 16);
+            assert!(report.work.region_access_visits <= 24 * n + 24);
+            eprintln!(
+                "phase shape={shape} n={n} expressions={} windows={} instantiations={} accesses={}",
+                report.work.expressions,
+                report.work.candidate_pairs,
+                report.work.footprint_instantiations,
+                report.work.region_access_visits
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_generic_and_field_work_scales() {
+    let path = std::env::temp_dir().join(format!("willow-field-regions-{}.wi", std::process::id()));
+    for shape in ["siblings", "wide", "generic"] {
+        for n in [8_usize, 32, 128] {
+            let source = if shape == "generic" {
+                let declarations = (0..n)
+                    .map(|i| format!("let x{i}=new Cell<i64>(0);"))
+                    .collect::<String>();
+                let calls = (0..n).map(|i| format!("put(x{i});")).collect::<String>();
+                format!(
+                    "class Cell<T>{{pub value:T;}} fn put(c:Cell<i64>){{c.value=7;}} fn subject(){{{declarations}{calls}}} fn main(){{}}"
+                )
+            } else {
+                let fields = (0..n)
+                    .map(|i| format!("pub field{i}:i64;"))
+                    .collect::<String>();
+                let arguments = vec!["0"; n].join(",");
+                if shape == "siblings" {
+                    let calls = (0..n)
+                        .map(|i| format!("set(&x.field{i});"))
+                        .collect::<String>();
+                    format!(
+                        "class Wide{{{fields}}} fn set(x:&mut i64){{x=7;}} fn subject(){{let x=new Wide({arguments});{calls}}} fn main(){{}}"
+                    )
+                } else {
+                    let writes = (0..n).map(|i| format!("x.field{i}=7;")).collect::<String>();
+                    format!(
+                        "class Wide{{{fields}}} fn put(x:Wide){{{writes}}} fn subject(){{let a=new Wide({arguments});let b=new Wide({arguments});put(a);put(b);}} fn main(){{}}"
+                    )
+                }
+            };
+            std::fs::write(&path, source).unwrap();
+            let (snapshot, mut inputs) =
+                CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                    .suggest_parallel_with_emitter(&mut HumanEmitter)
+                    .unwrap();
+            let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+            assert_eq!(
+                report.eligible,
+                if shape == "wide" { 1 } else { n - 1 },
+                "{shape} n={n}"
+            );
+            assert!(report.work.candidate_pairs <= 2 * n + 4);
+            assert!(report.work.expressions <= 8 * n + 16);
+            assert!(report.work.footprint_instantiations <= 8 * n + 16);
+            assert!(report.work.region_access_visits <= 24 * n + 24);
+            eprintln!(
+                "field shape={shape} n={n} expressions={} windows={} instantiations={} accesses={}",
+                report.work.expressions,
+                report.work.candidate_pairs,
+                report.work.footprint_instantiations,
+                report.work.region_access_visits
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_storage_slot_and_assignment_work_scales() {
+    let path =
+        std::env::temp_dir().join(format!("willow-storage-versions-{}.wi", std::process::id()));
+    for shape in ["slots", "versions"] {
+        for n in [8_usize, 32, 128] {
+            let source = if shape == "slots" {
+                let declarations = (0..n)
+                    .map(|i| format!("let mut x{i}=\"a\";"))
+                    .collect::<String>();
+                let calls = (0..n).map(|i| format!("set(&x{i});")).collect::<String>();
+                format!(
+                    "fn set(x:&mut String){{x=\"ok\";}} fn subject(){{{declarations}{calls}}} fn main(){{}}"
+                )
+            } else {
+                let versions = (0..n)
+                    .map(|i| format!("let old{i}=a;a=new Cell(0);put(old{i});put(a);"))
+                    .collect::<String>();
+                format!(
+                    "class Cell{{pub value:i64;}} fn put(c:Cell){{c.value=7;}} fn subject(){{let mut a=new Cell(0);{versions}}} fn main(){{}}"
+                )
+            };
+            std::fs::write(&path, source).unwrap();
+            let (snapshot, mut inputs) =
+                CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                    .suggest_parallel_with_emitter(&mut HumanEmitter)
+                    .unwrap();
+            let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+            assert_eq!(
+                report.eligible,
+                if shape == "slots" { n - 1 } else { n },
+                "{shape} n={n}"
+            );
+            assert!(report.work.candidate_pairs <= 4 * n + 4);
+            assert!(report.work.expressions <= 10 * n + 16);
+            assert!(report.work.footprint_instantiations <= 8 * n + 16);
+            assert!(report.work.region_access_visits <= 24 * n + 24);
+            eprintln!(
+                "storage shape={shape} n={n} expressions={} windows={} instantiations={} accesses={}",
+                report.work.expressions,
+                report.work.candidate_pairs,
+                report.work.footprint_instantiations,
+                report.work.region_access_visits
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_constructor_work_scales() {
+    let path = std::env::temp_dir().join(format!(
+        "willow-constructor-regions-{}.wi",
+        std::process::id()
+    ));
+    for shape in ["allocations", "chain", "fanout"] {
+        for n in [8_usize, 32, 128] {
+            let helpers = if shape == "chain" {
+                (0..n)
+                    .map(|i| {
+                        if i + 1 == n {
+                            format!("fn helper{i}(c:Cell){{c.value=2;}}")
+                        } else {
+                            format!("fn helper{i}(c:Cell){{helper{}(c);}}", i + 1)
+                        }
+                    })
+                    .collect::<String>()
+            } else {
+                "fn helper0(c:Cell){c.value=2;}".to_owned()
+            };
+            let init = if shape == "fanout" {
+                "helper0(self);".repeat(n)
+            } else {
+                "helper0(self);".to_owned()
+            };
+            let count = if shape == "allocations" { n } else { 2 };
+            let declarations = (0..count)
+                .map(|i| format!("let x{i}=new Cell(0);"))
+                .collect::<String>();
+            let calls = (0..count)
+                .map(|i| format!("put(x{i});"))
+                .collect::<String>();
+            let source = format!(
+                "class Cell{{pub value:i64;pub init(self,n:i64){{self.value=n;{init}}}}} {helpers} fn put(c:Cell){{c.value=7;}} fn subject(){{{declarations}{calls}}} fn main(){{}}"
+            );
+            std::fs::write(&path, source).unwrap();
+            let (snapshot, mut inputs) =
+                CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                    .suggest_parallel_with_emitter(&mut HumanEmitter)
+                    .unwrap();
+            let selected = snapshot
+                .functions
+                .iter()
+                .filter(|f| f.name == "subject")
+                .map(|f| f.id.clone())
+                .collect();
+            let report = suggest::query(&snapshot, &mut inputs, Some(&selected)).unwrap();
+            assert_eq!(report.eligible, count - 1, "{shape} n={n}");
+            assert!(report.work.candidate_pairs <= 4 * n + 16);
+            assert!(report.work.expressions <= 16 * n + 48);
+            assert!(report.work.footprint_instantiations <= 16 * n + 48);
+            assert!(report.work.region_access_visits <= 32 * n + 48);
+            eprintln!(
+                "constructors shape={shape} n={n} expressions={} windows={} instantiations={} accesses={}",
+                report.work.expressions,
+                report.work.candidate_pairs,
+                report.work.footprint_instantiations,
+                report.work.region_access_visits
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_argument_snapshot_work_scales() {
+    let path =
+        std::env::temp_dir().join(format!("willow-argument-values-{}.wi", std::process::id()));
+    for shape in ["arguments", "versions", "loans"] {
+        for n in [8_usize, 32, 128] {
+            let body=match shape {
+                "arguments"=>format!("let mut a=new Cell(0);let b=new Cell(1);early(a,{});put(b);",(0..n).map(|_|"replace(&a,b)").collect::<Vec<_>>().join(" & ")),
+                "versions"=>(0..n).map(|i|format!("let mut a{i}=new Cell(0);let b{i}=new Cell(1);early(a{i},replace(&a{i},b{i}));put(b{i});")).collect(),
+                _=>(0..n).map(|i|format!("let a{i}=new Cell(0);hold(a{i});let v{i}=id(a{i}.value);")).collect(),
+            };
+            std::fs::write(&path,format!("class Cell{{pub value:i64;}} fn replace(x:&mut Cell,y:Cell)->i64{{x=y;return 0;}} fn early(x:Cell,n:i64){{x.value=8;}} fn put(x:Cell){{x.value=7;}} fn hold(x:Cell){{}} fn id(n:i64)->i64{{return n;}} fn subject(){{{body}}} fn main(){{}}" )).unwrap();
+            capture::ARGUMENT_SNAPSHOTS.with(|n| n.set(0));
+            let (snapshot, mut inputs) =
+                CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                    .suggest_parallel_with_emitter(&mut HumanEmitter)
+                    .unwrap();
+            let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+            let arguments = capture::ARGUMENT_SNAPSHOTS.with(std::cell::Cell::get);
+            assert_eq!(
+                report.eligible,
+                match shape {
+                    "arguments" => 1,
+                    "versions" => n,
+                    _ => 0,
+                }
+            );
+            assert!(arguments <= 8 * n + 16, "{arguments}");
+            assert!(report.work.expressions <= 18 * n + 32);
+            assert!(report.work.candidate_pairs <= 4 * n + 4);
+            assert!(report.work.region_access_visits <= 36 * n + 32);
+            eprintln!(
+                "argument shape={shape} n={n} snapshots={arguments} expressions={} windows={} accesses={}",
+                report.work.expressions,
+                report.work.candidate_pairs,
+                report.work.region_access_visits
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_sparse_root_invalidation_work_scales() {
+    let path = std::env::temp_dir().join(format!("willow-sparse-roots-{}.wi", std::process::id()));
+    for shape in ["storage", "capture"] {
+        for n in [8_usize, 32, 128] {
+            for m in [8_usize, 32, 128] {
+                let mut body = String::from(if shape == "storage" {
+                    "let values=[1];"
+                } else {
+                    "let uncertain=opaque();"
+                });
+                for i in 0..n {
+                    body.push_str(&format!("let initial{i}=new Cell(0);"));
+                }
+                body.push_str(if shape == "storage" {
+                    "values[0];"
+                } else {
+                    "let capture_initial=||uncertain.value;"
+                });
+                for i in 0..m {
+                    body.push_str(&format!("let next{i}=new Cell(0);"));
+                    if shape == "storage" {
+                        body.push_str("values[0];");
+                    } else {
+                        body.push_str(&format!(
+                            "let uncertain{i}=uncertain;let capture{i}=||uncertain{i}.value;"
+                        ));
+                    }
+                }
+                body.push_str("let left=new Cell(1);let right=new Cell(2);put(left);put(right);");
+                let source = format!(
+                    "class Cell{{pub value:i64;}} fn put(c:Cell){{c.value=7;}} fn opaque()->Cell{{return new Cell(0);}} fn subject(){{{body}}} fn invalidated_alias(){{let values=[1];let a=new Cell(1);let alias=a;values[0];put(a);put(alias);}} fn main(){{}}"
+                );
+                std::fs::write(&path, source).unwrap();
+                capture::ROOT_INVALIDATIONS.with(|counts| counts.set((0, 0, 0)));
+                let (snapshot, mut inputs) = CompilerSession::new(
+                    path.to_str().unwrap(),
+                    "",
+                    &CompilerOptions::debug(),
+                    None,
+                )
+                .suggest_parallel_with_emitter(&mut HumanEmitter)
+                .unwrap();
+                let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+                let (invalidations, entries, capacity) =
+                    capture::ROOT_INVALIDATIONS.with(std::cell::Cell::get);
+                assert_eq!(report.eligible, 1, "{shape} n={n} m={m}");
+                let alias = report
+                    .candidates
+                    .iter()
+                    .find(|c| c.selector.ends_with("invalidated_alias"))
+                    .expect("invalidated alias candidate");
+                assert_ne!(alias.eligibility, suggest::Eligibility::Eligible);
+                assert!(
+                    alias
+                        .obligations
+                        .iter()
+                        .any(|o| o.reason_code == "ALIAS_UNKNOWN")
+                );
+                assert!(report.work.candidate_pairs <= 5 * (n + m) + 32);
+                assert!(
+                    entries <= 4 * (n + m) + 32,
+                    "{shape} n={n} m={m}: entries={entries}"
+                );
+                assert!(
+                    capacity <= 8 * (n + m) + 128,
+                    "{shape} n={n} m={m}: invalidations={invalidations} entries={entries} capacity={capacity}"
+                );
+                eprintln!(
+                    "sparse-root shape={shape} n={n} m={m} invalidations={invalidations} entries={entries} capacity={capacity} windows={}",
+                    report.work.candidate_pairs
+                );
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}

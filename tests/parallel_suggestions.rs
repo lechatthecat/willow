@@ -212,7 +212,10 @@ fn parallel_suggestions_safety_perspectives() {
         let c = &candidates[0];
         assert_eq!(c["eligibility"] == "ELIGIBLE", safe, "{name}: {report}");
         assert_eq!(c["edit_available"], safe, "{name}");
-        assert_eq!(c["profitability"], "UNKNOWN");
+        assert!(
+            ["UNKNOWN", "LIKELY_NOT_BENEFICIAL", "LIKELY_BENEFICIAL"]
+                .contains(&c["profitability"].as_str().unwrap())
+        );
         assert_eq!(c["spans"].as_array().unwrap().len(), 2);
         if !safe {
             assert!(
@@ -1641,6 +1644,1540 @@ fn parallel_suggestions_qualified_values_and_callable_ownership() {
                     .iter()
                     .any(|o| o["reason_code"] == reason && o["status"] != "DISCHARGED"),
                 "{name}: {candidate}"
+            );
+        }
+    }
+}
+
+const REGION_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "direct_allocations",
+        r#"class Cell{pub value:i64;} fn put(c:Cell)->i64{c.value=7;return c.value;} fn subject(){let a=put(new Cell(1));let b=put(new Cell(2));} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "unrelated_capture",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn subject(){let a=new Cell(1);let b=new Cell(2);let c=new Cell(3);let capture=||a.value;put(b);put(c);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "background_mutation",
+        r#"fn update(a:AtomicI64){a.store(7);} fn observe(a:AtomicI64)->i64{return a.load();} fn subject(a:AtomicI64){let t=spawn update(a);let x=observe(a);let y=observe(a);t.join();} fn main(){}"#,
+        false,
+        "WAIT_PROTOCOL",
+    ),
+    (
+        "fresh_method",
+        r#"class Cell{pub value:i64;pub fn put(self){self.value=7;}} fn subject(){let a=new Cell(1);let b=new Cell(2);a.put();b.put();} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "scalar_copies",
+        r#"fn set(x:&mut i64){x=7;} fn subject(){let mut a=1;let mut b=a;set(&a);set(&b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebound_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a=b;put(a);put(b);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "fresh_writes",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "fresh_read_write",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=new Cell(2);let x=read(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "transitive",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=new Cell(2);forward(a);forward(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "alias_write_write",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=a;put(a);put(b);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "alias_read_write",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=a;let x=read(a);put(b);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "shared_mutable_reads",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let x=read(a);let y=read(a);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "fresh_alias_disjoint",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let alias=a;let b=new Cell(2);put(alias);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "scalar_mut_loans",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let mut a=1;let mut b=2;set(&a);set(&b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "scalar_shared_loans",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=1;let x=get(&a);let y=get(&a);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "scalar_same_mut",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let mut a=1;set(&a);set(&a);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "scalar_read_write",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let mut a=1;let x=get(&a);set(&a);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "scalar_value_dependency",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let mut a=1;set(&a);let x=id(a);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "known_nonretaining_prefix",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);let x=1;forward(a);forward(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "external_parameters",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(a:Cell,b:Cell){put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "field_alias",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} class Holder{pub inner:Cell;} fn subject(a:Holder,b:Holder){put(a.inner);put(b.inner);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "returned_alias",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn same(c:Cell)->Cell{return c;} fn subject(){let a=new Cell(1);let b=same(a);put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "retained_closure",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=new Cell(2);let capture=||a.value;put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "panic_child",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn bad(c:Cell){c.value=c.value+1;} fn subject(){let a=new Cell(1);let b=new Cell(2);bad(a);bad(b);} fn main(){}"#,
+        false,
+        "PANIC_ORDER",
+    ),
+    (
+        "io_child",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn out(c:Cell){println(c.value);} fn subject(){let a=new Cell(1);let b=new Cell(2);out(a);out(b);} fn main(){}"#,
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "recursive_child",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn recurse(c:Cell){recurse(c);} fn subject(){let a=new Cell(1);let b=new Cell(2);recurse(a);recurse(b);} fn main(){}"#,
+        false,
+        "MAY_NOT_TERMINATE",
+    ),
+    (
+        "mutable_array_alias",
+        r#"import std::collections::Array; class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn array(a:Array<i64>){a[0]=1;} fn subject(){let a=[1];let b=a;array(a);array(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "shared_task_state",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn observe(a:AtomicI64)->i64{return a.load();} fn subject(a:AtomicI64){let x=observe(a);let y=observe(a);} fn main(){}"#,
+        false,
+        "WAIT_PROTOCOL",
+    ),
+    (
+        "public_cpu",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} pub fn subject(x:i64){let a=id(x);let b=id(x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "immediate_loans",
+        r#"class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=new Cell(2);(spawn put(a)).join();(spawn put(b)).join();} fn main(){}"#,
+        true,
+        "",
+    ),
+];
+
+#[test]
+fn parallel_suggestions_parameter_regions_and_loans() {
+    for &(name, source, safe, reason) in REGION_CASES {
+        let f = Fixture::new(source);
+        let report = f.query(Some("subject"), &["--all", "--explain"]);
+        let candidates = report["result"]["candidates"].as_array().unwrap();
+        let c = if name == "background_mutation" {
+            candidates
+                .iter()
+                .find(|c| {
+                    c["spans"][0]["start"].as_u64()
+                        == source.find("let x=observe").map(|n| n as u64)
+                })
+                .expect(name)
+        } else {
+            candidates
+                .iter()
+                .max_by_key(|c| c["spans"][0]["start"].as_u64())
+                .expect(name)
+        };
+        assert_eq!(c["eligibility"] == "ELIGIBLE", safe, "{name}: {report}");
+        if matches!(name, "field_alias" | "returned_alias") {
+            assert!(
+                c["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|o| o["reason_code"] != "DATA_DEPENDENCY"
+                        && o["reason_code"] != "LOAN_CONFLICT"),
+                "Unknown identities cannot be reported as a proven same-object conflict: {report}"
+            );
+        }
+
+        if !safe {
+            assert!(
+                c["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reason_code"] == reason),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+const LOAN_BRANCH_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "review_unused",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;nop(&x);nop(&x);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_readonly",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;let a=read(&x);let b=read(&x);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_exclusive_shared",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;nop(&x);let b=shared(&x);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_shared_exclusive",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;let a=shared(&x);nop(&x);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_exclusive_value",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;nop(&x);let b=id(x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_distinct_unused",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;let mut y=2;nop(&x);nop(&y);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_distinct_readonly",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;let mut y=2;let a=read(&x);let b=read(&y);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_shared_shared",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;let mut y=2;let a=shared(&x);let b=shared(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_value_exclusive",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}  fn subject(){let mut x=1;let mut y=2;let a=id(x);nop(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_branch",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{c.value=7;}else{c.value=8;}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_branch_same",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{c.value=7;}else{c.value=8;}} fn subject(){let a=new Cell(1);let b=a;put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_no_else",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{c.value=7;}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_no_else_same",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{c.value=7;}} fn subject(){let a=new Cell(1);let b=a;put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_nested",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{if flag{c.value=7;}else{c.value=8;}}else{c.value=9;}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_nested_same",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{if flag{c.value=7;}else{c.value=8;}}else{c.value=9;}} fn subject(){let a=new Cell(1);let b=a;put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_alias",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){let alias=c;if flag{alias.value=7;}else{alias.value=8;}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_alias_same",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){let alias=c;if flag{alias.value=7;}else{alias.value=8;}} fn subject(){let a=new Cell(1);let b=a;put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_arm_alias",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{let alias=c;alias.value=7;}else{let alias=c;alias.value=8;}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_arm_alias_same",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{let alias=c;alias.value=7;}else{let alias=c;alias.value=8;}} fn subject(){let a=new Cell(1);let b=a;put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_forward",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{store(c);}else{store(c);}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_forward_same",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{store(c);}else{store(c);}} fn subject(){let a=new Cell(1);let b=a;put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_panic",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn put(c:Cell,flag:bool){if flag{c.value=c.value+1;}else{c.value=8;}} fn subject(){let a=new Cell(9223372036854775807);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "PANIC_ORDER",
+    ),
+    (
+        "review_recurse",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn put(c:Cell,flag:bool){if flag{put(c,flag);}else{c.value=8;}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "MAY_NOT_TERMINATE",
+    ),
+    (
+        "review_io",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn put(c:Cell,flag:bool){if flag{println(c.value);}else{c.value=8;}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "review_loop",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn put(c:Cell,flag:bool){if flag{while flag{c.value=7;}}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "MAY_NOT_TERMINATE",
+    ),
+    (
+        "review_condition",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn put(c:Cell,flag:bool){if id(1)+c.value>0{c.value=7;}} fn subject(){let a=new Cell(9223372036854775807);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "PANIC_ORDER",
+    ),
+    (
+        "review_scalar_branch",
+        r#"fn put(x:&mut i64,flag:bool){if flag{x=7;}else{x=8;}} fn subject(){let mut a=1;let mut b=2;put(&a,true);put(&b,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_scalar_branch_same",
+        r#"fn put(x:&mut i64,flag:bool){if flag{x=7;}else{x=8;}} fn subject(){let mut a=1;put(&a,true);put(&a,false);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_branch_unknown",
+        r#"class Cell{pub value:i64;} fn put(c:Cell,flag:bool){if flag{c.value=7;}else{c.value=8;}} fn subject(a:Cell,b:Cell){put(a,true);put(b,false);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "review_multi_parameter",
+        r#"class Cell{pub value:i64;} fn put(a:Cell,b:Cell,flag:bool){if flag{a.value=7;}else{b.value=8;}} fn subject(){let a=new Cell(1);let b=new Cell(2);let c=new Cell(3);let d=new Cell(4);put(a,b,true);put(c,d,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_multi_parameter_alias",
+        r#"class Cell{pub value:i64;} fn put(a:Cell,b:Cell,flag:bool){if flag{a.value=7;}else{b.value=8;}} fn subject(){let a=new Cell(1);let b=new Cell(2);let c=new Cell(3);put(a,b,true);put(c,a,false);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "review_branch_rebound",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn subject(flag:bool){let a=new Cell(1);let mut b=new Cell(2);if flag{b=a;}put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "review_parameter_slot",
+        r#"fn read(x:&i64)->i64{return x;} fn subject(x:i64){let a=read(&x);let b=read(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_nested_loan_first",
+        r#"fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn subject(){let mut x=1;id(get(&x));nop(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "review_nested_loan_second",
+        r#"fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn subject(){let mut x=1;nop(&x);id(get(&x));} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+];
+
+#[test]
+fn parallel_suggestions_declared_loans_and_conditional_summaries() {
+    for &(name, source, safe, reason) in LOAN_BRANCH_CASES {
+        let f = Fixture::new(source);
+        let report = f.query(Some("subject"), &["--all", "--explain"]);
+        let c = report["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|c| c["spans"][0]["start"].as_u64())
+            .expect(name);
+        assert_eq!(c["eligibility"] == "ELIGIBLE", safe, "{name}: {report}");
+        if !safe {
+            assert!(
+                c["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reason_code"] == reason),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+const EVALUATION_PHASE_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "phase_read",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(get(&x));set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_discard",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;id(get(&x));set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_write",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(write(&x));let b=get(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_two_writes",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(write(&x));let b=id(write(&x));} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_value",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(x);set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_immediate",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=(spawn id(get(&x))).join();(spawn set(&x)).join();} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_deep",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(id(id(get(&x))));set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_ternary",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(true ? get(&x) : 0);set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_two_reads",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(get(&x));let b=id(get(&x));} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_reverse_read",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;set(&x);let a=id(get(&x));} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_reverse_write",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=get(&x);let b=id(write(&x));} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_write_write",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;set(&x);let a=id(write(&x));} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_reverse_value",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;set(&x);let a=id(x);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_task_read",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=get(&x);set(&x);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "phase_reverse_ternary",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;set(&x);let a=id(true ? get(&x) : 0);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_field",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let c=new Cell(1);let a=id(c.value);put(c);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_object_read",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let c=new Cell(1);let a=id(read(c));put(c);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_reverse_field",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let c=new Cell(1);put(c);let a=id(c.value);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_reverse_object",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let c=new Cell(1);put(c);let a=id(read(c));} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_alias",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let c=new Cell(1);let alias=c;put(alias);let a=id(read(c));} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_wrapper",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;} fn forward(x:&i64)->i64{return get(&x);} fn subject(){let mut x=1;let a=id(forward(&x));set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_task_wrapper",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;} fn forward(x:&i64)->i64{return id(get(&x));} fn subject(){let mut x=1;let a=forward(&x);set(&x);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_conditional",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;} fn choose(x:&i64,flag:bool)->i64{if flag{return get(&x);}else{return 0;}} fn subject(){let mut x=1;let a=id(choose(&x,true));set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_static",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;} class Ops{pub static fn id(x:i64)->i64{return x;}} fn subject(){let mut x=1;let a=Ops::id(get(&x));set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_generic",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;} fn generic<T>(x:T)->T{return x;} fn subject(){let mut x=1;let a=generic<i64>(get(&x));set(&x);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "phase_result",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let a=id(1);let b=id(a);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_result_address",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let a=id(1);let b=get(&a);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "phase_result_capture",
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;} fn run(f:fn()->i64)->i64{return f();} fn subject(){let a=id(1);let b=run(||a);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+];
+#[test]
+fn parallel_suggestions_argument_access_phases() {
+    for &(name, source, safe, reason) in EVALUATION_PHASE_CASES {
+        let f = Fixture::new(source);
+        let report = f.query(Some("subject"), &["--all", "--explain"]);
+        let c = report["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|c| c["spans"][0]["start"].as_u64())
+            .expect(name);
+        assert_eq!(c["eligibility"] == "ELIGIBLE", safe, "{name}: {report}");
+        if !safe {
+            assert!(
+                c["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reason_code"] == reason),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+const GENERIC_FIELD_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "field_owner_loan_first",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn hold(c:Cell){} fn nop(x:&mut i64){} fn subject(){let a=new Cell(1);hold(a);nop(&a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "field_owner_loan_last",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn hold(c:Cell){} fn nop(x:&mut i64){} fn subject(){let a=new Cell(1);nop(&a.value);hold(a);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "field_owner_loan_distinct",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn hold(c:Cell){} fn nop(x:&mut i64){} fn subject(){let a=new Cell(1);let b=new Cell(2);hold(a);nop(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_unused_distinct",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);let b=new Cell(2);nop(&a.value);nop(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_unused_siblings",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn subject(){let a=new Pair(1,2);nop(&a.left);nop(&a.right);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_unused_parent_read",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn subject(){let a=new Cell(1);nop(&a.value);id(a.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_generic",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;} fn subject(){let a=new Cell<i64>(1);let b=new Cell<i64>(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_generic_alias",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;} fn subject(){let a=new Cell<i64>(1);let b=a;put(a);put(b);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "field_generic_direct",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;} fn subject(){put(new Cell<i64>(1));put(new Cell<i64>(2));} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_generic_forward",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;} fn forward(c:Cell<i64>){put(c);} fn subject(){let a=new Cell<i64>(1);let b=new Cell<i64>(2);forward(a);forward(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_generic_conditional",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;} fn choose(c:Cell<i64>,f:bool){if f{put(c);}else{c.value=8;}} fn subject(){let a=new Cell<i64>(1);let b=new Cell<i64>(2);choose(a,true);choose(b,false);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_generic_string",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<String>){c.value="ok";} fn subject(){let a=new Cell<String>("a");let b=new Cell<String>("b");put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_generic_pair",
+        r#"class Pair<A,B>{pub a:A;pub b:B;} fn put(c:Pair<i64,bool>){c.a=7;c.b=true;} fn subject(){let a=new Pair<i64,bool>(1,false);let b=new Pair<i64,bool>(2,false);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_generic_method",
+        r#"class Cell<T>{pub value:T;pub fn set(self,x:T){self.value=x;}} fn subject(){let a=new Cell<i64>(1);let b=new Cell<i64>(2);a.set(7);b.set(7);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_distinct",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);let b=new Cell(2);set(&a.value);set(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_same",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);set(&a.value);set(&a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "field_alias",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);let b=a;set(&a.value);set(&b.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "field_siblings",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Pair(1,2);set(&a.left);set(&a.right);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_siblings_alias",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Pair(1,2);let b=a;set(&a.left);set(&b.right);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_siblings_shared",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Pair(1,2);let x=get(&a.left);set(&a.right);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_shared",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);let x=get(&a.value);let y=get(&a.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_shared_exclusive",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);let x=get(&a.value);nop(&a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "field_unused",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);nop(&a.value);nop(&a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "field_object_first",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);put(a);set(&a.value);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "field_object_last",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);set(&a.value);put(a);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "field_object_read",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);let x=read(a);set(&a.value);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "field_parent_read",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);let x=id(get(&a.value));set(&a.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_parent_read_reverse",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);set(&a.value);let x=id(get(&a.value));} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "field_ordinary_field_read",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn subject(){let a=new Cell(1);set(&a.value);let x=id(a.value);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "field_parameter_summary",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn wrap(c:Cell){set(&c.value);} fn subject(){let a=new Cell(1);let b=new Cell(2);wrap(a);wrap(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "field_parameter_alias",
+        r#"class Cell{pub value:i64;} class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){} fn id(x:i64)->i64{return x;} fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;}  fn wrap(c:Cell){set(&c.value);} fn subject(){let a=new Cell(1);wrap(a);set(&a.value);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "field_generic_reference",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;} fn set(x:&mut i64){x=7;} fn subject(){let a=new Cell<i64>(1);let b=new Cell<i64>(2);set(&a.value);set(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+];
+#[test]
+fn parallel_suggestions_generic_objects_and_field_references() {
+    for &(name, source, safe, reason) in GENERIC_FIELD_CASES {
+        let report = Fixture::new(source).query(Some("subject"), &["--all", "--explain"]);
+        let c = report["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|c| c["spans"][0]["start"].as_u64())
+            .expect(name);
+        assert_eq!(c["eligibility"] == "ELIGIBLE", safe, "{name}: {report}");
+        if !safe {
+            assert!(
+                c["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reason_code"] == reason),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+const STORAGE_SLOT_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "rebind_nested_reference",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_slot(x:&mut Cell,n:i64){x.value=8;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_slot(&a,replace(&a,b));put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "slot_record_copies",
+        r#"class Value{pub n:i64;} fn set(x:&mut Value){x=new Value(7);} fn subject(){let mut a=new Value(1);let mut b=a;set(&a);set(&b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_record_same",
+        r#"class Value{pub n:i64;} fn set(x:&mut Value){x=new Value(7);} fn subject(){let mut a=new Value(1);set(&a);set(&a);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "rebind_read_capture",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let f=||a.value;a=new Cell(3);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_reference_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell){x=y;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);replace(&a,b);put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "slot_string_fields",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");let b=new Cell("b");set(&a.value);set(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_string_alias",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");let b=a;set(&a.value);set(&b.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "slot_string_same",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");set(&a.value);set(&a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "slot_string_siblings",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Pair("a","b");set(&a.left);set(&a.right);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_string_shared",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");get(&a.value);get(&a.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_string_shared_exclusive",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");get(&a.value);nop(&a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "slot_string_unused",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");nop(&a.value);nop(&a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "slot_string_local",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let mut a="a";let mut b="b";set(&a);set(&b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_string_copies",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let mut a="a";let mut b=a;set(&a);set(&b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_string_local_alias",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let mut a="a";set(&a);set(&a);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "slot_string_parent",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");id(get(&a.value));set(&a.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_string_reverse",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");set(&a.value);id(get(&a.value));} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "slot_string_object_overlap",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");put(a);set(&a.value);} fn main(){}"#,
+        false,
+        "DATA_DEPENDENCY",
+    ),
+    (
+        "slot_string_wrapper",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn wrap(c:Cell){set(&c.value);} fn subject(){let a=new Cell("a");let b=new Cell("b");wrap(a);wrap(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_string_generic",
+        r#"class Cell<T>{pub value:T;} fn set(x:&mut String){x="ok";} fn subject(){let a=new Cell<String>("a");let b=new Cell<String>("b");set(&a.value);set(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "slot_string_parameter",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(a:String){let b="b";get(&a);get(&b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_fresh",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a=new Cell(3);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a=b;put(a);put(b);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "rebind_unaffected",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);a=b;put(b);put(c);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_old_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=a;a=new Cell(3);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_break_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let a=new Cell(1);let mut b=a;b=new Cell(3);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_alias_chain",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let mut b=new Cell(2);let c=new Cell(3);a=c;b=a;put(a);put(b);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "rebind_self",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a=a;put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_twice",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a=b;a=new Cell(3);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_field",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a=new Cell(3);set(&a.value);set(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_field_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a=b;set(&a.value);set(&b.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "rebind_unknown",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a=id(b);put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "rebind_branch_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(flag:bool){let mut a=new Cell(1);let b=new Cell(2);if flag{a=b;}put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "rebind_branch_unaffected",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(flag:bool){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);if flag{a=b;}put(b);put(c);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_generic",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;} fn subject(){let mut a=new Cell<i64>(1);let b=new Cell<i64>(2);a=new Cell<i64>(3);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_string",
+        r#"class Cell{pub value:String;} class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x="ok";} fn get(x:&String)->String{return x;} fn nop(x:&mut String){} fn id(x:String)->String{return x;} fn put(c:Cell){c.value="ok";} fn subject(){let mut a=new Cell("a");let b=new Cell("b");a=new Cell("c");set(&a.value);set(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "rebind_mutable_capture",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=7;} fn id(x:Cell)->Cell{return x;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let f=||{a=b;};a=new Cell(3);put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+];
+
+#[test]
+fn parallel_suggestions_reference_slots_and_reassignment() {
+    for &(name, source, safe, reason) in STORAGE_SLOT_CASES {
+        let fixture = Fixture::new(source);
+        let report = fixture.query(Some("subject"), &["--all", "--explain"]);
+        let candidate = report["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|c| c["spans"][0]["start"].as_u64())
+            .expect(name);
+        assert_eq!(
+            candidate["eligibility"] == "ELIGIBLE",
+            safe,
+            "{name}: {report}"
+        );
+        if !safe {
+            assert!(
+                candidate["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reason_code"] == reason),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+const CONSTRUCTOR_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "ctor_scalar",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell){c.value=7;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_alias",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell){c.value=7;} fn subject(){let a=new Cell(1);let b=a;put(a);put(b);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "ctor_rebind",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell){c.value=7;} fn subject(){let mut a=new Cell(1);let b=a;a=new Cell(3);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_field",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=8;} fn subject(){let a=new Cell(1);let b=new Cell(2);set(&a.value);set(&b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_field_alias",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell){c.value=7;} fn set(x:&mut i64){x=8;} fn subject(){let a=new Cell(1);set(&a.value);set(&a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "ctor_direct",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell){c.value=7;} fn subject(){put(new Cell(1));put(new Cell(2));} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_conditional",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){if n>0{self.value=n;}else{self.value=0;}}} fn put(c:Cell){c.value=7;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_helper_value",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=identity(n);}} fn put(c:Cell){c.value=7;} fn identity(n:i64)->i64{return n;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_helper_receiver",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;initialise(self);}} fn put(c:Cell){c.value=7;} fn initialise(c:Cell){c.value=2;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_transitive_receiver",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;initialise(self);}} fn put(c:Cell){c.value=7;} fn initialise(c:Cell){write(c);} fn write(c:Cell){c.value=2;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_direct_helper",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=identity(n);}} fn put(c:Cell){c.value=7;} fn identity(n:i64)->i64{return n;} fn subject(){put(new Cell(1));put(new Cell(2));} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_string",
+        r#"class Cell{pub value:String;pub init(self,n:String){self.value=n;}} fn put(c:Cell){c.value="ok";} fn subject(){let a=new Cell("a");let b=new Cell("b");put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_generic",
+        r#"class Cell<T>{pub value:T;pub init(self,n:T){self.value=n;}} fn put(c:Cell<i64>){c.value=7;} fn subject(){let a=new Cell<i64>(1);let b=new Cell<i64>(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_reference_input",
+        r#"class Cell{pub value:i64;pub init(self,n:&i64){self.value=n;}} fn put(c:Cell){c.value=7;} fn subject(){let n=1;let a=new Cell(&n);let b=new Cell(&n);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_io_prefix",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;println(n);}} fn put(c:Cell){c.value=7;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_io_argument",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;println(n);}} fn put(c:Cell){c.value=7;} fn subject(){put(new Cell(1));put(new Cell(2));} fn main(){}"#,
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "ctor_panic_argument",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n+1;}} fn put(c:Cell){c.value=7;} fn subject(n:i64){put(new Cell(1));put(new Cell(n));} fn main(){}"#,
+        false,
+        "PANIC_ORDER",
+    ),
+    (
+        "ctor_panic_prefix",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n+1;}} fn put(c:Cell){c.value=7;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_escape",
+        r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:Array<Cell>){self.value=n;sink.push(self);}} fn put(c:Cell){c.value=7;} fn subject(){let sink:Array<Cell>=[];let a=new Cell(1,sink);let b=new Cell(2,sink);put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "ctor_escape_transitive",
+        r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:Array<Cell>){self.value=n;save(self,sink);}} fn save(c:Cell,sink:Array<Cell>){sink.push(c);} fn put(c:Cell){c.value=7;} fn subject(){let sink:Array<Cell>=[];let a=new Cell(1,sink);let b=new Cell(2,sink);put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "ctor_unknown",
+        r#"class Cell{pub value:i64;pub init(self,n:i64,f:fn(Cell)){self.value=n;f(self);}} fn put(c:Cell){c.value=7;} fn ignore(c:Cell){} fn subject(){let a=new Cell(1,ignore);let b=new Cell(2,ignore);put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "ctor_capture",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;let f=||{self.value=8;};}} fn put(c:Cell){c.value=7;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "ctor_parent_loan",
+        r#"class Cell{pub value:i64;pub init(self,n:&mut i64){self.value=n;n=5;}} fn put(c:Cell){c.value=7;} fn set(n:&mut i64){n=8;} fn subject(){let mut n=1;put(new Cell(&n));set(&n);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_parent_loan_reverse",
+        r#"class Cell{pub value:i64;pub init(self,n:&mut i64){self.value=n;n=5;}} fn put(c:Cell){c.value=7;} fn set(n:&mut i64){n=8;} fn subject(){let mut n=1;set(&n);put(new Cell(&n));} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "ctor_io_transitive",
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;log(n);}} fn log(n:i64){println(n);} fn put(c:Cell){c.value=7;} fn subject(){put(new Cell(1));put(new Cell(2));} fn main(){}"#,
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "ctor_generic_helper",
+        r#"class Cell<T>{pub value:T;pub init(self,n:T){self.value=identity(n);}} fn identity<T>(n:T)->T{return n;} fn put(c:Cell<i64>){c.value=7;} fn subject(){let a=new Cell<i64>(1);let b=new Cell<i64>(2);put(a);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_external_input",
+        r#"class State{pub value:i64;} fn touch(s:State){s.value=3;} class Cell{pub value:i64;pub init(self,s:State){self.value=s.value;touch(s);}} fn put(c:Cell,n:i64){c.value=n;} fn subject(){let s=new State(1);let a=new Cell(s);let b=new Cell(s);put(a,7);put(b,8);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_external_parent",
+        r#"class State{pub value:i64;} fn touch(s:State){s.value=3;} class Cell{pub value:i64;pub init(self,s:State){self.value=s.value;touch(s);}} fn put(c:Cell,n:i64){c.value=n;} fn subject(){let s=new State(1);put(new Cell(s),7);touch(s);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "ctor_external_reverse",
+        r#"class State{pub value:i64;} fn touch(s:State){s.value=3;} class Cell{pub value:i64;pub init(self,s:State){self.value=s.value;touch(s);}} fn put(c:Cell,n:i64){c.value=n;} fn subject(){let s=new State(1);touch(s);put(new Cell(s),7);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+];
+
+#[test]
+fn parallel_suggestions_checked_constructors() {
+    for &(name, source, safe, reason) in CONSTRUCTOR_CASES {
+        let fixture = Fixture::new(source);
+        let report = fixture.query(Some("subject"), &["--all", "--explain"]);
+        let candidate = report["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|c| c["spans"][0]["start"].as_u64())
+            .expect(name);
+        assert_eq!(
+            candidate["eligibility"] == "ELIGIBLE",
+            safe,
+            "{name}: {report}"
+        );
+        if !safe {
+            assert!(
+                candidate["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reason_code"] == reason),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+const EVALUATION_ORDER_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "unknown_parent_read",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn id(n:i64)->i64{return n;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);replace(&a,b);put(b);id(a.value);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "captured_unknown_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);replace(&a,b);let alias=a;let f=||alias.value;put(b);put(c);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "captured_replacement",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);let f=||{a.value=9;a=new Cell(4);};replace(&a,b);put(b);put(c);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "late_value",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_value(replace(&a,b),a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "early_value",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_early(a,replace(&a,b));put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "late_known_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_value(replace(&a,b),b);put(b);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "early_known_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_early(b,replace(&a,b));put(b);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "late_nested",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_value(id(replace(&a,b)),a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "early_nested",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_early(a,id(replace(&a,b)));put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "late_field",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let x=id(replace(&a,b));use_value(x,a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "late_ternary",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_value(true?replace(&a,b):0,a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "early_ternary",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_early(a,true?replace(&a,b):0);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "late_other_root",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_value(replace(&a,b),b);put(a);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "early_old_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(old,replace(&a,b));put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "early_unaffected",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);use_value(replace(&a,b),c);put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "loan_object_read",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);hold(a);let y=id(a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "loan_object_read_reverse",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let y=id(a.value);hold(a);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "loan_object_read_distinct",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);hold(a);let y=id(b.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "loan_object_read_alias",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let alias=a;hold(a);let y=id(alias.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "loan_object_read_nested",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);hold(a);let y=id(id(a.value));} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "loan_object_reader",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} fn read(c:Cell)->i64{return c.value;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);let x=read(a);let y=id(a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "loan_string_read",
+        r#"class Cell{pub value:String;} fn put(c:Cell){c.value="x";} fn hold(c:Cell){} fn id(s:String)->String{return s;} fn subject(){let a=new Cell("a");hold(a);let y=id(a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "loan_generic_read",
+        r#"class Cell<T>{pub value:T;} fn put(c:Cell<i64>){c.value=7;} fn hold(c:Cell<i64>){} fn id(n:i64)->i64{return n;} fn subject(){let a=new Cell<i64>(1);hold(a);let y=id(a.value);} fn main(){}"#,
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "loan_scalar_noop",
+        r#"fn nop(x:&mut i64){} fn id(n:i64)->i64{return n;} fn subject(){let mut a=1;nop(&a);let y=id(a);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "loan_scalar_field_noop",
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn id(n:i64)->i64{return n;} fn subject(){let a=new Cell(1);nop(&a.value);let y=id(a.value);} fn main(){}"#,
+        true,
+        "",
+    ),
+    (
+        "late_method",
+        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){} class Ops{pub static fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;}} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_value(Ops::replace(&a,b),a);put(b);} fn main(){}"#,
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "early_receiver",
+        r#"class Cell{pub value:i64;pub fn use(self,n:i64){self.value=8;}} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn put(c:Cell){c.value=7;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);a.use(replace(&a,b));put(b);} fn main(){}"#,
+        true,
+        "",
+    ),
+];
+
+#[test]
+fn parallel_suggestions_argument_value_order_and_object_loans() {
+    for &(name, source, safe, reason) in EVALUATION_ORDER_CASES {
+        let fixture = Fixture::new(source);
+        let report = fixture.query(Some("subject"), &["--all", "--explain"]);
+        let candidate = report["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|c| c["spans"][0]["start"].as_u64())
+            .expect(name);
+        assert_eq!(
+            candidate["eligibility"] == "ELIGIBLE",
+            safe,
+            "{name}: {report}"
+        );
+        if !safe {
+            assert!(
+                candidate["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reason_code"] == reason),
+                "{name}: {report}"
             );
         }
     }

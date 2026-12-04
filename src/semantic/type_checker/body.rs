@@ -25,7 +25,8 @@ pub(super) struct BodyState {
     /// Direct child capture inputs for the enclosing ownership walk. Child
     /// output tables stay in their own artifacts; no descendant tables are
     /// copied into ancestors. This projection is discarded with the root body.
-    pub(super) ownership_captures: IdMap<ExprId, Vec<(String, Type)>>,
+    // Name, checked type, and whether the capture mutates the binding.
+    pub(super) ownership_captures: IdMap<ExprId, Vec<(String, Type, bool)>>,
     /// One causal witness per expression/binding, shared across alias chains.
     /// Diagnostic-only: callable kinds remain the authority for sharing.
     pub(super) callable_causes: HashMap<Span, std::rc::Rc<Label>>,
@@ -733,7 +734,7 @@ impl TypeChecker {
                 l.id,
                 captures
                     .iter()
-                    .map(|capture| (capture.name.clone(), capture.ty.clone()))
+                    .map(|capture| (capture.name.clone(), capture.ty.clone(), capture.mutable))
                     .collect(),
             );
         }

@@ -934,7 +934,7 @@ impl TypeChecker {
         if self.enforce_send_sync
             && matches!(
                 expr,
-                Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)
+                Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_) | Expr::New(_)
             )
         {
             self.local.call_targets.insert(expr.id(), targets.clone());

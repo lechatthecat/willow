@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone)]
 pub(super) struct Summary {
+    pub regions: regions::Footprint,
+    pub nonretaining: bool,
+    pub cost: Option<usize>,
     pub(super) complete: bool,
     pub(super) finite: bool,
     pub(super) scalar_result: bool,
@@ -90,6 +93,9 @@ fn summaries_with_facts(
     for &name in &names {
         let body = &bodies[name];
         let mut summary = Summary {
+            regions: Default::default(),
+            nonretaining: body.nonretaining,
+            cost: None,
             complete: !body.exhausted,
             finite: !body.exhausted,
             scalar_result: body.scalar_result,
@@ -102,7 +108,9 @@ fn summaries_with_facts(
             for r in &op.value.reasons {
                 // These describe the enclosing rewrite shape, not an effect of
                 // executing a callee normally in its own lexical scope.
-                if !matches!(r.code, "control.exit" | "ownership.capture") {
+                if !(matches!(r.code, "control.exit" | "ownership.capture")
+                    || r.code == "control.branch" && op.value.kind == "conditional")
+                {
                     merge_reason(&mut summary.reasons, r.clone());
                 }
             }
@@ -125,8 +133,10 @@ fn summaries_with_facts(
         .filter(|name| remaining[name] == 0)
         .collect();
     let mut completed = HashSet::new();
+    let mut order = Vec::new();
     while let Some(name) = ready.pop_front() {
         completed.insert(name);
+        order.push(name);
         if let Some(callers) = reverse.get(name) {
             for &caller in callers {
                 let count = remaining.get_mut(caller).expect("indexed caller");
@@ -258,7 +268,88 @@ fn summaries_with_facts(
             }
         }
     }
+    if facts.is_some() {
+        finish_regions(bodies, &mut summaries, &completed, order, &mut work);
+    }
     (summaries, work)
+}
+
+fn finish_regions(
+    bodies: &HashMap<String, Body>,
+    summaries: &mut HashMap<String, Summary>,
+    completed: &HashSet<&str>,
+    order: Vec<&str>,
+    work: &mut Work,
+) {
+    // Acyclic summaries are instantiated once in callee-first order.
+    // Recursive/unresolved components retain UNKNOWN, never an empty proof.
+    for (name, value) in summaries.iter_mut() {
+        if !completed.contains(name.as_str()) {
+            value
+                .regions
+                .reads
+                .insert(regions::Root::Unknown, bodies[name].location.clone());
+        }
+    }
+    for name in order {
+        let mut footprint = regions::Footprint::default();
+        let mut cost = Some(0usize);
+        for op in &bodies[name].operations {
+            // Local parameter roots are already relative to this body.
+            for (dst, src) in [
+                (&mut footprint.reads, &op.regions.reads),
+                (&mut footprint.writes, &op.regions.writes),
+            ] {
+                for (root, at) in src {
+                    work.footprint_instantiations += 1;
+                    dst.entry(root.clone()).or_insert_with(|| at.clone());
+                }
+            }
+            cost = cost.map(|n| n.saturating_add(op.cost));
+            if !op.finite {
+                cost = None;
+            }
+            for call in &op.calls {
+                if let Some(callee) = summaries.get(&call.target) {
+                    if op.value.kind == "dispatch_union" {
+                        for (dst, src) in [
+                            (&mut footprint.reads, &callee.regions.reads),
+                            (&mut footprint.writes, &callee.regions.writes),
+                        ] {
+                            for (root, at) in src {
+                                work.footprint_instantiations += 1;
+                                dst.entry(root.clone()).or_insert_with(|| at.clone());
+                            }
+                        }
+                        cost = cost.zip(callee.cost).map(|(a, b)| a.max(b));
+                    } else {
+                        footprint.instantiate(&callee.regions, &call.arguments, work);
+                        cost = cost.zip(callee.cost).map(|(a, b)| a.saturating_add(b));
+                    }
+                } else {
+                    cost = None;
+                }
+            }
+        }
+        footprint.parameters();
+        let union_retention = bodies[name]
+            .operations
+            .first()
+            .filter(|op| op.value.kind == "dispatch_union")
+            .map(|op| {
+                !op.calls.is_empty()
+                    && op
+                        .calls
+                        .iter()
+                        .all(|call| summaries.get(&call.target).is_some_and(|s| s.nonretaining))
+            });
+        let summary = summaries.get_mut(name).expect("indexed summary");
+        if let Some(nonretaining) = union_retention {
+            summary.nonretaining = nonretaining;
+        }
+        summary.regions = footprint;
+        summary.cost = cost;
+    }
 }
 fn transitive(cause: &Reason, site: &crate::ai::Location) -> Reason {
     Reason {
@@ -298,7 +389,7 @@ pub(super) fn resolved(
                     ),
                 );
             }
-            if !summary.scalar_result {
+            if !summary.scalar_result && !call.immutable_result {
                 merge_reason(
                     &mut reasons,
                     Reason::new(

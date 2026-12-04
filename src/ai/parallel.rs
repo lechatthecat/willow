@@ -5,6 +5,7 @@ mod checked;
 mod contracts;
 mod graph;
 mod model;
+mod regions;
 pub mod suggest;
 #[cfg(test)]
 mod suggest_tests;

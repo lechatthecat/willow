@@ -686,12 +686,25 @@ impl TypeChecker {
                 method,
             )];
         }
-        if let (Some(queries), Some(body)) = (&self.body_queries, self.local.current_body) {
-            return queries.dispatch_targets(body, TypeId::from_source_name(&info.name), method);
+        let targets =
+            if let (Some(queries), Some(body)) = (&self.body_queries, self.local.current_body) {
+                queries.dispatch_targets(body, TypeId::from_source_name(&info.name), method)
+            } else {
+                self.effect_index
+                    .hierarchy
+                    .dispatch_targets(&info.name, method)
+            };
+        // A concrete generic class can be registered before its generated body
+        // enters the dispatch index. Its checked non-open declaration still
+        // proves a unique target; open/inherited methods need the full index.
+        if targets.is_empty() && info.methods.get(method).is_some_and(|m| !m.is_open) {
+            vec![FunctionId::method(
+                TypeId::from_source_name(&info.name),
+                method,
+            )]
+        } else {
+            targets
         }
-        self.effect_index
-            .hierarchy
-            .dispatch_targets(&info.name, method)
     }
 
     /// Resolve a module function or static method to its declaring body without

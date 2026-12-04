@@ -1,0 +1,90 @@
+// Explicit task overlap preserves these private, disjoint updates.
+// willow suggest parallel initialise --source example/parallel_private_regions.wi --all --explain
+class Cell {
+    pub value: i64;
+    // The checked helper does not retain the newly allocated receiver.
+    pub init(self, value: i64) { self.value = identity(value); }
+}
+fn set(cell: Cell) { if cell.value > 0 { cell.value = 7; } else { cell.value = 8; } }
+fn set_private(cell: Cell) { set(cell); }
+
+fn initialise() {
+    let left = new Cell(1);
+    let alias = left;
+    let right = new Cell(2);
+    set_private(alias);
+    set_private(right);
+    println(left.value);
+    println(right.value);
+}
+fn explicit() {
+    let left = new Cell(1);
+    let right = new Cell(2);
+    let first = spawn set_private(left);
+    let second = spawn set_private(right);
+    first.join();
+    second.join();
+    println(left.value);
+    println(right.value);
+}
+fn scalar_read(value: &i64) -> i64 { return value; }
+fn scalar_set(value: &mut i64) { value = 7; }
+fn identity(value: i64) -> i64 { return value; }
+fn evaluate_before_task() {
+    let mut value = 1;
+    // The read finishes in the parent before the later task can write value.
+    let copied = identity(scalar_read(&value));
+    scalar_set(&value);
+    println(copied);
+    println(value);
+}
+class GenericCell<T> { pub value: T; }
+fn generic_store(cell: GenericCell<i64>) { cell.value = 7; }
+fn generic_regions() {
+    let left = new GenericCell<i64>(1);
+    let right = new GenericCell<i64>(2);
+    generic_store(left);
+    generic_store(right);
+    println(left.value);
+    println(right.value);
+}
+class Pair { pub left: i64; pub right: i64; }
+fn field_regions() {
+    let pair = new Pair(1, 2);
+    scalar_set(&pair.left);
+    scalar_set(&pair.right);
+    println(pair.left);
+    println(pair.right);
+}
+class TextCell { pub value: String; }
+fn text_set(value: &mut String) { value = "ok"; }
+fn text_slots() {
+    let left = new TextCell("left");
+    let right = new TextCell("right");
+    text_set(&left.value);
+    text_set(&right.value);
+    println(left.value);
+    println(right.value);
+}
+fn replacement_regions() {
+    let mut current = new Cell(1);
+    let original = current;
+    current = new Cell(2);
+    set_private(original);
+    set_private(current);
+    println(original.value);
+    println(current.value);
+}
+fn replace_cell(slot: &mut Cell, value: Cell) -> i64 { slot = value; return 0; }
+fn use_evaluated(cell: Cell, ignored: i64) { cell.value = 8; }
+fn evaluated_values() {
+    let mut current = new Cell(1);
+    let original = current;
+    let other = new Cell(2);
+    // The first argument is copied before replace_cell changes current.
+    use_evaluated(current, replace_cell(&current, other));
+    set_private(other);
+    println(original.value);
+    println(other.value);
+}
+fn main() { evaluated_values(); initialise(); explicit(); evaluate_before_task(); generic_regions(); field_regions(); text_slots(); replacement_regions(); }

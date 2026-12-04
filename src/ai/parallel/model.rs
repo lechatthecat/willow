@@ -143,6 +143,9 @@ pub struct Coverage {
 }
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Work {
+    pub footprint_instantiations: usize,
+    pub region_access_visits: usize,
+    pub candidate_pairs: usize,
     pub bodies: usize,
     pub statements: usize,
     pub expressions: usize,

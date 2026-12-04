@@ -751,6 +751,9 @@ impl CaptureExpressionContext<'_> {
                 }),
                 Expr::MethodCall(c) => Some(c.method.as_str().to_owned()),
                 Expr::StaticCall(c) => Some(QualifiedName::join(&c.class, &c.method)),
+                Expr::New(c) if types.get(&c.id).is_some_and(|ty| {
+                    matches!(ty, Type::Named(name) if symbols.lookup_class(name).is_some_and(|class| class.constructor.is_some()))
+                }) => Some(QualifiedName::join(&c.class_name, "init")),
                 _ => None,
             };
             let source_function = matches!(e, Expr::Call(call)
