@@ -103,6 +103,10 @@ pub enum Segment {
         location: Location,
         operations: Vec<Operation>,
         dependencies: Vec<Dependency>,
+        /// Applies only to distinct operations with no dependency path in
+        /// either direction, including pairs in different topological levels.
+        /// This proves data independence, never a task rewrite.
+        unordered_pairs: Proof,
         groups: Vec<Group>,
         complete: bool,
         total: usize,
@@ -272,6 +276,7 @@ impl Report {
                     operations,
                     dependencies,
                     groups,
+                    unordered_pairs,
                     ..
                 } => {
                     lines.push(format!(
@@ -283,6 +288,10 @@ impl Report {
                         } else {
                             String::new()
                         }
+                    ));
+                    lines.push(format!(
+                        "    unordered_pairs (no dependency path in either direction): {}; no rewrite implied",
+                        format!("{unordered_pairs:?}").to_lowercase()
                     ));
                     let locations: std::collections::HashMap<_, _> = operations
                         .iter()

@@ -116,7 +116,8 @@
             "native.boundary",
             "progress.unknown",
             "analysis.budget",
-            "rewrite.contract"
+            "rewrite.contract",
+            "rewrite.unsupported"
           ]
         },
         "certainty": {
@@ -369,7 +370,10 @@
           "type": "string"
         },
         "transformation": {
-          "const": "spawn_join"
+          "enum": [
+            "spawn_join",
+            "none"
+          ]
         },
         "reasons": {
           "type": "array",
@@ -449,6 +453,10 @@
         },
         "truncated": {
           "type": "boolean"
+        },
+        "unordered_pairs": {
+          "$ref": "#/$defs/proof",
+          "description": "Data independence for distinct operations in this region with no dependency path in either direction; never a rewrite proof. Ordering paths remain binding."
         }
       },
       "required": [
@@ -461,7 +469,8 @@
         "complete",
         "total",
         "shown",
-        "truncated"
+        "truncated",
+        "unordered_pairs"
       ]
     },
     "barrier": {

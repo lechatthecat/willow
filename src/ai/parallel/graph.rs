@@ -369,20 +369,47 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
     }
     work.dependency_edges += dependencies.len();
     let mut by_level = vec![Vec::new(); operations.len()];
-    for (index, op) in operations.iter().enumerate() {
-        if op.call {
-            by_level[levels[index]].push(index);
-        }
+    for index in 0..operations.len() {
+        by_level[levels[index]].push(index);
     }
     let mut groups = Vec::new();
-    for indices in by_level.iter().filter(|indices| indices.len() > 1) {
+    // Each level is an independence proof, including plain scalar operations.
+    // Preserve the supported call-only rewrite as a subgroup of mixed levels.
+    // At most two groups per level: never enumerate pairs or arbitrary subsets.
+    let candidates = by_level.iter().flat_map(|indices| {
+        let calls: Vec<_> = indices
+            .iter()
+            .copied()
+            .filter(|&index| operations[index].call)
+            .collect();
+        let mixed = calls.len() != indices.len();
+        [
+            (calls.len() > 1).then_some(calls),
+            (mixed && indices.len() > 1).then(|| indices.clone()),
+        ]
+        .into_iter()
+        .flatten()
+    });
+    for indices in candidates {
         let mut reasons = BTreeMap::new();
         let mut requires = BTreeSet::new();
-        for &index in indices {
+        for &index in &indices {
             for r in &operations[index].reasons {
                 merge_reason(&mut reasons, r.clone());
             }
             requires.extend(prerequisites[index].iter().cloned());
+        }
+        let noncall = indices.iter().find(|&&index| !operations[index].call);
+        if let Some(&index) = noncall {
+            let mut reason = Reason::new(
+                "rewrite.unsupported",
+                Certainty::Unknown,
+                operations[index].location.clone(),
+            );
+            reason.detail = Some(
+                "Independence is established, but the spawn/join proof supports only call-result bindings; no transformation is specified for this group.".into(),
+            );
+            merge_reason(&mut reasons, reason);
         }
         let unknown = reasons.values().any(|r| r.certainty == Certainty::Unknown);
         let blocked = reasons.values().any(|r| r.certainty != Certainty::Unknown);
@@ -405,7 +432,11 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
             rewrite_safety: safety,
             benefit: "unknown",
             benefit_reason: "No workload or scheduling cost estimate was measured.",
-            transformation: "spawn_join",
+            transformation: if noncall.is_some() {
+                "none"
+            } else {
+                "spawn_join"
+            },
             reasons: reasons.into_values().collect(),
             recommendation: if safety == Proof::Proven {
                 "consider_spawn_join"
@@ -425,6 +456,11 @@ fn region(operations: Vec<Operation>, ordinal: usize, work: &mut Work) -> Segmen
         location,
         operations,
         dependencies,
+        unordered_pairs: if complete {
+            Proof::Proven
+        } else {
+            Proof::Unknown
+        },
         groups,
         complete,
         total,
@@ -465,10 +501,14 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
     if body.exhausted {
         for segment in &mut segments {
             if let Segment::Region {
-                groups, complete, ..
+                groups,
+                complete,
+                unordered_pairs,
+                ..
             } = segment
             {
                 *complete = false;
+                *unordered_pairs = Proof::Unknown;
                 for group in groups {
                     group.independence = Proof::Unknown;
                     group.rewrite_safety = Proof::Unknown;

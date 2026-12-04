@@ -79,6 +79,18 @@ still needs its own authorization and focused behavioral validation. Re-query
 after changing code, configuration or dependencies. The direct response schema
 is [parallel-v1.schema.json](parallel-v1.schema.json).
 
+Groups include independent scalar expressions and local assignments. A group
+with `transformation: none` and `rewrite.unsupported` proves only independence;
+keep its execution sequential. A mixed topological level may also contain a
+call-only subgroup with its own rewrite proof. These are overlapping views of
+the same operations, not two rewrites to apply together.
+
+`unordered_pairs: proven` applies only to two distinct operations in the same
+region when neither reaches the other through dependency edges. It covers
+cross-level independence without listing every pair. A direct-edge-only check
+is insufficient. An ordering path, a barrier or `unordered_pairs: unknown`
+prevents this proof; the relation never establishes rewrite safety.
+
 A `rewrite.contract` reason can originate in an enclosing declaration or a
 transitive caller. Inspect its declaration origin and detail, along with any
 unknown inherited obligations; data independence alone does not discharge it.

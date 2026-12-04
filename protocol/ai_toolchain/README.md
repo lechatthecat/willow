@@ -259,13 +259,28 @@ recursion does not establish termination. Native/unknown dispatch cannot supply
 an absent effect or footprint by omission.
 
 `independence`, `rewrite_safety` and `benefit` answer different questions.
-A candidate identifies an exact group of at least two calls, result bindings,
-and prerequisite operations. Topological levels preserve dependent chains;
-they are not a claim of maximum parallelism. Only `rewrite_safety: proven`
+A candidate identifies an exact group of at least two operations, result bindings,
+and prerequisite operations. Topological levels include plain scalar expressions
+and local assignments and preserve dependent chains; they are not a claim of
+maximum parallelism. A mixed level also retains its call-result subgroup when
+that subgroup has at least two members. There are at most two groups per level,
+without enumerating pairs or subsets. Groups containing non-call operations have
+`transformation: none` and `rewrite.unsupported` evidence: their independence is
+proven but no rewrite is specified. Only `rewrite_safety: proven`
 supports considering the indicated `spawn_join` transformation. Other operations
 must retain their dependency order and region boundaries. A blocked capture or
 unknown progress property never authorizes an alternative execution mode.
 Benefit currently remains `unknown`; no speedup or cost estimate is implied.
+
+Within one region, `unordered_pairs: proven` certifies data independence for
+any two distinct operations with **no dependency path in either direction**.
+This compact relation also covers pairs in different topological levels; it
+does not certify every pair in the region. An ordering path remains binding,
+even without a direct edge. `unknown` supplies no pair proof. Never apply this
+rule across a barrier, and never infer rewrite safety from it. Consumers can
+check reachability on demand without the producer materializing all pairs or
+a transitive-closure matrix. Display limits retain whole regions; analysis
+budget exhaustion downgrades the relation to unknown.
 
 Proofs exclude resource exhaustion and unobservable scheduler/GC bookkeeping.
 A proven group's children cannot expose task identity, retained storage, external

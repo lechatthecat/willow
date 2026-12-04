@@ -100,6 +100,111 @@ fn parallel_query_finite_scalar_calls_have_exact_safe_group() {
     );
 }
 #[test]
+fn parallel_query_scalar_levels_and_mixed_call_subgroups() {
+    let r = Fixture::new(
+        "fn id(x:i64)->i64{return x;} fn test(a:i64,b:i64){let x=id(a);let y=id(b);let z=a&b;let p=x|z;let q=y^z;} fn main(){}",
+    )
+    .report("test");
+    let g = groups(&r);
+    assert_eq!(g.len(), 3, "{r:#?}");
+    assert_eq!(g[0].operations, ["o0", "o1"]);
+    assert_eq!(g[0].rewrite_safety, Proof::Proven);
+    assert_eq!(g[0].transformation, "spawn_join");
+    for (group, operations) in [(g[1], vec!["o0", "o1", "o2"]), (g[2], vec!["o3", "o4"])] {
+        assert_eq!(group.operations, operations);
+        assert_eq!(group.independence, Proof::Proven);
+        assert_eq!(group.rewrite_safety, Proof::Unknown);
+        assert_eq!(group.transformation, "none");
+        assert_eq!(group.recommendation, "sequential");
+        assert!(
+            group
+                .reasons
+                .iter()
+                .any(|r| r.code == "rewrite.unsupported")
+        );
+    }
+    assert_eq!(g[2].requires, ["o0", "o1", "o2"]);
+
+    // Independent assignments remain visible without suggesting task captures
+    // of mutable locals. Same-local read/write dependencies still order them.
+    let r = report("let mut x=1;let mut y=2;x=3;y=4;let a=x;let b=y;x=a;");
+    let g = groups(&r);
+    assert_eq!(g.len(), 3, "{r:#?}");
+    for (group, expected) in g.iter().zip([["o0", "o1"], ["o2", "o3"], ["o4", "o5"]]) {
+        assert_eq!(group.operations, expected);
+        assert_eq!(group.independence, Proof::Proven);
+        assert_eq!(group.rewrite_safety, Proof::Unknown);
+    }
+}
+
+#[test]
+fn parallel_query_unordered_relation_includes_cross_level_pairs() {
+    let r = report("let a=id(1);let b=id(2);let c=id(a);let d=id(c);let e=id(b);");
+    let Segment::Region {
+        unordered_pairs,
+        dependencies,
+        ..
+    } = &r.segments[0]
+    else {
+        panic!("{r:#?}")
+    };
+    assert_eq!(*unordered_pairs, Proof::Proven);
+    let edges: Vec<_> = dependencies
+        .iter()
+        .map(|d| (d.from.as_str(), d.to.as_str()))
+        .collect();
+    assert_eq!(edges, [("o0", "o2"), ("o2", "o3"), ("o1", "o4")]);
+    // o0/o4 and o1/o3 are independent across levels. o0/o3 are
+    // transitively ordered even though there is no direct edge between them.
+    assert!(
+        !groups(&r)
+            .iter()
+            .any(|g| g.operations.contains(&"o0".into()) && g.operations.contains(&"o4".into()))
+    );
+    assert!(r.human(false, false).iter().any(|line| {
+        line.contains("unordered_pairs (no dependency path in either direction): proven")
+    }));
+
+    let r = report(
+        &(0..OP_LIMIT + 1)
+            .map(|i| format!("let a{i}=id({i});"))
+            .collect::<String>(),
+    );
+    assert!(r.budget.exhausted);
+    assert!(r.segments.iter().all(|s| !matches!(
+        s,
+        Segment::Region {
+            unordered_pairs: Proof::Proven,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn parallel_query_mixed_levels_have_linear_output_size() {
+    for size in [16, 64, 256] {
+        let body: String = (0..size)
+            .map(|i| format!("let a{i}=id({i});let b{i}={i}&255;"))
+            .collect();
+        let r = report(&body);
+        let g = groups(&r);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].operations.len(), size);
+        assert_eq!(g[1].operations.len(), 2 * size);
+        assert_eq!(g[1].independence, Proof::Proven);
+        assert_eq!(g[1].rewrite_safety, Proof::Unknown);
+        assert_eq!(r.budget.work.access_visits, 2 * size);
+        assert_eq!(r.budget.work.dependency_edges, 0);
+        println!(
+            "parallel mixed_operations={} accesses={} group_members={}",
+            2 * size,
+            r.budget.work.access_visits,
+            g.iter().map(|g| g.operations.len()).sum::<usize>()
+        );
+    }
+}
+
+#[test]
 fn parallel_query_scalar_war_waw_and_shadowed_bindings() {
     let r = report("let mut x = 1; let a = id(x); x = 2; x = 3; let y = 4; let b = id(y);");
     let Segment::Region {

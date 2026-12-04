@@ -99,6 +99,46 @@ fn parallel_query_formats_share_facts_and_revision() {
     }
 }
 #[test]
+fn parallel_query_scalar_independence_keeps_rewrite_unknown() {
+    let f = Fixture::new(
+        "fn id(x:i64)->i64{return x;} fn test(a:i64,b:i64){let x=id(a);let y=id(b);let z=a&b;let p=x|z;let q=y^z;} fn main(){}",
+    );
+    let value = f.query("test", &[]);
+    let g = groups(&value);
+    assert_eq!(g.len(), 3, "{value}");
+    assert_eq!(value["result"]["segments"][0]["unordered_pairs"], "proven");
+    assert_eq!(g[0]["rewrite_safety"], "proven");
+    assert_eq!(g[0]["transformation"], "spawn_join");
+    assert_eq!(g[1]["operations"], serde_json::json!(["o0", "o1", "o2"]));
+    assert_eq!(g[2]["operations"], serde_json::json!(["o3", "o4"]));
+    assert_eq!(g[2]["requires"], serde_json::json!(["o0", "o1", "o2"]));
+    for group in &g[1..] {
+        assert_eq!(group["independence"], "proven");
+        assert_eq!(group["rewrite_safety"], "unknown");
+        assert_eq!(group["transformation"], "none");
+        assert_eq!(group["recommendation"], "sequential");
+        assert_eq!(group["reasons"][0]["code"], "rewrite.unsupported");
+        assert_eq!(group["reasons"][0]["certainty"], "unknown");
+    }
+    for extra in [vec![], vec!["--explain"]] {
+        let mut args = vec!["parallel", "test", "--source", "main.wi"];
+        args.extend(extra);
+        let output = f.run(&args);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.contains("transformation: none; recommendation: sequential"),
+            "{text}"
+        );
+        assert!(text.contains("rewrite.unsupported"), "{text}");
+        assert!(
+            text.contains("unordered_pairs (no dependency path in either direction): proven"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn parallel_query_rejects_invalid_options_and_never_applies() {
     let f = Fixture::new(PURE);
     for extra in [
