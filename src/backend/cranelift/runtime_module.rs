@@ -188,7 +188,29 @@ impl RuntimeObjectModule {
     }
 
     pub(super) fn finish(self) -> ObjectProduct {
-        self.inner.finish()
+        let mut product = self.inner.finish();
+        if product.object.format() == object::BinaryFormat::Coff {
+            // COFF linkers resolve even unreferenced external declarations.
+            // The object writer cannot remove symbols, so turn unreachable
+            // adapters into local absolute symbols without code or relocations.
+            // Required adapters and genuine external imports stay untouched.
+            for id in self.optional_declarations {
+                if !self
+                    .required
+                    .get(id.as_u32() as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    let symbol = product.function_symbol(id);
+                    let symbol = product.object.symbol_mut(symbol);
+                    if symbol.section == object::write::SymbolSection::Undefined {
+                        symbol.section = object::write::SymbolSection::Absolute;
+                        symbol.scope = object::SymbolScope::Compilation;
+                    }
+                }
+            }
+        }
+        product
     }
 }
 
@@ -215,107 +237,149 @@ mod tests {
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
         use object::{Object, ObjectSymbol};
 
-        for count in [1, 8, 64, 256] {
-            for data_root in [false, true] {
-                let isa = cranelift_native::builder()
-                    .unwrap()
-                    .finish(settings::Flags::new(settings::builder()))
-                    .unwrap();
-                let mut module = RuntimeObjectModule::new(
-                    ObjectBuilder::new(
-                        isa,
-                        "optional_entries",
-                        cranelift_module::default_libcall_names(),
-                    )
-                    .unwrap(),
-                    true,
-                );
-                let signature = module.make_signature();
-                let live: Vec<_> = (0..count)
-                    .map(|i| {
-                        module
-                            .declare_optional_function(&format!("live{i}"), &signature)
-                            .unwrap()
-                    })
-                    .collect();
-                let dead: Vec<_> = (0..count)
-                    .map(|i| {
-                        module
-                            .declare_optional_function(&format!("dead{i}"), &signature)
-                            .unwrap()
-                    })
-                    .collect();
-                let root = module
-                    .declare_function("root", Linkage::Export, &signature)
-                    .unwrap();
-                // Both graphs are cyclic. Only the rooted cycle may be emitted;
-                // duplicate fan-out edges must not schedule a body twice.
-                for group in [&live, &dead] {
-                    for (i, &id) in group.iter().enumerate() {
-                        let mut context = module.make_context();
-                        context.func.signature = signature.clone();
-                        context.func.name = UserFuncName::user(0, id.as_u32());
-                        let next =
-                            module.declare_func_in_func(group[(i + 1) % count], &mut context.func);
-                        let mut builder_context = FunctionBuilderContext::new();
-                        let mut builder =
-                            FunctionBuilder::new(&mut context.func, &mut builder_context);
-                        let block = builder.create_block();
-                        builder.switch_to_block(block);
-                        builder.ins().call(next, &[]);
-                        builder.ins().call(next, &[]);
-                        builder.ins().return_(&[]);
-                        builder.seal_all_blocks();
-                        builder.finalize(module.target_config());
-                        module.defer_function(id, &mut context);
-                    }
-                }
-                let mut context = module.make_context();
-                context.func.signature = signature;
-                context.func.name = UserFuncName::user(0, root.as_u32());
-                let target =
-                    (!data_root).then(|| module.declare_func_in_func(live[0], &mut context.func));
-                let mut builder_context = FunctionBuilderContext::new();
-                let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
-                let block = builder.create_block();
-                builder.switch_to_block(block);
-                if let Some(target) = target {
-                    builder.ins().call(target, &[]);
-                }
-                builder.ins().return_(&[]);
-                builder.seal_all_blocks();
-                builder.finalize(module.target_config());
-                module.define_function(root, &mut context).unwrap();
-                if data_root {
-                    let id = module
-                        .declare_data("slot", Linkage::Export, false, false)
+        let targets = if cfg!(target_arch = "aarch64") {
+            [
+                "aarch64-unknown-linux-gnu",
+                "aarch64-pc-windows-msvc",
+                "aarch64-apple-darwin",
+            ]
+        } else {
+            [
+                "x86_64-unknown-linux-gnu",
+                "x86_64-pc-windows-msvc",
+                "x86_64-apple-darwin",
+            ]
+        };
+        for target in targets {
+            for count in [1, 8, 64, 256] {
+                for data_root in [false, true] {
+                    let isa = cranelift_codegen::isa::lookup(target.parse().unwrap())
+                        .unwrap()
+                        .finish(settings::Flags::new(settings::builder()))
                         .unwrap();
-                    let mut data = DataDescription::new();
-                    data.define_zeroinit(8);
-                    let target = module.declare_func_in_data(live[0], &mut data);
-                    data.write_function_addr(0, target);
-                    module.define_data(id, &data).unwrap();
+                    let mut module = RuntimeObjectModule::new(
+                        ObjectBuilder::new(
+                            isa,
+                            "optional_entries",
+                            cranelift_module::default_libcall_names(),
+                        )
+                        .unwrap(),
+                        true,
+                    );
+                    let signature = module.make_signature();
+                    module
+                        .declare_function("external_import", Linkage::Import, &signature)
+                        .unwrap();
+                    let missing = module
+                        .declare_optional_function("missing_adapter", &signature)
+                        .unwrap();
+                    let live: Vec<_> = (0..count)
+                        .map(|i| {
+                            module
+                                .declare_optional_function(&format!("live{i}"), &signature)
+                                .unwrap()
+                        })
+                        .collect();
+                    let dead: Vec<_> = (0..count)
+                        .map(|i| {
+                            module
+                                .declare_optional_function(&format!("dead{i}"), &signature)
+                                .unwrap()
+                        })
+                        .collect();
+                    let root = module
+                        .declare_function("root", Linkage::Export, &signature)
+                        .unwrap();
+                    // Both graphs are cyclic. Only the rooted cycle may be emitted;
+                    // duplicate fan-out edges must not schedule a body twice.
+                    for group in [&live, &dead] {
+                        for (i, &id) in group.iter().enumerate() {
+                            let mut context = module.make_context();
+                            context.func.signature = signature.clone();
+                            context.func.name = UserFuncName::user(0, id.as_u32());
+                            let next = module
+                                .declare_func_in_func(group[(i + 1) % count], &mut context.func);
+                            let mut builder_context = FunctionBuilderContext::new();
+                            let mut builder =
+                                FunctionBuilder::new(&mut context.func, &mut builder_context);
+                            let block = builder.create_block();
+                            builder.switch_to_block(block);
+                            builder.ins().call(next, &[]);
+                            builder.ins().call(next, &[]);
+                            builder.ins().return_(&[]);
+                            builder.seal_all_blocks();
+                            builder.finalize(module.target_config());
+                            module.defer_function(id, &mut context);
+                        }
+                    }
+                    let mut context = module.make_context();
+                    context.func.signature = signature;
+                    context.func.name = UserFuncName::user(0, root.as_u32());
+                    let target = (!data_root)
+                        .then(|| module.declare_func_in_func(live[0], &mut context.func));
+                    let missing = module.declare_func_in_func(missing, &mut context.func);
+                    let mut builder_context = FunctionBuilderContext::new();
+                    let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+                    let block = builder.create_block();
+                    builder.switch_to_block(block);
+                    builder.ins().call(missing, &[]);
+                    if let Some(target) = target {
+                        builder.ins().call(target, &[]);
+                    }
+                    builder.ins().return_(&[]);
+                    builder.seal_all_blocks();
+                    builder.finalize(module.target_config());
+                    module.define_function(root, &mut context).unwrap();
+                    if data_root {
+                        let id = module
+                            .declare_data("slot", Linkage::Export, false, false)
+                            .unwrap();
+                        let mut data = DataDescription::new();
+                        data.define_zeroinit(8);
+                        let target = module.declare_func_in_data(live[0], &mut data);
+                        data.write_function_addr(0, target);
+                        module.define_data(id, &data).unwrap();
+                    }
+                    module.finish_optional_functions().unwrap();
+                    assert_eq!(
+                        module.required.iter().filter(|&&required| required).count(),
+                        count + 1
+                    );
+                    let bytes = module.finish().emit().unwrap();
+                    let object = object::File::parse(bytes.as_slice()).unwrap();
+                    if object.format() == object::BinaryFormat::Coff {
+                        for name in ["external_import", "missing_adapter"] {
+                            assert!(
+                                object
+                                    .symbols()
+                                    .any(|symbol| symbol.name().ok() == Some(name)
+                                        && symbol.is_undefined()),
+                                "real imports and required missing adapters must remain unresolved"
+                            );
+                        }
+                        assert!(
+                            object.symbols().all(|symbol| {
+                                !symbol.name().unwrap_or("").starts_with("dead")
+                                    || !symbol.is_undefined()
+                            }),
+                            "COFF must not require unused adapters"
+                        );
+                    }
+                    let names: Vec<_> = object
+                        .symbols()
+                        .filter(|s| s.is_definition())
+                        .filter_map(|s| s.name().ok())
+                        .map(|name| name.strip_prefix('_').unwrap_or(name))
+                        .collect();
+                    assert_eq!(
+                        names.iter().filter(|name| name.starts_with("live")).count(),
+                        count
+                    );
+                    assert_eq!(
+                        names.iter().filter(|name| name.starts_with("dead")).count(),
+                        0
+                    );
                 }
-                module.finish_optional_functions().unwrap();
-                assert_eq!(
-                    module.required.iter().filter(|&&required| required).count(),
-                    count
-                );
-                let bytes = module.finish().emit().unwrap();
-                let object = object::File::parse(bytes.as_slice()).unwrap();
-                let names: Vec<_> = object
-                    .symbols()
-                    .filter(|s| s.is_definition())
-                    .filter_map(|s| s.name().ok())
-                    .collect();
-                assert_eq!(
-                    names.iter().filter(|name| name.starts_with("live")).count(),
-                    count
-                );
-                assert_eq!(
-                    names.iter().filter(|name| name.starts_with("dead")).count(),
-                    0
-                );
             }
         }
     }
