@@ -6,6 +6,8 @@
 //! The scheduler installs the context belonging to the task it is polling, and
 //! synchronous `main` installs a standalone context in `runtime_start`.
 
+mod location;
+
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -900,6 +902,50 @@ mod tests {
         let info = willow_panic_recover();
         willow_panic_leave_defer();
         info
+    }
+
+    #[test]
+    fn cold_location_preserves_inner_sites_nested_panics_and_gc_roots() {
+        let _heap = isolated_runtime();
+        // SAFETY: this isolated fixture has no active mutators or live heap state.
+        unsafe { willow_gc_init() };
+        let _context = ContextTestGuard::install(73);
+        let baseline = runtime_root_count();
+        for stress in ["", "alloc", "minor", "relocate", "all"] {
+            crate::gc::set_gc_stress_for_test(Some(stress));
+            raise("outer", "outer.wi", 7, 3);
+            raise("inner", "", 0, 0);
+            for (file, line, column) in [("inner.wi", 11, 9), ("caller.wi", 90, 4)] {
+                // SAFETY: the source bytes are immutable and live through the call.
+                unsafe {
+                    super::location::willow_panic_locate(
+                        file.as_ptr(),
+                        file.len() as i64,
+                        line,
+                        column,
+                    )
+                };
+            }
+            crate::gc::willow_gc_collect();
+            let inner = recover_one();
+            // SAFETY: recover retains this initialized PanicInfo until release below.
+            unsafe {
+                assert_eq!(panic_info_file(inner), "inner.wi");
+                assert_eq!(panic_info_line(inner), 11);
+                assert_eq!(panic_info_column(inner), 9);
+                assert_eq!(panic_info_message(inner), "inner");
+            }
+            willow_panic_release_recovered(inner);
+            let outer = recover_one();
+            // SAFETY: recover retains this initialized PanicInfo until release below.
+            unsafe {
+                assert_eq!(panic_info_file(outer), "outer.wi");
+                assert_eq!(panic_info_line(outer), 7);
+            }
+            willow_panic_release_recovered(outer);
+            assert_eq!(runtime_root_count(), baseline);
+        }
+        crate::gc::set_gc_stress_for_test(None);
     }
 
     #[test]

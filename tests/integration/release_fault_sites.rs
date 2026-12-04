@@ -1,12 +1,6 @@
-// Release synchronous code publishes no fault site.
-//
-// Release synchronous runtime faults are location-free, so
-// generated synchronous code must not call `willow_trace_site_set` before every
-// raising operation: the call cost a hot map loop ~2x and spilled loop-invariant
-// registers in array loops. Every task body, `main` and awaited functions
-// included, is such a synchronous body: a release runtime fault anywhere is
-// location-free and the task rows carry no site, while an explicit `panic`
-// keeps its location and `--debug-info` restores every location and frame.
+// Release calls publish no trace sites on the successful path. Runtime faults
+// receive source metadata on the cold panic edge before cleanup or propagation;
+// debug builds additionally preserve the full synchronous call chain.
 
 use super::support::*;
 use std::process::Command;
@@ -95,11 +89,17 @@ fn panic_header(source: &str, release: bool, message: &str) -> (String, String) 
     (header, out)
 }
 
-fn assert_location_free(source: &str, message: &str) -> String {
+fn assert_release_fault_located(source: &str, message: &str) -> String {
     let (header, out) = panic_header(source, true, message);
     assert!(
-        !header.contains(" at "),
-        "release synchronous fault inherited a location: {out}"
+        header.contains(" at "),
+        "release fault lost its location: {out}"
+    );
+    let (debug_header, _) = panic_header(source, false, message);
+    assert_eq!(
+        without_path(&header),
+        without_path(&debug_header),
+        "release leaf differs: {out}"
     );
     out
 }
@@ -213,8 +213,8 @@ fn main() { println(work(1)); }
 }
 
 #[test]
-fn rfs_07_release_sync_fault_is_location_free() {
-    assert_location_free(
+fn rfs_07_release_sync_fault_is_located() {
+    assert_release_fault_located(
         r#"
 import std::collections::Array;
 fn main() {
@@ -228,8 +228,8 @@ fn main() {
 }
 
 #[test]
-fn rfs_08_release_awaited_direct_fault_is_location_free() {
-    let out = assert_location_free(
+fn rfs_08_release_awaited_direct_fault_is_located() {
+    let out = assert_release_fault_located(
         r#"
 import std::collections::Array;
 fn work() -> i64 {
@@ -240,12 +240,13 @@ fn main() { println(work()); }
 "#,
         "index out of bounds",
     );
-    assert!(out.contains("0: async main [task 1]"), "{out}");
+    assert!(out.contains("0: async main at "), "{out}");
+    assert!(out.contains("[task 1]"), "{out}");
 }
 
 #[test]
 fn rfs_09_release_task_row_carries_no_stale_site() {
-    let out = assert_location_free(
+    let out = assert_release_fault_located(
         r#"
 fn boom(ch: Channel<i64>) -> i64 { return ch.recv(); }
 fn work() -> i64 {
@@ -257,13 +258,14 @@ fn main() { println(work()); }
 "#,
         "recv on closed empty channel",
     );
-    assert!(out.contains("0: async main [task 1]"), "{out}");
+    assert!(out.contains("0: async main at "), "{out}");
+    assert!(out.contains("[task 1]"), "{out}");
     assert!(!out.contains("async work"), "{out}");
 }
 
 #[test]
-fn rfs_10_release_async_function_value_call_fault_is_location_free() {
-    assert_location_free(
+fn rfs_10_release_async_function_value_call_fault_is_located() {
+    assert_release_fault_located(
         r#"
 import std::collections::Array;
 fn get(values: Array<i64>, i: i64) -> i64 { return values[i]; }
@@ -279,8 +281,8 @@ fn main() { println(work()); }
 }
 
 #[test]
-fn rfs_11_release_async_method_call_fault_is_location_free() {
-    assert_location_free(
+fn rfs_11_release_async_method_call_fault_is_located() {
+    assert_release_fault_located(
         r#"
 import std::collections::Array;
 class Box {
@@ -298,8 +300,8 @@ fn main() { println(work()); }
 }
 
 #[test]
-fn rfs_12_release_async_interface_call_fault_is_location_free() {
-    assert_location_free(
+fn rfs_12_release_async_interface_call_fault_is_located() {
+    assert_release_fault_located(
         r#"
 import std::collections::Array;
 interface Reader { fn read(self, i: i64) -> i64; }
@@ -318,8 +320,8 @@ fn main() { println(work()); }
 }
 
 #[test]
-fn rfs_13_release_sync_fault_after_an_await_is_location_free() {
-    assert_location_free(
+fn rfs_13_release_sync_fault_after_an_await_is_located() {
+    assert_release_fault_located(
         r#"
 import std::collections::Array;
 fn boom(values: Array<i64>) -> i64 { return values[3]; }
@@ -338,8 +340,8 @@ fn main() {
 }
 
 #[test]
-fn rfs_14_release_nested_sync_callees_stay_location_free() {
-    assert_location_free(
+fn rfs_14_release_nested_sync_callees_keep_the_leaf_location() {
+    assert_release_fault_located(
         r#"
 import std::collections::Array;
 fn inner(values: Array<i64>, i: i64) -> i64 { return values[i]; }
@@ -355,8 +357,8 @@ fn main() { println(work()); }
 }
 
 #[test]
-fn rfs_15_release_parallel_mapper_fault_is_location_free() {
-    assert_location_free(
+fn rfs_15_release_parallel_mapper_fault_is_located() {
+    assert_release_fault_located(
         r#"
 import std::collections::Array;
 import std::parallel;
@@ -375,8 +377,8 @@ fn main() {
 }
 
 #[test]
-fn rfs_16_release_fault_after_a_sync_call_is_location_free() {
-    let out = assert_location_free(
+fn rfs_16_release_fault_after_a_sync_call_is_located() {
+    let out = assert_release_fault_located(
         r#"
 import std::collections::Array;
 fn helper(values: Array<i64>) -> i64 { return values[0]; }
@@ -389,7 +391,7 @@ fn main() { println(work()); }
 "#,
         "index out of bounds",
     );
-    assert!(out.contains(MISSING_LOCATION), "{out}");
+    assert!(!out.contains(MISSING_LOCATION), "{out}");
 }
 
 #[test]
@@ -437,8 +439,8 @@ fn rfs_19_release_and_debug_sync_programs_agree() {
 }
 
 #[test]
-fn rfs_20_release_sync_main_after_spawned_tasks_is_location_free() {
-    assert_location_free(
+fn rfs_20_release_sync_main_after_spawned_tasks_is_located() {
+    assert_release_fault_located(
         r#"
 import std::collections::Array;
 fn work(i: i64) -> i64 {
@@ -579,24 +581,27 @@ fn rfs_23_debug_info_async_fault_inside_a_sync_helper_is_located() {
     );
     // `await step()` runs `step` inside main's task: no spawn site.
     assert!(out.contains("0: async main at "), "{out}");
+    assert!(out.contains("[task 1]"), "{out}");
     assert!(!out.contains(", spawned at "), "{out}");
     assert!(!out.contains(CALL_LABEL), "{out}");
 }
 
 #[test]
-fn rfs_24_release_sync_fault_points_at_debug_info() {
+fn rfs_24_release_sync_fault_keeps_location_without_debug_info() {
     let (header, out) = fault(NESTED_METHOD, &["--release"], "index out of bounds");
-    assert!(!header.contains(" at "), "{out}");
-    assert!(out.contains(MISSING_LOCATION), "{out}");
+    let (debug_header, _) = fault(NESTED_METHOD, DEBUG_INFO, "index out of bounds");
+    assert_eq!(without_path(&header), without_path(&debug_header), "{out}");
+    assert!(!out.contains(MISSING_LOCATION), "{out}");
     assert!(call_frames(&out).is_empty(), "{out}");
 }
 
 #[test]
-fn rfs_25_release_task_fault_below_calls_points_at_debug_info() {
+fn rfs_25_release_task_fault_below_calls_keeps_the_leaf() {
     let (header, out) = fault(ASYNC_INTO_SYNC, &["--release"], "index out of bounds");
-    assert!(!header.contains(" at "), "{out}");
-    assert!(out.contains(MISSING_LOCATION), "{out}");
-    assert!(out.contains("0: async main [task 1]"), "{out}");
+    assert!(header.contains(" at "), "{out}");
+    assert!(!out.contains(MISSING_LOCATION), "{out}");
+    assert!(out.contains("0: async main at "), "{out}");
+    assert!(out.contains("[task 1]"), "{out}");
     assert!(!out.contains(CALL_LABEL), "{out}");
 }
 
@@ -639,7 +644,7 @@ fn main() { println(work()); }
 }
 
 #[test]
-fn rfs_28_every_call_shape_is_location_free_in_release_and_located_with_debug_info() {
+fn rfs_28_every_call_shape_keeps_the_leaf_in_release_and_debug_info() {
     for (name, body) in [
         ("function", "return helper(values);"),
         (
@@ -662,8 +667,8 @@ fn rfs_28_every_call_shape_is_location_free_in_release_and_located_with_debug_in
             "import std::collections::Array;\ninterface Reader {{ fn read(self) -> i64; }}\nclass Box implements Reader {{ pub values: Array<i64>; pub fn read(self) -> i64 {{ return helper(self.values); }} }}\nfn helper(values: Array<i64>) -> i64 {{ return values[9]; }}\nfn work() -> i64 {{ let values: Array<i64> = [1]; {body} }}\nfn main() {{ println(work()); }}\n"
         );
         let (header, out) = fault(&source, &["--release"], "index out of bounds");
-        assert!(!header.contains(" at "), "{name}: {out}");
-        assert!(out.contains(MISSING_LOCATION), "{name}: {out}");
+        assert!(header.ends_with(":4:53"), "{name}: {out}");
+        assert!(!out.contains(MISSING_LOCATION), "{name}: {out}");
         assert!(!out.contains(CALL_LABEL), "{name}: {out}");
         let (header, out) = fault(&source, DEBUG_INFO, "index out of bounds");
         assert!(header.ends_with(":4:53"), "{name}: {out}");

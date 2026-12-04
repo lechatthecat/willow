@@ -6,7 +6,7 @@
 //! panic across the C ABI.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Instant;
 
@@ -208,6 +208,10 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 // Fixed thread shards keep always-on poll/park metrics off a shared hot line.
 const EVENT_SHARDS: usize = 64;
+const SINK_SCHED: u8 = 1;
+const SINK_TASK: u8 = 2;
+const SINK_HOOK: u8 = 4;
+const SINK_UNINITIALIZED: u8 = 8;
 const EVENT_KINDS: usize = RuntimeEventKind::BlockingQueueFull as usize;
 #[repr(align(128))]
 struct EventCounters([AtomicU64; EVENT_KINDS]);
@@ -216,7 +220,7 @@ struct EventCounters([AtomicU64; EVENT_KINDS]);
 /// reports its own counters and drives only its own registered sink.
 pub(crate) struct RuntimeEvents {
     counters: [EventCounters; EVENT_SHARDS],
-    hook_enabled: AtomicBool,
+    sinks: AtomicU8,
     hook_state: Mutex<HookState>,
 }
 
@@ -225,7 +229,7 @@ impl RuntimeEvents {
         Self {
             counters: [const { EventCounters([const { AtomicU64::new(0) }; EVENT_KINDS]) };
                 EVENT_SHARDS],
-            hook_enabled: AtomicBool::new(false),
+            sinks: AtomicU8::new(SINK_UNINITIALIZED),
             hook_state: Mutex::new(HookState { registration: None }),
         }
     }
@@ -241,9 +245,11 @@ impl RuntimeEvents {
     }
 
     fn hook_state(&self) -> std::sync::MutexGuard<'_, HookState> {
-        self.hook_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        #[cfg(test)]
+        let state = crate::test_sync::lock(&self.hook_state, "event_hook_registration");
+        #[cfg(not(test))]
+        let state = self.hook_state.lock();
+        state.unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -256,6 +262,7 @@ thread_local! {
 const BUILT_EVENTS: crate::observation::Counter =
     crate::observation::Counter(crate::observation::Event::BuiltEvents);
 
+#[inline(always)]
 pub(crate) fn record(kind: RuntimeEventKind, worker: Option<usize>, task_id: u64, value: i64) {
     let increment = if matches!(
         kind,
@@ -271,14 +278,47 @@ pub(crate) fn record(kind: RuntimeEventKind, worker: Option<usize>, task_id: u64
         .counter(kind)
         .fetch_add(increment, Ordering::Relaxed);
 
+    // Call sites use constant kinds, so this mask folds at compilation. Always-on
+    // counters retain their ABI semantics; optional output has one branch.
+    let mask = SINK_SCHED
+        | SINK_HOOK
+        | SINK_UNINITIALIZED
+        | if kind.is_task_event() { SINK_TASK } else { 0 };
+    if owner.events.sinks.load(Ordering::Acquire) & mask != 0 {
+        record_output(owner, kind, worker, task_id, value);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_output(
+    owner: &crate::runtime::Runtime,
+    kind: RuntimeEventKind,
+    worker: Option<usize>,
+    task_id: u64,
+    value: i64,
+) {
     let sched_trace = *owner.diagnostics.sched_trace;
-    let task_trace = *owner.diagnostics.task_trace && kind.is_task_event();
-    let registration = if owner.events.hook_enabled.load(Ordering::Acquire) {
-        let registration = owner.events.hook_state().registration.clone();
+    let task_trace_enabled = *owner.diagnostics.task_trace;
+    let trace_bits =
+        (u8::from(sched_trace) * SINK_SCHED) | (u8::from(task_trace_enabled) * SINK_TASK);
+    // Configuration is immutable, and the RMW preserves concurrent hook updates.
+    if owner.events.sinks.load(Ordering::Relaxed) & SINK_UNINITIALIZED != 0 {
+        owner.events.sinks.fetch_or(trace_bits, Ordering::Release);
+        owner
+            .events
+            .sinks
+            .fetch_and(!SINK_UNINITIALIZED, Ordering::Release);
+    }
+    let task_trace = task_trace_enabled && kind.is_task_event();
+    let registration = if owner.events.sinks.load(Ordering::Acquire) & SINK_HOOK != 0 {
+        let state = owner.events.hook_state();
+        let registration = state.registration.clone();
+        #[cfg(test)]
+        tests::before_hook_lease();
         if let Some(registration) = &registration {
-            // Increment while the registration is still protected by
-            // the hook state. A concurrent clear removes it under the same lock and
-            // then waits for this lease to reach zero.
+            // Acquire the lease before releasing the registration lock. Clearing
+            // the hook must not return while a recorder can still use its context.
             registration.active_callbacks.fetch_add(1, Ordering::AcqRel);
         }
         registration
@@ -359,8 +399,8 @@ pub unsafe extern "C" fn willow_runtime_set_event_hook_v1(
     context: *mut c_void,
 ) {
     let events = &crate::runtime::current().events;
-    events.hook_enabled.store(false, Ordering::Release);
     let mut state = events.hook_state();
+    events.sinks.fetch_and(!SINK_HOOK, Ordering::Release);
     let previous = state.registration.take();
     if let Some(previous) = previous {
         let mut wait = previous
@@ -384,7 +424,7 @@ pub unsafe extern "C" fn willow_runtime_set_event_hook_v1(
             wait_lock: Mutex::new(()),
             quiescent: Condvar::new(),
         }));
-        events.hook_enabled.store(true, Ordering::Release);
+        events.sinks.fetch_or(SINK_HOOK, Ordering::Release);
     }
 }
 
@@ -435,6 +475,7 @@ pub unsafe extern "C" fn willow_runtime_metrics_snapshot_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static HOOK_TASK: crate::runtime::PerRuntime<AtomicU64> =
@@ -467,6 +508,119 @@ mod tests {
         while !context.release.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
+    }
+
+    type LeaseGate = (std::sync::mpsc::Sender<()>, Arc<std::sync::Barrier>);
+    static LEASE_GATE: crate::runtime::PerRuntime<Mutex<Option<LeaseGate>>> =
+        crate::runtime::PerRuntime::new(|| Mutex::new(None));
+
+    pub(super) fn before_hook_lease() {
+        let gate = LEASE_GATE.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.wait();
+        }
+    }
+
+    #[test]
+    fn hook_clear_cannot_pass_a_recorder_between_lookup_and_lease() {
+        let _guard = crate::gc::isolated_runtime();
+        let _watchdog = crate::test_sync::Watchdog::new("event hook registration lease");
+        let calls = AtomicU64::new(0);
+        // SAFETY: context lives until both threads join and the hook is cleared.
+        unsafe {
+            willow_runtime_set_event_hook_v1(
+                Some(capture),
+                (&calls as *const AtomicU64).cast_mut().cast(),
+            )
+        };
+        let (entered, ready) = std::sync::mpsc::channel();
+        let release = Arc::new(std::sync::Barrier::new(2));
+        *LEASE_GATE.lock().unwrap() = Some((entered, release.clone()));
+        let cleared = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(crate::runtime::serving(|| {
+                record(RuntimeEventKind::TaskPoll, None, 9, 0)
+            }));
+            ready.recv().unwrap();
+            let before = crate::test_sync::count("event_hook_registration");
+            scope.spawn(crate::runtime::serving(|| {
+                // SAFETY: removing the hook waits for every use of its live context.
+                unsafe { willow_runtime_set_event_hook_v1(None, std::ptr::null_mut()) };
+                cleared.store(true, Ordering::Release);
+            }));
+            crate::test_sync::until("clear did not contend with the registration lease", || {
+                crate::test_sync::count("event_hook_registration") > before
+            });
+            assert!(!cleared.load(Ordering::Acquire));
+            release.wait();
+        });
+        assert!(cleared.load(Ordering::Acquire));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cached_sink_gate_preserves_trace_filtering_and_late_hooks() {
+        const CHILD: &str = "WILLOW_SINK_GATE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for (sched, task) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", "observability::tests::cached_sink_gate_preserves_trace_filtering_and_late_hooks", "--nocapture"])
+                    .env(CHILD, "1").env_remove("WILLOW_SCHED_TRACE").env_remove("WILLOW_TASK_TRACE");
+                if sched {
+                    command.env("WILLOW_SCHED_TRACE", "");
+                }
+                if task {
+                    command.env("WILLOW_TASK_TRACE", "");
+                }
+                let output = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{stderr}");
+                assert_eq!(
+                    stderr
+                        .lines()
+                        .filter(|line| line.starts_with("[sched]"))
+                        .count(),
+                    if sched { 4 } else { 0 }
+                );
+                assert_eq!(
+                    stderr
+                        .lines()
+                        .filter(|line| line.starts_with("[task]"))
+                        .count(),
+                    if task { 3 } else { 0 }
+                );
+                if sched {
+                    assert!(
+                        stderr.contains("event=timer_wake worker=4294967295 task=0 value=5"),
+                        "{stderr}"
+                    );
+                }
+            }
+            return;
+        }
+        let _guard = crate::gc::isolated_runtime();
+        record(RuntimeEventKind::TaskPoll, Some(3), 77, 0);
+        record(RuntimeEventKind::TimerWake, None, 0, 5);
+        let calls = AtomicU64::new(0);
+        // SAFETY: hook is removed while its stack context is still live.
+        unsafe {
+            willow_runtime_set_event_hook_v1(
+                Some(capture),
+                (&calls as *const AtomicU64).cast_mut().cast(),
+            )
+        };
+        record(RuntimeEventKind::TaskSpawn, Some(3), 77, 0);
+        // SAFETY: clearing waits for all uses of context before returning.
+        unsafe { willow_runtime_set_event_hook_v1(None, std::ptr::null_mut()) };
+        record(RuntimeEventKind::TaskComplete, Some(3), 77, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            crate::runtime::current()
+                .events
+                .counter_total(RuntimeEventKind::TimerWake),
+            5
+        );
     }
 
     #[test]

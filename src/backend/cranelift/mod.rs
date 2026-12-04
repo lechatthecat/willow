@@ -1625,6 +1625,8 @@ struct FunctionDiagnostics<'a> {
     /// Re-declaring the same data at each cold call would keep distinct address
     /// values live across hot loops and force their poll gates to spill.
     overflow_helper_literal: Option<cranelift_codegen::ir::GlobalValue>,
+    /// One source-file lookup/declaration per function, including a missing literal.
+    fault_file_literal: Option<Option<cranelift_codegen::ir::GlobalValue>>,
     /// A proven runtime-only body has published its marker at entry; no body
     /// operation can replace it, so subsequent runtime calls need no store.
     stack_helper_established: bool,
@@ -1871,6 +1873,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 diagnostic_function: String::new(),
                 diagnostic_async: false,
                 overflow_helper_literal: None,
+                fault_file_literal: None,
                 stack_helper_established: false,
             },
             suspension: SuspensionState::default(),

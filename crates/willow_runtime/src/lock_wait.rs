@@ -185,7 +185,8 @@ struct LockStateInner {
     /// Next token this lock will issue. Per-lock, so registration allocates it
     /// under a lock the caller already holds.
     next_token: RegistrationToken,
-    native_tables: [usize; 3],
+    native_tables: [crate::native_memory::TableFootprint; 3],
+    native_sum: crate::native_memory::FootprintSum<4>,
     /// FIFO admission order. `WaitQueue` gives O(1) membership and removal with
     /// tombstone compaction, so a cancellation does not scan the queue.
     ///
@@ -206,26 +207,12 @@ struct LockStateInner {
 
 impl crate::native_memory::Footprint for LockStateInner {
     fn native_bytes(&mut self) -> usize {
-        crate::native_memory::sum_bytes([
+        self.native_sum.bytes([
             self.waiters.native_bytes(),
-            crate::native_memory::retain_capacity(
-                &mut self.native_tables[0],
-                crate::native_memory::hash_bytes::<RuntimeTaskId, RegistrationToken>(
-                    self.tokens.capacity(),
-                ),
-            ),
-            crate::native_memory::retain_capacity(
-                &mut self.native_tables[1],
-                crate::native_memory::hash_bytes::<RuntimeTaskId, LockAccess>(
-                    self.waiter_modes.capacity(),
-                ),
-            ),
-            crate::native_memory::retain_capacity(
-                &mut self.native_tables[2],
-                crate::native_memory::hash_bytes::<RuntimeTaskId, RegistrationToken>(
-                    self.readers.capacity(),
-                ),
-            ),
+            self.native_tables[0].bytes::<RuntimeTaskId, RegistrationToken>(self.tokens.capacity()),
+            self.native_tables[1].bytes::<RuntimeTaskId, LockAccess>(self.waiter_modes.capacity()),
+            self.native_tables[2]
+                .bytes::<RuntimeTaskId, RegistrationToken>(self.readers.capacity()),
         ])
     }
 }
@@ -236,7 +223,8 @@ impl Default for LockStateInner {
             // `0` is never a live token, so a zeroed frame slot cannot pass an
             // identity check.
             next_token: 1,
-            native_tables: [0; 3],
+            native_tables: Default::default(),
+            native_sum: Default::default(),
             waiters: WaitQueue::default(),
             tokens: IdMap::default(),
             waiter_modes: IdMap::default(),

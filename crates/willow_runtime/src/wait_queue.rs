@@ -41,7 +41,7 @@ pub struct WaitQueue<T> {
     order: VecDeque<WaitEntry<T>>,
     members: IdMap<T, u64>,
     next_ticket: u64,
-    native_table_bytes: usize,
+    native_table_bytes: crate::native_memory::TableFootprint,
 }
 
 impl<T> Default for WaitQueue<T> {
@@ -50,19 +50,18 @@ impl<T> Default for WaitQueue<T> {
             order: VecDeque::new(),
             members: IdMap::default(),
             next_ticket: 0,
-            native_table_bytes: 0,
+            native_table_bytes: Default::default(),
         }
     }
 }
 
 impl<T> WaitQueue<T> {
+    #[inline]
     pub(crate) fn native_bytes(&mut self) -> usize {
         crate::native_memory::sum_bytes([
             self.order.capacity() * size_of::<WaitEntry<T>>(),
-            crate::native_memory::retain_capacity(
-                &mut self.native_table_bytes,
-                crate::native_memory::hash_bytes::<T, u64>(self.members.capacity()),
-            ),
+            self.native_table_bytes
+                .bytes::<T, u64>(self.members.capacity()),
         ])
     }
 }

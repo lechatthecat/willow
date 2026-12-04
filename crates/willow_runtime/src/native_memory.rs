@@ -48,8 +48,75 @@ impl ObserveReconciliation for ReconciliationHandle {
     }
 }
 
+/// Native storage must change only through mutable access: read-only guards
+/// deliberately skip reconciliation. Each implementation owns its capacities.
 pub(crate) trait Footprint {
     fn native_bytes(&mut self) -> usize;
+}
+
+/// Cache one fixed key/value layout of a hash table that never shrinks. Tombstones
+/// may lower usable capacity without releasing storage; only a new high water
+/// capacity can increase its charge. Empty tables need no arithmetic.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct TableFootprint {
+    capacity: usize,
+    bytes: usize,
+    #[cfg(test)]
+    recalculations: usize,
+}
+impl TableFootprint {
+    #[inline]
+    pub(crate) fn bytes<K, V>(&mut self, capacity: usize) -> usize {
+        if capacity > self.capacity {
+            #[cfg(test)]
+            {
+                self.recalculations += 1;
+            }
+            self.bytes = hash_bytes::<K, V>(capacity);
+            self.capacity = capacity;
+        }
+        self.bytes
+    }
+}
+
+/// Re-sum independent storage components only when one actually changes.
+#[derive(Debug, Clone)]
+pub(crate) struct FootprintSum<const N: usize> {
+    parts: [usize; N],
+    bytes: usize,
+    #[cfg(test)]
+    recalculations: usize,
+}
+impl<const N: usize> Default for FootprintSum<N> {
+    fn default() -> Self {
+        Self {
+            parts: [0; N],
+            bytes: 0,
+            #[cfg(test)]
+            recalculations: 0,
+        }
+    }
+}
+impl<const N: usize> FootprintSum<N> {
+    #[inline]
+    pub(crate) fn bytes(&mut self, parts: [usize; N]) -> usize {
+        // Bitwise comparison keeps this fixed-size check in the caller instead
+        // of entering libc memcmp on every channel unlock.
+        let changed = self
+            .parts
+            .iter()
+            .zip(parts)
+            .fold(0, |bits, (old, new)| bits | (old ^ new));
+        if changed != 0 {
+            #[cfg(test)]
+            {
+                self.recalculations += 1;
+            }
+            self.bytes = sum_bytes(parts);
+            self.parts = parts;
+        }
+        self.bytes
+    }
 }
 
 /// Sum the fixed number of components in an owner's estimate without wrapping.
@@ -151,19 +218,22 @@ impl<T: Footprint> Mutex<T> {
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
         self.0
             .lock()
-            .map(MutexGuard)
-            .map_err(|p| PoisonError::new(MutexGuard(p.into_inner())))
+            .map(|guard| MutexGuard(guard, false))
+            .map_err(|p| PoisonError::new(MutexGuard(p.into_inner(), false)))
     }
     pub(crate) fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
-        self.0.try_lock().map(MutexGuard).map_err(|e| match e {
-            TryLockError::WouldBlock => TryLockError::WouldBlock,
-            TryLockError::Poisoned(p) => {
-                TryLockError::Poisoned(PoisonError::new(MutexGuard(p.into_inner())))
-            }
-        })
+        self.0
+            .try_lock()
+            .map(|guard| MutexGuard(guard, false))
+            .map_err(|e| match e {
+                TryLockError::WouldBlock => TryLockError::WouldBlock,
+                TryLockError::Poisoned(p) => {
+                    TryLockError::Poisoned(PoisonError::new(MutexGuard(p.into_inner(), false)))
+                }
+            })
     }
 }
-pub(crate) struct MutexGuard<'a, T: Footprint>(std::sync::MutexGuard<'a, Owner<T>>);
+pub(crate) struct MutexGuard<'a, T: Footprint>(std::sync::MutexGuard<'a, Owner<T>>, bool);
 impl<T: Footprint> Deref for MutexGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -172,12 +242,15 @@ impl<T: Footprint> Deref for MutexGuard<'_, T> {
 }
 impl<T: Footprint> DerefMut for MutexGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
+        self.1 = true;
         &mut self.0.value
     }
 }
 impl<T: Footprint> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
-        self.0.reconcile();
+        if self.1 {
+            self.0.reconcile();
+        }
     }
 }
 
@@ -243,6 +316,52 @@ mod tests {
             self.visits.fetch_add(1, Ordering::Relaxed);
             self.values.capacity() * size_of::<u64>()
         }
+    }
+
+    #[test]
+    fn stable_capacity_skips_arithmetic_across_increasing_reads_and_tombstones() {
+        for reads in [1, 32, 1024, 32768] {
+            let mut table = TableFootprint::default();
+            let mut sum = FootprintSum::<2>::default();
+            assert_eq!(table.bytes::<u64, u64>(0), 0);
+            assert_eq!(table.recalculations, 0);
+            for capacity in [3, 7, 14, 28, 56, 112] {
+                let expected = hash_bytes::<u64, u64>(capacity);
+                for _ in 0..reads {
+                    assert_eq!(table.bytes::<u64, u64>(capacity), expected);
+                    assert_eq!(table.bytes::<u64, u64>(capacity / 2), expected);
+                    assert_eq!(sum.bytes([expected, 16]), expected + 16);
+                }
+            }
+            assert_eq!(table.recalculations, 6);
+            assert_eq!(sum.recalculations, 6);
+            // A real buffer shrink must reduce the total even though table
+            // tombstones retain their reservation.
+            assert_eq!(sum.bytes([table.bytes, 0]), table.bytes);
+            assert_eq!(sum.recalculations, 7);
+            println!("reads_per_capacity={reads} table_recalculations=6 sum_recalculations=7");
+        }
+    }
+
+    #[test]
+    fn read_only_locks_skip_reconciliation_and_mutable_try_locks_charge_growth() {
+        let _guard = crate::gc::isolated_runtime();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let buffer = Mutex::new(Buffer {
+            values: vec![1],
+            visits: visits.clone(),
+        });
+        for count in [1, 32, 1024] {
+            for _ in 0..count {
+                assert_eq!(buffer.lock().unwrap().values[0], 1);
+                assert_eq!(buffer.try_lock().unwrap().values[0], 1);
+            }
+            assert_eq!(visits.load(Ordering::Relaxed), 1);
+        }
+        let before = crate::gc_telemetry::external_bytes();
+        buffer.try_lock().unwrap().values.reserve(1024);
+        assert_eq!(visits.load(Ordering::Relaxed), 2);
+        assert!(crate::gc_telemetry::external_bytes() > before);
     }
 
     #[test]

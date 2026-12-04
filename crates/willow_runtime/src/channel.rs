@@ -56,7 +56,8 @@ struct WillowChannelState {
     // in movable task frames. Reservations cannot outnumber queued values.
     recv_claims: IdMap<u64, u64>,
     send_handoffs: IdMap<u64, u64>,
-    native_tables: [usize; 2],
+    native_tables: [crate::native_memory::TableFootprint; 2],
+    native_sum: crate::native_memory::FootprintSum<5>,
     deferred_wakes: [bool; 2],
     /// Mirror of `Inbox::open`, written only with both locks held.
     inbox_open: bool,
@@ -80,25 +81,21 @@ struct Inbox {
 }
 
 impl crate::native_memory::Footprint for Inbox {
+    #[inline]
     fn native_bytes(&mut self) -> usize {
         self.values.capacity() * size_of::<WillowChannelValue>()
     }
 }
 
 impl crate::native_memory::Footprint for WillowChannelState {
+    #[inline]
     fn native_bytes(&mut self) -> usize {
-        crate::native_memory::sum_bytes([
+        self.native_sum.bytes([
             self.values.capacity() * size_of::<WillowChannelValue>(),
             self.waiters.native_bytes(),
             self.send_waiters.native_bytes(),
-            crate::native_memory::retain_capacity(
-                &mut self.native_tables[0],
-                crate::native_memory::hash_bytes::<u64, u64>(self.recv_claims.capacity()),
-            ),
-            crate::native_memory::retain_capacity(
-                &mut self.native_tables[1],
-                crate::native_memory::hash_bytes::<u64, u64>(self.send_handoffs.capacity()),
-            ),
+            self.native_tables[0].bytes::<u64, u64>(self.recv_claims.capacity()),
+            self.native_tables[1].bytes::<u64, u64>(self.send_handoffs.capacity()),
         ])
     }
 }

@@ -21,7 +21,7 @@ pub(super) struct WaiterQueue {
     head: Option<u64>,
     tail: Option<u64>,
     next_ticket: u64,
-    native_table_bytes: usize,
+    native_table_bytes: crate::native_memory::TableFootprint,
     pub(super) link_visits: crate::observation::Value<std::cell::Cell<usize>>,
 }
 
@@ -35,11 +35,10 @@ impl WaiterQueue {
         ticket
     }
 
+    #[inline]
     pub(super) fn native_bytes(&mut self) -> usize {
-        crate::native_memory::retain_capacity(
-            &mut self.native_table_bytes,
-            crate::native_memory::hash_bytes::<u64, Entry>(self.entries.capacity()),
-        )
+        self.native_table_bytes
+            .bytes::<u64, Entry>(self.entries.capacity())
     }
 
     pub(super) fn register_ticket_fresh(&mut self, task: u64) -> (u64, bool) {

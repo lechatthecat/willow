@@ -443,6 +443,7 @@ runtime_abi_schema! {
     NONE; willow_main_fail => ([Ptr] -> None);
     NONE; willow_panic_at => ([Ptr, Ptr, I32, I32] -> None);
     PANIC_ALLOC; willow_panic_raise => ([Ptr, Ptr, I64, I64] -> None);
+    ALLOC; willow_panic_locate => ([Ptr, I64, I64, I64] -> None);
     NONE; willow_unwind_reason => ([] -> Some(I32));
     NONE; willow_panic_active => ([] -> Some(I32));
     NONE; willow_panic_depth => ([] -> Some(I32));

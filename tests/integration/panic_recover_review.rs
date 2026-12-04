@@ -753,3 +753,40 @@ fn main() {
     assert!(ok, "{out}");
     assert_eq!(out, "5\n1\n13\n");
 }
+
+/// Release task bodies preserve explicit panic and runtime fault coordinates
+/// after channel suspension, without publishing a trace site on every statement.
+#[test]
+fn release_async_failures_keep_source_coordinates_after_suspension() {
+    for operation in [
+        "panic(\"async-failure\");",
+        "let missing: Option<i64> = None; missing.unwrap();",
+        "let values = [1]; println(values[9]);",
+    ] {
+        let source = format!(
+            r#"fn worker(gate: Channel<i64>) {{
+    gate.recv();
+    yield();
+    defer match recover() {{
+        Some(info) => {{
+            println("file=" + (info.file != "").to_string());
+            println("line=" + info.line.to_string());
+            println("column=" + (info.column > 0).to_string());
+        }},
+        None => println("missing failure")
+    }}
+    {operation}
+}}
+fn main() {{
+    let gate = Channel<i64>::with_capacity(1);
+    let task = spawn worker(gate);
+    gate.send(1);
+    task.join();
+}}
+"#
+        );
+        let (out, ok) = compile_and_run_release(&source);
+        assert!(ok, "{operation}: {out}");
+        assert_eq!(out, "file=true\nline=12\ncolumn=true\n", "{operation}");
+    }
+}

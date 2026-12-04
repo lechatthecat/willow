@@ -1370,8 +1370,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
     /// Publish the executing function and location before a call that can raise.
     /// Debug builds and `--debug-info` retain synchronous and async locations.
-    /// Ordinary release builds publish only the separate overflow name:
-    /// ordinary faults remain location-free, without a trace-site call.
+    /// Ordinary release builds publish only the separate overflow name;
+    /// the cold panic edge supplies a missing fault location after failure.
     pub(super) fn emit_fault_site(&mut self) {
         self.emit_fault_site_for(false);
     }
@@ -1458,6 +1458,31 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
         self.builder.switch_to_block(panicked);
         self.builder.seal_block(panicked);
+        // All normal calls keep the existing depth check. Only the failure
+        // edge materializes source metadata, and an inner callee's location
+        // takes precedence over this propagation site.
+        if !self.diagnostics.call_trace
+            && let Some(span) = self.diagnostics.fault_site_span
+        {
+            let file = self.diagnostics.source_file;
+            let literal = *self.diagnostics.fault_file_literal.get_or_insert_with(|| {
+                self.string_literals.get(file).map(|literal| {
+                    self.module
+                        .declare_data_in_func(literal.bytes, self.builder.func)
+                })
+            });
+            if let Some(literal) = literal {
+                let ptr_ty = reference_type(self.module.target_config());
+                let file_ptr = self.builder.ins().symbol_value(ptr_ty, literal);
+                let file_len = self.builder.ins().iconst(types::I64, file.len() as i64);
+                let line = self.builder.ins().iconst(types::I64, span.line as i64);
+                let column = self.builder.ins().iconst(types::I64, span.col as i64);
+                self.emit_void_runtime_call(
+                    rt::willow_panic_locate,
+                    &[file_ptr, file_len, line, column],
+                );
+            }
+        }
         if self.suspension.coop_frame.is_some() {
             self.emit_sync_panic_unwind();
         } else if self.locals.is_async {
