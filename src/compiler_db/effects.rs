@@ -1269,7 +1269,7 @@ fn intrinsic_may_io(target: &FunctionId) -> bool {
     // Scalar output has a known, non-panicking runtime mask, but still
     // performs IO. Use its resolved identity so user shadows stay ordinary
     // graph nodes and aliases share this classification.
-    (target.is_method_of("$output") && matches!(target.name().as_ref(), "print" | "println"))
+    target.output().is_some()
         || crate::semantic::intrinsics::builtin_target_effects(target).is_none()
 }
 

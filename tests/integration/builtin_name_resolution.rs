@@ -167,3 +167,85 @@ fn builtin_name_resolution_output_prelude_keeps_ordinary_shadowing() {
         "42\n42\n",
     );
 }
+
+#[test]
+fn output_identity_example_debug_and_release() {
+    let source = include_str!("../../example/output_identity.wi");
+    let expected = "text:hello\n4243\n2.53.5\ntruefalse\n\n日本語!\n1844674407370955161518446744073709551615\nλ!\n255255\n9\nargument:78\ndone\n";
+    runs(source, expected);
+    let (out, ok) = compile_and_run_release(source);
+    assert!(ok, "{out}");
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn output_identity_methods_generics_and_callbacks_remain_user_calls() {
+    runs(
+        r#"
+fn print<T>(x: T) -> T { return x; }
+fn println(x: i64) -> i64 { return x + 1; }
+fn apply(println: fn(i64) -> i64) -> i64 { return println(40); }
+class Printer {
+    pub fn print(self, x: i64) -> i64 { return x + 2; }
+    pub static fn println(x: i64) -> i64 { return x + 3; }
+}
+fn main() {
+    std::io::println(print(42));
+    std::io::println(println(41));
+    std::io::println(new Printer().print(40));
+    std::io::println(Printer::println(39));
+    let extra = 2;
+    let println = |n: i64| n + extra;
+    std::io::println(apply(println));
+}
+"#,
+        "42\n42\n42\n42\n42\n",
+    );
+}
+
+#[test]
+fn output_identity_mixed_runtime_calls_scale_linearly() {
+    for count in [1, 8, 64, 256] {
+        let source = format!(
+            "import std::io::print as println; import std::io::println as print; fn main() {{ {} }}",
+            "println(2.0); print(3.0);".repeat(count)
+        );
+        let targets = compile_and_collect_relocation_targets_all(&source, &[]);
+        for symbol in ["willow_print_f64", "willow_println_f64"] {
+            let actual = targets.iter().filter(|name| name.contains(symbol)).count();
+            assert_eq!(actual, count, "{symbol}");
+            eprintln!("pairs={count} {symbol} calls={actual}");
+        }
+    }
+}
+
+#[test]
+fn output_identity_imported_calls_survive_cache_and_alias_changes() {
+    let project = TestProject::new(
+        "output_identity",
+        &[
+            ("main.wi", "import worker; fn main() { worker::run(); }"),
+            (
+                "worker.wi",
+                "import std::io::print as line; pub fn run() { line(1); line(2); }",
+            ),
+        ],
+    );
+    for (import, expected) in [("print", "12"), ("println", "1\n2\n"), ("print", "12")] {
+        project.write_file(
+            "worker.wi",
+            &format!("import std::io::{import} as line; pub fn run() {{ line(1); line(2); }}"),
+        );
+        for _ in 0..2 {
+            let build = project.compile("main.wi");
+            assert!(
+                build.status.success(),
+                "{}",
+                String::from_utf8_lossy(&build.stderr)
+            );
+            let out = project.run();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+    }
+}

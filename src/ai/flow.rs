@@ -141,11 +141,7 @@ impl Body {
         let operation = match e {
             // `print`/`println` parse as calls; their resolved builtin target
             // (never a user shadow) is the same IO operation as `Expr::Print`.
-            Expr::Call(_)
-                if target.is_some_and(|t| {
-                    t.is_method_of("$output") && matches!(t.name().as_ref(), "print" | "println")
-                }) =>
-            {
+            Expr::Call(_) if target.is_some_and(|t| t.output().is_some()) => {
                 Some("io:print".into())
             }
             Expr::Call(c) => Some(Operation::Call(c.callee.clone())),

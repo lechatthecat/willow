@@ -1,7 +1,7 @@
 //! Expression lowering and pattern binding.
 use super::*;
 use crate::semantic::ids::is_self_type_name;
-use crate::semantic::intrinsics::FreeBuiltin;
+use crate::semantic::intrinsics::{FreeBuiltin, OutputBuiltin};
 
 #[willow_continuations::function(
     lower_array_literal_expr,
@@ -53,13 +53,13 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
         return Err(missing_fact(expr.span(), "static target"));
     }
     if matches!(expr, Expr::Call(_) | Expr::StaticCall(_))
-        && let Some(target) = ctx
+        && let Some(output) = ctx
             .tables
             .analysis_calls
             .and_then(|calls| calls.get(&expr.id()))
             .copied()
             .flatten()
-        && target.is_method_of("$output")
+            .and_then(|target| target.output())
     {
         let args = match expr {
             Expr::Call(c) => &c.args,
@@ -69,7 +69,7 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
         let spawned = expr.spawn_keyword().is_some();
         let call = lower_print_expr(
             &args[0].expr,
-            target.name().as_ref() == "println",
+            output.newline(),
             expr.span(),
             if spawned {
                 Some(Type::Void)
@@ -107,15 +107,13 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
             _ => None,
         };
         if let Some((name, args)) = site
-            && matches!(
-                name.as_str(),
-                "print" | "println" | "std::io::print" | "std::io::println"
-            )
+            && let Some(output) =
+                OutputBuiltin::from_name(name.strip_prefix("std::io::").unwrap_or(&name))
             && args.len() == 1
         {
             return lower_print_expr(
                 &args[0].expr,
-                name.ends_with("println"),
+                output.newline(),
                 expr.span(),
                 checked_type,
                 ctx,

@@ -813,7 +813,7 @@ impl TypeChecker {
             .copied()
             .flatten()
             .filter(|id| {
-                id.is_method_of("$output")
+                id.output().is_some()
                     || matches!(expr, Expr::New(_))
                     || self
                         .symbols
@@ -838,10 +838,9 @@ impl TypeChecker {
                 return;
             }
             // Internally generated output nodes use the same trusted runtime edge.
-            Expr::Print(_, newline, _, _) => vec![FunctionId::method(
-                TypeId::local("$output"),
-                if *newline { "println" } else { "print" },
-            )],
+            Expr::Print(_, newline, _, _) => {
+                vec![OutputBuiltin::from_newline(*newline).function_id()]
+            }
             // A variant constructor (`Err(e)` inferred without context) is a
             // value, like the contextual form that never records a call.
             Expr::Call(call) if self.enum_variant_resolutions.contains_key(&call.id) => return,
@@ -1145,8 +1144,8 @@ impl TypeChecker {
     }
 
     fn check_expr_inner(&mut self, expr: &Expr) -> Type {
-        if let Some(newline) = self.output_function(expr) {
-            return self.check_output_call(expr, newline);
+        if let Some(output) = self.output_function(expr) {
+            return self.check_output_call(expr, output);
         }
         if let Expr::Var(name, span, _) = expr
             && self.symbols.lookup_var(name).is_none()

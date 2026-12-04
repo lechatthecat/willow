@@ -11,8 +11,10 @@
 //! argument-dependent contracts.
 
 mod free_functions;
+mod output;
 use crate::id_collections::IdMap;
 pub use free_functions::FreeBuiltin;
+pub(crate) use output::OutputBuiltin;
 
 use crate::parser::ast::Type;
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
@@ -737,7 +739,7 @@ pub(crate) const ADDRESSABLE_BUILTINS: [&str; 2] = ["pow", "powf"];
 /// A user declaration of the same name is a graph node and is looked up
 /// before this is consulted.
 pub(crate) fn builtin_target_effects(target: &FunctionId) -> Option<RuntimeEffects> {
-    if target.is_method_of("$output") && matches!(target.name().as_ref(), "print" | "println") {
+    if target.output().is_some() {
         // All scalar output overloads participate in the same source operation.
         // Union the ABI rows so future overload-specific effects remain sound.
         return Some(

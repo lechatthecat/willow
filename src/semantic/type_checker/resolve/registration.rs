@@ -780,9 +780,11 @@ impl TypeChecker {
                     let local = import.alias.as_deref().unwrap_or(item);
                     self.imported_names
                         .insert(local.to_string(), Some(import.span));
-                    if *module == "io" && matches!(*item, "print" | "println") {
+                    if *module == "io"
+                        && let Some(output) = OutputBuiltin::from_name(item)
+                    {
                         self.imported_output_functions
-                            .insert(local.to_string(), *item == "println");
+                            .insert(local.to_string(), output);
                     }
                     if *module == "fs" {
                         let operation = match *item {

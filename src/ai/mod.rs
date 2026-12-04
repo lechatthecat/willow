@@ -598,9 +598,7 @@ fn is_output_call(calls: &IdMap<ExprId, Option<FunctionId>>, id: ExprId) -> bool
     calls
         .get(&id)
         .and_then(Option::as_ref)
-        .is_some_and(|target| {
-            target.is_method_of("$output") && matches!(target.name().as_ref(), "print" | "println")
-        })
+        .is_some_and(|target| target.output().is_some())
 }
 
 struct CaptureExpressionContext<'a> {

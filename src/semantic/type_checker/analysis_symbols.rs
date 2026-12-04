@@ -480,14 +480,14 @@ impl TypeChecker {
         if !self.capture_call_sites {
             return;
         }
-        if let Some(newline) = self.output_function(expr) {
+        if let Some(output) = self.output_function(expr) {
             let (local, written, args) = match expr {
                 Expr::Call(c) => (c.callee.as_str(), c.callee.as_str(), c.args.as_slice()),
                 Expr::StaticCall(c) => (c.class.as_str(), c.method.as_str(), c.args.as_slice()),
                 _ => unreachable!(),
             };
             self.record_import_use(local, expr.span());
-            let name = if newline { "println" } else { "print" };
+            let name = output.name();
             self.analysis_symbols.reference(
                 expr.span(),
                 written,

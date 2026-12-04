@@ -1,0 +1,28 @@
+// Output aliases retain the operation they import, including reversed spellings.
+import std::io::print as println;
+import std::io::println as print;
+import std::io as out;
+
+fn value() -> i64 {
+    out::print("argument:");
+    return 7;
+}
+
+fn main() {
+    println("text:"); print("hello");
+    println(42); print(43);
+    println(2.5); print(3.5);
+    println(true); print(false);
+    println(""); print("");
+    out::print("日本語"); std::io::println("!");
+    let large: u64 = 18446744073709551615;
+    println(large); print(large);
+    println('λ'); print('!');
+    let byte: u8 = 255;
+    println(byte); print(byte);
+    let line: fn(i64) -> void = |n: i64| print(n);
+    line(9);
+    (spawn println(value())).join();
+    (spawn print(8)).join();
+    defer out::println("done");
+}

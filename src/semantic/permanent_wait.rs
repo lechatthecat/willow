@@ -172,12 +172,11 @@ fn summarize(
                 match e {
                     Expr::Var(name, ..) => out = *names.get(name.as_str())?,
                     Expr::Call(_) | Expr::StaticCall(_)
-                        if resolved_calls.get(&e.id()).copied().flatten().is_some_and(
-                            |target| {
-                                target.is_method_of("$output")
-                                    && matches!(target.name().as_ref(), "print" | "println")
-                            },
-                        ) =>
+                        if resolved_calls
+                            .get(&e.id())
+                            .copied()
+                            .flatten()
+                            .is_some_and(|target| target.output().is_some()) =>
                     {
                         // The postorder walk already summarized the argument,
                         // including any receive/call. Output itself neither

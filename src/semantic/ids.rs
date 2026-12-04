@@ -261,6 +261,7 @@ struct SymbolTable {
     // canonical symbol once, including when a persisted graph is restored.
     adt_targets: IdMap<FunctionId, crate::semantic::intrinsics::AdtMethod>,
     builtin_targets: IdMap<FunctionId, crate::semantic::intrinsics::FreeBuiltin>,
+    output_targets: IdMap<FunctionId, crate::semantic::intrinsics::OutputBuiltin>,
     function_ids: HashMap<FunctionName, FunctionId>,
     names: NameMetadata,
 }
@@ -574,6 +575,13 @@ impl SymbolTable {
         {
             self.builtin_targets.insert(id, builtin);
         }
+        if owner == Some("$output")
+            && module.is_none()
+            && namespace.is_none()
+            && let Some(output) = crate::semantic::intrinsics::OutputBuiltin::from_name(name)
+        {
+            self.output_targets.insert(id, output);
+        }
         self.functions.push(key.clone());
         self.function_ids.insert(key, id);
         id
@@ -785,6 +793,11 @@ impl FunctionId {
     pub(crate) fn builtin(self) -> Option<crate::semantic::intrinsics::FreeBuiltin> {
         self.0
             .with_table(|table| table.builtin_targets.get(&self).copied())
+    }
+    /// Output semantics cached at interning, including persisted graph restoration.
+    pub(crate) fn output(self) -> Option<crate::semantic::intrinsics::OutputBuiltin> {
+        self.0
+            .with_table(|table| table.output_targets.get(&self).copied())
     }
     pub(crate) fn adt_method(self) -> Option<crate::semantic::intrinsics::AdtMethod> {
         self.0

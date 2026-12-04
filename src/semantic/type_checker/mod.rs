@@ -20,7 +20,9 @@ use crate::qualified_name::QualifiedName;
 use crate::semantic::async_borrows::ReferenceArgMode;
 pub(crate) mod analysis;
 pub(crate) mod body;
-use crate::semantic::intrinsics::{AdtMethod, Intrinsic, MethodLookup, MethodName, ResolvedMethod};
+use crate::semantic::intrinsics::{
+    AdtMethod, Intrinsic, MethodLookup, MethodName, OutputBuiltin, ResolvedMethod,
+};
 mod builtin_methods;
 mod check;
 mod check_calls;
@@ -145,7 +147,7 @@ pub struct ResolutionContext {
     /// Directly imported synchronous std::fs functions, keyed by their local
     /// alias. These block a native worker and therefore participate in E2604.
     imported_blocking_std_functions: ObservedMap<String, &'static str>,
-    imported_output_functions: ObservedMap<String, bool>,
+    imported_output_functions: ObservedMap<String, OutputBuiltin>,
     /// Enforce the Send/Sync async checks (E2402-E2405). Compiler entry points
     /// always enable these; direct checker tests can isolate individual rules.
     enforce_send_sync: bool,

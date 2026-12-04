@@ -1,0 +1,179 @@
+//! Console output identity, resolved at source-name and persisted-symbol boundaries.
+use crate::semantic::ids::{FunctionId, TypeId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum OutputBuiltin {
+    Print,
+    Println,
+}
+
+impl OutputBuiltin {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "print" => Some(Self::Print),
+            "println" => Some(Self::Println),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Print => "print",
+            Self::Println => "println",
+        }
+    }
+
+    pub(crate) fn newline(self) -> bool {
+        match self {
+            Self::Print => false,
+            Self::Println => true,
+        }
+    }
+
+    pub(crate) fn from_newline(newline: bool) -> Self {
+        if newline { Self::Println } else { Self::Print }
+    }
+
+    pub(crate) fn function_id(self) -> FunctionId {
+        FunctionId::method(TypeId::local("$output"), self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::lower::{SemanticFacts, lower_program, lower_program_with};
+    use crate::ir::typed_ast::{HirExprKind, HirProgram};
+    use crate::lexer::Lexer;
+    use crate::parser::{Parser, ast::Program};
+    use crate::semantic::TypeChecker;
+    use crate::semantic::ids::SymbolInterner;
+
+    fn parse(source: &str) -> Program {
+        let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        program
+    }
+
+    fn flags(hir: &HirProgram) -> Vec<bool> {
+        hir.functions
+            .iter()
+            .flat_map(|f| &f.body)
+            .flat_map(|s| s.child_exprs())
+            .flat_map(|e| e.walk_postorder(true))
+            .filter_map(|e| match e.kind {
+                HirExprKind::Print { newline, .. } => Some(newline),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn output_identity_roundtrip_and_user_names() {
+        for output in [OutputBuiltin::Print, OutputBuiltin::Println] {
+            assert_eq!(OutputBuiltin::from_name(output.name()), Some(output));
+            assert_eq!(OutputBuiltin::from_newline(output.newline()), output);
+            let encoded = {
+                let symbols = SymbolInterner::new();
+                let _guard = symbols.enter();
+                let id = output.function_id();
+                assert_eq!(id.output(), Some(output));
+                assert_eq!(FunctionId::free(output.name()).output(), None);
+                assert_eq!(
+                    FunctionId::method(TypeId::local("Printer"), output.name()).output(),
+                    None
+                );
+                assert_eq!(id.in_namespace("user").output(), None);
+                serde_json::to_string(&id).unwrap()
+            };
+            let symbols = SymbolInterner::new();
+            let _guard = symbols.enter();
+            let restored: FunctionId = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(restored.output(), Some(output));
+            assert_eq!(restored, output.function_id());
+        }
+        assert_eq!(OutputBuiltin::from_name("sprintln"), None);
+        assert_eq!(
+            FunctionId::method(TypeId::local("$output"), "other").output(),
+            None
+        );
+    }
+
+    #[test]
+    fn output_identity_checked_aliases_and_scalars() {
+        for (imports, print, println) in [
+            ("", "print", "println"),
+            ("", "std::io::print", "std::io::println"),
+            ("import std::io;", "io::print", "io::println"),
+            ("import std::io as out;", "out::print", "out::println"),
+            (
+                "import std::io::print as write; import std::io::println as line;",
+                "write",
+                "line",
+            ),
+            // The local spelling deliberately promises the opposite newline behavior.
+            (
+                "import std::io::print as println; import std::io::println as print;",
+                "println",
+                "print",
+            ),
+        ] {
+            for argument in ["42", "2.5", "true", "\"hello\"", "\"\"", "\"日本語\""] {
+                let source = format!(
+                    "{imports} fn main() {{ {print}({argument}); {println}({argument}); }}"
+                );
+                let program = parse(&source);
+                let mut checker = TypeChecker::new();
+                checker.check_program(&program);
+                assert!(checker.errors.is_empty(), "{source}: {:?}", checker.errors);
+                let (hir, errors) =
+                    lower_program_with(&program, &SemanticFacts::from_checker(&checker));
+                assert!(errors.is_empty(), "{source}: {errors:?}");
+                assert_eq!(flags(&hir), [false, true], "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn output_identity_standalone_and_shadowing() {
+        for source in [
+            "fn main() { print(1); println(2); }",
+            "fn main() { std::io::print(1); std::io::println(2); }",
+        ] {
+            let (hir, errors) = lower_program(&parse(source));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(flags(&hir), [false, true]);
+        }
+        for source in [
+            "fn print(n: i64) -> i64 { return n; } fn println(n: i64) -> i64 { return n; } fn main() { print(1); println(2); }",
+            "fn main() { let print = |n: i64| n; let println = |n: i64| n; print(1); println(2); }",
+        ] {
+            let (hir, errors) = lower_program(&parse(source));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(flags(&hir).is_empty());
+        }
+    }
+
+    #[test]
+    fn output_identity_diagnostics_preserved() {
+        for (source, message) in [
+            ("fn main() { println(); }", "takes 1 argument"),
+            ("fn main() { print(1, 2); }", "takes 1 argument"),
+            ("fn main() { print<i64>(1); }", "remove the type arguments"),
+            ("fn main() { let n = 1; println(&n); }", "remove `&`"),
+            (
+                "fn main() { let p = println; }",
+                "concrete callback signature",
+            ),
+        ] {
+            let program = parse(source);
+            let mut checker = TypeChecker::new();
+            checker.check_program(&program);
+            assert!(
+                format!("{:?}", checker.errors).contains(message),
+                "{source}: {:?}",
+                checker.errors
+            );
+        }
+    }
+}

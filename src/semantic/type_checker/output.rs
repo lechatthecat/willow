@@ -3,7 +3,7 @@ use super::*;
 
 #[willow_continuations::checker]
 impl TypeChecker {
-    pub(super) fn output_function(&self, expr: &Expr) -> Option<bool> {
+    pub(super) fn output_function(&self, expr: &Expr) -> Option<OutputBuiltin> {
         match expr {
             Expr::Call(call) => {
                 if self.symbols.lookup_var(&call.callee).is_some()
@@ -15,11 +15,7 @@ impl TypeChecker {
                 self.imported_output_functions
                     .get(&call.callee)
                     .copied()
-                    .or(match call.callee.as_str() {
-                        "print" => Some(false),
-                        "println" => Some(true),
-                        _ => None,
-                    })
+                    .or_else(|| OutputBuiltin::from_name(&call.callee))
             }
             Expr::StaticCall(call)
                 if call.class == "std::io"
@@ -28,24 +24,20 @@ impl TypeChecker {
                         .get(&call.class)
                         .is_some_and(|m| m.module == "io") =>
             {
-                match call.method.as_str() {
-                    "print" => Some(false),
-                    "println" => Some(true),
-                    _ => None,
-                }
+                OutputBuiltin::from_name(&call.method)
             }
             _ => None,
         }
     }
 
-    pub(super) fn check_output_call(&mut self, expr: &Expr, newline: bool) -> Type {
+    pub(super) fn check_output_call(&mut self, expr: &Expr, output: OutputBuiltin) -> Type {
         self.note_spawned_call(expr.id(), expr.spawn_keyword());
         let (args, types) = match expr {
             Expr::Call(call) => (&call.args, &call.type_args),
             Expr::StaticCall(call) => (&call.args, &call.type_args),
             _ => unreachable!(),
         };
-        let name = if newline { "println" } else { "print" };
+        let name = output.name();
         self.check_call_argument_count(name, 1, args.len(), expr.span());
         if !types.is_empty() {
             self.generic_error(
@@ -64,17 +56,15 @@ impl TypeChecker {
                     .with_label(Label::primary(arg.span, "remove `&`")),
                 );
             }
-            self.check_print_expr(&arg.expr, &newline);
+            self.check_print_expr(&arg.expr, &output.newline());
             if expr.spawn_keyword().is_some()
                 && let Some(ty) = self.expr_types.get(&arg.expr.id()).cloned()
             {
                 self.check_spawn_operand(&ty, &arg.expr, false);
             }
         }
-        self.analysis_calls.insert(
-            expr.id(),
-            Some(FunctionId::method(TypeId::local("$output"), name)),
-        );
+        self.analysis_calls
+            .insert(expr.id(), Some(output.function_id()));
         Type::Void
     }
 }
