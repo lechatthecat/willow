@@ -2,6 +2,7 @@ use super::*;
 use object::{Object, ObjectSymbol};
 
 mod comdat;
+mod download;
 pub(super) use comdat::Definition;
 #[cfg(test)]
 pub(super) use comdat::take_symbol_visits;
@@ -10,27 +11,7 @@ pub(super) use comdat::take_symbol_visits;
 /// interpretation is performed. A completed verified file alone enters cache.
 pub(super) fn fetch(root: &Path, url: &str, expected: &str, offline: bool) -> Result<PathBuf> {
     fetch_with(root, url, expected, offline, |output| {
-        let result = std::process::Command::new("curl")
-            .args([
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "120",
-                "--",
-                url,
-            ])
-            .stdout(output)
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .context("native_fetch_failed: curl is required for HTTPS artifacts")?;
-        ensure!(result.status.success(), "native_fetch_failed: {url}");
-        Ok(())
+        download::transfer(&download::config().new_agent(), url, output)
     })
 }
 pub(super) fn fetch_with(
