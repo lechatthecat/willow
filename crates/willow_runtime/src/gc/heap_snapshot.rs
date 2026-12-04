@@ -3,6 +3,7 @@
 
 use super::*;
 
+#[cfg(test)]
 pub(crate) fn telemetry_wait_is_mutator() -> bool {
     current_thread_is_registered()
 }

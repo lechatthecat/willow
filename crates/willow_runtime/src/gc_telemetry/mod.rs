@@ -28,7 +28,9 @@ pub mod pause;
 pub mod stops;
 pub mod sweep;
 pub mod workers;
-pub use milestones::{GcStage, GcTicket, WaitError, wait_gc_for_test};
+#[cfg(test)]
+pub use milestones::wait_gc_for_test;
+pub use milestones::{GcStage, GcTicket, WaitError};
 
 /// Last minor admission, separately heap-locked; does not change V1–V4 ABI.
 #[derive(Clone, Copy, Debug, Default)]

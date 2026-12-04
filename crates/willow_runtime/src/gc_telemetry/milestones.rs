@@ -1,8 +1,11 @@
 //! Bounded, owner-lifetime cycle identities. No heap traversal or I/O here.
 use super::timestamp_ns;
 use crate::gc::GcCondvar;
-use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 64;
@@ -47,40 +50,24 @@ struct State {
     active: Vec<u64>,
     finished: Option<u64>,
     records: VecDeque<CycleMilestones>,
+    #[cfg(test)]
     requests: HashMap<std::thread::ThreadId, Option<GcTicket>>,
 }
 pub(crate) struct Milestones {
     state: LazyLock<(Mutex<State>, GcCondvar)>,
-    waits: RuntimeWaitObservation,
-}
-trait WaitObservation {
-    fn waiting(&self) {}
-}
-struct NoWaitObservation;
-impl NoWaitObservation {
-    const fn new(_: usize) -> Self {
-        Self
-    }
-}
-impl WaitObservation for NoWaitObservation {}
-#[cfg(not(test))]
-type RuntimeWaitObservation = NoWaitObservation;
-#[cfg(test)]
-type RuntimeWaitObservation = std::sync::atomic::AtomicUsize;
-#[cfg(test)]
-impl WaitObservation for RuntimeWaitObservation {
-    fn waiting(&self) {
-        self.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
+    #[cfg(test)]
+    waits: std::sync::atomic::AtomicUsize,
 }
 
 impl Milestones {
     pub(crate) const fn new() -> Self {
         Self {
             state: LazyLock::new(|| (Mutex::new(State::default()), GcCondvar::new())),
-            waits: RuntimeWaitObservation::new(0),
+            #[cfg(test)]
+            waits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
+    #[cfg(test)]
     fn request_with(&self, collect: impl FnOnce()) -> Option<GcTicket> {
         let thread = std::thread::current().id();
         let previous = self
@@ -216,6 +203,7 @@ impl Milestones {
             Self::set_stage(record, GcStage::Quiescent);
             // Ordinary cycles have no explicit request scopes. Avoid resolving
             // an OS-thread handle on their publication path.
+            #[cfg(test)]
             if !state.requests.is_empty()
                 && let Some(request) = state.requests.get_mut(&std::thread::current().id())
             {
@@ -274,6 +262,7 @@ impl Milestones {
 
     /// Opt-in observer API. Call only from an unregistered test/control thread.
     /// Tickets older than the bounded 64-cycle history report Expired, not success.
+    #[cfg(test)]
     pub(crate) fn wait_gc_for_test(
         &self,
         ticket: GcTicket,
@@ -300,7 +289,8 @@ impl Milestones {
             if remaining.is_zero() {
                 return Err(WaitError::Timeout);
             }
-            self.waits.waiting();
+            self.waits
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
             state = self
                 .state
                 .1
@@ -311,11 +301,13 @@ impl Milestones {
     }
 }
 
+#[cfg(test)]
 struct RequestScope<'a> {
     owner: &'a Milestones,
     thread: std::thread::ThreadId,
     previous: Option<Option<GcTicket>>,
 }
+#[cfg(test)]
 impl Drop for RequestScope<'_> {
     fn drop(&mut self) {
         let mut state = self.owner.state.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -330,6 +322,7 @@ fn default_owner() -> &'static Milestones {
     &super::telemetry().milestones
 }
 /// Synchronously request a major collection; only observer waits have timeouts.
+#[cfg(test)]
 pub fn request_gc_for_test() -> Option<GcTicket> {
     default_owner().request_with(|| {
         crate::gc::willow_gc_collect();
@@ -352,6 +345,7 @@ pub fn snapshot() -> CycleMilestones {
 pub(crate) fn record(epoch: u64) -> Option<CycleMilestones> {
     default_owner().record(epoch)
 }
+#[cfg(test)]
 pub fn wait_gc_for_test(
     ticket: GcTicket,
     stage: GcStage,
@@ -434,7 +428,6 @@ mod tests {
         });
         assert_eq!(outer, Some(GcTicket(130)));
         assert!(first.state.0.lock().unwrap().requests.is_empty());
-        NoWaitObservation::new(0).waiting();
     }
 
     use crate::gc::*;
