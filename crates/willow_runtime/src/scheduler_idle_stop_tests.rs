@@ -962,3 +962,131 @@ fn idle_30_a_poll_that_requeues_and_ends_mid_snapshot_is_never_missed() {
         assert!(global_run_queues().contains(id));
     }
 }
+
+/// Hold one poll beyond terminal publication, including the paused shape of a
+/// nested drive. Release it only once every shutdown waiter has registered.
+fn target_shutdown_with_live_poll(workers: usize, paused: bool) {
+    let _guard = fresh_scheduler();
+    let _watchdog = crate::test_sync::Watchdog::new("target shutdown completion signal");
+    let owner = crate::runtime::current();
+    let state = Arc::new(ParallelRunState::default());
+    let (started, ready) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let state = &state;
+        scope.spawn(crate::runtime::serving(move || {
+            let _mutator = crate::gc::MutatorRegistration::new();
+            state.begin_poll();
+            if paused {
+                state.pause_active_poll();
+            }
+            started.send(()).unwrap();
+            crate::test_sync::until("shutdown workers never parked", || {
+                owner.parking.registered_for_test(false) == workers
+            });
+            assert!(!state.stop.load(Ordering::Acquire));
+            assert_eq!(state.active_polls(), usize::from(!paused));
+            assert_eq!(state.paused_polls(), usize::from(paused));
+            // Both collectors must progress while shutdown waiters publish
+            // their idle roots. Holding claim_gate across the wait deadlocks.
+            crate::gc::minor_collect_internal();
+            crate::gc::willow_gc_collect();
+            assert!(!state.stop.load(Ordering::Acquire));
+            if paused {
+                state.resume_paused_poll();
+            }
+            state.end_poll();
+            // Exactly the production post-poll signal: only worker 0 wakes.
+            // It must publish stop and broadcast to the remaining workers.
+            owner.parking.notify_worker(0);
+        }));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        for worker in 1..workers {
+            scope.spawn(crate::runtime::serving(move || {
+                with_parallel_context(worker, Arc::clone(state), || {
+                    assert_eq!(
+                        scheduler_run_loop_in(
+                            owner,
+                            Some(u64::MAX),
+                            worker,
+                            Some(state),
+                            true,
+                            None
+                        ),
+                        0
+                    );
+                });
+            }));
+        }
+        with_parallel_context(0, Arc::clone(state), || {
+            assert_eq!(
+                scheduler_run_loop_in(owner, Some(u64::MAX), 0, Some(state), true, None),
+                0
+            );
+        });
+    });
+    assert!(state.stop.load(Ordering::Acquire));
+    assert!(!state.has_live_poll());
+    assert_eq!(owner.parking.registered_for_test(false), 0);
+}
+
+#[test]
+fn target_shutdown_parks_until_poll_completion_and_allows_gc() {
+    for workers in [1, 2, 8, 32] {
+        target_shutdown_with_live_poll(workers, false);
+    }
+}
+
+#[test]
+fn target_shutdown_keeps_nested_polls_live_until_completion() {
+    for workers in [1, 2, 8] {
+        target_shutdown_with_live_poll(workers, true);
+    }
+}
+
+#[test]
+fn target_shutdown_retains_completion_before_waiting() {
+    let _guard = fresh_scheduler();
+    let state = Arc::new(ParallelRunState::default());
+    let owner = crate::runtime::current();
+    state.begin_poll();
+    state.end_poll();
+    owner.parking.notify_worker(0);
+    let parks = owner.parking.park_calls_for_test();
+    with_parallel_context(0, Arc::clone(&state), || {
+        assert_eq!(
+            scheduler_run_loop_in(owner, Some(u64::MAX), 0, Some(&state), true, None),
+            0
+        );
+    });
+    assert!(state.stop.load(Ordering::Acquire));
+    assert_eq!(owner.parking.park_calls_for_test(), parks);
+}
+
+#[test]
+fn target_shutdown_wait_respects_driver_deadline() {
+    let _guard = fresh_scheduler();
+    let _watchdog = crate::test_sync::Watchdog::new("target shutdown deadline");
+    let owner = crate::runtime::current();
+    for worker in [0, 1] {
+        let state = Arc::new(ParallelRunState::default());
+        state.begin_poll();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        with_parallel_context(worker, Arc::clone(&state), || {
+            assert_eq!(
+                scheduler_run_loop_in(
+                    owner,
+                    Some(u64::MAX),
+                    worker,
+                    Some(&state),
+                    true,
+                    Some(deadline),
+                ),
+                0
+            );
+        });
+        assert!(Instant::now() >= deadline, "returned before its deadline");
+        assert!(!state.stop.load(Ordering::Acquire));
+        assert_eq!(owner.parking.registered_for_test(false), 0);
+        state.end_poll();
+    }
+}

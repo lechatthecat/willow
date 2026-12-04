@@ -1585,11 +1585,22 @@ pub(super) fn scheduler_run_loop_in(
         // completed task may have been pruned (state None); treat that as done
         // too — the awaiter reads the result from the frame, not the task.
         if target_watch.is_done() {
-            // The task state becomes Completed before its worker runs the
-            // post-poll GC boundaries. Do not tear down the scoped pool while
-            // that worker may still be collecting: the collector would wait
-            // for worker 0 at a safepoint while worker 0 waits to join it.
+            // Terminal publication precedes post-poll GC and can happen while
+            // another poll is paused in a nested drive. Keep the pool running
+            // until those polls finish; publishing stop early would also stop
+            // their nested drives before their own targets are ready.
             if stop_pool_on_exit && let Some(state) = shared {
+                if worker != 0 {
+                    // Poll completion targets worker 0. Other workers wait for
+                    // its final stop broadcast, without competing to scan the
+                    // accounting shards. Retain the caller's deadline.
+                    parking::wait_for_owner_event(
+                        owner,
+                        wake_generation,
+                        deadline.map(duration_until),
+                    );
+                    continue;
+                }
                 // Publish the stop with every claim excluded. Either an
                 // in-flight claim is visible to the decision (and it retries),
                 // or it observes the stop after us; there is no gap in which
@@ -1603,11 +1614,16 @@ pub(super) fn scheduler_run_loop_in(
                     continue;
                 }
                 if !stopped {
-                    // Never enter the GC while holding `claim_gate`: a
-                    // collector can be waiting for a worker that needs this
-                    // gate before it reaches its own safepoint.
-                    crate::gc::relocatable_safepoint_in(owner);
-                    std::thread::sleep(Duration::from_millis(1));
+                    // The post-poll boundary signals worker 0 after releasing
+                    // its poll count. The generation precedes the predicate,
+                    // so completion before registration cannot be lost. Park
+                    // outside claim_gate and publish idle GC roots for the
+                    // whole wait, allowing a peer's post-poll collection.
+                    parking::wait_for_owner_event(
+                        owner,
+                        wake_generation,
+                        deadline.map(duration_until),
+                    );
                     continue;
                 }
             }

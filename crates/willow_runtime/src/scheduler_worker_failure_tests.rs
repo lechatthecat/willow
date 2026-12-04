@@ -114,6 +114,7 @@ fn private_worker_pools_execute_owned_schedulers_and_join_captured_owners() {
 
 #[test]
 fn persistent_worker_teardown_cooperates_with_collection() {
+    let _watchdog = crate::test_sync::Watchdog::new("worker teardown collection");
     const CHILD: &str = "WILLOW_WORKER_JOIN_COLLECTION_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let _guard = crate::gc::isolated_runtime();
@@ -146,7 +147,7 @@ fn persistent_worker_teardown_cooperates_with_collection() {
         drop(joining_mutator);
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "scheduler::worker_failure_tests::persistent_worker_teardown_cooperates_with_collection",
@@ -154,23 +155,14 @@ fn persistent_worker_teardown_cooperates_with_collection() {
         .env(CHILD, "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
-            panic!("worker teardown failed to cooperate with GC: {output:?}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
 fn collector_panic_on_worker_terminates_process() {
+    let _watchdog = crate::test_sync::Watchdog::new("collector panic worker exit");
     const CHILD: &str = "WILLOW_TEST_COLLECTOR_WORKER_PANIC";
     if std::env::var_os(CHILD).is_some() {
         // The expected abort must not wait on a core-dump pipe handler: under
@@ -205,7 +197,7 @@ fn collector_panic_on_worker_terminates_process() {
         panic!("collector panic unexpectedly completed the drive");
     }
 
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "scheduler::worker_failure_tests::collector_panic_on_worker_terminates_process",
@@ -215,24 +207,8 @@ fn collector_panic_on_worker_terminates_process() {
         .env("RUST_BACKTRACE", "0")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    let deadline = Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
-            panic!(
-                "collector panic hung the worker drive: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("willow-worker-0"), "{stderr}");
