@@ -97,10 +97,14 @@ fn batch_matches_sequential_for_all_states_duplicates_and_missing_ids() {
     let mut expected_enqueued = Vec::new();
     let mut expected_terminal = Vec::new();
     for &id in &ids {
-        match wake_task_outcome_in(&sequential, &single_queue, id) {
-            WakeOutcome::Enqueue => expected_enqueued.push(id),
-            WakeOutcome::Terminal => expected_terminal.push(id),
-            _ => {}
+        // Cancellation still receives its wake, but its reservation must be
+        // reoffered unless the task is running cancellation cleanup.
+        let eligible = sequential.with(id, channel_owner_eligible).unwrap_or(false);
+        if !eligible {
+            expected_terminal.push(id);
+        }
+        if wake_task_outcome_in(&sequential, &single_queue, id) == WakeOutcome::Enqueue {
+            expected_enqueued.push(id);
         }
     }
     let mut scratch = WakeBatchScratch::default();

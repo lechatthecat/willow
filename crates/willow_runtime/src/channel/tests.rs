@@ -33,6 +33,86 @@ fn expected_test_ownership(task: u64, raw: *mut c_void) -> Vec<ChannelOwnershipT
     .collect()
 }
 
+#[test]
+fn ownership_cycle_keeps_one_identity_until_consumed_and_rejects_old_cleanup() {
+    let _runtime = crate::gc::isolated_runtime();
+    for receive in [true, false] {
+        for rounds in [1, 32, 1024] {
+            crate::scheduler::reset_global_scheduler_for_test();
+            let task = crate::scheduler::with_global_for_test(|s| s.spawn_parked_placeholder());
+            let raw = willow_channel_new_bounded(0, 1);
+            let other = willow_channel_new(0);
+            // SAFETY: Both constructors returned live wrappers in the isolated runtime.
+            let channel = unsafe { channel_from_raw(raw) }.unwrap();
+            // SAFETY: The second wrapper is also live in this isolated runtime.
+            let other_channel = unsafe { channel_from_raw(other) }.unwrap();
+            {
+                let mut state = other_channel.state.lock().unwrap();
+                assert!(register_wait(
+                    other,
+                    &mut state.waiters,
+                    task,
+                    ChannelRole::RecvWait
+                ));
+            }
+            let retained = expected_test_ownership(task, other)[0];
+            let role = if receive {
+                ChannelRole::RecvWait
+            } else {
+                ChannelRole::SendWait
+            };
+            let mut stale = None;
+            for _ in 0..rounds {
+                let mut state = channel.state.lock().unwrap();
+                let queue = if receive {
+                    &mut state.waiters
+                } else {
+                    &mut state.send_waiters
+                };
+                assert!(register_wait(raw, queue, task, role));
+                let owner = core_token(channel, role, queue.ticket(task).unwrap());
+                if receive {
+                    state.values.push_back(WillowChannelValue { i64_value: 7 });
+                }
+                let (candidates, count, _, exhausted) =
+                    reserve_first_waiter(channel, &mut state, receive);
+                assert_eq!(count, 1);
+                assert!(exhausted);
+                assert_eq!(
+                    candidates[0],
+                    (task, owner),
+                    "reservation reuses the wait identity"
+                );
+                if let Some(old) = stale {
+                    assert_ne!(owner, old);
+                    remove_exact(&mut state, task, old);
+                }
+                let reservations = if receive {
+                    &state.recv_claims
+                } else {
+                    &state.send_handoffs
+                };
+                assert_eq!(reservations.get(&task), Some(&owner.generation));
+                crate::scheduler::with_global_for_test(|s| {
+                    s.with_task(task, |task| {
+                        assert_eq!(task.wait_channels().len(), 2);
+                        assert!(task.wait_channels().contains(&owner));
+                        assert!(task.wait_channels().contains(&retained));
+                    });
+                });
+                remove_exact(&mut state, task, owner);
+                state.values.clear();
+                stale = Some(owner);
+            }
+            assert_eq!(crate::scheduler::take_channel_waits(task), vec![retained]);
+            purge_task_from_tokens(task, [retained]);
+            assert!(expected_test_ownership(task, other).is_empty());
+            println!("receive={receive} rounds={rounds} reservations={rounds} identity_changes=0");
+        }
+    }
+    crate::scheduler::reset_global_scheduler_for_test();
+}
+
 fn register_existing_test_ownership(task: u64, raw: *mut c_void) {
     for owner in expected_test_ownership(task, raw) {
         assert!(crate::scheduler::install_channel_ownership(task, owner));
@@ -700,7 +780,7 @@ fn normal_waiter_removal_clears_task_reverse_references() {
     unsafe { willow_channel_send_i64(send_channel, 1) };
     let ownership = crate::scheduler::take_channel_waits(send_task);
     assert_eq!(ownership, expected_test_ownership(send_task, send_channel));
-    assert_eq!(ownership[0].role, ChannelRole::RecvClaim);
+    assert_eq!(ownership[0].role, ChannelRole::RecvWait);
 
     let close_channel = willow_channel_new(0);
     // SAFETY: The channel constructor places WillowAbiChannel in word-aligned GC storage.
@@ -1892,7 +1972,7 @@ fn same_channel_select_keeps_only_winning_direction() {
             let owners = expected_test_ownership(task, raw);
             if direction == 0 {
                 assert_eq!(owners.len(), 1);
-                assert_eq!(owners[0].role, ChannelRole::RecvClaim);
+                assert_eq!(owners[0].role, ChannelRole::RecvWait);
                 // SAFETY: The handle is null or the live channel retained for this operation.
                 assert_eq!(unsafe { willow_channel_recv_i64(raw) }, 4);
             } else {
@@ -1929,11 +2009,11 @@ fn simultaneous_claims_release_only_losing_channel() {
         assert_eq!(unsafe { willow_channel_recv_ready(b) }, 1);
         assert_eq!(
             expected_test_ownership(owner, a)[0].role,
-            ChannelRole::RecvClaim
+            ChannelRole::RecvWait
         );
         assert_eq!(
             expected_test_ownership(owner, b)[0].role,
-            ChannelRole::RecvClaim
+            ChannelRole::RecvWait
         );
         // SAFETY: The handle is null or the live channel retained for this operation.
         unsafe {
@@ -1949,68 +2029,80 @@ fn simultaneous_claims_release_only_losing_channel() {
 #[test]
 fn cancellation_tokens_follow_native_core_when_gc_wrappers_move() {
     let _guard = crate::gc::isolated_runtime();
-    for count in [1, 32, 256] {
-        // SAFETY: The test controls its isolated runtime at this reset boundary; no other
-        // mutator or subsequent access relies on the discarded heap.
-        unsafe { crate::gc::reset_internal_for_test() };
-        crate::scheduler::reset_global_scheduler_for_test();
-        let mut cases = Vec::new();
-        for _ in 0..count {
-            let task = crate::scheduler::with_global_for_test(|s| s.spawn_parked_placeholder());
-            let original = willow_channel_new(0);
-            let destination = willow_channel_new(0);
-            for raw in [original, destination] {
-                // SAFETY: The channel constructor places WillowAbiChannel in word-aligned GC
-                // storage.
-                let channel = unsafe { channel_from_raw(raw) }.unwrap();
-                let mut state = channel.state.lock().unwrap();
-                state.waiters.register(task);
-                state.send_waiters.register(task);
-                state.recv_claims.insert(task, 1);
-                state.send_handoffs.insert(task, 1);
-                drop(state);
-                register_existing_test_ownership(task, raw);
+    for (recv_reserved, send_reserved) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        for count in [1, 32, 256] {
+            // SAFETY: The test controls its isolated runtime at this reset boundary; no other
+            // mutator or subsequent access relies on the discarded heap.
+            unsafe { crate::gc::reset_internal_for_test() };
+            crate::scheduler::reset_global_scheduler_for_test();
+            let mut cases = Vec::new();
+            for _ in 0..count {
+                let task = crate::scheduler::with_global_for_test(|s| s.spawn_parked_placeholder());
+                let original = willow_channel_new(0);
+                let destination = willow_channel_new(0);
+                for raw in [original, destination] {
+                    // SAFETY: The channel constructor places WillowAbiChannel in word-aligned GC
+                    // storage.
+                    let channel = unsafe { channel_from_raw(raw) }.unwrap();
+                    let mut state = channel.state.lock().unwrap();
+                    if recv_reserved {
+                        let ticket = state.waiters.fresh_ticket();
+                        state.recv_claims.insert(task, ticket);
+                    } else {
+                        state.waiters.register(task);
+                    }
+                    if send_reserved {
+                        let ticket = state.send_waiters.fresh_ticket();
+                        state.send_handoffs.insert(task, ticket);
+                    } else {
+                        state.send_waiters.register(task);
+                    }
+                    drop(state);
+                    register_existing_test_ownership(task, raw);
+                }
+                let owners = expected_test_ownership(task, original);
+                let decoys = expected_test_ownership(task, destination);
+                assert_eq!(owners.len(), 2);
+                assert_ne!(owners[0].channel, original as usize);
+                // Model relocation of the GC wrapper without implementing or
+                // enabling an evacuation protocol. Swap preserves both owners
+                // and exactly-once native destruction at the existing GC slots.
+                // SAFETY: The channel constructor places WillowAbiChannel in word-aligned GC storage.
+                unsafe {
+                    std::ptr::swap(
+                        original.cast::<WillowAbiChannel>(),
+                        destination.cast::<WillowAbiChannel>(),
+                    )
+                };
+                assert_eq!(expected_test_ownership(task, destination), owners);
+                assert_eq!(expected_test_ownership(task, original), decoys);
+                cases.push((task, original, destination, owners, decoys));
             }
-            let owners = expected_test_ownership(task, original);
-            let decoys = expected_test_ownership(task, destination);
-            assert_eq!(owners.len(), 4);
-            assert_ne!(owners[0].channel, original as usize);
-            // Model relocation of the GC wrapper without implementing or
-            // enabling an evacuation protocol. Swap preserves both owners
-            // and exactly-once native destruction at the existing GC slots.
-            // SAFETY: The channel constructor places WillowAbiChannel in word-aligned GC storage.
-            unsafe {
-                std::ptr::swap(
-                    original.cast::<WillowAbiChannel>(),
-                    destination.cast::<WillowAbiChannel>(),
-                )
-            };
-            assert_eq!(expected_test_ownership(task, destination), owners);
-            assert_eq!(expected_test_ownership(task, original), decoys);
-            cases.push((task, original, destination, owners, decoys));
+            for (task, original, destination, owners, decoys) in cases {
+                purge_task_from_tokens(task, owners);
+                assert!(expected_test_ownership(task, destination).is_empty());
+                assert_eq!(expected_test_ownership(task, original), decoys);
+                let mut remaining = crate::scheduler::take_channel_waits(task);
+                // Reverse ownership is unordered; channel waiter queues own FIFO.
+                remaining.sort_unstable();
+                let mut expected = decoys;
+                expected.sort_unstable();
+                assert_eq!(remaining, expected);
+                purge_task_from_tokens(task, remaining);
+                assert!(expected_test_ownership(task, original).is_empty());
+            }
+            let before = CHANNEL_DROP_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            crate::gc::willow_gc_collect();
+            let dropped = CHANNEL_DROP_COUNT.load(std::sync::atomic::Ordering::SeqCst) - before;
+            assert_eq!(dropped, count * 2);
+            println!(
+                "moved_wrappers={} roles_cleaned={} native_drops={dropped}",
+                count * 2,
+                count * 4
+            );
         }
-        for (task, original, destination, owners, decoys) in cases {
-            purge_task_from_tokens(task, owners);
-            assert!(expected_test_ownership(task, destination).is_empty());
-            assert_eq!(expected_test_ownership(task, original), decoys);
-            let mut remaining = crate::scheduler::take_channel_waits(task);
-            // Reverse ownership is unordered; channel waiter queues own FIFO.
-            remaining.sort_unstable();
-            let mut expected = decoys;
-            expected.sort_unstable();
-            assert_eq!(remaining, expected);
-            purge_task_from_tokens(task, remaining);
-            assert!(expected_test_ownership(task, original).is_empty());
-        }
-        let before = CHANNEL_DROP_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-        crate::gc::willow_gc_collect();
-        let dropped = CHANNEL_DROP_COUNT.load(std::sync::atomic::Ordering::SeqCst) - before;
-        assert_eq!(dropped, count * 2);
-        println!(
-            "moved_wrappers={} roles_cleaned={} native_drops={dropped}",
-            count * 2,
-            count * 8
-        );
     }
     crate::scheduler::reset_global_scheduler_for_test();
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
@@ -2147,7 +2239,7 @@ fn closed_send_commit_after_ready_wait_or_handoff() {
                         assert_eq!(willow_channel_recv_i64(raw), 11);
                         assert_eq!(
                             expected_test_ownership(task, raw)[0].role,
-                            ChannelRole::SendHandoff
+                            ChannelRole::SendWait
                         );
                     }
                 }

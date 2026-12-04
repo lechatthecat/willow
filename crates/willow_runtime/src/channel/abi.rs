@@ -181,24 +181,23 @@ pub unsafe extern "C" fn willow_channel_recv_ready(raw: *mut c_void) -> i32 {
         if current == 0 {
             return 1;
         }
-        let generation = next_generation(&mut state);
-        let claim = token(raw, ChannelRole::RecvClaim, generation);
-        let installed = if let Some(wait) = state.waiters.ticket(current) {
-            let installed = crate::scheduler::transition_channel_ownership(
-                current,
-                token(raw, ChannelRole::RecvWait, wait),
-                claim,
-            );
+        let (generation, installed) = if let Some(wait) = state.waiters.ticket(current) {
             state.waiters.remove_ticket(current, wait);
+            let installed = !crate::scheduler::current_task_cancel_pending(current);
             if !installed {
                 crate::scheduler::clear_channel_ownership(
                     current,
                     token(raw, ChannelRole::RecvWait, wait),
                 );
             }
-            installed
+            (wait, installed)
         } else {
-            crate::scheduler::install_channel_ownership(current, claim)
+            let generation = state.waiters.fresh_ticket();
+            let claim = token(raw, ChannelRole::RecvClaim, generation);
+            (
+                generation,
+                crate::scheduler::install_channel_ownership(current, claim),
+            )
         };
         if installed {
             state.recv_claims.insert(current, generation);

@@ -56,7 +56,6 @@ struct WillowChannelState {
     // in movable task frames. Reservations cannot outnumber queued values.
     recv_claims: IdMap<u64, u64>,
     send_handoffs: IdMap<u64, u64>,
-    next_generation: u64,
     native_tables: [usize; 2],
     deferred_wakes: [bool; 2],
     /// Mirror of `Inbox::open`, written only with both locks held.
@@ -445,17 +444,16 @@ fn token(raw: *mut c_void, role: ChannelRole, generation: u64) -> ChannelOwnersh
 fn core_token(channel: &ChannelCore, role: ChannelRole, generation: u64) -> ChannelOwnershipToken {
     ChannelOwnershipToken {
         channel: channel as *const ChannelCore as usize,
-        role,
+        // The reverse link owns an entire wait/reservation cycle. Moving a
+        // ticket from the FIFO to the reservation table under the channel
+        // mutex does not change its cancellation identity or take a task lock.
+        role: match role {
+            ChannelRole::RecvClaim => ChannelRole::RecvWait,
+            ChannelRole::SendHandoff => ChannelRole::SendWait,
+            role => role,
+        },
         generation,
     }
-}
-
-fn next_generation(state: &mut WillowChannelState) -> u64 {
-    state.next_generation = state
-        .next_generation
-        .checked_add(1)
-        .expect("channel generation exhausted");
-    state.next_generation
 }
 
 fn register_wait(raw: *mut c_void, queue: &mut WaiterQueue, task: u64, role: ChannelRole) -> bool {
@@ -673,10 +671,18 @@ pub(crate) fn purge_task_from_tokens(
 fn remove_exact(state: &mut WillowChannelState, task: u64, owner: ChannelOwnershipToken) {
     match owner.role {
         ChannelRole::RecvWait => {
-            state.waiters.remove_ticket(task, owner.generation);
+            if state.recv_claims.get(&task) == Some(&owner.generation) {
+                state.recv_claims.remove(&task);
+            } else {
+                state.waiters.remove_ticket(task, owner.generation);
+            }
         }
         ChannelRole::SendWait => {
-            state.send_waiters.remove_ticket(task, owner.generation);
+            if state.send_handoffs.get(&task) == Some(&owner.generation) {
+                state.send_handoffs.remove(&task);
+            } else {
+                state.send_waiters.remove_ticket(task, owner.generation);
+            }
         }
         ChannelRole::RecvClaim | ChannelRole::SendHandoff => {
             let map = if owner.role == ChannelRole::RecvClaim {
@@ -836,14 +842,14 @@ fn reserve_waiter_batch<const N: usize>(
     reserve_waiter_batch_locked(channel, &mut state, receive, candidates)
 }
 
-fn reserve_waiter_batch_locked<const N: usize>(
+fn reserve_waiter_batch_locked(
     channel: &ChannelCore,
     state: &mut WillowChannelState,
     receive: bool,
-    candidates: &mut [WakeCandidate; N],
+    candidates: &mut [WakeCandidate],
 ) -> (usize, bool, bool) {
     let mut count = 0;
-    for _ in 0..N {
+    for _ in 0..candidates.len() {
         if if receive {
             state.values.len() <= state.recv_claims.len()
         } else {
@@ -860,28 +866,21 @@ fn reserve_waiter_batch_locked<const N: usize>(
             return (count, state.closed, true);
         };
         crate::observation::record(crate::observation::Event::ChannelWaiterVisits, 1);
-        let generation = next_generation(state);
-        let (wait_role, owned_role) = if receive {
-            (ChannelRole::RecvWait, ChannelRole::RecvClaim)
+        let role = if receive {
+            ChannelRole::RecvWait
         } else {
-            (ChannelRole::SendWait, ChannelRole::SendHandoff)
+            ChannelRole::SendWait
         };
-        let old = core_token(channel, wait_role, wait);
-        let owner = core_token(channel, owned_role, generation);
+        let owner = core_token(channel, role, wait);
         let map = if receive {
             &mut state.recv_claims
         } else {
             &mut state.send_handoffs
         };
         debug_assert!(!map.contains_key(&task));
-        map.insert(task, generation);
-        if crate::scheduler::transition_channel_ownership(task, old, owner) {
-            candidates[count] = (task, owner);
-            count += 1;
-        } else {
-            map.remove(&task);
-            crate::scheduler::clear_channel_ownership(task, old);
-        }
+        map.insert(task, wait);
+        candidates[count] = (task, owner);
+        count += 1;
     }
     let exhausted = if receive {
         state.values.len() <= state.recv_claims.len() || state.waiters.is_empty()

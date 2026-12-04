@@ -180,13 +180,14 @@ pub(crate) fn try_wake_parked_task(id: u64) -> bool {
 
 /// A channel reservation already published under its mutex remains valid for
 /// a live task that is queued or polling: it may have observed readiness before
-/// this wake. Only terminal owners may lose it; exact cleanup handles races.
+/// this wake. Terminal/cancel-requested owners relinquish it (except while
+/// running cancellation cleanup); exact cleanup handles races.
 pub(crate) fn wake_channel_owner(id: u64) -> bool {
     crate::gc::stress_collect(StressKind::Scheduler);
     let components = global_components();
     let tasks = &components.tasks;
     let queues = &components.run_queues;
-    let outcome = tasks
+    let (outcome, eligible) = tasks
         .with_mut(id, |task| {
             let (before, outcome) = wake_task_state(task);
             if outcome == WakeOutcome::Enqueue {
@@ -194,10 +195,12 @@ pub(crate) fn wake_channel_owner(id: u64) -> bool {
                 // select's producers batched instead of favoring the last one.
                 queues.push_channel_wake(id, task.wait_channels().len() <= 1);
             }
-            tasks.reconcile_blocked_transition(before, task.state.lifecycle());
-            outcome
+            let state = task.state.load();
+            let eligible = channel_owner_eligible_snapshot(task, state);
+            tasks.reconcile_blocked_transition(before, state.lifecycle());
+            (outcome, eligible)
         })
-        .unwrap_or(WakeOutcome::Terminal);
+        .unwrap_or((WakeOutcome::Terminal, false));
     if outcome == WakeOutcome::Enqueue {
         crate::observability::record(
             crate::observability::RuntimeEventKind::TaskWake,
@@ -207,7 +210,7 @@ pub(crate) fn wake_channel_owner(id: u64) -> bool {
         );
     }
     crate::gc::stress_collect(StressKind::Scheduler);
-    outcome != WakeOutcome::Terminal
+    outcome != WakeOutcome::Terminal && eligible
 }
 
 /// The id of the currently-running task (0 if none). Used by blocking runtime
@@ -279,11 +282,7 @@ pub(crate) fn install_channel_ownership(task_id: u64, token: ChannelOwnershipTok
         .flatten();
     global_task_table()
         .with_mut(task_id, |task| {
-            let state = task.state.load();
-            if state.lifecycle().is_terminal()
-                || ((state.lifecycle() == TaskLifecycle::Cancelling || state.cancel_requested())
-                    && !task.panic_context().cancellation_cleanup_active())
-            {
+            if !channel_owner_eligible(task) {
                 return false;
             }
             if let Some(site) = site {
@@ -294,23 +293,21 @@ pub(crate) fn install_channel_ownership(task_id: u64, token: ChannelOwnershipTok
         .unwrap_or(false)
 }
 
-pub(crate) fn transition_channel_ownership(
-    task_id: u64,
-    old: ChannelOwnershipToken,
-    new: ChannelOwnershipToken,
+#[inline(always)]
+pub(super) fn channel_owner_eligible(task: &RuntimeTask) -> bool {
+    channel_owner_eligible_snapshot(task, task.state.load())
+}
+
+// Wake publication already needs this snapshot for blocked-task accounting.
+// Reuse it for ownership eligibility rather than loading and decoding twice.
+#[inline(always)]
+pub(super) fn channel_owner_eligible_snapshot(
+    task: &RuntimeTask,
+    state: crate::task_state::TaskStateSnapshot,
 ) -> bool {
-    global_task_table()
-        .with_mut(task_id, |task| {
-            let state = task.state.load();
-            if state.lifecycle().is_terminal()
-                || ((state.lifecycle() == TaskLifecycle::Cancelling || state.cancel_requested())
-                    && !task.panic_context().cancellation_cleanup_active())
-            {
-                return false;
-            }
-            task.transition_channel_ownership(old, new)
-        })
-        .unwrap_or(false)
+    !state.lifecycle().is_terminal()
+        && (!(state.lifecycle() == TaskLifecycle::Cancelling || state.cancel_requested())
+            || task.panic_context().cancellation_cleanup_active())
 }
 
 pub(crate) fn clear_channel_ownership(task_id: u64, token: ChannelOwnershipToken) -> bool {

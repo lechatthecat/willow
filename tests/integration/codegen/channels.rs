@@ -1,5 +1,20 @@
 use super::*;
 
+#[test]
+fn channel_handle_cycle_survives_frame_stores_and_collection() {
+    let source = include_str!("../../../example/channel_ownership_cycle.wi");
+    let expected = format!("{}true\nabsent\n", "ping\n".repeat(8));
+    for (out, ok) in [
+        compile_and_run(source),
+        compile_and_run_release(source),
+        compile_and_run_gc_stress(source),
+        compile_and_run_gc_stress_mode(source, "minor"),
+    ] {
+        assert!(ok, "{out}");
+        assert_eq!(out, expected);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Cooperative channels: channel `recv` is a cooperative suspend
 // point — an empty `recv` parks the consuming task as a channel waiter, and

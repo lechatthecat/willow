@@ -11,7 +11,8 @@ use std::sync::atomic::AtomicBool;
 
 pub type RuntimeTaskId = u64;
 
-/// Exact channel-side ownership mirrored in a task's cancellation links.
+/// Channel-side phases. Reverse links use RecvWait/SendWait for the entire
+/// wait-to-reservation cycle, preserving one identity through consumption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum ChannelRole {
     RecvWait,
@@ -147,6 +148,7 @@ pub(crate) struct TaskOtherWaitLinks {
 }
 
 impl TaskWaitLinks {
+    #[inline]
     fn channel_index(&self, key: ChannelOwnershipKey) -> Option<usize> {
         match &self.channel_ownership_index {
             Some(index) => index.get(&key).copied(),
@@ -505,6 +507,14 @@ impl RuntimeTask {
     /// Install exact ownership; repeated publication of the same token succeeds.
     pub(crate) fn install_channel_ownership(&mut self, token: ChannelOwnershipToken) -> bool {
         let wait = self.channels.get_or_insert_with(take_spare_wait_links);
+        if wait.wait_channels.is_empty() {
+            debug_assert!(wait.channel_ownership_index.is_none());
+            // Terminal snapshots can recycle a box whose vector was taken.
+            // Preserve the two-slot budget on that cold reuse path as well.
+            wait.wait_channels.reserve_exact(2);
+            wait.wait_channels.push(token);
+            return true;
+        }
         if let Some(index) = wait.channel_index(token.key()) {
             return wait.wait_channels[index] == token;
         }
@@ -517,41 +527,8 @@ impl RuntimeTask {
             }
             index.insert(token.key(), wait.wait_channels.len());
             wait.channel_ownership_index = Some(Box::new(index));
-        } else if wait.wait_channels.is_empty() {
-            // Size the first growth for the common one/two-channel wait: the
-            // default (four tokens) costs every idle parked task 48 bytes it
-            // never uses. A wider select grows normally later.
-            wait.wait_channels.reserve_exact(2);
         }
         wait.wait_channels.push(token);
-        true
-    }
-
-    /// Replace only the ownership generation observed by the channel caller.
-    pub(crate) fn transition_channel_ownership(
-        &mut self,
-        old: ChannelOwnershipToken,
-        new: ChannelOwnershipToken,
-    ) -> bool {
-        let Some(wait) = self.channels.as_mut() else {
-            return false;
-        };
-        let Some(index) = wait.channel_index(old.key()) else {
-            return false;
-        };
-        if wait.wait_channels[index] != old {
-            return false;
-        }
-        if old.key() != new.key() {
-            if wait.channel_index(new.key()).is_some() {
-                return false;
-            }
-            if let Some(lookup) = &mut wait.channel_ownership_index {
-                lookup.remove(&old.key());
-                lookup.insert(new.key(), index);
-            }
-        }
-        wait.wait_channels[index] = new;
         true
     }
 
@@ -559,6 +536,17 @@ impl RuntimeTask {
         let Some(wait) = self.channels.as_mut() else {
             return false;
         };
+        // The ordinary handoff owns one slot. Recycle that same storage
+        // directly, without generic index repair or inspecting unrelated joins.
+        if wait.wait_channels.len() == 1 && wait.channel_ownership_index.is_none() {
+            crate::observation::record(crate::observation::Event::ChannelOwnershipScans, 1);
+            if wait.wait_channels[0] != token {
+                return false;
+            }
+            wait.wait_channels.clear();
+            recycle_wait_links(self.channels.take().unwrap());
+            return true;
+        }
         let Some(index) = wait.channel_index(token.key()) else {
             return false;
         };
@@ -574,8 +562,8 @@ impl RuntimeTask {
         }
         if wait.wait_channels.is_empty() {
             wait.channel_ownership_index = None;
+            recycle_wait_links(self.channels.take().unwrap());
         }
-        self.release_wait_if_vacant();
         true
     }
 
@@ -1049,6 +1037,14 @@ mod footprint {
             ],
             "F23: a wider select still grows past two tokens"
         );
+        SPARE_WAIT_LINKS.with(|spare| *spare.borrow_mut() = [None, None]);
+        assert_eq!(task.take_wait_channels().len(), 3);
+        assert!(task.install_channel_ownership(channel_token(0x4000)));
+        assert_eq!(
+            capacity(&task),
+            2,
+            "a drained snapshot also reuses exactly two slots"
+        );
     }
 
     #[test]
@@ -1298,18 +1294,17 @@ mod footprint {
         assert!(task.install_channel_ownership(wait));
         assert!(!task.install_channel_ownership(newer));
         assert!(task.install_channel_ownership(send));
-        assert!(!task.transition_channel_ownership(newer, claim));
         assert!(!task.clear_channel_ownership(newer));
-        assert!(task.transition_channel_ownership(wait, newer));
-        assert!(!task.transition_channel_ownership(wait, claim));
-        assert!(task.transition_channel_ownership(newer, wait));
-        assert!(task.transition_channel_ownership(wait, claim));
+        assert!(task.clear_channel_ownership(wait));
+        assert!(task.install_channel_ownership(newer));
         assert!(!task.clear_channel_ownership(wait));
         assert!(task.wait_channels().contains(&send));
-        assert!(task.transition_channel_ownership(send, handoff));
-        assert!(!task.transition_channel_ownership(claim, handoff));
+        assert!(task.install_channel_ownership(claim));
+        assert!(task.install_channel_ownership(handoff));
+        assert!(task.clear_channel_ownership(newer));
         assert!(task.clear_channel_ownership(claim));
         assert!(task.owns_wait_links());
+        assert!(task.clear_channel_ownership(send));
         assert!(task.clear_channel_ownership(handoff));
         assert!(!task.owns_wait_links());
     }
@@ -1430,9 +1425,10 @@ mod footprint {
                         channel: channel + n,
                         ..old
                     };
-                    assert!(task.transition_channel_ownership(old, new));
+                    assert!(task.install_channel_ownership(new));
+                    assert!(task.clear_channel_ownership(old));
                     assert!(!task.clear_channel_ownership(old));
-                    // Failed-wake compensation clears the transitioned owner.
+                    // Failed-wake compensation clears the replacement owner.
                     assert!(task.clear_channel_ownership(new));
                     assert!(!task.clear_channel_ownership(new));
                 }

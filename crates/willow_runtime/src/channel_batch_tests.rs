@@ -213,7 +213,11 @@ fn terminal_batch_cleanup_removes_exact_generations_without_task_purge() {
         let newer;
         {
             let mut state = channel.state.lock().unwrap();
-            newer = next_generation(&mut state);
+            newer = if receive {
+                state.waiters.fresh_ticket()
+            } else {
+                state.send_waiters.fresh_ticket()
+            };
             let owners = if receive {
                 &mut state.recv_claims
             } else {

@@ -664,6 +664,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     fn is_header_pointer(&self, ty: &Type) -> bool {
         matches!(ty, Type::String)
             || matches!(ty, Type::Named(n) | Type::Generic(n, _) if self.classes.is_class(n))
+            // Channel handles are GC payload starts; their native core is
+            // behind the wrapper, never the value stored in a generated frame.
+            || builtin_types::unary_arg(ty, B::Channel).is_some()
     }
 
     /// Variant for values whose source-level type has already been erased to a

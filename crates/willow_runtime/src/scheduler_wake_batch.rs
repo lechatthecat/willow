@@ -7,6 +7,8 @@ use crate::diagnostic_settings::StressKind;
 pub(crate) struct WakeBatchScratch {
     grouped: Vec<RuntimeTaskId>,
     pub(crate) enqueued: Vec<RuntimeTaskId>,
+    /// Owners whose reservations must be released, including cancel requests
+    /// outside cancellation cleanup. Cancellation still receives its wake.
     pub(crate) terminal: Vec<RuntimeTaskId>,
     shard_locks: crate::observation::Value<usize>,
     queue_batches: crate::observation::Value<usize>,
@@ -84,13 +86,16 @@ impl ShardedTaskTable {
                     continue;
                 };
                 let (before, outcome) = wake_task_state(task);
-                match outcome {
-                    WakeOutcome::Enqueue => scratch.enqueued.push(id),
-                    WakeOutcome::Terminal => scratch.terminal.push(id),
-                    _ => {}
+                let state = task.state.load();
+                let eligible = channel_owner_eligible_snapshot(task, state);
+                if outcome == WakeOutcome::Enqueue {
+                    scratch.enqueued.push(id);
+                }
+                if outcome == WakeOutcome::Terminal || !eligible {
+                    scratch.terminal.push(id);
                 }
                 if before == TaskLifecycle::BlockedSyscall
-                    && task.state.lifecycle() != TaskLifecycle::BlockedSyscall
+                    && state.lifecycle() != TaskLifecycle::BlockedSyscall
                 {
                     unblocked += 1;
                 }
@@ -119,7 +124,7 @@ fn wake_tasks_outcome_in(
     tasks.wake_many(run_queues, ids, scratch);
 }
 
-/// Terminal IDs identify reservations the channel must clean up. Other owners
+/// Rejected IDs identify reservations the channel must clean up. Other owners
 /// keep their reservations, including already queued and currently polling tasks.
 pub(crate) fn wake_channel_owners(ids: &[u64], scratch: &mut WakeBatchScratch) {
     if ids.is_empty() {

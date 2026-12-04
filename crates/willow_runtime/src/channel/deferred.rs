@@ -153,35 +153,51 @@ unsafe fn poll(frame: *mut c_void, receive: bool) -> i32 {
     let channel: &ChannelCore = channel;
     let mut candidates = [(0, core_token(channel, ChannelRole::RecvClaim, 0)); CHANNEL_WAKE_BATCH];
     let mut closed_ids = [0; CHANNEL_WAKE_BATCH];
-    let mut closed_count = 0;
-    let count = {
-        let mut state = channel
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if receive && state.closed && state.values.is_empty() {
-            for slot in &mut closed_ids {
-                let Some((task, generation)) = state.waiters.pop_front_ticket() else {
-                    break;
-                };
-                crate::observation::record(crate::observation::Event::ChannelWaiterVisits, 1);
-                crate::scheduler::clear_channel_ownership(
-                    task,
-                    core_token(channel, ChannelRole::RecvWait, generation),
-                );
-                *slot = task;
-                closed_count += 1;
-            }
-            0
-        } else {
-            reserve_waiter_batch_locked(channel, &mut state, receive, &mut candidates).0
-        }
-    };
     let mut scratch = crate::scheduler::WakeBatchScratch::default();
-    if closed_count != 0 {
-        crate::scheduler::wake_channel_owners(&closed_ids[..closed_count], &mut scratch);
-    } else {
-        publish_waiter_batch(channel, &candidates[..count], &mut scratch);
+    let mut remaining = CHANNEL_WAKE_BATCH;
+    // A full reservation batch can be smaller than the visit budget (one
+    // slot on a bounded channel). Rejected owners release that capacity at
+    // publication: use the rest of this poll's budget before yielding.
+    loop {
+        let mut closed_count = 0;
+        let count = {
+            let mut state = channel
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if receive && state.closed && state.values.is_empty() {
+                for slot in &mut closed_ids[..remaining] {
+                    let Some((task, generation)) = state.waiters.pop_front_ticket() else {
+                        break;
+                    };
+                    crate::observation::record(crate::observation::Event::ChannelWaiterVisits, 1);
+                    crate::scheduler::clear_channel_ownership(
+                        task,
+                        core_token(channel, ChannelRole::RecvWait, generation),
+                    );
+                    *slot = task;
+                    closed_count += 1;
+                }
+                0
+            } else {
+                reserve_waiter_batch_locked(
+                    channel,
+                    &mut state,
+                    receive,
+                    &mut candidates[..remaining],
+                )
+                .0
+            }
+        };
+        if closed_count != 0 {
+            crate::scheduler::wake_channel_owners(&closed_ids[..closed_count], &mut scratch);
+            break;
+        }
+        remaining -= count;
+        let released = publish_waiter_batch(channel, &candidates[..count], &mut scratch);
+        if remaining == 0 || count == 0 || !released {
+            break;
+        }
     }
     // Recheck under the channel lock, including failed publication and concurrent
     // releases. Clearing the flag and observing no work is one transaction: a

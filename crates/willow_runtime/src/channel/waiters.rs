@@ -26,6 +26,15 @@ pub(super) struct WaiterQueue {
 }
 
 impl WaiterQueue {
+    /// One identity namespace for waits and reservations in this direction.
+    pub(super) fn fresh_ticket(&mut self) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = ticket
+            .checked_add(1)
+            .expect("channel waiter ticket exhausted");
+        ticket
+    }
+
     pub(super) fn native_bytes(&mut self) -> usize {
         crate::native_memory::retain_capacity(
             &mut self.native_table_bytes,
