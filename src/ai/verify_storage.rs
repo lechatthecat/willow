@@ -17,9 +17,17 @@ struct Header {
     compatibility: String,
     revision: String,
     complete: bool,
+    #[serde(serialize_with = "serialize_stored_diagnostics")]
     diagnostics: Vec<DiagnosticFact>,
     facts: u64,
     inputs: u64,
+}
+
+fn serialize_stored_diagnostics<S: serde::Serializer>(
+    facts: &[DiagnosticFact],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    StoredDiagnostics(facts).serialize(serializer)
 }
 
 #[derive(Debug)]
@@ -83,7 +91,7 @@ fn write(baseline: &Baseline, file: File, limit: usize) -> Result<()> {
         compatibility: &'a str,
         revision: &'a str,
         complete: bool,
-        diagnostics: &'a [DiagnosticFact],
+        diagnostics: StoredDiagnostics<'a>,
         facts: u64,
         inputs: u64,
     }
@@ -93,7 +101,7 @@ fn write(baseline: &Baseline, file: File, limit: usize) -> Result<()> {
         compatibility: &baseline.compatibility,
         revision: &baseline.revision,
         complete: baseline.complete,
-        diagnostics: &baseline.diagnostics,
+        diagnostics: StoredDiagnostics(&baseline.diagnostics),
         facts: baseline.facts.len() as u64,
         inputs: baseline.inputs.len() as u64,
     };
@@ -377,7 +385,7 @@ fn decode(file: &mut File, limit: usize, materialize: bool) -> Result<Baseline> 
         materialize,
     )?;
     digest.write_all(b"},")?;
-    digest.value(&header.diagnostics)?;
+    digest.value(&StoredDiagnostics(&header.diagnostics))?;
     digest.write_all(b",{")?;
     let (inputs, cursor) =
         read_inputs(file, header.inputs, table, cursor, &mut digest, materialize)?;
@@ -440,7 +448,7 @@ pub(super) fn unchanged_report(before: &Baseline, after: &Baseline) -> Report {
         effects: Effects {
             changed: vec![],
             new_e2604: vec![],
-            newly_non_awaitable: vec![],
+            newly_invalid_joins: vec![],
         },
         affected_callers: vec![],
         diagnostics: Delta {
@@ -496,6 +504,7 @@ mod tests {
             } else {
                 vec![DiagnosticFact {
                     undetermined: false,
+                    invalid_join: true,
                     code: "E0201".into(),
                     severity: "error".into(),
                     message: "no method `join` on type `i64`".into(),

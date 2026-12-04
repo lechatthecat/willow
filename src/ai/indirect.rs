@@ -84,7 +84,13 @@ pub(super) fn infer(
                 caller.insert(id.clone());
                 sites.insert(
                     (unit, call.caller, call.span),
-                    (id.clone(), call.unknown_reasons.clone()),
+                    (
+                        id.clone(),
+                        call.unknown_reasons
+                            .iter()
+                            .map(|reason| reason.as_str().to_owned())
+                            .collect(),
+                    ),
                 );
                 precise
                     .entry(id.clone())
@@ -104,7 +110,13 @@ pub(super) fn infer(
             };
             sites.insert(
                 (unit, call.caller, call.span),
-                (bucket.clone(), call.unknown_reasons.clone()),
+                (
+                    bucket.clone(),
+                    call.unknown_reasons
+                        .iter()
+                        .map(|reason| reason.as_str().to_owned())
+                        .collect(),
+                ),
             );
             calls
                 .entry(resolve(unit, call.caller))

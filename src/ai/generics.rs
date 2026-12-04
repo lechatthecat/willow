@@ -692,7 +692,10 @@ pub(super) fn aggregate(
         for id in &mut f.callees {
             remap(id);
         }
-        for unresolved in &mut f.unresolved {
+        for reason in &mut f.unresolved {
+            let super::unresolved::UnresolvedReason::Target(unresolved) = reason else {
+                continue;
+            };
             *unresolved = unresolved.rsplit_once('#').map_or_else(
                 || source_spelling(unresolved),
                 |(path, name)| format!("{path}#{}", source_spelling(name)),

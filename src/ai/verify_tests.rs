@@ -112,7 +112,7 @@ fn semantic_verify_nonawaitable_diagnostic_and_recovery() {
     let b = f.capture("fn main() { let n = (1).join(); }");
     let r = a.compare(&b).unwrap();
     assert!(r.complete, "{r:?}");
-    assert!(!r.effects.newly_non_awaitable.is_empty(), "{r:?}");
+    assert!(!r.effects.newly_invalid_joins.is_empty(), "{r:?}");
     assert!(r.diagnostics.added.iter().any(|d| d.code == "E0201"));
     let r = b.compare(&a).unwrap();
     assert!(r.diagnostics.removed.iter().any(|d| d.code == "E0201"));
@@ -398,6 +398,7 @@ fn semantic_verify_diagnostic_sort_and_e2604() {
     let mut b = a.clone();
     b.diagnostics.push(DiagnosticFact {
         undetermined: false,
+        invalid_join: false,
         code: "E2604".into(),
         severity: "error".into(),
         message: "lock".into(),
@@ -653,7 +654,7 @@ fn semantic_verify_relocated_diagnostic_is_not_new() {
     let b = f.capture(&format!("// shifted source\n{source}"));
     let r = a.compare(&b).unwrap();
     assert!(r.complete);
-    assert!(r.effects.newly_non_awaitable.is_empty(), "{r:?}");
+    assert!(r.effects.newly_invalid_joins.is_empty(), "{r:?}");
     assert!(r.diagnostics.added.is_empty());
     assert!(r.diagnostics.removed.is_empty());
 }
@@ -663,7 +664,7 @@ fn semantic_verify_duplicate_diagnostic_count_is_retained() {
     let a = f.capture("fn main() { let a = (1).join(); }");
     let b = f.capture("fn main() { let a = (1).join(); let b = (1).join(); }");
     let r = a.compare(&b).unwrap();
-    assert_eq!(r.effects.newly_non_awaitable.len(), 1, "{r:?}");
+    assert_eq!(r.effects.newly_invalid_joins.len(), 1, "{r:?}");
 }
 
 #[test]
@@ -706,7 +707,7 @@ fn semantic_verify_invalid_candidate_never_validates_or_applies() {
     let id = preview["transaction"].as_str().unwrap();
     let report = workspace.verify(id).unwrap();
     assert!(report.complete);
-    assert_eq!(report.effects.newly_non_awaitable.len(), 1);
+    assert_eq!(report.effects.newly_invalid_joins.len(), 1);
     assert!(workspace.validate(id, &mut Diagnostics::default()).is_err());
     assert!(workspace.apply(id, &mut Diagnostics::default()).is_err());
     assert_eq!(fs::read(&entry).unwrap(), before);
@@ -2654,5 +2655,96 @@ fn declaration_signature_preserves_wire_extensions_and_nullable_fields() {
             serde_json::to_string(&value).unwrap()
         );
         assert_eq!(public_signature(Some(&typed)), value["exported"] == true);
+    }
+}
+
+#[test]
+fn semantic_verify_rephrased_join_diagnostics_survive_saved_baselines() {
+    let f = Fixture::new();
+    let before = f.capture("fn main() {}");
+    let mut after = f.capture("fn main() { (1).join(); (2).join_result(); (3).missing(); }");
+    assert_eq!(
+        after.diagnostics.iter().filter(|d| d.invalid_join).count(),
+        2
+    );
+    for diagnostic in &mut after.diagnostics {
+        diagnostic.message = "rephrased missing member".into();
+    }
+    after.reindex_diagnostics().unwrap();
+    after.revision = after.digest().unwrap();
+    for json in [false, true] {
+        let path = f.0.join(if json { "legacy.json" } else { "addressed" });
+        if json {
+            fs::write(&path, serde_json::to_vec(&after).unwrap()).unwrap();
+        } else {
+            after.save(&path).unwrap();
+        }
+        let loaded = Baseline::load(&path).unwrap();
+        let report = before.compare(&loaded).unwrap();
+        assert_eq!(report.effects.newly_invalid_joins.len(), 2);
+        assert!(
+            report
+                .effects
+                .newly_invalid_joins
+                .iter()
+                .all(|d| d.message == "rephrased missing member")
+        );
+        let wire = serde_json::to_value(report).unwrap();
+        assert!(wire["effects"].get("newly_invalid_joins").is_none());
+        assert_eq!(
+            wire["effects"]["newly_non_awaitable"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            wire["diagnostics"]["added"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d.get("invalid_join").is_none())
+        );
+    }
+}
+
+#[test]
+fn semantic_verify_missing_join_producers_and_non_join_errors() {
+    let f = Fixture::new();
+    let before = f.capture("fn main() {}");
+    for body in [
+        "(1).join();",
+        "(1).join_result();",
+        "let value: Option<i64> = Option::Some(1); value.join();",
+        "let values = [1]; values.join_result();",
+        "let values = [1].freeze(); values.join_result();",
+        "let values: Map<i64, i64> = Map::new(); values.join();",
+        "let values: Map<i64, i64> = Map::new(); let frozen = values.freeze(); frozen.join_result();",
+    ] {
+        let after = f.capture(&format!(
+            "import std::collections::Array; import std::collections::Map; fn main() {{ {body} }}"
+        ));
+        let report = before.compare(&after).unwrap();
+        assert_eq!(
+            report.effects.newly_invalid_joins.len(),
+            1,
+            "{body}: {report:?}"
+        );
+    }
+    for body in [
+        "(1).try_join();",
+        "let values = [1]; values.missing();",
+        "let task = spawn value(); task.join(1);",
+        "let task: Option<Task<i64>> = Option::Some(spawn value()); task.join();",
+    ] {
+        let after = f.capture(&format!(
+            "fn value() -> i64 {{ return 1; }} fn main() {{ {body} }}"
+        ));
+        let report = before.compare(&after).unwrap();
+        assert!(!report.diagnostics.added.is_empty(), "{body}");
+        assert!(
+            report.effects.newly_invalid_joins.is_empty(),
+            "{body}: {report:?}"
+        );
     }
 }

@@ -17,6 +17,14 @@ impl Severity {
     }
 }
 
+/// Location of the one capture witness, retained across cached diagnostic replay.
+/// Diagnostic construction appends labels/notes; only this owner removes its entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+enum CaptureWitness {
+    Label(usize),
+    Note(usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
@@ -25,6 +33,11 @@ pub struct Diagnostic {
     /// The reported property could not be determined, rather than disproven.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undetermined: bool,
+    /// Semantic classification carried from method resolution into AI verification.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) invalid_join: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_witness: Option<CaptureWitness>,
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
     pub helps: Vec<String>,
@@ -32,12 +45,43 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// Public diagnostic payload. Direct serialization of `Diagnostic` is for
+    /// compiler caches and retains semantic metadata needed during replay.
+    /// Borrow an explicit field set so new cache fields cannot leak into output.
+    pub fn public_view(&self) -> impl serde::Serialize + '_ {
+        #[derive(serde::Serialize)]
+        struct PublicDiagnostic<'a> {
+            severity: &'a Severity,
+            code: &'a ErrorCode,
+            message: &'a str,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            undetermined: bool,
+            labels: &'a [Label],
+            notes: &'a [String],
+            helps: &'a [String],
+            fix_suggestions: &'a [FixSuggestion],
+        }
+
+        PublicDiagnostic {
+            severity: &self.severity,
+            code: &self.code,
+            message: &self.message,
+            undetermined: self.undetermined,
+            labels: &self.labels,
+            notes: &self.notes,
+            helps: &self.helps,
+            fix_suggestions: &self.fix_suggestions,
+        }
+    }
+
     pub fn new(severity: Severity, code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             severity,
             code,
             message: message.into(),
             undetermined: false,
+            invalid_join: false,
+            capture_witness: None,
             labels: Vec::new(),
             notes: Vec::new(),
             helps: Vec::new(),
@@ -52,6 +96,44 @@ impl Diagnostic {
         let mut d = Self::new(Severity::Error, ErrorCode::E0001, msg.clone());
         d.labels.push(Label::primary(span, ""));
         d
+    }
+
+    /// Called only when resolution proves that this method does not exist.
+    pub(crate) fn with_missing_method(mut self, method: &str) -> Self {
+        self.invalid_join = matches!(method, "join" | "join_result");
+        self
+    }
+
+    pub(crate) fn has_capture_witness(&self) -> bool {
+        self.capture_witness.is_some()
+    }
+
+    pub(crate) fn clear_capture_witness(&mut self) {
+        match self.capture_witness.take() {
+            Some(CaptureWitness::Label(index)) => {
+                self.labels.remove(index);
+            }
+            Some(CaptureWitness::Note(index)) => {
+                self.notes.remove(index);
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn set_capture_witness(&mut self, cause: &Label) {
+        self.clear_capture_witness();
+        let Some(primary) = self.primary_span() else {
+            return;
+        };
+        self.capture_witness = Some(if cause.span.file_id == primary.file_id {
+            let index = self.labels.len();
+            self.labels.push(cause.clone());
+            CaptureWitness::Label(index)
+        } else {
+            let index = self.notes.len();
+            self.notes.push(cause.message.clone());
+            CaptureWitness::Note(index)
+        });
     }
 
     pub fn with_undetermined(mut self, undetermined: bool) -> Self {
@@ -425,5 +507,112 @@ mod undetermined_tests {
         );
         assert!(unknown.with_source_names(&Default::default()).undetermined);
         assert!(!unknown.with_undetermined(false).undetermined);
+    }
+}
+
+#[cfg(test)]
+mod structured_reason_tests {
+    use super::*;
+
+    #[test]
+    fn public_diagnostic_view_excludes_metadata_and_preserves_cache_replay() {
+        for invalid_join in [false, true] {
+            for witness in [None, Some(false), Some(true)] {
+                for undetermined in [false, true] {
+                    let span = Span::new(1, 2, 1, 1);
+                    let mut d = Diagnostic::new(Severity::Error, ErrorCode::E0201, "rephrased")
+                        .with_undetermined(undetermined)
+                        .with_label(Label::primary(span, "primary"))
+                        .with_note("note")
+                        .with_help("help")
+                        .with_fix(FixSuggestion::new(span, "replacement", "fix"));
+                    d.invalid_join = invalid_join;
+                    if let Some(cross_file) = witness {
+                        let mut origin = Span::new(3, 4, 2, 1);
+                        if cross_file {
+                            origin.file_id = crate::diagnostics::FileId(1);
+                        }
+                        d.set_capture_witness(&Label::secondary(origin, "rephrased origin"));
+                    }
+                    let stored = serde_json::to_value(&d).unwrap();
+                    assert_eq!(stored.get("invalid_join").is_some(), invalid_join);
+                    assert_eq!(stored.get("capture_witness").is_some(), witness.is_some());
+                    let restored: Diagnostic = serde_json::from_value(stored).unwrap();
+                    assert_eq!(restored, d);
+
+                    let mut expected = serde_json::json!({
+                        "severity": "Error", "code": "E0201", "message": "rephrased",
+                        "labels": d.labels, "notes": d.notes, "helps": d.helps,
+                        "fix_suggestions": d.fix_suggestions,
+                    });
+                    if undetermined {
+                        expected["undetermined"] = true.into();
+                    }
+                    assert_eq!(
+                        serde_json::to_value(restored.public_view()).unwrap(),
+                        expected
+                    );
+                    assert_eq!(restored.invalid_join, invalid_join);
+                    assert_eq!(restored.has_capture_witness(), witness.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capture_witness_rephrasing_replay_and_replacement_preserve_unrelated_text() {
+        for cross_file in [false, true] {
+            let primary = Span::new(1, 2, 1, 1);
+            let mut origin = Span::new(10, 11, 2, 1);
+            if cross_file {
+                origin.file_id = crate::diagnostics::FileId(1);
+            }
+            let mut d = Diagnostic::new(Severity::Error, ErrorCode::E2402, "boundary")
+                .with_label(Label::primary(primary, "primary"))
+                .with_label(Label::secondary(primary, "captured variable `lookalike`"))
+                .with_note("captured variable `lookalike`");
+            let original = d.clone();
+            d.set_capture_witness(&Label::secondary(origin, "rephrased origin"));
+            d = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
+            d = d.with_source_names(&Default::default());
+            assert!(d.has_capture_witness());
+            d.set_capture_witness(&Label::secondary(origin, "replacement origin"));
+            assert_eq!(
+                d.labels.len(),
+                original.labels.len() + usize::from(!cross_file)
+            );
+            assert_eq!(
+                d.notes.len(),
+                original.notes.len() + usize::from(cross_file)
+            );
+            d.clear_capture_witness();
+            assert_eq!(d, original);
+        }
+    }
+
+    #[test]
+    fn missing_join_classification_survives_rephrasing_and_serialization() {
+        for (method, expected) in [
+            ("join", true),
+            ("join_result", true),
+            ("try_join", false),
+            ("other", false),
+        ] {
+            let mut d = Diagnostic::new(Severity::Error, ErrorCode::E0201, "old wording")
+                .with_missing_method(method);
+            d.message = "completely revised wording".into();
+            let restored: Diagnostic =
+                serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
+            assert_eq!(restored.invalid_join, expected);
+            assert_eq!(restored, d);
+        }
+        assert!(
+            !Diagnostic::new(
+                Severity::Error,
+                ErrorCode::E0201,
+                "no method `join` on type `i64`"
+            )
+            .invalid_join
+        );
     }
 }

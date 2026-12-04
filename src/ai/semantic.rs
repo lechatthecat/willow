@@ -1890,7 +1890,11 @@ impl<'a> EffectWalk<'a> {
                 function: f.id.clone(),
                 via: None,
                 reason: f.unknown_reason().map(str::to_owned),
-                unresolved: f.unresolved.clone(),
+                unresolved: f
+                    .unresolved
+                    .iter()
+                    .map(|reason| reason.as_str().to_owned())
+                    .collect(),
                 runtime_effects: None,
             }],
             evidence: BTreeMap::new(),
@@ -1919,7 +1923,11 @@ impl<'a> EffectWalk<'a> {
             via: Some(functions[j].id.clone()),
             runtime_effects: Some(functions[k].runtime_effects),
             reason: functions[k].unknown_reason().map(str::to_owned),
-            unresolved: functions[k].unresolved.clone(),
+            unresolved: functions[k]
+                .unresolved
+                .iter()
+                .map(|reason| reason.as_str().to_owned())
+                .collect(),
         }
     }
 
@@ -2025,7 +2033,11 @@ impl<'a> EffectWalk<'a> {
                 name: cause.name.clone(),
                 module: cause.module.clone(),
                 locations: cause.locations.clone(),
-                unresolved: cause.unresolved.clone(),
+                unresolved: cause
+                    .unresolved
+                    .iter()
+                    .map(|reason| reason.as_str().to_owned())
+                    .collect(),
                 call_sites: (!call_sites.is_empty()).then_some(call_sites),
                 caller_location: if cause.locations.is_empty() {
                     via.and_then(|v| session.snapshot.functions[v].locations.first())

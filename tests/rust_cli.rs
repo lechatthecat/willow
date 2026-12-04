@@ -348,6 +348,55 @@ fn frontend_errors_keep_structured_locations_without_stderr_leaks() {
 }
 
 #[test]
+fn frontend_diagnostic_json_excludes_internal_join_and_capture_metadata() {
+    for (source, code, witness) in [
+        ("fn main() { (1).join(); }", "E0201", false),
+        (
+            "fn run(f: fn() -> i64) -> i64 { return f(); } fn main() { let mut n = 0; let _ = spawn run(|| { n = n + 1; return n; }); }",
+            "E2402",
+            true,
+        ),
+    ] {
+        let f = Fixture::new("plain");
+        fs::create_dir(f.root.join("src")).unwrap();
+        fs::write(f.root.join("src/main.wi"), source).unwrap();
+        for format in ["json", "ndjson"] {
+            let output = f.run(&["rust", "check", "--format", format]);
+            assert!(!output.status.success(), "{source}: {output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            let value = json(&output);
+            let diagnostics = value["error"]["willow_diagnostics"].as_array().unwrap();
+            let diagnostic = diagnostics.iter().find(|d| d["code"] == code).unwrap();
+            for d in diagnostics {
+                assert!(d.get("invalid_join").is_none(), "{format}: {d}");
+                assert!(d.get("capture_witness").is_none(), "{format}: {d}");
+            }
+            assert_eq!(diagnostic["severity"], "error");
+            assert_eq!(
+                Path::new(diagnostic["labels"][0]["path"].as_str().unwrap()),
+                f.root.join("src/main.wi")
+            );
+            if witness {
+                assert!(
+                    diagnostic["labels"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|label| {
+                            label["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("captured variable `n`")
+                        })
+                );
+            } else {
+                assert_eq!(diagnostic["message"], "no method `join` on type `i64`");
+            }
+        }
+    }
+}
+
+#[test]
 fn plain_project_never_requires_or_executes_rust_for_check_metadata() {
     let f = Fixture::new("plain");
     for operation in ["check", "metadata"] {

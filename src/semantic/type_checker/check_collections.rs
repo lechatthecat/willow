@@ -287,6 +287,7 @@ impl TypeChecker {
                             self.diagnostic_type_name(obj_ty)
                         ),
                     )
+                    .with_missing_method(spelling)
                     .with_label(Label::primary(m.span, "unknown method"))
                     .with_help(format!("available methods: {methods}"));
                     self.label_receiver_call_origin(&mut diagnostic, &m.object, obj_ty);
@@ -434,6 +435,7 @@ impl TypeChecker {
                             self.diagnostic_type_name(elem_ty)
                         ),
                     )
+                    .with_missing_method(spelling)
                     .with_label(Label::primary(m.span, "unknown method"))
                     .with_help("`FrozenArray` supports `.len()` and indexing `fa[i]`"),
                 );
@@ -586,6 +588,7 @@ impl TypeChecker {
                         self.diagnostic_type_name(val_ty)
                     ),
                 )
+                .with_missing_method(spelling)
                 .with_label(Label::primary(m.span, "unknown map method"));
                 if matches!(other, "set" | "put" | "add" | "update") {
                     diagnostic = diagnostic.with_help(format!(
@@ -665,6 +668,7 @@ impl TypeChecker {
                             self.diagnostic_type_name(val_ty)
                         ),
                     )
+                    .with_missing_method(spelling)
                     .with_label(Label::primary(m.span, "unknown method"))
                     .with_help("`FrozenMap` supports `.get(k)`, `.contains(k)`, `.len()`"),
                 );

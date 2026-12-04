@@ -170,7 +170,10 @@ impl Instances {
 /// Whether `f` is a never-instantiated template: it never runs, so its
 /// incomplete summary cannot hide a caller.
 fn dead_template(f: &Function) -> bool {
-    !f.unresolved.is_empty() && f.unresolved.iter().all(|r| r == generics::UNINSTANTIATED)
+    !f.unresolved.is_empty()
+        && f.unresolved
+            .iter()
+            .all(|r| r.as_str() == generics::UNINSTANTIATED)
 }
 
 pub(super) struct Index<'a> {

@@ -323,17 +323,18 @@ impl Solver {
     }
 }
 
-pub(super) fn reasons(mask: u8) -> Vec<String> {
+pub(super) fn reasons(mask: u8) -> Vec<super::FunctionFlowReason> {
+    use super::FunctionFlowReason::*;
     [
-        (EXTERNAL, "function-flow-external-escape"),
-        (STORAGE, "function-flow-unknown-storage"),
-        (CAPACITY, "function-flow-candidate-limit"),
-        (TOO_DEEP, "function-flow-depth-limit"),
-        (UNRESOLVED, "function-flow-unresolved-source"),
+        (EXTERNAL, ExternalEscape),
+        (STORAGE, UnknownStorage),
+        (CAPACITY, CandidateLimit),
+        (TOO_DEEP, DepthLimit),
+        (UNRESOLVED, UnresolvedSource),
     ]
     .into_iter()
     .filter(|(bit, _)| mask & bit != 0)
-    .map(|(_, name)| name.to_owned())
+    .map(|(_, reason)| reason)
     .collect()
 }
 
@@ -403,7 +404,7 @@ mod tests {
         assert_eq!(s.nodes[node].unknown, CAPACITY);
         assert_eq!(
             reasons(s.nodes[node].unknown),
-            ["function-flow-candidate-limit"]
+            [super::super::FunctionFlowReason::CandidateLimit]
         );
         let mut s = Solver::default();
         for _ in 0..100 {

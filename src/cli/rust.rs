@@ -23,7 +23,8 @@ impl willow_compiler::diagnostics::DiagnosticEmitter for WillowDiagnostics {
         if self.human {
             return willow_compiler::diagnostics::HumanEmitter.emit(diagnostic, sources);
         }
-        let mut value = serde_json::to_value(diagnostic).map_err(std::io::Error::other)?;
+        let mut value =
+            serde_json::to_value(diagnostic.public_view()).map_err(std::io::Error::other)?;
         value["severity"] = json!(diagnostic.severity.as_str());
         for (label, location) in value["labels"]
             .as_array_mut()

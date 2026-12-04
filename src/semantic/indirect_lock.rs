@@ -46,7 +46,7 @@ pub(crate) struct IndirectCall {
     #[serde(default)]
     pub(crate) targets: Option<Vec<FunctionId>>,
     #[serde(default)]
-    pub(crate) unknown_reasons: Vec<String>,
+    pub(crate) unknown_reasons: Vec<super::function_flow::FunctionFlowReason>,
 }
 
 impl IndirectCall {

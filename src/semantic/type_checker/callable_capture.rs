@@ -84,15 +84,7 @@ impl TypeChecker {
         };
         // A cached body's witness was resolved at its own execution point.
         // Replaying it must not append the caller's provisional binding fact.
-        if diagnostic
-            .labels
-            .iter()
-            .any(|label| label.message.starts_with("captured variable `"))
-            || diagnostic
-                .notes
-                .iter()
-                .any(|note| note.starts_with("captured variable `"))
-        {
+        if diagnostic.has_capture_witness() {
             return diagnostic;
         }
         let cause = if let Some(resolved) = self.local.capture_flow.resolved.get(&primary) {
@@ -104,13 +96,7 @@ impl TypeChecker {
                 .map_or_else(|| self.local.callable_causes.get(&primary), Option::as_ref)
         };
         if let Some(cause) = cause {
-            if cause.span.file_id == primary.file_id {
-                if !diagnostic.labels.contains(cause) {
-                    diagnostic.labels.push((**cause).clone());
-                }
-            } else if !diagnostic.notes.contains(&cause.message) {
-                diagnostic.notes.push(cause.message.clone());
-            }
+            diagnostic.set_capture_witness(cause);
         }
         diagnostic
     }
@@ -151,6 +137,26 @@ fn one() -> i64 { return 1; }
         crate::register_prelude(&mut checker).unwrap();
         checker.check_program(&program);
         checker.errors
+    }
+
+    #[test]
+    fn rephrased_cached_capture_witness_is_not_replaced_by_callers_binding() {
+        for cross_file in [false, true] {
+            let primary = Span::new(1, 2, 1, 1);
+            let mut origin = Span::new(10, 11, 2, 1);
+            if cross_file {
+                origin.file_id = crate::diagnostics::FileId(1);
+            }
+            let mut diagnostic = Diagnostic::new(Severity::Error, ErrorCode::E2402, "boundary")
+                .with_label(Label::primary(primary, "primary"));
+            diagnostic.set_capture_witness(&Label::secondary(origin, "rephrased cached witness"));
+            let mut checker = TypeChecker::new();
+            checker.local.callable_causes.insert(
+                primary,
+                std::rc::Rc::new(Label::secondary(primary, "caller witness")),
+            );
+            assert_eq!(checker.with_capture_cause(diagnostic.clone()), diagnostic);
+        }
     }
 
     #[test]

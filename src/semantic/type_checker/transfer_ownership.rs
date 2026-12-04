@@ -16,6 +16,83 @@ use super::{Intrinsic, TypeChecker};
 use crate::compiler_db::effects::{ConditionalOwnership, LoanRetention, TaskMethodCall};
 use crate::semantic::ids::FunctionId;
 
+/// Semantic identity for ownership findings, independent of diagnostic prose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OwnershipReason {
+    ReturnBorrowed,
+    ReturnEscaped,
+    TransferBorrowed,
+    TransferEscaped,
+    TransferLoop,
+    TransferRepeated,
+    LoanConditionalJoin,
+    LoanUnjoined,
+    AccessTransferred,
+    TransferBorrowedByCall,
+    UseTransferred,
+    ProtectedUse,
+    ProtectedStore,
+    ProtectedEscape,
+    LoanUnknownCallee,
+    LoanDefer,
+    LoanUnknownIdentity,
+    LoanTransferred,
+    LoanProtected,
+    LoanBorrowed,
+    LoanEscaped,
+    LoanLoop,
+    LoanUnsupported,
+    LoanOutstanding,
+}
+
+impl OwnershipReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::ReturnBorrowed => "`@sending` function cannot return a borrowed non-Sync value",
+            Self::ReturnEscaped => {
+                "`@sending` function cannot return a non-Sync value whose alias may have escaped"
+            }
+            Self::TransferBorrowed => "cannot transfer a borrowed non-Sync value",
+            Self::TransferEscaped => {
+                "cannot transfer a non-Sync value whose alias may have escaped"
+            }
+            Self::TransferLoop => "cannot transfer an outer non-Sync value in a repeated loop",
+            Self::TransferRepeated => "non-Sync value is transferred more than once",
+            Self::LoanConditionalJoin => {
+                "non-Sync value stays lent: its task is not joined unconditionally in the block that lent it"
+            }
+            Self::LoanUnjoined => "non-Sync value is unavailable until its task has been joined",
+            Self::AccessTransferred => {
+                "cannot access or lend a non-Sync value after permanent transfer"
+            }
+            Self::TransferBorrowedByCall => {
+                "cannot transfer a non-Sync value that the same call also borrows"
+            }
+            Self::UseTransferred => "use of a non-Sync value after ownership transfer",
+            Self::ProtectedUse => "protected non-Sync value escapes its lock scope",
+            Self::ProtectedStore => "protected non-Sync value is stored outside its lock scope",
+            Self::ProtectedEscape => "protected non-Sync value may escape through this operation",
+            Self::LoanUnknownCallee => "non-Sync task loans require a statically known callee",
+            Self::LoanDefer => "non-Sync task loans cannot start inside `defer`",
+            Self::LoanUnknownIdentity => "cannot establish the task loan identity",
+            Self::LoanTransferred => "cannot lend a non-Sync value after permanent transfer",
+            Self::LoanProtected => "cannot lend a protected non-Sync value to a task",
+            Self::LoanBorrowed => "cannot lend a borrowed non-Sync value to a task",
+            Self::LoanEscaped => "cannot lend a non-Sync value whose alias may have escaped",
+            Self::LoanLoop => "cannot lend a non-Sync value created outside this loop iteration",
+            Self::LoanUnsupported => "cannot lend this non-Sync type to a task",
+            Self::LoanOutstanding => "non-Sync value already has an outstanding task loan",
+        }
+    }
+
+    fn is_protected_escape(self) -> bool {
+        matches!(
+            self,
+            Self::ProtectedUse | Self::ProtectedStore | Self::ProtectedEscape
+        )
+    }
+}
+
 #[derive(Default)]
 struct Graph {
     parents: Vec<usize>,
@@ -92,7 +169,7 @@ struct OwnershipState {
     /// straight through a block unless it leaves it entirely, so a join
     /// unconditional in the same block instance ends a loan started there.
     regions: Vec<(usize, usize)>,
-    loan_errors: Vec<(Span, &'static str)>,
+    loan_errors: Vec<(Span, OwnershipReason)>,
     /// One source location per boundary and one causal edge per reported use.
     /// Index once; never search all loans/transfers while formatting an error.
     boundary_spans: HashMap<(usize, usize), Span>,
@@ -103,7 +180,7 @@ struct OwnershipState {
     // Conditional ownership facts share a target set per alias component.
     // Diagnostics are replayed only after transitive retention is solved.
     conditional_roots: HashMap<usize, Vec<FunctionId>>,
-    conditional_sites: HashMap<(Span, &'static str), EscapeCondition>,
+    conditional_sites: HashMap<(Span, OwnershipReason), EscapeCondition>,
     pending_escapes: Vec<ConditionalOwnership>,
     pending_index: HashMap<EscapeCondition, usize>,
 }
@@ -505,9 +582,9 @@ impl TypeChecker {
                 // Reported as a protected-value escape.
                 continue;
             } else if state.graph.borrowed[root] {
-                "`@sending` function cannot return a borrowed non-Sync value"
+                OwnershipReason::ReturnBorrowed
             } else if state.graph.escaped[root] {
-                "`@sending` function cannot return a non-Sync value whose alias may have escaped"
+                OwnershipReason::ReturnEscaped
             } else {
                 continue;
             };
@@ -517,7 +594,7 @@ impl TypeChecker {
                     .insert((span, reason), EscapeCondition::Component(root));
             }
             self.push_ownership_diagnostic(state, span, reason,
-                Diagnostic::new(Severity::Error, ErrorCode::E2408, reason)
+                Diagnostic::new(Severity::Error, ErrorCode::E2408, reason.message())
                     .with_label(Label::primary(span, "the caller cannot own this value exclusively"))
                     .with_note("parameters, fields, globals and results of calls to functions without `@sending` are borrowed")
                     .with_help("return a fresh local value (a literal, `new`, or a `@sending` call result) whose aliases are not stored, or declare the source parameter `@sending`"),
@@ -567,18 +644,18 @@ impl TypeChecker {
                 retention.retain_at(span);
             }
             let reason = if state.graph.borrowed[root] {
-                Some("cannot transfer a borrowed non-Sync value")
+                Some(OwnershipReason::TransferBorrowed)
             } else if state.graph.unconditional_escaped[root] {
-                Some("cannot transfer a non-Sync value whose alias may have escaped")
+                Some(OwnershipReason::TransferEscaped)
             } else if state.graph.origins[root] != loop_id {
-                Some("cannot transfer an outer non-Sync value in a repeated loop")
+                Some(OwnershipReason::TransferLoop)
             } else if let Some(tick) = moved.get(&root) {
                 state
                     .witnesses
                     .insert(span, state.boundary_spans[&(root, *tick)]);
-                Some("non-Sync value is transferred more than once")
+                Some(OwnershipReason::TransferRepeated)
             } else if state.graph.escaped[root] {
-                let reason = "cannot transfer a non-Sync value whose alias may have escaped";
+                let reason = OwnershipReason::TransferEscaped;
                 state
                     .conditional_sites
                     .insert((span, reason), EscapeCondition::Component(root));
@@ -611,9 +688,9 @@ impl TypeChecker {
                     state.loan_errors.push((
                         span,
                         if *elsewhere {
-                            "non-Sync value stays lent: its task is not joined unconditionally in the block that lent it"
+                            OwnershipReason::LoanConditionalJoin
                         } else {
-                            "non-Sync value is unavailable until its task has been joined"
+                            OwnershipReason::LoanUnjoined
                         },
                     ));
                 }
@@ -627,29 +704,23 @@ impl TypeChecker {
                     .entry(span)
                     .or_insert(state.boundary_spans[&(root, *moved)]);
                 if intervals.contains_key(&root) {
-                    state.loan_errors.push((
-                        span,
-                        "cannot access or lend a non-Sync value after permanent transfer",
-                    ));
+                    state
+                        .loan_errors
+                        .push((span, OwnershipReason::AccessTransferred));
                 }
                 diagnostics.push((
                     span,
                     if tick == *moved {
-                        "cannot transfer a non-Sync value that the same call also borrows"
+                        OwnershipReason::TransferBorrowedByCall
                     } else {
-                        "use of a non-Sync value after ownership transfer"
+                        OwnershipReason::UseTransferred
                     },
                 ));
             }
             if let Some((_, end_key)) = state.graph.locks[root]
                 && tick > state.graph.lock_ends[&end_key]
             {
-                lock_escapes.add(
-                    root,
-                    span,
-                    false,
-                    "protected non-Sync value escapes its lock scope",
-                );
+                lock_escapes.add(root, span, false, OwnershipReason::ProtectedUse);
             }
         }
         for (id, declared, span) in std::mem::take(&mut state.graph.stores) {
@@ -658,12 +729,7 @@ impl TypeChecker {
             }
             let root = state.graph.root(id);
             if state.graph.locks[root].is_some_and(|(start, _)| declared < start) {
-                lock_escapes.add(
-                    root,
-                    span,
-                    true,
-                    "protected non-Sync value is stored outside its lock scope",
-                );
+                lock_escapes.add(root, span, true, OwnershipReason::ProtectedStore);
             }
         }
         self.report_sending_returns(state);
@@ -682,7 +748,7 @@ impl TypeChecker {
                 // An escape inside the lock lets the value out; one after it
                 // uses a value that already left.
                 let inside = start <= tick && tick <= state.graph.lock_ends[&end_key];
-                let reason = "protected non-Sync value may escape through this operation";
+                let reason = OwnershipReason::ProtectedEscape;
                 if let Some(callee) = callee {
                     state
                         .conditional_sites
@@ -729,7 +795,8 @@ impl TypeChecker {
         // A conditional escape cannot hide a definite overlapping loan or
         // transfer at the same source argument. Two linear scans preserve the
         // first primary within each category without sorting or copying targets.
-        let deferred = |entry: &(Span, &'static str)| state.conditional_sites.contains_key(entry);
+        let deferred =
+            |entry: &(Span, OwnershipReason)| state.conditional_sites.contains_key(entry);
         let ordered: Vec<_> = loan_errors
             .iter()
             .copied()
@@ -746,7 +813,7 @@ impl TypeChecker {
                 .and_then(|id| self.expr_types.get(id))
             {
                 let diagnostic = self
-                    .task_loan_failure(ty, span, reason)
+                    .task_loan_failure(ty, span, reason.message())
                     .with_help(loan_help(reason));
                 self.push_ownership_diagnostic(
                     state,
@@ -756,7 +823,7 @@ impl TypeChecker {
                 );
                 continue;
             }
-            self.push_ownership_diagnostic(state, span, reason, with_boundary_witness(Diagnostic::new(Severity::Error, ErrorCode::E2402, reason)
+            self.push_ownership_diagnostic(state, span, reason, with_boundary_witness(Diagnostic::new(Severity::Error, ErrorCode::E2402, reason.message())
                 .with_label(Label::primary(span, "exclusive task access cannot be established"))
                 .with_note("this value is not `Sync`; sharing it with a spawned task requires proof of exclusive access")
                 .with_help(loan_help(reason)), &state.witnesses));
@@ -766,7 +833,7 @@ impl TypeChecker {
     fn report_transfer_errors(
         &mut self,
         state: &mut OwnershipState,
-        diagnostics: Vec<(Span, &'static str)>,
+        diagnostics: Vec<(Span, OwnershipReason)>,
         lock_escapes: LockEscapes,
     ) {
         let mut reported = HashSet::new();
@@ -778,17 +845,18 @@ impl TypeChecker {
         emitted.extend(lock_escapes.primaries(&mut reported));
         emitted.sort_by_key(|(span, _, _)| (span.start, span.end));
         for (span, reason, dependent) in emitted {
-            let help = if reason.starts_with("protected") {
+            let help = if reason.is_protected_escape() {
                 "keep protected references inside the lock, or copy Sync data out of it"
             } else {
                 "transfer a fresh, unescaped local value and stop using its aliases; a call result is borrowed unless its function is declared `@sending`, or copy Sync data"
             };
-            let mut diagnostic = Diagnostic::new(Severity::Error, ErrorCode::E2408, reason)
-                .with_label(Label::primary(
-                    span,
-                    "exclusive ownership cannot be established",
-                ))
-                .with_help(help);
+            let mut diagnostic =
+                Diagnostic::new(Severity::Error, ErrorCode::E2408, reason.message())
+                    .with_label(Label::primary(
+                        span,
+                        "exclusive ownership cannot be established",
+                    ))
+                    .with_help(help);
             if dependent > 0 {
                 let uses = if dependent == 1 {
                     "use depends on this escape and is"
@@ -811,7 +879,7 @@ impl TypeChecker {
         &mut self,
         state: &mut OwnershipState,
         span: Span,
-        reason: &'static str,
+        reason: OwnershipReason,
         diagnostic: Diagnostic,
     ) {
         let Some(condition) = state
@@ -1229,10 +1297,9 @@ impl TypeChecker {
             // bodies are all summarized.
             let callee = self.known_callee(state, expr);
             if callee.is_none() {
-                state.loan_errors.push((
-                    expr.span(),
-                    "non-Sync task loans require a statically known callee",
-                ));
+                state
+                    .loan_errors
+                    .push((expr.span(), OwnershipReason::LoanUnknownCallee));
             }
             for value in loan_values {
                 state.loan_exprs.insert(value.span(), value.id());
@@ -1257,15 +1324,14 @@ impl TypeChecker {
                         region: state.region(),
                     });
                     if state.deferred > 0 {
-                        state.loan_errors.push((
-                            value.span(),
-                            "non-Sync task loans cannot start inside `defer`",
-                        ));
+                        state
+                            .loan_errors
+                            .push((value.span(), OwnershipReason::LoanDefer));
                     }
                 } else {
                     state
                         .loan_errors
-                        .push((value.span(), "cannot establish the task loan identity"));
+                        .push((value.span(), OwnershipReason::LoanUnknownIdentity));
                 }
             }
             if let Some(task) = result {
@@ -1442,10 +1508,9 @@ fn loan_intervals(
         let value = state.graph.root(loan.value);
         let task = state.graph.root(loan.task);
         if moved.get(&value).is_some_and(|tick| *tick <= start) {
-            state.loan_errors.push((
-                span,
-                "cannot lend a non-Sync value after permanent transfer",
-            ));
+            state
+                .loan_errors
+                .push((span, OwnershipReason::LoanTransferred));
         }
         let end = loan
             .region
@@ -1453,18 +1518,18 @@ fn loan_intervals(
             .filter(|end| *end > start && task_counts[&task] == 1)
             .unwrap_or(usize::MAX);
         let reason = if state.graph.locks[value].is_some() {
-            Some("cannot lend a protected non-Sync value to a task")
+            Some(OwnershipReason::LoanProtected)
         } else if state.graph.borrowed[value] {
-            Some("cannot lend a borrowed non-Sync value to a task")
+            Some(OwnershipReason::LoanBorrowed)
         } else if state.graph.unconditional_escaped[value] {
-            Some("cannot lend a non-Sync value whose alias may have escaped")
+            Some(OwnershipReason::LoanEscaped)
         } else if state.graph.loan_unsupported[value] {
-            Some("cannot lend this non-Sync type to a task")
+            Some(OwnershipReason::LoanUnsupported)
         } else if state.graph.origins[value] != loan.loop_id {
             // Each iteration would lend the same value again.
-            Some("cannot lend a non-Sync value created outside this loop iteration")
+            Some(OwnershipReason::LoanLoop)
         } else if state.graph.escaped[value] {
-            let reason = "cannot lend a non-Sync value whose alias may have escaped";
+            let reason = OwnershipReason::LoanEscaped;
             state
                 .conditional_sites
                 .insert((span, reason), EscapeCondition::Component(value));
@@ -1489,7 +1554,7 @@ fn loan_intervals(
                 .or_insert(state.boundary_spans[&(value, *previous)]);
             state
                 .loan_errors
-                .push((span, "non-Sync value already has an outstanding task loan"));
+                .push((span, OwnershipReason::LoanOutstanding));
         }
         ranges.push((start, end, elsewhere));
     }
@@ -1571,16 +1636,16 @@ fn with_boundary_witness(
 }
 
 /// Repair advice for a rejected task loan, specific to its reason.
-fn loan_help(reason: &str) -> &'static str {
-    if reason.contains("borrowed") {
+fn loan_help(reason: OwnershipReason) -> &'static str {
+    if matches!(reason, OwnershipReason::LoanBorrowed) {
         "parameters, fields, globals and results of calls to functions without `@sending` are borrowed; lend a local literal, a `new` value or a `@sending` call result instead, or use FrozenArray/FrozenMap for snapshots or Mutex<Array<T>>/Mutex<Map<K, V>> for shared mutation"
-    } else if reason.contains("loop iteration") {
+    } else if matches!(reason, OwnershipReason::LoanLoop) {
         "create the value inside the loop body so each iteration lends its own value, or share it through Mutex"
-    } else if reason.contains("stays lent") {
+    } else if matches!(reason, OwnershipReason::LoanConditionalJoin) {
         "write the join in the same block as the call that lent the value, outside any branch, or stop using the value after the call"
-    } else if reason.contains("defer") {
+    } else if matches!(reason, OwnershipReason::LoanDefer) {
         "start the task outside `defer`"
-    } else if reason.contains("protected") {
+    } else if matches!(reason, OwnershipReason::LoanProtected) {
         "keep protected references inside the lock, or copy Sync data out of it"
     } else {
         "join the task before using the value or its aliases again; use FrozenArray/FrozenMap for snapshots or Mutex<Array<T>>/Mutex<Map<K, V>> for shared mutation"
@@ -1603,11 +1668,11 @@ thread_local! { static COUNTS: std::cell::Cell<(usize, usize, usize)> = const { 
 struct LockEscapes {
     order: Vec<usize>,
     /// `(span, root cause, reason)` per finding.
-    by_root: HashMap<usize, Vec<(Span, bool, &'static str)>>,
+    by_root: HashMap<usize, Vec<(Span, bool, OwnershipReason)>>,
 }
 
 impl LockEscapes {
-    fn add(&mut self, root: usize, span: Span, cause: bool, reason: &'static str) {
+    fn add(&mut self, root: usize, span: Span, cause: bool, reason: OwnershipReason) {
         let found = self.by_root.entry(root).or_insert_with(|| {
             self.order.push(root);
             Vec::new()
@@ -1617,7 +1682,7 @@ impl LockEscapes {
 
     /// `(span, reason, dependent uses)` per reported error, skipping spans in
     /// `reported`.
-    fn primaries(mut self, reported: &mut HashSet<Span>) -> Vec<(Span, &'static str, usize)> {
+    fn primaries(mut self, reported: &mut HashSet<Span>) -> Vec<(Span, OwnershipReason, usize)> {
         let mut out = Vec::with_capacity(self.order.len());
         for root in self.order {
             let mut found = self.by_root.remove(&root).unwrap_or_default();
@@ -1661,6 +1726,55 @@ mod tests {
             .into_iter()
             .filter(|d| d.severity == Severity::Error)
             .collect()
+    }
+
+    #[test]
+    fn structured_ownership_reasons_preserve_help_categories() {
+        for (reason, help) in [
+            (
+                OwnershipReason::LoanBorrowed,
+                "parameters, fields, globals and results of calls to functions without `@sending` are borrowed; lend a local literal, a `new` value or a `@sending` call result instead, or use FrozenArray/FrozenMap for snapshots or Mutex<Array<T>>/Mutex<Map<K, V>> for shared mutation",
+            ),
+            (
+                OwnershipReason::LoanLoop,
+                "create the value inside the loop body so each iteration lends its own value, or share it through Mutex",
+            ),
+            (
+                OwnershipReason::LoanConditionalJoin,
+                "write the join in the same block as the call that lent the value, outside any branch, or stop using the value after the call",
+            ),
+            (OwnershipReason::LoanDefer, "start the task outside `defer`"),
+            (
+                OwnershipReason::LoanProtected,
+                "keep protected references inside the lock, or copy Sync data out of it",
+            ),
+        ] {
+            assert_eq!(loan_help(reason), help);
+        }
+        for reason in [
+            OwnershipReason::LoanUnjoined,
+            OwnershipReason::AccessTransferred,
+            OwnershipReason::LoanUnknownCallee,
+            OwnershipReason::LoanUnknownIdentity,
+            OwnershipReason::LoanTransferred,
+            OwnershipReason::LoanEscaped,
+            OwnershipReason::LoanUnsupported,
+            OwnershipReason::LoanOutstanding,
+        ] {
+            assert_eq!(
+                loan_help(reason),
+                "join the task before using the value or its aliases again; use FrozenArray/FrozenMap for snapshots or Mutex<Array<T>>/Mutex<Map<K, V>> for shared mutation"
+            );
+        }
+        for (reason, protected) in [
+            (OwnershipReason::ProtectedUse, true),
+            (OwnershipReason::ProtectedStore, true),
+            (OwnershipReason::ProtectedEscape, true),
+            (OwnershipReason::TransferBorrowed, false),
+            (OwnershipReason::TransferEscaped, false),
+        ] {
+            assert_eq!(reason.is_protected_escape(), protected);
+        }
     }
 
     #[test]

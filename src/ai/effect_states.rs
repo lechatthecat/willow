@@ -337,13 +337,17 @@ impl Analysis {
         for (i, f) in snapshot.functions.iter().enumerate() {
             let boundary_masks = BoundaryMasks::new(snapshot, &index, i);
             for unresolved in &f.unresolved {
-                let slot = match unresolved.as_str() {
-                    "function-flow-external-escape" => Some(7),
-                    "function-flow-unknown-storage" => Some(8),
-                    "function-flow-candidate-limit" => Some(9),
-                    "function-flow-depth-limit" => Some(10),
-                    "function-flow-unresolved-source" => Some(11),
-                    _ => None,
+                use super::unresolved::UnresolvedReason;
+                use crate::semantic::function_flow::FunctionFlowReason;
+                let slot = match unresolved {
+                    UnresolvedReason::FunctionFlow(reason) => Some(match reason {
+                        FunctionFlowReason::ExternalEscape => 7,
+                        FunctionFlowReason::UnknownStorage => 8,
+                        FunctionFlowReason::CandidateLimit => 9,
+                        FunctionFlowReason::DepthLimit => 10,
+                        FunctionFlowReason::UnresolvedSource => 11,
+                    }),
+                    UnresolvedReason::Target(_) => None,
                 };
                 if let Some(slot) = slot {
                     result.reason(
@@ -626,7 +630,7 @@ impl Analysis {
             .unresolved
             .iter()
             .filter(|reason| {
-                !(reason.starts_with("function-flow-")
+                !(matches!(reason, super::unresolved::UnresolvedReason::FunctionFlow(_))
                     || named_indirect && reason.as_str() == "indirect-or-unresolved")
             })
             .peekable();
@@ -650,7 +654,7 @@ impl Analysis {
                     masks.reason(reason),
                     1,
                     f.locations.first(),
-                    Some(reason),
+                    Some(&reason.as_str()),
                 );
             }
         }
@@ -1216,7 +1220,11 @@ mod tests {
         let site = &mut s.semantic.effect_calls.get_mut("f0").unwrap()[0];
         site.indirect = Some("callback".into());
         site.fallback.push(reason.into());
-        s.functions[0].unresolved.push(reason.into());
+        s.functions[0]
+            .unresolved
+            .push(super::unresolved::UnresolvedReason::FunctionFlow(
+                crate::semantic::function_flow::FunctionFlowReason::UnknownStorage,
+            ));
         for function in &mut s.functions {
             function.unknown = true;
             function.runtime_effects = RuntimeEffects::ALL.bits();
@@ -1241,6 +1249,25 @@ mod tests {
                 .any(|reason| reason.code == UnknownReasonCode::FunctionFlowUnknownStorage)
         );
     }
+    #[test]
+    fn unresolved_target_with_flow_like_name_is_not_silently_filtered() {
+        for name in ["function-flow-rephrased-target", "rephrased-target"] {
+            let mut s = fixture(1);
+            s.functions[0].unknown = true;
+            s.functions[0].runtime_effects = RuntimeEffects::ALL.bits();
+            s.functions[0].unresolved.push(name.into());
+            let states = Analysis::new(&s).typed_output(0);
+            assert!(
+                states
+                    .iter()
+                    .any(|state| state.unknown_reasons.iter().any(|reason| {
+                        reason.code == UnknownReasonCode::UnresolvedCallee
+                            && reason.callee.as_deref() == Some(name)
+                    }))
+            );
+        }
+    }
+
     fn output(s: &Snapshot, i: usize) -> Value {
         Analysis::new(s).output(i)
     }

@@ -1116,18 +1116,9 @@ impl TypeChecker {
             let Some(cause) = resolved.get(&primary) else {
                 continue;
             };
-            diagnostic
-                .labels
-                .retain(|label| !label.message.starts_with("captured variable `"));
-            diagnostic
-                .notes
-                .retain(|note| !note.starts_with("captured variable `"));
+            diagnostic.clear_capture_witness();
             if let Some(cause) = cause {
-                if cause.span.file_id == primary.file_id {
-                    diagnostic.labels.push((**cause).clone());
-                } else {
-                    diagnostic.notes.push(cause.message.clone());
-                }
+                diagnostic.set_capture_witness(cause);
             }
         }
         self.local.capture_flow.resolved.extend(resolved);

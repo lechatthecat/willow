@@ -18,6 +18,7 @@ mod packages;
 pub mod parallel;
 pub mod query_result;
 mod rename;
+mod unresolved;
 pub mod verify;
 use crate::id_collections::IdMap;
 pub use packages::{ModuleEvidence, ModuleIdentity, SymbolIdentity, UpdateDelta};
@@ -126,7 +127,7 @@ pub struct Function {
     pub callees: Vec<String>,
     pub runtime_effects: u8,
     pub unknown: bool,
-    pub unresolved: Vec<String>,
+    pub unresolved: Vec<unresolved::UnresolvedReason>,
 }
 
 impl Function {
@@ -1849,7 +1850,8 @@ where
         edges: &mut HashMap<CallKey, BTreeSet<String>>,
     ) {
         let (unit, capture) = (self.unit, self.capture);
-        let mut flow_reasons: HashMap<FunctionId, BTreeSet<String>> = HashMap::new();
+        let mut flow_reasons: HashMap<FunctionId, BTreeSet<unresolved::UnresolvedReason>> =
+            HashMap::new();
         let mut unknown_masks = HashMap::<FunctionId, u8>::new();
         let mut located_unknown = std::collections::HashSet::new();
         for (caller, span, target, _) in &capture.semantic.call_sites {
@@ -1878,10 +1880,12 @@ where
             }
         }
         for call in &capture.indirect.calls {
-            flow_reasons
-                .entry(call.caller)
-                .or_default()
-                .extend(call.unknown_reasons.iter().cloned());
+            flow_reasons.entry(call.caller).or_default().extend(
+                call.unknown_reasons
+                    .iter()
+                    .copied()
+                    .map(unresolved::UnresolvedReason::FunctionFlow),
+            );
         }
         for (&id, sites) in capture.graph.iter() {
             let key = (self.resolve)(unit, id);
@@ -1916,9 +1920,9 @@ where
             }
             if unknown {
                 unresolved.insert(if capture.templates.contains(&id) {
-                    generics::UNINSTANTIATED.to_string()
+                    generics::UNINSTANTIATED.into()
                 } else {
-                    "indirect-or-unresolved".to_string()
+                    "indirect-or-unresolved".into()
                 });
             }
             let mut bits = if unknown {
@@ -1959,7 +1963,8 @@ where
                 } else {
                     unknown = true;
                     bits |= RuntimeEffects::ALL.bits() & sites.transmission_mask(target).bits();
-                    unresolved.insert(format!("{}#{}", self.paths[&key_target.0], key_target.1));
+                    unresolved
+                        .insert(format!("{}#{}", self.paths[&key_target.0], key_target.1).into());
                 }
             }
             let node = nodes.get_mut(&key).unwrap();

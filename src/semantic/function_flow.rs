@@ -5,7 +5,9 @@
 mod bounds;
 #[cfg(test)]
 mod construction_tests;
+mod reason;
 mod signature;
+pub use reason::FunctionFlowReason;
 mod solver;
 use crate::diagnostics::Span;
 use crate::id_collections::IdMap;

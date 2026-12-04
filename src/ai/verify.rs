@@ -144,7 +144,34 @@ pub struct DiagnosticFact {
     pub locations: Vec<Site>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undetermined: bool,
+    // Public diagnostic output stays unchanged. Saved baselines use the explicit
+    // storage view below so classification survives save/load and prose edits.
+    #[serde(default, skip_serializing)]
+    pub(crate) invalid_join: bool,
 }
+/// Private persistence view; report diagnostics deliberately omit semantic flags.
+struct StoredDiagnostics<'a>(&'a [DiagnosticFact]);
+impl Serialize for StoredDiagnostics<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        #[derive(Serialize)]
+        struct StoredFact<'a> {
+            #[serde(flatten)]
+            fact: &'a DiagnosticFact,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            invalid_join: bool,
+        }
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for fact in self.0 {
+            seq.serialize_element(&StoredFact {
+                fact,
+                invalid_join: fact.invalid_join,
+            })?;
+        }
+        seq.end()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Site {
@@ -162,6 +189,7 @@ impl DiagnosticEmitter for Diagnostics {
     fn emit(&mut self, d: &Diagnostic, sources: &dyn SourceLookup) -> std::io::Result<()> {
         self.facts.push(DiagnosticFact {
             undetermined: d.undetermined,
+            invalid_join: d.invalid_join,
             code: d.code.as_str().into(),
             severity: d.severity.as_str().into(),
             message: d.message.clone(),
@@ -706,7 +734,7 @@ impl Serialize for Baseline {
         wire.serialize_field("compatibility", &self.compatibility)?;
         wire.serialize_field("revision", &self.revision)?;
         wire.serialize_field("complete", &self.complete)?;
-        wire.serialize_field("diagnostics", &self.diagnostics)?;
+        wire.serialize_field("diagnostics", &StoredDiagnostics(&self.diagnostics))?;
         wire.serialize_field("facts", &self.facts)?;
         wire.serialize_field("inputs", &self.inputs)?;
         wire.end()
@@ -744,7 +772,8 @@ pub struct Effects {
     pub changed: Vec<Change<EffectState>>,
     pub new_e2604: Vec<DiagnosticFact>,
     /// Stable wire name for newly invalid task joins.
-    pub newly_non_awaitable: Vec<DiagnosticFact>,
+    #[serde(rename = "newly_non_awaitable")]
+    pub newly_invalid_joins: Vec<DiagnosticFact>,
 }
 #[derive(Debug, Serialize)]
 pub struct PublicApi {
@@ -1275,7 +1304,7 @@ impl Baseline {
             &self.compatibility,
             self.complete,
             &self.facts,
-            &self.diagnostics,
+            StoredDiagnostics(&self.diagnostics),
             &self.inputs,
         ))
     }
@@ -1324,6 +1353,7 @@ impl Baseline {
                 &diagnostic.code,
                 &diagnostic.severity,
                 &diagnostic.message,
+                diagnostic.invalid_join,
                 sites,
             ))?;
             let ordinal = occurrences.entry(identity.clone()).or_default();
@@ -1572,13 +1602,9 @@ impl Baseline {
                     .filter(|d| d.code == "E2604")
                     .cloned()
                     .collect(),
-                newly_non_awaitable: added
+                newly_invalid_joins: added
                     .iter()
-                    .filter(|d| {
-                        d.code == "E0201"
-                            && (d.message.starts_with("no method `join` on type")
-                                || d.message.starts_with("no method `join_result` on type"))
-                    })
+                    .filter(|d| d.code == "E0201" && d.invalid_join)
                     .cloned()
                     .collect(),
             },

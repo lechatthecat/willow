@@ -94,7 +94,11 @@ impl From<&Function> for FunctionRecord {
             callees: Some(f.callees.clone()),
             runtime_effects: f.runtime_effects,
             unknown: f.unknown,
-            unresolved: f.unresolved.clone(),
+            unresolved: f
+                .unresolved
+                .iter()
+                .map(|reason| reason.as_str().to_owned())
+                .collect(),
         }
     }
 }

@@ -2874,6 +2874,7 @@ fn semantic_diff_undetermined_classification_survives_rewording() {
             ("E0201", false, true),
         ] {
             let fact = DiagnosticFact {
+                invalid_join: false,
                 code: code.into(),
                 severity: "error".into(),
                 message: message.into(),
@@ -2907,6 +2908,7 @@ fn semantic_diff_undetermined_classification_survives_rewording() {
     }
     for (code, severity) in [("E2610", "error"), ("E2620", "warning")] {
         a.baseline.diagnostics = vec![DiagnosticFact {
+            invalid_join: false,
             code: code.into(),
             severity: severity.into(),
             message: "UNKNOWN".into(),

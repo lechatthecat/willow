@@ -577,6 +577,7 @@ impl TypeChecker {
                         self.diagnostic_type_name(obj_ty)
                     ),
                 )
+                .with_missing_method(method_name)
                 .with_label(Label::primary(span, "unknown method"));
                 if let Some(suggestion) =
                     suggest_similar_name(method_name, AdtMethod::OPTION_NAMES.iter())
@@ -634,6 +635,7 @@ impl TypeChecker {
                         self.diagnostic_type_name(obj_ty)
                     ),
                 )
+                .with_missing_method(method_name)
                 .with_label(Label::primary(span, "unknown method"));
                 let methods = match obj_ty {
                     Type::String => {
