@@ -271,6 +271,14 @@ task bound to a local that is never read is warning W0803. See the
 [task example](example/spawn_await.wi) and the
 [same-task call example](example/same_task_await.wi).
 
+`willow debug file.wi` is a non-interactive shorthand for
+`willow run file.wi --debug`: it compiles in debug mode, runs the program, and
+returns its exit status. It does not launch a debugger or offer stepping or
+breakpoints. Use `run` for project directories, program arguments after `--`,
+or release mode. Both commands isolate each invocation's executable in a
+new temporary directory and remove the directory and compiler artifacts after
+the child exits or compilation fails.
+
 ## Integer overflow checks
 
 Integer arithmetic is checked in debug and release builds. Turn the checks off
