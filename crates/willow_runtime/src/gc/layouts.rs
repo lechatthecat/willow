@@ -182,7 +182,9 @@ pub(super) fn try_release_guard(address: usize) -> Option<ReleaseGuard> {
 
 #[cfg(test)]
 pub(super) fn with_exclusive_registry(action: impl FnOnce()) {
-    let _guard = registry().write().unwrap();
+    let _guard = registry()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     action();
 }
 
@@ -190,7 +192,7 @@ pub(super) fn with_exclusive_registry(action: impl FnOnce()) {
 pub(super) fn references(key: GcLayoutDescriptor) -> usize {
     registry()
         .read()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entries
         .get(&key)
         .map_or(0, |entry| entry.0.references.load(Ordering::Relaxed))
@@ -214,16 +216,20 @@ mod tests {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .live_entries();
+        let initial_references = references(shape);
         let first = acquire(shape);
         assert!(
             std::panic::catch_unwind(|| {
-                let _guard = registry().write().unwrap();
+                let _guard = registry()
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 panic!("injected descriptor registry poison");
             })
             .is_err()
         );
         assert!(registry().is_poisoned());
         assert_eq!(acquire(shape), first);
+        assert_eq!(references(shape), initial_references + 2);
         let second = acquire(GcLayoutDescriptor { size: 128, ..shape });
         assert_ne!(first, second);
         release(first);
@@ -236,11 +242,8 @@ mod tests {
                 .live_entries(),
             baseline
         );
-        let held = registry()
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(try_release_guard(first).is_none());
-        drop(held);
+        assert_eq!(references(shape), initial_references);
+        with_exclusive_registry(|| assert!(try_release_guard(first).is_none()));
     }
 
     #[test]
