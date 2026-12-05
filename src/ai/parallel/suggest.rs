@@ -436,6 +436,7 @@ pub fn prepare_request(
         );
         let mut edits = Vec::new();
         for candidate in candidates {
+            let (indent, newline) = ranges.line_layout(source, candidate.spans[0].start)?;
             let mut starts = String::new();
             let mut joins = Vec::with_capacity(2);
             for (site, statement) in candidate.sites.into_iter().zip(&candidate.spans) {
@@ -450,7 +451,13 @@ pub fn prepare_request(
                 let call = source
                     .get(call_range.0..call_range.1)
                     .context("invalid call range")?;
-                starts.push_str(&format!("let {name} = spawn {};\n", call.trim()));
+                // The original prefix already indents the first spawn. Each
+                // inserted newline needs the same prefix, including the one
+                // before the first original statement becomes a join.
+                starts.push_str(&format!(
+                    "let {name} = spawn {};{newline}{indent}",
+                    call.trim()
+                ));
                 joins.push((expression.0, expression.1, format!("{name}.join()")));
             }
             edits.push((candidate.spans[0].start, candidate.spans[0].start, starts));
@@ -489,6 +496,7 @@ pub fn prepare_request(
 struct SourceRanges {
     tokens: Vec<crate::lexer::token::Token>,
     closes: Vec<usize>,
+    line_starts: Vec<usize>,
 }
 impl SourceRanges {
     fn new(source: &str) -> Result<Self> {
@@ -509,7 +517,39 @@ impl SourceRanges {
             }
         }
         ensure!(stack.is_empty(), "unmatched call delimiter");
-        Ok(Self { tokens, closes })
+        // Index once per source, rather than scanning back over an arbitrarily
+        // long line for every selected pair (including compact single-line code).
+        let line_starts = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
+            .collect();
+        Ok(Self {
+            tokens,
+            closes,
+            line_starts,
+        })
+    }
+    fn line_layout<'a>(&self, source: &'a str, offset: usize) -> Result<(&'a str, &'static str)> {
+        let line = self.line_starts.partition_point(|&start| start <= offset) - 1;
+        let prefix = source
+            .get(self.line_starts[line]..offset)
+            .context("invalid statement line range")?;
+        let indent_len = prefix
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        // Use this line's terminator, falling back to the previous one for an
+        // unterminated last line, and LF for a file with no line terminators.
+        let next_line = self
+            .line_starts
+            .get(line + 1)
+            .copied()
+            .unwrap_or(self.line_starts[line]);
+        let newline = if next_line >= 2 && source.as_bytes()[next_line - 2] == b'\r' {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        Ok((&prefix[..indent_len], newline))
     }
     fn ungroup(&self, mut start: usize, mut end: usize) -> (usize, usize) {
         while start < end && self.closes[start] == end - 1 {
@@ -573,5 +613,52 @@ impl SourceRanges {
             expression,
             (self.tokens[start].span.start, self.tokens[end - 1].span.end),
         ))
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::SourceRanges;
+
+    #[test]
+    fn source_line_layout_uses_local_terminators_and_only_leading_whitespace() {
+        for (source, marker, indent, newline) in [
+            ("call();", "call", "", "\n"),
+            ("  call();", "call", "  ", "\n"),
+            ("\tcall();\r\n", "call", "\t", "\r\n"),
+            ("\t  call();\n", "call", "\t  ", "\n"),
+            ("// first\r\n    call();", "call", "    ", "\r\n"),
+            ("// first\n    call();", "call", "    ", "\n"),
+            ("// first\r\n  call();\n", "call", "  ", "\n"),
+            ("// first\n  call();\r\n", "call", "  ", "\r\n"),
+            ("  /* 日本語 */ call();\r\n", "call", "  ", "\r\n"),
+            ("  { earlier(); call(); }", "call", "  ", "\n"),
+            ("\n\r\ncall();", "call", "", "\r\n"),
+        ] {
+            let ranges = SourceRanges::new(source).unwrap();
+            assert_eq!(
+                ranges
+                    .line_layout(source, source.find(marker).unwrap())
+                    .unwrap(),
+                (indent, newline),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_line_layout_indexes_each_line_once() {
+        for count in [8, 32, 128] {
+            for separator in ["", "\r\n\t"] {
+                let source = format!("\t{}", format!("call();{separator}").repeat(count));
+                let ranges = SourceRanges::new(&source).unwrap();
+                let lines = if separator.is_empty() { 1 } else { count + 1 };
+                assert_eq!(ranges.line_starts.len(), lines);
+                for (offset, _) in source.match_indices("call") {
+                    assert_eq!(ranges.line_layout(&source, offset).unwrap().0, "\t");
+                }
+                eprintln!("layout calls={count} indexed_lines={lines} lookups={count}");
+            }
+        }
     }
 }

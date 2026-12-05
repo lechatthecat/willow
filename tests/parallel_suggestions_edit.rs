@@ -189,6 +189,128 @@ fn parallel_suggestion_edit_lifecycle_preserves_native_observations() {
 }
 
 #[test]
+fn parallel_suggestion_edit_preserves_indentation_and_line_endings() {
+    for unit in ["    ", "\t", " \t "] {
+        for newline in ["\n", "\r\n"] {
+            for nested in [false, true] {
+                for returns_value in [false, true] {
+                    let indent = unit.repeat(if nested { 2 } else { 1 });
+                    let declarations = if returns_value {
+                        "fn normalize(x:i64)->i64{return x & 255;}"
+                    } else {
+                        "class Label{pub code:i64;} fn normalize(x:Label){x.code=x.code & 255;}"
+                    };
+                    let setup = if returns_value {
+                        String::new()
+                    } else {
+                        format!(
+                            "{indent}let left=new Label(513);\n{indent}let right=new Label(514);\n"
+                        )
+                    };
+                    let (first, second, call_a, call_b, joined_a, joined_b, observe) =
+                        if returns_value {
+                            (
+                                "let a: i64 = normalize(513);",
+                                "let b = normalize(514);",
+                                "normalize(513)",
+                                "normalize(514)",
+                                "let a: i64 = __willow_parallel_task_0.join();",
+                                "let b = __willow_parallel_task_1.join();",
+                                format!("{indent}println(a);\n{indent}println(b);\n"),
+                            )
+                        } else {
+                            (
+                                "normalize(left);",
+                                "normalize(right);",
+                                "normalize(left)",
+                                "normalize(right)",
+                                "__willow_parallel_task_0.join();",
+                                "__willow_parallel_task_1.join();",
+                                format!(
+                                    "{indent}println(left.code);\n{indent}println(right.code);\n"
+                                ),
+                            )
+                        };
+                    // A method body nests inside a class block and is an
+                    // existing selectable body; do not expand eligibility to
+                    // conditional control flow just to exercise deeper layout.
+                    let open = if nested {
+                        format!("class Runner {{\n{unit}pub static fn run() {{\n")
+                    } else {
+                        "fn main() {\n".into()
+                    };
+                    let close = if nested {
+                        format!("{unit}}}\n}}\nfn main() {{ Runner::run(); }}\n")
+                    } else {
+                        "}\n".into()
+                    };
+                    let prefix = format!(
+                        "// untouched 日本語\n{declarations}\n{open}{setup}{indent}// before calls\n"
+                    );
+                    let between =
+                        format!(" // first call\n\n{indent}/* between calls */\n{indent}");
+                    let suffix = format!(" // second call\n{observe}{close}// untouched end\n");
+                    let source = format!("{prefix}{indent}{first}{between}{second}{suffix}")
+                        .replace('\n', newline);
+                    let expected = format!("{prefix}{indent}let __willow_parallel_task_0 = spawn {call_a};\n{indent}let __willow_parallel_task_1 = spawn {call_b};\n{indent}{joined_a}{between}{joined_b}{suffix}")
+                        .replace('\n', newline);
+                    let f = Fixture::new(&source);
+                    let original = f.compile_and_observe("original");
+                    assert_eq!(original, ["1\n2\n", "1\n2\n"]);
+                    let query = f.query(if nested { "Runner::run" } else { "main" });
+                    assert_eq!(query["result"]["eligible"], 1, "{query}");
+                    let transaction = f.prepare(&query, &[0]);
+                    let preview = f.edit("preview", &transaction);
+                    assert_eq!(preview["changes"][0]["before"], source);
+                    assert_eq!(preview["changes"][0]["after"], expected);
+                    assert_eq!(f.source(), source);
+                    let validated = f.edit("validate", &transaction);
+                    assert_eq!(validated["verification"]["complete"], true);
+                    f.edit("apply", &transaction);
+                    assert_eq!(f.source(), expected);
+                    success(&f.run(&["check", "main.wi"]));
+                    assert_eq!(f.compile_and_observe("transformed"), original);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_suggestion_edit_preserves_inline_and_multiline_layout() {
+    for (source, original_calls, expected_calls) in [
+        (
+            SAFE,
+            "let a=id(1);let b=id(2);",
+            "let __willow_parallel_task_0 = spawn id(1);\nlet __willow_parallel_task_1 = spawn id(2);\nlet a=__willow_parallel_task_0.join();let b=__willow_parallel_task_1.join();",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;}\r\n  fn main(){ /* 日本語 */ let a=id(1);let b=id(2);println(a);println(b);}",
+            "let a=id(1);let b=id(2);",
+            "let __willow_parallel_task_0 = spawn id(1);\r\n  let __willow_parallel_task_1 = spawn id(2);\r\n  let a=__willow_parallel_task_0.join();let b=__willow_parallel_task_1.join();",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;}\r\nfn main(){\n  let a=/* initializer */ ((id(\r\n    1\r\n  )));\n\tlet b=(spawn id(\n    2\n  )).join();\r\n  println(a);\n  println(b);\r\n}",
+            "let a=/* initializer */ ((id(\r\n    1\r\n  )));\n\tlet b=(spawn id(\n    2\n  )).join();",
+            "let __willow_parallel_task_0 = spawn id(\r\n    1\r\n  );\r\n  let __willow_parallel_task_1 = spawn id(\n    2\n  );\r\n  let a=/* initializer */ __willow_parallel_task_0.join();\n\tlet b=__willow_parallel_task_1.join();",
+        ),
+    ] {
+        let expected = source.replacen(original_calls, expected_calls, 1);
+        let f = Fixture::new(source);
+        let original = f.compile_and_observe("original");
+        let transaction = f.prepare(&f.query("main"), &[0]);
+        let preview = f.edit("preview", &transaction);
+        assert_eq!(preview["changes"][0]["after"], expected);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        f.edit("apply", &transaction);
+        assert_eq!(f.source(), expected);
+        success(&f.run(&["check", "main.wi"]));
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}
+
+#[test]
 fn parallel_suggestion_edit_rejects_wrong_revision_and_changed_sources() {
     let f = Fixture::new(SAFE);
     let query = f.query("main");
