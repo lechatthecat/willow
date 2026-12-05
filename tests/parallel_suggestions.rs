@@ -3182,3 +3182,132 @@ fn parallel_suggestions_argument_value_order_and_object_loans() {
         }
     }
 }
+
+#[test]
+fn parallel_suggestions_stdlib_origin_positions() {
+    let minimal = include_str!("../example/parallel_stdlib_origins.wi");
+    let direct = "import std::collections::Array; fn main(){let text=[\"a\",\"b\"].join(\"|\");println(text);println(\"done\");}";
+    let transitive = minimal.replace("let text = assemble(", "let text = forward(")
+        + "fn forward(parts:Array<String>)->String{return assemble(parts);}";
+    let registered = "import std::strings; fn main(){let parts=strings::lines(\"a\\nb\");println(parts.len());println(\"done\");}";
+    for (label, source, virtual_path, bundled) in [
+        (
+            "direct",
+            direct,
+            "<std>/collections.wi",
+            include_str!("../std/collections.wi"),
+        ),
+        (
+            "wrapper",
+            minimal,
+            "<std>/collections.wi",
+            include_str!("../std/collections.wi"),
+        ),
+        (
+            "transitive",
+            transitive.as_str(),
+            "<std>/collections.wi",
+            include_str!("../std/collections.wi"),
+        ),
+        (
+            "registered",
+            registered,
+            "<std>/strings.wi",
+            include_str!("../std/strings.wi"),
+        ),
+    ] {
+        let f = Fixture::new(source);
+        // A relative lookalike must never shadow the compiler's embedded bytes.
+        // Angle brackets are not legal filesystem names on Windows.
+        if !cfg!(windows) {
+            fs::create_dir(f.0.join("<std>")).unwrap();
+            fs::write(f.0.join(virtual_path), "wrong source").unwrap();
+        }
+        let report = f.query(Some("main"), &["--all", "--include-unknown", "--explain"]);
+        let candidates = report["result"]["candidates"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{label}: {report}");
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c["eligibility"] == "BLOCKED" && c["edit_available"] == false)
+        );
+        let human = f.run(&[
+            "suggest",
+            "parallel",
+            "main",
+            "--source",
+            "main.wi",
+            "--all",
+            "--include-unknown",
+            "--explain",
+        ]);
+        assert!(human.status.success());
+        let human = String::from_utf8(human.stdout).unwrap();
+        assert!(!human.contains("null:null"), "{human}");
+        assert!(!human.contains("position unavailable"), "{human}");
+        let ndjson = f.run(&[
+            "suggest",
+            "parallel",
+            "main",
+            "--source",
+            "main.wi",
+            "--all",
+            "--include-unknown",
+            "--explain",
+            "--format",
+            "ndjson",
+        ]);
+        assert!(ndjson.status.success());
+        assert_eq!(
+            report,
+            serde_json::from_slice::<Value>(&ndjson.stdout).unwrap()
+        );
+        let absolute = f.query(Some("main"), &["--all", "--explain", "--absolute-paths"]);
+        assert!(
+            std::path::Path::new(
+                absolute["result"]["candidates"][0]["spans"][0]["path"]
+                    .as_str()
+                    .unwrap()
+            )
+            .is_absolute()
+        );
+        let mut reasons = std::collections::BTreeSet::new();
+        for c in candidates {
+            for o in c["obligations"].as_array().unwrap() {
+                let at = &o["origin"];
+                if at["path"] != virtual_path {
+                    continue;
+                }
+                reasons.insert(o["reason_code"].as_str().unwrap());
+                let start = at["start"].as_u64().unwrap() as usize;
+                let end = at["end"].as_u64().unwrap() as usize;
+                assert!(start < end && end <= bundled.len());
+                let prefix = &bundled[..start];
+                let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+                let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+                assert_eq!(at["line"], line, "{label}: {at}");
+                assert_eq!(at["column"], column, "{label}: {at}");
+                assert!(at.get("unavailable_reason").is_none());
+                assert!(
+                    human.contains(&format!("origin {virtual_path}:{line}:{column}")),
+                    "{human}"
+                );
+                assert!(
+                    absolute["result"]["candidates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|c| c["obligations"].as_array().unwrap())
+                        .any(|o| o["origin"] == *at)
+                );
+            }
+        }
+        assert!(reasons.contains("CONTROL_FLOW"), "{label}: {report}");
+        assert!(reasons.contains("PANIC_ORDER"), "{label}: {report}");
+        if label != "registered" {
+            assert!(reasons.contains("NATIVE_UNKNOWN"), "{label}: {report}");
+        }
+        assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
+        assert!(!f.0.join(".willow-edits").exists());
+    }
+}

@@ -1,0 +1,12 @@
+import std::collections::Array;
+
+// Unicode source columns: 日本 😀.
+fn assemble(parts: Array<String>) -> String {
+    return parts.join("|");
+}
+
+fn main() {
+    let text = assemble(["a", "b"]);
+    println(text);
+    println("done");
+}

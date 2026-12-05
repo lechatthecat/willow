@@ -683,7 +683,8 @@ impl DirectSession {
                 .saturating_sub(preview.work.declarations),
         }))
     }
-    fn source(&mut self, path: &str) -> Result<&SourceIndex> {
+    /// Index revision-matched filesystem or compiler-bundled source once per session.
+    pub fn source(&mut self, path: &str) -> Result<&SourceIndex> {
         if !self.sources.contains_key(path) {
             let expected = self
                 .session

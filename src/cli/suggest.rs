@@ -2,7 +2,6 @@ use super::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use willow_compiler::ai::{
-    DisplayPosition, Location,
     direct::{DirectSession, Resolution, SelectorFilter},
     parallel::suggest,
 };
@@ -201,47 +200,92 @@ fn execute(options: Options, warnings: &mut usize) -> Result<Value> {
         }
     }
     report.present(options.all, options.unknown, options.explain);
-    let mut sources = HashMap::new();
-    for candidate in &mut report.candidates {
-        for at in candidate.spans.iter_mut().chain(
-            candidate
-                .obligations
-                .iter_mut()
-                .flat_map(|o| std::iter::once(&mut o.witness).chain(o.origin.as_mut())),
-        ) {
-            display(at, &root, options.absolute, &mut sources)?;
+    let mut result = serde_json::to_value(report)?;
+    let mut unavailable_sources = HashMap::new();
+    for candidate in result["candidates"].as_array_mut().unwrap() {
+        for at in candidate["spans"].as_array_mut().unwrap() {
+            display(
+                at,
+                &root,
+                options.absolute,
+                &mut session,
+                &mut unavailable_sources,
+            );
+        }
+        for obligation in candidate["obligations"].as_array_mut().unwrap() {
+            for key in ["witness", "origin"] {
+                if !obligation[key].is_null() {
+                    display(
+                        &mut obligation[key],
+                        &root,
+                        options.absolute,
+                        &mut session,
+                        &mut unavailable_sources,
+                    );
+                }
+            }
         }
     }
-    Ok(
-        json!({"schema":1,"kind":"suggest.parallel","status":"ok","revision":report.revision,"result":report}),
-    )
+    let mut value =
+        json!({"schema":1,"kind":"suggest.parallel","status":"ok","revision":result["revision"]});
+    value["result"] = result;
+    Ok(value)
 }
 
 fn display(
-    at: &mut Location,
+    at: &mut Value,
     root: &std::path::Path,
     absolute: bool,
-    sources: &mut HashMap<String, willow_compiler::ai::direct::SourceIndex>,
-) -> Result<()> {
-    // SourceIndex indexes lines once; Unicode columns use the direct CLI rules.
-    if !sources.contains_key(&at.path)
-        && let Ok(text) = std::fs::read_to_string(&at.path)
-    {
-        sources.insert(
-            at.path.clone(),
-            willow_compiler::ai::direct::SourceIndex::new(text),
+    session: &mut DirectSession,
+    unavailable_sources: &mut HashMap<String, String>,
+) {
+    let path = at["path"].as_str().unwrap();
+    let start = at["start"].as_u64().unwrap() as usize;
+    // Reuse the direct CLI's revision-checked embedded source mapping and Unicode
+    // index. Cache failed loads too, so repeated evidence never repeats file I/O.
+    let position = if let Some(reason) = unavailable_sources.get(path) {
+        Err(reason.clone())
+    } else {
+        match session.source(path) {
+            Ok(source) => source.position(start).map_err(|error| error.to_string()),
+            Err(error) => {
+                let reason = format!("{error:#}");
+                unavailable_sources.insert(path.to_owned(), reason.clone());
+                Err(reason)
+            }
+        }
+    };
+    if !absolute && let Ok(relative) = std::path::Path::new(path).strip_prefix(root) {
+        at["path"] = json!(
+            relative
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
         );
     }
-    if let Some(source) = sources.get(&at.path) {
-        let (line, column) = source.position(at.start)?;
-        at.display = Some(Box::new(DisplayPosition { line, column }));
+    match position {
+        Ok((line, column)) => {
+            at["line"] = json!(line);
+            at["column"] = json!(column);
+        }
+        Err(reason) => {
+            at["line"] = Value::Null;
+            at["column"] = Value::Null;
+            at["unavailable_reason"] = json!(reason);
+        }
     }
-    if !absolute && let Ok(relative) = std::path::Path::new(&at.path).strip_prefix(root) {
-        at.path = relative
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
+}
+
+fn human_location(at: &Value) -> String {
+    let path = at["path"].as_str().unwrap();
+    match (at["line"].as_u64(), at["column"].as_u64()) {
+        (Some(line), Some(column)) => format!("{path}:{line}:{column}"),
+        _ => format!(
+            "{path} (position unavailable: {})",
+            at["unavailable_reason"]
+                .as_str()
+                .unwrap_or("source position was not resolved")
+        ),
     }
-    Ok(())
 }
 
 pub(super) fn run(args: &[String]) -> Result<i32> {
@@ -292,21 +336,14 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             );
             for obligation in candidate["obligations"].as_array().unwrap() {
                 println!(
-                    "  {} {} at {}:{}:{}: {}",
+                    "  {} {} at {}: {}",
                     obligation["status"].as_str().unwrap(),
                     obligation["reason_code"].as_str().unwrap(),
-                    obligation["witness"]["path"].as_str().unwrap(),
-                    obligation["witness"]["line"],
-                    obligation["witness"]["column"],
+                    human_location(&obligation["witness"]),
                     obligation["detail"].as_str().unwrap()
                 );
                 if !obligation["origin"].is_null() {
-                    println!(
-                        "    origin {}:{}:{}",
-                        obligation["origin"]["path"].as_str().unwrap(),
-                        obligation["origin"]["line"],
-                        obligation["origin"]["column"]
-                    );
+                    println!("    origin {}", human_location(&obligation["origin"]));
                 }
             }
         }
@@ -323,4 +360,137 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> willow_compiler::ai::Snapshot {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/example/parallel_stdlib_origins.wi"
+        );
+        willow_compiler::CompilerSession::new(path, "", &CompilerOptions::debug(), None)
+            .suggest_parallel_with_emitter(&mut willow_compiler::diagnostics::HumanEmitter)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn suggestion_positions_unavailable_are_explicit_and_cached() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "willow-suggestion-positions-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let path = fixture.0.join("main.wi");
+        let original = "fn main() {}";
+        std::fs::write(&path, original).unwrap();
+        let snapshot = willow_compiler::CompilerSession::new(
+            path.to_str().unwrap(),
+            "",
+            &CompilerOptions::debug(),
+            None,
+        )
+        .suggest_parallel_with_emitter(&mut willow_compiler::diagnostics::HumanEmitter)
+        .unwrap()
+        .0;
+        let path = std::fs::canonicalize(path).unwrap();
+        let root = PathBuf::from(&snapshot.workspace);
+        for (kind, reason) in [
+            ("unknown", "outside the analyzed workspace"),
+            ("missing", ""),
+            ("stale", "stale: source changed"),
+        ] {
+            for repeats in [8, 32, 128] {
+                std::fs::write(&path, "changed after analysis").unwrap();
+                if kind == "missing" {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                let target = if kind == "unknown" {
+                    "<std>/missing.wi"
+                } else {
+                    path.to_str().unwrap()
+                };
+                let mut session = DirectSession::new(snapshot.clone()).unwrap();
+                let mut failed = HashMap::new();
+                for i in 0..repeats {
+                    let mut at = json!({"path":target,"start":0,"end":1});
+                    display(&mut at, &root, true, &mut session, &mut failed);
+                    assert!(at["line"].is_null() && at["column"].is_null());
+                    let explanation = at["unavailable_reason"].as_str().unwrap();
+                    assert!(!explanation.is_empty() && explanation.contains(reason));
+                    let human = human_location(&at);
+                    assert!(human.contains("position unavailable") && human.contains(explanation));
+                    assert!(!human.contains("null:null"));
+                    let round_trip: Value =
+                        serde_json::from_str(&serde_json::to_string(&at).unwrap()).unwrap();
+                    assert_eq!(at, round_trip);
+                    // Repairing the file after the first attempt proves subsequent
+                    // witnesses reuse the cached failure instead of loading again.
+                    if i == 0 {
+                        std::fs::write(&path, original).unwrap();
+                    }
+                }
+                assert_eq!(failed.len(), 1);
+                println!(
+                    "unavailable-source kind={kind} witnesses={repeats} cached_failures={}",
+                    failed.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn suggestion_positions_validate_offsets_and_preserve_valid_siblings() {
+        let snapshot = snapshot();
+        let root = PathBuf::from(&snapshot.workspace);
+        let path = std::fs::canonicalize(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/example/parallel_stdlib_origins.wi"
+        ))
+        .unwrap();
+        let source = std::fs::read_to_string(&path).unwrap();
+        let unicode = source.find('日').unwrap();
+        let mut session = DirectSession::new(snapshot).unwrap();
+        let mut failed = HashMap::new();
+        for start in [unicode + 1, source.len() + 1, usize::MAX] {
+            let mut at = json!({"path":path,"start":start,"end":start});
+            display(&mut at, &root, false, &mut session, &mut failed);
+            assert!(at["line"].is_null() && at["column"].is_null());
+            assert!(
+                at["unavailable_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("byte is out of range")
+            );
+            assert!(!human_location(&at).contains("null:null"));
+        }
+        // Invalid spans must not poison the file's valid source index.
+        assert!(failed.is_empty());
+        for start in [0, unicode, source.len()] {
+            let mut at = json!({"path":path,"start":start,"end":start});
+            display(&mut at, &root, false, &mut session, &mut failed);
+            let prefix = &source[..start];
+            let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+            assert_eq!(at["line"], line);
+            assert_eq!(at["column"], column);
+            assert!(at.get("unavailable_reason").is_none());
+            assert_eq!(at["path"], "parallel_stdlib_origins.wi");
+            assert_eq!(
+                human_location(&at),
+                format!("parallel_stdlib_origins.wi:{line}:{column}")
+            );
+        }
+    }
 }
