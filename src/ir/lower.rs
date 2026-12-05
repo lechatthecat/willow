@@ -387,7 +387,7 @@ pub fn lower_program_with_partial(
     // Standalone callers still resolve builtin identity in the checker once.
     // Production already supplies these facts and never enters this adapter.
     if tables.builtin_calls.is_none() {
-        let (_, builtins) =
+        let (_, builtins, arm_leaves) =
             crate::semantic::type_checker::TypeChecker::resolved_effect_graph_and_builtins(program);
         return lower_program_except_partial(
             program,
@@ -396,7 +396,7 @@ pub fn lower_program_with_partial(
                 analysis_calls: tables.analysis_calls,
                 checked: tables.checked,
                 mutable_capture_declarations: Default::default(),
-                arm_leaves: tables.arm_leaves,
+                arm_leaves: tables.arm_leaves.or(Some(&arm_leaves)),
                 symbols: tables.symbols,
                 enum_variant_resolutions: tables.enum_variant_resolutions,
                 pattern_resolutions: tables.pattern_resolutions,

@@ -856,15 +856,18 @@ fn p61_generic_and_concrete_class_collisions_are_order_independent() {
 }
 
 #[test]
-fn p62_reserved_names_cannot_be_generic_templates() {
+fn reserved_runtime_types_cannot_be_generic_templates() {
     rejects(
         "class PanicInfo<T> { pub value: T; } fn main() {}",
         "reserved runtime type",
     );
-    rejects(
-        "fn recover<T>(x: T) -> T { return x; } fn main() {}",
-        "reserved builtin function",
+    // Builtin callable names may be shadowed by user generics. The native
+    // invocation perspectives live in builtin_name_resolution.
+    let (output, ok) = compile_and_run(
+        "fn recover<T>(x: T) -> T { return x; } fn main() { println(recover(42)); }",
     );
+    assert!(ok, "{output}");
+    assert_eq!(output, "42\n");
 }
 
 #[test]

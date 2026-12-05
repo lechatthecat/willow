@@ -224,7 +224,7 @@ impl ConcurrencyAnalyzer {
     }
 
     pub fn check_program(self, program: &Program) -> Self {
-        let (graph, calls) =
+        let (graph, calls, _) =
             crate::semantic::TypeChecker::resolved_effect_graph_and_builtins(program);
         let helpers = helpers_from_graph(program, &graph);
         self.check_program_with_helpers(program, &helpers, &calls)

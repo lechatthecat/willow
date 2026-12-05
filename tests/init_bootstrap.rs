@@ -196,7 +196,7 @@ fn instructions_json_and_sync_upgrade_preserve_user_bytes() {
     assert_eq!(value["agent"], "codex");
     assert_eq!(value["instruction_schema"], 4);
     let caps = value["capabilities"].as_object().unwrap();
-    assert_eq!(caps.len(), 14);
+    assert_eq!(caps.len(), 16);
     assert!(caps.values().all(|v| v == &serde_json::json!(true)));
     let current = value["markdown"].as_str().unwrap();
     let old = include_str!("fixtures/agent/v0/AGENTS.md");

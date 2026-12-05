@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn capability_flags_and_independent_omission() {
         let disabled = serde_json::to_value(AgentCapabilities::default()).unwrap();
-        assert_eq!(disabled.as_object().unwrap().len(), 15);
+        assert_eq!(disabled.as_object().unwrap().len(), 16);
         assert!(disabled.as_object().unwrap().values().all(|v| v == false));
         let caps = AgentCapabilities {
             references: Some("references-command"),

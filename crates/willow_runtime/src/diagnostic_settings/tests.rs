@@ -65,6 +65,9 @@ fn stress_enabled_work_is_independent_of_configured_token_count() {
             configured.gc_stress_modes = LazyLock::new(StressModes::default);
             *LazyLock::force_mut(&mut configured.gc_stress_modes) = modes;
             configured.initialize_stress();
+            // The test-only override mutex lazily allocates its native lock on macOS.
+            // Initialize that instrumentation before measuring production membership reads.
+            drop(configured.stress_override.lock().unwrap());
             let mut overridden = RuntimeDiagnostics::new();
             overridden.gc_stress_modes = LazyLock::new(|| panic!("override must bypass source"));
             *overridden.stress_override.lock().unwrap() = Some(modes);

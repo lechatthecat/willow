@@ -891,13 +891,14 @@ impl CaptureExpressionContext<'_> {
                         spawned,
                     );
                 }
-                (Expr::Call(call), _)
-                    if symbols
-                        .lookup_func(&call.callee)
-                        .is_none_or(|f| f.declaration_span.end == 0)
-                        && target.owner().is_none()
-                        && target.namespace().is_none()
-                        && matches!(target.name().as_ref(), "sleep" | "yield") =>
+                (Expr::Call(_), _)
+                    if matches!(
+                        target.builtin(),
+                        Some(
+                            crate::semantic::intrinsics::FreeBuiltin::Sleep
+                                | crate::semantic::intrinsics::FreeBuiltin::Yield
+                        )
+                    ) =>
                 {
                     result
                         .semantic

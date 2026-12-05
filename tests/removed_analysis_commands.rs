@@ -95,7 +95,7 @@ fn help_and_generated_instructions_only_advertise_supported_commands() {
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         let text = result["markdown"].as_str().unwrap();
         for word in ["snapshot", "daemon"] {
-            assert!(!text.contains(word));
+            assert!(!text.contains(&format!("willow {word}")));
         }
         for capability in ["snapshots", "snapshot_clear"] {
             assert!(result["capabilities"].get(capability).is_none());

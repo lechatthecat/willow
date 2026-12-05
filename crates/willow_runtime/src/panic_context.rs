@@ -745,6 +745,18 @@ mod tests {
             let bytes = counter::thread_bytes() - bytes;
             assert_eq!(counter::thread_allocations() - allocations, count);
             assert!(bytes <= 64 * count);
+            // macOS initializes its native mutex lazily. This is lock storage,
+            // independent of the lazy PanicState and its record/root vectors.
+            let before_locks = counter::thread_allocations();
+            for context in &contexts {
+                assert!(context.lock().is_none());
+            }
+            let native_locks = counter::thread_allocations() - before_locks;
+            if cfg!(target_os = "macos") {
+                assert!(native_locks <= count);
+            } else {
+                assert_eq!(native_locks, 0);
+            }
             let allocations = counter::thread_allocations();
             for context in &contexts {
                 assert_eq!(context.snapshot().active, 0);

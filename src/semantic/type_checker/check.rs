@@ -1228,7 +1228,7 @@ impl TypeChecker {
             Expr::Lambda(l) => self.check_lambda(l),
             Expr::Match(m) => self.check_match_expr(m, None, false),
             Expr::TryPropagate(inner, span, _) => self.check_try_propagate(inner, *span),
-            Expr::ArrayLiteral(elements, _span, _) => self.check_array_literal(elements),
+            Expr::ArrayLiteral(elements, _span, id) => self.check_array_literal(elements, *id),
             Expr::Index(arr, index, span, _) => self.check_index(arr, index, *span),
         }
     }

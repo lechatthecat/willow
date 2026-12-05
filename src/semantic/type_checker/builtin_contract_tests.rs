@@ -1,5 +1,11 @@
 //! Exact builtin diagnostic snapshots, including rejected callback result types.
-use super::check_source;
+// Import lints are covered independently; these snapshots pin builtin diagnostics.
+fn check_source(source: &str) -> Vec<crate::diagnostics::Diagnostic> {
+    super::check_source(source)
+        .into_iter()
+        .filter(|diagnostic| diagnostic.code != crate::diagnostics::ErrorCode::W2003)
+        .collect()
+}
 
 #[test]
 fn builtin_contract_diagnostics() {
@@ -20,7 +26,7 @@ fn builtin_contract_diagnostics() {
                 "and_then",
                 "or_else",
             ],
-            15264862134882370256,
+            10717724903811240532,
         ),
         (
             "Result<i64, String>",
@@ -36,17 +42,17 @@ fn builtin_contract_diagnostics() {
                 "and_then",
                 "or_else",
             ],
-            17513904517238297385,
+            9133839254819204795,
         ),
         (
             "Channel<i64>",
             &["send", "recv", "recv_opt", "close"],
-            12931088871476261831,
+            9795493850534312251,
         ),
         (
             "Task<i64>",
             &["result", "cancel", "is_cancelled", "join", "try_join"],
-            1362405517020656101,
+            2443941322110122502,
         ),
         (
             "CancellationToken",
@@ -59,7 +65,7 @@ fn builtin_contract_diagnostics() {
                 "add",
                 "missing",
             ],
-            5029321944362995253,
+            5370310638247196598,
         ),
         (
             "TaskScope",
@@ -72,7 +78,7 @@ fn builtin_contract_diagnostics() {
                 "add",
                 "missing",
             ],
-            8930418438499272235,
+            1530095296595097915,
         ),
         (
             "AtomicI64",
@@ -85,22 +91,22 @@ fn builtin_contract_diagnostics() {
                 "compare_exchange",
                 "missing",
             ],
-            6179430413252869510,
+            14099807785555357104,
         ),
         (
             "AtomicBool",
             &["load", "store", "add", "swap", "compare_exchange"],
-            6135467808331348761,
+            15582828246677294166,
         ),
         (
             "BlockingCell<i64>",
             &["get", "set", "missing"],
-            13476478997889224419,
+            6663900009465343864,
         ),
         (
             "BlockingRwCell<i64>",
             &["read", "write", "missing"],
-            11736481423597076537,
+            15406102813930643548,
         ),
         (
             "Map<String, i64>",
@@ -116,17 +122,17 @@ fn builtin_contract_diagnostics() {
                 "freeze",
                 "to_string",
             ],
-            5151098384264027664,
+            16609988868302506204,
         ),
         (
             "Array<i64>",
             &["push", "pop", "len", "get", "set"],
-            17100428985598757571,
+            8364214139865216314,
         ),
         (
             "i64",
             &["to_string", "send", "recv", "close"],
-            2276911570535595592,
+            11365475151879411229,
         ),
     ];
     let mut mismatches = Vec::new();
@@ -205,7 +211,7 @@ fn builtin_contract_constructors() {
     let hash = snapshot.bytes().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
-    assert_eq!(hash, 12800810462358245457, "{snapshot}");
+    assert_eq!(hash, 6782058059866377006, "{snapshot}");
 }
 
 #[test]

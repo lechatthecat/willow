@@ -36,10 +36,14 @@ class C { x: i64; init(self) {
 #[test]
 fn never_preserves_concrete_mismatches_and_spans() {
     for (body, code, marked) in [
-        (r#"let mut x: i64 = 0; x = "bad";"#, ErrorCode::E0201, "x"),
+        (
+            r#"let mut x: i64 = 0; x = "bad";"#,
+            ErrorCode::E0201,
+            r#"x = "bad";"#,
+        ),
         (r#"let x = true ? 1 : "bad";"#, ErrorCode::E0902, r#""bad""#),
         (r#"take("bad");"#, ErrorCode::E0201, r#""bad""#),
-        (r#"return "bad";"#, ErrorCode::E0201, "return"),
+        (r#"return "bad";"#, ErrorCode::E0201, r#"return "bad";"#),
     ] {
         let source = format!("fn take(x: i64) {{}} fn f() -> i64 {{ {body} }} fn main() {{}}");
         let errors = check_source(&source);

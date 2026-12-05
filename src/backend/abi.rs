@@ -656,6 +656,7 @@ mod alloc_effects_tests {
         rt::willow_nil_deref,
         rt::willow_int_div_panic,
         rt::willow_int_overflow_panic,
+        rt::willow_panic_locate,
         rt::willow_panic_raise,
         rt::willow_async_frame_alloc,
         rt::willow_async_frame_alloc_bitmap,

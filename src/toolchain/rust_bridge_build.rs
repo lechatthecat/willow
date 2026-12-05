@@ -1063,7 +1063,7 @@ pub(super) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
 
 // Resolve symlinks in the existing prefix before creating any output. This also
 // rejects a cache configured inside the source tree without polluting that tree.
-fn canonical_output_path(path: &Path) -> Result<PathBuf> {
+pub(super) fn canonical_output_path(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {

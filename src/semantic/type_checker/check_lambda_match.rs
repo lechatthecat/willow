@@ -968,6 +968,7 @@ impl TypeChecker {
 
         let mut result_type: Option<Type> = None;
         let mut pending_array_arms = Vec::new();
+        self.mark_contextual_array_values(&m.arms);
         let mut invalid_patterns = false;
 
         for (index, arm) in m.arms.iter().enumerate() {
@@ -1865,6 +1866,12 @@ impl TypeChecker {
         {
             *result_type = Some(arm_ty.clone());
         }
+        if result_type
+            .as_ref()
+            .is_some_and(|existing| array_placeholder_matches(&arm_ty, existing))
+        {
+            return;
+        }
         match &*result_type {
             None => *result_type = Some(arm_ty),
             // Same type, or a subtype of the arms so far: no change.
@@ -1923,6 +1930,17 @@ impl TypeChecker {
         // value arms consists entirely of diverging arms. Preserve Never
         // when the match flows into a return value (including a callable tail).
         let result = result_type.unwrap_or(if exhaustive { Type::Never } else { Type::Void });
+        if matches!(&result, Type::Array(element) if has_array_placeholder(element))
+            && !self.local.contextual_array_values.contains(&m.id)
+        {
+            self.push(Self::error_at(
+                ErrorCode::E1801,
+                "cannot infer nested array element type; annotate the containing array",
+                m.span,
+                "no match arm supplies a concrete element type",
+            ));
+            return Self::error_type();
+        }
         self.resolve_empty_array_values(&m.arms, &result);
         self.resolve_generic_values(
             m.arms.iter().filter_map(|arm| match &arm.body {
@@ -1981,69 +1999,6 @@ impl TypeChecker {
                 }
                 _ => continue,
             }
-            self.expr_types.insert(expr.id(), expected.clone());
-        }
-    }
-
-    /// Repair placeholder array expression types without rechecking scopes or
-    /// duplicating diagnostics. Only value-producing branches are visited, and
-    /// only once a concrete sibling has supplied an element type.
-    fn resolve_empty_array_values(&mut self, arms: &[MatchArm], expected: &Type) {
-        let values: Vec<_> = arms
-            .iter()
-            .filter_map(|arm| match &arm.body {
-                MatchBody::Expr(expr) => Some(expr.as_ref()),
-                _ => None,
-            })
-            .collect();
-        self.resolve_empty_array_expressions(&values, expected);
-    }
-
-    pub(super) fn resolve_empty_array_expressions(&mut self, values: &[&Expr], expected: &Type) {
-        if !matches!(expected, Type::Array(_)) || has_array_placeholder(expected) {
-            return;
-        }
-        let mut pending: Vec<_> = values.iter().map(|expr| (*expr, expected)).collect();
-        while let Some((expr, expected)) = pending.pop() {
-            let Some(actual) = self.expr_types.get(&expr.id()) else {
-                continue;
-            };
-            // A nested branch may have resolved since its parent's join.
-            if !self.types_compatible(expected, actual) {
-                let actual = actual.clone();
-                self.push_value_type_mismatch(expected, &actual, expr.span(), expr);
-                continue;
-            }
-            if !array_placeholder_matches(actual, expected) {
-                continue;
-            }
-            if self.resolve_empty_array_value(expr.id(), expected) {
-                continue;
-            }
-            match expr {
-                Expr::Var(name, ..) if self.pending_empty_array(expr) => {
-                    self.resolve_empty_array_binding(name, expected);
-                }
-                Expr::ArrayLiteral(elements, _, _) => {
-                    let Type::Array(element) = expected else {
-                        continue;
-                    };
-                    pending.extend(elements.iter().map(|e| (e, element.as_ref())));
-                }
-                Expr::Match(m) => {
-                    pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
-                        MatchBody::Expr(e) => Some((e.as_ref(), expected)),
-                        _ => None,
-                    }));
-                }
-                Expr::Ternary(t) => {
-                    pending.push((&t.then_expr, expected));
-                    pending.push((&t.else_expr, expected));
-                }
-                _ => continue,
-            }
-            #[cfg(test)]
-            EMPTY_ARRAY_REFINEMENTS.with(|count| count.set(count.get() + 1));
             self.expr_types.insert(expr.id(), expected.clone());
         }
     }

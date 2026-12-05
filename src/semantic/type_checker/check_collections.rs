@@ -15,8 +15,13 @@ impl TypeChecker {
     /// from the first element; all elements must agree. An empty literal yields
     /// `Array<Void>`, an unresolved placeholder that a type annotation resolves
     /// (e.g. `let xs: Array<i64> = [];`).
-    pub(super) fn check_array_literal(&mut self, elements: &[Expr]) -> Type {
-        self.check_array_literal_expecting(elements, None, false)
+    pub(super) fn check_array_literal(&mut self, elements: &[Expr], id: ExprId) -> Type {
+        self.check_array_literal_expecting(
+            elements,
+            None,
+            false,
+            self.local.contextual_array_values.contains(&id),
+        )
     }
 
     /// Type-check an array literal. When `expected_elem` is given (e.g. from a
@@ -28,6 +33,7 @@ impl TypeChecker {
         elements: &[Expr],
         expected_elem: Option<&Type>,
         checked: bool,
+        sibling_context: bool,
     ) -> Type {
         // Both callers return through check_expr/check_expr_expecting, which
         // record the authoritative literal type once for downstream lowering.
@@ -96,6 +102,9 @@ impl TypeChecker {
             first_ty = concrete;
         }
         if super::check_lambda_match::has_array_placeholder(&first_ty) {
+            if sibling_context {
+                return Type::Array(Box::new(first_ty));
+            }
             self.push(Self::error_at(ErrorCode::E1801,
                 "cannot infer nested array element type; annotate the containing array",
                 elements[0].span(), "nested element type is still ambiguous")

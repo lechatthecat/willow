@@ -408,7 +408,9 @@ fn core_model_loan_branch_rebinding_soundness() {
             }
         }
     }
-    assert_eq!(counts, [216, 64, 8]);
+    // Four previously conservative branch aliases are now proved disjoint;
+    // every actual conflict must still be rejected by conservative() above.
+    assert_eq!(counts, [220, 64, 4]);
 }
 
 #[test]

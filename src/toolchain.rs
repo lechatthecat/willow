@@ -410,7 +410,11 @@ impl HostToolchain {
             let mut command = cc::windows_registry::find_tool(target, "cl.exe")
                 .ok_or_else(|| anyhow::anyhow!("failed to find MSVC cl.exe"))?
                 .to_command();
-            command.arg("/nologo").arg(object);
+            // cl.exe cannot consume Windows verbatim paths produced by canonical temp roots.
+            let object = rust_bridge_build::canonicalize(object)?;
+            let output = rust_bridge_build::canonical_output_path(Path::new(output))?;
+            let output = output.to_str().context("output path is not UTF-8")?;
+            command.arg("/nologo").arg(&object);
             if let Some(bridge) = bridge {
                 command.arg(
                     bridge

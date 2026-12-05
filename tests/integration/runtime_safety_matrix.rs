@@ -81,8 +81,8 @@ fn main() {
 fn rsm_01_release_closed_empty_channel_recv_fails() {
     let out = assert_unhandled_fault(CLOSED_RECV_SOURCE, true, "recv on closed empty channel");
     assert!(
-        !out.contains(" at "),
-        "release runtime faults intentionally omit debug fault-site metadata: {out}"
+        out.contains(" at ") && out.contains(".wi:"),
+        "release runtime faults preserve originating fault coordinates: {out}"
     );
 }
 
@@ -135,8 +135,8 @@ fn rsm_04_closed_recv_diagnostic_obeys_build_mode_location_policy() {
     );
     assert!(debug.contains(".wi:"), "debug missing source file: {debug}");
     assert!(
-        !release.contains(" at "),
-        "release unexpectedly retained debug fault-site metadata: {release}"
+        release.contains(" at ") && release.contains(".wi:"),
+        "release missing originating fault coordinates: {release}"
     );
 }
 

@@ -825,8 +825,8 @@ fn parallel_suggestions_conditional_arguments_and_immutable_comparisons() {
         (
             "mutable_field_comparison",
             "fn id(x:bool)->bool{return x;} class R{pub text:String;} fn change(r:R){r.text=\"changed\";} fn subject(r:R,y:String){let a=id(r.text==y);let b=id(r.text!=y);}",
-            false,
-            "ALIAS_UNKNOWN",
+            true,
+            "",
         ),
         (
             "match_block_exit",

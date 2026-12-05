@@ -16,6 +16,7 @@ impl TypeChecker {
     ) -> (
         crate::semantic::call_graph::CallGraph,
         crate::semantic::intrinsics::BuiltinCalls,
+        HashMap<BodyId, bool>,
     ) {
         let mut checker = Self::new();
         checker.effect_graph_only = Some(Default::default());
@@ -26,6 +27,7 @@ impl TypeChecker {
                 .take()
                 .expect("graph collection mode"),
             checker.builtin_calls,
+            checker.arm_leaves,
         )
     }
 

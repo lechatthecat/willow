@@ -431,7 +431,9 @@ fn sentinel_diagnostics_index_assignment_work() {
         let errors = check_source(&source);
         assert_eq!(errors.len(), 1, "{errors:?}");
         let visits = RECOVERY_TYPE_VISITS.with(|count| count.get());
-        assert_eq!(visits, 2 * uses);
+        // Literal element validation and the assignment each inspect recovery
+        // evidence; repeated uses must still do bounded linear work.
+        assert_eq!(visits, 3 * uses + 1);
         println!("index_assignments={uses} recovery_visits={visits} diagnostics=1");
     }
 }
@@ -585,7 +587,7 @@ fn sentinel_diagnostics_lock_target_work() {
         let errors = check_source(&source);
         assert_eq!(errors.len(), 1, "{errors:?}");
         let visits = RECOVERY_TYPE_VISITS.with(|count| count.get());
-        assert_eq!(visits, 2 * uses);
+        assert_eq!(visits, uses + 1);
         println!("lock_targets={uses} recovery_visits={visits}");
     }
 }

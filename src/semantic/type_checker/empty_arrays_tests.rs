@@ -418,10 +418,18 @@ fn empty_arrays_resolution_nested_literals() {
         "let xs = []; let ys = [xs]; xs.push(7);",
         "let xs = []; let ys = [[xs]]; xs.push(7);",
         "let ys = [[]];",
+        "let ys = match true { true => [[]], false => [[]] };",
+        "let ys = match true { true => (|| { let bad = [[]]; return bad; })(), false => [[1]] };",
     ] {
         resolution_case("", body, false);
     }
     resolution_case("", "let xs = []; let ys = [xs, [7]]; xs.push(8);", true);
+    for arms in [
+        "true => [[]], false => [[1]]",
+        "true => [[1]], false => [[]]",
+    ] {
+        resolution_case("", &format!("let ys = match true {{ {arms} }};"), true);
+    }
 }
 
 #[test]
@@ -956,4 +964,20 @@ fn empty_arrays_origins_preserve_contextual_constructors() {
         "",
         false,
     );
+}
+
+#[test]
+fn nested_match_array_context_index_is_linear() {
+    use super::empty_arrays::CONTEXTUAL_ARRAY_VISITS;
+    for depth in [4, 16, 64, 128] {
+        let mut expression = "[[]]".to_owned();
+        for _ in 0..depth {
+            expression = format!("match true {{ true => ({expression}), false => [[1]] }}");
+        }
+        CONTEXTUAL_ARRAY_VISITS.with(|count| count.set(0));
+        resolution_case("", &format!("let values = {expression};"), true);
+        let visits = CONTEXTUAL_ARRAY_VISITS.with(|count| count.get());
+        assert!(visits <= 5 * depth + 2, "depth={depth} visits={visits}");
+        assert!(visits >= depth);
+    }
 }

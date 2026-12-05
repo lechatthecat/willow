@@ -1419,7 +1419,20 @@ impl Builder<'_, '_> {
                     task_body: retain_arguments,
                     immutable_result: matches!(expr, Expr::New(_))
                         || self.checked.is_some()
-                            && self.ty(expr).is_some_and(|ty| self.immutable(ty)),
+                            && self.ty(expr).is_some_and(|ty| {
+                                // An immediate join exposes T, not the temporary Task<T>.
+                                // Generic summaries retain T, so use this checked call's substitution.
+                                let result = if immediate {
+                                    crate::semantic::builtin_types::unary_arg(
+                                        ty,
+                                        crate::semantic::builtin_types::BuiltinTypeId::Task,
+                                    )
+                                    .unwrap_or(ty)
+                                } else {
+                                    ty
+                                };
+                                self.immutable(result)
+                            }),
                     target: call.target.clone(),
                     arguments: receiver
                         .into_iter()

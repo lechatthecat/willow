@@ -152,7 +152,10 @@ fn parallel_suggestion_edit_lifecycle_preserves_native_observations() {
         let original = f.compile_and_observe("original");
         assert_eq!(original, ["1\n2\n", "1\n2\n"]);
         let query = f.query("main");
-        assert_eq!(query["result"]["eligible"], 1);
+        assert_eq!(
+            query["result"]["eligible"], 1,
+            "source={source} query={query}"
+        );
         assert_eq!(query["result"]["candidates"][0]["eligibility"], "ELIGIBLE");
         assert!(!f.0.join(".willow-edits").exists());
         assert_eq!(f.source(), source);
@@ -454,6 +457,10 @@ fn parallel_suggestion_edit_scoped_inheritance_and_short_circuit_arguments() {
 fn parallel_suggestion_edit_conditional_arguments_and_immutable_comparisons() {
     for (source, expected) in [
         (
+            "fn id(x:bool)->bool{return x;} class R{pub text:String;} fn subject(r:R,y:String){let a=id(r.text==y);let b=id(r.text!=y);println(a);println(b);} fn main(){subject(new R(\"same\"),\"same\");subject(new R(\"left\"),\"right\");}",
+            "true\nfalse\nfalse\ntrue\n",
+        ),
+        (
             "fn id(x:i64)->i64{return x;} fn subject(c:bool,x:i64,y:i64){let a=id(c ? x : y);let b=id(c ? y : x);println(a);println(b);} fn main(){subject(true,3,7);subject(false,3,7);}",
             "3\n7\n7\n3\n",
         ),
@@ -616,7 +623,13 @@ fn parallel_suggestion_edit_discarded_and_nested_joins() {
         assert_eq!(original, [expected, expected]);
         let query = f.query("subject");
         assert_eq!(query["result"]["eligible"], 1, "{query}");
-        let transaction = f.prepare(&query, &[0]);
+        let index = query["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|candidate| candidate["eligibility"] == "ELIGIBLE")
+            .unwrap();
+        let transaction = f.prepare(&query, &[index]);
         let preview = f.edit("preview", &transaction);
         assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
         assert_eq!(f.source(), source);

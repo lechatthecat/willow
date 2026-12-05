@@ -95,7 +95,10 @@ fn task_start_cli_fixes_qualified_and_local_calls_then_runs() {
         let fixes = data["fix_suggestions"].as_array().unwrap();
         assert_eq!(fixes.len(), 1, "{data}");
         assert_eq!(fixes[0]["replacement"], "");
-        assert_eq!(fixes[0]["path"], "src/main.wi");
+        assert_eq!(
+            PathBuf::from(fixes[0]["path"].as_str().unwrap()),
+            PathBuf::from("src").join("main.wi")
+        );
         let start = fixes[0]["span"]["start"].as_u64().unwrap() as usize;
         let end = fixes[0]["span"]["end"].as_u64().unwrap() as usize;
         if code == "E0816" {
@@ -282,7 +285,10 @@ fn task_start_cli_task_completion_fixes_preserve_handle_and_spawn_grouping() {
         let fixes = data["fix_suggestions"].as_array().unwrap();
         assert_eq!(fixes.len(), 2, "{data}");
         for fix in fixes {
-            assert_eq!(fix["path"], "src/main.wi");
+            assert_eq!(
+                PathBuf::from(fix["path"].as_str().unwrap()),
+                PathBuf::from("src").join("main.wi")
+            );
             edits.push((
                 fix["span"]["start"].as_u64().unwrap() as usize,
                 fix["span"]["end"].as_u64().unwrap() as usize,

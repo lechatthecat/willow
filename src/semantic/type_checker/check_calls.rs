@@ -418,10 +418,10 @@ impl TypeChecker {
         // Every array element receives the contextual element type, including
         // nested literals and class values stored through an interface.
         if let (Expr::ArrayLiteral(elements, _, _), Type::Array(elem)) = (expr, expected) {
-            return self.check_array_literal_expecting(elements, Some(elem), checked);
+            return self.check_array_literal_expecting(elements, Some(elem), checked, false);
         }
         if let (Expr::ArrayLiteral(elements, _, _), Type::FixedArray(elem, n)) = (expr, expected) {
-            self.check_array_literal_expecting(elements, Some(elem), checked);
+            self.check_array_literal_expecting(elements, Some(elem), checked, false);
             if elements.len() as u64 != *n {
                 self.push(
                     Diagnostic::new(

@@ -209,6 +209,11 @@ mod tests {
             gc_ref_mask: 0,
             size: 64,
         };
+        // Isolated runtimes are pooled and may retain unrelated live shapes.
+        let baseline = registry()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_entries();
         let first = acquire(shape);
         assert!(
             std::panic::catch_unwind(|| {
@@ -229,7 +234,7 @@ mod tests {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .live_entries(),
-            0
+            baseline
         );
         let held = registry()
             .write()

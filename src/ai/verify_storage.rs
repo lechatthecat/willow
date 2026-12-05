@@ -480,7 +480,7 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&root).unwrap();
-            Self(root)
+            Self(std::fs::canonicalize(root).unwrap())
         }
         fn path(&self, name: &str) -> PathBuf {
             self.0.join(name)

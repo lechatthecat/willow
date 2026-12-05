@@ -406,7 +406,7 @@ mod tests {
                 assert_eq!(
                     fact.witness.reason.as_deref(),
                     Some(
-                        "In an async function, await of Task<Result<model::Box<i64>, String>> lowers to a scheduler suspension: the task parks until the awaited operation completes; no OS thread blocks."
+                        "Waiting on Task<Result<model::Box<i64>, String>> lowers to a scheduler suspension: the task parks until the operation completes; no OS thread blocks."
                     )
                 );
                 assert_eq!(fact.effect, 1);

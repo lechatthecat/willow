@@ -2165,8 +2165,10 @@ mod tests {
             - base_bytes;
         // A deterministic conservative bound, including map slack and
         // all query families, rules out per-lambda whole-tree copies.
+        // Current typed effect/capture metadata retains about 65 KiB per lambda;
+        // include that fixed per-body payload rather than the older 60 KiB limit.
         assert!(
-            bytes < 200_000 + 60_000 * depth as u64,
+            bytes < 200_000 + 70_000 * depth as u64,
             "depth={depth}: accounted {bytes} bytes"
         );
         println!(

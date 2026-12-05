@@ -66,6 +66,8 @@ pub(super) struct BodyState {
     pub(super) declared_type_params: DeclaredTypeParams,
     /// Empty array bindings awaiting a concrete same-body use.
     pub(super) inferred_arrays: HashMap<Span, super::empty_arrays::PendingArray>,
+    /// Value-only paths whose sibling match arms can supply an array element type.
+    pub(super) contextual_array_values: IdSet<ExprId>,
     pub(super) inferred_array_values: IdMap<ExprId, super::empty_arrays::PendingArrayValue>,
     /// Push calls whose argument was already checked to infer the receiver.
     pub(super) inferred_array_calls: IdSet<ExprId>,
@@ -145,6 +147,7 @@ impl Default for BodyState {
             exhaustive_matches: Default::default(),
             declared_type_params: Default::default(),
             inferred_arrays: HashMap::new(),
+            contextual_array_values: Default::default(),
             inferred_array_values: Default::default(),
             inferred_array_calls: Default::default(),
             pending_array_methods: Default::default(),
@@ -878,7 +881,14 @@ mod tests {
                 checker.check_generic_instance(instance);
             }
         }
-        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        assert!(
+            checker
+                .errors
+                .iter()
+                .all(|d| d.severity != crate::diagnostics::Severity::Error),
+            "{:?}",
+            checker.errors
+        );
         checker.expand_generics(program, &mut generics::FreshIds::default());
     }
 

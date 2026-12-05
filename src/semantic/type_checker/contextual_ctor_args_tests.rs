@@ -216,7 +216,7 @@ fn contextual_ctor_args_reject_wrong_contents() {
         (
             "wrong lock kind",
             "fn f() { let m: RwLock<Array<i64>> = Mutex::new([]); }",
-            "expected `RwLock<Array<i64>>`, found `Mutex<Array<void>>`",
+            "cannot store an array before its element type is known",
         ),
         (
             "explicit map type arguments win",
@@ -252,12 +252,14 @@ fn contextual_ctor_args_reject_wrong_contents() {
 }
 
 #[test]
-fn contextual_ctor_args_without_context_keep_placeholders() {
-    // Unannotated construction has no context to take; it stays what it was.
-    let (checker, errors) = checked("fn f() { let m = Mutex::new([]); let h = wrap(Map::new()); }");
-    assert!(errors.is_empty(), "{errors:?}");
-    let names: Vec<_> = checker.expr_types.values().map(type_name).collect();
-    assert!(names.iter().any(|n| n == "Mutex<Array<void>>"), "{names:?}");
+fn contextual_ctor_args_without_context_reject_ambiguous_storage() {
+    let (_, errors) = checked("fn f() { let m = Mutex::new([]); let h = wrap(Map::new()); }");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, crate::diagnostics::ErrorCode::E1801);
+    assert!(
+        errors[0].message.contains("cannot store an array"),
+        "{errors:?}"
+    );
 }
 
 #[test]

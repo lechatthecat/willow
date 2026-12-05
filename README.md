@@ -51,9 +51,8 @@ error[E2604]: cannot call a waiting helper while holding a Willow lock
   |         ^^^^^ `audit` may suspend the task before returning
 ```
 
-The checks are conservative and can reject safe code. Each diagnostic says
-where and why, so the author, or a coding agent, can change the code and
-check again.
+Diagnostics point to the operation that caused the error, including calls
+through other functions.
 
 `willow check` and `willow build` reject programs that break these rules:
 
@@ -144,10 +143,9 @@ queries reuse checked results saved by earlier runs.
 
 ## Project status
 
-Willow is a research project on compiler-enforced concurrency rules and
-machine-readable compiler evidence. Network services are a target use case,
-but the standard library and tooling are still small. Rust crates are used
-through [handwritten adapters](#rust-interop).
+Development focuses on concurrency checks and compiler queries for development
+tools. The standard library is still small; [Rust interop](#rust-interop) provides
+access to existing crates.
 
 This README describes `main`; some features are newer than the latest release.
 
@@ -271,13 +269,9 @@ task bound to a local that is never read is warning W0803. See the
 [task example](example/spawn_await.wi) and the
 [same-task call example](example/same_task_await.wi).
 
-`willow debug file.wi` is a non-interactive shorthand for
-`willow run file.wi --debug`: it compiles in debug mode, runs the program, and
-returns its exit status. It does not launch a debugger or offer stepping or
-breakpoints. Use `run` for project directories, program arguments after `--`,
-or release mode. Both commands isolate each invocation's executable in a
-new temporary directory and remove the directory and compiler artifacts after
-the child exits or compilation fails.
+`willow debug file.wi` is shorthand for `willow run file.wi --debug`: it builds
+and runs the program in debug mode. Use `run` for project directories, release
+builds or program arguments after `--`.
 
 ## Integer overflow checks
 
@@ -319,16 +313,12 @@ witness (registered waits; select entries are alternatives):
     RecvWait -> channel 0x1234
 ```
 
-The witness starts at main and follows join targets, listing task IDs, names,
-spawn sites and channel waits. IDs, names and addresses vary between runs.
-Channel identifiers are opaque; a registration doesn't name a sender, and
-`select` entries are alternatives. Output is capped at 64 tasks and 256
-registrations, with truncation marked. The witness is collected only after the
-stop is detected, so normal execution pays nothing for it.
+The report follows task joins from `main` and lists the tasks and channel
+operations involved. It includes task names and spawn sites to help locate
+the wait in source code.
 
-A program that is still making progress is never reported: a queued sender,
-finished task, timer, I/O event or completed blocking call keeps it running.
-Returning from main succeeds without waiting for detached tasks. See the
+Pending timers, I/O and blocking calls prevent this check from firing.
+Returning from `main` does not wait for detached tasks. See the
 [channel protocol example](example/channel_wait_protocol.wi).
 
 Not detected:
@@ -340,9 +330,7 @@ Not detected:
 - Nested native scheduler drives and native blocking paths.
 - Detached tasks still blocked after main returns.
 
-See the [scheduler](crates/willow_runtime/src/scheduler.rs),
-[witness traversal](crates/willow_runtime/src/scheduler_deadlock.rs) and
-[deadlock tests](tests/integration/concurrency/async_deadlock.rs).
+See the [deadlock tests](tests/integration/concurrency/async_deadlock.rs) for examples.
 
 ## Runtime instances
 
@@ -372,7 +360,7 @@ worker keeps running other tasks while one waits. Inside `no_wait`,
 [parallel example](example/rust_blocking_pool) and the
 [execution policy](protocol/ai_toolchain/RUST_BRIDGE.md#synchronous-foreign-execution-paths).
 
-- <a id="boundary-types"></a>**Boundary types:** scalars, strings, supported arrays, records, opaque handles, and Option/Result built from them. Classes, closures and raw pointers can't cross. See the [record mapping](example/rust_record_bridge/README.md), [interface extraction](src/rust_module.rs) and [type mapping](src/rust_bridge_ir.rs).
+- <a id="boundary-types"></a>**Boundary types:** scalars, strings, supported arrays, records, opaque handles, and Option/Result built from them. Classes, closures and raw pointers can't cross. See the [record mapping](example/rust_record_bridge/README.md).
 - <a id="async-calls-willow-task-awaits-rust-future"></a>**Rust futures:** Willow can wait for a Rust `Future` that is `Send + 'static` and owns its inputs. Rust can't call back into Willow. See the [async example](example/rust_async_pull) and [interop directions](protocol/ai_toolchain/RUST_BRIDGE.md#remaining-interop-directions).
 - <a id="where-the-guarantees-stop"></a>**Assumptions:** `#[willow::assume(no_block)]` and `no_io` are the developer's claims about Rust code, including its conversions and destructors. Each needs a current review fingerprint. See [bounded calls](protocol/ai_toolchain/RUST_BRIDGE.md#bounded-synchronous-calls-from-tasks) and [reviewed assumptions](protocol/ai_toolchain/RUST_BRIDGE.md#reviewed-effect-assumptions).
 
@@ -386,15 +374,15 @@ and lock-order rules, with executable models and differential tests.
 **Captures and transfers (E2402/E2408).** `Send` and `Sync` are inferred from a
 type's structure. Mutable arrays and maps aren't `Sync`. A fresh local value
 with `Send` contents can be lent to one task until that task is joined
-unconditionally in the same block. Values that loop or escape follow stricter rules. Tasks can't reach
-non-`Sync` statics, even through helpers. See [loans](example/owned_task_loans.wi),
-[ownership transfer](example/ownership_transfer.wi),
-[capture tests](tests/integration/concurrency/capture_checking.rs) and
-[static sharing](src/semantic/type_checker/static_sharing.rs).
+unconditionally in the same block. Loans across loops or through escaping
+aliases have stricter rules. Tasks can't reach non-`Sync` statics, even through
+helpers. See [loans](example/owned_task_loans.wi) and
+[ownership transfer](example/ownership_transfer.wi).
 
 **Shared mutable objects.** `spawn f(args)` starts a task. An ordinary `f(args)`
-runs the call in the current task and returns its result. A mutable object can't be shared with another task through
-arguments, closures, channels or fields while unprotected access to it remains.
+runs the call in the current task and returns its result. A mutable object
+can't be shared with another task through arguments, closures, channels or
+fields while unprotected access to it remains.
 The diagnostic names the boundary or alias involved.
 
 To share mutable state, use `Mutex<T>`, `RwLock<T>` or atomics, or share frozen
@@ -423,10 +411,7 @@ channel panics before its body runs. See the
 **Lock bodies (E2604).** Task joins, `select`, channel waits, blocking cells and
 synchronous file APIs are rejected inside a lock body, including through
 helpers, dynamic dispatch and imports. Console output and reviewed nonblocking
-Rust calls are allowed. See [effect propagation](src/compiler_db/effects.rs),
-[lock tests](tests/integration/concurrency/lock_restrictions.rs),
-[indirect-call tests](tests/integration/concurrency/indirect_lock.rs) and the
-[lock example](example/scheduler_aware_lock.wi).
+Rust calls are allowed. See the [lock example](example/scheduler_aware_lock.wi).
 
 <a id="effect-contracts-declare-the-property-on-any-function"></a>
 
@@ -437,8 +422,7 @@ Each covers called functions too, and an override can't weaken an inherited
 contract. `no_alloc` doesn't cover allocation for panic reports or runtime
 bookkeeping, `no_io` isn't an OS sandbox, and `no_panic` doesn't cover running
 out of memory. See [contract examples](example/effect_contracts.wi),
-[I/O examples](example/io_contracts.wi),
-[checker](src/semantic/type_checker/effect_contracts.rs) and
+[I/O examples](example/io_contracts.wi) and
 [tests](tests/effect_contracts.rs).
 
 ### Contracts and proofs
@@ -468,13 +452,8 @@ explicit constructors are shown as `Point { x: -4 }`. The values come from the
 solver, so with loops or abstracted calls they may not reproduce the failure
 when run. `UNKNOWN` also fails the proof.
 
-In verification JSON (`willow.verification.v1`), each failed obligation has a
-`presentation` object
-(`willow.verification.presentation.v1`) with `evidence: "CANDIDATE"`, the
-failing `location` and `obligation`, source-named `inputs`, an optional
-`result`, and an `incomplete` reason when values can't be shown. Preconditions
-that can never hold report `evidence: "VACUOUS_PRECONDITION"`. Ignore
-presentation versions you don't recognize.
+The same diagnostics are available as structured JSON for tools. See the
+[AI toolchain protocol](protocol/ai_toolchain/README.md) for output formats.
 
 <a id="pure-and-run-time-contracts"></a>
 
@@ -532,7 +511,7 @@ The CLI provides `effects`, `impact`, `refs`, `type`, `symbol`, `rename` and
 
 - <a id="exact-rename-change-a-symbol-preserve-unrelated-names"></a>**Rename** edits every resolved occurrence in the project and checks the result. Strings and code outside the project are untouched. Preview with `willow rename SELECTOR NEW_NAME --dry-run --diff`. See [rename tests](tests/semantic_rename.rs).
 - <a id="what-an-agent-can-trust"></a>**Effect states:** `MAY` comes with a witness. `UNKNOWN` means the analysis couldn't decide and treats the effect as possible. `NONE` means the analysis found no way for the effect to happen (native declarations are trusted). See the [effect-state example](example/effect_states.wi).
-- <a id="compare-scalar-contracts-across-an-edit"></a>**Contract comparison** checks whether an edit keeps a function's contracts; it doesn't prove the old and new code behave the same. Approving a change needs `--protected-base COMMIT`, `--approval-evidence FILE` and `--approval-verifier EXECUTABLE`. Use a verifier outside the editable checkout; being outside it doesn't make a verifier trusted, so choose one you trust. It must check the evidence and request binding, finish within 10 seconds, and print exactly `{"schema":"willow.contract-approval.v1","approved":true,"binding":<request binding>}`. See [comparison](example/contract_comparison.wi), [repair](example/contract_repair.wi) and [tests](tests/contract_comparison_cli.rs).
+- <a id="compare-scalar-contracts-across-an-edit"></a>**Contract comparison** checks whether an edit preserves a function's contracts. This is narrower than proving that both versions behave identically. Approval uses a protected base revision, an evidence file and an external verifier. See the [comparison](example/contract_comparison.wi) and [repair](example/contract_repair.wi) examples, and the [approval protocol](protocol/ai_toolchain/README.md).
 
 ### Type parameter queries and rename
 
@@ -586,14 +565,12 @@ cases yourself.
 
 ### Current limits
 
-- Willow is experimental and not ready for production.
 - The checks cover Willow code. Rust adapters, native threads and native memory
   aren't analyzed; Rust effect declarations are trusted.
 - The checks don't prove termination, fair scheduling, freedom from every data
   race or freedom from deadlock outside locks.
 - Conservative analysis can reject correct programs.
-- The guarantees depend on the compiler, runtime and GC being correct.
 
 MIT licensed. See [LICENSE](LICENSE).
 
-Compiler and runtime environment options, defaults and migration notes: [configuration catalogue](crates/willow_abi/ENVIRONMENT.md).
+For compiler and runtime settings, see the [configuration reference](crates/willow_abi/ENVIRONMENT.md).

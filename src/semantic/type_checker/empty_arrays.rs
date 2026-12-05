@@ -1,5 +1,6 @@
 //! Body-local inference for unannotated empty arrays. Equality edges connect
 //! declaration identities and value expressions. Each node is resolved once.
+use super::check_lambda_match::{array_placeholder_matches, has_array_placeholder};
 use super::*;
 
 pub(super) struct PendingArray {
@@ -27,12 +28,113 @@ thread_local! {
     pub(super) static REGISTERED_ARRAY_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static REFRESHED_GENERIC_ARGUMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STORAGE_TYPE_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CONTEXTUAL_ARRAY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RECONCILED_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static REFINED_USES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[willow_continuations::checker]
 impl TypeChecker {
+    /// Index value-producing paths once, stopping at calls and statement/lambda
+    /// boundaries. Nested matches reuse the index rather than rescanning subtrees.
+    pub(super) fn mark_contextual_array_values(&mut self, arms: &[MatchArm]) {
+        let mut pending: Vec<&Expr> = arms
+            .iter()
+            .filter_map(|arm| match &arm.body {
+                MatchBody::Expr(expr) => Some(expr.as_ref()),
+                _ => None,
+            })
+            .collect();
+        while let Some(expr) = pending.pop() {
+            if !matches!(
+                expr,
+                Expr::ArrayLiteral(..) | Expr::Match(..) | Expr::Ternary(..)
+            ) {
+                continue;
+            }
+            if !self.local.contextual_array_values.insert(expr.id()) {
+                continue;
+            }
+            #[cfg(test)]
+            super::empty_arrays::CONTEXTUAL_ARRAY_VISITS.with(|count| count.set(count.get() + 1));
+            match expr {
+                Expr::ArrayLiteral(elements, ..) => pending.extend(elements),
+                Expr::Match(m) => pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
+                    MatchBody::Expr(expr) => Some(expr.as_ref()),
+                    _ => None,
+                })),
+                Expr::Ternary(t) => pending.extend([&t.then_expr, &t.else_expr]),
+                _ => {}
+            }
+        }
+    }
+
+    /// Repair placeholder array expression types without rechecking scopes or
+    /// duplicating diagnostics. Only value-producing branches are visited, and
+    /// only once a concrete sibling has supplied an element type.
+    pub(super) fn resolve_empty_array_values(&mut self, arms: &[MatchArm], expected: &Type) {
+        let values: Vec<_> = arms
+            .iter()
+            .filter_map(|arm| match &arm.body {
+                MatchBody::Expr(expr) => Some(expr.as_ref()),
+                _ => None,
+            })
+            .collect();
+        self.resolve_empty_array_expressions(&values, expected);
+    }
+
+    pub(super) fn resolve_empty_array_expressions(&mut self, values: &[&Expr], expected: &Type) {
+        if !matches!(expected, Type::Array(_)) || has_array_placeholder(expected) {
+            return;
+        }
+        let mut pending: Vec<_> = values.iter().map(|expr| (*expr, expected)).collect();
+        while let Some((expr, expected)) = pending.pop() {
+            let Some(actual) = self.expr_types.get(&expr.id()) else {
+                continue;
+            };
+            // A nested branch may have resolved since its parent's join.
+            if !array_placeholder_matches(actual, expected)
+                && !self.types_compatible(expected, actual)
+            {
+                let actual = actual.clone();
+                self.push_value_type_mismatch(expected, &actual, expr.span(), expr);
+                continue;
+            }
+            if !array_placeholder_matches(actual, expected) {
+                continue;
+            }
+            if self.resolve_empty_array_value(expr.id(), expected) {
+                continue;
+            }
+            match expr {
+                Expr::Var(name, ..) if self.pending_empty_array(expr) => {
+                    self.resolve_empty_array_binding(name, expected);
+                }
+                Expr::ArrayLiteral(elements, _, _) => {
+                    let Type::Array(element) = expected else {
+                        continue;
+                    };
+                    pending.extend(elements.iter().map(|e| (e, element.as_ref())));
+                }
+                Expr::Match(m) => {
+                    pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
+                        MatchBody::Expr(e) => Some((e.as_ref(), expected)),
+                        _ => None,
+                    }));
+                }
+                Expr::Ternary(t) => {
+                    pending.push((&t.then_expr, expected));
+                    pending.push((&t.else_expr, expected));
+                }
+                _ => continue,
+            }
+            #[cfg(test)]
+            super::check_lambda_match::EMPTY_ARRAY_REFINEMENTS
+                .with(|count| count.set(count.get() + 1));
+            self.expr_types.insert(expr.id(), expected.clone());
+        }
+    }
+
     /// Re-read authoritative evidence after checking another child, without
     /// rechecking expressions or copying already concrete types again.
     pub(super) fn refreshed_array_type(&self, value: &Expr, ty: Type) -> Type {

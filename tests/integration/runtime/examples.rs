@@ -8,6 +8,32 @@ use super::*;
 )]
 fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
     &[
+        ("example/array_bulk_init.wi", "bulk initialization ok\n"),
+        ("example/async_fault_location.wi", "located=true\n"),
+        ("example/channel_handoff.wi", "10000\n42\n"),
+        (
+            "example/channel_ownership_cycle.wi",
+            "ping\nping\nping\nping\nping\nping\nping\nping\ntrue\nabsent\n",
+        ),
+        ("example/compiler_identity_tables.wi", "42\n7\n"),
+        (
+            "example/empty_array_inference.wi",
+            "7\n0\n9\n42\n0\nhello\n",
+        ),
+        ("example/incremental_syntax.wi", "7\n"),
+        (
+            "example/output_identity.wi",
+            "text:hello\n4243\n2.53.5\ntruefalse\n\n日本語!\n1844674407370955161518446744073709551615\nλ!\n255255\n9\nargument:78\ndone\n",
+        ),
+        (
+            "example/parallel_private_regions.wi",
+            "8\n7\n7\n7\n7\n7\n1\n7\n7\n7\n7\n7\nok\nok\n7\n7\n",
+        ),
+        ("example/source_encoding.wi", "UTF-8: café 日本 🙂\n"),
+        ("example/typed_symbol_markers.wi", "42\n44\n"),
+        ("example/unconditional_recursion.wi", "0\n"),
+        ("example/unicode_literals.wi", "変数 😀 é\n😀\n42\n"),
+        ("tests/regressions/parallel_suggestions.wi", ""),
         ("example/modular_verification/main.wi", "42\ntrue\n"),
         (
             "example/channel_closed_send.wi",
@@ -1641,6 +1667,11 @@ fn runnable_project_example_cases() -> &'static [ProjectExampleCase] {
 fn runnable_rust_project_example_cases() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
         (
+            "example/rust_owned_record",
+            "example/rust_owned_record/src/main.wi",
+            "40\n41\n42\n40\n41\n42\n",
+        ),
+        (
             "example/rust_handles",
             "example/rust_handles/src/main.wi",
             "42\n42\n1\n7\n2\n",
@@ -2009,6 +2040,34 @@ fn test_native_shared_library_distribution_and_negotiation() {
     assert!(!failure.status.success());
     assert!(String::from_utf8_lossy(&failure.stderr).contains("native_digest_mismatch"));
     fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn recent_runnable_examples_preserve_output() {
+    for path in [
+        "example/array_bulk_init.wi",
+        "example/async_fault_location.wi",
+        "example/channel_handoff.wi",
+        "example/channel_ownership_cycle.wi",
+        "example/compiler_identity_tables.wi",
+        "example/empty_array_inference.wi",
+        "example/incremental_syntax.wi",
+        "example/output_identity.wi",
+        "example/parallel_private_regions.wi",
+        "example/source_encoding.wi",
+        "example/typed_symbol_markers.wi",
+        "example/unconditional_recursion.wi",
+        "example/unicode_literals.wi",
+        "tests/regressions/parallel_suggestions.wi",
+    ] {
+        let (_, expected) = runnable_example_cases()
+            .iter()
+            .find(|(name, _)| *name == path)
+            .unwrap();
+        let (out, ok) = compile_file_and_run(path);
+        assert!(ok, "{path}: {out}");
+        assert_eq!(out, *expected, "{path}");
+    }
 }
 
 #[test]

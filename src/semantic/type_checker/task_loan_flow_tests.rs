@@ -140,8 +140,8 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
         (
             "lent task variable reassigned before join",
             "let a = [1]; let mut t = spawn take(a); t = spawn take([0]); t.join(); a.push(2);",
-            "stays lent",
-            "same block",
+            "unavailable until its task has been joined",
+            "join the task",
         ),
         (
             "join in short-circuit operand",

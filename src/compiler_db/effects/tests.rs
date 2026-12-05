@@ -1660,7 +1660,11 @@ fn static_builtin_io_capabilities_do_not_follow_panic_classification() {
     assert_eq!(intrinsic_effects(&parse), Some(RuntimeEffects::NONE));
     assert!(
         !queries
-            .external_capabilities(UnitId::ENTRY, &FunctionId::free("pow"), &HashMap::new())
+            .external_capabilities(
+                UnitId::ENTRY,
+                &crate::semantic::intrinsics::FreeBuiltin::Pow.function_id(),
+                &HashMap::new()
+            )
             .may_io
     );
 }

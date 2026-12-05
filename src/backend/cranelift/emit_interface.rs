@@ -984,7 +984,7 @@ pub(super) mod tests {
             source.push_str("fn main() {}\n");
             let bytes = compile_dispatch_fixture(&source);
             let object = object::File::parse(&*bytes).unwrap();
-            let pointer_bytes = if object.is_64() { 8 } else { 4 };
+            let pointer_bytes = u64::from(object.architecture().address_size().unwrap().bytes());
             // One logical override slot contains native, same-task init and
             // explicit spawn entries; inheritance never adds another slot.
             let expected = 8 + 4 * pointer_bytes;
