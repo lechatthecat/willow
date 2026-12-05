@@ -990,9 +990,57 @@ impl EffectQueries {
         self.completed_helpers(unit)
             .ok_or_else(|| anyhow::anyhow!("unit effects not completed"))
     }
+    #[cfg(test)]
     pub(crate) fn panic(&self, unit: UnitId, id: FunctionId) -> bool {
         self.effect_capabilities(unit, id)
             .is_none_or(|effects| effects.runtime.intersects(PANIC))
+    }
+
+    /// Native return checks cannot use a unit-local interface union as a
+    /// closed-world proof: another unit may supply an additional implementation.
+    /// Reuse the checked equations and their edge masks, including recovery and
+    /// spawn boundaries. This projection changes no language-contract facts.
+    pub(crate) fn native_panic_facts(
+        &self,
+        unit: UnitId,
+        open_methods: &HashSet<FunctionId>,
+        external: impl Fn(&FunctionId) -> RuntimeEffects,
+    ) -> Option<HashMap<FunctionId, bool>> {
+        let completed = self.completed.borrow();
+        let result = completed.get(&unit)?;
+        let solutions = self.solutions.borrow();
+        let original = solutions.get(&unit)?;
+        let mut changes = Vec::new();
+        for (&id, _) in original.facts.iter() {
+            let open_body = open_methods.contains(&id);
+            if !open_body && result.plan.bodies.contains_key(&id) {
+                continue;
+            }
+            let equation = original.equation(id)?;
+            let open_union = result.callables.contains(&id) && !equation.edges.is_empty();
+            // Memberwise/enum constructors and other owned bodiless seeds
+            // already have authoritative facts. Only dispatch unions are open.
+            if !open_body && !open_union && result.preemption_bodies.contains(&id) {
+                continue;
+            }
+            let may_panic = open_body || open_union || external(&id).intersects(PANIC);
+            if may_panic {
+                let mut equation = equation.clone();
+                if !equation.seed.contains(PANIC) {
+                    equation.seed.add_effect(PANIC, None);
+                    changes.push((id, Some(equation)));
+                }
+            }
+        }
+        let mut native = (**original).clone();
+        native.apply_delta(changes);
+        Some(
+            native
+                .facts
+                .iter()
+                .map(|(&id, fact)| (id, fact.contains(PANIC)))
+                .collect(),
+        )
     }
     pub(crate) fn has_fact(&self, unit: UnitId, id: FunctionId) -> bool {
         self.effect_capabilities(unit, id).is_some()

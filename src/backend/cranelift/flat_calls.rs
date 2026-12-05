@@ -322,7 +322,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // Interface dispatch is indirect, so only a proof covering every
         // function any vtable slot for this method holds may skip the panic
         // bracket.
-        let panic_depth = if slots.may_panic {
+        let panic_depth = if frame_entry || slots.may_panic {
             self.emit_pre_willow_call_panic_depth()
         } else {
             None
@@ -335,11 +335,18 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // Promote a small polymorphic set without multiplying argument evaluation,
         // roots, panic handling or cleanup. Each guard compares the actual slot
         // address; unknown slots and ABI mismatches always retain the fallback.
-        let direct_targets = if !frame_entry && self.diagnostics.build_mode == BuildMode::Release {
-            slots.direct_targets
-        } else {
-            [None; 4]
-        };
+        let mut direct_targets =
+            if !frame_entry && self.diagnostics.build_mode == BuildMode::Release {
+                slots.direct_targets
+            } else {
+                [None; 4]
+            };
+        // Repeated guard diamonds let the machine backend rematerialize a
+        // dependent argument chain quadratically. Bound guarded promotion per
+        // body; exact singleton calls introduce no diamond and remain direct.
+        if direct_targets[1].is_some() && self.reuse.interface_call_promoted {
+            direct_targets = [None; 4];
+        }
         // A complete singleton needs neither a slot load nor an address guard.
         // ABI disagreement deliberately falls back to the original indirect path.
         let exact = if direct_targets[1].is_none() {
@@ -385,6 +392,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 {
                     continue;
                 }
+                self.reuse.interface_call_promoted = true;
                 let addr = self.builder.ins().func_addr(ptr_ty, fref);
                 let matches = self.builder.ins().icmp(
                     cranelift_codegen::ir::condcodes::IntCC::Equal,
@@ -426,7 +434,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
         self.emit_pop_roots_n(arg_roots + receiver_roots);
         self.roots.gc_root_count -= arg_roots + receiver_roots;
-        self.emit_post_willow_call_panic_check(panic_depth);
+        // A positive proof for every native slot also excludes cancellation,
+        // helper-marker changes and neutral unwind results. Frame initializers
+        // are different callees and always retain the return protocol.
+        if frame_entry || !slots.all_leaf {
+            self.emit_post_willow_call_panic_check(panic_depth);
+        }
         // `-> Self` yields a bare object of the receiver's own class. Pair it
         // only after the panic edge has rejected the neutral placeholder.
         if matches!(&ret_type, Type::Named(n) if n.is_self_type()) {

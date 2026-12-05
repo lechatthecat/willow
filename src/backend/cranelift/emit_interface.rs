@@ -103,6 +103,8 @@ pub(super) struct InterfaceSlotSummary {
     /// arbitrary subset without profile evidence.
     pub(super) direct_targets: [Option<FuncId>; 4],
     pub(super) may_panic: bool,
+    /// Every actual native slot body is proven acyclic, call-free and fault-free.
+    pub(super) all_leaf: bool,
     /// Whether the call site must root the receiver because some target does
     /// not root it before its first safepoint.
     pub(super) needs_receiver_root: bool,

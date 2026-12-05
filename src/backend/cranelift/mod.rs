@@ -192,6 +192,9 @@ struct EmissionState {
     function_value_slots: HashMap<FuncId, DataId>,
     runtime_declared: bool,
     interface_slot_summaries: std::cell::RefCell<emit_interface::InterfaceAnalysis>,
+    /// Positive native-method proofs, populated once per prepared unit.
+    interface_leaf_methods: HashSet<FunctionId>,
+    native_panic_facts: HashMap<crate::module::UnitId, HashMap<FunctionId, bool>>,
     unit_static_inits: HashMap<InitUnitId, UnitStaticInit>,
     gc_bitmap_descriptors: HashMap<Vec<u64>, (DataId, u64)>,
     gc_layout_descriptors: HashMap<willow_abi::GcLayoutDescriptor, DataId>,
@@ -456,6 +459,8 @@ impl Codegen {
                 function_value_slots: HashMap::new(),
                 runtime_declared: false,
                 interface_slot_summaries: Default::default(),
+                interface_leaf_methods: HashSet::new(),
+                native_panic_facts: HashMap::new(),
                 unit_static_inits: HashMap::new(),
                 gc_bitmap_descriptors: HashMap::new(),
                 gc_layout_descriptors: HashMap::new(),
@@ -1492,6 +1497,7 @@ struct FuncGen<'a, 'b> {
     vtable_ids: &'a VtableMap<'a, DataId>,
     interface_slot_targets: &'a InterfaceSlotTargets,
     interface_slot_summaries: &'a std::cell::RefCell<emit_interface::InterfaceAnalysis>,
+    interface_leaf_methods: &'a HashSet<FunctionId>,
     cleanup: CleanupState,
     reuse: LirReuseState,
     diagnostics: FunctionDiagnostics<'a>,
@@ -1595,6 +1601,7 @@ struct LirReuseState {
     /// check, so one slot per function suffices. See `emit_lir_indirect_call`.
     indirect_depth_spill: Option<cranelift_codegen::ir::StackSlot>,
     indirect_leaf_promoted: bool,
+    interface_call_promoted: bool,
 }
 
 struct FunctionDiagnostics<'a> {
@@ -1858,6 +1865,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             vtable_ids: &unit.vtable_ids,
             interface_slot_targets: &unit.interface_slot_targets,
             interface_slot_summaries: &unit.output.interface_slot_summaries,
+            interface_leaf_methods: &unit.output.interface_leaf_methods,
             enum_payload_layouts: &mut unit.output.enum_payload_layouts,
             cleanup: CleanupState::default(),
             reuse: LirReuseState::default(),

@@ -937,8 +937,38 @@ impl UnitCodegenContext<'_> {
         Ok(Some(body))
     }
 
-    /// Build a bounded scalar-leaf index once per unit, never per call site.
-    fn prepare_indirect_leaves(&mut self, plan: &[UnitBody<'_>]) -> Result<()> {
+    /// Build positive leaf proofs once per unit, never per interface slot or
+    /// call site. Later units remain unknown until prepared. A cached summary
+    /// stays conservative if it encountered one: never rescan all slot targets
+    /// for each later unit.
+    fn prepare_leaf_calls(&mut self, plan: &[UnitBody<'_>]) -> Result<()> {
+        for target in plan {
+            let BodyTarget::Method { class, method } = &target.target else {
+                continue;
+            };
+            // Copied defaults may be lowered later under their provider's
+            // scope. Their declaration-time BodyId is not an available body.
+            if method.is_default_injected {
+                continue;
+            }
+            let id = FunctionId::method(TypeId::from_source_name(&class.name), &method.name);
+            // A resumable method's native entry is an adapter, not this LIR.
+            if self.cooperative_leaves.contains(&id) {
+                continue;
+            }
+            let owned;
+            let function = if let (Some(body), Some(queries)) = (target.body, &self.lir_queries) {
+                owned = queries.body(body)?;
+                &owned
+            } else if let Some(function) = self.lir_functions.get(&id) {
+                function
+            } else {
+                continue;
+            };
+            if super::root_effect::is_safepoint_free_leaf(function, self.overflow_checks) {
+                self.output.interface_leaf_methods.insert(id);
+            }
+        }
         if self.build_mode != BuildMode::Release {
             return Ok(());
         }
@@ -1020,7 +1050,7 @@ impl UnitCodegenContext<'_> {
     ) -> Result<()> {
         self.install_module_scope(unit);
         self.install_generated_callables(&unit.generated_callables);
-        self.prepare_indirect_leaves(&self.module_body_plan(unit))?;
+        self.prepare_leaf_calls(&self.module_body_plan(unit))?;
         emit(self)?;
         // Inside the alias scope, for the reason the bodies are.
         self.compile_unit_static_init(unit)
@@ -1372,7 +1402,7 @@ impl UnitCodegenContext<'_> {
         self.alias_unit_module_spellings(&unit.module_spellings);
 
         self.install_generated_callables(&unit.generated_callables);
-        self.prepare_indirect_leaves(&self.program_body_plan(unit))?;
+        self.prepare_leaf_calls(&self.program_body_plan(unit))?;
         emit(self)?;
         // Compile the static-init function body after all symbols are defined.
         self.compile_static_init()

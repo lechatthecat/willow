@@ -490,11 +490,11 @@ mod tests {
                     .filter(|i| i.opcode() == Opcode::FuncAddr)
                     .count();
                 assert_eq!(indirect, if targets == 1 { 0 } else { sites });
-                // Only guarded dispatch materializes target addresses.
+                // One bounded guarded site per body; later sites stay indirect.
                 assert_eq!(
                     addresses,
                     if (2..=4).contains(&targets) {
-                        targets * sites
+                        targets
                     } else {
                         0
                     }

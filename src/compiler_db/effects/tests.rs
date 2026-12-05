@@ -1,6 +1,94 @@
 use super::*;
 
 #[test]
+fn native_panic_projection_preserves_unit_facts_and_edge_masks_at_scale() {
+    use crate::semantic::call_graph::CallSites;
+    for size in [1, 8, 64, 256] {
+        let leaf = FunctionId::free("leaf");
+        let union = FunctionId::method(TypeId::local("Value"), "get");
+        let remote = FunctionId::free("remote");
+        let spawned = FunctionId::free("spawned");
+        let masked = FunctionId::free("masked");
+        let constructor = FunctionId::method(TypeId::local("Empty"), "init");
+        let variant = FunctionId::method(TypeId::local("Token"), "Ready");
+        let mut source = String::from(
+            "class Empty {} enum Token { Ready } fn leaf() {} fn spawned() {} fn masked() {}",
+        );
+        let mut graph = CallGraph::default();
+        graph.merge(leaf, CallSites::default());
+        graph.merge(remote, CallSites::default());
+        graph.merge(constructor, CallSites::default());
+        graph.merge(variant, CallSites::default());
+        graph.merge(union, target_sites([leaf].into()));
+        graph.merge(masked, target_sites([union].into()));
+        let mut last = union;
+        for i in 0..size {
+            source.push_str(&format!("fn wrapper_{i}() {{}}"));
+            let id = FunctionId::free(format!("wrapper_{i}"));
+            graph.merge(id, target_sites([last, remote].into()));
+            last = id;
+        }
+        let mut spawn = CallSites::default();
+        spawn.record_target(last, true);
+        graph.merge(spawned, spawn);
+        let program = program(&source);
+        let result = solve_unit(
+            &program,
+            &graph,
+            &IdMap::<ExprId, Type>::default(),
+            None,
+            &[union].into(),
+            &HashMap::new(),
+            |_| RuntimeEffects::NONE,
+        );
+        let mut problem = EffectProblem::<EffectWitness>::new();
+        for id in graph.ids() {
+            problem = problem.body(*id);
+        }
+        let original = problem
+            .transmit(union, RuntimeEffects::NONE)
+            .solve_incremental(&graph, None);
+        let queries = EffectQueries::default();
+        queries
+            .completed
+            .borrow_mut()
+            .insert(UnitId::ENTRY, Arc::new(result));
+        queries
+            .solutions
+            .borrow_mut()
+            .insert(UnitId::ENTRY, Arc::new(original));
+        let visits = std::cell::Cell::new(0);
+        let native = queries
+            .native_panic_facts(UnitId::ENTRY, &HashSet::new(), |id| {
+                visits.set(visits.get() + 1);
+                assert_eq!(*id, remote);
+                PANIC
+            })
+            .unwrap();
+        assert_eq!(visits.get(), 1);
+        assert!(native[&union]);
+        assert!(native[&remote]);
+        assert!(!native[&leaf]);
+        // Spawn suppresses suspension, not panic, in the shared equations.
+        assert!(native[&spawned]);
+        assert!(!native[&masked]);
+        assert!(!native[&constructor]);
+        assert!(!native[&variant]);
+        for i in 0..size {
+            let id = FunctionId::free(format!("wrapper_{i}"));
+            assert!(native[&id]);
+            assert!(!queries.panic(UnitId::ENTRY, id));
+        }
+        assert_eq!(native.len(), size + 7);
+        eprintln!(
+            "native projection chain={size}, facts={}, external_visits={}",
+            native.len(),
+            visits.get()
+        );
+    }
+}
+
+#[test]
 fn effect_solution_relocation_preserves_lock_target_and_invalidates_changed_evidence() {
     let owner = FunctionId::free("work");
     let old = Span::new(10, 20, 1, 11);

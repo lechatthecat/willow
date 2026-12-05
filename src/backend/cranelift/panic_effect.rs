@@ -75,6 +75,7 @@ struct Session<'a> {
     unit: UnitId,
     lambda_bodies: Vec<BodyId>,
     lambda_units: HashMap<FunctionId, UnitId>,
+    native_panic_facts: &'a mut HashMap<UnitId, HashMap<FunctionId, bool>>,
 }
 
 /// Without a session, the shared type checker collects resolved edges and
@@ -91,6 +92,7 @@ fn analyze_program_with_queries(
     let mut free_keys = HashMap::new();
     let mut method_keys = HashMap::new();
     let mut candidates = Vec::new();
+    let mut open_methods = std::collections::HashSet::new();
 
     for item in &program.items {
         match item {
@@ -105,6 +107,11 @@ fn analyze_program_with_queries(
             Item::Class(class) => {
                 let owner = crate::semantic::ids::TypeId::local(class.name.as_str());
                 for method in &class.methods {
+                    // A provider cannot know the overrides its consumers will
+                    // declare. Its body fact is not the virtual slot's bound.
+                    if naming.module_prefix.is_some() && method.is_open() {
+                        open_methods.insert(FunctionId::method(owner, method.name.as_str()));
+                    }
                     let key = method_key(&class.name, &method.name, naming, known_modules);
                     method_keys.insert((class.name.clone(), method.name.clone()), key.clone());
                     candidates.push(Candidate {
@@ -161,19 +168,37 @@ fn analyze_program_with_queries(
     };
 
     let facts = match session {
-        Some(session) => std::sync::Arc::new(
-            candidates
-                .iter()
-                .map(|candidate| {
-                    let unit = session
-                        .lambda_units
-                        .get(&candidate.id)
-                        .copied()
-                        .unwrap_or(session.unit);
-                    (candidate.id, session.queries.panic(unit, candidate.id))
+        Some(session) => {
+            // Providers are declared first. Retain their canonical projection
+            // for copied lambdas, rather than reinterpreting a provider's local
+            // names in each consumer or rescanning its graph for every copy.
+            let native = session
+                .queries
+                .native_panic_facts(session.unit, &open_methods, |target| {
+                    external_effects(target, &context)
                 })
-                .collect(),
-        ),
+                .unwrap_or_default();
+            session.native_panic_facts.insert(session.unit, native);
+            std::sync::Arc::new(
+                candidates
+                    .iter()
+                    .map(|candidate| {
+                        let unit = session
+                            .lambda_units
+                            .get(&candidate.id)
+                            .copied()
+                            .unwrap_or(session.unit);
+                        let may_panic = session
+                            .native_panic_facts
+                            .get(&unit)
+                            .and_then(|facts| facts.get(&candidate.id))
+                            .copied()
+                            .unwrap_or(true);
+                        (candidate.id, may_panic)
+                    })
+                    .collect(),
+            )
+        }
         None => std::sync::Arc::new(crate::compiler_db::effects::analyze(
             program,
             &lambda_ids,
@@ -258,6 +283,7 @@ impl UnitCodegenContext<'_> {
                     unit: *unit,
                     lambda_bodies,
                     lambda_units,
+                    native_panic_facts: &mut self.output.native_panic_facts,
                 }),
             )?
         } else {
@@ -339,6 +365,7 @@ impl FuncGen<'_, '_> {
         let mut summary = super::emit_interface::InterfaceSlotSummary {
             direct_targets: [None; 4],
             may_panic: !optimization_enabled(),
+            all_leaf: optimization_enabled(),
             needs_receiver_root: false,
         };
         let mut candidates = super::emit_interface::InterfaceCandidates::default();
@@ -346,9 +373,11 @@ impl FuncGen<'_, '_> {
         match self.interface_slot_targets.get(&key) {
             None => {
                 summary.may_panic = true;
+                summary.all_leaf = false;
                 summary.needs_receiver_root = true;
             }
             Some(targets) => {
+                summary.all_leaf &= !targets.is_empty();
                 for target in targets {
                     #[cfg(test)]
                     super::emit_interface::INTERFACE_WORK.with(|w| {
@@ -357,6 +386,7 @@ impl FuncGen<'_, '_> {
                     });
                     let Some(target) = target else {
                         summary.may_panic = true;
+                        summary.all_leaf = false;
                         summary.needs_receiver_root = true;
                         candidates.add(None);
                         break;
@@ -367,6 +397,8 @@ impl FuncGen<'_, '_> {
                         .copied()
                         .unwrap_or(true);
                     summary.needs_receiver_root |= !target.roots_receiver;
+                    summary.all_leaf &= target.virtual_class.is_none()
+                        && self.interface_leaf_methods.contains(&target.id);
                     let fid = if let Some(class) = target.virtual_class {
                         // Slots contain a thunk, but a complete build may prove
                         // that every object reaching it uses the same body.
@@ -381,6 +413,9 @@ impl FuncGen<'_, '_> {
                     candidates.add(fid);
                 }
             }
+        }
+        if summary.all_leaf {
+            summary.may_panic = false;
         }
         summary.direct_targets = candidates.ordered();
         if has_thunk && summary.direct_targets[1].is_some() {

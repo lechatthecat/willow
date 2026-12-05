@@ -458,3 +458,6 @@ mod new_only_construction;
 
 #[path = "integration/builtin_name_resolution.rs"]
 mod builtin_name_resolution;
+
+#[path = "integration/interface_leaf_return.rs"]
+mod interface_leaf_return;

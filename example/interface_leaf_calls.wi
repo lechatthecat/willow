@@ -1,0 +1,21 @@
+import std::collections::Array;
+
+interface Value { fn get(self) -> i64; }
+class Number implements Value {
+    pub n: i64;
+    pub fn get(self) -> i64 { return self.n; }
+}
+class Choice implements Value {
+    pub n: i64;
+    pub fn get(self) -> i64 { if self.n > 42 { return self.n; } return 42; }
+}
+
+fn main() {
+    let values: Array<Value> = [new Number(42), new Choice(43), new Choice(0)];
+    gc_collect();
+    let mut i = 0;
+    while i < values.len() {
+        println(values[i].get());
+        i = i + 1;
+    }
+}
