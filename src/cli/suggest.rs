@@ -323,6 +323,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     } else if exit != 0 {
         eprintln!("{}", value.get("message").unwrap_or(&value["result"]));
     } else if let Some(candidates) = value["result"]["candidates"].as_array() {
+        println!("{}", value["result"]["guidance"].as_str().unwrap());
         for identity in ["revision", "compiler", "configuration"] {
             println!("{identity}={}", value["result"][identity].as_str().unwrap());
         }

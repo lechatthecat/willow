@@ -16,11 +16,21 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "ping\nping\nping\nping\nping\nping\nping\nping\ntrue\nabsent\n",
         ),
         ("example/compiler_identity_tables.wi", "42\n7\n"),
+        ("example/completed_task_results.wi", "125250\n2\n1\n"),
         (
             "example/empty_array_inference.wi",
             "7\n0\n9\n42\n0\nhello\n",
         ),
+        (
+            "example/expense_report.wi",
+            "Expense report\ncount=3\ntotal=400\n",
+        ),
         ("example/incremental_syntax.wi", "7\n"),
+        ("example/interface_leaf_calls.wi", "42\n43\n42\n"),
+        (
+            "example/leaf_closure_callbacks.wi",
+            "41\n42\n[40, 40, 42]\n",
+        ),
         (
             "example/output_identity.wi",
             "text:hello\n4243\n2.53.5\ntruefalse\n\n日本語!\n1844674407370955161518446744073709551615\nλ!\n255255\n9\nargument:78\ndone\n",
@@ -29,7 +39,11 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "example/parallel_private_regions.wi",
             "8\n7\n7\n7\n7\n7\n1\n7\n7\n7\n7\n7\nok\nok\n7\n7\n",
         ),
+        ("example/parallel_proof_scopes.wi", "1\n2\n"),
+        ("example/parallel_stdlib_origins.wi", "a|b\ndone\n"),
+        ("example/recursive_return.wi", "6765\nbottom\ndone\n"),
         ("example/source_encoding.wi", "UTF-8: café 日本 🙂\n"),
+        ("example/task_group_transfers.wi", "922\n1078\n2000\n"),
         ("example/typed_symbol_markers.wi", "42\n44\n"),
         ("example/unconditional_recursion.wi", "0\n"),
         ("example/unicode_literals.wi", "変数 😀 é\n😀\n42\n"),

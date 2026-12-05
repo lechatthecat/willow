@@ -664,6 +664,13 @@ pub(super) fn write_machine_output(value: &serde_json::Value) -> Result<()> {
 /// print usage (restricted to that command when it is known). Arguments after
 /// `--` belong to the program run by `willow run`.
 fn help_text(command: Option<&str>) -> String {
+    if command == Some("suggest") {
+        return format!(
+            "{}\n{}",
+            suggest::HELP,
+            willow_compiler::ai::parallel::SUGGEST_PARALLEL_GUIDANCE
+        );
+    }
     if command == Some("advanced") {
         return advanced_usage();
     }
@@ -679,7 +686,12 @@ fn help_text(command: Option<&str>) -> String {
     if lines.is_empty() {
         usage()
     } else {
-        format!("Usage:\n{}", lines.join("\n"))
+        let mut text = format!("Usage:\n{}", lines.join("\n"));
+        if command == Some("parallel") {
+            text.push('\n');
+            text.push_str(willow_compiler::ai::parallel::PARALLEL_GUIDANCE);
+        }
+        text
     }
 }
 

@@ -647,6 +647,10 @@
         "proof_policy": {
           "const": "strict-v1"
         },
+        "guidance": {
+          "type": "string",
+          "description": "Human-readable proof scope, status distinctions and next-command guidance; never use prose as proof evidence."
+        },
         "coverage": {
           "$ref": "#/$defs/coverage"
         },

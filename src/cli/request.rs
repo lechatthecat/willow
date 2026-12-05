@@ -177,11 +177,7 @@ impl<'a> Request<'a> {
         // Help can override even a command that failed on its first argument.
         args.for_each(drop);
         if help {
-            Self::Help(if name == "suggest" {
-                suggest::HELP.into()
-            } else {
-                help_text((!name.starts_with('-')).then_some(name))
-            })
+            Self::Help(help_text((!name.starts_with('-')).then_some(name)))
         } else {
             request
         }

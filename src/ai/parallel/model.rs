@@ -169,10 +169,17 @@ pub struct Budget {
 }
 pub(super) const OP_LIMIT: usize = 2_048;
 pub(super) const EXPR_LIMIT: usize = 16_384;
+
+/// Shared by command help and reports; explanatory text is never proof evidence.
+pub const PARALLEL_GUIDANCE: &str = "Scope: whole-function dependency graph with strict-v1 scalar-oriented proofs; no adjacent-call private-region rewrite proof.\nunknown means a required fact is unproven in this scope; blocked means a dependency, hazard or policy prevents the proposed overlap. Neither permits a rewrite.\nindependence: proven means no modeled dependency; rewrite_safety: proven additionally establishes the reported transformation's safety under its assumptions. Independence alone is insufficient, and this query creates no edit.\nFor adjacent calls, try willow suggest parallel SELECTOR --source FILE --all --include-unknown --explain (or --project-dir DIR). Its checked private-region proofs can yield ELIGIBLE where parallel reports unknown; this is not a contradiction or an override of a blocked result.";
+
+pub const SUGGEST_PARALLEL_GUIDANCE: &str = "Scope: adjacent-call source rewrites with checked immutable/private-region and loan proofs, plus effects, progress and caller-context checks.\nUNKNOWN means a required fact is unproven; BLOCKED means a dependency, hazard or policy prevents this rewrite. Neither permits preparation. ELIGIBLE with edit_available=true means rewrite-safe under the reported assumptions, not a promised speedup.\nwillow parallel SELECTOR explains the whole-function graph using strict-v1 scalar-oriented proofs. Its unknown can coexist with ELIGIBLE here because the proof scopes differ; independence alone does not establish rewrite safety.\nNext: prepare an eligible ID with willow suggest parallel --source FILE --prepare ID --revision REV (or --project-dir DIR), then willow edit preview/validate/apply with the returned transaction. Queries never apply edits.";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub symbol: String,
     pub proof_policy: &'static str,
+    pub guidance: &'static str,
     pub coverage: Coverage,
     pub assumptions: Vec<&'static str>,
     pub cancellation_policy: &'static str,
@@ -288,6 +295,7 @@ impl Report {
     pub fn human(&self, explain: bool, show_id: bool) -> Vec<String> {
         let mut lines = vec![
             format!("Proof policy: {}", self.proof_policy),
+            self.guidance.to_owned(),
             format!("Assumptions: {}", self.assumptions.join(", ")),
             format!("Cancellation policy: {}", self.cancellation_policy),
         ];

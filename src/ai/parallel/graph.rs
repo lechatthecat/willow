@@ -822,6 +822,7 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
     Report {
         symbol: String::new(),
         proof_policy: "strict-v1",
+        guidance: PARALLEL_GUIDANCE,
         coverage: Coverage {
             complete,
             truncated: false,

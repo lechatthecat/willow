@@ -6,9 +6,46 @@ selector scans the selected source/project. `--source FILE` and `--project-dir D
 use the normal discovery rules. Name and file:line:column selectors use the same
 resolver as `symbol` and `effects`; ambiguity is an error even with `--all`.
 
-This differs from `willow parallel SELECTOR`, which explains an entire function's
-dependency graph. Both use the compiler's checked bodies and shared parallel
-analysis. Suggestions additionally require exact, legal source transformations.
+## Choosing a proof scope
+
+`willow parallel SELECTOR` explains an entire function's dependency graph using
+the conservative, scalar-oriented `strict-v1` proof policy. `willow suggest
+parallel SELECTOR` checks adjacent call windows for exact, legal source rewrites.
+They share checked bodies and analysis infrastructure, but suggestions also use
+checked immutable/private-region identities, parameter summaries and loans.
+These are different proof scopes; one result is not a verdict on the other.
+
+| Result | Meaning | Permission to rewrite |
+| --- | --- | --- |
+| `unknown` / `UNKNOWN` | A required fact is unproven in this command's scope. It does not demonstrate a conflict. | None |
+| `blocked` / `BLOCKED` | A dependency, hazard or policy prevents the proposed overlap or transformation. | None |
+| `independence: proven` | No modeled dependency between the reported operations. | Insufficient by itself |
+| `rewrite_safety: proven` | The reported transformation also satisfies the query's safety obligations and assumptions. | An analysis result; `parallel` does not prepare edits |
+| `ELIGIBLE`, `edit_available=true` | The exact adjacent-call rewrite satisfies all suggestion obligations. | May explicitly prepare, preview and validate this revision-bound edit |
+
+For example, [parallel_proof_scopes.wi](../../example/parallel_proof_scopes.wi)
+creates two distinct `Label` objects and calls `normalize` on each before printing
+their codes. Compare the same source and function:
+
+```sh
+willow parallel main --source example/parallel_proof_scopes.wi --all --explain
+willow suggest parallel main --source example/parallel_proof_scopes.wi --all --include-unknown --explain
+```
+
+`parallel` reports `memory.alias-unknown` and `ownership.capture` with
+`certainty=unknown` for the two calls: its scope does not prove their private
+storage. `suggest parallel` proves their disjoint private regions and reports
+that pair as `ELIGIBLE` with `edit_available=true`. This is a lack of proof in
+the first command, not contradictory evidence. It does not make every statement
+in `main` safe to overlap, override a blocked obligation, or allow an unknown
+candidate to be prepared. If both calls use the same object, the suggestion must
+also refuse the rewrite. Both commands remain fail closed.
+
+Use `parallel` for the whole-function graph and `suggest parallel` to investigate
+adjacent-call rewrites, including when a graph query lacks a private-region proof.
+For an eligible candidate, continue with the [explicit edit workflow](#explicit-edits)
+below, keeping the same source/project and revision. Eligibility is about safety;
+profitability remains a separate estimate.
 
 ## Protocol
 
@@ -20,6 +57,11 @@ The result uses `willow.suggest.parallel.v1`; the versioned
 Exit codes: 0 completed query (including zero candidates), 1 resolution/analysis
 or preparation failure, 2 invalid arguments. Consumers must reject unknown schema
 versions, never parse the human explanation to determine eligibility.
+Both commands include `result.guidance` in JSON/NDJSON and the same explanation
+in human reports and command help. This additive explanatory field describes
+scope and next steps; machine consumers must still use structured proof,
+certainty, eligibility and edit-availability fields for decisions. Older schema-1
+reports may omit `guidance`.
 
 Each candidate has a revision-bound opaque ID, resolved function identity,
 selector, two full statement spans, eligibility, profitability, obligations and

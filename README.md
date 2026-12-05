@@ -167,6 +167,17 @@ scan a project. Add `--explain` to see why a pair was ruled out. Both commands
 leave the source unchanged; suggestions can be turned into an edit for preview
 and validation. See the [parallel suggestions guide](protocol/ai_toolchain/PARALLEL_SUGGESTIONS.md).
 
+The commands prove different things: `parallel` uses a conservative,
+scalar-oriented proof over the whole function; `suggest parallel` checks exact
+adjacent-call rewrites with additional private-region and loan proofs. A graph
+result of `unknown` means that proof is missing in its scope, so a suggestion of
+`ELIGIBLE` for disjoint private objects can still be valid. `blocked` identifies
+a dependency, hazard or policy; neither `unknown` nor `blocked` permits a rewrite.
+Proven independence alone is also insufficient: check rewrite safety, then use
+`suggest parallel` and the explicit edit workflow. Compare both commands on
+[`example/parallel_proof_scopes.wi`](example/parallel_proof_scopes.wi) with `main`
+as the selector; see the guide's [proof-scope comparison](protocol/ai_toolchain/PARALLEL_SUGGESTIONS.md#choosing-a-proof-scope).
+
 ## Project status
 
 Development focuses on concurrency checks and compiler queries for development

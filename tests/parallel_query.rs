@@ -59,6 +59,230 @@ fn has_code(v: &Value, code: &str) -> bool {
         .unwrap()
         .contains(&format!("\"code\":\"{code}\""))
 }
+
+const PROOF_SCOPES: &str = include_str!("../example/parallel_proof_scopes.wi");
+
+#[test]
+fn parallel_proof_scopes_help_explains_both_commands() {
+    let f = Fixture::new(PROOF_SCOPES);
+    for (args, scope, next) in [
+        (
+            vec!["parallel", "--help"],
+            "whole-function",
+            "willow suggest parallel",
+        ),
+        (
+            vec!["help", "parallel"],
+            "whole-function",
+            "willow suggest parallel",
+        ),
+        (
+            vec!["parallel", "-h"],
+            "whole-function",
+            "willow suggest parallel",
+        ),
+        (
+            vec!["suggest", "--help"],
+            "adjacent-call",
+            "--prepare ID --revision REV",
+        ),
+        (
+            vec!["suggest", "parallel", "--help"],
+            "adjacent-call",
+            "--prepare ID --revision REV",
+        ),
+        (
+            vec!["help", "suggest"],
+            "adjacent-call",
+            "--prepare ID --revision REV",
+        ),
+    ] {
+        let output = f.run(&args);
+        assert!(output.status.success(), "{args:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        for expected in [scope, next, "strict-v1", "private-region", "independence"] {
+            assert!(
+                text.contains(expected),
+                "{args:?}: missing {expected}: {text}"
+            );
+        }
+        let lower = text.to_lowercase();
+        for expected in [
+            "unknown means a required fact is unproven",
+            "blocked means a dependency",
+            "neither permits",
+        ] {
+            assert!(lower.contains(expected), "{text}");
+        }
+    }
+}
+
+#[test]
+fn parallel_proof_scopes_same_input_all_formats() {
+    let f = Fixture::new(PROOF_SCOPES);
+    for suggest in [false, true] {
+        let mut machine = None;
+        for explain in [false, true] {
+            for format in ["human", "json", "ndjson"] {
+                let mut args = if suggest {
+                    vec!["suggest", "parallel"]
+                } else {
+                    vec!["parallel"]
+                };
+                args.extend(["main", "--source", "main.wi", "--all", "--format", format]);
+                if suggest {
+                    args.push("--include-unknown");
+                }
+                if explain {
+                    args.push("--explain");
+                }
+                let output = f.run(&args);
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let text = String::from_utf8(output.stdout).unwrap();
+                if format == "human" {
+                    for expected in [
+                        "Scope:",
+                        "strict-v1",
+                        "private-region",
+                        "independence",
+                        "willow suggest parallel",
+                    ] {
+                        assert!(text.contains(expected), "missing {expected}: {text}");
+                    }
+                    if suggest {
+                        assert!(text.contains("ELIGIBLE main::main ["), "{text}");
+                        assert!(text.contains("--prepare ID --revision REV"), "{text}");
+                    } else {
+                        assert!(text.contains("memory.alias-unknown"), "{text}");
+                        assert!(text.contains("not a contradiction"), "{text}");
+                    }
+                    continue;
+                }
+                if format == "ndjson" {
+                    assert_eq!(text.lines().count(), 1);
+                }
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["status"], "ok");
+                let report = &value["result"];
+                let guidance = report["guidance"].as_str().unwrap();
+                assert!(guidance.contains("strict-v1"));
+                assert!(guidance.contains("private-region"));
+                if suggest {
+                    let eligible: Vec<_> = report["candidates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|c| c["eligibility"] == "ELIGIBLE")
+                        .collect();
+                    assert_eq!(eligible.len(), 1, "{value}");
+                    let pair = eligible[0];
+                    assert_eq!(pair["edit_available"], true);
+                    for (span, call) in pair["spans"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .zip(["normalize(left);", "normalize(right);"])
+                    {
+                        let start = span["start"].as_u64().unwrap() as usize;
+                        let end = span["end"].as_u64().unwrap() as usize;
+                        assert_eq!(&PROOF_SCOPES[start..end], call);
+                    }
+                    assert!(
+                        pair["obligations"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|o| o["status"] == "DISCHARGED")
+                    );
+                } else {
+                    assert_eq!(report["proof_policy"], "strict-v1");
+                    assert!(groups(&value).is_empty(), "{value}");
+                    for code in ["memory.alias-unknown", "ownership.capture"] {
+                        let reasons: Vec<_> = report["segments"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|s| s["reasons"].as_array().into_iter().flatten())
+                            .filter(|r| r["code"] == code)
+                            .collect();
+                        assert!(!reasons.is_empty(), "{code}: {value}");
+                        assert!(reasons.iter().all(|r| r["certainty"] == "unknown"));
+                    }
+                }
+                // --explain may reveal extra blocked suggestion candidates;
+                // the two machine encodings must still agree exactly.
+                if format == "json" {
+                    machine = Some(value);
+                } else {
+                    assert_eq!(machine.as_ref(), Some(&value));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(f.0.join("main.wi")).unwrap(),
+        PROOF_SCOPES
+    );
+    assert_eq!(
+        fs::read_dir(&f.0).unwrap().count(),
+        1,
+        "queries must not prepare edits"
+    );
+}
+
+#[test]
+fn parallel_proof_scopes_guidance_never_approves_aliases_or_io() {
+    for source in [
+        PROOF_SCOPES.replace("normalize(right);", "normalize(left);"),
+        PROOF_SCOPES.replace("label.code = label.code & 255;", "println(label.code);"),
+    ] {
+        let f = Fixture::new(&source);
+        let output = f.run(&[
+            "suggest",
+            "parallel",
+            "main",
+            "--source",
+            "main.wi",
+            "--all",
+            "--explain",
+            "--format",
+            "json",
+        ]);
+        assert!(output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["result"]["eligible"], 0, "{value}");
+        let candidates = value["result"]["candidates"].as_array().unwrap();
+        assert!(!candidates.is_empty());
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c["edit_available"] == false && c["eligibility"] != "ELIGIBLE")
+        );
+        assert!(candidates.iter().any(|c| c["eligibility"] == "BLOCKED"));
+    }
+}
+
+#[test]
+fn parallel_proof_scopes_empty_reports_keep_guidance() {
+    let f = Fixture::new("fn main(){}");
+    for command in [vec!["parallel"], vec!["suggest", "parallel"]] {
+        let mut args = command;
+        args.extend(["main", "--source", "main.wi"]);
+        let output = f.run(&args);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Scope:"), "{text}");
+        assert!(
+            text.contains("unknown") || text.contains("UNKNOWN"),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn parallel_query_formats_share_facts_and_revision() {
     let f = Fixture::new(PURE);

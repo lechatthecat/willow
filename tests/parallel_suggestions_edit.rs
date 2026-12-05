@@ -140,6 +140,35 @@ fn protocol_result(output: &Output) -> Value {
 }
 
 #[test]
+fn parallel_proof_scopes_documented_edit_preserves_output() {
+    let source = include_str!("../example/parallel_proof_scopes.wi");
+    let f = Fixture::new(source);
+    let original = f.compile_and_observe("original");
+    assert_eq!(original, ["1\n2\n", "1\n2\n"]);
+    let query = f.query("main");
+    let selected: Vec<_> = query["result"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c["eligibility"] == "ELIGIBLE").then_some(i))
+        .collect();
+    assert_eq!(selected.len(), 1);
+    let transaction = f.prepare(&query, &selected);
+    let preview = f.edit("preview", &transaction);
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(f.source(), source);
+    let validated = f.edit("validate", &transaction);
+    assert_eq!(validated["verification"]["complete"], true);
+    assert_eq!(
+        validated["verification"]["signatures"]["changed"],
+        json!([])
+    );
+    f.edit("apply", &transaction);
+    assert_eq!(f.compile_and_observe("transformed"), original);
+}
+
+#[test]
 fn parallel_suggestion_edit_lifecycle_preserves_native_observations() {
     for source in [
         SAFE,

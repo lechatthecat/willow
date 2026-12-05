@@ -276,6 +276,10 @@
         "schema": {
           "const": "willow.suggest.parallel.v1"
         },
+        "guidance": {
+          "type": "string",
+          "description": "Human-readable proof scope, eligibility distinctions and explicit-edit guidance; never use prose to determine eligibility."
+        },
         "compiler": {
           "type": "string"
         },

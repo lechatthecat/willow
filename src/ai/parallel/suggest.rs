@@ -50,6 +50,7 @@ pub struct Candidate {
 #[derive(Serialize)]
 pub struct Suggestions {
     pub schema: &'static str,
+    pub guidance: &'static str,
     pub compiler: String,
     pub configuration: String,
     pub revision: String,
@@ -342,6 +343,7 @@ pub fn query(
     let total = candidates.len();
     Ok(Suggestions {
         schema: "willow.suggest.parallel.v1",
+        guidance: SUGGEST_PARALLEL_GUIDANCE,
         compiler: snapshot.compiler.clone(),
         configuration: snapshot.compatibility.clone(),
         revision: snapshot.revision.clone(),
