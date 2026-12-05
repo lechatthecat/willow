@@ -141,6 +141,28 @@ decided about safety:
 With the experimental persistent cache (`WILLOW_QUERY_CACHE=1`), later
 queries reuse checked results saved by earlier runs.
 
+### Find work that can run in parallel
+
+`willow parallel` shows dependencies inside a function: which operations can
+run together and what keeps others in order.
+
+```sh
+willow parallel sequential --source example/parallel_query.wi
+```
+
+`willow suggest parallel` finds adjacent calls that the compiler can prove
+safe to overlap with `spawn` and `join`. It reports the source locations and
+an estimate of whether the work is large enough to benefit.
+
+```sh
+willow suggest parallel inspect --source example/parallel_suggestions.wi
+```
+
+Omit the function name to scan the whole file, or use `--project-dir .` to
+scan a project. Add `--explain` to see why a pair was ruled out. Both commands
+leave the source unchanged; suggestions can be turned into an edit for preview
+and validation. See the [parallel suggestions guide](protocol/ai_toolchain/PARALLEL_SUGGESTIONS.md).
+
 ## Project status
 
 Development focuses on concurrency checks and compiler queries for development
