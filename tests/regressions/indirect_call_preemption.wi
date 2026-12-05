@@ -29,7 +29,6 @@ fn main() {
     let started = AtomicBool::new(false);
     let first = spawn fn_worker(done, started);
     while !started.load() { yield(); }
-    sleep(1);
     done.store(true);
     first.join();
     println("fn resumed");
@@ -38,7 +37,6 @@ fn main() {
     let started2 = AtomicBool::new(false);
     let second = spawn closure_worker(done2, started2, "closure " + "resumed");
     while !started2.load() { yield(); }
-    sleep(1);
     done2.store(true);
     println(second.join());
 }

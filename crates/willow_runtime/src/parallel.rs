@@ -82,7 +82,7 @@ pub type I64Mapper = unsafe extern "C" fn(i64, *mut u8) -> i64;
 unsafe fn mapper_code(mapper: *mut u8) -> *const () {
     // SAFETY: The function value reserves a code word at the start of its word-aligned GC payload.
     let word = unsafe { (mapper as *const usize).read() };
-    std::ptr::without_provenance(word & !willow_abi::FUNCTION_CODE_MAY_PANIC)
+    std::ptr::without_provenance(word & !willow_abi::FUNCTION_CODE_FLAGS)
 }
 
 struct ChunkState {
@@ -385,6 +385,21 @@ pub unsafe extern "C" fn willow_parallel_map_i64(input: *mut u8, mapper: *mut u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapper_code_removes_all_callable_flags() {
+        // A synthetic aligned code address is inspected, never invoked.
+        for flags in [
+            0,
+            willow_abi::FUNCTION_CODE_MAY_PANIC,
+            willow_abi::FUNCTION_CODE_LEAF,
+        ] {
+            let mut word = 0x1000usize | flags;
+            // SAFETY: the inspected code word is live, aligned storage.
+            let code = unsafe { mapper_code((&mut word as *mut usize).cast()) };
+            assert_eq!(code.addr(), 0x1000);
+        }
+    }
 
     #[test]
     fn parallel_01_empty_input_creates_no_chunks() {

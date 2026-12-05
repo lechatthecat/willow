@@ -306,6 +306,18 @@ impl FuncGen<'_, '_> {
             && !(optimization_enabled() && self.leaf_lambdas.contains(expr))
     }
 
+    /// Reuse the constructing body's LIR leaf proof; a no-panic effect summary
+    /// alone does not exclude polling, cancellation or generated callees.
+    pub(super) fn lambda_code_flags(&self, expr: &ExprId, id: &FunctionId) -> i64 {
+        if self.lambda_may_panic(expr, id) {
+            willow_abi::FUNCTION_CODE_MAY_PANIC as i64
+        } else if self.leaf_lambdas.contains(expr) {
+            willow_abi::FUNCTION_CODE_LEAF as i64
+        } else {
+            0
+        }
+    }
+
     /// What every function an `interface` vtable slot for `method` can hold
     /// guarantees. Every vtable of the build is declared before any body is
     /// lowered, so the slot targets are complete here; a re-dispatching thunk

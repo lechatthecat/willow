@@ -143,6 +143,13 @@ impl Leaf {
                     .map(|l| l.id)
             })
             .collect::<Option<Vec<_>>>()?;
+        // Use the same proof as callable construction. In particular, implicit
+        // conversions must not make a scalar expansion claim a different flag
+        // from the actual body. The candidate is already bounded to 32 locals
+        // and eight instructions, so this adds only bounded analysis work.
+        if !super::root_effect::is_safepoint_free_leaf(function, overflow_checks) {
+            return None;
+        }
         Some(Self {
             target,
             owner,
@@ -257,21 +264,26 @@ impl FuncGen<'_, '_> {
         // so one comparison of the raw word checks the address and the tag; a
         // value from another unit with a different tag only takes the
         // ordinary call.
-        let may_panic = match &leaf.owner {
-            LeafOwner::Function(id) => self.user_function_may_panic_id(id),
-            LeafOwner::Lambda(expr, id) => self.lambda_may_panic(expr, id),
+        let flags = match &leaf.owner {
+            LeafOwner::Function(id) => {
+                i64::from(self.user_function_may_panic_id(id))
+                    * willow_abi::FUNCTION_CODE_MAY_PANIC as i64
+            }
+            // The target's proof belongs to the candidate, not the caller's
+            // child-lambda set (which is empty in a helper receiving `f`).
+            LeafOwner::Lambda(expr, id) => {
+                if willow_abi::settings::panic_effects() {
+                    willow_abi::FUNCTION_CODE_LEAF as i64
+                } else {
+                    self.lambda_code_flags(expr, id)
+                }
+            }
         };
         let addr = self
             .builder
             .ins()
             .func_addr(reference_type(self.module.target_config()), fref);
-        let expected = if may_panic {
-            self.builder
-                .ins()
-                .bor_imm_s(addr, willow_abi::FUNCTION_CODE_MAY_PANIC as i64)
-        } else {
-            addr
-        };
+        let expected = self.builder.ins().bor_imm_s(addr, flags);
         let matches = self.builder.ins().icmp(IntCC::Equal, word, expected);
         let direct = self.builder.create_block();
         let fallback = self.builder.create_block();

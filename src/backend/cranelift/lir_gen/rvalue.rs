@@ -801,26 +801,22 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     .get_id(function)
                     .expect("registered function reference");
                 let may_panic = self.user_function_may_panic_id(function);
-                self.emit_function_value_slot(fid, may_panic)
+                self.emit_function_value_slot(fid, i64::from(may_panic) * FUNCTION_CODE_MAY_PANIC)
             }
             LirRvalue::Closure { id, captures, .. } => {
                 let name = self.lambda_names[id];
                 let fid = *self.func_ids.get_id(&name).expect("registered lambda");
-                let may_panic = self.lambda_may_panic(id, &name);
+                let flags = self.lambda_code_flags(id, &name);
                 // Nothing captured: every evaluation can share one value.
                 if captures.is_empty() {
-                    return self.emit_function_value_slot(fid, may_panic);
+                    return self.emit_function_value_slot(fid, flags);
                 }
                 let fref = self.module.declare_func_in_func(fid, self.builder.func);
                 let code = self
                     .builder
                     .ins()
                     .func_addr(reference_type(self.module.target_config()), fref);
-                let code = if may_panic {
-                    self.builder.ins().bor_imm_s(code, FUNCTION_CODE_MAY_PANIC)
-                } else {
-                    code
-                };
+                let code = self.builder.ins().bor_imm_s(code, flags);
                 let slots: Vec<_> = captures
                     .iter()
                     .map(|capture| {
@@ -1305,15 +1301,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
     /// One call through a function value's code `word`, with its call-stack
     /// frame. A word tagged `FUNCTION_CODE_MAY_PANIC` runs the panic-depth
-    /// protocol around the call; the code address is the word with the tag
-    /// cleared. There is exactly one call instruction: its operands are used
+    /// protocol around the call; the code address is the word with all flags
+    /// cleared. A `FUNCTION_CODE_LEAF` target needs no return protocol.
+    /// There is exactly one call instruction: its operands are used
     /// in a single block that dominates the rest of the caller, so the
     /// optimizer materializes each pure operand once (a call per tag path let
     /// it rematerialize an operand computation on both paths, and a chain of
     /// such sites grew quadratically). The protocol's snapshot and check are
     /// cold side blocks, and the snapshot passes through a stack slot rather
-    /// than a block parameter, so the panic-free path is the tag test, the
-    /// mask, the call and one more tag test, with no join moves or jumps.
+    /// than a block parameter, so the leaf path is the tag test, the
+    /// mask, the call and one more tag test, without duplicating operands.
     /// Returns the result, or an `i8` zero for `void`.
     pub(in crate::backend::cranelift) fn emit_lir_indirect_call(
         &mut self,
@@ -1358,11 +1355,26 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder.ins().jump(call_block, &[]);
         self.builder.switch_to_block(call_block);
         self.builder.seal_block(call_block);
-        let code = self.builder.ins().band_imm_s(word, !tag);
+        let code = self
+            .builder
+            .ins()
+            .band_imm_s(word, !(willow_abi::FUNCTION_CODE_FLAGS as i64));
         let result = self.emit_lir_indirect_call_instruction(signature, code, values, name, span);
+        // Native task execution must propagate cancellation even from a
+        // no-panic target. A proven leaf cannot poll or call anything, however,
+        // and cannot leave a neutral cancellation result or a helper marker.
+        // Keep one call instruction, with the full protocol off its leaf path.
+        let leaf = self
+            .builder
+            .ins()
+            .band_imm_s(word, willow_abi::FUNCTION_CODE_LEAF as i64);
+        let post = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.ins().brif(leaf, done, &[], post, &[]);
+        self.builder.switch_to_block(post);
+        self.builder.seal_block(post);
         self.emit_post_willow_call_panic_check(None);
         let checked = self.builder.create_block();
-        let done = self.builder.create_block();
         self.builder.set_cold_block(checked);
         self.builder.ins().brif(may_panic, checked, &[], done, &[]);
         self.builder.switch_to_block(checked);

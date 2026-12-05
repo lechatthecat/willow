@@ -16,6 +16,9 @@ pub const ABI_HASH_64: u64 = abi_hash(&RUNTIME_ABI, 8, CONTRACT_CONSTANTS);
 
 const CONTRACT_CONSTANTS: &[u64] = &[
     CONTRACT_REVISION,
+    FUNCTION_CODE_MAY_PANIC as u64,
+    FUNCTION_CODE_LEAF as u64,
+    FUNCTION_CODE_FLAGS as u64,
     RuntimePollResult::Call as u64,
     frame_status::NESTED as u64,
     continuation_frame::POLL_SLOT as u64,

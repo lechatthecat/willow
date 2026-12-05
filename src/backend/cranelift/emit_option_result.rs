@@ -209,7 +209,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let code = self
             .builder
             .ins()
-            .band_imm_s(word, !(willow_abi::FUNCTION_CODE_MAY_PANIC as i64));
+            .band_imm_s(word, !(willow_abi::FUNCTION_CODE_FLAGS as i64));
         let mut values = args.to_vec();
         values.push(f_val);
         let panic_depth = self.emit_pre_willow_call_panic_depth();

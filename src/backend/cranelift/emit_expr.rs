@@ -88,12 +88,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// The shared function value of the capture-free function `code`: one
     /// permanently rooted object per object file and code word, built on first
     /// use, so referring to a named function or a capture-free lambda costs one
-    /// load on the hot path and never allocates per evaluation. `may_panic` sets
-    /// the may-panic tag bit of the code word.
+    /// load on the hot path and never allocates per evaluation. `flags` records
+    /// the body's panic and safepoint-free leaf facts in the code word.
     pub(super) fn emit_function_value_slot(
         &mut self,
         code: FuncId,
-        may_panic: bool,
+        flags: i64,
     ) -> cranelift_codegen::ir::Value {
         let slot = match self.function_value_slots.get(&code) {
             Some(slot) => *slot,
@@ -124,13 +124,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             let ptr_ty = reference_type(this.module.target_config());
             let fref = this.module.declare_func_in_func(code, this.builder.func);
             let word = this.builder.ins().func_addr(ptr_ty, fref);
-            let word = if may_panic {
-                this.builder
-                    .ins()
-                    .bor_imm_s(word, super::lir_gen::FUNCTION_CODE_MAY_PANIC)
-            } else {
-                word
-            };
+            let word = this.builder.ins().bor_imm_s(word, flags);
             let init = this.emit_callable_address(code, willow_abi::dispatch_layout::INIT_ENTRY);
             let spawn = this.emit_callable_address(code, willow_abi::dispatch_layout::SPAWN_ENTRY);
             let capability = this.callable_capability(code);

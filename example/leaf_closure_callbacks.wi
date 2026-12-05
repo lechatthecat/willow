@@ -1,0 +1,14 @@
+// Captured values work through optional callbacks and parallel workers too.
+import std::collections::Array;
+import std::parallel;
+
+fn main() {
+    let floor = 40;
+    let clamp: fn(i64) -> i64 = |x| x > floor ? x : floor;
+    let value: Option<i64> = Some(41);
+    println(value.map(clamp).unwrap());
+    let result: Result<i64, String> = Ok(42);
+    println(result.map(clamp).unwrap());
+    let values: Array<i64> = [1, 40, 42];
+    println((parallel::map(values.freeze(), clamp).join()).to_string());
+}

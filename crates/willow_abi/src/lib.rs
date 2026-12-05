@@ -60,11 +60,16 @@ pub const STRING_LITERAL_INITIALIZING: usize = 1;
 
 /// Tag bit in word 0 of a function value (its code word): the body may raise,
 /// so a call through it runs the panic-depth protocol. Generated function code
-/// is aligned well beyond two bytes, so the bit is never part of the address:
-/// an untagged word is the code address itself, and a caller masks the bit
-/// off a tagged one. Tagging the raising kind keeps the panic-free call path
-/// free of the mask.
+/// is 64-byte aligned, so callers mask off `FUNCTION_CODE_FLAGS` for its address.
 pub const FUNCTION_CODE_MAY_PANIC: usize = 1;
+
+/// The compiler proved this body is a bounded, safepoint-free leaf. It cannot
+/// observe cancellation or replace the executing helper marker. This flag is
+/// independent of the panic tag and is never set together with it. Unknown
+/// targets omit it and retain the full return protocol. Code is 64-byte aligned.
+pub const FUNCTION_CODE_LEAF: usize = 2;
+/// All code-word metadata; every callback consumer must remove these bits.
+pub const FUNCTION_CODE_FLAGS: usize = FUNCTION_CODE_MAY_PANIC | FUNCTION_CODE_LEAF;
 
 /// Maximum number of payload words represented by the inline GC reference mask.
 pub const GC_REF_MASK_BITS: usize = u64::BITS as usize;
