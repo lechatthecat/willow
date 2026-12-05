@@ -1,0 +1,24 @@
+import std::collections::Array;
+
+// Callbacks run once per input element, in index order. They must not
+// structurally mutate values. Returned arrays are independent shallow arrays.
+pub fn map<T, U>(values: Array<T>, transform: fn(T) -> U) -> Array<U> {
+    let result: Array<U> = [];
+    for value in values { result.push(transform(value)); }
+    return result;
+}
+
+pub fn filter<T>(values: Array<T>, predicate: fn(T) -> bool) -> Array<T> {
+    let result: Array<T> = [];
+    for value in values {
+        if predicate(value) { result.push(value); }
+    }
+    return result;
+}
+
+// Left fold; empty input returns initial without calling combine.
+pub fn fold<T, A>(values: Array<T>, initial: A, combine: fn(A, T) -> A) -> A {
+    let mut result = initial;
+    for value in values { result = combine(result, value); }
+    return result;
+}

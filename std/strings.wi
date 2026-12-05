@@ -1,6 +1,23 @@
 import std::collections::Array;
 import std::text;
 
+// LF and CRLF delimit lines. A lone CR is data; a final terminator does
+// not add an extra line. ASCII boundaries always lie on UTF-8 boundaries.
+pub fn lines(text: String) -> Array<String> {
+    let result: Array<String> = [];
+    let mut start = 0;
+    for cursor in 0..text.len() {
+        if text.byte_at(cursor) == 10 {
+            let mut end = cursor;
+            if end > start && text.byte_at(end - 1) == 13 { end = end - 1; }
+            result.push(text.slice(start, end));
+            start = cursor + 1;
+        }
+    }
+    if start < text.len() { result.push(text.slice(start, text.len())); }
+    return result;
+}
+
 // Mutable text accumulator. append is amortized O(1) (one array push per
 // piece); to_string() concatenates every pending piece once, O(total bytes),
 // and keeps the result as the only piece, so repeated to_string() calls with

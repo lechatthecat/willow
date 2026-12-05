@@ -24,11 +24,12 @@ garbage collection of discarded storage.
 | `std::collections` | `Array<T>`, `Map<K, V>`, `FrozenArray<T>`, `FrozenMap<K, V>` | [arrays](../example/arrays.wi), [frozen_map](../example/frozen_map.wi) |
 | `std::set` | `HashSet<T>` | [hash_set](../example/hash_set.wi) |
 | `std::sorted_map` | `SortedMap<K, V>` (ordered map) | [sorted_map](../example/sorted_map.wi) |
-| `std::strings` | `StringBuilder` | [string_builder](../example/string_builder.wi) |
+| `std::strings` | `StringBuilder`, `lines` | [string_builder](../example/string_builder.wi) |
+| `std::sequence` | Sequential `map`, `filter`, `fold` | [expense_report](../example/expense_report.wi) |
 | `std::bytes` | `ByteBuffer`, `Utf8Error` | [byte_buffer](../example/byte_buffer.wi) |
 | `std::json` | `Value`, `Member`, `Error`, `parse`, `serialize`, `get`, `at` | [json](../example/json.wi) |
 | `std::option`, `std::result` | `Option<T>`, `Result<T, E>` (also in the prelude) | [option_result](../example/option_result.wi) |
-| `std::io` | `println`, `print`, `eprintln` (also in the prelude) | |
+| `std::io` | `println`, `print` (also in the prelude) | |
 | `std::path` | Lexical path operations | [path_ops](../example/path_ops.wi) |
 | `std::env` | Program arguments, environment variables | [env_var](../example/env_var.wi) |
 | `std::fs` | Files (synchronous and `_async`) | [file_io](../example/file_io.wi) |
@@ -223,7 +224,55 @@ compare by bytes). Inserting a NaN key panics; looking one up
 
 `SortedMap` has no `to_string()`; format `entries()` instead.
 
+## `std::sequence`
+
+Import the module (`import std::sequence as seq;`) or individual functions
+(`import std::sequence::{map, filter, fold};`). These are ordinary generic
+Willow functions; no Rust adapter or dependency is needed.
+
+| Function | Result | Contract |
+| --- | --- | --- |
+| `map<T, U>(values: Array<T>, transform: fn(T) -> U)` | `Array<U>` | One transformed value per input |
+| `filter<T>(values: Array<T>, predicate: fn(T) -> bool)` | `Array<T>` | Keep values whose predicate is true, preserving order |
+| `fold<T, A>(values: Array<T>, initial: A, combine: fn(A, T) -> A)` | `A` | Left fold: `combine(combine(initial, values[0]), values[1])`, etc. |
+
+Each callback runs once per element, sequentially in index order. Empty input
+never invokes the callback; map/filter return empty arrays and fold returns
+`initial`. No API silently discards errors: callback panics propagate; use
+Option/Result as the mapped value or accumulator to represent recoverable
+failure. A Result accumulator does not short-circuit callback invocation.
+The [report example](../example/expense_report.wi) propagates parsing, overflow
+and file errors without unwrapping user data.
+
+The functions do not mutate the input. Map/filter return independent shallow
+arrays: changing their slots does not change input slots, but reference
+elements can still share mutable objects. Callbacks must not structurally
+mutate the input array (push/pop/insert/remove), including through aliases.
+Callbacks execute in the current task; their I/O, wait and mutation effects
+are subject to the ordinary effect and lock checks. The sequence functions
+make no purity/no-wait promise about an arbitrary function value.
+
+For *n* input elements and *k* selected elements, all three perform n callback
+calls and O(n) traversal work, plus the sum of callback costs. Map uses O(n)
+output slots; filter O(k); fold O(1) auxiliary slots, excluding the accumulator
+and callback allocations. Elements are copied shallowly, not recursively.
+Avoid growing immutable strings inside fold: use StringBuilder or array join.
+Reading a whole file and applying these eager operations retains O(file bytes
++ intermediate array slots + callback results); these APIs are not streaming.
+
 ## `std::strings`: `StringBuilder`
+
+`import std::strings::lines;` adds
+`lines(text: String) -> Array<String>`. It splits at LF and CRLF, removing
+terminators. Empty input returns `[]`; `"\n"` returns `[""]`; `"a\n"` returns
+`["a"]`; consecutive terminators preserve empty lines. A lone CR, Unicode
+line separators and all other UTF-8 text remain data. The result is a fresh
+mutable array of immutable strings; the input is unchanged. The operation is
+total for every String, has no I/O or waiting effect, and is allowed in lock
+bodies. It uses byte positions internally and only slices at UTF-8 boundaries.
+For *b* input bytes and *l* lines, time and result storage are O(b + l):
+one byte scan, disjoint text copies and amortized array appends. There is no
+repeated concatenation. See [expense_report](../example/expense_report.wi).
 
 ```willow
 import std::strings::StringBuilder;
@@ -334,8 +383,9 @@ measurements and tests, not program logic.
 
 ## `std::io`
 
-`println(x)`, `print(x)`, `eprintln(x)` print a scalar, a `String`, or a
-value with `to_string()`.
+`println(x)` and `print(x)` print a scalar, a `String`, or a value with
+`to_string()`. The import catalogue reserves `eprintln`, but it has no callable
+implementation; it is not a prelude function.
 
 ## `std::path`
 
