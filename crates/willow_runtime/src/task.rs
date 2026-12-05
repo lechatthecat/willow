@@ -131,6 +131,7 @@ pub(crate) struct TaskOtherWaitLinks {
     /// total, and so a cancelled waiter is removed without a scan.
     ///
     waiters: WaitQueue<RuntimeTaskId>,
+    completions: Vec<crate::cancellation::CompletionRegistration>,
     /// Tasks THIS task is registered on as a completion waiter — the reverse of
     /// `waiters`, mirroring `wait_channels`. Cancellation walks it to remove
     /// this task from those waiter lists in O(registered); without it a
@@ -168,7 +169,10 @@ impl TaskWaitLinks {
 
 impl TaskOtherWaitLinks {
     fn is_vacant(&self) -> bool {
-        self.waiters.is_empty() && self.awaiting.is_empty() && self.lock_wait.is_none()
+        self.waiters.is_empty()
+            && self.completions.is_empty()
+            && self.awaiting.is_empty()
+            && self.lock_wait.is_none()
     }
 }
 
@@ -401,6 +405,23 @@ impl RuntimeTask {
         if self.channels.as_ref().is_some_and(|wait| wait.is_vacant()) {
             recycle_wait_links(self.channels.take().unwrap());
         }
+    }
+
+    pub(crate) fn register_completion(
+        &mut self,
+        registration: crate::cancellation::CompletionRegistration,
+    ) {
+        self.wait_mut().completions.push(registration);
+    }
+
+    // Called only after terminal publication and outside the task shard.
+    pub(crate) fn publish_completions(&mut self) {
+        if let Some(wait) = self.wait.as_mut() {
+            for registration in wait.completions.drain(..) {
+                registration.publish();
+            }
+        }
+        self.release_wait_if_vacant();
     }
 
     /// Register `waiter` as parked on this task's completion. Returns whether

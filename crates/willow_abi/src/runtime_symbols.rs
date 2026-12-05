@@ -525,6 +525,8 @@ runtime_abi_schema! {
     ALLOC; willow_task_scope_cancel => ([Ptr] -> None);
     NONE; willow_task_scope_is_cancelled => ([Ptr] -> Some(I64));
     ALLOC; willow_task_scope_finish => ([Ptr] -> Some(Ptr));
+    ALLOC; willow_task_scope_track => ([Ptr, Ptr] -> Some(Word));
+    ALLOC; willow_task_scope_next_index => ([Ptr] -> Some(Ptr));
     // --- bounded parallel collection mapping ---
     // The mapper is a Willow function value: a managed object whose word 0
     // is the code the runtime calls with the value as trailing environment.

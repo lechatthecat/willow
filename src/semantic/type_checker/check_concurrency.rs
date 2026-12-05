@@ -499,7 +499,10 @@ impl TypeChecker {
         }
         match lookup {
             MethodLookup::Intrinsic(sig)
-                if matches!(sig.intrinsic, Intrinsic::TokenAttach | Intrinsic::ScopeAdd) =>
+                if matches!(
+                    sig.intrinsic,
+                    Intrinsic::TokenAttach | Intrinsic::ScopeAdd | Intrinsic::ScopeTrack
+                ) =>
             {
                 if call.args.len() != sig.arity {
                     self.check_discarded_builtin_args(&call.args);
@@ -524,6 +527,8 @@ impl TypeChecker {
                         call.args[0].expr.span(),
                     ) {
                         Type::Void
+                    } else if sig.intrinsic == Intrinsic::ScopeTrack {
+                        sig.return_type(|_| None)
                     } else {
                         task_ty
                     }

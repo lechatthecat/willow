@@ -422,6 +422,7 @@ mod tests {
             rt::willow_net_read_async,
             rt::willow_net_write_async,
             rt::willow_task_scope_finish,
+            rt::willow_task_scope_next_index,
             rt::willow_parallel_map_i64,
         ] {
             assert!(
@@ -703,8 +704,10 @@ mod alloc_effects_tests {
         rt::willow_task_stack_enter,
         rt::willow_task_scope_child,
         rt::willow_task_scope_add,
+        rt::willow_task_scope_track,
         rt::willow_task_scope_cancel,
         rt::willow_task_scope_finish,
+        rt::willow_task_scope_next_index,
         rt::willow_parallel_map_i64,
         rt::willow_frame_await_check,
     ];

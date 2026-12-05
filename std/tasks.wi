@@ -1,3 +1,5 @@
+import std::collections::Array;
+
 // The callback's panic retains its original message and source location.
 // An unrecovered panic in a separately spawned task still aborts the process.
 pub enum GroupError {
@@ -37,4 +39,94 @@ pub fn group(body: fn(TaskScope)) -> Result<void, GroupError> {
             Err(Cancelled) => Err(GroupError::Cancelled),
         },
     };
+}
+
+// A homogeneous, completion-notification ordered result collection. Construct
+// only through Results<T>::group so every exit drains the owning TaskScope.
+// Task aliases retain ordinary repeatable join semantics; duplicate registration
+// is ignored. The collection itself yields each registered task only once.
+// This type contains Task handles and is not Sync. Ownership transfers follow
+// the ordinary Send rules; the borrowed callback collection cannot be lent to
+// another task. Aliases within the caller share consumption state.
+pub class Results<T> {
+    scope: TaskScope;
+    tasks: Array<Option<Task<T>>>;
+    closed: bool;
+
+    init(self, scope: TaskScope) {
+        self.scope = scope;
+        self.tasks = [];
+        self.closed = false;
+    }
+
+    pub static fn group(body: fn(Results<T>)) -> Result<void, GroupError> {
+        let scope = TaskScope::new();
+        let results: Results<T> = new Results(scope);
+        let mut joined = false;
+        defer {
+            results.closed = true;
+            results.tasks = [];
+            if !joined {
+                scope.cancel();
+                scope.finish().join();
+            }
+        }
+        let mut failure: Option<PanicInfo> = None;
+        if true {
+            defer { failure = recover(); }
+            body(results);
+        }
+        if failure.is_some() { scope.cancel(); }
+        let result = scope.finish().join();
+        joined = true;
+        return match failure {
+            Some(info) => Err(GroupError::Panicked(info)),
+            None => match result {
+                Ok(done) => Ok(done),
+                Err(Cancelled) => Err(GroupError::Cancelled),
+            },
+        };
+    }
+
+    // true for a new registration, false for a duplicate. An escaped, closed
+    // collection cancels and joins a rejected task before returning false.
+    pub fn add(task: Task<T>) -> bool {
+        if self.closed {
+            task.cancel();
+            task.join_result();
+            return false;
+        }
+        let index = self.scope.track(task);
+        if index < 0 { return false; }
+        self.tasks.push(Some(task));
+        return true;
+    }
+
+    // None means no outstanding registrations at this call. More tasks can be
+    // added while the callback is active. Some(Err(Cancelled)) is a terminal
+    // cancellation, after child cleanup; Some(Ok(value)) is a completed value.
+    // Fallible functions return Result as T: Some(Ok(Err(error))) is then an
+    // application failure, distinct from cancellation and exhaustion. As with
+    // Task.join, an unrecovered task panic remains process-fatal.
+    pub fn next() -> Option<Result<T, Cancelled>> {
+        if self.closed { return None; }
+        let pending = self.scope.next_index();
+        let mut collected = false;
+        defer {
+            if !collected {
+                pending.cancel();
+                pending.join_result();
+            }
+        }
+        let index = pending.join();
+        collected = true;
+        if index == -1 { return None; }
+        if index < 0 { panic("a result collection already has a waiting consumer"); }
+        let entry = self.tasks[index];
+        self.tasks[index] = None;
+        return match entry {
+            Some(task) => Some(task.join_result()),
+            None => panic("result was already collected"),
+        };
+    }
 }

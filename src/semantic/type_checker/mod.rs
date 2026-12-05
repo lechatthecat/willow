@@ -2292,7 +2292,25 @@ impl TypeChecker {
     }
 
     fn can_access_private_member(&self, owner: &str) -> bool {
-        self.local.current_class.as_deref() == Some(owner)
+        let Some(current) = self.local.current_class.as_deref() else {
+            return false;
+        };
+        current == owner
+            || match (
+                self.symbols.lookup_class(current),
+                self.symbols.lookup_class(owner),
+            ) {
+                // Shared generic instances can be registered under both their local
+                // and provider-qualified spelling. Require declaration AND instance
+                // identity, not merely a matching short class name.
+                (Some(current), Some(owner)) => {
+                    current.name == owner.name
+                        || (current.declaration_span == owner.declaration_span
+                            && QualifiedName::new(&current.name).last_segment()
+                                == QualifiedName::new(&owner.name).last_segment())
+                }
+                _ => false,
+            }
     }
 
     /// Returns true when the current class is `owner` or a subclass of `owner`.

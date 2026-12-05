@@ -231,6 +231,11 @@ registers twelve transfers and waits once, then checks balances 922 and 1078
 and the conserved total 2000. The [task-group API](../std/README.md#task-groups)
 describes its error, lifetime and waiting-effect rules.
 
+For completion-order result collection, use `std::tasks::Results<T>::group`.
+[completed_task_results.wi](completed_task_results.wi) sums 500 returned values
+to 125250 and uses a channel to prove that a completed later task can be
+collected while the first registered task remains unfinished.
+
 ## Bounded parallel mapping
 
 `parallel::map` distributes immutable scalar input over the existing M:N

@@ -110,6 +110,8 @@ pub enum Intrinsic {
     ScopeAdd,
     /// `TaskScope::finish()` → `Task<Result<void, Cancelled>>`.
     ScopeFinish,
+    ScopeTrack,
+    ScopeNextIndex,
 
     /// `AtomicI64::load()` / `AtomicBool::load()`.
     AtomicLoad,
@@ -349,6 +351,8 @@ impl Intrinsic {
         Intrinsic::ScopeChild,
         Intrinsic::ScopeAdd,
         Intrinsic::ScopeFinish,
+        Intrinsic::ScopeTrack,
+        Intrinsic::ScopeNextIndex,
         Intrinsic::AtomicLoad,
         Intrinsic::AtomicStore,
         Intrinsic::AtomicSwap,
@@ -463,6 +467,8 @@ impl Intrinsic {
             TokenAttach => &["attach"],
             ScopeAdd => &["add"],
             ScopeFinish => &["finish"],
+            ScopeTrack => &["track"],
+            ScopeNextIndex => &["next_index"],
             AtomicLoad => &["load"],
             AtomicStore => &["store"],
             AtomicSwap => &["swap"],
@@ -546,9 +552,8 @@ impl Intrinsic {
             ChannelRecvOpt => (IntrinsicWrite::External, true),
             TaskJoin | TaskJoinResult => (IntrinsicWrite::None, false),
             TaskCancel | TokenCancel | TokenChild | TokenAttach | ScopeCancel | ScopeChild
-            | ScopeAdd | ScopeFinish | ChannelSend | ChannelRecv | ChannelClose => {
-                (IntrinsicWrite::External, false)
-            }
+            | ScopeAdd | ScopeFinish | ScopeTrack | ScopeNextIndex | ChannelSend | ChannelRecv
+            | ChannelClose => (IntrinsicWrite::External, false),
             AtomicStore
             | AtomicSwap
             | AtomicCompareExchange
@@ -646,6 +651,8 @@ impl Intrinsic {
             ScopeChild => &[rt::willow_task_scope_child],
             ScopeAdd => &[rt::willow_task_scope_add],
             ScopeFinish => &[rt::willow_task_scope_finish],
+            ScopeTrack => &[rt::willow_task_scope_track],
+            ScopeNextIndex => &[rt::willow_task_scope_next_index],
             AtomicLoad => &[rt::willow_atomic_i64_load, rt::willow_atomic_bool_load],
             AtomicStore => &[rt::willow_atomic_i64_store, rt::willow_atomic_bool_store],
             AtomicSwap => &[rt::willow_atomic_i64_swap, rt::willow_atomic_bool_swap],
@@ -1036,6 +1043,8 @@ method_names! {
         Entries => MAP_ENTRIES,
         Find => "find",
         Finish => "finish",
+        Track => "track",
+        NextIndex => "next_index",
         Freeze => "freeze",
         Get => "get",
         Insert => "insert",
@@ -1448,6 +1457,8 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
                 MethodName::Cancel => ScopeCancel: (0, P::Void),
                 MethodName::IsCancelled => ScopeIsCancelled: (0, P::Bool),
                 MethodName::Child => ScopeChild: (0, P::Named(B::TaskScope)),
+                MethodName::Track => ScopeTrack: (1, P::Scalar(ScalarTarget::I64)),
+                MethodName::NextIndex => ScopeNextIndex: (0, P::Generic(B::Task.source_name(), &[P::Scalar(ScalarTarget::I64)])),
                 MethodName::Finish => ScopeFinish: (0, P::Generic(B::Task.source_name(), &[P::Generic(B::Result.source_name(), &[P::Void, P::Named(B::Cancelled)])])),
             )
         }

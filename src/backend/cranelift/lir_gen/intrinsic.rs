@@ -249,7 +249,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().ireduce(types::I8, raw)
             }
             TokenIsCancelled | ScopeIsCancelled | TokenCancel | ScopeCancel | TokenChild
-            | ScopeChild | TokenAttach | ScopeAdd | ScopeFinish => {
+            | ScopeChild | TokenAttach | ScopeAdd | ScopeFinish | ScopeTrack | ScopeNextIndex => {
                 cancellation_handle(receiver_ty).expect("validated cancellation intrinsic");
                 let symbol = match intrinsic {
                     TokenIsCancelled => rt::willow_cancellation_token_is_cancelled,
@@ -261,6 +261,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     TokenAttach => rt::willow_cancellation_token_attach,
                     ScopeAdd => rt::willow_task_scope_add,
                     ScopeFinish => rt::willow_task_scope_finish,
+                    ScopeTrack => rt::willow_task_scope_track,
+                    ScopeNextIndex => rt::willow_task_scope_next_index,
                     _ => unreachable!(),
                 };
                 let mut values = vec![receiver];

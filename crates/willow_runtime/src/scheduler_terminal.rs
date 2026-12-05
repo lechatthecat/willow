@@ -214,6 +214,7 @@ impl TerminalTarget<'_> {
         // Both directions are detached in O(registrations), not O(all tasks):
         // `waiters` pops live entries in registration order and `awaiting` is a
         // set, so neither side rescans a vector per relation.
+        task.publish_completions();
         let waiters = task.take_waiters();
         let awaiting = task.take_awaiting();
         let channel_waits = task.take_wait_channels();

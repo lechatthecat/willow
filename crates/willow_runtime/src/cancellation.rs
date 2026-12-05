@@ -12,7 +12,7 @@
 //! It resolves to `Ok(void)` when all children complete and `Err(Cancelled)` if any child or
 //! the scope was cancelled. Task panics retain Willow's process-abort policy.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -165,6 +165,7 @@ const SCOPE_INITIAL_TASKS: usize = 14;
 #[derive(Default)]
 struct ScopeState {
     tasks: Vec<ScopedTask>,
+    completions: Option<Arc<CompletionQueue>>,
     // Keep insertion order and stable roots in tasks; index only membership.
     #[cfg(not(test))]
     task_ids: crate::id_hash::IdSet<u64>,
@@ -221,6 +222,85 @@ impl Drop for ScopeCore {
                 pending.append(&mut state.children);
                 // The child's Drop handles only its own tasks, with no recursive children.
             }
+        }
+    }
+}
+
+// The queue contains integer slots only. Frames remain owned by ScopeCore and
+// the typed collection. Weak registrations cannot keep an abandoned set alive.
+#[derive(Debug, Default)]
+struct CompletionQueue {
+    state: Mutex<CompletionState>,
+    #[cfg(test)]
+    wait_gate: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+}
+
+#[derive(Debug, Default)]
+struct CompletionState {
+    ready: VecDeque<i64>,
+    remaining: usize,
+    waiter: Option<u64>,
+    counts: crate::observation::Value<[usize; 4]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CompletionRegistration {
+    queue: Weak<CompletionQueue>,
+    index: i64,
+}
+
+impl CompletionRegistration {
+    pub(crate) fn publish(self) {
+        if let Some(queue) = self.queue.upgrade() {
+            let waiter = {
+                let mut state = queue.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.ready.push_back(self.index);
+                state.counts.observe_mut(|c| c[1] += 1);
+                state.waiter
+            };
+            if let Some(waiter) = waiter {
+                crate::scheduler::willow_sched_wake(waiter);
+            }
+        }
+    }
+}
+
+impl CompletionQueue {
+    fn register(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.remaining += 1;
+        state.counts.observe_mut(|c| c[0] += 1);
+    }
+
+    fn poll(&self, waiter: u64) -> Option<i64> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.counts.observe_mut(|c| c[2] += 1);
+        if state.waiter.is_some_and(|owner| owner != waiter) {
+            return Some(-2); // Only one outstanding next_index task is permitted.
+        }
+        if let Some(index) = state.ready.pop_front() {
+            state.remaining -= 1;
+            state.counts.observe_mut(|c| c[3] += 1);
+            state.waiter = None;
+            Some(index)
+        } else if state.remaining == 0 {
+            state.waiter = None;
+            Some(-1)
+        } else {
+            #[cfg(test)]
+            if let Some((entered, release)) = &self.wait_gate {
+                entered.wait();
+                release.wait();
+            }
+            state.waiter = Some(waiter);
+            None
+        }
+    }
+
+    fn unregister(&self, waiter: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.waiter == Some(waiter) {
+            state.waiter = None;
         }
     }
 }
@@ -778,6 +858,129 @@ pub unsafe extern "C" fn willow_task_scope_add(
     task_frame
 }
 
+/// Register one task for completion-order observation. Returns its stable slot,
+/// or -1 for duplicate/closed membership. Does not transfer the Task handle:
+/// individual joins retain their existing repeatable-read semantics.
+/// # Safety
+/// Both handles must be live managed payloads of the matching types.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_task_scope_track(handle: *mut u8, frame: *mut u8) -> i64 {
+    // SAFETY: caller supplies a live scope and task frame.
+    let scope = unsafe { scope(handle) }.expect("live task scope");
+    // SAFETY: the caller retains the initialized Task frame through registration.
+    let id = unsafe { task_id(frame) };
+    let (index, queue) = {
+        let mut state = scope.core.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closing || state.finished || scope.core.cancelled.load(Ordering::Acquire) {
+            return -1;
+        }
+        if !state.task_ids.insert(id) {
+            return -1;
+        }
+        let index = state.tasks.len() as i64;
+        state.tasks.push(ScopedTask {
+            id,
+            // SAFETY: both addresses are live payload starts, retained across registration.
+            frame: unsafe { scope.core.roots.insert(handle, frame) },
+        });
+        let queue = state
+            .completions
+            .get_or_insert_with(Default::default)
+            .clone();
+        queue.register();
+        (index, queue)
+    };
+    crate::scheduler::register_completion(
+        id,
+        CompletionRegistration {
+            queue: Arc::downgrade(&queue),
+            index,
+        },
+    );
+    index
+}
+
+struct ScopeNextFrame;
+impl NativeFrameSpec for ScopeNextFrame {
+    const LAYOUT: willow_abi::NativeFrameLayout<'static> = willow_abi::NativeFrameLayout::new(&[
+        willow_abi::SlotKind::Word,
+        willow_abi::SlotKind::Word,
+        willow_abi::SlotKind::GcRef,
+        willow_abi::SlotKind::NativePtr,
+    ]);
+    const NAME: &'static str = "TaskScope::next_index";
+}
+
+#[willow_runtime_macros::ffi_boundary]
+unsafe extern "C" fn poll_scope_next(raw: *mut c_void) -> i32 {
+    // SAFETY: scheduler holds the exclusive poll claim for this frame layout.
+    let frame = unsafe { NativeTaskFrame::<ScopeNextFrame>::from_raw(raw) };
+    let queue = frame.load_native::<Arc<CompletionQueue>>(3);
+    // SAFETY: the constructor installs this box before scheduling; only the
+    // exclusive poll/cancel callbacks remove it.
+    let Some(queue) = (unsafe { queue.as_ref() }) else {
+        return crate::task::RUNTIME_POLL_READY;
+    };
+    if let Some(index) = queue.poll(frame.load_word(1) as u64) {
+        frame.store_word(0, index);
+        // SAFETY: take clears the slot and gives this callback sole ownership.
+        unsafe {
+            drop(Box::from_raw(frame.take_native::<Arc<CompletionQueue>>(3)));
+        }
+        crate::task::RUNTIME_POLL_READY
+    } else {
+        crate::task::RUNTIME_POLL_PENDING
+    }
+}
+
+#[willow_runtime_macros::ffi_boundary]
+unsafe extern "C" fn cancel_scope_next(raw: *mut c_void) {
+    // SAFETY: scheduler serializes this callback with polling.
+    let frame = unsafe { NativeTaskFrame::<ScopeNextFrame>::from_raw(raw) };
+    let queue = frame.take_native::<Arc<CompletionQueue>>(3);
+    if !queue.is_null() {
+        // SAFETY: take transfers the constructor's box exactly once.
+        let queue = unsafe { Box::from_raw(queue) };
+        queue.unregister(frame.load_word(1) as u64);
+    }
+}
+
+/// An eager Task yielding the next completed slot, -1 when drained, or -2
+/// when a different next_index task already owns the wait registration.
+/// # Safety
+/// handle must remain a live TaskScope payload throughout this call.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_task_scope_next_index(handle: *mut u8) -> *mut c_void {
+    // SAFETY: caller retains the matching managed payload.
+    let scope = unsafe { scope(handle) }.expect("live task scope");
+    let queue = scope
+        .core
+        .state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .completions
+        .get_or_insert_with(Default::default)
+        .clone();
+    let Some(frame) = NativeTaskFrame::<ScopeNextFrame>::allocate() else {
+        return std::ptr::null_mut();
+    };
+    frame.store_gc(2, handle);
+    frame.store_native(3, Box::into_raw(Box::new(queue)));
+    let raw = frame.as_raw();
+    // SAFETY: callbacks match the fully initialized, rooted native frame.
+    unsafe {
+        crate::scheduler::spawn_global_task_initialized(
+            poll_scope_next,
+            raw,
+            Some(cancel_scope_next),
+            |id| frame.store_word(1, id as i64),
+        );
+    }
+    raw
+}
+
 /// # Safety
 /// Each non-null task scope handle must be a live, aligned payload from the matching
 /// constructor in this runtime and remain reachable throughout the call.
@@ -1016,6 +1219,200 @@ mod tests {
     use crate::scheduler::{
         reset_global_scheduler_for_test, willow_sched_run, willow_sched_run_until,
     };
+
+    #[test]
+    fn completion_queue_scaling_reverse_batch_and_rewait() {
+        let _runtime = isolated_runtime();
+        for n in [1, 64, 256, 1024, 4096] {
+            for reverse in [false, true] {
+                for batch in [false, true] {
+                    let queue = Arc::new(CompletionQueue::default());
+                    for _ in 0..n {
+                        queue.register();
+                    }
+                    for offset in 0..n {
+                        let index = if reverse { n - offset - 1 } else { offset };
+                        if !batch {
+                            assert_eq!(queue.poll(0), None);
+                        }
+                        CompletionRegistration {
+                            queue: Arc::downgrade(&queue),
+                            index: index as i64,
+                        }
+                        .publish();
+                        if !batch {
+                            assert_eq!(queue.poll(0), Some(index as i64));
+                        }
+                    }
+                    if batch {
+                        for offset in 0..n {
+                            let index = if reverse { n - offset - 1 } else { offset };
+                            assert_eq!(queue.poll(0), Some(index as i64));
+                        }
+                    }
+                    // Independent W dimension: repeated exhausted waits never visit tasks.
+                    for _ in 0..257 {
+                        assert_eq!(queue.poll(0), Some(-1));
+                    }
+                    let state = queue.state.lock().unwrap();
+                    let counts = *state.counts;
+                    assert_eq!(counts, [n, n, n * if batch { 1 } else { 2 } + 257, n]);
+                    assert_eq!(state.remaining, 0);
+                    assert!(state.ready.is_empty());
+                    eprintln!(
+                        "completion_queue n={n} reverse={reverse} batch={batch} counts={counts:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completion_queue_publish_during_wait_registration_is_not_lost() {
+        let _runtime = isolated_runtime();
+        let _watchdog = crate::test_sync::Watchdog::new("completion wait registration");
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let queue = Arc::new(CompletionQueue {
+            wait_gate: Some((entered.clone(), release.clone())),
+            ..CompletionQueue::default()
+        });
+        queue.register();
+        std::thread::scope(|threads| {
+            threads.spawn(crate::runtime::serving(|| {
+                entered.wait();
+                // Publish arrived after the empty probe, while the same mutex
+                // still protects waiter installation. It cannot slip between.
+                assert!(queue.state.try_lock().is_err());
+                release.wait();
+                CompletionRegistration {
+                    queue: Arc::downgrade(&queue),
+                    index: 0,
+                }
+                .publish();
+            }));
+            assert_eq!(queue.poll(0), None);
+        });
+        assert_eq!(queue.poll(0), Some(0));
+        assert_eq!(queue.poll(0), Some(-1));
+    }
+
+    #[test]
+    fn completion_queue_independent_registered_completed_and_wait_dimensions() {
+        let _runtime = isolated_runtime();
+        for n in [64, 256, 1024] {
+            for k in [0, n / 2, n] {
+                for w in [1, 32, 128] {
+                    let queue = Arc::new(CompletionQueue::default());
+                    for _ in 0..n {
+                        queue.register();
+                    }
+                    for index in (0..k).rev() {
+                        CompletionRegistration {
+                            queue: Arc::downgrade(&queue),
+                            index: index as i64,
+                        }
+                        .publish();
+                    }
+                    for index in (0..k).rev() {
+                        assert_eq!(queue.poll(0), Some(index as i64));
+                    }
+                    for _ in 0..w {
+                        assert_eq!(queue.poll(0), if k == n { Some(-1) } else { None });
+                    }
+                    let state = queue.state.lock().unwrap();
+                    assert_eq!(*state.counts, [n, k, k + w, k]);
+                    assert_eq!(state.remaining, n - k);
+                    eprintln!(
+                        "completion_dimensions N={n} K={k} W={w} counts={:?}",
+                        *state.counts
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completion_queue_cancel_registration_reject_second_waiter_and_add_after_empty() {
+        let _runtime = isolated_runtime();
+        let queue = Arc::new(CompletionQueue::default());
+        assert_eq!(queue.poll(1), Some(-1));
+        queue.register();
+        assert_eq!(queue.poll(1), None);
+        assert_eq!(queue.poll(2), Some(-2));
+        queue.unregister(2);
+        assert_eq!(queue.state.lock().unwrap().waiter, Some(1));
+        queue.unregister(1);
+        assert_eq!(queue.poll(2), None);
+        // Withdraw the synthetic waiter before publishing into the real scheduler.
+        queue.unregister(2);
+        CompletionRegistration {
+            queue: Arc::downgrade(&queue),
+            index: 7,
+        }
+        .publish();
+        assert_eq!(queue.poll(2), Some(7));
+        assert_eq!(queue.poll(1), Some(-1));
+        queue.register();
+        CompletionRegistration {
+            queue: Arc::downgrade(&queue),
+            index: 8,
+        }
+        .publish();
+        assert_eq!(queue.poll(1), Some(8));
+    }
+
+    #[test]
+    fn completion_queue_concurrent_publish_and_poll_no_loss_or_duplicates() {
+        let _runtime = isolated_runtime();
+        for count in [1, 64, 1024] {
+            let queue = Arc::new(CompletionQueue::default());
+            for _ in 0..count {
+                queue.register();
+            }
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            std::thread::scope(|threads| {
+                for worker in 0..4 {
+                    let queue = queue.clone();
+                    let barrier = barrier.clone();
+                    threads.spawn(move || {
+                        barrier.wait();
+                        for index in (worker..count).step_by(4) {
+                            CompletionRegistration {
+                                queue: Arc::downgrade(&queue),
+                                index: index as i64,
+                            }
+                            .publish();
+                        }
+                    });
+                }
+                barrier.wait();
+            });
+            let mut observed = HashSet::new();
+            while let Some(index) = queue.poll(0) {
+                if index == -1 {
+                    break;
+                }
+                assert!(observed.insert(index));
+            }
+            assert_eq!(observed.len(), count);
+            assert_eq!(queue.poll(0), Some(-1));
+        }
+    }
+
+    #[test]
+    fn completion_queue_weak_registration_does_not_retain_abandoned_owner() {
+        let queue = Arc::new(CompletionQueue::default());
+        queue.register();
+        let registration = CompletionRegistration {
+            queue: Arc::downgrade(&queue),
+            index: 0,
+        };
+        let weak = Arc::downgrade(&queue);
+        drop(queue);
+        assert!(weak.upgrade().is_none());
+        registration.publish();
+    }
 
     // Count real hash operations, including table growth, using the production
     // RandomState hasher. No instrumentation is compiled into release builds.

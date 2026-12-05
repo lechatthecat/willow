@@ -567,6 +567,8 @@ fn cancellation_method(recv: &Type, method: &str, args: &[HirExpr]) -> Option<(I
             | Intrinsic::ScopeChild
             | Intrinsic::ScopeAdd
             | Intrinsic::ScopeFinish
+            | Intrinsic::ScopeTrack
+            | Intrinsic::ScopeNextIndex
     )
     .then(|| {
         (

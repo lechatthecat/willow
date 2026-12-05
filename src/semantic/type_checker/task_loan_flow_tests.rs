@@ -33,6 +33,29 @@ fn errors(body: &str) -> Vec<Diagnostic> {
 }
 
 #[test]
+fn task_loans_block_lambdas_audit_whole_body_once() {
+    for body in [
+        "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); t.join(); println(c.len()); }; f();",
+        "let f = || { let c: Array<i64> = [1]; if true { println(c.len()); } let t = spawn take(c); t.join(); }; f();",
+        "let f = || { for i in 0..2 { let c: Array<i64> = [i]; let t = spawn take(c); t.join(); } }; f();",
+    ] {
+        assert!(errors(body).is_empty(), "{body}: {:?}", errors(body));
+    }
+    for body in [
+        "let f = |c: Array<i64>| { let t = spawn take(c); t.join(); };",
+        "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); println(c.len()); t.join(); };",
+        "let f = || { let c: Array<i64> = [1]; spawn take(c); println(c.len()); };",
+        "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); if true { t.join(); } println(c.len()); };",
+    ] {
+        let diagnostics = errors(body);
+        assert!(
+            diagnostics.iter().any(|d| d.code == ErrorCode::E2402),
+            "{body}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn task_loans_follow_blocks_and_iterations() {
     for (name, body) in [
         (

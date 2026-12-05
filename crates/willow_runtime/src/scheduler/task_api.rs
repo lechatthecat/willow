@@ -1076,3 +1076,18 @@ pub(super) unsafe fn spawn_compiler_frame(
         )
     }
 }
+
+// Registration and terminal removal share the task shard. A missing record
+// has already published its terminal frame status, so notify immediately.
+pub(crate) fn register_completion(
+    id: u64,
+    registration: crate::cancellation::CompletionRegistration,
+) {
+    let mut registration = Some(registration);
+    global_components().tasks.with_mut(id, |task| {
+        task.register_completion(registration.take().unwrap());
+    });
+    if let Some(registration) = registration {
+        registration.publish();
+    }
+}

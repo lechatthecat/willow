@@ -392,9 +392,12 @@ impl TypeChecker {
             expected_return,
             expected_closure,
         );
-        if let LambdaBody::Expr(expr) = &l.body {
-            self.check_transfer_ownership(crate::parser::iter::AstEvent::Expr(expr));
-        }
+        // Block lambdas check statements directly for return inference, so
+        // they do not pass through check_block_scope's root ownership audit.
+        self.check_transfer_ownership(match &l.body {
+            LambdaBody::Expr(expr) => crate::parser::iter::AstEvent::Expr(expr),
+            LambdaBody::Block(block) => crate::parser::iter::AstEvent::Block(block),
+        });
         let capture_declarations = std::mem::replace(
             &mut self.local.current_capture_declarations,
             self.lambda_captures
@@ -509,7 +512,9 @@ impl TypeChecker {
         // lambda must not feed its returns into an inferred outer lambda.
         let saved_return_stack = std::mem::take(&mut self.local.lambda_return_stack);
         let saved_block_depth = self.local.lexical_block_depth;
-        self.local.lexical_block_depth = 0;
+        // Keep nested blocks from auditing fragments independently. The whole
+        // callable is audited once by check_lambda_scoped after inference.
+        self.local.lexical_block_depth = 1;
         // Only a call argument has a signature left to complete its returns;
         // anywhere else an omitted parameter is reported at the constructor.
         let saved_holes_deferred = std::mem::replace(

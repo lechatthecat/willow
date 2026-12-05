@@ -537,7 +537,8 @@ and conservation of the total.
 | --- | --- | --- |
 | `Channel<T>` | `Channel<T>::new()`, `Channel<T>::with_capacity(n)` | `send(v)`, `recv()`, `recv_opt()`, `close()` |
 | `Task<T>`, `JoinHandle<T>` (same type) | `spawn f(args)` | `join()`, `join_result()`, `cancel()`, `is_cancelled()` |
-| `TaskScope` | `TaskScope::new()` | `add(task)`, `child()`, `cancel()`, `is_cancelled()`, `finish()` |
+| `TaskScope` | `TaskScope::new()` | `add(task)`, `child()`, `cancel()`, `is_cancelled()`, `finish()`, `track(task)`, `next_index()` |
+| `std::tasks::Results<T>` | `Results<T>::group(callback)` | `add(task)`, `next()` |
 | `CancellationToken` | `CancellationToken::new()` | `cancel()`, `is_cancelled()`, `child()`, `attach(task)` |
 | `Mutex<T>`, `RwLock<T>` | `Mutex::new(v)`, `RwLock::new(v)` | `lock m as mut v { ... }`, `lock read` / `lock write` |
 | `AtomicI64` | `AtomicI64::new(x)` | `load`, `store`, `swap`, `add`, `sub`, `compare_exchange` |
@@ -546,3 +547,65 @@ and conservation of the total.
 
 See the [concurrency section of the README](../README.md#concurrency-checks-what-the-compiler-guarantees)
 for the rules the compiler checks around these types.
+
+### Collecting completed task results
+
+`Results<T>::group` owns homogeneous tasks for the duration of its callback.
+`T` follows the ordinary generic value-type rules; use `group` for tasks with
+no return value (`void`).
+Pass ordinary spawned functions to `add`; the library arranges completion
+notifications. `next()` parks until a registered result is available, without
+waiting for an unfinished task earlier in registration order. See
+[completed_task_results.wi](../example/completed_task_results.wi): 500 results
+sum to 125250, and a channel keeps the first task unfinished until a later
+result has been collected.
+
+`next()` returns `Option<Result<T, Cancelled>>`:
+
+- `None`: the collection is empty or every registered result was collected.
+- `Some(Ok(value))`: one completed value.
+- `Some(Err(Cancelled))`: one cancelled task, after its cleanup has finished.
+- For fallible work, use `Result<V, E>` as `T`. An application failure is
+  `Some(Ok(Err(error)))`. As with existing Task APIs, an unrecovered child panic
+  remains fatal; a recovered child panic follows that child's normal return.
+
+Each distinct task is collected at most once. Duplicate `add` returns false;
+new membership returns true. Task aliases retain their ordinary repeatable
+`join` semantics. Aliases of the collection share its consumption state. It
+contains Task handles and is not Sync. The callback borrows the collection,
+so it cannot lend or transfer it to another task. Ordinary Send rules still
+apply to independently owned values; no Send/Sync guarantee is relaxed. New tasks may be added after an empty `next()` while the
+callback remains active. Results follow notification enqueue order; tasks
+already terminal when registered are enqueued during registration. Simultaneous
+completions have no guaranteed total order.
+
+Returning early, ignoring an application error, or leaving results uncollected
+still waits for every child. Callback panic or caller cancellation cancels and
+drains children using the same contract as `group`. The group returns
+`GroupError::Panicked` for callback panic or `GroupError::Cancelled` if a child
+was cancelled, including a cancellation already observed through `next()`.
+An escaped collection is closed after the callback; `next()` then returns
+`None`, and `add` cancels and joins its rejected task before returning false.
+The constructor is private, so there is no unstructured collection destructor
+that could silently leave live tasks behind. Pending next-wait registrations
+are cancelled when their caller exits. Queued values remain rooted until
+collection or group cleanup; the owning scope retains frames until all tasks
+finish. User-retained Task aliases or collected values keep their normal GC
+lifetimes. Both explicit `next()` and implicit group cleanup are checked as
+waiting effects, including helper calls and deferred calls inside locks.
+
+The low-level `TaskScope.track(task)` returns the owned task's insertion slot,
+or -1 for duplicate/closed membership. `next_index()` creates a task returning
+one tracked completion slot, -1 when drained, or -2 when another next-index
+task is already parked on this scope. Only one parked next-index waiter
+is supported; already ready slots can be atomically consumed by distinct calls. Cancelling that waiting task removes its registration. Prefer
+`Results<T>` for typed, structured use; mixing raw `add` and `track` does not
+make untracked tasks collectable. Raw scope dropping continues to release
+ownership without waiting, as before.
+
+Registration and notification are expected amortized O(1) each. For N tasks,
+K collected results and W calls to `next`, collection work is O(N + K + W),
+excluding task execution, GC and scheduler wakeups. Storage is O(N), plus
+ordinary wait-task frames. Each `next` creates one small runtime task; no
+helper task is created per registration, and no per-result full scan or
+re-registration of N tasks occurs.

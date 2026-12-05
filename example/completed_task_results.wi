@@ -1,0 +1,36 @@
+import std::tasks::Results;
+
+fn value(id: i64) -> i64 { return id; }
+fn gated(gate: Channel<i64>) -> i64 { gate.recv(); return 1; }
+
+fn main() {
+    Results<i64>::group(|results: Results<i64>| {
+        for id in 1..501 { results.add(spawn value(id)); }
+        let mut total = 0;
+        while let Some(result) = results.next() {
+            match result {
+                Ok(number) => { total = total + number; },
+                Err(Cancelled) => panic("unexpected cancellation"),
+            }
+        }
+        println(total); // 125250
+    });
+
+    // The first task cannot finish until the second result has been collected.
+    // No timing assumption or total order among simultaneous finishes is used.
+    let gate = Channel<i64>::new();
+    Results<i64>::group(|results: Results<i64>| {
+        results.add(spawn gated(gate));
+        results.add(spawn value(2));
+        match results.next() {
+            Some(Ok(number)) => println(number), // 2
+            _ => panic("missing later completion"),
+        }
+        gate.send(0);
+        match results.next() {
+            Some(Ok(number)) => println(number), // 1
+            _ => panic("missing first completion"),
+        }
+        if results.next().is_some() { panic("duplicate result"); }
+    });
+}
