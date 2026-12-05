@@ -189,6 +189,7 @@ runtime_abi_schema! {
     NONE; willow_string_starts_with => ([Ptr, Ptr] -> Some(I64));
     NONE; willow_string_cmp => ([Ptr, Ptr] -> Some(I64));
     NONE; willow_string_eq => ([Ptr, Ptr] -> Some(I64));
+    NONE; willow_string_eq_literal => ([Ptr, Ptr, I64] -> Some(I64));
     ALLOC; willow_string_alloc => ([Ptr, I64] -> Some(Ptr));
     ALLOC; willow_string_literal_slot => ([Ptr, Ptr, I64] -> Some(Ptr));
     ALLOC; willow_compiler_frame_prepare => ([Ptr, Ptr] -> Some(Ptr));

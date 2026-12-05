@@ -45,6 +45,7 @@ fn pattern_is_read_only(pattern: &HirPattern) -> bool {
             | HirPattern::Wildcard
             | HirPattern::Binding { .. }
             | HirPattern::LiteralBool(_)
+            | HirPattern::LiteralString(_)
             | HirPattern::LiteralInt(_)
     )
 }

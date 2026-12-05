@@ -59,12 +59,10 @@ impl Parser {
                 self.advance();
                 Ok(Pattern::LiteralChar(n, span, PatternId::fresh()))
             }
-            TokenKind::StringLiteral(_) => Err(self
-                .err(
-                    ErrorCode::E0102,
-                    "string literal patterns are not supported",
-                )
-                .with_help("use if/else with string equality (==) instead")),
+            TokenKind::StringLiteral(value) => {
+                self.advance();
+                Ok(Pattern::LiteralString(value, span, PatternId::fresh()))
+            }
             TokenKind::Float(_) | TokenKind::Nil => Err(self.unsupported_literal_pattern(span)),
             TokenKind::Minus => {
                 self.advance();
@@ -320,7 +318,7 @@ mod tests {
         }
     }
     #[test]
-    fn string_pattern_diagnostic_perspectives() {
+    fn string_pattern_parse_perspectives() {
         for literal in [
             r#""""#,
             r#""a""#,
@@ -337,19 +335,7 @@ mod tests {
                 let source = format!("fn f() {{ {body} }}\nfn main() {{ sleep(0); }}");
                 let (program, errors) =
                     Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
-                assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-                let error = &errors[0];
-                assert_eq!(error.code, crate::diagnostics::ErrorCode::E0102);
-                assert_eq!(error.message, "string literal patterns are not supported");
-                assert!(
-                    error
-                        .helps
-                        .iter()
-                        .any(|help| help.contains("if/else") && help.contains("=="))
-                );
-                let span = error.primary_span().unwrap();
-                assert_eq!(span.start, source.find(literal).unwrap());
-                assert_eq!(span.end - span.start, literal.len());
+                assert!(errors.is_empty(), "{source}: {errors:?}");
                 assert!(program.items.iter().any(
                     |item| matches!(item, crate::parser::ast::Item::Function(f) if f.name == "main")
                 ));
@@ -358,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn string_pattern_diagnostic_linear_token_reads() {
+    fn string_pattern_parse_linear_token_reads() {
         use crate::parser::PARSER_TOKEN_READS;
         for count in [16, 64, 256] {
             let arms = "0 => 0, ".repeat(count);
@@ -367,11 +353,7 @@ mod tests {
             PARSER_TOKEN_READS.with(|reads| reads.set(0));
             let (_, errors) = Parser::new(tokens).parse();
             let reads = PARSER_TOKEN_READS.with(|reads| reads.get());
-            assert_eq!(errors.len(), 1);
-            assert_eq!(
-                errors[0].message,
-                "string literal patterns are not supported"
-            );
+            assert!(errors.is_empty(), "{errors:?}");
             assert!(reads < 100 * count + 200, "{count}: {reads}");
             eprintln!("string pattern prefix arms={count}, token reads={reads}");
         }

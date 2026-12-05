@@ -161,7 +161,8 @@ fn collect_strings(
 ) {
     for event in walk {
         match event {
-            AstEvent::Expr(Expr::String(value, _, _)) => out.push(value.clone()),
+            AstEvent::Expr(Expr::String(value, _, _))
+            | AstEvent::Pattern(Pattern::LiteralString(value, ..)) => out.push(value.clone()),
             AstEvent::ExitExpr(Expr::Call(c))
                 if matches!(
                     builtins.free(&c.id),

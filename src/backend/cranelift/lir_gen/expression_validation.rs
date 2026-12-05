@@ -48,6 +48,7 @@ pub(super) fn supported_lir_pattern<'n>(
             true
         }
         crate::ir::lowered::LirPattern::LiteralBool(_) => *scrutinee_ty == Type::Bool,
+        crate::ir::lowered::LirPattern::LiteralString(_) => *scrutinee_ty == Type::String,
         crate::ir::lowered::LirPattern::LiteralInt(n) => {
             if *scrutinee_ty == Type::Char {
                 u32::try_from(*n).ok().and_then(char::from_u32).is_some()

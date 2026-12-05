@@ -2384,6 +2384,7 @@ fn fresh_expr(e: &mut Expr, ids: &mut FreshIds) {
                 let id = match &mut a.pattern {
                     Pattern::Wildcard(_, id)
                     | Pattern::LiteralBool(_, _, id)
+                    | Pattern::LiteralString(_, _, id)
                     | Pattern::LiteralChar(_, _, id)
                     | Pattern::LiteralInt(_, _, id)
                     | Pattern::Binding { id, .. }

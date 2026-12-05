@@ -68,6 +68,8 @@ mod never_tests;
 mod resolve;
 mod returns;
 mod send_sync;
+#[cfg(test)]
+mod string_pattern_tests;
 pub(crate) use send_sync::suggestion_loan_types;
 mod static_sharing;
 #[cfg(test)]

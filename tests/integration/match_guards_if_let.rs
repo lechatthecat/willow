@@ -312,7 +312,7 @@ fn literal_payload_patterns_have_actionable_cli_errors() {
         ("1.5", ["E0102", "float literal patterns", "match guard"]),
         ("-1.5", ["E0102", "float literal patterns", "match guard"]),
         ("nil", ["E0102", "`nil` patterns", "match guard"]),
-        ("\"text\"", ["E0102", "string literal patterns", "=="]),
+        ("\"text\"", ["E1205", "string pattern", "String scrutinee"]),
     ] {
         assert_compile_error_contains(
             &format!(
@@ -335,15 +335,10 @@ fn literal_payload_patterns_have_actionable_cli_errors() {
 }
 
 #[test]
-fn string_pattern_cli_diagnostic_and_if_else_workaround() {
-    assert_compile_error_contains(
+fn string_pattern_cli_and_if_else_workaround() {
+    assert_runs(
         r#"fn main() { let s = "a"; match s { "a" => println(1), _ => println(0), } }"#,
-        &[
-            "E0102",
-            "string literal patterns are not supported",
-            "if/else",
-            "==",
-        ],
+        "1\n",
     );
     assert_runs(
         include_str!("../../example/string_pattern_if_else.wi"),

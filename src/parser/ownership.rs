@@ -849,6 +849,7 @@ mod tests {
             Pattern::LiteralBool(..) => "LiteralBool",
             Pattern::LiteralInt(..) => "LiteralInt",
             Pattern::LiteralChar(..) => "LiteralChar",
+            Pattern::LiteralString(..) => "LiteralString",
             Pattern::EnumVariant { .. } => "EnumVariant",
             Pattern::EnumVariantTuple { .. } => "EnumVariantTuple",
             Pattern::ClassDowncast { .. } => "ClassDowncast",
@@ -945,6 +946,7 @@ mod tests {
                 "Binding",
                 "LiteralBool",
                 "LiteralInt",
+                "LiteralString",
                 "EnumVariant",
                 "EnumVariantTuple",
                 "ClassDowncast"

@@ -167,6 +167,7 @@ pub enum LirPattern {
     },
     LiteralBool(bool),
     LiteralInt(i64),
+    LiteralString(String),
     EnumVariant {
         enum_name: TypeId,
         variant: String,
@@ -306,6 +307,7 @@ impl From<crate::ir::typed_ast::HirPattern> for LirPattern {
             P::Binding { name, ty } => Self::Binding { name, ty },
             P::LiteralBool(value) => Self::LiteralBool(value),
             P::LiteralInt(value) => Self::LiteralInt(value),
+            P::LiteralString(value) => Self::LiteralString(value),
             P::EnumVariant { enum_name, variant } => Self::EnumVariant { enum_name, variant },
             P::EnumVariantTuple {
                 enum_name,

@@ -246,6 +246,8 @@ mod option_sugar_normalization;
 mod scheduler_wakeup;
 #[path = "integration/stack_switch_capability.rs"]
 mod stack_switch_capability;
+#[path = "integration/string_patterns.rs"]
+mod string_patterns;
 #[path = "integration/symbol_conflicts.rs"]
 mod symbol_conflicts;
 #[path = "integration/toolchain.rs"]

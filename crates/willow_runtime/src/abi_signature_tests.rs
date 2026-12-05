@@ -156,6 +156,9 @@ fn collection_handles_are_pointers_and_payload_words_remain_i64() {
     let _: unsafe extern "C" fn(*const u8, *const u8) -> *mut u8 = string::willow_string_concat;
     let _: unsafe extern "C" fn(*mut u64, i64) -> *mut u8 = string::willow_string_concat_n;
     let _: unsafe extern "C" fn(*const u8, *const u8) -> i64 = string::willow_string_eq;
+    let _: unsafe extern "C" fn(*const u8, *const u8, i64) -> i64 =
+        string::willow_string_eq_literal;
+    assert_schema("willow_string_eq_literal", &[Ptr, Ptr, I64], Some(I64));
     let _: unsafe extern "C" fn(*const u8, *const u8) -> i64 = string::willow_string_cmp;
     let _: unsafe extern "C" fn(*const u8) -> i64 = string::willow_string_len;
     assert_schema("willow_string_len", &[Ptr], Some(I64));

@@ -1,0 +1,20 @@
+// String patterns compare contents, including dynamically built strings.
+fn classify(service: String) -> i64 {
+    return match service {
+        "economy" => 1,
+        "express" => 2,
+        "" => 3,
+        "速達📦" => 4,
+        "line\n\"quoted\"" => 5,
+        _ => 0,
+    };
+}
+
+fn main() {
+    println(classify("economy"));
+    println(classify("ex" + "press"));
+    println(classify(""));
+    println(classify("速達📦"));
+    println(classify("line\n\"quoted\""));
+    println(classify("unknown"));
+}

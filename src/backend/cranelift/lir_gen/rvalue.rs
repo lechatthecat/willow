@@ -32,6 +32,23 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let expected = self.builder.ins().iconst(types::I8, i64::from(*b));
                 self.builder.ins().icmp(IntCC::Equal, scrutinee, expected)
             }
+            crate::ir::lowered::LirPattern::LiteralString(value) => {
+                // Compare against the interned static bytes. No managed literal,
+                // allocation, safepoint or new root is needed for this test.
+                let data = self.string_literals[value].bytes;
+                let gv = self.module.declare_data_in_func(data, self.builder.func);
+                let ptr_ty = reference_type(self.module.target_config());
+                let bytes = self.builder.ins().symbol_value(ptr_ty, gv);
+                let len = self.builder.ins().iconst(types::I64, value.len() as i64);
+                let result = self
+                    .emit_runtime_call_with_cleanup(
+                        rt::willow_string_eq_literal,
+                        &[scrutinee, bytes, len],
+                        |_| {},
+                    )
+                    .expect("string equality returns a value");
+                self.builder.ins().ireduce(types::I8, result)
+            }
             crate::ir::lowered::LirPattern::LiteralInt(n) => {
                 let ty = self.clif_type(scrutinee_ty);
                 let expected = self.builder.ins().iconst(ty, *n);
@@ -178,6 +195,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             }
             crate::ir::lowered::LirPattern::Wildcard
             | crate::ir::lowered::LirPattern::LiteralBool(_)
+            | crate::ir::lowered::LirPattern::LiteralString(_)
             | crate::ir::lowered::LirPattern::LiteralInt(_)
             | crate::ir::lowered::LirPattern::EnumVariant { .. } => Vec::new(),
         }

@@ -50,6 +50,7 @@ fn main() {
         bound => { 48; },
         true => 49,
         50 => 51,
+        "string" => 51,
         C::Empty => 52,
         C::Pair(left, right) => 53,
         Dog(dog) => 54

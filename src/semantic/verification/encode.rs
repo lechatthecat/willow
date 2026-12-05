@@ -782,6 +782,9 @@ impl<'a> Encoder<'a> {
                     true,
                 );
             }
+            Pattern::LiteralString(text, ..) if value.ty == Type::String => {
+                return self.node(format!("(= {} {})", value.text, byte_string(text)), true);
+            }
             Pattern::LiteralInt(n, ..) if value.ty.integer_layout().is_some() => {
                 return self.node(format!("(= {} {})", value.text, integer(*n)), true);
             }

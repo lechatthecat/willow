@@ -1442,6 +1442,7 @@ pub enum Pattern {
     LiteralBool(bool, Span, PatternId),
     LiteralInt(i128, Span, PatternId),
     LiteralChar(char, Span, PatternId),
+    LiteralString(String, Span, PatternId),
     /// `Color::Red` — fieldless enum variant
     EnumVariant {
         enum_name: String,
@@ -1478,6 +1479,7 @@ impl Pattern {
         match self {
             Self::Wildcard(_, id)
             | Self::LiteralBool(_, _, id)
+            | Self::LiteralString(_, _, id)
             | Self::LiteralChar(_, _, id)
             | Self::LiteralInt(_, _, id)
             | Self::Binding { id, .. }
@@ -1491,6 +1493,7 @@ impl Pattern {
         match self {
             Self::Wildcard(_, id)
             | Self::LiteralBool(_, _, id)
+            | Self::LiteralString(_, _, id)
             | Self::LiteralChar(_, _, id)
             | Self::LiteralInt(_, _, id)
             | Self::Binding { id, .. }
@@ -1504,7 +1507,7 @@ impl Pattern {
         match self {
             Pattern::Wildcard(s, _) => *s,
             Pattern::Binding { span, .. } => *span,
-            Pattern::LiteralBool(_, s, _) => *s,
+            Pattern::LiteralBool(_, s, _) | Pattern::LiteralString(_, s, _) => *s,
             Pattern::LiteralChar(_, s, _) | Pattern::LiteralInt(_, s, _) => *s,
             Pattern::EnumVariant { span, .. } => *span,
             Pattern::EnumVariantTuple { span, .. } => *span,
@@ -1637,6 +1640,7 @@ impl std::fmt::Display for Pattern {
                 Self::LiteralBool(value, ..) => write!(f, "{value}")?,
                 Self::LiteralInt(value, ..) => write!(f, "{value}")?,
                 Self::LiteralChar(value, ..) => write!(f, "{value:?}")?,
+                Self::LiteralString(value, ..) => write!(f, "{value:?}")?,
                 Self::EnumVariant {
                     enum_name, variant, ..
                 } if enum_name.is_empty() => f.write_str(variant)?,

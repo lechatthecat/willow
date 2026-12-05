@@ -313,6 +313,7 @@ fn supported_pattern<'n>(
             true
         }
         HirPattern::LiteralBool(_) => *scrutinee_ty == Type::Bool,
+        HirPattern::LiteralString(_) => *scrutinee_ty == Type::String,
         HirPattern::LiteralInt(value) => scrutinee_ty
             .integer_layout()
             .is_some_and(|layout| layout.contains(i128::from(*value))),

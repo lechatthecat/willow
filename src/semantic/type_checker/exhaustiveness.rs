@@ -54,6 +54,7 @@ enum Ctor<'p> {
     Bool(bool),
     Int(i128),
     Char(char),
+    String(&'p str),
     /// A class downcast, or anything else no finite type lists.
     Other(&'p str),
 }
@@ -178,6 +179,7 @@ impl<'c> Usefulness<'c> {
             Pattern::Wildcard(..) | Pattern::Binding { .. } => None,
             Pattern::LiteralBool(value, ..) => Some((Ctor::Bool(*value), &[])),
             Pattern::LiteralChar(value, ..) => Some((Ctor::Char(*value), &[])),
+            Pattern::LiteralString(value, ..) => Some((Ctor::String(value), &[])),
             Pattern::LiteralInt(value, ..) => Some((Ctor::Int(*value), &[])),
             Pattern::EnumVariant { variant: name, .. } => Some((variant(name), &[])),
             Pattern::EnumVariantTuple {
@@ -203,6 +205,7 @@ impl<'c> Usefulness<'c> {
         match (self.shape(ty), ctor) {
             (_, Ctor::Bool(value)) => Pattern::LiteralBool(value, span, id),
             (_, Ctor::Char(value)) => Pattern::LiteralChar(value, span, id),
+            (_, Ctor::String(value)) => Pattern::LiteralString(value.into(), span, id),
             (_, Ctor::Int(value)) => Pattern::LiteralInt(value, span, id),
             (Shape::Enum { name, variants, .. }, Ctor::Variant(i)) if fields.is_empty() => {
                 Pattern::EnumVariant {
@@ -401,6 +404,19 @@ impl<'c> Usefulness<'c> {
                 Frame::Eval(problem) if problem.rows.is_empty() => {
                     results.push(Some(vec![self.wildcard.clone(); problem.tys.len()]));
                 }
+                Frame::Eval(problem)
+                    if problem.tys.len() == 1 && self.types[problem.tys[0]] == Type::String =>
+                {
+                    // The same linear leaf rule applies after extracting an
+                    // enum/tuple payload, not just to top-level String matches.
+                    let mut coverage = StringCoverage::default();
+                    for row in &problem.rows {
+                        if coverage.add(row.cols[0], row.guarded) {
+                            useful[row.arm] = true;
+                        }
+                    }
+                    results.push((!coverage.covered).then(|| vec![self.wildcard.clone()]));
+                }
                 Frame::Eval(problem) => {
                     let (split, _) = self.split(problem);
                     frames.push(Frame::Gather(split.branches.len()));
@@ -447,8 +463,60 @@ struct Coverage {
     open: bool,
 }
 
+/// An open scalar domain needs only the set of unconditionally covered values.
+/// Guarded catch-alls remain useful until an unguarded catch-all; copying each
+/// one into every literal branch would unnecessarily cost arms squared.
+#[derive(Default)]
+struct StringCoverage<'p> {
+    literals: HashSet<&'p str>,
+    covered: bool,
+}
+
+impl<'p> StringCoverage<'p> {
+    fn add(&mut self, pattern: &'p Pattern, guarded: bool) -> bool {
+        count_op();
+        let reachable = !self.covered
+            && match pattern {
+                Pattern::LiteralString(value, ..) => !self.literals.contains(value.as_str()),
+                _ => true,
+            };
+        if !guarded {
+            match pattern {
+                Pattern::LiteralString(value, ..) => {
+                    self.literals.insert(value.as_str());
+                }
+                Pattern::Wildcard(..) | Pattern::Binding { .. } => self.covered = true,
+                _ => unreachable!("String coverage receives checked patterns"),
+            }
+        }
+        reachable
+    }
+}
+
+fn string_coverage(m: &MatchExpr) -> Coverage {
+    let mut coverage = StringCoverage::default();
+    let mut first_unreachable = None;
+    for (index, arm) in m.arms.iter().enumerate() {
+        if !coverage.add(&arm.pattern, !arm.guard.is_empty()) && first_unreachable.is_none() {
+            first_unreachable = Some(index);
+        }
+    }
+    Coverage {
+        missing: if coverage.covered {
+            Vec::new()
+        } else {
+            vec![(Pattern::Wildcard(m.span, PatternId::fresh()), true)]
+        },
+        first_unreachable,
+        open: true,
+    }
+}
+
 impl TypeChecker {
     fn match_coverage(&self, m: &MatchExpr, scrutinee_ty: &Type) -> Coverage {
+        if *scrutinee_ty == Type::String {
+            return string_coverage(m);
+        }
         let wildcard = Pattern::Wildcard(m.span, PatternId::fresh());
         let mut usefulness = Usefulness::new(self, m.span, &wildcard);
         let ty = usefulness.intern(scrutinee_ty);
@@ -558,7 +626,8 @@ impl TypeChecker {
             | Type::U64
             | Type::Char
             | Type::U8
-            | Type::I64 => self.push_error(
+            | Type::I64
+            | Type::String => self.push_error(
                 ErrorCode::E1206,
                 format!(
                     "non-exhaustive match on `{}`: add a wildcard arm `_ => ...`",
@@ -567,7 +636,7 @@ impl TypeChecker {
                 m.span,
                 "match is not exhaustive",
             ),
-            // Interfaces, strings and other open types keep their old rule:
+            // Interfaces and other open types keep their old rule:
             // a downcast-only `match` simply takes no arm for other values.
             _ if coverage.open => {}
             _ => {

@@ -208,6 +208,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         ("example/string_metadata.wi", "0\n9\n2\n3\n4\n0\n18\n"),
         ("example/string_pattern_if_else.wi", "1\n2\n0\n"),
+        ("example/string_patterns.wi", "1\n2\n3\n4\n5\n0\n"),
         ("tests/regressions/sync_poll_gates.wi", "1\n2\n4\n8\n"),
         (
             "tests/regressions/task_dispatch_effect_evidence.wi",

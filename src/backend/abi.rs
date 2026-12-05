@@ -839,6 +839,7 @@ mod alloc_effects_tests {
         assert!(!allocates(rt::willow_debug_reference_call));
         assert!(!allocates(rt::willow_debug_reference_call_clear));
         assert!(!allocates(rt::willow_string_eq));
+        assert!(!allocates(rt::willow_string_eq_literal));
         assert!(!allocates(rt::willow_string_cmp));
     }
 

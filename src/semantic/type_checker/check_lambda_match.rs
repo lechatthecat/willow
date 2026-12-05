@@ -1219,6 +1219,14 @@ impl TypeChecker {
                 });
             }
             Pattern::LiteralBool(_, span, _) => self.check_bool_pattern(*span, ty),
+            Pattern::LiteralString(_, span, _) => {
+                if *ty != Type::String {
+                    self.push_pattern_type_mismatch(
+                        "string pattern requires String scrutinee".into(),
+                        *span,
+                    );
+                }
+            }
             Pattern::LiteralChar(_, span, _) => {
                 if *ty != Type::Char {
                     self.push_pattern_type_mismatch(

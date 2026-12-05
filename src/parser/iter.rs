@@ -305,6 +305,7 @@ fn push_pattern<'a>(pending: &mut Vec<AstEvent<'a>>, pattern: &'a Pattern) {
         Pattern::Wildcard(..)
         | Pattern::LiteralBool(..)
         | Pattern::LiteralInt(..)
+        | Pattern::LiteralString(..)
         | Pattern::LiteralChar(..)
         | Pattern::EnumVariant { .. } => {}
         Pattern::Binding { name, .. } => pending.push(AstEvent::Bind(name)),

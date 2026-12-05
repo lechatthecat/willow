@@ -430,6 +430,7 @@ fn format_pattern(p: &HirPattern) -> String {
         HirPattern::Binding { name, ty } => format!("{name}: {}", type_str(ty)),
         HirPattern::LiteralBool(b) => b.to_string(),
         HirPattern::LiteralInt(n) => n.to_string(),
+        HirPattern::LiteralString(value) => format!("{value:?}"),
         HirPattern::EnumVariant { enum_name, variant } => format!("{enum_name}::{variant}"),
         HirPattern::EnumVariantTuple {
             enum_name,

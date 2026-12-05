@@ -2232,6 +2232,7 @@ fn lower_flat_pattern<'p>(
         Pattern::LiteralBool(b, _, _) => HirPattern::LiteralBool(*b),
         Pattern::LiteralChar(c, _, _) => HirPattern::LiteralInt(i64::from(u32::from(*c))),
         Pattern::LiteralInt(n, _, _) => HirPattern::LiteralInt(*n as i64),
+        Pattern::LiteralString(value, ..) => HirPattern::LiteralString(value.clone()),
         Pattern::Binding { name, .. } => {
             if infer_variant && infers_fieldless_variant(ctx, ty, name) {
                 let (Type::Named(enum_name) | Type::Generic(enum_name, _)) = ty else {

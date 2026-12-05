@@ -41,6 +41,7 @@ impl<'a> Scope<'a> {
             }
             HirPattern::Wildcard
             | HirPattern::LiteralBool(_)
+            | HirPattern::LiteralString(_)
             | HirPattern::LiteralInt(_)
             | HirPattern::EnumVariant { .. } => {}
         }

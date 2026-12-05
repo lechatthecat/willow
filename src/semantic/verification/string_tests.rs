@@ -325,3 +325,24 @@ fn verified_string_encoding_scales_with_occurrences_and_literal_bytes() {
         }
     }
 }
+
+#[test]
+fn verified_string_pattern_contents_and_fallback() {
+    for literal in [
+        r#""""#,
+        r#""economy""#,
+        r#""速達📦""#,
+        r#""a\0b""#,
+        r#""\n\t\"\\""#,
+    ] {
+        let source = format!(
+            "@pure @verified fn f(s:String)->bool ensures result==(s=={literal}) {{return match s {{ {literal} => true, _ => false }};}}"
+        );
+        assert_string_case("literal pattern", &source, Status::Proven);
+    }
+    assert_string_case(
+        "incorrect literal result",
+        r#"@pure @verified fn f(s:String)->bool ensures result==(s=="a") {return match s { "a" => false, _ => true };}"#,
+        Status::Counterexample,
+    );
+}

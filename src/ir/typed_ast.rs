@@ -939,6 +939,7 @@ pub enum HirPattern {
     },
     LiteralBool(bool),
     LiteralInt(i64),
+    LiteralString(String),
     /// `Enum::Variant` — fieldless.
     EnumVariant {
         enum_name: TypeId,

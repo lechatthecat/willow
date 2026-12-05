@@ -320,10 +320,47 @@ pub unsafe extern "C" fn willow_string_eq(lhs: *const u8, rhs: *const u8) -> i64
         return 0;
     }
     // SAFETY: The string ABI permits null or a live UTF-8 payload throughout this borrow.
-    let l = unsafe { willow_string_as_str(lhs) };
+    let l = unsafe { willow_string_as_bytes(lhs) };
     // SAFETY: The string ABI permits null or a live UTF-8 payload throughout this borrow.
-    let r = unsafe { willow_string_as_str(rhs) };
+    let r = unsafe { willow_string_as_bytes(rhs) };
     i64::from(l == r)
+}
+
+/// Content equality against a compiler-owned UTF-8 literal. Uses the same byte
+/// equality as `String ==` without constructing a managed string or rescanning
+/// UTF-8. Null is never equal to a literal, including the empty literal.
+/// No allocation, safepoint or retention of either operand.
+///
+/// # Safety
+/// `value` must be null or a live, immutable WillowString throughout this call.
+/// `bytes` must address `len` readable, immutable UTF-8 bytes for a nonnegative
+/// length, or may be null when `len` is zero. No GC point may intervene.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_string_eq_literal(
+    value: *const u8,
+    bytes: *const u8,
+    len: i64,
+) -> i64 {
+    if value.is_null() || len < 0 {
+        return 0;
+    }
+    // SAFETY: A non-null value has a live, initialized length word.
+    if unsafe { payload_length(value) } != len {
+        return 0;
+    }
+    if len == 0 {
+        return 1;
+    }
+    if bytes.is_null() {
+        return 0;
+    }
+    // SAFETY: Both operands stay live and immutable, and their equal lengths
+    // cover these slices. This leaf does not allocate or reach a GC point.
+    let actual = unsafe { willow_string_as_bytes(value) };
+    // SAFETY: The non-null literal buffer covers the positive length supplied above.
+    let expected = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+    i64::from(actual == expected)
 }
 
 /// Lexicographic unsigned UTF-8 byte ordering, returning -1, 0, or 1.
@@ -1356,6 +1393,74 @@ mod tests {
         assert!(!ptr.is_null());
         // SAFETY: The string ABI permits null or a live UTF-8 payload throughout this borrow.
         assert_eq!(unsafe { willow_string_as_str(ptr) }, "");
+    }
+
+    #[test]
+    fn string_literal_equality_agrees_with_managed_equality_without_allocation() {
+        let _guard = isolated_runtime();
+        // SAFETY: This test owns the isolated runtime and its reset boundary.
+        unsafe { willow_gc_init() };
+        let values = ["", "a", "A", "a\0b", "a\0c", "速達📦", "é", "é", "\n\t\"\\"];
+        for left in values {
+            for right in values {
+                let lhs = willow_string_from_str(left);
+                let rhs = willow_string_from_str(right);
+                let before = crate::gc::telemetry_heap_snapshot().0.allocation_count;
+                // SAFETY: The independently allocated strings and the literal
+                // bytes are live; neither comparison can collect or suspend.
+                unsafe {
+                    let expected = i64::from(left == right);
+                    assert_eq!(willow_string_eq(lhs, rhs), expected);
+                    assert_eq!(
+                        willow_string_eq_literal(lhs, right.as_ptr(), right.len() as i64),
+                        expected
+                    );
+                }
+                assert_eq!(
+                    crate::gc::telemetry_heap_snapshot().0.allocation_count,
+                    before
+                );
+            }
+        }
+        for length in [0, 16, 256, 4096] {
+            let prefix = "x".repeat(length);
+            let literal = prefix.clone() + "a";
+            let value = willow_string_from_str(&literal);
+            let unequal = prefix + "b";
+            let before = crate::gc::telemetry_heap_snapshot().0.allocation_count;
+            // SAFETY: The live value and native byte buffers cover these lengths;
+            // comparisons are allocation-free and have no GC point.
+            unsafe {
+                for _ in 0..32 {
+                    assert_eq!(
+                        willow_string_eq_literal(value, literal.as_ptr(), literal.len() as i64),
+                        1
+                    );
+                    assert_eq!(
+                        willow_string_eq_literal(value, unequal.as_ptr(), unequal.len() as i64),
+                        0
+                    );
+                    assert_eq!(
+                        willow_string_eq_literal(value, literal.as_ptr(), length as i64),
+                        0
+                    );
+                }
+            }
+            assert_eq!(
+                crate::gc::telemetry_heap_snapshot().0.allocation_count,
+                before
+            );
+        }
+        let empty = willow_string_from_str("");
+        let null = std::ptr::null();
+        // SAFETY: Null/empty/negative length handling never reads absent bytes.
+        unsafe {
+            assert_eq!(willow_string_eq_literal(null, null, 0), 0);
+            assert_eq!(willow_string_eq_literal(empty, null, 0), 1);
+            assert_eq!(willow_string_eq_literal(empty, null, -1), 0);
+            assert_eq!(willow_string_eq(null, empty), 0);
+            assert_eq!(willow_string_eq(null, null), 1);
+        }
     }
 
     #[test]

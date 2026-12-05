@@ -1602,6 +1602,7 @@ fn pattern_bindings(pattern: &HirPattern) -> Vec<(String, Type)> {
     match pattern {
         HirPattern::Wildcard
         | HirPattern::LiteralBool(_)
+        | HirPattern::LiteralString(_)
         | HirPattern::LiteralInt(_)
         | HirPattern::EnumVariant { .. } => Vec::new(),
         HirPattern::Binding { name, ty } => vec![(name.clone(), ty.clone())],
