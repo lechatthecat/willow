@@ -6893,8 +6893,6 @@ fn allocation_assist_progress_latency_and_thread_fairness() {
             for _ in 0..threads {
                 let barrier = &barrier;
                 let allocated = &allocated;
-                let completion_bytes = &completion_bytes;
-                let cycle = &cycle;
                 handles.push(scope.spawn(crate::runtime::serving(move || {
                     willow_gc_register_mutator();
                     assist::reset_credited();
@@ -6909,14 +6907,6 @@ fn allocation_assist_progress_latency_and_thread_fairness() {
                         // SAFETY: The requested layout describes the initialized words of
                         // this object and its type’s tracing or finalization contract.
                         assert!(!unsafe { allocate_object(0, 0, 1024, 0) }.is_null());
-                        if cycle.queue.snapshot().is_drained() {
-                            let _ = completion_bytes.compare_exchange(
-                                0,
-                                allocated.load(Ordering::Relaxed),
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
-                        }
                         samples.push(started.elapsed().as_nanos() as u64);
                         peak_debt = peak_debt.max(assist::debt_units());
                     }
@@ -6939,6 +6929,16 @@ fn allocation_assist_progress_latency_and_thread_fairness() {
                     )
                 })));
             }
+            // This fixture has no collector thread. Complete its synthetic
+            // epoch explicitly after the assists drain it, before joining the
+            // allocators that must wait for exhausted credit to be released.
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while !cycle.queue.snapshot().is_drained() {
+                assert!(Instant::now() < deadline, "assist graph did not drain");
+                std::thread::yield_now();
+            }
+            completion_bytes.store(allocated.load(Ordering::Relaxed), Ordering::Relaxed);
+            runtime().mark_phase().store(0, Ordering::Release);
             handles
                 .into_iter()
                 .map(|h| h.join().unwrap())

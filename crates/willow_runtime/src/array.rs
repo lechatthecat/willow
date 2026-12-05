@@ -144,11 +144,11 @@ const ARRAY_REGISTRATION: crate::gc::NativeGcRegistration = crate::gc::NativeGcR
 const ARRAY_GC_TYPES: &[crate::gc::NativeGcType] = &[
     // SAFETY: The buffer ABI initializes capacity and aligned reference slots for this ID.
     // Stopped tracing exposes the slots; snapshots atomically load their values over a
-    // bounded index range.
+    // bounded index range. Neither callback waits or returns Retry.
     unsafe {
         crate::gc::NativeGcType::new(ARRAY_REF_TYPE_ID, Some(trace_array_ref), None)
             .with_concurrent_trace(snapshot_array_ref)
-            .with_concurrent_slice(snapshot_array_ref_slice)
+            .with_mutator_independent_slice(snapshot_array_ref_slice)
     },
 ];
 

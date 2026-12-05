@@ -7,6 +7,61 @@ use super::*;
 use crate::gc_telemetry::workers::{Failure, JobMeasurement};
 use std::thread::JoinHandle;
 
+/// Try one bounded collector slice before allocating or dispatching a marker
+/// pool. The closure handshake still establishes termination after this phase.
+pub(super) fn drain_initial_in(owner: &crate::runtime::Runtime, marking: &Arc<ConcurrentCycle>) {
+    drain_initial_with_deadline_in(
+        owner,
+        marking,
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(1)),
+    );
+}
+
+fn drain_initial_with_deadline_in(
+    owner: &crate::runtime::Runtime,
+    marking: &Arc<ConcurrentCycle>,
+    deadline: Option<std::time::Instant>,
+) {
+    // Bounded chunks allow a producer-heavy workload to reach remark;
+    // finishing relies on quiescing producers, never a racy empty sample.
+    let budget = marking.objects.len().saturating_mul(4).max(1024);
+    // Tiny live graphs finish within one bounded collector slice. Avoid
+    // waking/creating a marker pool until there is work left to share.
+    if old_cycle::concurrent_enabled() {
+        marking.drain_checked_until_in(owner, 256, deadline);
+    }
+    if !old_cycle::concurrent_enabled() || !marking.queue.snapshot().is_drained() {
+        // A stack-owned test runtime cannot lend itself to persistent
+        // threads. Its elected collector still drains the same bounded
+        // mark work, without fabricating a static lifetime or panicking.
+        let shareable = coordinator::Lease::for_runtime(owner).is_some();
+        let mut workers = owner
+            .gc
+            .marker_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if shareable && workers.is_none() {
+            *workers = mark_workers::Pool::new_for_runtime(*owner.marker_count, owner).ok();
+        }
+        if let Some(pool) = workers
+            .as_ref()
+            .filter(|pool| shareable && pool.count() != 0 && old_cycle::concurrent_enabled())
+        {
+            pool.run(owner, marking, budget);
+        } else if old_cycle::concurrent_enabled() {
+            // The elected collector is a registered, slotless queue reader.
+            // Missing background workers must not force unrestricted STW work.
+            marking.drain_checked_until_in(
+                owner,
+                256,
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1)),
+            );
+        } else {
+            marking.worker_failed.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub(super) trait MarkerObservation {
     fn drained<'a>(_owner: impl FnOnce() -> &'a Self)
     where
@@ -810,4 +865,48 @@ mod configuration_tests {
         assert!(LazyLock::get(&first.gc).is_none());
         assert!(LazyLock::get(&second.gc).is_none());
     }
+}
+
+#[test]
+fn initial_small_graph_uses_no_marker_jobs_within_its_work_budget() {
+    let _guard = isolated_runtime();
+    // SAFETY: Exclusive runtime, no managed objects or readers survive reset.
+    unsafe { reset_internal_for_test() };
+    for objects in [0usize, 1, 16, 128, 256] {
+        let cycle = Arc::new(ConcurrentCycle::new(
+            (1..=objects).map(|address| {
+                (
+                    address,
+                    raw_heap::TraceMetadata {
+                        type_id: 0,
+                        layout_id: 0,
+                        gc_ref_mask: 0,
+                        payload_size: 0,
+                    },
+                )
+            }),
+            IdSet::default(),
+            IdMap::default(),
+            0,
+        ));
+        cycle.enqueue_satb_batch(&(1..=objects).collect::<Vec<_>>());
+        // Remove only the clock guard for this deterministic work-count test.
+        // Production retains both the 256-item bound and its 1 ms deadline.
+        drain_initial_with_deadline_in(crate::runtime::current(), &cycle, None);
+        assert!(cycle.queue.snapshot().is_drained());
+        assert_eq!(cycle.objects.marked_count(), objects);
+        assert!(runtime().marker_workers.lock().unwrap().is_none());
+        assert_eq!(
+            crate::runtime::current()
+                .telemetry
+                .workers
+                .snapshot()
+                .completed_jobs,
+            0
+        );
+        assert_eq!(cycle.queue.end_epoch(), 0);
+        eprintln!("initial drain objects={objects}: marked={objects}, marker jobs=0");
+    }
+    // SAFETY: Every synthetic queue ended and no managed allocations exist.
+    unsafe { reset_internal_for_test() };
 }

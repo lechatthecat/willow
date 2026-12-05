@@ -1386,12 +1386,10 @@ pub(super) fn assist_concurrent_mark_in(owner: &crate::runtime::Runtime, allocat
                 && owner.gc.assist_cycle_generation.load(Ordering::Acquire) == generation
             {
                 let drained = cycle.queue.snapshot().is_drained();
-                // A drained queue before `closing` means the collector is about
-                // to terminate the mark: its current worker-pool run returns and
-                // `finish` sets `closing`, which bounds this overshoot window.
-                if !cycle.closing.load(Ordering::Acquire) && drained {
-                    break;
-                }
+                // Empty work is not completed reclamation. The collector may
+                // be descheduled before closure; only epoch completion (or the
+                // bounded native-Retry escape below) releases exhausted credit.
+                RuntimeWaitObservation::mark_budget_wait(|| &owner.gc.wait_observation);
                 if !drained
                     && assist_open(&owner.gc, &cycle)
                     && !cycle.recovering.load(Ordering::Acquire)

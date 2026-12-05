@@ -493,6 +493,7 @@ mod tests {
                         runtime.marker_count = std::sync::LazyLock::new(|| 2);
                         let owner = Arc::new(runtime);
                         let weak = Arc::downgrade(&owner);
+                        let mut additional_roots = Vec::new();
                         let root = {
                             let mut state = owner.gc.heap.lock().unwrap();
                             let object =
@@ -501,16 +502,22 @@ mod tests {
                                 // native fields before collection.
                                 unsafe { allocate_old_region_object_locked(&mut state, 0, 0, size, 0, true) }
                                     .unwrap();
-                            for _ in 0..128 {
+                            // More live roots than one collector slice keep
+                            // actual private marker-pool ownership exercised.
+                            for _ in 0..512 {
                                 // SAFETY: The allocation path forwards the validated payload
                                 // extent, type and tracing layout; its caller initializes
                                 // native fields before collection.
-                                unsafe { allocate_old_region_object_locked(&mut state, 0, 0, 8, 0, true) }
+                                let live = unsafe { allocate_old_region_object_locked(&mut state, 0, 0, 8, 0, true) }
                                     .unwrap();
+                                additional_roots.push(live.payload().as_ptr());
                             }
                             object.payload().as_ptr()
                         };
                         root::add_task_frame_root_in(&owner, root);
+                        for &payload in &additional_roots {
+                            root::add_task_frame_root_in(&owner, payload);
+                        }
                         barrier.wait();
                         for round in 1..=2 {
                             let receipt = request_shared(&owner).unwrap();
@@ -527,15 +534,18 @@ mod tests {
                             assert_eq!(state.major_collections, round);
                             assert_eq!(
                                 owner.telemetry.workers.snapshot().completed_jobs,
-                                round as u64 * 2
+                                2
                             );
                             assert_eq!(
                                 state.allocated_bytes,
-                                if round == 1 { size + GC_HEADER_SIZE } else { 0 }
+                                if round == 1 { size + GC_HEADER_SIZE + 512 * (8 + GC_HEADER_SIZE) } else { 0 }
                             );
                             drop(state);
                             barrier.wait();
                             root::remove_runtime_root_in(&owner, root);
+                            for payload in additional_roots.drain(..) {
+                                root::remove_runtime_root_in(&owner, payload);
+                            }
                         }
                         if size == 24 {
                             let deadline =
@@ -565,7 +575,7 @@ mod tests {
                             }
                             let state = owner.gc.heap.lock().unwrap();
                             assert_eq!(state.major_collections, 3);
-                            assert_eq!(owner.telemetry.workers.snapshot().completed_jobs, 6);
+                            assert!((2..=4).contains(&owner.telemetry.workers.snapshot().completed_jobs));
                             assert_eq!(state.allocated_bytes, size + GC_HEADER_SIZE);
                             drop(state);
                             owner.gc.runtime_roots.remove(payload);

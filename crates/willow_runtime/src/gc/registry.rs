@@ -32,6 +32,8 @@ impl MinorRegistrySnapshot {
 
 #[derive(Default)]
 pub(super) struct MinorRegistryCache {
+    // Unknown/native callbacks may need the allocating mutator to resume.
+    mutator_dependent: IdSet<u32>,
     generation: u64,
     snapshot: Option<std::sync::Arc<MinorRegistrySnapshot>>,
 }
@@ -140,6 +142,7 @@ fn clear_hook_registries_in(gc: &GcRuntime) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
+    cache.mutator_dependent.clear();
     cache.changed();
     gc.minor_registry_generation.fetch_add(1, Ordering::Release);
 }
@@ -254,7 +257,7 @@ pub unsafe fn willow_register_type_capability(
     };
     // SAFETY: The registration contract couples these callbacks and execution modes to every
     // instance of the selected type.
-    unsafe { register_hooks_in(runtime(), type_id, stopped, trace, slice) };
+    unsafe { register_hooks_in(runtime(), type_id, stopped, trace, slice, false) };
 }
 
 /// # Safety
@@ -271,6 +274,7 @@ unsafe fn register_hooks_in(
     stopped: TraceFn,
     trace: Option<ConcurrentTraceFn>,
     slice: Option<ConcurrentTraceSliceFn>,
+    mutator_independent: bool,
 ) {
     // Common lock order also makes epoch capture and diagnostics coherent.
     let mut cache = gc
@@ -289,6 +293,11 @@ unsafe fn register_hooks_in(
         .concurrent_slice_registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if mutator_independent {
+        cache.mutator_dependent.remove(&type_id);
+    } else {
+        cache.mutator_dependent.insert(type_id);
+    }
     legacy.insert(type_id, stopped);
     widen_trace_type_range(gc, type_id);
     traces.remove(&type_id);
@@ -391,6 +400,28 @@ pub(super) fn trace_registry_snapshot_in(
     )
 }
 
+/// Guard registry eligibility through snapshot capture. Registration only occurs
+/// before publishing instances, so callbacks installed after capture cannot be
+/// needed by its old graph. Finalizers are conservatively excluded as well.
+pub(super) fn mutator_collection_guard_in(
+    gc: &GcRuntime,
+) -> Option<std::sync::MutexGuard<'_, MinorRegistryCache>> {
+    let cache = gc
+        .minor_registry_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !cache.mutator_dependent.is_empty()
+        || !gc
+            .drop_registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    {
+        return None;
+    }
+    Some(cache)
+}
+
 /// Load a GC reference shared with the concurrent marker.
 /// # Safety
 /// The aligned slot must stay allocated; all concurrent writes must be atomic.
@@ -458,6 +489,7 @@ unsafe fn unregister_type_in(gc: &GcRuntime, type_id: u32) {
         .concurrent_slice_registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.mutator_dependent.remove(&type_id);
     legacy.remove(&type_id);
     traces.remove(&type_id);
     slices.remove(&type_id);
@@ -483,6 +515,7 @@ pub struct NativeGcType {
     drop_fn: Option<DropFn>,
     concurrent_trace: Option<ConcurrentTraceFn>,
     concurrent_slice: Option<ConcurrentTraceSliceFn>,
+    mutator_independent: bool,
 }
 
 impl NativeGcType {
@@ -513,6 +546,7 @@ impl NativeGcType {
             drop_fn,
             concurrent_trace: None,
             concurrent_slice: None,
+            mutator_independent: false,
         }
     }
     /// # Safety
@@ -537,6 +571,21 @@ impl NativeGcType {
             "sliced tracing requires a stopped hook"
         );
         self.concurrent_slice = Some(trace);
+        self.mutator_independent = false;
+        self
+    }
+
+    /// # Safety
+    /// In addition to the sliced tracing contract, both the stopped and sliced
+    /// hooks must finish without waiting for any mutator; the slice never returns
+    /// Retry. Kept internal so only audited runtime representations opt in.
+    pub(crate) const unsafe fn with_mutator_independent_slice(
+        mut self,
+        trace: ConcurrentTraceSliceFn,
+    ) -> Self {
+        // SAFETY: The caller supplies the stronger contract documented above.
+        self = unsafe { self.with_concurrent_slice(trace) };
+        self.mutator_independent = true;
         self
     }
 }
@@ -633,6 +682,7 @@ impl NativeGcRegistration {
                         trace,
                         native.concurrent_trace,
                         native.concurrent_slice,
+                        native.mutator_independent,
                     )
                 };
             }

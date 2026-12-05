@@ -29,7 +29,15 @@ pub(super) fn begin() -> Option<(u64, Arc<ConcurrentCycle>)> {
     begin_in(crate::runtime::current())
 }
 
+#[cfg(test)]
 pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<ConcurrentCycle>)> {
+    begin_with_policy_in(owner, false).ok()
+}
+
+pub(super) fn begin_with_policy_in(
+    owner: &crate::runtime::Runtime,
+    on_mutator: bool,
+) -> Result<(u64, Arc<ConcurrentCycle>), CollectionAttempt> {
     // Collector serialization excludes every previous epoch reader and minor
     // collection. With phase inactive, mutators publish starts but never color;
     // new extents are born zeroed. Reset pinned epoch metadata before requesting
@@ -54,7 +62,7 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
         crate::gc_telemetry::stops::StopReason::InitialMark,
         |coord, stop_work| {
             if root::foreign_root_stack_owner_active_locked_in(&owner.gc, coord) {
-                return None;
+                return Err(CollectionAttempt::ForeignOwner);
             }
             RuntimeHandshakePolicy::participants(
                 || &owner.gc.handshake_policy,
@@ -66,6 +74,19 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
                     .heap
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Recheck after parking: a peer may have registered native hooks
+                // since the optimistic eligibility check. Capture under the same
+                // registry lock so such hooks never enter an inline epoch.
+                let registry_guard = if on_mutator {
+                    Some(
+                        registry::mutator_collection_guard_in(&owner.gc)
+                            .ok_or(CollectionAttempt::NeedsCoordinator)?,
+                    )
+                } else {
+                    None
+                };
+                let (legacy, traces, slices) = registry::trace_registry_snapshot_in(&owner.gc);
+                drop(registry_guard);
                 assert!(
                     state.satb.is_empty(),
                     "root handshake found undrained SATB work"
@@ -78,7 +99,6 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
                 // Generated allocations publish start bits after header initialization.
                 // A publication racing initialization is retried after the handshake.
                 let objects = epoch_index::EpochIndex::regions(prepared);
-                let (legacy, traces, slices) = registry::trace_registry_snapshot_in(&owner.gc);
                 let mut cycle =
                     ConcurrentCycle::with_epoch_index(objects, legacy, traces, 0, identity, owner);
                 cycle.late_published = std::sync::atomic::AtomicBool::new(false);
@@ -166,10 +186,10 @@ pub(super) fn begin_in(owner: &crate::runtime::Runtime) -> Option<(u64, Arc<Conc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .transition(old_cycle::Phase::ConcurrentMark);
-            Some((before, cycle, late_chunks))
+            Ok((before, cycle, late_chunks))
         },
     );
-    if let Some((_, cycle, late_chunks)) = &result {
+    if let Ok((_, cycle, late_chunks)) = &result {
         sweep::release_quarantine_in(&owner.gc, cycle.assist_epoch);
         // Late extents may be arbitrarily numerous after collector descheduling.
         // Publish them after resume, before starting workers; captured roots and
