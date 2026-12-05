@@ -120,10 +120,10 @@ fn gc_registry_snapshots_are_independent_at_increasing_type_counts() {
         for id in 1..=count {
             // SAFETY: The fixture controls every instance of this ID and installs the
             // matching stopped tracer and synchronized snapshot capability, if present.
-            unsafe { register_hooks_in(&first, id, trace_a, None, None) };
+            unsafe { register_hooks_in(&first, id, trace_a, None, None, false) };
             // SAFETY: The fixture controls every instance of this ID and installs the
             // matching stopped tracer and synchronized snapshot capability, if present.
-            unsafe { register_hooks_in(&second, id, trace_b, None, None) };
+            unsafe { register_hooks_in(&second, id, trace_b, None, None, false) };
         }
         let snapshot = minor_registry_snapshot_in(&first);
         let other = minor_registry_snapshot_in(&second);

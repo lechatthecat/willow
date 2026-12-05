@@ -473,7 +473,6 @@ struct GcState {
     nursery_threshold_bytes: usize,
     /// Most threads seen allocating young objects at once since the last minor.
     young_allocators: usize,
-    scheduler_runway_initialized: bool,
     /// Saturating young-mutator byte clock. Reclamation and copying never alter it.
     young_allocation_clock: u64,
     /// Clock at the first pending request or root deferral; captured once per epoch.
@@ -1152,7 +1151,6 @@ impl Default for GcState {
             young_allocated_bytes: 0,
             nursery_threshold_bytes: nursery_policy.initial(memory_limit_bytes),
             young_allocators: 0,
-            scheduler_runway_initialized: false,
             young_allocation_clock: 0,
             minor_deferral_budget_bytes: 0,
             pin_records: HashMap::new(),
@@ -1825,9 +1823,32 @@ fn automatic_collect(stress: bool) {
 }
 
 fn automatic_collect_in(owner: &crate::runtime::Runtime, stress: bool) {
+    // A lone allocator with only mutator-independent tracing gains nothing by
+    // queuing collection and allocating another generation of floating garbage.
+    // Native Retry hooks and finalizers retain the asynchronous contract. This
+    // runs only at the existing major-collection trigger, never per allocation.
+    if !stress
+        && automatic_inline_eligible(owner)
+        && try_collect_internal_policy_in(owner, true) == CollectionAttempt::Completed
+    {
+        return;
+    }
+    // Preserve requests when an optimistic inline attempt loses election or a
+    // peer registers a dependent hook before the initial handshake.
     if stress || !coordinator::request_in(owner) {
         let _ = try_collect_internal_in(owner);
     }
+}
+
+fn automatic_inline_eligible(owner: &crate::runtime::Runtime) -> bool {
+    let coord = owner
+        .gc
+        .coord
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    coord.mutators.len().saturating_sub(coord.parked.len()) <= 1
+        && registry::mutator_collection_guard_in(&owner.gc).is_some()
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -1852,6 +1873,7 @@ enum CollectionAttempt {
     Completed,
     ElectionLost,
     ForeignOwner,
+    NeedsCoordinator,
 }
 
 /// Only Completed proves collection; both contention and unsafe foreign roots
@@ -1861,6 +1883,13 @@ fn try_collect_internal() -> CollectionAttempt {
 }
 
 fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt {
+    try_collect_internal_policy_in(owner, false)
+}
+
+fn try_collect_internal_policy_in(
+    owner: &crate::runtime::Runtime,
+    on_mutator: bool,
+) -> CollectionAttempt {
     // Collector election: only one thread collects at a time.
     // A thread that cannot become the collector must NOT block on runtime().collect_lock —
     // if a stop-the-world collection is in progress, the holder is waiting for
@@ -1909,9 +1938,13 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
     let pause_before = coordination_ns();
     let external_before = owner.gc.native_accounting.bytes.load(Ordering::Relaxed) as u64;
     RuntimeWaitObservation::before_initial(|| &owner.gc.wait_observation);
-    let Some((heap_before, marking)) = root_handshake::begin_in(owner) else {
-        progress::record_skip(&owner.gc, GcSkipReason::ForeignOwnerAtHandshake);
-        return CollectionAttempt::ForeignOwner;
+    let (heap_before, marking) = match root_handshake::begin_with_policy_in(owner, on_mutator) {
+        Ok(started) => started,
+        Err(CollectionAttempt::ForeignOwner) => {
+            progress::record_skip(&owner.gc, GcSkipReason::ForeignOwnerAtHandshake);
+            return CollectionAttempt::ForeignOwner;
+        }
+        Err(other) => return other,
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(debug_assertions)]
@@ -1924,39 +1957,7 @@ fn try_collect_internal_in(owner: &crate::runtime::Runtime) -> CollectionAttempt
             crate::gc_telemetry::failure_record::emit_in(owner, "invariant", &message);
             panic!("willow gc: invalid GC pointer in root snapshot: {message}");
         }
-        // Bounded chunks allow a producer-heavy workload to reach remark;
-        // finishing relies on quiescing producers, never a racy empty sample.
-        let budget = marking.objects.len().saturating_mul(4).max(1024);
-        {
-            // A stack-owned test runtime cannot lend itself to persistent
-            // threads. Its elected collector still drains the same bounded
-            // mark work, without fabricating a static lifetime or panicking.
-            let shareable = coordinator::Lease::for_runtime(owner).is_some();
-            let mut workers = owner
-                .gc
-                .marker_workers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if shareable && workers.is_none() {
-                *workers = mark_workers::Pool::new_for_runtime(*owner.marker_count, owner).ok();
-            }
-            if let Some(pool) = workers
-                .as_ref()
-                .filter(|pool| shareable && pool.count() != 0 && old_cycle::concurrent_enabled())
-            {
-                pool.run(owner, &marking, budget);
-            } else if old_cycle::concurrent_enabled() {
-                // The elected collector is a registered, slotless queue reader.
-                // Missing background workers must not force unrestricted STW work.
-                marking.drain_checked_until_in(
-                    owner,
-                    256,
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(1)),
-                );
-            } else {
-                marking.worker_failed.store(true, Ordering::Release);
-            }
-        }
+        mark_workers::drain_initial_in(owner, &marking);
         minor::service_pending_in(owner);
         let closed = mark_closure::finish_in(owner, &marking, started);
         let concurrent_closed = closed.is_some();
@@ -2200,17 +2201,6 @@ fn validate_payload_pointer_locked(
     ))
 }
 
-/// Give a cold collector bounded runway when scheduler execution begins.
-pub(crate) fn scheduler_start(workers: usize) {
-    nursery::scheduler_start(
-        &mut runtime()
-            .heap
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-        workers,
-    );
-}
-
 /// Lock a runtime mutex for `reset_internal`, recovering and clearing poison.
 /// Reset overwrites the guarded state, so a panic that poisoned it (a failed
 /// unit test asserting under the heap lock) must not turn every later reset
@@ -2393,7 +2383,6 @@ unsafe fn reset_internal() {
     state.old_region_reuses = 0;
     state.old_regions_released = 0;
     state.major_collections = 0;
-    state.scheduler_runway_initialized = false;
     runtime().runtime_roots.clear();
     runtime().runtime_root_slots.clear();
     runtime().pin_lease_slots.clear();
@@ -2766,3 +2755,6 @@ fn acceptance_rejects_unknown_fault_without_panicking() {
 
 #[cfg(test)]
 mod sweep_allocation_tests;
+
+#[cfg(test)]
+mod automatic_tests;

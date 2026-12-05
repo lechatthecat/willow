@@ -11,36 +11,6 @@ pub(super) fn initial_budget() -> usize {
     FLOOR
 }
 
-/// Called once when an actual scheduler drive starts, not merely because a
-/// synchronous program configured worker capacity. Do not overwrite learned
-/// survival/pacing feedback when sync work already warmed the collector.
-pub(super) fn scheduler_start(state: &mut super::GcState, workers: usize) {
-    if state.scheduler_runway_initialized {
-        return;
-    }
-    state.scheduler_runway_initialized = true;
-    if state.major_collections != 0
-        || state.minor_collections != 0
-        || state.concurrent_cycle.is_some()
-        || state.sweeping.is_some()
-    {
-        return;
-    }
-    let budget = major_startup_budget_for(workers);
-    // Worker capacity is not allocation pressure: an async main may be the
-    // only allocator. Keep the compact nursery (including its configured
-    // override/limit) until measured survival justifies growing it. Widen only
-    // the major-cycle runway; otherwise the first minor retains up to 32 MiB
-    // of dead young objects solely because a scheduler was entered.
-    super::pacer::scheduler_start(state, budget as u64);
-}
-
-/// Bounded cold major-cycle runway for scheduler capacity, without reserving
-/// storage. Minor survival feedback independently controls the nursery.
-fn major_startup_budget_for(workers: usize) -> usize {
-    workers.clamp(1, 8) * (4 * 1024 * 1024)
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct Policy {
     fixed: Option<usize>,
@@ -335,116 +305,50 @@ mod tests {
     }
 }
 
-#[cfg(test)]
 #[test]
-fn startup_runway_is_worker_bounded_and_respects_limits() {
-    for workers in [0, 1, 2, 4, 8, 64, usize::MAX] {
-        let bytes = major_startup_budget_for(workers);
-        assert_eq!(bytes, workers.clamp(1, 8) * 4 * 1024 * 1024);
-        assert!(bytes <= CAP);
-    }
-    let policy = Policy::default();
-    assert_eq!(policy.initial(Some(1024)), 1024);
-    let fixed = Policy { fixed: Some(8192) };
-    assert_eq!(fixed.initial(None), 8192);
-    assert_eq!(fixed.initial(Some(1024)), 1024);
-    assert_eq!(policy.next(8 * FLOOR, 1024, 0, 1, None), 4 * FLOOR);
-    assert_eq!(policy.next(FLOOR, 1024, 0, 1, None), FLOOR);
-}
-
-#[cfg(test)]
-#[test]
-fn scheduler_runway_only_initializes_a_cold_heap_once() {
+fn scheduler_drive_preserves_cold_and_learned_collection_budgets() {
     use crate::gc::*;
     let _guard = isolated_runtime();
-    // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
-    // or subsequent access relies on the discarded heap.
-    unsafe { reset_internal() };
-    {
-        let mut state = runtime().heap.lock().unwrap();
-        assert_eq!(state.nursery_threshold_bytes, FLOOR);
-        self::scheduler_start(&mut state, 8);
-        assert_eq!(state.nursery_threshold_bytes, FLOOR);
-        assert_eq!(state.threshold_bytes, major_startup_budget_for(8));
-        state.nursery_threshold_bytes = FLOOR;
-        self::scheduler_start(&mut state, 8);
-        assert_eq!(state.nursery_threshold_bytes, FLOOR);
-    }
-    for major in [false, true] {
-        // SAFETY: The test controls its isolated runtime at this reset boundary; no other
-        // mutator or subsequent access relies on the discarded heap.
+    for (warmed, fixed, limit) in [
+        (false, None, None),
+        (true, None, None),
+        (false, Some(8192), None),
+        (true, Some(8192), Some(4096)),
+        (false, None, Some(4096)),
+    ] {
+        // SAFETY: This test exclusively owns the isolated runtime and retains no objects.
         unsafe { reset_internal() };
-        let mut state = runtime().heap.lock().unwrap();
-        if major {
-            state.major_collections = 1;
-        } else {
-            state.minor_collections = 1;
-        }
-        self::scheduler_start(&mut state, 8);
-        assert_eq!(state.nursery_threshold_bytes, FLOOR);
-        assert_eq!(state.threshold_bytes, 1024 * 1024);
-    }
-    // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
-    // or subsequent access relies on the discarded heap.
-    unsafe { reset_internal() };
-    let (_, cycle) = root_handshake::begin().unwrap();
-    {
-        let mut state = runtime().heap.lock().unwrap();
-        self::scheduler_start(&mut state, 8);
-        assert_eq!(state.nursery_threshold_bytes, FLOOR);
-        assert_eq!(state.threshold_bytes, 1024 * 1024);
-        marking::set_concurrent_cycle(&mut state, None);
-    }
-    crate::runtime::current()
-        .mark_phase()
-        .store(0, Ordering::Release);
-    cycle.queue.end_epoch();
-    // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
-    // or subsequent access relies on the discarded heap.
-    unsafe { reset_internal() };
-    {
-        let mut state = runtime().heap.lock().unwrap();
-        state.nursery_policy = Policy { fixed: Some(8192) };
-        state.memory_limit_bytes = Some(4096);
-        state.nursery_threshold_bytes = state.nursery_policy.initial(state.memory_limit_bytes);
-        self::scheduler_start(&mut state, 8);
-        assert_eq!(state.nursery_threshold_bytes, 4096);
-    }
-    // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
-    // or subsequent access relies on the discarded heap.
-    unsafe { reset_internal() };
-}
-
-#[cfg(test)]
-#[test]
-fn scheduler_capacity_preserves_compact_nursery_and_overrides() {
-    use crate::gc::*;
-    let _guard = isolated_runtime();
-    for workers in [0, 1, 2, 8, 64, usize::MAX] {
-        for fixed in [None, Some(8192), Some(4 * 1024 * 1024)] {
-            for limit in [None, Some(4096)] {
-                // SAFETY: The test controls its isolated runtime at this reset boundary; no
-                // other mutator or subsequent access relies on the discarded heap.
-                unsafe { reset_internal() };
-                let mut state = runtime().heap.lock().unwrap();
-                state.nursery_policy = Policy { fixed };
-                state.memory_limit_bytes = limit;
-                let initial = state.nursery_policy.initial(limit);
-                state.nursery_threshold_bytes = initial;
-                self::scheduler_start(&mut state, workers);
-                assert_eq!(state.nursery_threshold_bytes, initial);
-                // Startup must not disable the measured-survival feedback.
-                assert_eq!(
-                    state.nursery_policy.next(initial, 1024, 0, 1, limit),
-                    state
-                        .nursery_policy
-                        .bound(fixed.unwrap_or((initial / 2).max(FLOOR)), limit)
-                );
+        let expected = {
+            let mut state = runtime().heap.lock().unwrap();
+            state.nursery_policy = Policy { fixed };
+            state.memory_limit_bytes = limit;
+            state.nursery_threshold_bytes = state.nursery_policy.initial(limit);
+            if warmed {
+                state.minor_collections = 1;
+                state.threshold_bytes = 2 * 1024 * 1024;
+                state.pacer_trigger = 1536 * 1024;
             }
+            (
+                state.threshold_bytes,
+                state.pacer_trigger,
+                state.nursery_threshold_bytes,
+            )
+        };
+        for _ in 0..2 {
+            crate::scheduler::willow_sched_run();
+            let state = runtime().heap.lock().unwrap();
+            assert_eq!(
+                (
+                    state.threshold_bytes,
+                    state.pacer_trigger,
+                    state.nursery_threshold_bytes
+                ),
+                expected,
+                "worker capacity must not replace measured allocation pressure"
+            );
         }
     }
-    // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
-    // or subsequent access relies on the discarded heap.
+    // SAFETY: No managed objects survive this exclusively owned test runtime.
     unsafe { reset_internal() };
 }
 

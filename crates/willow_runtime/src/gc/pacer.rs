@@ -66,10 +66,6 @@ pub(super) fn reset_threshold(state: &mut super::GcState) {
     publish(state, MIN_GOAL, MIN_GOAL, "reset");
 }
 
-pub(super) fn scheduler_start(state: &mut super::GcState, budget: u64) {
-    publish(state, budget, budget, "scheduler_start");
-}
-
 #[cfg(test)]
 pub(super) fn sample_threshold(state: &mut super::GcState) {
     sample_threshold_in(crate::runtime::current(), state);

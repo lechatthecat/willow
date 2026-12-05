@@ -38,6 +38,11 @@ pub(super) trait WaitObservation {
         Self: 'a,
     {
     }
+    fn mark_budget_wait<'a>(_owner: impl FnOnce() -> &'a Self)
+    where
+        Self: 'a,
+    {
+    }
     fn before_initial<'a>(_owner: impl FnOnce() -> &'a Self)
     where
         Self: 'a,
@@ -69,6 +74,7 @@ mod tests {
         pub(crate) sleeps: AtomicUsize,
         pub(crate) checks: AtomicUsize,
         pub(crate) initial_waits: AtomicUsize,
+        pub(crate) mark_budget_waits: AtomicUsize,
         pub(crate) sweep_waiting: AtomicBool,
         pub(crate) election_waiting: AtomicBool,
         hooks: Mutex<HashMap<ThreadId, fn()>>,
@@ -139,6 +145,9 @@ mod tests {
                 owner.election_waiting.store(true, Ordering::Release);
             }
             owner.sleeps.fetch_add(1, Ordering::Release);
+        }
+        fn mark_budget_wait<'a>(owner: impl FnOnce() -> &'a Self) {
+            owner().mark_budget_waits.fetch_add(1, Ordering::Release);
         }
         fn before_initial<'a>(owner: impl FnOnce() -> &'a Self) {
             let hook = owner().hooks.lock().unwrap().get(&current().id()).copied();
@@ -223,5 +232,6 @@ mod tests {
         <()>::sleeping(|| panic!("disabled heap inspection"));
         <()>::initial_wait(|| panic!("disabled lookup"));
         <()>::before_initial(|| panic!("disabled lookup"));
+        <()>::mark_budget_wait(|| panic!("disabled lookup"));
     }
 }

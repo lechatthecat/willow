@@ -193,7 +193,12 @@ pub(super) fn due(epoch: u64) -> bool {
 }
 
 pub(super) fn reset() {
-    DEBT.set(Debt::default());
+    // The test-only work counter is cumulative across completed epochs; only
+    // reset_credited starts a measurement. Production Value has no storage.
+    DEBT.set(Debt {
+        credited: DEBT.get().credited,
+        ..Debt::default()
+    });
 }
 
 #[cfg(test)]

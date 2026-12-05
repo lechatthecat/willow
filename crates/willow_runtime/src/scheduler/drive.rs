@@ -233,7 +233,8 @@ pub(super) fn sched_run_with_mutator(
     target: Option<RuntimeTaskId>,
     deadline: Option<Instant>,
 ) -> i64 {
-    crate::gc::scheduler_start(runtime_worker_config().active_workers());
+    // Worker capacity is not allocation pressure. Keep the collector
+    // budgets learned from live bytes and measured allocation, even on entry.
     crate::stack_overflow::protect_current_thread();
     if crate::panic_context::panic_unwind_cleanup_active() {
         crate::panic_context::fatal_invariant(
