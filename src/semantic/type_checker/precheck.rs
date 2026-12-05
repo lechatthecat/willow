@@ -10,6 +10,80 @@ use std::{
 
 use crate::compiler_db::syntax::{Input, header_input, input};
 
+/// Per-check replay identity and syntax. A new program epoch replaces syntax
+/// and occurrence counters; cached records themselves remain owned by Cache.
+#[derive(Default)]
+pub(super) struct Session {
+    bodies: HashMap<BodyId, Input>,
+    context: Value,
+    occurrences: HashMap<String, usize>,
+}
+
+impl Session {
+    pub(super) fn fork_context(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn body(&self, id: BodyId) -> Option<&Input> {
+        self.bodies.get(&id)
+    }
+
+    fn operation_key(&mut self, module: Option<&str>, key: &str) -> String {
+        let key = format!("{}:{key}", module.unwrap_or(""));
+        let occurrence = self.occurrences.entry(key.clone()).or_default();
+        let key = format!("{key}:occurrence:{occurrence}");
+        *occurrence += 1;
+        key
+    }
+
+    fn context(
+        &self,
+        class: &Option<String>,
+        parameters: &body::DeclaredTypeParams,
+        abstract_check: bool,
+    ) -> Value {
+        json!([self.context, class, parameters, abstract_check])
+    }
+
+    fn prepare(&mut self, context: Value, program: &Program, bodies: bool) {
+        self.context = context;
+        // Discard capacity as well as entries: a small later epoch must not
+        // retain or repeatedly clear tables sized for an earlier large program.
+        self.occurrences = HashMap::new();
+        self.bodies = HashMap::new();
+        if !bodies {
+            return;
+        }
+        for item in &program.items {
+            match item {
+                Item::Function(f) => {
+                    self.bodies.insert(f.body.id, input(f));
+                }
+                Item::Class(c) => {
+                    for m in &c.methods {
+                        self.bodies.insert(m.body.id, input(&(&c.name, m)));
+                    }
+                    for ctor in &c.constructors {
+                        self.bodies.insert(ctor.body.id, input(&(&c.name, ctor)));
+                    }
+                }
+                Item::Interface(i) => {
+                    for method in &i.methods {
+                        if let Some(body) = &method.default_body {
+                            self.bodies
+                                .insert(body.id, input(&(&i.name, &i.type_params, method)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Registration excludes executable bodies without cloning their syntax.
 fn interface_header_syntax(decl: &InterfaceDecl) -> Input {
     header_input(decl, false)
@@ -613,20 +687,17 @@ impl TypeChecker {
             return check(self);
         };
         let replay_start = std::time::Instant::now();
-        let key = format!("{}:{key}", self.module_path.as_deref().unwrap_or(""));
-        // Distinct declarations can share a name even in an invalid program.
-        // Keep their ordered operations separate so stable diagnostics replay.
-        let occurrence = self.precheck_occurrences.entry(key.clone()).or_default();
-        let key = format!("{key}:occurrence:{occurrence}");
-        *occurrence += 1;
+        // Distinct invalid declarations keep their ordered replay identities.
+        let key = self
+            .precheck_state
+            .operation_key(self.resolution.module_path.as_deref(), &key);
         let input_spans = syntax.spans;
         let syntax = syntax.semantic;
-        let context = json!([
-            self.precheck_context,
-            self.local.current_class,
-            self.local.declared_type_params,
-            self.generics.abstract_check
-        ]);
+        let context = self.precheck_state.context(
+            &self.local.current_class,
+            &self.local.declared_type_params,
+            self.generics.abstract_check,
+        );
         let prior = cache.records.borrow().get(&key).cloned();
         if let Some(prior) = prior
             && prior.syntax == syntax
@@ -975,7 +1046,7 @@ impl TypeChecker {
         if self.prechecks.is_none() && self.declaration_cache.is_none() {
             return;
         }
-        self.precheck_context = crate::compiler_db::syntax::semantic(&json!([
+        let context = crate::compiler_db::syntax::semantic(&json!([
             self.module_path,
             self.class_module_path,
             self.enforce_send_sync,
@@ -983,34 +1054,8 @@ impl TypeChecker {
             self.signature_metadata,
             self.entry_program,
         ]));
-        if self.prechecks.is_none() {
-            return;
-        }
-        for item in &program.items {
-            match item {
-                Item::Function(f) => {
-                    self.precheck_bodies.insert(f.body.id, input(f));
-                }
-                Item::Class(c) => {
-                    for m in &c.methods {
-                        self.precheck_bodies.insert(m.body.id, input(&(&c.name, m)));
-                    }
-                    for ctor in &c.constructors {
-                        self.precheck_bodies
-                            .insert(ctor.body.id, input(&(&c.name, ctor)));
-                    }
-                }
-                Item::Interface(i) => {
-                    for method in &i.methods {
-                        if let Some(body) = &method.default_body {
-                            self.precheck_bodies
-                                .insert(body.id, input(&(&i.name, &i.type_params, method)));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.precheck_state
+            .prepare(context, program, self.prechecks.is_some());
     }
 }
 
@@ -1498,5 +1543,86 @@ mod tests {
         class.methods[0].return_type = Type::Bool;
         let (_, result) = run(&item, Some(&cache), &[ctor, method]);
         assert_eq!(result, (true, 1, 0));
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    fn parse(source: &str) -> Program {
+        let (program, errors) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())
+                .parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        program
+    }
+
+    #[test]
+    fn repeated_precheck_epoch_reuses_ordered_operations() {
+        let program = parse("fn first() {} fn second() {}");
+        let Item::Function(f) = &program.items[0] else {
+            panic!()
+        };
+        let mut checker = TypeChecker::new();
+        checker.prechecks = Some(Rc::new(Cache::default()));
+        let work = Cell::new(0);
+        for _ in 0..3 {
+            checker.prepare_precheck(&program);
+            for value in [3, 5] {
+                let result = checker.precheck_operation(
+                    "same-name".into(),
+                    f.body.id,
+                    input(&value),
+                    |_| {
+                        work.set(work.get() + 1);
+                        value
+                    },
+                );
+                assert_eq!(result, value);
+            }
+        }
+        assert_eq!(
+            work.get(),
+            2,
+            "each duplicate operation should replay in later epochs"
+        );
+    }
+
+    #[test]
+    fn precheck_epoch_replaces_syntax_and_forks_only_context() {
+        for count in [1, 8, 32] {
+            let source: String = (0..count).map(|n| format!("fn f{n}() {{}} ")).collect();
+            let program = parse(&source);
+            let mut session = Session::default();
+            session.prepare(json!(["module", true]), &program, true);
+            assert_eq!(session.bodies.len(), count);
+            for n in 0..count {
+                assert_eq!(
+                    session.operation_key(Some("module"), &format!("f{n}")),
+                    format!("module:f{n}:occurrence:0")
+                );
+            }
+            let fork = session.fork_context();
+            assert_eq!(fork.context, session.context);
+            assert!(fork.bodies.is_empty());
+            assert!(fork.occurrences.is_empty());
+            let replacement = parse("fn replacement() {}");
+            session.prepare(json!(["other", false]), &replacement, true);
+            assert_eq!(session.bodies.len(), 1);
+            assert!(session.bodies.capacity() <= 8, "retained old body capacity");
+            assert_eq!(session.occurrences.capacity(), 0);
+            for item in &program.items {
+                let Item::Function(f) = item else { panic!() };
+                assert!(session.body(f.body.id).is_none());
+            }
+            assert_eq!(
+                session.operation_key(Some("module"), "f0"),
+                "module:f0:occurrence:0"
+            );
+            session.prepare(Value::Null, &replacement, false);
+            assert!(session.bodies.is_empty());
+            println!("precheck_epoch bodies={count} replaced=1 fork_body_copies=0");
+        }
     }
 }

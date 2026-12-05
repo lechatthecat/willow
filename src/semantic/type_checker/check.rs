@@ -320,7 +320,7 @@ impl TypeChecker {
             }
         }
 
-        self.signature_values.borrow_mut().clear();
+        self.signatures.invalidate();
         // Pass 2: register all top-level function signatures
         for item in &program.items {
             if let Item::Function(f) = item {

@@ -1690,7 +1690,7 @@ impl TypeChecker {
             Rc::clone(&self.generics.registry.borrow().classes);
         checker.generics.abstract_check = true;
         checker.prechecks = self.prechecks.clone();
-        checker.precheck_context = self.precheck_context.clone();
+        checker.precheck_state = self.precheck_state.fork_context();
         checker
     }
 

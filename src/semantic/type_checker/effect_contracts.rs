@@ -1138,84 +1138,20 @@ impl TypeChecker {
         declarations
     }
 
-    fn record_panic_evidence(&mut self, facts: &EffectFacts<EffectWitness>) -> HashSet<FunctionId> {
-        // Runtime guards remain in generated code. A whole-function proof is
-        // conditional on this entry's requires; callers without their own proof
-        // must still account for those guards. Keep the exported lattice raw.
-        let proven: HashMap<_, _> = self
-            .verification
-            .reports
-            .iter()
-            .filter(|r| r.status == crate::semantic::verification::Status::Proven)
-            .map(|r| (FunctionId::free(&r.function), r))
-            .collect();
-        let panic = RuntimeEffects::MAY_PANIC.union(RuntimeEffects::MAY_CHECKED_PANIC);
-        self.panic_evidence = facts
-            .iter()
-            .map(|(&id, summary)| {
-                let report = proven.get(&id);
-                let effect_only = !summary.intersects(panic);
-                (
-                    id,
-                    PanicEvidence {
-                        status: if effect_only || report.is_some() {
-                            PanicStatus::Proven
-                        } else {
-                            PanicStatus::Unproven
-                        },
-                        basis: if effect_only {
-                            PanicBasis::EffectAnalysis
-                        } else if report.is_some() {
-                            PanicBasis::SolverProof
-                        } else {
-                            PanicBasis::Unproven
-                        },
-                        runtime_checks: RuntimeChecks::Retained,
-                        contract_digest: report.map(|r| r.contract_digest.clone()),
-                        dependency_digests: report.map(|r| r.dependency_digests.clone()),
-                    },
-                )
-            })
-            .collect();
-        proven.into_keys().collect()
-    }
-
     fn report_static_verification(&mut self, program: &Program) {
-        let options = self.verification_options.clone().unwrap_or_default();
-        let writes = self.field_writes.clone().expect("field write analysis");
-        let (diagnostics, verification) = if let Some((queries, unit)) = &self.effect_queries {
-            let mut world = queries.proofs.borrow_mut();
-            let targets = self
-                .analysis_calls
-                .iter()
-                .filter_map(|(&expr, target)| {
-                    let target = (*target)?;
-                    let (owner, target) = queries
-                        .external_target(*unit, &target, &self.effect_index.imports)
-                        .unwrap_or((*unit, target));
-                    (target.owner().is_none()).then(|| (expr, world.name(owner, &target.name())))
-                })
-                .collect();
-            world.check(
-                *unit,
-                program,
-                &self.errors,
-                &self.builtin_calls,
-                &targets,
-                &writes,
-                &options,
-            )
-        } else {
-            crate::semantic::verification::check(
-                program,
-                &self.errors,
-                &self.builtin_calls,
-                &writes,
-                &options,
-                &mut self.verification_cache,
-            )
-        };
-        self.verification = verification;
+        let diagnostics = self.proofs.check(super::verification::Inputs {
+            program,
+            diagnostics: &self.errors,
+            builtin_calls: &self.builtin_calls,
+            writes: self
+                .resolution
+                .field_writes
+                .as_deref()
+                .expect("field write analysis"),
+            analysis_calls: &self.analysis_calls,
+            effects: &self.effect_queries,
+            index: &self.resolution.effect_index,
+        });
         for diagnostic in diagnostics {
             self.push(diagnostic);
         }
@@ -1248,7 +1184,7 @@ impl TypeChecker {
             facts,
             declarations.iter().map(|(id, _)| *id),
         );
-        let proven = self.record_panic_evidence(&contract_facts);
+        let proven = self.proofs.record_panic_evidence(&contract_facts);
         let contract_facts = std::sync::Arc::new(contract_facts);
         let facts = &contract_facts;
         let graph = &graph;
@@ -1378,7 +1314,7 @@ impl TypeChecker {
                     "conservative-bound"
                 }
             };
-            if let Some(evidence) = self.panic_evidence.get(&id) {
+            if let Some(evidence) = self.proofs.panic_evidence().get(&id) {
                 diagnostic = diagnostic.with_note(format!(
                     "no_panic evidence: {} ({})",
                     evidence.status.as_str(),

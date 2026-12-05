@@ -211,7 +211,7 @@ fn source_diagnostics_prior_errors_and_solver_unknown() {
         "@effects(no_alloc) @pure @verified fn f()->i64 {let xs=[1];return xs[0];}",
     ] {
         let mut checker = crate::semantic::TypeChecker::new();
-        checker.verification_options = Some(options());
+        checker.proofs.configure(options());
         checker.check_program(&parse(source));
         assert!(checker.errors.iter().any(|d| d.severity == Severity::Error));
         assert!(
@@ -221,7 +221,8 @@ fn source_diagnostics_prior_errors_and_solver_unknown() {
         );
         assert!(
             checker
-                .verification
+                .proofs
+                .reports()
                 .reports
                 .iter()
                 .all(|r| r.status != Status::Proven)

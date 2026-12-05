@@ -7,7 +7,7 @@ fn checked(source: &str, options: Options) -> TypeChecker {
     let (program, errors) = crate::parser::Parser::new(tokens).parse();
     assert!(errors.is_empty(), "{errors:?}");
     let mut checker = TypeChecker::new();
-    checker.verification_options = Some(options);
+    checker.proofs.configure(options);
     checker.check_module_program(&program);
     checker
 }
@@ -151,7 +151,7 @@ fn proof_no_panic_acceptance_matrix() {
                 checker.errors
             );
         }
-        let evidence = &checker.panic_evidence[&FunctionId::free("f")];
+        let evidence = &checker.proofs.panic_evidence()[&FunctionId::free("f")];
         if accepted {
             assert_eq!(evidence.status.as_str(), "PROVEN", "{name}");
             assert_eq!(
@@ -234,7 +234,7 @@ fn proof_no_panic_unknown_is_not_evidence() {
             checker.errors
         );
         assert_eq!(
-            checker.panic_evidence[&FunctionId::free("f")]
+            checker.proofs.panic_evidence()[&FunctionId::free("f")]
                 .status
                 .as_str(),
             "UNPROVEN"
@@ -404,7 +404,7 @@ fn proof_no_panic_deep_shared_call_counts_and_diagnostics() {
         options(),
     );
     assert_eq!(
-        checker.panic_evidence[&FunctionId::free("f")]
+        checker.proofs.panic_evidence()[&FunctionId::free("f")]
             .status
             .as_str(),
         "PROVEN",

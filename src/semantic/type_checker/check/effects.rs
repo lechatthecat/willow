@@ -940,7 +940,7 @@ impl TypeChecker {
             && let Some(captured) = queries.analysis.borrow_mut().as_mut()
             && let Some(capture) = captured.get_mut(unit)
         {
-            crate::ai::capture_panic_evidence(capture, self.panic_evidence.clone());
+            crate::ai::capture_panic_evidence(capture, self.proofs.panic_evidence().clone());
         }
         self.report_transitive_lock_effects(&effects.facts);
         self.report_indirect_lock_effects(&graph, &effects.facts);

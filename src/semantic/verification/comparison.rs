@@ -139,8 +139,8 @@ pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> S
     let symbols = crate::semantic::ids::SymbolInterner::new();
     let _symbols = symbols.enter();
     let mut checker = crate::semantic::TypeChecker::new();
-    checker.verification_options = Some(options.clone());
-    checker.verification_cache = std::mem::take(cache);
+    checker.proofs.configure(options.clone());
+    checker.proofs.replace_cache(std::mem::take(cache));
     checker.check_module_program(&program);
     let purity_spans: BTreeSet<_> = checker
         .errors
@@ -186,23 +186,20 @@ pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> S
         .iter()
         .any(|i| matches!(i, Item::Function(f) if has(f, EffectContractKind::Verified)))
     {
-        std::mem::take(&mut checker.verification)
+        checker.proofs.take_reports()
     } else {
-        verify_cached(
-            &program,
-            options,
-            prior_error || !errors.is_empty(),
-            &mut checker.verification_cache,
-        )
+        checker
+            .proofs
+            .verify_comparison(&program, options, prior_error || !errors.is_empty())
     };
-    *cache = std::mem::take(&mut checker.verification_cache);
+    *cache = checker.proofs.replace_cache(ProofCache::default());
     from_checked(
         program,
         Default::default(),
         verification,
         errors,
         purity_losses,
-        &checker.panic_evidence,
+        checker.proofs.panic_evidence(),
     )
 }
 pub(crate) fn from_checked(

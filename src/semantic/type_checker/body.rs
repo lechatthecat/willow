@@ -450,7 +450,7 @@ impl TypeChecker {
     ) {
         if self.prechecks.is_some() {
             if !self.symbols.journal.is_active()
-                && let Some(syntax) = self.precheck_bodies.get(&id).cloned()
+                && let Some(syntax) = self.precheck_state.body(id).cloned()
             {
                 self.precheck_operation(format!("body:{id:?}"), id, syntax, |checker| {
                     checker

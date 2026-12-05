@@ -297,7 +297,7 @@ fn checked_length_encoding_uses_receiver_identity() {
             "{source}"
         );
         if error.is_none() {
-            assert_eq!(checker.verification.reports[0].status, Status::Proven);
+            assert_eq!(checker.proofs.reports().reports[0].status, Status::Proven);
         }
     }
 }

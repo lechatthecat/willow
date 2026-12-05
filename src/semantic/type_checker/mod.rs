@@ -42,6 +42,7 @@ pub(crate) mod generics;
 pub(crate) mod precheck;
 pub(crate) mod precheck_journal;
 mod signature;
+mod verification;
 pub use check_lambda_match::LambdaCapture;
 #[cfg(test)]
 mod api_naming_tests;
@@ -175,10 +176,7 @@ pub struct ResolutionContext {
 }
 
 pub struct TypeChecker {
-    pub(crate) verification_options: Option<crate::semantic::verification::Options>,
-    pub(crate) verification_cache: crate::semantic::verification::ProofCache,
-    pub(crate) verification: crate::semantic::verification::Verification,
-    pub(crate) panic_evidence: HashMap<FunctionId, PanicEvidence>,
+    pub(crate) proofs: verification::VerificationSession,
     pub(crate) generics: generics::Generics,
     // Declaration-epoch caches: cleared before registering each program.
     marker_contracts: ObservedMap<String, Option<send_sync::Marker>>,
@@ -189,9 +187,7 @@ pub struct TypeChecker {
     resolution: std::rc::Rc<ResolutionContext>,
     pub(crate) prechecks: Option<std::rc::Rc<precheck::Cache>>,
     pub(crate) declaration_cache: Option<std::rc::Rc<precheck::Cache>>,
-    precheck_bodies: HashMap<BodyId, crate::compiler_db::syntax::Input>,
-    precheck_context: serde_json::Value,
-    precheck_occurrences: HashMap<String, usize>,
+    precheck_state: precheck::Session,
     body_queries: Option<std::rc::Rc<crate::compiler_db::body::BodyQueries>>,
     body_query_error: Option<anyhow::Error>,
     effect_queries: Option<(
@@ -247,12 +243,7 @@ pub struct TypeChecker {
     /// which is the one place a written spelling could still reach the back end
     /// and be turned down as an unknown type.
     pub normalized_types: HashMap<Type, Type>,
-    signature_qualified: HashSet<String>,
-    signature_array_before: Option<(bool, bool)>,
-    signature_normalized: HashMap<Type, Type>,
-    signature_values:
-        std::cell::RefCell<HashMap<crate::compiler_db::checks::CheckInput, serde_json::Value>>,
-    signature_reads: Option<HashMap<crate::compiler_db::checks::CheckInput, serde_json::Value>>,
+    signatures: signature::SignatureSession,
     /// Resolved class/module identity for every static call and field, including
     /// unchanged spellings. Interned identities avoid per-site name allocation.
     pub static_call_classes: IdMap<ExprId, crate::semantic::ids::TypeId>,
@@ -447,10 +438,7 @@ impl TypeChecker {
     fn empty(resolution: std::rc::Rc<ResolutionContext>, symbols: SymbolTable) -> Self {
         let journal = symbols.journal.clone();
         Self {
-            verification_options: None,
-            verification_cache: Default::default(),
-            verification: Default::default(),
-            panic_evidence: Default::default(),
+            proofs: Default::default(),
             generics: generics::Generics::new(&journal),
             marker_contracts: ObservedMap::new("resolution.marker_contracts", &journal),
             marker_contract_proven: ObservedSet::new("resolution.marker_contract_proven", &journal),
@@ -459,9 +447,7 @@ impl TypeChecker {
             body_queries: None,
             prechecks: None,
             declaration_cache: None,
-            precheck_bodies: Default::default(),
-            precheck_context: serde_json::Value::Null,
-            precheck_occurrences: Default::default(),
+            precheck_state: Default::default(),
             body_query_error: None,
             effect_queries: None,
             declaration_queries: None,
@@ -481,11 +467,7 @@ impl TypeChecker {
             prechecked_array_args: Default::default(),
             reference_arg_modes: Default::default(),
             normalized_types: HashMap::new(),
-            signature_reads: None,
-            signature_qualified: HashSet::new(),
-            signature_array_before: None,
-            signature_normalized: HashMap::new(),
-            signature_values: Default::default(),
+            signatures: Default::default(),
             static_call_classes: Default::default(),
             builtin_calls: Default::default(),
             lambda_captures: Default::default(),
