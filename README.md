@@ -150,6 +150,10 @@ run together and what keeps others in order.
 willow parallel sequential --source example/parallel_query.wi
 ```
 
+Here, `sequential` is the name of a function in the file. The report marks
+barriers to parallel execution; add `--explain` to see the reasons and source
+locations behind them.
+
 `willow suggest parallel` finds adjacent calls that the compiler can prove
 safe to overlap with `spawn` and `join`. It reports the source locations and
 an estimate of whether the work is large enough to benefit.
