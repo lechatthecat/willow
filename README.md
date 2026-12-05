@@ -147,7 +147,7 @@ Development focuses on concurrency checks and compiler queries for development
 tools. The standard library is still small; [Rust interop](#rust-interop) provides
 access to existing crates.
 
-This README describes `main`; some features are newer than the latest release.
+This README describes `main`. For a released version, see the README at its tag.
 
 ## Try Willow
 
