@@ -1,0 +1,40 @@
+// The callback's panic retains its original message and source location.
+// An unrecovered panic in a separately spawned task still aborts the process.
+pub enum GroupError {
+    Cancelled,
+    Panicked(PanicInfo),
+}
+
+// A group owns all tasks registered with its scope. The body runs in the
+// calling task; spawn still starts each child eagerly. Results are not collected.
+// Normal return (including an early return from body) waits for every child.
+// Cancelling the caller cancels and drains the children before unwinding ends.
+pub fn group(body: fn(TaskScope)) -> Result<void, GroupError> {
+    let scope = TaskScope::new();
+    let mut joined = false;
+    defer {
+        if !joined {
+            scope.cancel();
+            scope.finish().join();
+        }
+    }
+    let mut failure: Option<PanicInfo> = None;
+    if true {
+        // Recover before waiting: suspension during active panic unwinding is
+        // forbidden. This lexical boundary preserves the original PanicInfo.
+        defer { failure = recover(); }
+        body(scope);
+    }
+    if failure.is_some() {
+        scope.cancel();
+    }
+    let result = scope.finish().join();
+    joined = true;
+    return match failure {
+        Some(info) => Err(GroupError::Panicked(info)),
+        None => match result {
+            Ok(done) => Ok(done),
+            Err(Cancelled) => Err(GroupError::Cancelled),
+        },
+    };
+}

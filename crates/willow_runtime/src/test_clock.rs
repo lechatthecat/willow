@@ -57,3 +57,11 @@ pub extern "C" fn willow_test_sync_recv_waits() -> i64 {
 pub extern "C" fn willow_test_frames_reclaimed() -> i64 {
     crate::frame_lifetime::snapshot().task_frames_reclaimed as i64
 }
+
+/// Capture an absolute reclamation target after a fixture stops creating work.
+/// Includes compiler continuation frames, not just scheduler task handles.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_test_frames_created() -> i64 {
+    crate::frame_lifetime::snapshot().frames_created as i64
+}

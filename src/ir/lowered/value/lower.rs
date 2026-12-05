@@ -188,8 +188,12 @@ fn enum_variant_supported(
     if type_args.len() != info.type_params.as_slice().len() {
         return false;
     }
-    if matches!(variant.payloads.as_slice(), [] | [Type::Void]) {
+    if variant.payloads.is_empty() {
         return args.is_empty();
+    }
+    if variant.payloads == [Type::Void] {
+        return args.is_empty()
+            || matches!(args, [arg] if matches!(arg.ty, Type::Void | Type::Never));
     }
     // Resolve names only when a payload mentions one. The index belongs to
     // the declaration; each construction borrows its own actual arguments.
@@ -199,7 +203,8 @@ fn enum_variant_supported(
             .position(id)
             .is_some_and(|i| matches!(type_args[i], Type::Void))
     {
-        return args.is_empty();
+        return args.is_empty()
+            || matches!(args, [arg] if matches!(arg.ty, Type::Void | Type::Never));
     }
     variant.payloads.len() == args.len()
         && variant.payloads.iter().zip(args).all(|(param, arg)| {

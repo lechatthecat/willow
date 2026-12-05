@@ -26,6 +26,7 @@ garbage collection of discarded storage.
 | `std::sorted_map` | `SortedMap<K, V>` (ordered map) | [sorted_map](../example/sorted_map.wi) |
 | `std::strings` | `StringBuilder`, `lines` | [string_builder](../example/string_builder.wi) |
 | `std::sequence` | Sequential `map`, `filter`, `fold` | [expense_report](../example/expense_report.wi) |
+| `std::tasks` | `group`, `GroupError`: own and wait for a batch of tasks | [task_group_transfers](../example/task_group_transfers.wi) |
 | `std::bytes` | `ByteBuffer`, `Utf8Error` | [byte_buffer](../example/byte_buffer.wi) |
 | `std::json` | `Value`, `Member`, `Error`, `parse`, `serialize`, `get`, `at` | [json](../example/json.wi) |
 | `std::option`, `std::result` | `Option<T>`, `Result<T, E>` (also in the prelude) | [option_result](../example/option_result.wi) |
@@ -459,6 +460,78 @@ TCP with numeric `IP:port` addresses (no DNS lookup).
   not a wall-clock timestamp.
 
 ## Concurrency types
+
+### Task groups
+
+`import std::tasks::{group, GroupError};` provides
+`group(body: fn(TaskScope)) -> Result<void, GroupError>`. The callback runs in
+the calling task and registers ordinary spawned tasks with `scope.add`:
+
+```willow
+import std::tasks::{group, GroupError};
+
+fn add(total: AtomicI64) { total.add(1); }
+fn main() {
+    let total = AtomicI64::new(0);
+    match group(|scope: TaskScope| {
+        for i in 0..12 { scope.add(spawn add(total)); }
+    }) {
+        Ok(done) => println(total.load()), // 12; all children have finished
+        Err(GroupError::Cancelled) => println("a task was cancelled"),
+        Err(GroupError::Panicked(info)) => println(info.message),
+    }
+}
+```
+
+No individual join list is needed, including for an empty or dynamically sized
+batch. This API collects completion only; it does not collect return values.
+`spawn` and individual `join`/`join_result` keep their existing behavior.
+
+The scope strongly retains registered task frames. Adding the same task twice
+to one scope registers it once; `add` returns the original handle, which may
+still be joined or cancelled. Nested scopes created with `scope.child()` are
+included. Normal callback return, including an early `return`, closes the scope
+and waits for every registered child. A cancelled child produces
+`Err(GroupError::Cancelled)` **after all children finish**, without cancelling
+its siblings. Use the existing token or scope cancellation when the remaining
+work should be cancelled too.
+
+A panic in the callback is recovered at the group boundary, cancels the
+remaining children, and becomes `Err(GroupError::Panicked(info))` only after
+their cleanup completes. `info` retains the original message, file, line and
+column. A panic recovered inside a child does not fail the group. An unrecovered
+panic in a separately spawned child retains the existing fatal process policy:
+it is not delivered to the caller as a recoverable group result, and does not
+guarantee sibling cleanup before process termination.
+
+Cancelling the task calling `group` runs its deferred scope cancellation and
+waits for child cleanup before the caller becomes terminal. Cancellation remains
+cooperative. A child that never reaches a cancellation point, or whose own
+cleanup waits forever, can prevent completion; there is no new timeout API.
+
+A finished scope cannot be reopened. Repeated `finish().join()` calls are safe
+and retain the completion outcome. As with existing `TaskScope`, a task passed
+to `add` after closing is rejected by requesting its cancellation; it is not
+included in the closed batch. If manually closing a scope inside the callback,
+retain and join any late task's returned handle before leaving. Use a new
+`group` call for a new batch. Dropping an ordinary `TaskScope` does not wait;
+the `group` function provides the structured cleanup boundary.
+
+The wait in `group`, including deferred cleanup, participates in the ordinary
+waiting-effect checks: calling it directly, through a helper or through a
+function value while holding a Willow lock is rejected. Place the group call
+outside locks; its workers may acquire their own locks. A borrowed callback
+local must still be joined in its originating block before it escapes. The
+checker conservatively rejects handing an unfinished borrowed task to the
+callback's scope parameter; grouping does not extend stack-local lifetimes.
+
+Registration is expected amortized O(1) per distinct task; a flat group of N
+tasks uses O(N) storage and O(N) completion work, excluding child work, GC and
+extra wakeups. Membership is indexed, and waiting keeps a cursor rather than
+rescanning completed tasks. The helper adds constant work per group, with no
+new per-task scheduler instrumentation. See the
+[12-transfer example](../example/task_group_transfers.wi) for checked balances
+and conservation of the total.
 
 | Type | Construct | Methods |
 | --- | --- | --- |

@@ -108,6 +108,20 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     scrutinee_ty,
                 );
                 normalize_void_payloads(&mut payload_types);
+                if payload_types.is_empty() {
+                    return bindings
+                        .iter()
+                        .map(|(name, ty)| {
+                            debug_assert_eq!(*ty, Type::Void);
+                            let clif_ty = self.clif_type(ty);
+                            (
+                                name.clone(),
+                                ty.clone(),
+                                self.builder.ins().iconst(clif_ty, 0),
+                            )
+                        })
+                        .collect();
+                }
                 let niche = builtin_types::is(scrutinee_ty, B::Option)
                     && self.option_repr(scrutinee_ty) == Some(OptionRepr::NullableGcPointer);
                 let mut out = Vec::with_capacity(payload_types.len());

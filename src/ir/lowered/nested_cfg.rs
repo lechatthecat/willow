@@ -1342,6 +1342,10 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         span: Span,
     ) -> Option<()> {
         let child = self.values.pop().expect("enum payload");
+        // Keep evaluation in the CFG, but omit storage for a unit payload.
+        if child.ty == Type::Void {
+            return Some(());
+        }
         let value = self.builder.flat_operand(&child);
         self.builder.push(SourceInst::Compute {
             local,

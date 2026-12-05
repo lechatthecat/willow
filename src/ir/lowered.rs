@@ -1595,10 +1595,9 @@ struct ActiveLock {
 /// The names a pattern binds, with the type each is bound at, in the order the
 /// emitter destructures them.
 ///
-/// A variant whose payloads are ALL `void` carries no word, so its bindings
-/// name values that do not exist. They are deliberately absent here: nothing
-/// declares a local for them, so an arm body that reads one finds no binding
-/// and is rejected by LIR validation, matching tree-shaped `match` validation.
+/// Void payloads have no physical field, but their unit-valued bindings can be
+/// forwarded into another void result. The emitter materializes those bindings
+/// without reading the enum's storage.
 fn pattern_bindings(pattern: &HirPattern) -> Vec<(String, Type)> {
     match pattern {
         HirPattern::Wildcard
@@ -1606,12 +1605,7 @@ fn pattern_bindings(pattern: &HirPattern) -> Vec<(String, Type)> {
         | HirPattern::LiteralInt(_)
         | HirPattern::EnumVariant { .. } => Vec::new(),
         HirPattern::Binding { name, ty } => vec![(name.clone(), ty.clone())],
-        HirPattern::EnumVariantTuple { bindings, .. } => {
-            if bindings.iter().all(|(_, ty)| matches!(ty, Type::Void)) {
-                return Vec::new();
-            }
-            bindings.clone()
-        }
+        HirPattern::EnumVariantTuple { bindings, .. } => bindings.clone(),
         HirPattern::ClassDowncast {
             binding,
             binding_ty,

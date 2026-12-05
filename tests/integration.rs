@@ -6,6 +6,9 @@
 #[path = "integration/support.rs"]
 mod support;
 
+#[path = "integration/task_groups.rs"]
+mod task_groups;
+
 #[path = "integration/leaf_closure_return.rs"]
 mod leaf_closure_return;
 

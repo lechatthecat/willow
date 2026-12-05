@@ -2142,8 +2142,10 @@ unsafe extern "C" {
     fn willow_test_sync_send_waits() -> i64;
     fn willow_test_sync_recv_waits() -> i64;
     fn willow_test_frames_reclaimed() -> i64;
+    fn willow_test_frames_created() -> i64;
 }
 pub fn test_frames_reclaimed() -> i64 { unsafe { willow_test_frames_reclaimed() } }
+pub fn test_frames_created() -> i64 { unsafe { willow_test_frames_created() } }
 pub fn test_sync_send_waits() -> i64 { unsafe { willow_test_sync_send_waits() } }
 pub fn test_sync_recv_waits() -> i64 { unsafe { willow_test_sync_recv_waits() } }
 pub fn test_set_time(millis: i64) {
@@ -2171,6 +2173,7 @@ pub fn test_set_time(millis: i64) {
             "test_sync_send_waits",
             "test_sync_recv_waits",
             "test_frames_reclaimed",
+            "test_frames_created",
         ]);
     }
     let imports = names

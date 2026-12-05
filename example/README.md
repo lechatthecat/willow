@@ -225,6 +225,12 @@ Call `scope.cancel()` before `finish()` to cancel all descendants. Task panic
 still aborts the process; ordinary cancellation is observed through
 `task.join_result()` or the `finish()` result. See `structured_tasks.wi`.
 
+For a batch with automatic cleanup on callback failure or caller cancellation,
+use `std::tasks::group`. [task_group_transfers.wi](task_group_transfers.wi)
+registers twelve transfers and waits once, then checks balances 922 and 1078
+and the conserved total 2000. The [task-group API](../std/README.md#task-groups)
+describes its error, lifetime and waiting-effect rules.
+
 ## Bounded parallel mapping
 
 `parallel::map` distributes immutable scalar input over the existing M:N

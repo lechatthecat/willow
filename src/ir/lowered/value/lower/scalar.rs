@@ -1331,6 +1331,11 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         index: usize,
         child: &'e HirExpr,
     ) {
+        // Evaluation already ran, including any waits and side effects. Void
+        // carries no payload, so there is no store to emit.
+        if child.ty == Type::Void {
+            return;
+        }
         push_compute(
             self.emitted,
             local,

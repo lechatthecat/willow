@@ -1,0 +1,31 @@
+import std::tasks::group;
+
+fn transfer(from: Mutex<i64>, to: Mutex<i64>, amount: i64) {
+    lock from as mut debit, to as mut credit {
+        debit = debit - amount;
+        credit = credit + amount;
+    }
+}
+
+fn main() {
+    let first = Mutex::new(1000);
+    let second = Mutex::new(1000);
+    // Twelve ordinary calls, each explicitly spawned and owned by the group.
+    // The group waits for every transfer, including on an early body return.
+    match group(|scope: TaskScope| {
+        for amount in 1..13 {
+            scope.add(spawn transfer(first, second, amount));
+        }
+    }) {
+        Ok(done) => {},
+        Err(error) => panic("a transfer failed"),
+    }
+    lock first as debit, second as credit {
+        if debit != 922 || credit != 1078 || debit + credit != 2000 {
+            panic("incorrect balances");
+        }
+        println(debit);
+        println(credit);
+        println(debit + credit);
+    }
+}

@@ -332,15 +332,15 @@ fn supported_pattern<'n>(
             // nothing to store. The source still spells one binding per
             // declared payload — `Ok(done)` on a `Result<void, Cancelled>`,
             // which is what `TaskScope::finish` produces — so the counts differ
-            // by exactly that. The emitter zips bindings
-            // against the same normalized list and so binds nothing here, which
-            // is correct: the name denotes a value that does not exist. An arm
-            // body that reads it finds no binding and fails LIR validation
-            // rather than loading a word that was never written.
+            // by exactly that. The emitter creates unit-valued bindings without
+            // loading a nonexistent payload word.
             if !bindings.is_empty()
                 && v.payloads.is_empty()
                 && bindings.iter().all(|(_, ty)| matches!(ty, Type::Void))
             {
+                for (name, ty) in bindings {
+                    names.insert(name.as_str(), Cow::Borrowed(ty));
+                }
                 return true;
             }
             if v.payloads.len() != bindings.len() {
