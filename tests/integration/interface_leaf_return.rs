@@ -127,13 +127,9 @@ fn interface_leaf_return_checks_scale_only_for_nonleaf_slots() {
                     "classes={classes}, mixed={mixed}, release={release}, calls=[16,64,256], checks={:?}",
                     &counts[1..]
                 );
-                for (&count, calls) in counts[1..].iter().zip([16, 64, 256]) {
-                    if mixed {
-                        assert!(count >= calls, "{stderr}");
-                    } else {
-                        assert_eq!(count, 0, "{stderr}");
-                    }
-                }
+                // Mixed slots still retain their cancellation gate. An
+                // unchanged epoch now avoids the query even for non-leaves.
+                assert_eq!(&counts[1..], &[0, 0, 0], "{stderr}");
             }
         }
     }

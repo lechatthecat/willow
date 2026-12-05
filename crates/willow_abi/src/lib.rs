@@ -1092,7 +1092,14 @@ pub mod generated_context {
     /// runtime points it at `GC_CARD_EPOCH_SYMBOL`.
     pub const CARD_EPOCH_CELL_OFFSET: i32 = 104;
     /// Size of the generated-code-visible prefix; runtime storage follows it.
-    pub const SIZE: usize = 112;
+    pub const SIZE: usize = 128;
+    /// Pointer to the owning runtime's acquire-loaded cancellation epoch.
+    /// Outside native tasks it points to a permanent epoch matching the cache.
+    pub const CANCEL_EPOCH_SOURCE_OFFSET: i32 = 112;
+    /// Last epoch observed with no sticky cancellation. A mismatch requires
+    /// the runtime query, including cleanup/panic suppression. Sticky
+    /// cancellation uses a permanent mismatching source/cache pair.
+    pub const CANCEL_EPOCH_OFFSET: i32 = 120;
     pub const HELPER_DESCRIPTOR_SIZE: usize = 16;
     pub const HELPER_LENGTH_OFFSET: usize = 8;
 }

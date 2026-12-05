@@ -156,6 +156,9 @@ pub(crate) struct Helper {
 }
 
 static NO_PANIC: AtomicUsize = AtomicUsize::new(0);
+// The default matches (1); sticky cancellation uses the same immutable source
+// with cache 0, so even epoch wraparound cannot bypass the runtime query.
+static FIXED_CANCEL_EPOCH: crate::task_state::CancelEpoch = crate::task_state::CancelEpoch::new();
 
 #[repr(C)]
 pub(crate) struct Context {
@@ -171,6 +174,10 @@ pub(crate) struct Context {
     roots: RootWindow,
     mark_phase: Cell<*const std::sync::atomic::AtomicU8>,
     card_epoch_cell: Cell<*const std::sync::atomic::AtomicU64>,
+    /// The native stack's existing cancel cache, shared with generated returns.
+    /// Its source lives in the owning runtime (or immutable static storage).
+    pub(crate) cancel_epoch_source: Cell<*const crate::task_state::CancelEpoch>,
+    pub(crate) cancel_epoch: Cell<u64>,
     root_storage: RefCell<Vec<*mut *mut u8>>,
     parent: Cell<*const Context>,
     parent_depth: Cell<usize>,
@@ -193,6 +200,8 @@ impl Context {
             roots: RootWindow::new(),
             mark_phase: Cell::new(crate::gc::default_mark_phase()),
             card_epoch_cell: Cell::new(crate::gc::default_card_epoch()),
+            cancel_epoch_source: Cell::new(&raw const FIXED_CANCEL_EPOCH),
+            cancel_epoch: Cell::new(1),
             root_storage: RefCell::new(Vec::new()),
             parent: Cell::new(std::ptr::null()),
             parent_depth: Cell::new(0),
@@ -216,6 +225,13 @@ impl Context {
         self.gc_stop.set(crate::gc::stop_flag_in(&runtime.gc));
         self.mark_phase.set(runtime.mark_phase());
         self.card_epoch_cell.set(runtime.card_epoch());
+    }
+
+    /// Keep the return gate cold once cancellation is sticky. Suppression is
+    /// still decided by the runtime; no second cancellation flag is cached.
+    pub(crate) fn force_cancel_check(&self) {
+        self.cancel_epoch_source.set(&raw const FIXED_CANCEL_EPOCH);
+        self.cancel_epoch.set(0);
     }
 
     fn shadow_roots(&self) -> ShadowRoots<'_> {
@@ -363,6 +379,16 @@ const _: () = {
         std::mem::offset_of!(Context, card_epoch_cell)
             == willow_abi::generated_context::CARD_EPOCH_CELL_OFFSET as usize
     );
+    assert!(
+        std::mem::offset_of!(Context, cancel_epoch_source)
+            == willow_abi::generated_context::CANCEL_EPOCH_SOURCE_OFFSET as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context, cancel_epoch)
+            == willow_abi::generated_context::CANCEL_EPOCH_OFFSET as usize
+    );
+    assert!(std::mem::size_of::<crate::task_state::CancelEpoch>() == 8);
+    assert!(std::mem::align_of::<crate::task_state::CancelEpoch>() == 8);
     assert!(std::mem::offset_of!(Context, root_storage) == willow_abi::generated_context::SIZE);
 };
 
@@ -428,6 +454,23 @@ pub(crate) fn published_sync_gates() -> (*mut i32, *const u8) {
     // SAFETY: This activation keeps the installed context and its parent chain live.
     let context = unsafe { &*active() };
     (context.sync_counter.get(), context.gc_stop.get())
+}
+
+/// Read the exact gate words used by generated return checks.
+#[cfg(test)]
+pub(crate) fn published_cancel_check_required() -> bool {
+    // SAFETY: The current activation owns its context and the epoch source is
+    // either immutable static storage or its owning runtime's live task table.
+    unsafe {
+        let bytes = active().cast::<u8>();
+        let source = *bytes
+            .add(willow_abi::generated_context::CANCEL_EPOCH_SOURCE_OFFSET as usize)
+            .cast::<*const crate::task_state::CancelEpoch>();
+        let observed = *bytes
+            .add(willow_abi::generated_context::CANCEL_EPOCH_OFFSET as usize)
+            .cast::<u64>();
+        (*source).load() != observed
+    }
 }
 
 /// Test the exact published pointer, without borrowing panic TLS.

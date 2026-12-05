@@ -47,13 +47,6 @@ pub(crate) struct NativeStack {
     result: i32,
     suspended: bool,
     cancelled: bool,
-    /// Cancel-request epoch of the leasing task's table at this stack's last
-    /// task-state look; 0 forces a look. `cancelled()` re-reads the shared task
-    /// table only when that epoch has moved, so per-call checks stay
-    /// thread-local and requests in other runtimes never force a look.
-    cancel_epoch: u64,
-    /// Epoch of the table that owns the leasing task.
-    cancel_epoch_source: *const crate::task_state::CancelEpoch,
     cleanup_depth: u32,
     /// Set once cancellation cleanup has started on this stack. A panic raised
     /// from that cleanup then unwinds through the remaining panic-cleanup
@@ -112,8 +105,8 @@ impl NativeStack {
             stack.frame = frame;
             let snapshot = cancel_snapshot();
             stack.cancelled = snapshot.cancelled;
-            stack.cancel_epoch = snapshot.epoch;
-            stack.cancel_epoch_source = snapshot.source;
+            stack.context.cancel_epoch.set(snapshot.epoch);
+            stack.context.cancel_epoch_source.set(snapshot.source);
             stack.cleanup_depth = 0;
             stack.cancel_unwinding = false;
             stack.poll_countdown = 0;
@@ -194,8 +187,11 @@ impl NativeStack {
             (lower, lower + page)
         };
         let snapshot = cancel_snapshot();
+        let context = crate::generated_context::Context::for_runtime(owner);
+        context.cancel_epoch.set(snapshot.epoch);
+        context.cancel_epoch_source.set(snapshot.source);
         Box::new(Self {
-            context: crate::generated_context::Context::for_runtime(owner),
+            context,
             worker: crate::scheduler::current_worker(),
             affinity: Some(acquire_in(owner, crate::scheduler::current_worker())),
             owner_thread: std::thread::current().id(),
@@ -210,8 +206,6 @@ impl NativeStack {
             result: 0,
             suspended: false,
             cancelled: snapshot.cancelled,
-            cancel_epoch: snapshot.epoch,
-            cancel_epoch_source: snapshot.source,
             cleanup_depth: 0,
             cancel_unwinding: false,
             poll_countdown: 0,
@@ -288,6 +282,9 @@ impl NativeStack {
             let outer_helper = crate::stack_overflow::replace_task_helper((*stack).overflow_helper);
             // Borrow only the coroutine field: user code accesses the other
             // fields through CURRENT while this activation is suspended.
+            if (*stack).cancelled {
+                (*stack).context.force_cancel_check();
+            }
             (*stack).context.refresh();
             let outer_diagnostic = crate::stack_overflow::replace_generated_context(context);
             let switched = (*std::ptr::addr_of_mut!((*stack).coroutine)).resume(());
@@ -542,11 +539,15 @@ pub(crate) fn cancelled() -> i32 {
         if !(*stack).cancelled {
             // Load the epoch BEFORE the state: a request that lands after this
             // load advances the epoch again, so the next call looks.
-            let epoch = (*(*stack).cancel_epoch_source).load();
-            if epoch != (*stack).cancel_epoch {
+            let epoch = (*(*stack).context.cancel_epoch_source.get()).load();
+            if epoch != (*stack).context.cancel_epoch.get() {
                 let task = crate::scheduler::willow_sched_current_task();
                 (*stack).cancelled = crate::scheduler::willow_sched_is_cancelled(task) != 0;
-                (*stack).cancel_epoch = epoch;
+                if (*stack).cancelled {
+                    (*stack).context.force_cancel_check();
+                } else {
+                    (*stack).context.cancel_epoch.set(epoch);
+                }
             }
         }
         // A panic raised by cancellation cleanup continues through the
@@ -2118,7 +2119,56 @@ mod tests {
         assert_eq!(crate::gc::gc_thread_root_depth(), depth);
     }
     #[test]
+    fn cancellation_epoch_return_gate_tracks_requests_and_reuse() {
+        use crate::generated_context::published_cancel_check_required as pending;
+        use crate::task_state::{AtomicTaskState, CancelEpoch};
+        let _guard = crate::gc::isolated_runtime();
+        unsafe extern "C" fn poll(_: *mut c_void) -> i32 {
+            assert_eq!(cancelled(), 0);
+            assert!(!pending());
+            let stack = CURRENT.get();
+            // SAFETY: This poll exclusively owns its active native context.
+            let epoch = unsafe { &*(*stack).context.cancel_epoch_source.get() };
+            let other = CancelEpoch::new();
+            let state = AtomicTaskState::new();
+            state.request_cancel(&other);
+            assert!(
+                !pending(),
+                "another runtime's epoch cannot invalidate this gate"
+            );
+            // Advance this runtime's epoch on another thread, as a cancellation
+            // request does. Join is the observation boundary; no timed waits.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        AtomicTaskState::new().request_cancel(epoch);
+                    })
+                    .join()
+                    .unwrap();
+            });
+            assert!(pending());
+            assert_eq!(cancelled(), 0, "this task was not cancelled");
+            assert!(!pending(), "the runtime refreshed the same shared cache");
+            RUNTIME_POLL_READY
+        }
+        assert!(!pending(), "thread context has no native cancellation");
+        let mut stack = NativeStack::acquire(poll, std::ptr::null_mut());
+        for _ in 0..2 {
+            assert_eq!(
+                // SAFETY: The test owns this stack and the poll accepts a null frame.
+                unsafe { NativeStack::resume(&mut *stack) },
+                RUNTIME_POLL_READY
+            );
+            assert!(!pending(), "return restored the outer context");
+            NativeStack::recycle(stack);
+            stack = NativeStack::acquire(poll, std::ptr::null_mut());
+        }
+        drop(stack);
+    }
+
+    #[test]
     fn unwind_reason_distinguishes_cancel_panic_and_cleanup_suppression() {
+        use crate::generated_context::published_cancel_check_required as pending;
         use crate::panic_context::*;
         use willow_abi::unwind_reason::{CANCEL, NONE, PANIC};
         let _guard = crate::gc::isolated_runtime();
@@ -2127,6 +2177,7 @@ mod tests {
         unsafe { crate::gc::willow_gc_init() };
         let saved = replace_current_context(Some(std::sync::Arc::new(PanicContext::new(901))));
         unsafe extern "C" fn poll(_: *mut c_void) -> i32 {
+            assert!(pending(), "sticky cancellation always uses the runtime");
             assert_eq!(willow_unwind_reason(), CANCEL);
             assert_eq!(willow_panic_active(), 0);
             assert_eq!(willow_panic_depth(), 0);
@@ -2142,6 +2193,7 @@ mod tests {
             assert_eq!(willow_panic_depth(), 1);
             cleanup_enter();
             cleanup_enter();
+            assert!(pending(), "cleanup suppression is decided by the runtime");
             assert_eq!(willow_unwind_reason(), PANIC);
             willow_panic_enter_defer();
             let info = willow_panic_recover();
@@ -2151,6 +2203,7 @@ mod tests {
             cleanup_leave();
             assert_eq!(willow_unwind_reason(), NONE);
             cleanup_leave();
+            assert!(pending(), "recovery never clears sticky cancellation");
             assert_eq!(willow_unwind_reason(), CANCEL);
             assert_eq!(willow_panic_active(), 0);
             RUNTIME_POLL_READY

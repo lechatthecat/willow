@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 /// shard locks) in another. Starts at 1 so a zero cache always forces the
 /// first look.
 #[derive(Debug)]
+#[repr(transparent)]
 pub struct CancelEpoch(AtomicU64);
 
 impl CancelEpoch {

@@ -661,18 +661,35 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         if self.cleanup.emitting_sync_cancel_cleanup {
             return;
         }
-        // Synchronous main/thread execution has no cancellable native task.
-        // Nested scheduler drives restore the enclosing native context, so
-        // the activity value obtained before a user call is still valid here.
-        let resume = self.cleanup.sync_native_active.map(|active| {
-            let check = self.builder.create_block();
-            self.builder.set_cold_block(check);
-            let resume = self.builder.create_block();
-            self.builder.ins().brif(active, check, &[], resume, &[]);
-            self.builder.switch_to_block(check);
-            self.builder.seal_block(check);
-            resume
-        });
+        // The same epoch cache used by the runtime proves no request has
+        // arrived since its last state lookup. Read it after the callee: that
+        // call may suspend, cancel, or drive a nested scheduler. The context
+        // address is task-owned and remains valid across worker migration.
+        let ptr_ty = reference_type(self.module.target_config());
+        let context = self.builder.ins().get_pinned_reg(ptr_ty);
+        let source = self.builder.ins().load(
+            ptr_ty,
+            MemFlagsData::trusted(),
+            context,
+            willow_abi::generated_context::CANCEL_EPOCH_SOURCE_OFFSET,
+        );
+        let observed = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            context,
+            willow_abi::generated_context::CANCEL_EPOCH_OFFSET,
+        );
+        let current = self
+            .builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), source);
+        let changed = self.builder.ins().icmp(IntCC::NotEqual, current, observed);
+        let check = self.builder.create_block();
+        self.builder.set_cold_block(check);
+        let resume = self.builder.create_block();
+        self.builder.ins().brif(changed, check, &[], resume, &[]);
+        self.builder.switch_to_block(check);
+        self.builder.seal_block(check);
         let reason = self.emit_value_runtime_call(rt::willow_unwind_reason, &[]);
         // Cancellation remains sticky even if a cleanup panic was recovered.
         // Panic propagation still compares depth, so an outer panic does not
@@ -682,11 +699,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .ins()
             .band_imm_s(reason, i64::from(willow_abi::unwind_reason::CANCEL));
         self.emit_sync_cancel_branch(cancelled);
-        if let Some(resume) = resume {
-            self.builder.ins().jump(resume, &[]);
-            self.builder.switch_to_block(resume);
-            self.builder.seal_block(resume);
-        }
+        self.builder.ins().jump(resume, &[]);
+        self.builder.switch_to_block(resume);
+        self.builder.seal_block(resume);
     }
 
     fn emit_sync_cancel_branch(&mut self, cancelled: cranelift_codegen::ir::Value) {

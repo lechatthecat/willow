@@ -4,8 +4,9 @@ use super::support::*;
 #[cfg(target_os = "linux")]
 #[test]
 fn leaf_closure_return_checks_do_not_scale_with_invocations() {
-    // The non-leaf control has no panic effect, but its loop can observe
-    // cancellation. A panic summary must never substitute for the leaf proof.
+    // Leaves omit the protocol; non-leaves retain polls and a cancellation
+    // epoch gate. With no new cancellation requests, neither calls the runtime.
+    // The cancellation test below exercises the non-leaf slow path.
     for (body, leaf) in [
         ("x > n ? x : n", true),
         ("{ let mut y = x; while y > n { y = n; } return y; }", false),
@@ -85,11 +86,7 @@ fn leaf_closure_return_checks_do_not_scale_with_invocations() {
                 &counts[1..]
             );
             for (&count, calls) in counts[1..].iter().zip([16, 64, 256]) {
-                if leaf {
-                    assert_eq!(count, 0, "release={release}, calls={calls}: {stderr}");
-                } else {
-                    assert!(count >= calls, "release={release}, calls={calls}: {stderr}");
-                }
+                assert_eq!(count, 0, "release={release}, calls={calls}: {stderr}");
             }
         }
     }

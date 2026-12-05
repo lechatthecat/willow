@@ -461,3 +461,6 @@ mod builtin_name_resolution;
 
 #[path = "integration/interface_leaf_return.rs"]
 mod interface_leaf_return;
+
+#[path = "integration/cancellation_epoch_return.rs"]
+mod cancellation_epoch_return;
