@@ -69,7 +69,7 @@ fn main() {
 fn run_counted_returns(
     source: &str,
     release: bool,
-    cancel_after_print: bool,
+    instrumentation: &[&str],
 ) -> std::process::Output {
     let id = unique_test_id();
     let input = temp_path(format!("recursive_return_{id}.wi"));
@@ -87,9 +87,7 @@ fn run_counted_returns(
     let object = object_path(&binary);
     let runtime = build_runtime_staticlib(release);
     let mut linker = Command::new("cc");
-    if cancel_after_print {
-        linker.arg("-DREQUEST_CANCEL_AFTER_PRINT");
-    }
+    linker.args(instrumentation);
     let linked = linker
         .args(["tests/fixtures/closure_return_count.c", &object])
         .arg(runtime.as_ref())
@@ -128,7 +126,7 @@ fn fib(n: i64) -> i64 {
 fn main() { println(0); println(fib(8)); println(fib(16)); println(fib(24)); }
 "#;
     for release in [false, true] {
-        let output = run_counted_returns(source, release, false);
+        let output = run_counted_returns(source, release, &[]);
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             "0\n21\n987\n46368\n"
@@ -221,7 +219,7 @@ fn main() {
 }
 "#;
     for release in [false, true] {
-        let output = run_counted_returns(source, release, true);
+        let output = run_counted_returns(source, release, &["-DREQUEST_CANCEL_AFTER_PRINT"]);
         assert_eq!(String::from_utf8_lossy(&output.stdout), "777\n888\n111\n");
         let stderr = String::from_utf8_lossy(&output.stderr);
         let checks: Vec<u64> = stderr
@@ -238,5 +236,99 @@ fn main() {
             checks[1] > 0,
             "a changed epoch must query the runtime: {stderr}"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancellation_epoch_string_build_queries_do_not_scale_with_allocations() {
+    let source = r#"
+fn build(n: i64) -> i64 {
+    let mut total: i64 = 0;
+    let mut i = 0 - n / 2;
+    while i < n - n / 2 {
+        let s = "k" + i.to_string() + ":" + (i * 7).to_string();
+        total = total + s.len();
+        i = i + 1;
+    }
+    return total;
+}
+fn main() {
+    println(0);
+    println(build(1));
+    println(build(16));
+    println(build(256));
+    println(build(4096));
+}
+"#;
+    let sizes = [1i64, 16, 256, 4096];
+    let mut expected = String::from("0\n");
+    for n in sizes {
+        let bytes: usize = (-n / 2..n - n / 2)
+            .map(|i| format!("k{i}:{}", i * 7).len())
+            .sum();
+        expected.push_str(&format!("{bytes}\n"));
+    }
+    for release in [false, true] {
+        let output = run_counted_returns(
+            source,
+            release,
+            &["-DCOUNT_STRING_CONCAT", "-Wl,--wrap=willow_string_concat_n"],
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let rows: Vec<_> = stderr.lines().collect();
+        assert_eq!(rows.len(), 10, "{stderr}");
+        for (row, n) in rows.chunks_exact(2).skip(1).zip(sizes) {
+            assert_eq!(row[0], "RETURN_CHECKS 0", "{stderr}");
+            assert_eq!(row[1], format!("CONCAT_CALLS {n}"), "{stderr}");
+        }
+        eprintln!("string build release={release}, sizes={sizes:?}\n{stderr}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancellation_epoch_string_build_observes_cancel_before_using_result() {
+    // Inject at the runtime concat return, after the loop/entry poll. The
+    // generated return gate must discard the result and run cleanup once.
+    let source = r#"
+fn worker(n: i64) {
+    defer println(888);
+    let s = "k" + n.to_string() + ":" + (n * 7).to_string();
+    println(s.len());
+    println(999);
+}
+fn main() {
+    let task = spawn worker(42);
+    task.join_result();
+    println(111);
+}
+"#;
+    for release in [false, true] {
+        let output = run_counted_returns(
+            source,
+            release,
+            &[
+                "-DCOUNT_STRING_CONCAT",
+                "-DREQUEST_CANCEL_AFTER_CONCAT",
+                "-Wl,--wrap=willow_string_concat_n",
+            ],
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "888\n111\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let rows: Vec<_> = stderr.lines().collect();
+        assert_eq!(rows.len(), 4, "{stderr}");
+        let checks: u64 = rows[0]
+            .strip_prefix("RETURN_CHECKS ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            checks >= 1,
+            "a changed epoch must query the runtime: {stderr}"
+        );
+        assert_eq!(rows[1], "CONCAT_CALLS 1", "{stderr}");
+        assert_eq!(rows[3], "CONCAT_CALLS 0", "{stderr}");
     }
 }
