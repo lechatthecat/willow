@@ -14,6 +14,8 @@ pub use continuation::{
 };
 pub use task_api::*;
 mod drive;
+pub(crate) mod execution_slots;
+pub(crate) use execution_slots::{blocking_enter, blocking_exit};
 mod task_wait;
 pub use task_wait::*;
 #[cfg(all(test, debug_assertions))]
@@ -2545,3 +2547,7 @@ mod deadlock;
 #[cfg(test)]
 #[path = "scheduler_runnext_tests.rs"]
 mod runnext_tests;
+
+#[cfg(test)]
+#[path = "scheduler_compensation_tests.rs"]
+mod compensation_tests;

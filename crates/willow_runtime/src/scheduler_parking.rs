@@ -260,6 +260,15 @@ impl Parking {
         self.completion
             .wait_inner_in(owner, start, None, std::hint::spin_loop);
     }
+    pub(super) fn wait_completion_timeout(
+        &self,
+        owner: &crate::runtime::Runtime,
+        start: u64,
+        timeout: Duration,
+    ) {
+        self.completion
+            .wait_inner_in(owner, start, Some(timeout), std::hint::spin_loop);
+    }
     pub(super) fn generation(&self) -> u64 {
         self.idle.generation()
     }

@@ -34,13 +34,16 @@ pub extern "C" fn willow_rust_bridge_enter_nonblocking(revision: u32) {
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_rust_bridge_region_enter() -> u32 {
     // SAFETY: the adapter contract above keeps managed state out of the region.
-    u32::from(unsafe { crate::gc::IdleMutator::enter() }.into_raw())
+    let region = u32::from(unsafe { crate::gc::IdleMutator::enter() }.into_raw());
+    crate::scheduler::blocking_enter();
+    region
 }
 
 /// Leave the region; parks here while a stop is active, including on unwind.
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_rust_bridge_region_exit(region: u32) {
+    crate::scheduler::blocking_exit();
     // SAFETY: `region` is the value this thread's matching enter returned.
     drop(unsafe { crate::gc::IdleMutator::from_raw(region != 0) });
 }

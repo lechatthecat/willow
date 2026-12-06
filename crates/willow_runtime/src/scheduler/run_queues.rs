@@ -11,6 +11,10 @@ pub(super) struct RunQueues {
     pub(super) locals: Vec<LocalRunQueue>,
     pub(super) global: Injector<RuntimeTaskId>,
     pub(super) global_len: AtomicUsize,
+    /// Mid-drive workers share ordinary work but retain a private affinity inbox.
+    /// The configured workers never lock this map on their poll path.
+    overflow_pinned: Mutex<std::collections::HashMap<usize, Injector<RuntimeTaskId>>>,
+    overflow_len: AtomicUsize,
     pub(super) metrics: crate::observability::RunQueueMetrics,
     pub(super) worker_metrics: Vec<crate::observability::RunQueueMetrics>,
     pub(super) observation: RuntimeQueueObservation,
@@ -295,6 +299,7 @@ pub(super) struct LocalOwner {
     pub(super) pops: Cell<u32>,
 }
 thread_local! {
+    static OVERFLOW_PINNED_TURN: Cell<bool> = const { Cell::new(false) };
     pub(super) static LOCAL_QUEUE_OWNER: RefCell<Option<LocalOwner>> = const { RefCell::new(None) };
 }
 
@@ -331,6 +336,8 @@ impl RunQueues {
             retry_observation,
             global: Injector::new(),
             global_len: AtomicUsize::new(0),
+            overflow_pinned: Mutex::new(std::collections::HashMap::new()),
+            overflow_len: AtomicUsize::new(0),
             metrics: crate::observability::RunQueueMetrics::default(),
             worker_metrics: (0..worker_count)
                 .map(|_| crate::observability::RunQueueMetrics::default())
@@ -505,14 +512,11 @@ impl RunQueues {
                     .local_pushes
                     .fetch_add(1, Ordering::Relaxed);
             }
-            // A drive can run more workers than this scheduler has local
-            // queues (pinned stacks raise the pool size). Such an owner takes
-            // the task from the shared queue, so it must be woken by index: the
-            // generic backlog notification is suppressed for a single task
-            // inside a run, which would leave the owner parked while every
-            // other worker keeps rerouting the task.
             None => {
-                self.publish_global_batch(std::slice::from_ref(&id), false);
+                let mut queues = willow_abi::sync::recover_lock(self.overflow_pinned.lock());
+                self.overflow_len.fetch_add(1, Ordering::AcqRel);
+                queues.entry(owner).or_default().push(id);
+                drop(queues);
                 self.observation.owner_notification();
                 self.parking.notify_worker(owner);
             }
@@ -672,7 +676,28 @@ impl RunQueues {
         Some(id)
     }
 
+    fn pop_overflow_pinned(&self, worker: usize) -> Option<RuntimeTaskId> {
+        if self.overflow_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let queues = willow_abi::sync::recover_lock(self.overflow_pinned.lock());
+        let id = queues
+            .get(&worker)
+            .and_then(|queue| steal_retry(queue, &self.retry_observation))?;
+        self.overflow_len.fetch_sub(1, Ordering::AcqRel);
+        self.metrics.local_pop_hits.fetch_add(1, Ordering::Relaxed);
+        Some(id)
+    }
+
     pub(super) fn pop_for_worker(&self, worker: usize) -> Option<RuntimeTaskId> {
+        let overflow = worker >= self.locals.len();
+        // A pinned continuation and shared work each receive bounded turns.
+        if overflow
+            && OVERFLOW_PINNED_TURN.with(|turn| turn.replace(!turn.get()))
+            && let Some(id) = self.pop_overflow_pinned(worker)
+        {
+            return Some(id);
+        }
         let metrics = self.worker_metrics.get(worker).unwrap_or(&self.metrics);
         let prefer_global = self
             .locals
@@ -708,8 +733,12 @@ impl RunQueues {
                 return Some(id);
             }
         }
+        if overflow && let Some(id) = self.pop_overflow_pinned(worker) {
+            return Some(id);
+        }
         metrics.steal_attempts.fetch_add(1, Ordering::Relaxed);
-        for offset in 1..self.locals.len() {
+        let first = usize::from(worker < self.locals.len());
+        for offset in first..self.locals.len() {
             let victim = (worker + offset) % self.locals.len();
             let queue = &self.locals[victim];
             if queue.looks_empty() {
@@ -733,6 +762,21 @@ impl RunQueues {
     }
 
     pub(super) fn remove(&self, id: RuntimeTaskId) -> bool {
+        if self.overflow_len.load(Ordering::Acquire) != 0 {
+            let queues = willow_abi::sync::recover_lock(self.overflow_pinned.lock());
+            if queues.values().any(|queue| {
+                Self::remove_from(
+                    &self.retry_observation,
+                    queue,
+                    queue,
+                    queue.len(),
+                    &self.overflow_len,
+                    id,
+                )
+            }) {
+                return true;
+            }
+        }
         if Self::remove_from(
             &self.retry_observation,
             &self.global,
@@ -833,6 +877,7 @@ impl RunQueues {
 
     pub(super) fn len(&self) -> usize {
         self.global_len.load(Ordering::Acquire)
+            + self.overflow_len.load(Ordering::Acquire)
             + self
                 .locals
                 .iter()
@@ -865,6 +910,9 @@ impl RunQueues {
             }
         }
         let mut ids = Vec::with_capacity(self.len());
+        for queue in willow_abi::sync::recover_lock(self.overflow_pinned.lock()).values() {
+            inspect(&self.retry_observation, queue, queue, queue.len(), &mut ids);
+        }
         inspect(
             &self.retry_observation,
             &self.global,
@@ -933,6 +981,11 @@ impl RunQueues {
 
     #[cfg(test)]
     pub(super) fn clear(&self) {
+        for queue in willow_abi::sync::recover_lock(self.overflow_pinned.lock()).values() {
+            while steal_retry(queue, &self.retry_observation).is_some() {
+                self.overflow_len.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         while steal_retry(&self.global, &self.retry_observation).is_some() {
             self.global_len.fetch_sub(1, Ordering::AcqRel);
         }

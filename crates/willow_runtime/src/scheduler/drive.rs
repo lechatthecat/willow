@@ -401,6 +401,7 @@ pub(super) struct ParallelRunState {
     /// (`stop_pool_on_exit`) only. A nested drive has its own target.
     pub(super) target: SharedTargetCheck,
     pub(super) completed: AtomicI64,
+    pub(super) slots: Option<Arc<execution_slots::ExecutionSlots>>,
 }
 
 /// One look at the drive target per terminal epoch for the whole pool. Every completion
@@ -442,6 +443,7 @@ impl ParallelRunState {
             polls: AccountingWords::new(),
             target: SharedTargetCheck::default(),
             completed: AtomicI64::new(0),
+            slots: None,
         }
     }
 
@@ -612,6 +614,27 @@ impl PersistentWorkers {
         }
     }
 
+    fn ensure_workers(&mut self, owner: &crate::runtime::Runtime, workers: usize) {
+        while self.senders.len() < workers {
+            if std::ptr::eq(owner, crate::runtime::current()) {
+                self.start_worker(Some(crate::runtime::current()), run_parallel_worker);
+            } else {
+                let weak = owner
+                    .service_owner
+                    .get()
+                    .expect("persistent workers require a shared runtime")
+                    .clone();
+                self.start_worker(None, move |worker, target, state, deadline| {
+                    // The synchronous drive keeps its owner alive until every
+                    // callback returns. Idle workers hold only a Weak, so the
+                    // runtime does not own a strong cycle through its own pool.
+                    let owner = weak.upgrade().expect("active drive retains its runtime");
+                    run_parallel_worker_in(&owner, worker, target, state, deadline);
+                });
+            }
+        }
+    }
+
     /// The runner owns the services used by this worker. Production supplies
     /// the runtime driver; isolated fixtures can supply their own executor.
     /// A `serving` runtime is selected on the worker thread, so its implicit
@@ -734,39 +757,35 @@ pub(super) fn sched_run_parallel_in(
     // the configured worker count in `require_static_mut_task_start`.
     let static_mut = owner.single_worker_statics.load(Ordering::Acquire);
     let workers = if static_mut { 1 } else { workers.max(1) };
+    let configured_workers = workers;
     let workers = workers.max(owner.affinities.required_workers());
     if !static_mut_workers_allowed(static_mut, workers) {
         crate::panic_context::fatal_invariant(
             "static mut requires single-worker execution; set WILLOW_WORKERS=1 or use immutable static Atomic/Mutex values",
         );
     }
-    while pool.senders.len() < workers {
-        if std::ptr::eq(owner, crate::runtime::current()) {
-            pool.start_worker(Some(crate::runtime::current()), run_parallel_worker);
-        } else {
-            let weak = owner
-                .service_owner
-                .get()
-                .expect("persistent workers require a shared runtime")
-                .clone();
-            pool.start_worker(None, move |worker, target, state, deadline| {
-                // The synchronous drive keeps its owner alive until every
-                // callback returns. Idle workers hold only a Weak, so the
-                // runtime does not own a strong cycle through its own pool.
-                let owner = weak.upgrade().expect("active drive retains its runtime");
-                run_parallel_worker_in(&owner, worker, target, state, deadline);
-            });
-        }
-    }
-    let state = Arc::new(ParallelRunState::new_in(
+    pool.ensure_workers(owner, workers);
+    let mut state = ParallelRunState::new_in(
         Arc::clone(&owner.scheduler().components().claims),
         Arc::clone(&owner.parking),
-    ));
-    let finished = Arc::new(ParallelCompletion::new_in(
-        workers,
+    );
+    if !static_mut {
+        state.slots = Some(Arc::new(execution_slots::ExecutionSlots::new(
+            configured_workers,
+            Arc::clone(&owner.parking),
+        )));
+    }
+    let state = Arc::new(state);
+    let mut completion = ParallelCompletion::new_in(
+        workers + usize::from(state.slots.is_some()),
         Arc::clone(&owner.parking),
-    ));
+    );
+    completion.notify_at = usize::from(state.slots.is_some());
+    let finished = Arc::new(completion);
     for sender in pool.senders.iter().take(workers) {
+        if let Some(slots) = &state.slots {
+            slots.add_worker();
+        }
         sender
             .send(WorkerDrive {
                 target,
@@ -776,7 +795,50 @@ pub(super) fn sched_run_parallel_in(
             })
             .expect("scheduler worker terminated");
     }
-    finished.wait_in(owner);
+    if let Some(slots) = &state.slots {
+        let mut joined = workers;
+        let mut next_scan = Instant::now() + execution_slots::MONITOR_PERIOD;
+        loop {
+            let generation = owner.parking.completion_generation();
+            crate::gc::relocatable_safepoint_in(owner);
+            if finished.remaining.load(Ordering::SeqCst) == 1 {
+                finished.finish();
+                break;
+            }
+            if Instant::now() >= next_scan {
+                // Membership is owned by this driver. Add before publication,
+                // while at least one member remains; zero is never resurrected.
+                let additions = slots.monitor();
+                if !state.stop.load(Ordering::Acquire)
+                    && deadline.is_none_or(|d| crate::timer::scheduler_now() < d)
+                    && finished.remaining.load(Ordering::SeqCst) > 1
+                {
+                    for _ in 0..additions {
+                        slots.add_worker();
+                        pool.ensure_workers(owner, joined + 1);
+                        finished.add();
+                        pool.senders[joined]
+                            .send(WorkerDrive {
+                                target,
+                                state: state.clone(),
+                                deadline,
+                                finished: finished.clone(),
+                            })
+                            .expect("scheduler worker terminated");
+                        joined += 1;
+                    }
+                }
+                next_scan = Instant::now() + execution_slots::MONITOR_PERIOD;
+            }
+            owner.parking.wait_completion_timeout(
+                owner,
+                generation,
+                next_scan.saturating_duration_since(Instant::now()),
+            );
+        }
+    } else {
+        finished.wait_in(owner);
+    }
     state.completed.load(Ordering::Acquire)
 }
 
@@ -786,6 +848,7 @@ pub(super) fn sched_run_parallel_in(
 pub(super) struct ParallelCompletion {
     pub(super) parking: Arc<parking::Parking>,
     pub(super) remaining: AtomicUsize,
+    notify_at: usize,
 }
 
 impl ParallelCompletion {
@@ -798,11 +861,19 @@ impl ParallelCompletion {
         Self {
             parking,
             remaining: AtomicUsize::new(workers),
+            notify_at: 0,
         }
     }
 
+    pub(super) fn add(&self) {
+        assert!(
+            self.remaining.fetch_add(1, Ordering::SeqCst) > 0,
+            "joining a completed drive"
+        );
+    }
+
     pub(super) fn finish(&self) {
-        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == self.notify_at + 1 {
             self.parking.notify_all();
         }
     }
@@ -842,6 +913,7 @@ pub(super) fn run_parallel_worker_in(
     state: Arc<ParallelRunState>,
     deadline: Option<Instant>,
 ) {
+    let _slot = state.slots.as_ref().map(|slots| slots.enter(worker));
     crate::stack_overflow::protect_current_thread();
     SCHED_RUN_DEPTH.with(|depth| depth.set(1));
     // An unwind out of the run loop must still unregister: a worker that dies
@@ -1622,6 +1694,9 @@ pub(super) fn scheduler_run_loop_in(
         // Snapshot before stop/target/GC observations: their notifications
         // must remain visible even if they race the later registration.
         let wake_generation = owner.parking.generation();
+        if let Some(slots) = shared.and_then(|state| state.slots.as_ref()) {
+            slots.yield_to_returner(owner);
+        }
         if SPAWN_NOTIFICATION_PENDING.with(|pending| pending.replace(false)) {
             owner.parking.notify_idle();
         }

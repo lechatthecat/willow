@@ -124,9 +124,11 @@ fn rerouted_task_reaches_its_owner_without_waking_idle_thieves() {
             .load(Ordering::Relaxed),
         before + 1
     );
-    // Without a local queue the reroute falls back to the shared queue.
+    assert_eq!(queues.pop_for_worker(0), Some(65));
+    // A mid-drive owner has its own affinity inbox even without a local deque.
     queues.push_rerouted(9, 66);
-    assert_eq!(queues.pop_for_worker(0), Some(66));
+    assert_eq!(queues.pop_for_worker(0), None);
+    assert_eq!(queues.pop_for_worker(9), Some(66));
 }
 
 /// A task bound to one worker is never visible to thieves: stealing it would
@@ -172,9 +174,10 @@ fn pinned_tasks_are_never_stolen_and_share_turns_with_the_fifo_lane() {
     });
     assert_eq!(queues.len(), 0);
 
-    // Out-of-range owners fall back to the shared reroute path.
+    // Mid-drive owners retain the same non-stealable affinity contract.
     queues.push_pinned(9, 40);
-    assert_eq!(queues.pop_for_worker(0), Some(40));
+    assert_eq!(queues.pop_for_worker(0), None);
+    assert_eq!(queues.pop_for_worker(9), Some(40));
     queues.push_pinned(1, 41);
     queues.clear();
     assert_eq!(queues.len(), 0);

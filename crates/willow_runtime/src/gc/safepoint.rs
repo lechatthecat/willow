@@ -727,13 +727,14 @@ pub(crate) unsafe fn run_blocking<T>(work: impl FnOnce() -> T) -> T {
     // SAFETY: The blocking region leaves no live unregistered movable reference and resumes
     // mutator access only after reentry.
     let _idle = unsafe { IdleMutator::enter() };
+    let _slot = crate::scheduler::execution_slots::BlockingCall::enter();
     work()
 }
 
 /// Foreign code inside a region can still request a collection. It runs as an
 /// ordinary mutator, since parking there would otherwise end the region, then
 /// the region resumes for whatever the foreign code does next.
-pub(super) struct RegionReentry(bool);
+pub(super) struct RegionReentry(bool, bool);
 
 impl RegionReentry {
     pub(super) fn enter() -> Self {
@@ -741,11 +742,13 @@ impl RegionReentry {
         let coord = willow_abi::sync::recover_lock(runtime().coord.0.lock());
         let inside = coord.parked.contains(&id);
         drop(coord);
+        let mut slot_reentry = false;
         if inside {
+            slot_reentry = crate::scheduler::blocking_exit();
             // SAFETY: a running thread is parked only by its own region.
             drop(unsafe { IdleMutator::from_raw(true) });
         }
-        Self(inside)
+        Self(inside, slot_reentry)
     }
 }
 
@@ -754,6 +757,9 @@ impl Drop for RegionReentry {
         if self.0 {
             // SAFETY: the foreign caller already holds the region contract.
             unsafe { IdleMutator::enter() }.into_raw();
+            if self.1 {
+                crate::scheduler::blocking_enter();
+            }
         }
     }
 }
