@@ -1904,6 +1904,83 @@ fn local_selectors_accept_unique_names_and_disambiguate_shadowing() {
 }
 
 #[test]
+fn invalid_locations_report_requested_coordinates_and_valid_ranges() {
+    let f = Fixture::new();
+    let source = "fn main() {\n    // 日本😀\n}\n";
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    for command in [
+        "type",
+        "symbol",
+        "refs",
+        "effects",
+        "impact",
+        "rename",
+        "references",
+        "parallel",
+    ] {
+        for (position, expected) in [
+            (
+                "0:7",
+                "invalid-location: line is out of range: requested line 0, column 7; source has 4 lines (valid line range: 1..=4)",
+            ),
+            (
+                "5:7",
+                "invalid-location: line is out of range: requested line 5, column 7; source has 4 lines (valid line range: 1..=4)",
+            ),
+            (
+                "2:0",
+                "invalid-location: column is out of range: requested line 2, column 0; valid column range: 1..=11 (Unicode scalar values, end-of-line position included)",
+            ),
+            (
+                "2:12",
+                "invalid-location: column is out of range: requested line 2, column 12; valid column range: 1..=11 (Unicode scalar values, end-of-line position included)",
+            ),
+        ] {
+            for format in ["human", "json", "ndjson"] {
+                for mode in ["--project-dir", "--source"] {
+                    // Position paths are relative to the analyzed workspace;
+                    // standalone analysis uses the entry file's directory.
+                    let file = if mode == "--source" {
+                        "main.wi"
+                    } else {
+                        "src/main.wi"
+                    };
+                    let selector = format!("{file}:{position}");
+                    let mut args = vec![command, &selector];
+                    if command == "rename" {
+                        args.extend(["other", "--dry-run"]);
+                    }
+                    args.extend([
+                        "--format",
+                        format,
+                        mode,
+                        if mode == "--source" {
+                            "src/main.wi"
+                        } else {
+                            "."
+                        },
+                    ]);
+                    let output = f.run(&args);
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    let stderr = String::from_utf8(output.stderr).unwrap();
+                    assert_eq!(output.status.code(), Some(1), "{args:?}: {stdout}{stderr}");
+                    if format == "human" {
+                        assert!(
+                            format!("{stdout}{stderr}").contains(expected),
+                            "{args:?}: {stdout}{stderr}"
+                        );
+                    } else {
+                        let value: Value = serde_json::from_str(&stdout).unwrap();
+                        assert_eq!(value["message"], expected, "{args:?}: {value}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(fs::read_to_string(f.0.join("src/main.wi")).unwrap(), source);
+}
+
+#[test]
 fn missing_position_symbols_explain_token_and_nearest_identifier() {
     let f = Fixture::new();
     fs::write(

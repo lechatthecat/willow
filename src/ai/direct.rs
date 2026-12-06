@@ -299,27 +299,39 @@ impl SourceIndex {
         let start = *line
             .checked_sub(1)
             .and_then(|i| self.lines.get(i))
-            .context("invalid-location: line is out of range")?;
+            .with_context(|| {
+                format!(
+                    "invalid-location: line is out of range: requested line {line}, column {column}; source has {} lines (valid line range: 1..={})",
+                    self.lines.len(), self.lines.len()
+                )
+            })?;
         let end = self.lines.get(line).copied().unwrap_or(self.text.len());
         let text = self.text[start..end]
             .strip_suffix('\n')
             .unwrap_or(&self.text[start..end]);
         let text = text.strip_suffix('\r').unwrap_or(text);
-        let column = column
+        column
             .checked_sub(1)
-            .context("invalid-location: column is zero")?;
-        let index = self.line_characters[line - 1]
-            .checked_add(column)
-            .context("invalid-location: column overflow")?;
-        let byte = *self
-            .characters
-            .get(index)
-            .context("invalid-location: column is out of range")?;
-        ensure!(
-            byte <= start + text.len(),
-            "invalid-location: column is out of range"
-        );
-        Ok(byte)
+            .and_then(|column| self.line_characters[line - 1].checked_add(column))
+            .and_then(|index| self.characters.get(index).copied())
+            .filter(|&byte| byte <= start + text.len())
+            .with_context(|| {
+                // Existing scalar indexes give the range without rescanning the
+                // line. Only stripped ASCII CR/LF bytes need to be subtracted.
+                // Compute and format it only on the error path.
+                let end_character = self
+                    .line_characters
+                    .get(line)
+                    .copied()
+                    .unwrap_or(self.characters.len() - 1);
+                let max_column = end_character
+                    - self.line_characters[line - 1]
+                    - (end - start - text.len())
+                    + 1;
+                format!(
+                    "invalid-location: column is out of range: requested line {line}, column {column}; valid column range: 1..={max_column} (Unicode scalar values, end-of-line position included)"
+                )
+            })
     }
     pub fn position(&self, byte: usize) -> Result<(usize, usize)> {
         ensure!(
@@ -2593,6 +2605,64 @@ mod tests {
                     index.lines.len(),
                     index.search_steps.get()
                 );
+            }
+        }
+    }
+    #[test]
+    fn source_positions_report_exact_ranges_at_boundaries() {
+        for text in [
+            "",
+            "a",
+            "日本😀",
+            "e\u{301}",
+            "\r",
+            "\n",
+            "\r\n",
+            "a\n\n日\r\nlast\r",
+            "a\r\r\n",
+        ] {
+            let source = SourceIndex::new(text.into());
+            let lines: Vec<_> = text.split('\n').collect();
+            for line in [0, lines.len() + 1, usize::MAX] {
+                for column in [0, 7, usize::MAX] {
+                    assert_eq!(
+                        source.byte(line, column).unwrap_err().to_string(),
+                        format!(
+                            "invalid-location: line is out of range: requested line {line}, column {column}; source has {} lines (valid line range: 1..={})",
+                            lines.len(),
+                            lines.len()
+                        ),
+                        "source {text:?}",
+                    );
+                }
+            }
+            let mut start = 0;
+            for (i, raw) in lines.iter().enumerate() {
+                let line = i + 1;
+                let content = raw.strip_suffix('\r').unwrap_or(raw);
+                let max_column = content.chars().count() + 1;
+                for column in [0, max_column + 1, usize::MAX] {
+                    assert_eq!(
+                        source.byte(line, column).unwrap_err().to_string(),
+                        format!(
+                            "invalid-location: column is out of range: requested line {line}, column {column}; valid column range: 1..={max_column} (Unicode scalar values, end-of-line position included)"
+                        ),
+                        "source {text:?}",
+                    );
+                }
+                for (i, byte) in content
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(content.len()))
+                    .enumerate()
+                {
+                    assert_eq!(
+                        source.byte(line, i + 1).unwrap(),
+                        start + byte,
+                        "source {text:?}"
+                    );
+                }
+                start += raw.len() + 1;
             }
         }
     }
