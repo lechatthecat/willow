@@ -428,7 +428,7 @@ fn compile_expansion_promptly(source: &str) -> (std::process::Output, String) {
         .arg(&*runtime)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .test_spawn_timeout(std::time::Duration::from_secs(20))
         .unwrap();
     let (output, timed_out) = wait_promptly(child);
     let _ = std::fs::remove_file(source_path);
@@ -442,19 +442,8 @@ fn compile_expansion_promptly(source: &str) -> (std::process::Output, String) {
     (output, binary_path)
 }
 
-fn wait_promptly(mut child: std::process::Child) -> (std::process::Output, bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut timed_out = false;
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() >= deadline {
-            timed_out = true;
-            child.kill().unwrap();
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let output = child.wait_with_output().unwrap();
-    (output, timed_out)
+fn wait_promptly(child: TestChild) -> (std::process::Output, bool) {
+    wait_with_timeout(child, std::time::Duration::from_secs(20))
 }
 
 #[track_caller]
@@ -1099,7 +1088,7 @@ fn main() {
         .env("WILLOW_GC_STRESS", "alloc")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .test_spawn_timeout(std::time::Duration::from_secs(20))
         .unwrap();
     let (output, timed_out) = wait_promptly(child);
     remove_output_artifacts(&binary_path);

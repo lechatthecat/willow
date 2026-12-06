@@ -1,0 +1,27 @@
+nextest-version = "0.9.114"
+
+[profile.ci]
+# Bound memory and compiler/link contention independently of runner CPU count.
+test-threads = 2
+fail-fast = false
+retries = 0
+status-level = "pass"
+final-status-level = "slow"
+slow-timeout = { period = "60s", terminate-after = 15, grace-period = "5s" }
+leak-timeout = "5s"
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = true
+store-failure-output = true
+
+[[profile.ci.overrides]]
+# Integration subprocesses have independent compile/run deadlines and cleanup.
+# Do not kill their owning test midway through cleanup of a separate POSIX group.
+filter = "binary(=integration) | binary(=continuation_calls) | binary(=parallel_query) | binary(=source_root_lifetimes) | binary(=spawn_argument_order)"
+slow-timeout = { period = "60s" }
+
+[[profile.ci.overrides]]
+filter = "test(gc::stress_viewpoint_tests)"
+threads-required = 2
+slow-timeout = { period = "60s", terminate-after = 30 }

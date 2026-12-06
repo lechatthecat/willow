@@ -3,6 +3,7 @@
     reason = "Integration test helpers intentionally fail on invalid fixtures"
 )]
 
+use crate::support::TestCommand as _;
 use serde_json::Value;
 use std::{
     fs,
@@ -26,7 +27,7 @@ impl Fixture {
         Command::new(env!("CARGO_BIN_EXE_willow"))
             .current_dir(&self.0)
             .args(args)
-            .output()
+            .test_output()
             .unwrap()
     }
     fn query(&self, selector: &str, extra: &[&str]) -> Value {
@@ -1315,7 +1316,7 @@ fn parallel_query_rewrite_cleanup_exact_execution_before_and_after_recovery() {
                     let output = Command::new(f.0.join("program"))
                         .current_dir(&f.0)
                         .env("WILLOW_WORKERS", workers)
-                        .output()
+                        .test_output()
                         .unwrap();
                     let stdout = String::from_utf8(output.stdout).unwrap();
                     let stderr = String::from_utf8_lossy(&output.stderr);

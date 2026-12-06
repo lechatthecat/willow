@@ -28,7 +28,7 @@ fn compile_fixture(source: &str, flags: &[&str]) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["build", &path, "-o", &binary])
         .args(flags)
-        .output()
+        .test_output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     #[cfg(windows)]
@@ -38,7 +38,7 @@ fn compile_fixture(source: &str, flags: &[&str]) -> (String, String) {
             .to_command();
         let edited = edit
             .args(["/NOLOGO", "/STACK:8388608", &binary])
-            .output()
+            .test_output()
             .unwrap();
         assert!(edited.status.success(), "{edited:?}");
     }
@@ -64,39 +64,9 @@ fn run_fixture(binary: &str, args: &[&str], env: &[(&str, &str)]) -> std::proces
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = shared_child::SharedChild::spawn(&mut command).unwrap();
-    std::thread::scope(|scope| {
-        use std::io::Read;
-        let mut stdout = child.take_stdout().unwrap();
-        let mut stderr = child.take_stderr().unwrap();
-        let out = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).unwrap();
-            bytes
-        });
-        let err = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).unwrap();
-            bytes
-        });
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waiting = &child;
-        scope.spawn(move || {
-            let _ = tx.send(waiting.wait());
-        });
-        let status = match rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(status) => status.unwrap(),
-            Err(error) => {
-                let _ = child.kill();
-                panic!("enum reduction process exceeded hang guard: {error}");
-            }
-        };
-        std::process::Output {
-            status,
-            stdout: out.join().unwrap(),
-            stderr: err.join().unwrap(),
-        }
-    })
+    command
+        .test_output_timeout(Duration::from_secs(60))
+        .unwrap()
 }
 
 fn cleanup(path: &str, binary: &str) {

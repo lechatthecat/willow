@@ -493,7 +493,7 @@ fn test_build_uses_rust_runtime_without_generated_c_artifacts() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let status = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .status()
+        .test_status()
         .expect("failed to run compiler");
 
     assert!(status.success(), "Rust runtime build should succeed");
@@ -507,7 +507,7 @@ fn test_build_uses_rust_runtime_without_generated_c_artifacts() {
     );
 
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
@@ -522,8 +522,6 @@ fn test_build_uses_rust_runtime_without_generated_c_artifacts() {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_link_discards_unused_function_sections() {
-    use willow_compiler::toolchain::{HostToolchain, Toolchain};
-
     let id = unique_test_id();
     let source = temp_path(format!("willow_dead_strip_{id}.c"));
     let object = temp_path(format!("willow_dead_strip_{id}.o"));
@@ -536,22 +534,25 @@ fn test_link_discards_unused_function_sections() {
     assert!(
         Command::new("cc")
             .args(["-ffunction-sections", "-c", &source, "-o", &object])
-            .status()
+            .test_status()
             .unwrap()
             .success()
     );
     let runtime = build_runtime_staticlib(false);
     for strip_symbols in [false, true] {
-        let mut options = willow_compiler::CompilerOptions::debug();
-        options.target.emit_debug_info = false; // This fixture is C, not Willow.
-        options.target.strip_symbols = strip_symbols;
-        assert!(
-            HostToolchain::new(&options.target)
-                .link(Path::new(&object), &runtime, &binary)
-                .unwrap()
-                .success()
-        );
-        assert!(Command::new(&binary).status().unwrap().success());
+        let linked = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "toolchain::native_link_fixture", "--nocapture"])
+            .env("WILLOW_LINK_FIXTURE_OBJECT", &object)
+            .env("WILLOW_LINK_FIXTURE_RUNTIME", &*runtime)
+            .env("WILLOW_LINK_FIXTURE_BINARY", &binary)
+            .env(
+                "WILLOW_LINK_FIXTURE_STRIP",
+                if strip_symbols { "1" } else { "0" },
+            )
+            .test_compile_output(std::time::Duration::from_secs(600))
+            .unwrap();
+        assert!(linked.status.success(), "{linked:?}");
+        assert!(Command::new(&binary).test_status().unwrap().success());
         if !strip_symbols {
             use object::{Object, ObjectSymbol};
             let bytes = fs::read(&binary).unwrap();
@@ -567,6 +568,27 @@ fn test_link_discards_unused_function_sections() {
     let _ = fs::remove_file(source);
     let _ = fs::remove_file(object);
     remove_output_artifacts(&binary);
+}
+
+/// Invoke the real linker API inside a bounded, tree-owned fixture process.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_link_fixture() {
+    let Some(object) = std::env::var_os("WILLOW_LINK_FIXTURE_OBJECT") else {
+        return;
+    };
+    use willow_compiler::toolchain::{HostToolchain, Toolchain};
+    let runtime = std::env::var_os("WILLOW_LINK_FIXTURE_RUNTIME").unwrap();
+    let binary = std::env::var("WILLOW_LINK_FIXTURE_BINARY").unwrap();
+    let mut options = willow_compiler::CompilerOptions::debug();
+    options.target.emit_debug_info = false; // This fixture is C, not Willow.
+    options.target.strip_symbols = std::env::var("WILLOW_LINK_FIXTURE_STRIP").as_deref() == Ok("1");
+    assert!(
+        HostToolchain::new(&options.target)
+            .link(Path::new(&object), Path::new(&runtime), &binary)
+            .unwrap()
+            .success()
+    );
 }
 
 /// Relocation emitted by the unmodified native ObjectModule import policy.
@@ -658,7 +680,7 @@ fn test_runtime_calls_follow_native_import_policy() {
             let direct = target_direct && !explicit_runtime;
             let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
             command.args(["build", &source, "-o", &binary, mode]);
-            // RuntimeStaticlib holds the build lock. Only retain that guard
+            // RuntimeStaticlib owns a private snapshot. Only retain it
             // when the subprocess bypasses automatic runtime resolution.
             let runtime = explicit_runtime.then(|| build_runtime_staticlib(mode == "--release"));
             if let Some(runtime) = &runtime {
@@ -667,7 +689,7 @@ fn test_runtime_calls_follow_native_import_policy() {
             let output = command
                 .env_remove("WILLOW_RUNTIME_LIB")
                 .env("WILLOW_KEEP_OBJECT", "1")
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -746,7 +768,7 @@ fn test_runtime_calls_follow_native_import_policy() {
             if !direct {
                 assert_eq!(actual_fallback, fallback_flags);
             }
-            let output = Command::new(&binary).output().unwrap();
+            let output = Command::new(&binary).test_output().unwrap();
             assert!(output.status.success());
             assert_eq!(output.stdout, b"42\n");
         }
@@ -786,7 +808,7 @@ fn test_runtime_lib_relocatable_bundle() {
             .env_remove("WILLOW_RUNTIME_LIB")
             .env("CARGO_TARGET_DIR", &blocked_target)
             .args(["run", "hello.wi", mode])
-            .output()
+            .test_output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"42\n");
@@ -802,7 +824,7 @@ fn test_runtime_lib_relocatable_bundle() {
         } else {
             command.env("WILLOW_RUNTIME_LIB", "missing-runtime");
         }
-        let output = command.output().unwrap();
+        let output = command.test_output().unwrap();
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("missing-runtime"));
     }
@@ -838,12 +860,12 @@ fn main() {
             "--runtime-lib",
             runtime_lib.to_str().unwrap(),
         ])
-        .status()
+        .test_status()
         .expect("failed to run compiler");
 
     assert!(status.success(), "--runtime-lib build should succeed");
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
     assert!(out.status.success(), "override binary failed: {out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "55\noverride\n");
@@ -875,12 +897,12 @@ fn main() {
     let status = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
         .env("WILLOW_RUNTIME_LIB", &runtime_lib)
-        .status()
+        .test_status()
         .expect("failed to run compiler");
 
     assert!(status.success(), "WILLOW_RUNTIME_LIB build should succeed");
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
     assert!(out.status.success(), "override binary failed: {out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "55\n0\n");
@@ -907,7 +929,7 @@ fn test_missing_runtime_lib_reports_actionable_diagnostic() {
             "--runtime-lib",
             &missing,
         ])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     assert!(!output.status.success(), "missing runtime lib should fail");
@@ -1380,7 +1402,7 @@ fn main() {
         let output = Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["build", &source, "-o", &binary, mode])
             .env("WILLOW_KEEP_OBJECT", "1")
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -1433,7 +1455,7 @@ fn main() {
                 );
             }
         }
-        let output = Command::new(&binary).output().unwrap();
+        let output = Command::new(&binary).test_output().unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"55\n8.0\n7\n");
     }

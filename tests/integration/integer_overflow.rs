@@ -62,7 +62,7 @@ fn run_policy(source: &str, release: bool, checks: Option<bool>) -> (String, Str
     }
     let built = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(&args)
-        .output()
+        .test_output()
         .expect("failed to run compiler");
     let _ = fs::remove_file(&src_path);
     assert!(
@@ -71,7 +71,7 @@ fn run_policy(source: &str, release: bool, checks: Option<bool>) -> (String, Str
         String::from_utf8_lossy(&built.stderr)
     );
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
     remove_output_artifacts(&bin_path);
     (
@@ -820,7 +820,7 @@ fn main() {
             .arg("run")
             .arg(root.join("main.wi"))
             .args([mode, "--overflow-checks", checks])
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             result.status.success(),

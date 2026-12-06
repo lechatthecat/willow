@@ -34,7 +34,7 @@ fn compile_and_run_repeatedly(source: &str, runs: usize, env: &[(&str, &str)]) -
     let compiler = env!("CARGO_BIN_EXE_willow");
     let compiled = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("compile scheduler fixture");
     assert!(
         compiled.status.success(),
@@ -47,7 +47,7 @@ fn compile_and_run_repeatedly(source: &str, runs: usize, env: &[(&str, &str)]) -
     for run in 0..runs {
         let output = Command::new(&bin_path)
             .envs(env.iter().map(|(k, v)| (*k, *v)))
-            .output()
+            .test_output()
             .expect("run scheduler fixture");
         assert!(
             output.status.success(),

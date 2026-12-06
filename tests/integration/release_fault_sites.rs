@@ -54,7 +54,7 @@ fn run_flags(source: &str, flags: &[&str]) -> (String, bool) {
     args.extend_from_slice(flags);
     let build = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(&args)
-        .output()
+        .test_output()
         .expect("failed to run compiler");
     assert!(
         build.status.success(),
@@ -62,7 +62,7 @@ fn run_flags(source: &str, flags: &[&str]) -> (String, bool) {
         String::from_utf8_lossy(&build.stderr)
     );
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
     let _ = std::fs::remove_file(&src_path);
     remove_output_artifacts(&bin_path);

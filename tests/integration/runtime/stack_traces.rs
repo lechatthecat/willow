@@ -81,11 +81,11 @@ fn callchain_03_release_build_omits_chain() {
     let status = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path, "--release"])
         .stderr(Stdio::null())
-        .status()
+        .test_status()
         .expect("failed to run compiler");
     assert!(status.success(), "release build failed");
 
-    let out = Command::new(&bin_path).output().expect("run failed");
+    let out = Command::new(&bin_path).test_output().expect("run failed");
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

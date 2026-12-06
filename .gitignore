@@ -136,3 +136,7 @@ AGENTS.md
 !/benches/gc_acceptance/test_suite.py
 !/benches/gc_acceptance/observation_check.py
 !/benches/gc_acceptance/test_native.py
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]

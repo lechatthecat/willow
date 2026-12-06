@@ -138,7 +138,7 @@ fn u8_scalar_rejects_invalid_literals_and_mixing() {
         fs::write(&path, format!("fn main() {{ {body} }}")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["check", &path])
-            .output()
+            .test_output()
             .unwrap();
         let _ = fs::remove_file(path);
         assert!(!out.status.success(), "accepted: {body}");
@@ -173,7 +173,7 @@ fn main() { println(add(255, 1)); println(narrow(128).unwrap()); println(shift(2
         .unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["check", &path])
-            .output()
+            .test_output()
             .unwrap();
         let _ = fs::remove_file(path);
         assert!(!out.status.success(), "accepted unsafe no_panic: {body}");
@@ -257,7 +257,7 @@ fn u8_scalar_ai_type_output() {
     fs::write(&path, "fn identity(x: u8) -> u8 { return x; } fn main() {}").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["type", "identity", "--source", &path, "--format", "json"])
-        .output()
+        .test_output()
         .unwrap();
     let _ = fs::remove_file(path);
     assert!(

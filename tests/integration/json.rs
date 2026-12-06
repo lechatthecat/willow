@@ -308,7 +308,7 @@ fn json_effect_queries_read_embedded_source() {
                 "--all",
                 "--explain",
             ])
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),

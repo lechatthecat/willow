@@ -1,6 +1,7 @@
 //! Scalable GC bitmap boundaries: twenty class and twenty async-frame
 //! perspectives. Each reference is read after both minor and full collection.
 use super::support::compile_and_run_with_env;
+use crate::support::TestCommand as _;
 
 fn check_class(count: usize, stress: &str) {
     let fields = (0..count)
@@ -290,7 +291,7 @@ fn repeated_wide_class_sites_emit_one_bitmap_descriptor() {
         let output = Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["build", &src, "-o", &bin])
             .env("WILLOW_KEEP_OBJECT", "1")
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -313,7 +314,7 @@ fn repeated_wide_class_sites_emit_one_bitmap_descriptor() {
         let output = Command::new(&bin)
             .env("WILLOW_GC_STRESS", "minor")
             .env("WILLOW_WORKERS", "1")
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),

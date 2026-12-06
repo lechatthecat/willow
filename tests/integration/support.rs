@@ -4,7 +4,12 @@ pub(super) use std::fs;
 pub(super) use std::path::{Path, PathBuf};
 pub(super) use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+#[path = "process.rs"]
+mod process;
+pub(super) use process::TestCommand;
+pub(super) use process::{TestChild, wait_with_timeout};
 
 pub(super) static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -40,14 +45,13 @@ pub(super) fn contains_path_fragment(haystack: &str, slash_fragment: &str) -> bo
 
 pub(super) struct RuntimeStaticlib {
     path: PathBuf,
-    toolchain: willow_compiler::toolchain::HostToolchain,
+    root: PathBuf,
 }
 
 impl RuntimeStaticlib {
     /// The name a bundle must use: `path` may be a process-private link.
     pub(super) fn archive_name(&self) -> std::ffi::OsString {
-        let origin = self.toolchain.runtime_library_origin(&self.path);
-        origin.file_name().unwrap().to_owned()
+        self.path.file_name().unwrap().to_owned()
     }
 }
 
@@ -64,9 +68,50 @@ impl AsRef<std::ffi::OsStr> for RuntimeStaticlib {
     }
 }
 
+impl Drop for RuntimeStaticlib {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 pub(super) fn build_runtime_staticlib(release: bool) -> RuntimeStaticlib {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let root = target.join("runtime-fixtures").join(unique_test_id());
+    fs::create_dir_all(&root).unwrap();
+    let mut runtime = RuntimeStaticlib {
+        path: PathBuf::new(),
+        root,
+    };
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "support::runtime_staticlib_fixture",
+            "--nocapture",
+        ])
+        .env("WILLOW_RUNTIME_FIXTURE_DIR", &runtime.root)
+        .env(
+            "WILLOW_RUNTIME_FIXTURE_RELEASE",
+            if release { "1" } else { "0" },
+        )
+        .test_compile_output(Duration::from_secs(600))
+        .unwrap();
+    assert!(output.status.success(), "runtime build failed: {output:?}");
+    runtime.path = runtime
+        .root
+        .join(fs::read_to_string(runtime.root.join("archive-name")).unwrap());
+    runtime
+}
+
+/// Cargo's build/lock waits must also belong to a deadline-owned process tree.
+#[test]
+fn runtime_staticlib_fixture() {
+    let Some(root) = std::env::var_os("WILLOW_RUNTIME_FIXTURE_DIR").map(PathBuf::from) else {
+        return;
+    };
     use willow_compiler::toolchain::Toolchain;
-    let mut options = if release {
+    let mut options = if std::env::var("WILLOW_RUNTIME_FIXTURE_RELEASE").as_deref() == Ok("1") {
         willow_compiler::CompilerOptions::release()
     } else {
         willow_compiler::CompilerOptions::debug()
@@ -76,7 +121,18 @@ pub(super) fn build_runtime_staticlib(release: bool) -> RuntimeStaticlib {
     let path = toolchain
         .resolve_runtime_library()
         .expect("runtime build failed");
-    RuntimeStaticlib { path, toolchain }
+    let origin = toolchain.runtime_library_origin(&path);
+    let name = origin.file_name().unwrap();
+    let snapshot = root.join(name);
+    // Unix builds replace the artifact, so a hard link retains the resolved
+    // inode. Windows holds the build lock while we copy the archive privately.
+    #[cfg(unix)]
+    if fs::hard_link(&path, &snapshot).is_err() {
+        fs::copy(&path, &snapshot).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::copy(&path, &snapshot).unwrap();
+    fs::write(root.join("archive-name"), name.to_str().unwrap()).unwrap();
 }
 
 pub(super) fn collect_wi_files(root: &str) -> Vec<String> {
@@ -124,7 +180,7 @@ pub(super) fn compile_and_run(source: &str) -> (String, bool) {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {
@@ -142,7 +198,7 @@ pub(super) fn compile_and_run(source: &str) -> (String, bool) {
     }
 
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
@@ -176,7 +232,7 @@ fn compile_and_run_with_build_args(source: &str, build_args: &[&str]) -> (String
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
         .args(build_args)
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {
@@ -194,7 +250,7 @@ fn compile_and_run_with_build_args(source: &str, build_args: &[&str]) -> (String
     }
 
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
@@ -203,43 +259,6 @@ fn compile_and_run_with_build_args(source: &str, build_args: &[&str]) -> (String
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         out.status.success(),
-    )
-}
-
-/// Drain both pipes while enforcing the process deadline. Waiting before
-/// reading can block a verbose child on a full pipe instead of its program.
-fn wait_with_timeout(
-    mut child: std::process::Child,
-    timeout: Duration,
-) -> (std::process::Output, bool) {
-    fn reader(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes)
-                .expect("failed to read child output");
-            bytes
-        })
-    }
-    let stdout = reader(child.stdout.take().expect("stdout must be piped"));
-    let stderr = reader(child.stderr.take().expect("stderr must be piped"));
-    let deadline = Instant::now() + timeout;
-    let (status, timed_out) = loop {
-        match child.try_wait().expect("failed to poll binary") {
-            Some(status) => break (status, false),
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                break (child.wait().expect("failed to reap binary"), true);
-            }
-            None => std::thread::sleep(Duration::from_millis(5)),
-        }
-    };
-    (
-        std::process::Output {
-            status,
-            stdout: stdout.join().expect("stdout reader panicked"),
-            stderr: stderr.join().expect("stderr reader panicked"),
-        },
-        timed_out,
     )
 }
 
@@ -260,13 +279,13 @@ fn timeout_reader_child() {
     }
 }
 
-fn output_child(mode: &str) -> std::process::Child {
+fn output_child(mode: &str) -> TestChild {
     Command::new(std::env::current_exe().unwrap())
         .args(["support::timeout_reader_child", "--exact", "--nocapture"])
         .env("WILLOW_TIMEOUT_READER_CHILD", mode)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .test_spawn()
         .unwrap()
 }
 
@@ -325,7 +344,7 @@ pub(super) fn compile_and_run_with_env_timeout(
     for (key, value) in env {
         compiler_cmd.env(key, value);
     }
-    let compiled = compiler_cmd.output().expect("failed to run compiler");
+    let compiled = compiler_cmd.test_output().expect("failed to run compiler");
     if !compiled.status.success() {
         let combined = format!(
             "{}{}",
@@ -342,7 +361,7 @@ pub(super) fn compile_and_run_with_env_timeout(
     for (key, value) in env {
         command.env(key, value);
     }
-    let child = command.spawn().expect("failed to run binary");
+    let child = command.test_spawn().expect("failed to run binary");
     let (output, timed_out) = wait_with_timeout(child, timeout);
 
     let _ = fs::remove_file(&src_path);
@@ -369,7 +388,7 @@ pub(super) fn compile_and_run_check_exit(source: &str) -> (String, bool) {
     let status = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
         .stderr(Stdio::null())
-        .status()
+        .test_status()
         .expect("failed to run compiler");
 
     if !status.success() {
@@ -379,7 +398,7 @@ pub(super) fn compile_and_run_check_exit(source: &str) -> (String, bool) {
     }
 
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
@@ -416,7 +435,7 @@ pub(super) fn compile_and_run_gc_stress_mode(source: &str, mode: &str) -> (Strin
     let compiler = env!("CARGO_BIN_EXE_willow");
     let compiler_output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !compiler_output.status.success() {
@@ -434,7 +453,7 @@ pub(super) fn compile_and_run_gc_stress_mode(source: &str, mode: &str) -> (Strin
 
     let out = Command::new(&bin_path)
         .env("WILLOW_GC_STRESS", mode)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
@@ -469,7 +488,7 @@ pub(super) fn compile_and_run_with_env(source: &str, env: &[(&str, &str)]) -> (S
     for (key, value) in env {
         compiler_cmd.env(key, value);
     }
-    let compiled = compiler_cmd.output().expect("failed to run compiler");
+    let compiled = compiler_cmd.test_output().expect("failed to run compiler");
 
     if !compiled.status.success() {
         let _ = fs::remove_file(&src_path);
@@ -486,7 +505,7 @@ pub(super) fn compile_and_run_with_env(source: &str, env: &[(&str, &str)]) -> (S
     for (key, value) in env {
         cmd.env(key, value);
     }
-    let out = cmd.output().expect("failed to run binary");
+    let out = cmd.test_output().expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
     remove_output_artifacts(&bin_path);
@@ -636,7 +655,7 @@ fn collect_codegen_events_detail(
     if inline_reads {
         command.env("WILLOW_PANIC_DEPTH_LOAD_LOG", "1");
     }
-    let output = command.output().expect("failed to run compiler");
+    let output = command.test_output().expect("failed to run compiler");
     assert!(
         output.status.success(),
         "compilation failed:\n{}\n{}",
@@ -798,7 +817,7 @@ pub(super) fn compile_and_measure_text_bytes_with_overflow(
     if let Some(checks) = overflow_checks {
         command.arg(format!("--overflow-checks={checks}"));
     }
-    let output = command.output().expect("failed to run compiler");
+    let output = command.test_output().expect("failed to run compiler");
     assert!(
         output.status.success(),
         "compilation failed:\n{}\n{}",
@@ -847,7 +866,7 @@ pub(super) fn compile_and_collect_defined_symbols(
     for (key, value) in env {
         command.env(key, value);
     }
-    let output = command.output().expect("failed to run compiler");
+    let output = command.test_output().expect("failed to run compiler");
     assert!(
         output.status.success(),
         "compilation failed:\n{}\n{}",
@@ -887,7 +906,7 @@ pub(super) fn compile_and_run_with_program_args(
     let status = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
         .stderr(Stdio::null())
-        .status()
+        .test_status()
         .expect("failed to run compiler");
 
     if !status.success() {
@@ -898,7 +917,7 @@ pub(super) fn compile_and_run_with_program_args(
 
     let out = Command::new(&bin_path)
         .args(program_args)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
@@ -920,7 +939,7 @@ pub(super) fn run_command_with_program_args(source: &str, program_args: &[&str])
     let mut command = Command::new(compiler);
     command.args(["run", &src_path, "--"]);
     command.args(program_args);
-    let out = command.output().expect("failed to run compiler");
+    let out = command.test_output().expect("failed to run compiler");
 
     let _ = fs::remove_file(&src_path);
     let bin_path = temp_path(format!("willow_run_{}", stem_for_test(&src_path)));
@@ -951,7 +970,7 @@ pub(super) fn compile_file_error_stderr(src_path: &str) -> String {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let out = Command::new(compiler)
         .args(["build", src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     remove_output_artifacts(&bin_path);
@@ -978,7 +997,7 @@ pub(super) fn compile_file_and_run_with_args(
     command.args(["build", src_path, "-o", &bin_path]);
     command.args(extra_args);
     command.stderr(Stdio::null());
-    let status = command.status().expect("failed to run compiler");
+    let status = command.test_status().expect("failed to run compiler");
 
     if !status.success() {
         remove_output_artifacts(&bin_path);
@@ -986,7 +1005,7 @@ pub(super) fn compile_file_and_run_with_args(
     }
 
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     remove_output_artifacts(&bin_path);
@@ -1055,28 +1074,28 @@ impl TestProject {
         if command == "build" {
             cli.args(["-o", path_str(&self.bin_path)]);
         }
-        cli.output().expect("failed to run package compiler")
+        cli.test_output().expect("failed to run package compiler")
     }
 
     pub(super) fn check(&self, entry: &str) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_willow"))
             .arg("check")
             .arg(self.root.join(entry))
-            .output()
+            .test_output()
             .expect("failed to run compiler check")
     }
 
     pub(super) fn emit_lir(&self, entry: &str) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["build", path_str(&self.root.join(entry)), "--emit-lir"])
-            .output()
+            .test_output()
             .unwrap()
     }
 
     pub(super) fn emit_hir(&self, entry: &str) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["build", path_str(&self.root.join(entry)), "--emit-hir"])
-            .output()
+            .test_output()
             .unwrap()
     }
 
@@ -1084,7 +1103,7 @@ impl TestProject {
         let src_path = self.root.join(entry);
         Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["build", path_str(&src_path), "-o", path_str(&self.bin_path)])
-            .output()
+            .test_output()
             .expect("failed to run compiler")
     }
 
@@ -1097,7 +1116,7 @@ impl TestProject {
                 path_str(&self.bin_path),
             ])
             .args(args)
-            .output()
+            .test_output()
             .expect("failed to run compiler")
     }
 
@@ -1110,7 +1129,7 @@ impl TestProject {
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .test_spawn()
             .expect("failed to run binary");
         let (output, timed_out) = wait_with_timeout(child, timeout);
         assert!(
@@ -1163,7 +1182,7 @@ impl TestProject {
                                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                                 .stdout(Stdio::piped())
                                 .stderr(Stdio::piped())
-                                .spawn()
+                                .test_spawn()
                                 .expect("failed to run binary");
                             let (output, timed_out) = wait_with_timeout(child, timeout);
                             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1226,7 +1245,7 @@ impl TestProject {
         for (key, value) in env {
             command.env(key, value);
         }
-        command.output().expect("failed to run compiler")
+        command.test_output().expect("failed to run compiler")
     }
 
     /// [`Self::compile`] with `--release`, for a perspective that must hold in
@@ -1241,13 +1260,13 @@ impl TestProject {
                 path_str(&self.bin_path),
                 "--release",
             ])
-            .output()
+            .test_output()
             .expect("failed to run compiler")
     }
 
     pub(super) fn run(&self) -> std::process::Output {
         Command::new(&self.bin_path)
-            .output()
+            .test_output()
             .expect("failed to run binary")
     }
 
@@ -1258,7 +1277,7 @@ impl TestProject {
         for (key, value) in env {
             command.env(key, value);
         }
-        command.output().expect("failed to run binary")
+        command.test_output().expect("failed to run binary")
     }
 
     /// Size in bytes of the executable the last compile produced.
@@ -1454,7 +1473,7 @@ pub(super) fn expect_compile_error(source: &str) -> bool {
     let status = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
         .stderr(Stdio::null())
-        .status()
+        .test_status()
         .expect("failed to run compiler");
 
     let _ = fs::remove_file(&src_path);
@@ -1473,7 +1492,7 @@ pub(super) fn compile_error_stderr(source: &str) -> String {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let out = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     let _ = fs::remove_file(&src_path);
@@ -1548,7 +1567,7 @@ fn compile_with_compiler_env_mode(
     for (key, value) in env {
         cmd.env(key, value);
     }
-    let out = cmd.output().expect("failed to run compiler");
+    let out = cmd.test_output().expect("failed to run compiler");
     let _ = fs::remove_file(&src_path);
     remove_output_artifacts(&bin_path);
     (
@@ -1557,9 +1576,23 @@ fn compile_with_compiler_env_mode(
     )
 }
 
-/// Compile with the mandatory Send/Sync checks, returning `(compiled_ok, stderr)`.
+/// Check the mandatory Send/Sync rules without generating or linking a binary.
+/// Callers of this helper assert semantic acceptance/diagnostics; their runtime
+/// controls use the compile-and-run helpers separately.
 pub(super) fn compile_with_data_race_check(source: &str) -> (bool, String) {
-    compile_with_compiler_env(source, &[])
+    let project = TestProject::new("concurrency_check", &[("main.wi", source)]);
+    let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+        .arg("check")
+        .arg(project.root.join("main.wi"))
+        .env_remove("WILLOW_WORKERS")
+        .env_remove("WILLOW_LIR_LOG")
+        .env("RUST_LIB_BACKTRACE", "0")
+        .test_output()
+        .expect("failed to run compiler check");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
 // ── Basic output ─────────────────────────────────────────────────────────────
@@ -1613,7 +1646,7 @@ pub(super) fn compile_and_run_with_runtime_env_split(
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
     if !output.status.success() {
         eprintln!(
@@ -1637,7 +1670,7 @@ pub(super) fn compile_and_run_with_runtime_env_split(
     }
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    let child = cmd.spawn().expect("failed to run binary");
+    let child = cmd.test_spawn().expect("failed to run binary");
     let (output, timed_out) = wait_with_timeout(child, timeout);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -1669,7 +1702,7 @@ pub(super) fn compile_with_env_and_run_combined(
     for (k, v) in compile_env {
         cmd.env(k, v);
     }
-    let output = cmd.output().expect("failed to run compiler");
+    let output = cmd.test_output().expect("failed to run compiler");
     if !output.status.success() {
         eprintln!(
             "compiler stderr:\n{}",
@@ -1681,7 +1714,7 @@ pub(super) fn compile_with_env_and_run_combined(
     }
 
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
@@ -1718,7 +1751,7 @@ pub(super) fn compile_with_env_and_run_under(
     for (k, v) in compile_env {
         cmd.env(k, v);
     }
-    let output = cmd.output().expect("failed to run compiler");
+    let output = cmd.test_output().expect("failed to run compiler");
     if !output.status.success() {
         let _ = fs::remove_file(&src_path);
         remove_output_artifacts(&bin_path);
@@ -1736,7 +1769,7 @@ pub(super) fn compile_with_env_and_run_under(
     for (k, v) in run_env {
         run.env(k, v);
     }
-    let out = run.output().expect("failed to run binary");
+    let out = run.test_output().expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
     remove_output_artifacts(&bin_path);
@@ -1762,7 +1795,7 @@ pub(super) fn compile_with_env_and_run(source: &str, env: &[(&str, &str)]) -> (S
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let output = cmd.output().expect("failed to run compiler");
+    let output = cmd.test_output().expect("failed to run compiler");
 
     if !output.status.success() {
         eprintln!(
@@ -1775,7 +1808,7 @@ pub(super) fn compile_with_env_and_run(source: &str, env: &[(&str, &str)]) -> (S
     }
 
     let out = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = fs::remove_file(&src_path);
@@ -1862,16 +1895,18 @@ fn main() {
     #[test]
     fn env_runner_reports_async_binary_failure() {
         let source = r#"
-fn work() -> i64 {
-    sleep(1);
+fn work(ready: Channel<i64>) -> i64 {
+    ready.recv();
     panic("async boom");
     return 1;
 }
 
 fn main() {
     println("started");
-    let value = work();
-    println(value);
+    let ready = Channel<i64>::new();
+    let value = spawn work(ready);
+    ready.send(1);
+    println(value.join());
 }
 "#;
         let (out, ok) = compile_and_run_with_env(source, &[("WILLOW_WORKERS", "2")]);
@@ -2196,7 +2231,7 @@ pub fn test_set_time(millis: i64) {
     let toolchain = Command::new("rustc")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--print", "sysroot"])
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         toolchain.status.success(),
@@ -2209,7 +2244,7 @@ pub fn test_set_time(millis: i64) {
         .env("RUSTUP_TOOLCHAIN", toolchain)
         .current_dir(&root)
         .args(["query", "rust-bridge", "--offline", "--format", "json"])
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         review.status.success(),
@@ -2256,7 +2291,7 @@ pub fn test_set_time(millis: i64) {
                     "--target-dir",
                 ])
                 .arg(&target)
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -2271,7 +2306,10 @@ pub fn test_set_time(millis: i64) {
         });
         compiler.arg("--runtime-lib").arg(library);
     }
-    let compiled = compiler.envs(environment.iter().copied()).output().unwrap();
+    let compiled = compiler
+        .envs(environment.iter().copied())
+        .test_output()
+        .unwrap();
     if !compiled.status.success() {
         let diagnostic = format!(
             "{}{}",
@@ -2285,7 +2323,7 @@ pub fn test_set_time(millis: i64) {
         .envs(environment.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .test_spawn()
         .unwrap();
     let (output, timed_out) = wait_with_timeout(child, Duration::from_secs(60));
     let _ = fs::remove_dir_all(&root);

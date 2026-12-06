@@ -321,7 +321,7 @@ fn sequence_text_semantic_cli_sees_each_public_api() {
                 .args([
                     command, name, "--source", &path, "--format", "json", "--all",
                 ])
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -341,7 +341,7 @@ fn sequence_text_semantic_cli_sees_each_public_api() {
         let selector = format!("{path}:{line}:{column}");
         let output = Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["type", &selector, "--source", &path, "--format", "json"])
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),

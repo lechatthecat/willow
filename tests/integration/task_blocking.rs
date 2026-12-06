@@ -165,7 +165,7 @@ fn main() {{ {starts} let p = spawn progress(); p.join(); {joins} }}
     fs::write(&source_path, source).unwrap();
     let compiled = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["build", &source_path, "-o", &binary])
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         compiled.status.success(),
@@ -179,7 +179,7 @@ fn main() {{ {starts} let p = spawn progress(); p.join(); {joins} }}
         .env("WILLOW_BLOCKING_QUEUE", "1")
         .stdout(writer.try_clone().unwrap())
         .stderr(Stdio::piped())
-        .spawn()
+        .test_spawn_timeout(Duration::from_secs(30))
         .unwrap();
     // Admit the progress task only after the kernel confirms that stdout
     // cannot accept another atomic write. Never drain the pipe before this.
@@ -209,11 +209,12 @@ fn main() {{ {starts} let p = spawn progress(); p.join(); {joins} }}
     // Read one line's worth while the writer is still alive. On Windows the
     // peeked byte count includes a pending write, and killing the writer
     // cancels that write, so its bytes would never arrive.
+    // Close our extra writer so watchdog termination also unblocks this read.
+    drop(writer);
     let mut printed = vec![0; 4096];
     let reached = full && std::io::Read::read_exact(&mut stdout, &mut printed).is_ok();
     let _ = child.kill();
     let output = child.wait_with_output().unwrap();
-    drop(writer);
     let _ = fs::remove_file(&source_path);
     let _ = fs::remove_file(&marker);
     let _ = fs::remove_file(&release);

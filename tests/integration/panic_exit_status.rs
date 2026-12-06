@@ -148,7 +148,7 @@ fn willow_run_forwards_the_panic_status() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_willow"))
         .arg("run")
         .arg(&source)
-        .output()
+        .test_output()
         .expect("run willow");
     let _ = std::fs::remove_dir_all(&dir);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -161,7 +161,7 @@ fn panic_exit_status_example_exits_with_the_panic_status() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_willow"))
         .arg("run")
         .arg("example/panic_exit_status.wi")
-        .output()
+        .test_output()
         .expect("run willow");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(PANIC_EXIT), "{stderr}");

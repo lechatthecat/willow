@@ -83,7 +83,7 @@ fn interface_leaf_return_checks_scale_only_for_nonleaf_slots() {
                 if release {
                     compile.arg("--release");
                 }
-                let output = compile.output().unwrap();
+                let output = compile.test_output().unwrap();
                 assert!(output.status.success(), "{output:?}");
                 let object = object_path(&binary);
                 let runtime = build_runtime_staticlib(release);
@@ -100,12 +100,12 @@ fn interface_leaf_return_checks_scale_only_for_nonleaf_slots() {
                         "-o",
                         &binary,
                     ])
-                    .output()
+                    .test_output()
                     .unwrap();
                 assert!(link.status.success(), "{link:?}");
                 let output = Command::new(&binary)
                     .env("WILLOW_WORKERS", "1")
-                    .output()
+                    .test_output()
                     .unwrap();
                 fs::remove_file(input).unwrap();
                 fs::remove_file(object).unwrap();

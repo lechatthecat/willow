@@ -27,7 +27,7 @@ fn test_leibniz_pi_release_output_and_optional_time_budget() {
             &bin_path,
         ])
         .stderr(Stdio::null())
-        .status()
+        .test_status()
         .expect("failed to run compiler");
     assert!(status.success(), "leibniz_pi.wi failed to compile");
 
@@ -35,7 +35,7 @@ fn test_leibniz_pi_release_output_and_optional_time_budget() {
     for _ in 0..3 {
         let start = Instant::now();
         let out = Command::new(&bin_path)
-            .output()
+            .test_output()
             .expect("failed to run binary");
         let elapsed_ms = start.elapsed().as_millis();
 

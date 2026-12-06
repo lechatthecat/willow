@@ -156,7 +156,7 @@ fn main() { let f = inc; let g = f; println(g(1)); let mut h = inc; h = |x: i64|
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["build", &path, "--emit-lir"])
-        .output()
+        .test_output()
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let lir = String::from_utf8_lossy(&output.stdout);
@@ -249,7 +249,7 @@ fn main() { println(twice(1)); println(keep(1)); }";
     std::fs::write(&path, source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["build", &path, "--emit-lir"])
-        .output()
+        .test_output()
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let lir = String::from_utf8_lossy(&output.stdout);

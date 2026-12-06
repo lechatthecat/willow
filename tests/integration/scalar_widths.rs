@@ -62,7 +62,7 @@ fn reject(source: &str) {
     fs::write(&path, source).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["check", &path])
-        .output()
+        .test_output()
         .unwrap();
     let _ = fs::remove_file(path);
     assert!(!out.status.success(), "accepted: {source}");
@@ -539,7 +539,7 @@ fn scalar_widths_ai_signature_names() {
     fs::write(&path,"fn identity(a: i8, b: i16, c: i32, d: u16, e: u32, f: u64, g: char) -> char { return g; } fn main() {}").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["type", "identity", "--source", &path, "--format", "json"])
-        .output()
+        .test_output()
         .unwrap();
     let _ = fs::remove_file(path);
     assert!(

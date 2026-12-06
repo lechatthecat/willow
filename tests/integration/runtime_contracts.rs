@@ -15,7 +15,7 @@ fn run(source: &str, release: bool) -> (String, String, bool) {
     }
     let built = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(args)
-        .output()
+        .test_output()
         .unwrap();
     let _ = fs::remove_file(path);
     assert!(
@@ -23,7 +23,7 @@ fn run(source: &str, release: bool) -> (String, String, bool) {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let output = Command::new(&bin).output().unwrap();
+    let output = Command::new(&bin).test_output().unwrap();
     remove_output_artifacts(&bin);
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),

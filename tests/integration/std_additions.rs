@@ -934,7 +934,7 @@ fn byte_api_migration_diagnostics_and_literal_ranges() {
         fs::write(&path, source).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["check", &path])
-            .output()
+            .test_output()
             .unwrap();
         let _ = fs::remove_file(path);
         let stderr = String::from_utf8_lossy(&output.stderr);

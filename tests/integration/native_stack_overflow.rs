@@ -3,7 +3,7 @@
 //! Twenty perspectives: ten call/frame shapes in debug and release, each with
 //! a successful shallow control and an overflowing run of the same executable.
 use super::support::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn run_bounded(binary: &str, overflow: bool) -> std::process::Output {
     #[cfg(unix)]
@@ -25,17 +25,9 @@ fn run_bounded(binary: &str, overflow: bool) -> std::process::Output {
     if overflow {
         command.arg("overflow");
     }
-    let mut child = command.spawn().expect("run stack fixture");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while child.try_wait().expect("poll stack fixture").is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("native stack fixture timed out");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    child.wait_with_output().expect("collect stack fixture")
+    command
+        .test_output_timeout(Duration::from_secs(30))
+        .expect("run stack fixture")
 }
 
 #[test]
@@ -93,7 +85,7 @@ fn check_call_and_frame_perspectives(task: bool) {
             if release {
                 command.arg("--release");
             }
-            let compiled = command.output().expect("compile stack fixture");
+            let compiled = command.test_output().expect("compile stack fixture");
             if !compiled.status.success() {
                 let _ = fs::remove_file(&source_path);
                 remove_output_artifacts(&binary_path);
@@ -195,7 +187,7 @@ fn check_after_return_runtime(cleanup: bool) {
         if release {
             compile.arg("--release");
         }
-        let output = compile.output().unwrap();
+        let output = compile.test_output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let shallow = run_bounded(&binary, false);
         assert!(shallow.status.success(), "release={release}: {shallow:?}");
@@ -224,7 +216,7 @@ fn check_after_return_runtime(cleanup: bool) {
                 "-o",
                 &binary,
             ])
-            .output()
+            .test_output()
             .unwrap();
         assert!(link.status.success(), "{link:?}");
         let output = run_bounded(&binary, false);
@@ -254,7 +246,7 @@ mod depth_regression {
     const STEP: usize = 128;
 
     fn succeeds(binary: &str, depth: usize, stack_kib: usize) -> bool {
-        let mut child = Command::new("sh")
+        let output = Command::new("sh")
             .args([
                 "-c",
                 "set -e; ulimit -s \"$1\"; ulimit -c 0; shift; exec \"$@\"",
@@ -265,18 +257,8 @@ mod depth_regression {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .test_output_timeout(Duration::from_secs(30))
             .expect("run depth fixture");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while child.try_wait().expect("poll depth fixture").is_none() {
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("depth fixture timed out at {depth}");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let output = child.wait_with_output().expect("collect depth fixture");
         if output.status.success() {
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout).trim(),
@@ -326,7 +308,7 @@ mod depth_regression {
         if release {
             command.arg("--release");
         }
-        let output = command.output().expect("compile depth fixture");
+        let output = command.test_output().expect("compile depth fixture");
         assert!(output.status.success(), "{output:?}");
         // The process stack limit no longer bounds `main`: every budget yields
         // the same task-stack boundary, and that boundary is set by stack bytes
@@ -381,7 +363,7 @@ fn main(args: Array<String>) {
         if release {
             command.arg("--release");
         }
-        let compiled = command.output().unwrap();
+        let compiled = command.test_output().unwrap();
         assert!(compiled.status.success(), "{compiled:?}");
         let shallow = run_bounded(&binary, false);
         let overflow = run_bounded(&binary, true);

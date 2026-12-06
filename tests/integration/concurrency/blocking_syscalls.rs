@@ -9,7 +9,7 @@ fn bsys_01_slow_blocking_io_keeps_scheduler_alive() {
     let marker = format!("/tmp/willow_bsys_blocked_{id}");
     let status = std::process::Command::new("mkfifo")
         .arg(&fifo)
-        .status()
+        .test_status()
         .expect("mkfifo");
     assert!(status.success(), "mkfifo failed");
     let source = format!(

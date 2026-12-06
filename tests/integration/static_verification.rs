@@ -97,7 +97,7 @@ fn verified_unknown_and_artifact_failure_stop_cli() {
             .args(["check", &path])
             .env(key, value)
             .env("WILLOW_VERIFICATION_DIR", &artifacts)
-            .output()
+            .test_output()
             .unwrap();
         assert!(!out.status.success());
         assert!(
@@ -111,7 +111,7 @@ fn verified_unknown_and_artifact_failure_stop_cli() {
     let out = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["check", &path])
         .env("WILLOW_VERIFICATION_DIR", &artifacts)
-        .output()
+        .test_output()
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("E2632"));
@@ -254,7 +254,7 @@ fn inferred_loop_artifacts_and_build_gate() {
     let out = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["check", &path])
         .env("WILLOW_VERIFICATION_DIR", &artifacts)
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         out.status.success(),
@@ -357,13 +357,13 @@ fn verified_string_example_and_runtime_counterexample_both_modes() {
         if release {
             command.arg("--release");
         }
-        let build = command.output().unwrap();
+        let build = command.test_output().unwrap();
         assert!(
             build.status.success(),
             "{}",
             String::from_utf8_lossy(&build.stderr)
         );
-        let run = Command::new(&binary).output().unwrap();
+        let run = Command::new(&binary).test_output().unwrap();
         assert!(!run.status.success());
         assert!(
             String::from_utf8_lossy(&run.stderr).contains("contract"),
@@ -424,7 +424,7 @@ fn verified_source_diagnostics_readme_and_example() {
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["check", &path])
         .env("WILLOW_VERIFICATION_DIR", &artifacts)
-        .output()
+        .test_output()
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -459,7 +459,7 @@ fn verified_source_diagnostics_preserve_names_values_and_construction_limits() {
         let output = Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["check", &path])
             .env("WILLOW_VERIFICATION_DIR", &artifacts)
-            .output()
+            .test_output()
             .unwrap();
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);

@@ -50,11 +50,11 @@ fn run(files: &[(&str, &str)], env: &[(&str, &str)]) -> (String, bool) {
     if let Some(runtime) = std::env::var_os("WILLOW_TEST_RUNTIME") {
         command.arg("--runtime-lib").arg(runtime);
     }
-    let built = command.output().unwrap();
+    let built = command.test_output().unwrap();
     let result = if built.status.success() {
         let out = Command::new(&binary)
             .envs(env.iter().copied())
-            .output()
+            .test_output()
             .unwrap();
         (
             format!(

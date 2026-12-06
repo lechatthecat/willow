@@ -142,7 +142,7 @@ fn main() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = std::process::Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path, "--release"])
-        .output()
+        .test_output()
         .expect("failed to compile");
 
     assert!(
@@ -151,7 +151,7 @@ fn main() {
     );
 
     let run = std::process::Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = std::fs::remove_file(&src_path);

@@ -1766,6 +1766,15 @@ fn run_rust_project_examples() {
         let project_dir = Path::new(project);
         let project_copy = copy.join(project_dir.file_name().unwrap());
         copy_dir(project_dir, &project_copy);
+        // Reviewed Rust examples bind their approval to these resolved inputs.
+        // They are shipped fixtures, unlike generated build/cache directories.
+        if project_dir.join("rust-review.toml").is_file() {
+            for lock in ["project.lock", ".willow/rust/Cargo.lock"] {
+                let destination = project_copy.join(lock);
+                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                fs::copy(project_dir.join(lock), destination).unwrap();
+            }
+        }
         // Relative `path = "..."` Rust dependencies (for example a sibling
         // example's native crate) keep the same layout beside the copy.
         let manifest = fs::read_to_string(project_dir.join("project.toml")).unwrap();
@@ -1805,7 +1814,7 @@ fn run_rust_project_examples() {
             )
             .arg("run")
             .arg(&project_copy)
-            .output();
+            .test_output();
         let _ = fs::remove_dir_all(&copy);
         let output = output.expect("failed to launch Willow for Rust example audit");
         assert!(
@@ -1888,7 +1897,7 @@ fn prepare_native_library_example(shared: bool) -> PathBuf {
         }
     }
     let output = prepare
-        .output()
+        .test_output()
         .expect("native example requires Python and a C toolchain");
     assert!(
         output.status.success(),
@@ -1907,7 +1916,7 @@ fn run_native_library_example() {
             if frozen {
                 command.arg("--frozen");
             }
-            let output = command.output().unwrap();
+            let output = command.test_output().unwrap();
             assert!(
                 output.status.success(),
                 "{}",
@@ -1970,7 +1979,7 @@ fn test_native_shared_library_distribution_and_negotiation() {
         .arg(&project)
         .arg("-o")
         .arg(&output)
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         build.status.success(),
@@ -1991,7 +2000,7 @@ fn test_native_shared_library_distribution_and_negotiation() {
     let run = || {
         Command::new(&executable)
             .current_dir(&relocated)
-            .output()
+            .test_output()
             .unwrap()
     };
     let success = run();

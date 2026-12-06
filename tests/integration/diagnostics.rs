@@ -986,13 +986,13 @@ fn main() { println(read(new Box(99))); }
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = std::process::Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path, "--release"])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     assert!(output.status.success(), "release build should succeed");
 
     let run_output = std::process::Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
 
     let _ = std::fs::remove_file(&src_path);
@@ -1031,7 +1031,7 @@ fn main() { let reader: Reader = new Box(1); println(reader.read()); }
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = std::process::Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to compile");
     assert!(output.status.success(), "should compile");
 
@@ -1125,7 +1125,7 @@ fn unused_import_warning_is_successful_check() {
     fs::write(&source, "import std::collections::Array; fn main() {}\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["check", &source])
-        .output()
+        .test_output()
         .unwrap();
     fs::remove_file(&source).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1148,7 +1148,7 @@ fn enum_alias_checks_have_no_unused_warning() {
         .unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_willow"))
             .args(["check", &source])
-            .output()
+            .test_output()
             .unwrap();
         fs::remove_file(&source).unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1526,7 +1526,7 @@ fn match_arm_multiple_errors_in_one_check() {
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .arg("check")
         .arg(&path)
-        .output()
+        .test_output()
         .unwrap();
     fs::remove_file(&path).unwrap();
     assert!(!output.status.success());

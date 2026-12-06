@@ -496,14 +496,14 @@ fn bitwise_23_uncaught_shift_panic_reports_location() {
     .unwrap();
     let built = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
     assert!(
         built.status.success(),
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let out = Command::new(&bin_path).output().expect("run binary");
+    let out = Command::new(&bin_path).test_output().expect("run binary");
     let _ = fs::remove_file(&src_path);
     remove_output_artifacts(&bin_path);
     let stderr = String::from_utf8_lossy(&out.stderr);

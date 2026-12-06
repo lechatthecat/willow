@@ -16,6 +16,6 @@ path = "."
 [rust]
 modules = true
 cargo-lock-hash = "5919f2c509ecc30a74173b18152c9896f9626a0207cf91343cdd958861c8dac5"
-bridge-input-hash = "efe1f90761f5ca889853a633a9733c0e0e5a703f0ecaf4f21a8e7749868f2c2c"
+bridge-input-hash = "6c835c611272b4f696d2682f8adea40d2e7893ab278c4baf1ecde029f1cb122e"
 
 [rust.dependencies]

@@ -30,7 +30,7 @@ fn main() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {
@@ -72,7 +72,7 @@ fn test_release_build_removes_source_map_sidecar() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path, "--release"])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {
@@ -124,7 +124,7 @@ fn main() {
             "--release",
             "--debug-info",
         ])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {
@@ -173,7 +173,7 @@ fn main() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {
@@ -223,7 +223,7 @@ fn main() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {
@@ -273,7 +273,7 @@ fn main() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {
@@ -342,7 +342,7 @@ fn test_release_build_omits_runtime_metadata_from_binary() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path, "--release"])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
 
     if !output.status.success() {

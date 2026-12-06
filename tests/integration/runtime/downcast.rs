@@ -124,7 +124,7 @@ fn main() { println(kind(new Cat())); println(kind(new Dog())); }
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = std::process::Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to compile");
     assert!(output.status.success(), "should compile");
 
@@ -132,7 +132,7 @@ fn main() { println(kind(new Cat())); println(kind(new Dog())); }
     // linkers may remove them. Verify the emitted downcast paths execute.
     // Interface guard calls/contexts are pinned by emit_interface's object test.
     let execution = std::process::Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run debug downcast binary");
 
     let _ = std::fs::remove_file(&src_path);

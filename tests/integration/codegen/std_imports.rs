@@ -284,7 +284,7 @@ fn main() { println(55); }
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
     assert!(
         output.status.success(),
@@ -295,7 +295,7 @@ fn main() { println(55); }
     assert!(stderr.contains("warning[W2002]"), "stderr: {stderr}");
 
     let run = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "55\n");
 
@@ -710,7 +710,7 @@ fn main() {
     let compiler = env!("CARGO_BIN_EXE_willow");
     let output = Command::new(compiler)
         .args(["build", &src_path, "-o", &bin_path])
-        .output()
+        .test_output()
         .expect("failed to run compiler");
     assert!(
         output.status.success(),
@@ -721,7 +721,7 @@ fn main() {
     assert!(stderr.contains("warning[W2002]"), "stderr: {stderr}");
 
     let run = Command::new(&bin_path)
-        .output()
+        .test_output()
         .expect("failed to run binary");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "9\n");
 

@@ -82,7 +82,7 @@ fn run_counted_returns(
     if release {
         compile.args(["--release", "--overflow-checks=false"]);
     }
-    let output = compile.output().unwrap();
+    let output = compile.test_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let object = object_path(&binary);
     let runtime = build_runtime_staticlib(release);
@@ -101,12 +101,12 @@ fn run_counted_returns(
             "-o",
             &binary,
         ])
-        .output()
+        .test_output()
         .unwrap();
     assert!(linked.status.success(), "{linked:?}");
     let output = Command::new(&binary)
         .env("WILLOW_WORKERS", "1")
-        .output()
+        .test_output()
         .unwrap();
     fs::remove_file(input).unwrap();
     fs::remove_file(object).unwrap();
