@@ -272,8 +272,6 @@ pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
                     ) => clear_constant_facts(&mut facts),
                 }
                 match inst {
-                    SourceInst::Compute { .. } => {}
-                    SourceInst::Let { .. } | SourceInst::Assign { .. } | SourceInst::Expr(_) => {}
                     SourceInst::StaticFieldAssign { value, .. } => fold_expr(value),
                     SourceInst::FieldAssign { object, value, .. } => {
                         fold_expr(object);
@@ -296,7 +294,11 @@ pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
                     SourceInst::Defer { body, .. } => {
                         regions.push(body.function.blocks.as_mut_slice())
                     }
-                    SourceInst::EnterDeferScope { .. }
+                    SourceInst::Compute { .. }
+                    | SourceInst::Let { .. }
+                    | SourceInst::Assign { .. }
+                    | SourceInst::Expr(_)
+                    | SourceInst::EnterDeferScope { .. }
                     | SourceInst::LeaveDeferScope { .. }
                     | SourceInst::RestoreCallPreparation { .. }
                     | SourceInst::FlushDefers { .. }
@@ -356,12 +358,21 @@ pub(crate) fn eliminate_dead_values(
     let pure = |value: &LirRvalue| {
         !value.has_overflow_check()
             && match value {
-                LirRvalue::Use(_) | LirRvalue::Unary { .. } => true,
-                LirRvalue::FunctionRef { .. } => true,
+                LirRvalue::Use(_) | LirRvalue::Unary { .. } | LirRvalue::FunctionRef { .. } => true,
+                // Keep operations that can allocate, mutate state, call user code, or fault.
                 LirRvalue::Binary {
                     operand_ty: Type::String,
                     ..
-                } => false,
+                }
+                | ir_variants!(
+                    LirRvalue;
+                    BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
+                    CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
+                    StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
+                    EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
+                    RebindResultError, IntoError, PrepareMethod, MethodCall, StringLiteral, Closure,
+                    Print, IntrinsicCall, DirectCall, IndirectCall, StringConcat
+                ) => false,
                 LirRvalue::Binary {
                     op,
                     rhs,
@@ -373,16 +384,6 @@ pub(crate) fn eliminate_dead_values(
                     // All remaining binary operators passed the overflow and string checks above.
                     _ => true,
                 },
-                // Keep operations that can allocate, mutate state, call user code, or fault.
-                ir_variants!(
-                    LirRvalue;
-                    BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
-                    CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
-                    StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
-                    EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
-                    RebindResultError, IntoError, PrepareMethod, MethodCall, StringLiteral, Closure,
-                    Print, IntrinsicCall, DirectCall, IndirectCall, StringConcat
-                ) => false,
             }
     };
     let mut definitions = HashMap::<LirLocalId, usize>::new();

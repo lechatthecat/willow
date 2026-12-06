@@ -595,21 +595,9 @@ impl Intrinsic {
             | StringFind => (IntrinsicWrite::None, true),
             MapRemove => (IntrinsicWrite::Receiver, true),
             ChannelRecvOpt => (IntrinsicWrite::External, true),
-            TaskJoin | TaskJoinResult => (IntrinsicWrite::None, false),
-            TaskCancel | TokenCancel | TokenChild | TokenAttach | ScopeCancel | ScopeChild
-            | ScopeAdd | ScopeFinish | ScopeTrack | ScopeNextIndex | ChannelSend | ChannelRecv
-            | ChannelClose => (IntrinsicWrite::External, false),
-            AtomicStore
-            | AtomicSwap
-            | AtomicCompareExchange
-            | AtomicAdd
-            | AtomicSub
-            | CellSet
-            | RwCellWrite
-            | ArrayResize
-            | ArrayInit
-            | MapInsert => (IntrinsicWrite::Receiver, false),
-            I64ToString
+            TaskJoin
+            | TaskJoinResult
+            | I64ToString
             | IntegerConvert
             | IntegerWrappingConvert
             | ScalarToString
@@ -648,6 +636,19 @@ impl Intrinsic {
             | MapToString
             | FrozenMapContains
             | FrozenMapLen => (IntrinsicWrite::None, false),
+            TaskCancel | TokenCancel | TokenChild | TokenAttach | ScopeCancel | ScopeChild
+            | ScopeAdd | ScopeFinish | ScopeTrack | ScopeNextIndex | ChannelSend | ChannelRecv
+            | ChannelClose => (IntrinsicWrite::External, false),
+            AtomicStore
+            | AtomicSwap
+            | AtomicCompareExchange
+            | AtomicAdd
+            | AtomicSub
+            | CellSet
+            | RwCellWrite
+            | ArrayResize
+            | ArrayInit
+            | MapInsert => (IntrinsicWrite::Receiver, false),
         }
     }
 
@@ -665,10 +666,19 @@ impl Intrinsic {
             ScalarToString => &[rt::willow_scalar_to_string],
             F64ToString => &[rt::willow_f64_to_string],
             BoolToString => &[rt::willow_bool_to_string],
-            IntegerConvert | IntegerWrappingConvert | IntegerCheckedConvert | StringToString => &[],
-            I64WrappingAdd | I64WrappingSub | I64WrappingMul | I64WrappingNeg | I64CheckedAdd
-            | I64CheckedSub | I64CheckedMul | I64CheckedNeg => &[],
-            StringLen => &[],
+            IntegerConvert
+            | IntegerWrappingConvert
+            | IntegerCheckedConvert
+            | StringToString
+            | I64WrappingAdd
+            | I64WrappingSub
+            | I64WrappingMul
+            | I64WrappingNeg
+            | I64CheckedAdd
+            | I64CheckedSub
+            | I64CheckedMul
+            | I64CheckedNeg
+            | StringLen => &[],
             StringByteAt => &[rt::willow_string_byte_at],
             StringSubstring => &[rt::willow_string_substring],
             StringSplit => &[rt::willow_string_split],

@@ -864,7 +864,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             LirRvalue::IntoError { value, source, .. } => {
                 let value = self.emit_lir_operand(function, value);
                 self.emit_push_call_root(value);
-                let panic_depth = self.emit_pre_willow_call_panic_depth();
+                let panic_depth = Some(self.emit_pre_willow_call_panic_depth());
                 let Type::Named(class) = source else {
                     unreachable!("Into error source class validated");
                 };
@@ -1307,7 +1307,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // `LirRvalue::Closure`); only a tagged one needs the
                 // panic-depth protocol around the call.
                 if *spawn {
-                    let depth = self.emit_pre_willow_call_panic_depth();
+                    let depth = Some(self.emit_pre_willow_call_panic_depth());
                     let call = self.builder.ins().call_indirect(signature, word, &values);
                     let frame = self.builder.inst_results(call)[0];
                     self.emit_post_willow_call_panic_check(depth);
@@ -1476,9 +1476,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .brif(may_panic, snapshot, &[], call_block, &[]);
         self.builder.switch_to_block(snapshot);
         self.builder.seal_block(snapshot);
-        let before = self
-            .emit_pre_willow_call_panic_depth()
-            .expect("Willow call panic-depth snapshot");
+        let before = self.emit_pre_willow_call_panic_depth();
         self.stack_store(before, depth_slot);
         self.builder.ins().jump(call_block, &[]);
         self.builder.switch_to_block(call_block);

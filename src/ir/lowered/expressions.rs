@@ -685,7 +685,7 @@ impl<'r> Builder<'r> {
                     variant: "None".into(),
                     enum_ty: return_type.clone(),
                 },
-                return_type.clone(),
+                return_type,
                 expression.span,
                 "try_none",
             )
@@ -735,7 +735,7 @@ impl<'r> Builder<'r> {
                         index: 0,
                         value: LirOperand::Local(converted),
                         source: target_error.clone(),
-                        enum_ty: return_type.clone(),
+                        enum_ty: return_type,
                     },
                     span: expression.span,
                 });
@@ -747,7 +747,7 @@ impl<'r> Builder<'r> {
                         source: inner.ty.clone(),
                         target: return_type.clone(),
                     },
-                    return_type.clone(),
+                    return_type,
                     expression.span,
                     "try_failure",
                 )
@@ -759,7 +759,7 @@ impl<'r> Builder<'r> {
                     source: inner.ty.clone(),
                     target: return_type.clone(),
                 },
-                return_type.clone(),
+                return_type,
                 expression.span,
                 "try_failure",
             )

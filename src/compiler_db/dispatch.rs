@@ -81,7 +81,7 @@ impl QueryProvider for DispatchProvider {
                 let input = table.input(&InputNode::DispatchDeclaration(
                     *unit,
                     TypeId::from_source_name(name),
-                ))?;
+                ));
                 let header = input.get::<DispatchDeclaration>();
                 Ok((
                     header.exists,
@@ -94,7 +94,7 @@ impl QueryProvider for DispatchProvider {
                     .input(&InputNode::DispatchChildren(
                         *unit,
                         TypeId::from_source_name(name),
-                    ))?
+                    ))
                     .get::<Vec<String>>()
                     .clone())
             },

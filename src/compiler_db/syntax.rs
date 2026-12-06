@@ -269,7 +269,7 @@ impl Correspondence {
                 .push((Span { end: x.start, ..a }, Span { end: y.start, ..b }));
         }
     }
-    pub(crate) fn reconcile(&mut self, old: &Program, new: &mut Program) -> Result<()> {
+    pub(crate) fn reconcile(&mut self, old: &Program, new: &mut Program) {
         use crate::parser::ast::*;
         self.metadata(&old.module, &new.module);
         self.metadata(&old.imports, &new.imports);
@@ -359,7 +359,6 @@ impl Correspondence {
                 _ => unreachable!("declarations matched by kind"),
             }
         });
-        Ok(())
     }
 }
 
@@ -635,7 +634,7 @@ mod tests {
                 let old = parse(&format!("fn main() {{ let task = {before}; }}"));
                 let mut new = parse(&format!("\nfn main() {{ let task = {after}; }}"));
                 let mut correspondence = Correspondence::default();
-                correspondence.reconcile(&old, &mut new).unwrap();
+                correspondence.reconcile(&old, &mut new);
                 let Item::Function(f) = &new.items[0] else {
                     panic!()
                 };
@@ -653,7 +652,7 @@ mod tests {
         let old = parse("fn f(x:i64)->i64 requires x > 0 ensures result == x { return x; }");
         let mut new = parse("\nfn f(x:i64)->i64 requires x > 0 ensures result == x { return x; }");
         let mut correspondence = Correspondence::default();
-        correspondence.reconcile(&old, &mut new).unwrap();
+        correspondence.reconcile(&old, &mut new);
         let (Item::Function(a), Item::Function(b)) = (&old.items[0], &new.items[0]) else {
             panic!()
         };
@@ -678,7 +677,7 @@ mod tests {
             let old = parse(&format!("fn f() {before} {{}}"));
             let mut new = parse(&format!("fn f() {after} {{}}"));
             let mut correspondence = Correspondence::default();
-            correspondence.reconcile(&old, &mut new).unwrap();
+            correspondence.reconcile(&old, &mut new);
             let Item::Function(f) = &new.items[0] else {
                 panic!()
             };
@@ -696,7 +695,7 @@ mod tests {
         );
         let expected = semantic(&new);
         let mut correspondence = Correspondence::default();
-        correspondence.reconcile(&old, &mut new).unwrap();
+        correspondence.reconcile(&old, &mut new);
         assert_eq!(ids(&old, "f"), ids(&new, "f"));
         assert_eq!(semantic(&new), expected);
         assert!(correspondence.spans.iter().any(|(a, b)| a.start != b.start));
@@ -710,7 +709,7 @@ mod tests {
     fn declaration_reordering_matches_owners_and_changed_body_keeps_only_root() {
         let old = parse("fn f() -> i64 { return 1; } fn g() -> i64 { return 7; }");
         let mut new = parse("fn g() -> i64 { return 7; } fn f() -> i64 { return 2; }");
-        Correspondence::default().reconcile(&old, &mut new).unwrap();
+        Correspondence::default().reconcile(&old, &mut new);
         assert_eq!(ids(&old, "g"), ids(&new, "g"));
         let before = ids(&old, "f");
         let after = ids(&new, "f");

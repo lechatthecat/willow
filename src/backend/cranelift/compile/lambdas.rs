@@ -39,9 +39,7 @@ impl UnitCodegenContext<'_> {
         effect_body: Option<BodyId>,
     ) -> Result<()> {
         let (param_types, ast_ret) = match &lambda_type {
-            Some(Type::Fn(params, ret) | Type::Closure(params, ret)) => {
-                (params.clone(), *ret.clone())
-            }
+            Some(Type::Fn(params, ret) | Type::Closure(params, ret)) => (params, ret.as_ref()),
             _ => anyhow::bail!(
                 "lambda `{name}` at {:?} has no checked callable type",
                 l.span
@@ -52,14 +50,14 @@ impl UnitCodegenContext<'_> {
         // signature and in every per-parameter table, so the index a caller
         // counts from and the index the body binds from stay the same one.
         let mut sig = self.output.module.make_signature();
-        for ty in &param_types {
+        for ty in param_types {
             sig.params.push(AbiParam::new(self.clif_type(ty)));
         }
         sig.params.push(AbiParam::new(reference_type(
             self.output.module.target_config(),
         )));
-        if ast_ret != Type::Void {
-            sig.returns.push(AbiParam::new(self.clif_type(&ast_ret)));
+        if ast_ret != &Type::Void {
+            sig.returns.push(AbiParam::new(self.clif_type(ast_ret)));
         }
         let id = self
             .output
@@ -147,13 +145,8 @@ impl UnitCodegenContext<'_> {
         // The VALUE type, without the hidden environment parameter: this is
         // what an expression of this lambda's type is, and eligibility compares
         // the two directly.
-        self.fn_types.insert(
-            name,
-            match lambda_type {
-                Some(Type::Closure(..)) => Type::Closure(param_types, Box::new(ast_ret)),
-                _ => Type::Fn(param_types, Box::new(ast_ret)),
-            },
-        );
+        self.fn_types
+            .insert(name, lambda_type.expect("lambda type checked above"));
         Ok(())
     }
 

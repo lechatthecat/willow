@@ -1381,7 +1381,7 @@ impl TypeChecker {
             // Instantiate the interface for this class: substitute its type
             // parameters with the given arguments and `Self` with the class
             // (so `fn from(e: E) -> Self` conforms to a concrete signature).
-            let instantiated = self.instantiate_interface(&iface, &type_args, receiver_ty);
+            let instantiated = Self::instantiate_interface(&iface, &type_args, receiver_ty);
             self.check_interface_conformance(c, &instantiated);
         }
     }

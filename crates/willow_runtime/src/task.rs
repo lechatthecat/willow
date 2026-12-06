@@ -378,7 +378,7 @@ impl RuntimeTask {
         if let Some(owner) = self
             .native_stack
             .as_ref()
-            .and_then(|stack| stack.required_worker())
+            .map(|stack| stack.required_worker())
         {
             return Some(owner);
         }

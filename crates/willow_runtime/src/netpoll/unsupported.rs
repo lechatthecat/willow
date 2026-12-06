@@ -15,7 +15,7 @@ impl Backend {
         -1
     }
 
-    pub(super) fn sync_platform_fd(&mut self, _fd: RawFd, _interest: Option<IoInterest>) -> i32 {
+    pub(super) fn sync_platform_fd(&self, _fd: RawFd, _interest: Option<IoInterest>) -> i32 {
         -1
     }
 

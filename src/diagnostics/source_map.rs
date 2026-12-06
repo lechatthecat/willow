@@ -235,8 +235,7 @@ impl DebugSourceMap {
                         ));
                     }
                 }
-                Item::Enum(_) => {}
-                Item::Interface(_) => {} // no executable code; nothing to map
+                Item::Enum(_) | Item::Interface(_) => {} // no executable code; nothing to map
             }
         }
 
@@ -414,8 +413,7 @@ fn build_reference_signature_map(program: &Program) -> ReferenceSignatureMap {
                         .or_insert_with(|| Some(params));
                 }
             }
-            Item::Enum(_) => {}
-            Item::Interface(_) => {} // no method bodies; no signatures to record
+            Item::Enum(_) | Item::Interface(_) => {} // no method bodies; no signatures to record
         }
     }
 
@@ -515,8 +513,6 @@ fn collect_block_statements(block: &Block, statements: &mut Vec<DebugStatement>)
         });
 
         match stmt {
-            Stmt::Defer(_) => {}
-            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::If(if_stmt) => {
                 if let Some(else_block) = &if_stmt.else_block {
                     pending.extend(else_block.stmts.iter().rev());
@@ -526,7 +522,10 @@ fn collect_block_statements(block: &Block, statements: &mut Vec<DebugStatement>)
             Stmt::While(while_stmt) => pending.extend(while_stmt.body.stmts.iter().rev()),
             Stmt::For(for_stmt) => pending.extend(for_stmt.body.stmts.iter().rev()),
             Stmt::Lock(lock_stmt) => pending.extend(lock_stmt.body.stmts.iter().rev()),
-            Stmt::Let(_)
+            Stmt::Defer(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Let(_)
             | Stmt::Assign(_)
             | Stmt::FieldAssign(_)
             | Stmt::StaticFieldAssign(_)

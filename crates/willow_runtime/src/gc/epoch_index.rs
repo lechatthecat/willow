@@ -548,7 +548,7 @@ impl EpochIndex {
         self.1.read();
         let reader = EpochReader(
             willow_abi::sync::recover_lock(self.0.read()),
-            self.1.borrow(),
+            EpochObservation::borrow(&self.1),
         );
         self.1.acquired();
         reader

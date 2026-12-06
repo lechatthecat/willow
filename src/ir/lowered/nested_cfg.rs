@@ -214,7 +214,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         args: &'e [HirExpr],
         signature: &'e HirSignature,
         spawn: bool,
-    ) -> Option<bool> {
+    ) {
         if args
             .iter()
             .any(|arg| matches!(arg.kind, HirExprKind::ReferenceArg { .. }))
@@ -237,7 +237,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             spawn,
         });
         push_declared_arguments(&mut self.pending, callee, args, &signature.params);
-        Some(true)
     }
 
     fn method_conversions(
@@ -275,7 +274,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         args: &'e [HirExpr],
         conversions: Vec<(usize, ParameterType<'e>)>,
         spawn: bool,
-    ) -> Option<bool> {
+    ) {
         if args
             .iter()
             .any(|arg| matches!(arg.kind, HirExprKind::ReferenceArg { .. }))
@@ -303,7 +302,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             args,
             conversions,
         );
-        Some(true)
     }
 
     fn schedule_format(
@@ -355,7 +353,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         callee: FunctionId,
         args: &'e [HirExpr],
         source: LirLocalId,
-    ) -> Option<bool> {
+    ) -> bool {
         self.schedule_indirect_invocation(span, callee, args, source, false)
     }
 
@@ -366,17 +364,17 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         args: &'e [HirExpr],
         source: LirLocalId,
         spawn: bool,
-    ) -> Option<bool> {
+    ) -> bool {
         let ty = &self.builder.locals[source.0 as usize].ty;
         let Some((params, _)) = callable_signature(ty) else {
-            return Some(false);
+            return false;
         };
         if args
             .iter()
             .any(|arg| matches!(arg.kind, HirExprKind::ReferenceArg { .. }))
             || !arguments_compatible(self.resolution, params, args)
         {
-            return Some(false);
+            return false;
         }
 
         // Snapshot the target before argument side effects. Its local owns the signature.
@@ -407,7 +405,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         push_arguments(&mut self.pending, callee, args, |index, arg| {
             (params[index] != arg.ty).then_some(Work::CoerceSnapshotArgument(local, index))
         });
-        Some(true)
+        true
     }
 
     fn schedule_array(&mut self, expr: &'e HirExpr, elements: &'e [HirExpr]) -> Option<bool> {
@@ -447,7 +445,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         class: &TypeId,
         method: &'e str,
         args: &'e [HirExpr],
-    ) -> Option<bool> {
+    ) {
         let name = self.builder.synthetic_name("enum_shell");
         let local = self.builder.declare_local(
             name,
@@ -474,7 +472,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             ));
             self.pending.push(Work::Eval(child, false, false));
         }
-        Some(true)
     }
 
     fn schedule_object_literal(
@@ -482,7 +479,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         expr: &'e HirExpr,
         class: &TypeId,
         fields: &'e [(String, HirExpr)],
-    ) -> Option<bool> {
+    ) {
         let name = self.builder.synthetic_name("object_shell");
         let local = self.builder.declare_local(
             name,
@@ -504,7 +501,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 .push(Work::FieldStore(local, &expr.ty, field, child.span));
             self.pending.push(Work::Eval(child, false, false));
         }
-        Some(true)
     }
 
     fn schedule_new(
@@ -604,14 +600,19 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 if binding.is_local() {
                     let source = *self.builder.local_by_name.get(callee.name().as_ref())?;
                     if spawn {
-                        self.schedule_indirect_invocation(&expr.span, *callee, args, source, true)
+                        Some(
+                            self.schedule_indirect_invocation(
+                                &expr.span, *callee, args, source, true,
+                            ),
+                        )
                     } else {
-                        self.schedule_indirect_call(&expr.span, *callee, args, source)
+                        Some(self.schedule_indirect_call(&expr.span, *callee, args, source))
                     }
                 } else if let Some(signature) = self.resolution.functions.get(callee)
                     && arguments_compatible(self.resolution, &signature.params, args)
                 {
-                    self.schedule_direct_call(&expr.span, *callee, args, signature, spawn)
+                    self.schedule_direct_call(&expr.span, *callee, args, signature, spawn);
+                    Some(true)
                 } else if callee.builtin() == Some(FreeBuiltin::Format) {
                     Some(with_format_segments(args, |template, segments| {
                         self.schedule_format(expr.span, args, template, segments)
@@ -667,21 +668,16 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                     && signature.declaration.is_static
                     && let Some(conversions) = self.method_conversions(&signature, args)
                 {
-                    return self.schedule_static_call(
-                        expr,
-                        class,
-                        method,
-                        args,
-                        conversions,
-                        spawn,
-                    );
+                    self.schedule_static_call(expr, class, method, args, conversions, spawn);
+                    return Some(true);
                 }
                 if self
                     .resolution
                     .enum_variant(class, method, Some(args.len()))
                     .is_some()
                 {
-                    self.schedule_enum(expr, class, method, args)
+                    self.schedule_enum(expr, class, method, args);
+                    Some(true)
                 } else {
                     Some(false)
                 }
@@ -689,7 +685,8 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             HirExprKind::ObjectLiteral { class, fields }
                 if object_literal_supported(self.resolution, class, fields) =>
             {
-                self.schedule_object_literal(expr, class, fields)
+                self.schedule_object_literal(expr, class, fields);
+                Some(true)
             }
             HirExprKind::New { class, args } if self.resolution.classes.contains_key(class) => {
                 self.schedule_new(expr, class, args)
@@ -812,7 +809,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         Some(())
     }
 
-    fn coerce_argument(&mut self, target: Type) -> Option<()> {
+    fn coerce_argument(&mut self, target: Type) {
         let source = self.values.pop().expect("argument value");
         let value = self.builder.flat_operand(&source);
         let local = self.builder.push_compute(
@@ -827,8 +824,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         );
         self.values
             .push(self.builder.local_expr(local, source.span));
-
-        Some(())
     }
 
     fn capture_reference(
@@ -937,7 +932,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         span: Span,
         captured: LirPlace,
         display: String,
-    ) -> Option<()> {
+    ) {
         match &captured {
             LirPlace::Local(_) => {}
             LirPlace::Field { object, .. } => {
@@ -956,7 +951,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 let array_value = self.builder.flat_operand(&array_expr);
                 self.builder.push(SourceInst::Compute {
                     local: *index,
-                    value: LirRvalue::Use(index_value.clone()),
+                    value: LirRvalue::Use(index_value),
                     span,
                 });
                 self.builder.push(SourceInst::Compute {
@@ -975,7 +970,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             display,
         };
         self.references.insert(std::ptr::from_ref(expr), argument);
-        Some(())
     }
 
     fn take_call_arguments(
@@ -1008,7 +1002,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         args: CallArguments<'_>,
         signature: &HirSignature,
         spawn: bool,
-    ) -> Option<()> {
+    ) {
         let operands = self.take_call_arguments(args, |_| {});
         let local = self.builder.push_compute(
             if spawn {
@@ -1031,8 +1025,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             "call_result",
         );
         self.values.push(self.builder.local_expr(local, span));
-
-        Some(())
     }
 
     fn static_call(
@@ -1042,7 +1034,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         method: &str,
         args: CallArguments<'_>,
         spawn: bool,
-    ) -> Option<()> {
+    ) {
         let mut arg_types = Vec::with_capacity(args.source.len());
         let operands = self.take_call_arguments(args, |ty| arg_types.push(ty.clone()));
         let local = self.builder.push_compute(
@@ -1059,17 +1051,9 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             "static_result",
         );
         self.values.push(self.builder.local_expr(local, expr.span));
-
-        Some(())
     }
 
-    fn format_literal(
-        &mut self,
-        local: LirLocalId,
-        text: String,
-        first: bool,
-        span: Span,
-    ) -> Option<()> {
+    fn format_literal(&mut self, local: LirLocalId, text: String, first: bool, span: Span) {
         let name = self.builder.synthetic_name("format_literal");
         let piece = self.builder.declare_local(
             name,
@@ -1087,8 +1071,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         });
         self.builder
             .append_format_piece(local, LirOperand::Local(piece), first, span);
-
-        Some(())
     }
 
     fn format_value(
@@ -1097,7 +1079,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         format: Option<crate::interpolate::F64Format>,
         first: bool,
         span: Span,
-    ) -> Option<()> {
+    ) {
         let child = self.values.pop().expect("format operand");
         let value = self.builder.flat_operand(&child);
         let name = self.builder.synthetic_name("format_piece");
@@ -1121,8 +1103,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         });
         self.builder
             .append_format_piece(local, LirOperand::Local(piece), first, span);
-
-        Some(())
     }
 
     fn indirect_call(
@@ -1132,7 +1112,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         arity: usize,
         callee: LirLocalId,
         spawn: bool,
-    ) -> Option<()> {
+    ) {
         let children = self.values.split_off(self.values.len() - arity);
         let args = children
             .iter()
@@ -1164,8 +1144,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             span,
         });
         self.values.push(self.builder.local_expr(local, span));
-
-        Some(())
     }
 
     fn prepare_method(
@@ -1175,7 +1153,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         callee: FunctionId,
         conversions: Vec<(usize, ParameterType<'e>)>,
         spawn: bool,
-    ) -> Option<()> {
+    ) {
         let receiver = self.values.pop().expect("method receiver");
         let receiver = self.builder.flat_operand(&receiver);
         let name = self.builder.synthetic_name("method_receiver");
@@ -1217,8 +1195,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             spawn,
         ));
         push_method_arguments(&mut self.pending, callee, call.args, conversions);
-
-        Some(())
     }
 
     fn method_call(
@@ -1228,7 +1204,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         receiver: LirLocalId,
         value_start: usize,
         spawn: bool,
-    ) -> Option<()> {
+    ) {
         let mut arg_types = Vec::with_capacity(call.args.len());
         let operands = self.take_call_arguments(
             CallArguments {
@@ -1262,17 +1238,9 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             span: expr.span,
         });
         self.values.push(self.builder.local_expr(local, expr.span));
-
-        Some(())
     }
 
-    fn array_store(
-        &mut self,
-        array: LirLocalId,
-        index: usize,
-        element: &Type,
-        span: Span,
-    ) -> Option<()> {
+    fn array_store(&mut self, array: LirLocalId, index: usize, element: &Type, span: Span) {
         let child = self.values.pop().expect("array element");
         let value = self.builder.flat_operand(&child);
         let name = self.builder.synthetic_name("array_store");
@@ -1295,17 +1263,9 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             },
             span,
         });
-
-        Some(())
     }
 
-    fn field_store(
-        &mut self,
-        object: LirLocalId,
-        object_ty: &Type,
-        field: &str,
-        span: Span,
-    ) -> Option<()> {
+    fn field_store(&mut self, object: LirLocalId, object_ty: &Type, field: &str, span: Span) {
         let child = self.values.pop().expect("field value");
         let value = self.builder.flat_operand(&child);
         let name = self.builder.synthetic_name("field_store");
@@ -1328,8 +1288,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             },
             span,
         });
-
-        Some(())
     }
 
     fn enum_store(
@@ -1340,11 +1298,11 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         index: usize,
         enum_ty: &Type,
         span: Span,
-    ) -> Option<()> {
+    ) {
         let child = self.values.pop().expect("enum payload");
         // Keep evaluation in the CFG, but omit storage for a unit payload.
         if child.ty == Type::Void {
-            return Some(());
+            return;
         }
         let value = self.builder.flat_operand(&child);
         self.builder.push(SourceInst::Compute {
@@ -1360,8 +1318,6 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             },
             span,
         });
-
-        Some(())
     }
 
     fn constructor(
@@ -1370,7 +1326,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         class: TypeId,
         args: CallArguments<'_>,
         span: Span,
-    ) -> Option<()> {
+    ) {
         let mut arg_types = Vec::with_capacity(args.source.len());
         let operands = self.take_call_arguments(args, |ty| arg_types.push(ty.clone()));
         self.builder.push_compute(
@@ -1384,11 +1340,9 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             span,
             "constructor_call",
         );
-
-        Some(())
     }
 
-    fn finish(&mut self, expr: &'e HirExpr, count: usize, keep_expr: bool) -> Option<()> {
+    fn finish(&mut self, expr: &'e HirExpr, count: usize, keep_expr: bool) {
         let operands = self.values.split_off(self.values.len() - count);
         let lowered = expr.with_eager_operands(operands);
         if keep_expr {
@@ -1407,11 +1361,9 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             self.builder.lower_value_into(local, &lowered);
             self.values.push(self.builder.local_expr(local, expr.span));
         }
-
-        Some(())
     }
 
-    fn finish_spawn(&mut self, expr: &'e HirExpr, call: &'e HirExpr, count: usize) -> Option<()> {
+    fn finish_spawn(&mut self, expr: &'e HirExpr, call: &'e HirExpr, count: usize) {
         let operands = self.values.split_off(self.values.len() - count);
         let call = call.with_eager_operands(operands);
         let lowered = HirExpr {
@@ -1433,12 +1385,11 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         );
         self.builder.lower_value_into(local, &lowered);
         self.values.push(self.builder.local_expr(local, expr.span));
-        Some(())
     }
 
     fn step(&mut self, work: Work<'e>) -> Option<()> {
         match work {
-            Work::Eval(expr, place, root) => self.eval(expr, place, root),
+            Work::Eval(expr, place, root) => self.eval(expr, place, root)?,
             Work::CoerceArgument(target) => self.coerce_argument(match target {
                 ParameterType::Declared(ty) => ty.clone(),
                 ParameterType::Projected(p) => p.bindings.specialize(p.param),
@@ -1452,7 +1403,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 place,
                 callee,
                 index,
-            } => self.capture_reference(expr, place, callee, index),
+            } => self.capture_reference(expr, place, callee, index)?,
             Work::FinishReference {
                 expr,
                 span,
@@ -1528,9 +1479,9 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 );
                 self.builder.lower_adt_callback(&lowered, Some(result))?;
                 self.values.push(self.builder.local_expr(result, expr.span));
-                Some(())
             }
         }
+        Some(())
     }
 }
 

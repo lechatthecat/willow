@@ -236,9 +236,6 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
     let join =
         ctx.tables.builtin_calls.and_then(|calls| calls.get(&id)) == Some(&Intrinsic::TaskJoin);
     let builtin = match &call.kind {
-        HirExprKind::MethodCall {
-            builtin: Some(_), ..
-        } => true,
         HirExprKind::Call {
             binding: HirCallBinding::Function,
             ..
@@ -248,7 +245,10 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
             .and_then(|calls| calls.free(&id))
             .is_some(),
         HirExprKind::Match { .. } => join,
-        HirExprKind::Print { .. } => true,
+        HirExprKind::MethodCall {
+            builtin: Some(_), ..
+        }
+        | HirExprKind::Print { .. } => true,
         HirExprKind::StaticCall { class, method, .. } => {
             builtin_types::resolve(&crate::semantic::ids::SemanticType::Named(*class)).is_some()
                 || ctx

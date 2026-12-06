@@ -438,7 +438,7 @@ impl FuncGen<'_, '_> {
         callee: &str,
     ) -> Option<cranelift_codegen::ir::Value> {
         if self.user_function_may_panic(callee) {
-            self.emit_pre_willow_call_panic_depth()
+            Some(self.emit_pre_willow_call_panic_depth())
         } else {
             None
         }
@@ -525,13 +525,12 @@ fn external_effects(target: &FunctionId, context: &AnalysisContext<'_>) -> Runti
     let key = backend_symbol(target, context);
     match context.known.get(&key).copied() {
         Some(false) => RuntimeEffects::NONE,
-        Some(true) => PANIC,
         // `new C(...)` where no `init` is known is the implicit memberwise
         // constructor, which only allocates and stores fields.
         None if target.owner().is_some() && target.name().as_ref() == "init" => {
             RuntimeEffects::NONE
         }
-        None => PANIC,
+        Some(true) | None => PANIC,
     }
 }
 

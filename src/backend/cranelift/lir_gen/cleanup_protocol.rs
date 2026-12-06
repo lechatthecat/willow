@@ -15,15 +15,15 @@ struct Nodes {
     parents: Vec<Option<usize>>,
 }
 impl Nodes {
-    fn push(&mut self, parent: Option<usize>) -> Option<usize> {
+    fn push(&mut self, parent: Option<usize>) -> usize {
         let id = self.parents.len();
         self.parents.push(parent);
-        Some(id)
+        id
     }
     fn pop(&self, current: Option<usize>) -> Option<usize> {
         self.parents[current.expect("validated preparation stack")]
     }
-    fn append_record(&mut self, current: Option<usize>) -> Option<usize> {
+    fn append_record(&mut self, current: Option<usize>) -> usize {
         // The new node identifies the complete appended record sequence. Its
         // parent remains the enclosing reference scope, not the prior version
         // of this scope, so the eventual call pops the whole scope in O(1).
@@ -111,13 +111,15 @@ fn analyze(function: &LirFunction) -> Analysis {
                 }
                 LirInst::Compute { value, .. } => {
                     match value {
-                        V::PrepareMethod { .. } => current.0 = methods.push(current.0),
+                        V::PrepareMethod { .. } => current.0 = Some(methods.push(current.0)),
                         V::MethodCall { .. } => current.0 = methods.pop(current.0),
                         _ => {}
                     }
                     match value {
-                        V::BeginReferenceCall => current.1 = references.push(current.1),
-                        V::ReferenceDebug { .. } => current.1 = references.append_record(current.1),
+                        V::BeginReferenceCall => current.1 = Some(references.push(current.1)),
+                        V::ReferenceDebug { .. } => {
+                            current.1 = Some(references.append_record(current.1))
+                        }
                         V::DirectCall { args, .. }
                         | V::StartTask { args, .. }
                         | V::StaticCall { args, .. }

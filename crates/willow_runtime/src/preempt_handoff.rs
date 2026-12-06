@@ -77,6 +77,7 @@ pub(crate) struct HandoffScope {
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+// Operations borrow a live scope token; the saved enclosing quantum is used only on drop.
 impl HandoffScope {
     pub(crate) fn enter() -> Self {
         Self {
@@ -85,19 +86,19 @@ impl HandoffScope {
         }
     }
 
-    pub(crate) fn capture(&self) -> bool {
+    pub(crate) fn capture(_scope: &Self) -> bool {
         let next = HandoffQuantum::capture();
         HANDOFF.set(next);
         next.is_some()
     }
 
-    pub(crate) fn is_live(&self) -> bool {
+    pub(crate) fn is_live(_scope: &Self) -> bool {
         HANDOFF.get().is_some_and(HandoffQuantum::is_live)
     }
 
     /// Safety: The selected task retains its flag until end of poll.
     #[inline(never)]
-    pub(crate) unsafe fn begin(&self, flag: *const c_void) {
+    pub(crate) unsafe fn begin(_scope: &Self, flag: *const c_void) {
         // Keep both dispatch targets as tail calls. An empty snapshot must not
         // reserve a stack frame or copy the quantum merely to begin normally.
         if HANDOFF.get().is_some() {
@@ -116,7 +117,7 @@ impl HandoffScope {
         unsafe { next.begin(flag) };
     }
 
-    pub(crate) fn clear(&self) {
+    pub(crate) fn clear(_scope: &Self) {
         HANDOFF.set(None);
     }
 }
@@ -222,12 +223,12 @@ mod tests {
                 std::ptr::null(),
             );
         }
-        assert!(outer.capture());
+        assert!(HandoffScope::capture(&outer));
         let deadline = HANDOFF.get().unwrap().deadline;
         willow_preempt_end();
         {
             let inner = HandoffScope::enter();
-            assert!(!inner.is_live());
+            assert!(!HandoffScope::is_live(&inner));
             // SAFETY: Null flag, unbound before leaving the nested drive.
             unsafe {
                 begin_quantum(
@@ -235,26 +236,26 @@ mod tests {
                     std::ptr::null(),
                 );
             }
-            assert!(inner.capture());
+            assert!(HandoffScope::capture(&inner));
             assert_ne!(HANDOFF.get().unwrap().deadline, deadline);
             willow_preempt_end();
         }
-        assert!(outer.is_live());
+        assert!(HandoffScope::is_live(&outer));
         assert_eq!(HANDOFF.get().unwrap().deadline, deadline);
         assert_eq!(HANDOFF.get().unwrap().budget, 10);
         std::thread::spawn(|| {
             let independent = HandoffScope::enter();
-            assert!(!independent.is_live());
+            assert!(!HandoffScope::is_live(&independent));
         })
         .join()
         .unwrap();
         // SAFETY: The restored snapshot binds no allocation.
         unsafe {
-            outer.begin(std::ptr::null());
+            HandoffScope::begin(&outer, std::ptr::null());
         }
         assert_eq!(charge_safepoints(10), 1);
         willow_preempt_end();
-        assert!(!outer.is_live());
+        assert!(!HandoffScope::is_live(&outer));
         drop(outer);
         assert!(HANDOFF.get().is_none());
     }
@@ -279,8 +280,8 @@ mod tests {
             // result word until this callback returns on that same thread.
             unsafe {
                 *crate::native_stack::poll_counter() -= 3;
-                *frame.cast::<bool>() = !scope.capture()
-                    && !scope.is_live()
+                *frame.cast::<bool>() = !HandoffScope::capture(&scope)
+                    && !HandoffScope::is_live(&scope)
                     && crate::native_stack::poll_pending() == 3;
             }
             crate::task::RUNTIME_POLL_READY

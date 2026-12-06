@@ -910,11 +910,8 @@ fn prepare_database(
             std::rc::Rc::clone(&db.typed_bodies),
         );
         db.layouts.set_tracking(std::rc::Rc::clone(queries));
-        db.effects.set_tracking(
-            std::rc::Rc::clone(queries),
-            std::rc::Rc::clone(&artifacts.bodies),
-            std::rc::Rc::clone(&db.typed_bodies),
-        );
+        db.effects
+            .set_tracking(queries, &artifacts.bodies, &db.typed_bodies);
         let owners = compiler_db::revision::tracked_body_owners(
             std::path::Path::new(&map.path),
             &graph.files,
@@ -997,7 +994,7 @@ fn prepare_database(
 }
 fn check_frontend(
     frontend: Frontend,
-    mut artifacts: UnitArtifacts,
+    artifacts: UnitArtifacts,
     mut error_count: usize,
     map: &diagnostics::SourceMap,
     diagnostic_modules: &DiagnosticModuleIndex,
@@ -1010,7 +1007,7 @@ fn check_frontend(
     } = frontend;
     let options = &db.inputs().options;
     for module in &graph.files {
-        db.check_unit(module.id, &mut artifacts, |artifacts| {
+        db.check_unit(module.id, &artifacts, |artifacts| {
             let body = artifacts.hydrate(&module.program, module.id.file_id())?;
             let checker = check_module(&body, module, &graph.files, artifacts, &db)?;
             let local_helpers = db.nonpreemptible_helpers(module.id, &body)?;
@@ -1034,7 +1031,7 @@ fn check_frontend(
             Ok(checked)
         })?;
     }
-    db.check_unit(module::UnitId::ENTRY, &mut artifacts, |artifacts| {
+    db.check_unit(module::UnitId::ENTRY, &artifacts, |artifacts| {
         let body = artifacts.hydrate(&program, diagnostics::FileId::ENTRY)?;
         let checked = typecheck_phase(&body, &graph.files, artifacts, options, Some(&db))?;
         let local_helpers = db.nonpreemptible_helpers(module::UnitId::ENTRY, &body)?;

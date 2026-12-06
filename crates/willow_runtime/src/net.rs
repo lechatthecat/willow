@@ -354,13 +354,7 @@ unsafe fn poll_connect(frame: *mut c_void, operation: &mut NetOperation) -> i32 
         }
     } else {
         match active.take_error() {
-            Ok(Some(error)) => {
-                let message = format!("{address_text}: {error}");
-                // SAFETY: The scheduler pairs this network callback with its live, initialized
-                // operation frame.
-                return unsafe { finish_error(frame, &message, Some(fd)) };
-            }
-            Err(error) => {
+            Ok(Some(error)) | Err(error) => {
                 let message = format!("{address_text}: {error}");
                 // SAFETY: The scheduler pairs this network callback with its live, initialized
                 // operation frame.

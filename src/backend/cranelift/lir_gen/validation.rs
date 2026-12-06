@@ -547,8 +547,16 @@ fn instruction_rejection_reason(
         }
         // Listed rather than caught by `_` so a new instruction has to
         // be given an explicit validation decision here.
-        LirInst::EnterDeferScope { .. } | LirInst::LeaveDeferScope { .. } => {}
-        LirInst::FlushDefers { .. } => {}
+        LirInst::EnterDeferScope { .. }
+        | LirInst::LeaveDeferScope { .. }
+        | LirInst::FlushDefers { .. }
+        | LirInst::ClearScopeRoots { .. }
+        | LirInst::ReleaseLock { .. }
+        | LirInst::SelectInit { .. }
+        | LirInst::SelectProbe { .. }
+        | LirInst::SelectPick { .. }
+        | LirInst::SelectUnregister { .. }
+        | LirInst::SelectCommit { .. } => {}
         LirInst::RestoreCallPreparation { entry } => {
             if entry.0 >= f.blocks.len() {
                 return Some("invalid preparation entry block".into());
@@ -556,11 +564,9 @@ fn instruction_rejection_reason(
         }
         // Names locals this walker has already decided on, and stores
         // a constant into the slots it gave them.
-        LirInst::ClearScopeRoots { .. } => {}
         // Every release has a matching acquisition in the same
         // function, and the decision is made there — on the terminator
         // that carries the type this reads back.
-        LirInst::ReleaseLock { .. } => {}
         LirInst::Defer { .. } => unreachable!("defer bodies are validated by the caller"),
         // A `match` lowering split into blocks.
         // The pattern is vetted here rather than through
@@ -625,11 +631,6 @@ fn instruction_rejection_reason(
                 ));
             }
         }
-        LirInst::SelectInit { .. }
-        | LirInst::SelectProbe { .. }
-        | LirInst::SelectPick { .. }
-        | LirInst::SelectUnregister { .. }
-        | LirInst::SelectCommit { .. } => {}
     }
     None
 }
@@ -818,7 +819,6 @@ pub(super) fn flat_rvalue_supported(
             && flat_argument_modes_match(args, ctx.func_param_modes.get_id(callee).map(Vec::as_slice).unwrap_or(&[])),
         V::AwaitFuture { result, .. } => ctx.supported_type(result),
         V::JoinTask { result_ty, result, .. } => ctx.supported_type(result_ty) && ctx.supported_type(result),
-        V::SelectIdleWait { .. } => true,
         V::PrepareMethod { receiver_ty, method, .. } => matches!(receiver_ty, Type::Array(_)) || flat_method_signature(receiver_ty, method, ctx).is_some(),
         V::MethodCall { receiver_ty, method, args, arg_types, result, super_class, .. } => {
             let dispatch = super_class.map(Type::Named);
@@ -874,10 +874,9 @@ pub(super) fn flat_rvalue_supported(
         // A payload-free enum compares its tag; a class or interface value
         // compares its object word by reference identity.
         V::Binary { op, operand_ty, .. } if matches!(operand_ty, Type::Named(_) | Type::Generic(..)) => matches!(op, BinOp::Eq | BinOp::Ne) && (ctx.tag_immediate_enum(operand_ty) || (ctx.supported_type(operand_ty) && matches!(operand_ty, Type::Named(name) | Type::Generic(name, _) if ctx.is_class(name) || (ctx.is_interface)(name)))),
-        V::Recover => true,
         ir_variants!(
             V;
-            BeginReferenceCall, Use, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall,
+            SelectIdleWait, Recover, BeginReferenceCall, Use, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall,
             DirectCall, Unary, Binary, StringConcat
         ) => true,
     }

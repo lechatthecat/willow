@@ -177,7 +177,6 @@ pub(super) fn assignable_repr(target: &Type, value: &Type) -> bool {
     }
     match (target, value) {
         (Type::Named(a), Type::Named(b)) => a == b,
-        (Type::Named(_), _) | (_, Type::Named(_)) => false,
         // Array handles also carry element semantics (`is_ref`), and interface
         // elements are boxed while class elements are raw object pointers.
         // Consequently two arrays are representation-compatible only when the
@@ -192,13 +191,17 @@ pub(super) fn assignable_repr(target: &Type, value: &Type) -> bool {
         // test the fallback below would call a `Map<String, i64>` and a
         // `FrozenArray<i64>` interchangeable.
         (Type::Generic(..), Type::Generic(..)) => target.same_array_storage_type(value),
-        (Type::Generic(..), _) | (_, Type::Generic(..)) => false,
         // Both callable kinds are one managed object called with a trailing
         // environment; the signature belongs to the representation.
         (Type::Fn(..) | Type::Closure(..), Type::Fn(..) | Type::Closure(..)) => {
             target.same_array_storage_type(value)
         }
-        (Type::Fn(..) | Type::Closure(..), _) | (_, Type::Fn(..) | Type::Closure(..)) => false,
+        (Type::Named(_), _)
+        | (_, Type::Named(_))
+        | (Type::Generic(..), _)
+        | (_, Type::Generic(..))
+        | (Type::Fn(..) | Type::Closure(..), _)
+        | (_, Type::Fn(..) | Type::Closure(..)) => false,
         _ => {
             clif_type(types::I64, target) == clif_type(types::I64, value)
                 && gc_managed_for_assignable_catchall(target)

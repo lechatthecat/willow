@@ -336,7 +336,7 @@ fn plan_manifest_mutation(
             let name;
             if let Some(path) = path {
                 let dependency = PathSource::open(&source.root.join(&path), true)?;
-                name = dependency.manifest.project.name.clone();
+                name = dependency.manifest.project.name;
                 value.insert("path", Value::from(path));
             } else {
                 let url = CanonicalGitUrl::new(

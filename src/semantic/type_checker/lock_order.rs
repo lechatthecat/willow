@@ -39,7 +39,7 @@ struct Graph {
     edges: Vec<Vec<(usize, Span)>>,
     locks: Vec<bool>,
     #[cfg(test)]
-    operations: usize,
+    operations: std::cell::Cell<usize>,
 }
 
 /// Which nodes act for a type class. Built on the final merged graph, so the
@@ -87,7 +87,7 @@ impl Graph {
     }
 
     /// Iterative Kosaraju, O(V + E) time and storage, without native recursion.
-    fn diagnostics(&mut self, classes: &TypeClasses) -> Vec<Diagnostic> {
+    fn diagnostics(&self, classes: &TypeClasses) -> Vec<Diagnostic> {
         let n = self.edges.len();
         let mut reverse = vec![Vec::new(); n];
         for (from, targets) in self.edges.iter().enumerate() {
@@ -95,7 +95,7 @@ impl Graph {
                 reverse[to].push(from);
                 #[cfg(test)]
                 {
-                    self.operations += 1;
+                    self.operations.set(self.operations.get() + 1);
                 }
             }
         }
@@ -110,7 +110,7 @@ impl Graph {
             while let Some((node, next)) = stack.last_mut() {
                 #[cfg(test)]
                 {
-                    self.operations += 1;
+                    self.operations.set(self.operations.get() + 1);
                 }
                 if let Some(&(child, _)) = self.edges[*node].get(*next) {
                     *next += 1;
@@ -138,12 +138,12 @@ impl Graph {
                 group.push(node);
                 #[cfg(test)]
                 {
-                    self.operations += 1;
+                    self.operations.set(self.operations.get() + 1);
                 }
                 for &parent in &reverse[node] {
                     #[cfg(test)]
                     {
-                        self.operations += 1;
+                        self.operations.set(self.operations.get() + 1);
                     }
                     if components[parent] == usize::MAX {
                         components[parent] = id;
@@ -173,7 +173,7 @@ impl Graph {
                 for &(to, span) in &self.edges[node] {
                     #[cfg(test)]
                     {
-                        self.operations += 1;
+                        self.operations.set(self.operations.get() + 1);
                     }
                     if components[to] == id && span != Span::dummy() {
                         spans.push(span);
@@ -1086,8 +1086,8 @@ mod tests {
             let edges = (n - 1) + 2 + 2 * n;
             let errors = graph.diagnostics(&classes);
             assert_eq!(errors.len(), 1);
-            assert!(graph.operations <= 3 * (n + 2) + 4 * edges);
-            println!("type class locks={n} operations={}", graph.operations);
+            assert!(graph.operations.get() <= 3 * (n + 2) + 4 * edges);
+            println!("type class locks={n} operations={}", graph.operations.get());
         }
     }
 
@@ -1121,10 +1121,10 @@ mod tests {
                 let edges = n - 1 + usize::from(cycle);
                 let errors = graph.diagnostics(&TypeClasses::default());
                 assert_eq!(errors.len(), usize::from(cycle));
-                assert!(graph.operations <= 3 * n + 4 * edges);
+                assert!(graph.operations.get() <= 3 * n + 4 * edges);
                 println!(
                     "lock graph nodes={n} edges={edges} cycle={cycle} operations={}",
-                    graph.operations
+                    graph.operations.get()
                 );
             }
         }
@@ -1141,7 +1141,7 @@ mod tests {
                 graph.edge(0, child, Span::dummy());
             }
             assert!(graph.diagnostics(&TypeClasses::default()).is_empty());
-            assert!(graph.operations <= 3 * n + 4 * (2 * (n - 1)));
+            assert!(graph.operations.get() <= 3 * n + 4 * (2 * (n - 1)));
         }
     }
     #[test]

@@ -305,7 +305,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         &mut self,
         function: &LirFunction,
         operation: &SuspendOp,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         let &SuspendOp::ChannelRecv {
@@ -368,7 +368,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         operation: &SuspendOp,
         resume: BlockId,
         blocks: &[cranelift_codegen::ir::Block],
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         match operation {
@@ -563,7 +563,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         &mut self,
         layout: LirBlockLayout<'_>,
         block: &LirBlock,
-        mut coop: Option<(&mut CoopSuspendPoints, cranelift_codegen::ir::Value)>,
+        mut coop: Option<(&CoopSuspendPoints, cranelift_codegen::ir::Value)>,
         sync_poll: Option<(crate::backend::cranelift::emit_stmt::SyncPoll, bool)>,
         then_fallthrough: bool,
         defers: &mut LirBlockDeferCtx<'_>,

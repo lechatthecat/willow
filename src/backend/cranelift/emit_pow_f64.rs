@@ -209,7 +209,8 @@ impl UnitCodegenContext<'_> {
             span,
             display_name: "pow",
         })?;
-        self.compile_frame_spawn_wrapper(POW_F64_SYMBOL, ctor)
+        self.compile_frame_spawn_wrapper(POW_F64_SYMBOL, ctor);
+        Ok(())
     }
 
     #[allow(

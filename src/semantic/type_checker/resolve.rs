@@ -200,7 +200,6 @@ impl TypeChecker {
     /// `Self` with `class_name`, yielding concrete required method signatures
     /// for conformance checking.
     pub(super) fn instantiate_interface(
-        &self,
         iface: &InterfaceInfo,
         type_args: &[Type],
         self_ty: &Type,
@@ -604,7 +603,7 @@ impl TypeChecker {
             }
             // `Self` in a method called through the interface is the full
             // receiver instantiation (`Box<i64>`), not bare `Box`.
-            let instantiated = self.instantiate_interface(&iface, type_args, obj_ty);
+            let instantiated = Self::instantiate_interface(&iface, type_args, obj_ty);
             return self.resolve_interface_method(&instantiated, call.id, method_name, args, span);
         }
         // An interface default's opaque receiver reaches its interface's
@@ -620,7 +619,7 @@ impl TypeChecker {
             let iface = if type_args.is_empty() {
                 iface
             } else {
-                self.instantiate_interface(&iface, &type_args, obj_ty)
+                Self::instantiate_interface(&iface, &type_args, obj_ty)
             };
             return self.resolve_interface_method(&iface, call.id, method_name, args, span);
         }
@@ -1332,7 +1331,7 @@ impl TypeChecker {
             None => self.check_or_reuse_expr(&args[0].expr, context.checked),
         };
         let elem = match type_args {
-            [] => arg_ty.clone(),
+            [] => arg_ty,
             [t] => {
                 self.check_builtin_argument(
                     BuiltinArgument::LockConstructor,
@@ -1351,7 +1350,7 @@ impl TypeChecker {
                     span,
                     "too many type arguments",
                 );
-                arg_ty.clone()
+                arg_ty
             }
         };
         constructor.result_type(vec![elem])

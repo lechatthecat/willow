@@ -69,7 +69,7 @@ impl<S: NativeFrameSpec> NativeTaskFrame<S> {
         self.raw
     }
 
-    fn check(&self, slot: usize, expected: SlotKind) {
+    fn check(slot: usize, expected: SlotKind) {
         let actual = S::LAYOUT.slots.slots.get(slot).copied().unwrap_or_else(|| {
             panic!(
                 "{} native frame slot {slot} is outside its {}-slot layout",
@@ -93,25 +93,25 @@ impl<S: NativeFrameSpec> NativeTaskFrame<S> {
     }
 
     pub fn load_word(&self, slot: usize) -> i64 {
-        self.check(slot, SlotKind::Word);
+        Self::check(slot, SlotKind::Word);
         // SAFETY: checked slot is a word in this live frame.
         unsafe { *self.slot::<i64>(slot) }
     }
 
     pub fn store_word(&self, slot: usize, value: i64) {
-        self.check(slot, SlotKind::Word);
+        Self::check(slot, SlotKind::Word);
         // SAFETY: checked slot is a word in this live frame.
         unsafe { *self.slot::<i64>(slot) = value };
     }
 
     pub fn load_gc(&self, slot: usize) -> *mut u8 {
-        self.check(slot, SlotKind::GcRef);
+        Self::check(slot, SlotKind::GcRef);
         // SAFETY: checked slot is a GC reference in this live frame.
         unsafe { crate::gc::load_gc_reference(self.slot::<*mut u8>(slot)) }
     }
 
     pub fn store_gc(&self, slot: usize, value: *mut u8) {
-        self.check(slot, SlotKind::GcRef);
+        Self::check(slot, SlotKind::GcRef);
         // SAFETY: The checked frame layout identifies this reference slot. The destination
         // asserts no header bits.
         unsafe {
@@ -127,13 +127,13 @@ impl<S: NativeFrameSpec> NativeTaskFrame<S> {
     }
 
     pub fn load_native<T>(&self, slot: usize) -> *mut T {
-        self.check(slot, SlotKind::NativePtr);
+        Self::check(slot, SlotKind::NativePtr);
         // SAFETY: checked slot is a native pointer in this live frame.
         unsafe { *self.slot::<*mut T>(slot) }
     }
 
     pub fn store_native<T>(&self, slot: usize, value: *mut T) {
-        self.check(slot, SlotKind::NativePtr);
+        Self::check(slot, SlotKind::NativePtr);
         // SAFETY: checked slot is a native pointer in this live frame.
         unsafe { *self.slot::<*mut T>(slot) = value };
     }

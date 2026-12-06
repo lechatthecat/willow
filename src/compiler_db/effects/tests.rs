@@ -691,7 +691,7 @@ fn cached_conditional_ownership_relocates_nested_diagnostic_labels() {
     let wire = serde_json::to_vec(&cached).unwrap();
     let restored: LoanRetention = serde_json::from_slice(&wire).unwrap();
     let mut correspondence = super::super::syntax::Correspondence::default();
-    correspondence.reconcile(&before, &mut after).unwrap();
+    correspondence.reconcile(&before, &mut after);
     let relocated: LoanRetention = correspondence.remap(&restored).unwrap();
     let Item::Function(new) = &after.items[0] else {
         panic!("function");
@@ -725,7 +725,7 @@ fn cached_lock_evidence_relocates_after_coordinate_only_edit() {
         true.into(),
     );
     let mut correspondence = super::super::syntax::Correspondence::default();
-    correspondence.reconcile(&before, &mut after).unwrap();
+    correspondence.reconcile(&before, &mut after);
     let Item::Function(new) = &after.items[0] else {
         panic!("function");
     };
@@ -840,7 +840,7 @@ fn buildgraph_cached_loop_evidence_relocates() {
         true.into(),
     );
     let mut correspondence = super::super::syntax::Correspondence::default();
-    correspondence.reconcile(&before, &mut after).unwrap();
+    correspondence.reconcile(&before, &mut after);
     let Item::Function(new) = &after.items[0] else {
         panic!("function");
     };

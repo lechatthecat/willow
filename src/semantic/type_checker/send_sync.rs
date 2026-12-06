@@ -519,6 +519,12 @@ impl TypeChecker {
         let result = match ty {
             // Primitives + immutable String are Send + Sync; void/never carry
             // no shared mutable state.
+            // A mutable array/map may be sent if its contents are Send, but it is
+            // NOT Sync (concurrent push/set/insert races).
+            Type::Array(elem) | Type::FixedArray(elem, _) => {
+                send && self.marker_holds_with_reason(elem, Marker::Send, visiting, reasons)
+            }
+            // Plain pointers returned above; closures retain unknown environments.
             Type::I8
             | Type::I16
             | Type::I32
@@ -532,15 +538,8 @@ impl TypeChecker {
             | Type::Bool
             | Type::String
             | Type::Void
-            | Type::Never => true,
-
-            // A mutable array/map may be sent if its contents are Send, but it is
-            // NOT Sync (concurrent push/set/insert races).
-            Type::Array(elem) | Type::FixedArray(elem, _) => {
-                send && self.marker_holds_with_reason(elem, Marker::Send, visiting, reasons)
-            }
-            // Plain pointers returned above; closures retain unknown environments.
-            Type::Fn(_, _) => true,
+            | Type::Never
+            | Type::Fn(_, _) => true,
             Type::Closure(_, _) => false,
 
             Type::Generic(name, args) => match Builtin::from_name(name) {

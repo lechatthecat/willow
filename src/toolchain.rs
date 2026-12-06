@@ -140,7 +140,7 @@ impl HostToolchain {
         resolved.to_path_buf()
     }
 
-    fn object_path(&self, output: &str) -> PathBuf {
+    fn object_path(output: &str) -> PathBuf {
         if cfg!(all(windows, target_env = "msvc")) {
             PathBuf::from(format!("{output}.obj"))
         } else {
@@ -252,7 +252,7 @@ impl HostToolchain {
 
 impl Toolchain for HostToolchain {
     fn write_object(&self, output: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let path = self.object_path(output);
+        let path = Self::object_path(output);
         std::fs::write(&path, bytes)?;
         Ok(path)
     }
@@ -589,8 +589,7 @@ mod tests {
 
     #[test]
     fn object_extension_matches_host_abi() {
-        let toolchain = HostToolchain::new(&crate::CompilerOptions::debug().target);
-        let path = toolchain.object_path("program");
+        let path = HostToolchain::object_path("program");
         if cfg!(all(windows, target_env = "msvc")) {
             assert_eq!(path, PathBuf::from("program.obj"));
         } else {

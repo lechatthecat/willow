@@ -1306,9 +1306,8 @@ fn expand_capture_groups(
                 root.item,
                 match root.kind {
                     RootKind::Function => (0, 0),
-                    RootKind::Method(member) => (1, member),
+                    RootKind::Method(member) | RootKind::Default(member) => (1, member),
                     RootKind::Constructor(member) => (2, member),
-                    RootKind::Default(member) => (1, member),
                 },
             )
         })
@@ -2248,9 +2247,7 @@ fn select_generic_sources(
     let mut selected_generic_sources = HashMap::new();
     for (unit, names) in generic_names {
         if let Some(source) = frontend.db.generic_sources.get(&unit) {
-            let Some(selected) = source.selected_functions(&names) else {
-                return Ok(SnapshotOutcome::Retry(SnapshotRetry::FullCapture));
-            };
+            let selected = source.selected_functions(&names);
             if selected.has_workspace_generics() {
                 for name in selected.items.keys() {
                     let id = hash(serde_json::to_vec(&(&state.units[&unit].path, name))?);

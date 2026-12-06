@@ -121,8 +121,8 @@ impl NativeStack {
         }
     }
 
-    pub(crate) fn required_worker(&self) -> Option<usize> {
-        Some(self.worker)
+    pub(crate) fn required_worker(&self) -> usize {
+        self.worker
     }
 
     pub(crate) fn entry_panic_depth(&self) -> i32 {
@@ -626,7 +626,7 @@ mod tests {
         }
         let _guard = crate::gc::isolated_runtime();
         let mut stack = NativeStack::new(helper, std::ptr::null_mut());
-        for expected_owner in [Some(stack.worker), Some(stack.worker)] {
+        for expected_owner in [stack.worker, stack.worker] {
             // SAFETY: A null flag binds no storage and is explicitly supported.
             unsafe {
                 begin_quantum(

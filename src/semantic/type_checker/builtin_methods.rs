@@ -285,7 +285,7 @@ impl TypeChecker {
                 format!("`{owner}::{method}` expects `Task<T>`, found `{found}`"),
                 "not a Task handle".into(),
             ),
-            Constructor => (
+            Constructor | Cell => (
                 ErrorCode::E0201,
                 format!("`{owner}::{method}` expects `{expected}`, got `{found}`"),
                 "wrong argument type".into(),
@@ -326,11 +326,6 @@ impl TypeChecker {
                 ErrorCode::E0201,
                 format!("map value type mismatch: expected `{expected}`, found `{found}`"),
                 "wrong value type".into(),
-            ),
-            Cell => (
-                ErrorCode::E0201,
-                format!("`{owner}::{method}` expects `{expected}`, got `{found}`"),
-                "wrong argument type".into(),
             ),
             Channel => (
                 ErrorCode::E0802,

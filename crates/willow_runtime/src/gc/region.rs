@@ -21,13 +21,13 @@ impl RegionMarkBitmap {
             )),
         }
     }
-    pub(super) fn clear(&mut self) {
+    pub(super) fn clear(&self) {
         self.bits.clear();
     }
-    pub(super) fn mark(&mut self, offset: usize) {
+    pub(super) fn mark(&self, offset: usize) {
         self.bits.set(offset / GC_REGION_MARK_GRANULE);
     }
-    pub(super) fn mark_stopped(&mut self, offset: usize) {
+    pub(super) fn mark_stopped(&self, offset: usize) {
         self.bits.set_stopped(offset / GC_REGION_MARK_GRANULE);
     }
     pub(super) fn is_marked(&self, offset: usize) -> bool {
@@ -207,7 +207,7 @@ pub(super) struct TlabStateRecord {
 }
 
 impl RegionMarkBitmap {
-    pub(super) fn unmark(&mut self, offset: usize) {
+    pub(super) fn unmark(&self, offset: usize) {
         self.bits.unset(offset / GC_REGION_MARK_GRANULE);
     }
 }

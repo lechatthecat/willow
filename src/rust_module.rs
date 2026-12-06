@@ -161,7 +161,6 @@ impl NativeType {
         match self {
             Self::String { borrowed } | Self::Bytes { borrowed } => *borrowed,
             Self::Record(_) | Self::Enum(_, _) | Self::Opaque(_) => true,
-            Self::OwnedOpaque(_) => false,
             Self::Array(t) | Self::Option(t) => t.needs_owned_conversion(),
             Self::Result(a, b) => a.needs_owned_conversion() || b.needs_owned_conversion(),
             _ => false,

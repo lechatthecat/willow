@@ -66,7 +66,7 @@ impl<'a> Compound<'a> {
     fn element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
         value.serialize(&mut *self.writer)
     }
-    fn finish(self) -> Result<(), Error> {
+    fn finish(self) {
         if let Some(values) = self.span {
             if self.writer.mode.collect_spans {
                 self.writer.spans.push(Span {
@@ -91,7 +91,6 @@ impl<'a> Compound<'a> {
             }
         }
         self.writer.tag(0);
-        Ok(())
     }
 }
 macro_rules! integer {
@@ -266,7 +265,8 @@ macro_rules! sequence {
                 self.element(v)
             }
             fn end(self) -> Result<(), Error> {
-                self.finish()
+                self.finish();
+                Ok(())
             }
         }
     };
@@ -303,7 +303,8 @@ impl SerializeStruct for Compound<'_> {
         Ok(())
     }
     fn end(self) -> Result<(), Error> {
-        self.finish()
+        self.finish();
+        Ok(())
     }
 }
 impl SerializeStructVariant for Compound<'_> {
@@ -317,7 +318,8 @@ impl SerializeStructVariant for Compound<'_> {
         SerializeStruct::serialize_field(self, name, v)
     }
     fn end(self) -> Result<(), Error> {
-        self.finish()
+        self.finish();
+        Ok(())
     }
 }
 impl SerializeMap for Compound<'_> {
@@ -343,7 +345,8 @@ impl SerializeMap for Compound<'_> {
         Ok(())
     }
     fn end(self) -> Result<(), Error> {
-        self.finish()
+        self.finish();
+        Ok(())
     }
 }
 pub(super) struct Number;

@@ -180,7 +180,7 @@ impl CompilerDb {
     pub(crate) fn check_unit(
         &self,
         unit: UnitId,
-        artifacts: &mut UnitArtifacts,
+        artifacts: &UnitArtifacts,
         compute: impl FnOnce(&UnitArtifacts) -> Result<CheckedUnit>,
     ) -> Result<()> {
         self.checked.query(unit, || {

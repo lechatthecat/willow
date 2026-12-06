@@ -1,5 +1,6 @@
 use super::*;
 use crate::diagnostic_settings::StressKind;
+use crate::preempt::HandoffScope;
 
 // Drive the global scheduler until no task is ready (idle). Each ready task is
 // polled once: `Ready` completes it (and unroots its frame); `Pending` parks it
@@ -1072,7 +1073,7 @@ fn claim_ready_with_handoff(
         // keep it published until the claim has resolved into an active poll or
         // a requeue.
         let mut in_flight = ClaimInFlight::enter_in(&components.claims);
-        let next = if scope.is_live() {
+        let next = if HandoffScope::is_live(scope) {
             queues.pop_runnext(worker)
         } else {
             None
@@ -1080,7 +1081,7 @@ fn claim_ready_with_handoff(
         let id = if let Some(id) = next {
             id
         } else {
-            scope.clear();
+            HandoffScope::clear(scope);
             queues.pop_for_worker(worker)?
         };
         in_flight.popped();
@@ -1146,7 +1147,7 @@ fn claim_ready_with_handoff(
                 return Some((id, work));
             }
             Claim::FinalizeCancelled => {
-                scope.clear();
+                HandoffScope::clear(scope);
                 SchedulerServices::with_scheduler(
                     || services,
                     |sched| sched.finalize_cancelled(id),
@@ -1167,12 +1168,12 @@ fn claim_ready_with_handoff(
                 queues.parking.notify_worker(0);
             }
             Claim::Reroute(owner) => {
-                scope.clear();
+                HandoffScope::clear(scope);
                 queues.push_rerouted(owner, id);
                 return None;
             }
             Claim::Spread => {
-                scope.clear();
+                HandoffScope::clear(scope);
                 // The queue token is still set because no claim occurred.
                 queues.push_global(id);
                 queues.notify_idle();
@@ -1180,7 +1181,7 @@ fn claim_ready_with_handoff(
                 return None;
             }
             Claim::Drop => {
-                scope.clear();
+                HandoffScope::clear(scope);
             }
         }
     }
@@ -1786,7 +1787,7 @@ pub(super) fn scheduler_run_loop_in(
         let _poll_lifetime =
             crate::frame_lifetime::PollLifetime::enter_in(&owner.frame_lifetime, frame_identity);
         if let Some((cancel_fn, cancel_frame)) = cancel_work {
-            handoff_scope.clear();
+            HandoffScope::clear(&handoff_scope);
             #[cfg(any(
                 all(
                     target_os = "linux",
@@ -1917,7 +1918,7 @@ pub(super) fn scheduler_run_loop_in(
             continue;
         }
         let Some((poll, frame, preempt_flag)) = work.poll else {
-            handoff_scope.clear();
+            HandoffScope::clear(&handoff_scope);
             // Placeholder task with no executable work: just complete it.
             SchedulerServices::with_scheduler(
                 || services,
@@ -1951,7 +1952,7 @@ pub(super) fn scheduler_run_loop_in(
         // SAFETY: The running task owns its stable flag until the poll or cleanup quantum is
         // unbound, including nested drives.
         unsafe {
-            handoff_scope.begin(preempt_flag);
+            HandoffScope::begin(&handoff_scope, preempt_flag);
         };
         #[cfg(any(
             all(
@@ -2024,7 +2025,7 @@ pub(super) fn scheduler_run_loop_in(
             && !suspended
             && components.run_queues.sole_runnext(worker)
         {
-            handoff_scope.capture();
+            HandoffScope::capture(&handoff_scope);
         }
         crate::preempt::willow_preempt_end();
         // Native runtime polls (e.g. parallel-map chunks) need not implement

@@ -12,7 +12,7 @@ pub(super) struct Construction<'a> {
 
 #[willow_continuations::checker]
 impl TypeChecker {
-    pub(super) fn construction<'a>(&self, expr: &'a Expr) -> Option<Construction<'a>> {
+    pub(super) fn construction<'a>(expr: &'a Expr) -> Option<Construction<'a>> {
         let Expr::New(n) = expr else {
             return None;
         };

@@ -717,7 +717,7 @@ impl SymbolTable {
 
     pub fn define_func(&mut self, name: String, info: FuncInfo) {
         let read = SymbolRead::Function(name.clone());
-        self.precheck_symbol_write(read.clone());
+        self.precheck_symbol_write(&read);
         let mut fingerprints = Rc::clone(&self.precheck_values);
         self.functions
             .insert(FunctionId::free_from_source_name(&name), info);
@@ -745,7 +745,7 @@ impl SymbolTable {
 
     pub fn define_class(&mut self, name: String, info: ClassInfo) {
         let read = SymbolRead::Class(name.clone());
-        self.precheck_symbol_write(read.clone());
+        self.precheck_symbol_write(&read);
         let mut fingerprints = Rc::clone(&self.precheck_values);
         self.classes.insert(TypeId::from_source_name(&name), info);
         Rc::make_mut(&mut fingerprints).get_mut().remove(&read);
@@ -816,7 +816,7 @@ impl SymbolTable {
 
     pub fn define_enum(&mut self, name: String, info: EnumInfo) {
         let read = SymbolRead::Enum(name.clone());
-        self.precheck_symbol_write(read.clone());
+        self.precheck_symbol_write(&read);
         let mut fingerprints = Rc::clone(&self.precheck_values);
         self.enums.insert(TypeId::from_source_name(&name), info);
         Rc::make_mut(&mut fingerprints).get_mut().remove(&read);
@@ -860,7 +860,7 @@ impl SymbolTable {
 
     pub fn define_interface(&mut self, name: String, info: InterfaceInfo) {
         let read = SymbolRead::Interface(name.clone());
-        self.precheck_symbol_write(read.clone());
+        self.precheck_symbol_write(&read);
         let mut fingerprints = Rc::clone(&self.precheck_values);
         self.interfaces
             .insert(TypeId::from_source_name(&name), info);
@@ -999,17 +999,17 @@ impl SymbolTable {
             );
         }
     }
-    fn precheck_symbol_write(&self, read: SymbolRead) {
+    fn precheck_symbol_write(&self, read: &SymbolRead) {
         use crate::semantic::type_checker::precheck_journal as journal;
         if self.journal.is_active() {
             let key = journal::Key::new(
                 "symbols",
                 Some(
-                    serde_json::to_value(&read)
+                    serde_json::to_value(read)
                         .expect("symbol-read enum keys are JSON serializable"),
                 ),
             );
-            let value = self.precheck_value(&read);
+            let value = self.precheck_value(read);
             self.journal.write(key, value);
         }
     }

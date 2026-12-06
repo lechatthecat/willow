@@ -502,12 +502,6 @@ pub(crate) fn visit_expr_children_mut<'a>(
     out: &mut impl ChildrenMut<'a>,
 ) {
     match source {
-        HirExprKind::Int(..)
-        | HirExprKind::Float(..)
-        | HirExprKind::Bool(..)
-        | HirExprKind::Str(..)
-        | HirExprKind::Var(..)
-        | HirExprKind::FnRef(..) => {}
         HirExprKind::Binary { lhs, rhs, .. } => {
             out.expr(lhs);
             out.expr(rhs);
@@ -519,7 +513,9 @@ pub(crate) fn visit_expr_children_mut<'a>(
             out.expr(callee);
             out.siblings(Siblings::Exprs(args));
         }
-        HirExprKind::Call { args, .. } => {
+        HirExprKind::Call { args, .. }
+        | HirExprKind::New { args, .. }
+        | HirExprKind::StaticCall { args, .. } => {
             out.siblings(Siblings::Exprs(args));
         }
         HirExprKind::Print { values, .. } => {
@@ -541,9 +537,6 @@ pub(crate) fn visit_expr_children_mut<'a>(
             out.expr(then_expr);
             out.expr(else_expr);
         }
-        HirExprKind::New { args, .. } => {
-            out.siblings(Siblings::Exprs(args));
-        }
         HirExprKind::FieldAccess { object, .. } => {
             out.expr(object);
         }
@@ -554,10 +547,13 @@ pub(crate) fn visit_expr_children_mut<'a>(
         HirExprKind::ObjectLiteral { fields, .. } => {
             out.siblings(Siblings::Fields(fields));
         }
-        HirExprKind::StaticField { .. } => {}
-        HirExprKind::StaticCall { args, .. } => {
-            out.siblings(Siblings::Exprs(args));
-        }
+        HirExprKind::Int(..)
+        | HirExprKind::Float(..)
+        | HirExprKind::Bool(..)
+        | HirExprKind::Str(..)
+        | HirExprKind::Var(..)
+        | HirExprKind::FnRef(..)
+        | HirExprKind::StaticField { .. } => {}
         HirExprKind::ReferenceArg { place } => {
             out.expr(place);
         }
@@ -587,12 +583,6 @@ pub(crate) fn visit_expr_children_mut<'a>(
 fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
     let mut out = Vec::new();
     match &source.kind {
-        HirExprKind::Int(..)
-        | HirExprKind::Float(..)
-        | HirExprKind::Bool(..)
-        | HirExprKind::Str(..)
-        | HirExprKind::Var(..)
-        | HirExprKind::FnRef(..) => {}
         HirExprKind::Binary { lhs, rhs, .. } => {
             out.push(NodeRef::Expr(lhs));
             out.push(NodeRef::Expr(rhs));
@@ -604,7 +594,9 @@ fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
             out.push(NodeRef::Expr(callee));
             out.extend(args.iter().map(NodeRef::Expr));
         }
-        HirExprKind::Call { args, .. } => {
+        HirExprKind::Call { args, .. }
+        | HirExprKind::New { args, .. }
+        | HirExprKind::StaticCall { args, .. } => {
             out.extend(args.iter().map(NodeRef::Expr));
         }
         HirExprKind::Print { values, .. } => {
@@ -626,9 +618,6 @@ fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
             out.push(NodeRef::Expr(then_expr));
             out.push(NodeRef::Expr(else_expr));
         }
-        HirExprKind::New { args, .. } => {
-            out.extend(args.iter().map(NodeRef::Expr));
-        }
         HirExprKind::FieldAccess { object, .. } => {
             out.push(NodeRef::Expr(object));
         }
@@ -639,10 +628,13 @@ fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
         HirExprKind::ObjectLiteral { fields, .. } => {
             out.extend(fields.iter().map(|(_, e)| NodeRef::Expr(e)));
         }
-        HirExprKind::StaticField { .. } => {}
-        HirExprKind::StaticCall { args, .. } => {
-            out.extend(args.iter().map(NodeRef::Expr));
-        }
+        HirExprKind::Int(..)
+        | HirExprKind::Float(..)
+        | HirExprKind::Bool(..)
+        | HirExprKind::Str(..)
+        | HirExprKind::Var(..)
+        | HirExprKind::FnRef(..)
+        | HirExprKind::StaticField { .. } => {}
         HirExprKind::ReferenceArg { place } => {
             out.push(NodeRef::Expr(place));
         }
@@ -694,10 +686,9 @@ fn stmt_children_mut(source: &mut HirStmt) -> Vec<NodeMut<'_>> {
 pub(crate) fn visit_stmt_children_mut<'a>(source: &'a mut HirStmt, out: &mut impl ChildrenMut<'a>) {
     match source {
         HirStmt::Expr(expr) => out.expr(expr),
-        HirStmt::Let { value, .. } => {
-            out.expr(value);
-        }
-        HirStmt::Assign { value, .. } => {
+        HirStmt::Let { value, .. }
+        | HirStmt::Assign { value, .. }
+        | HirStmt::StaticFieldAssign { value, .. } => {
             out.expr(value);
         }
         HirStmt::If {
@@ -721,8 +712,7 @@ pub(crate) fn visit_stmt_children_mut<'a>(source: &'a mut HirStmt, out: &mut imp
                 out.expr(value);
             }
         }
-        HirStmt::Break { .. } => {}
-        HirStmt::Continue { .. } => {}
+        HirStmt::Break { .. } | HirStmt::Continue { .. } => {}
         HirStmt::Defer { body, .. } => match body {
             HirDeferBody::Expr(e) => out.expr(e),
             HirDeferBody::Block(body) => out.block(body),
@@ -755,9 +745,6 @@ pub(crate) fn visit_stmt_children_mut<'a>(source: &'a mut HirStmt, out: &mut imp
             out.expr(index);
             out.expr(value);
         }
-        HirStmt::StaticFieldAssign { value, .. } => {
-            out.expr(value);
-        }
         HirStmt::SuperInit { args, .. } => {
             out.siblings(Siblings::Exprs(args));
         }
@@ -768,10 +755,9 @@ fn stmt_children(source: &HirStmt) -> Vec<NodeRef<'_>> {
     let mut out = Vec::new();
     match source {
         HirStmt::Expr(expr) => out.push(NodeRef::Expr(expr)),
-        HirStmt::Let { value, .. } => {
-            out.push(NodeRef::Expr(value));
-        }
-        HirStmt::Assign { value, .. } => {
+        HirStmt::Let { value, .. }
+        | HirStmt::Assign { value, .. }
+        | HirStmt::StaticFieldAssign { value, .. } => {
             out.push(NodeRef::Expr(value));
         }
         HirStmt::If {
@@ -793,8 +779,7 @@ fn stmt_children(source: &HirStmt) -> Vec<NodeRef<'_>> {
         HirStmt::Return { value, .. } => {
             out.extend(value.iter().map(NodeRef::Expr));
         }
-        HirStmt::Break { .. } => {}
-        HirStmt::Continue { .. } => {}
+        HirStmt::Break { .. } | HirStmt::Continue { .. } => {}
         HirStmt::Defer { body, .. } => match body {
             HirDeferBody::Expr(e) => out.push(NodeRef::Expr(e)),
             HirDeferBody::Block(body) => out.extend(body.iter().map(NodeRef::Stmt)),
@@ -829,9 +814,6 @@ fn stmt_children(source: &HirStmt) -> Vec<NodeRef<'_>> {
         } => {
             out.push(NodeRef::Expr(array));
             out.push(NodeRef::Expr(index));
-            out.push(NodeRef::Expr(value));
-        }
-        HirStmt::StaticFieldAssign { value, .. } => {
             out.push(NodeRef::Expr(value));
         }
         HirStmt::SuperInit { args, .. } => {

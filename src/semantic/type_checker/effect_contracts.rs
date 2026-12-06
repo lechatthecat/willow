@@ -355,7 +355,6 @@ impl TypeChecker {
                     {
                         self.contract_enum_heap(name, heaps)
                     }
-                    Type::Named(_) => false,
                     Type::Generic(name, _) => builtin_types::resolve_name(name) != Some(B::Future),
                     Type::FixedArray(..) | Type::Array(_) | Type::String | Type::Closure(..) => {
                         true

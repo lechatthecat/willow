@@ -729,7 +729,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     pub(super) fn emit_coop_lir_function(
         &mut self,
         f: &LirFunction,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         self.emit_lir_function_inner(f, Some((suspends, frame)));
@@ -738,7 +738,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     fn emit_lir_function_inner(
         &mut self,
         f: &LirFunction,
-        mut coop: Option<(&mut CoopSuspendPoints, cranelift_codegen::ir::Value)>,
+        coop: Option<(&CoopSuspendPoints, cranelift_codegen::ir::Value)>,
     ) {
         let proof = if coop.is_none() && self.suspension.lir_frame_offsets.is_empty() {
             super::nonnegative::analyze(f)
@@ -855,9 +855,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 .append(incoming_frames[i].clone());
             self.diagnostics.callstack_frame_depth =
                 outer_frame_depth + self.diagnostics.lir_call_frames.len() - outer_frames.len();
-            let mut block_coop = coop
-                .as_mut()
-                .map(|(suspends, frame)| (&mut **suspends, *frame));
+            let block_coop = coop;
             let mut defer_ctx = LirBlockDeferCtx {
                 block_index: i,
                 cleanup: &cleanup_graph,
@@ -893,12 +891,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 reuse.comparison = None;
             }
             if poll_blocks[i]
-                && let Some((suspends, frame)) = block_coop.as_mut()
+                && let Some((suspends, frame)) = block_coop
             {
                 // Liveness already frames values crossing these entry/cycle
                 // boundaries. Resume after the check to guarantee progress at
                 // budget one without changing the lowered source CFG.
-                self.emit_coop_statement_safepoint(suspends, *frame);
+                self.emit_coop_statement_safepoint(suspends, frame);
             }
             self.emit_lir_block(
                 LirBlockLayout {
@@ -1456,12 +1454,11 @@ pub(super) fn cleanup_needs_task_stack(function: &LirFunction) -> bool {
         }
         for instruction in region.blocks.iter().flat_map(|block| &block.instrs) {
             match instruction {
-                LirInst::RestoreCallPreparation { .. } => {}
                 LirInst::Compute { value, .. } if task_stack_boundary(value) => return true,
                 LirInst::Defer { body, .. } => pending.push(&body.function),
                 ir_variants!(
                     LirInst;
-                    Compute, Let, Assign, EnterDeferScope, LeaveDeferScope, FlushDefers,
+                    RestoreCallPreparation, Compute, Let, Assign, EnterDeferScope, LeaveDeferScope, FlushDefers,
                     ClearScopeRoots, SelectInit, SelectProbe, SelectPick, SelectUnregister,
                     SelectCommit, ReleaseLock, MatchTest, MatchBind, Unsupported
                 ) => {}
@@ -1574,7 +1571,7 @@ impl FuncGen<'_, '_> {
         &mut self,
         value: Option<&crate::ir::lowered::LirRvalue>,
         symbol: &str,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         use crate::ir::lowered::{LirOperand, LirRvalue as R};

@@ -832,11 +832,11 @@ impl EffectQueries {
 
     pub(crate) fn set_tracking(
         &self,
-        syntax: std::rc::Rc<std::cell::RefCell<super::incremental::SyntaxQueries>>,
-        bodies: std::rc::Rc<super::ids::BodyIndex>,
-        body_queries: std::rc::Rc<super::body::BodyQueries>,
+        syntax: &std::rc::Rc<std::cell::RefCell<super::incremental::SyntaxQueries>>,
+        bodies: &super::ids::BodyIndex,
+        body_queries: &std::rc::Rc<super::body::BodyQueries>,
     ) {
-        *self.body_queries.borrow_mut() = std::rc::Rc::downgrade(&body_queries);
+        *self.body_queries.borrow_mut() = std::rc::Rc::downgrade(body_queries);
         let mut roots = self.roots.borrow_mut();
         for (body, unit) in bodies.entries() {
             if !matches!(
@@ -849,7 +849,7 @@ impl EffectQueries {
         for roots in roots.values_mut() {
             roots.sort();
         }
-        *self.tracking.borrow_mut() = std::rc::Rc::downgrade(&syntax);
+        *self.tracking.borrow_mut() = std::rc::Rc::downgrade(syntax);
     }
 
     pub(crate) fn complete(
@@ -1893,11 +1893,12 @@ impl<'a> ColdUnitSolve<'a> {
     }
 
     fn record_direct_part(&mut self, root: BodyId, direct: DirectBodyEffects) {
+        let direct = Arc::new(direct);
         self.plan
             .direct
             .entry(direct.id)
             .or_default()
-            .insert(root, Arc::new(direct.clone()));
+            .insert(root, Arc::clone(&direct));
         self.plan.bodies.insert(direct.id, direct.body);
         if direct.preemption_loop {
             self.preemption_loops.insert(direct.id);
@@ -2457,7 +2458,6 @@ fn source_callable(index: &super::ids::BodyIndex, body: BodyId) -> FunctionId {
         Some(BodyOwner::Constructor { owner, .. }) => {
             FunctionId::method(TypeId::local(owner.name()), "init")
         }
-        Some(BodyOwner::Lambda { .. }) => FunctionId::lambda(body),
         _ => FunctionId::lambda(body),
     }
 }

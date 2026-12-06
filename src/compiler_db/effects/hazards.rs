@@ -139,10 +139,9 @@ impl<N> HazardVisitor<'_, N> {
     pub(super) fn visit_stmt(&mut self, statement: &Stmt) {
         match statement {
             // Bounds guard.
-            Stmt::IndexAssign(_) => self.mark_direct(statement.span()),
             // Recursive acquisition and a lost ownership token are recoverable
             // language faults.
-            Stmt::Lock(_) => self.mark_direct(statement.span()),
+            Stmt::IndexAssign(_) | Stmt::Lock(_) => self.mark_direct(statement.span()),
             // `super.init` is an unresolved edge in the shared graph, which
             // already makes the body conservative.
             Stmt::Let(_)
@@ -181,11 +180,11 @@ impl<N> HazardVisitor<'_, N> {
                     self.mark_checked(expression.span(), enabled);
                 }
             }
-            Expr::Select(_) => self.mark_direct(expression.span()),
+            Expr::Select(_) | Expr::Print(..) | Expr::Index(..) => {
+                self.mark_direct(expression.span())
+            }
             // Object/interface display may invoke user `to_string` code.
-            Expr::Print(..) => self.mark_direct(expression.span()),
             // Bounds guard.
-            Expr::Index(..) => self.mark_direct(expression.span()),
             // Every call form is an edge in the shared graph, classified by
             // `classify_edge` rather than here. A field access lowers to a
             // plain load of a checked layout offset with no language-level

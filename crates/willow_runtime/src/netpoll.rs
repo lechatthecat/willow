@@ -284,7 +284,7 @@ impl RuntimeNetPoll {
         rc
     }
 
-    fn sync_platform_fd(&mut self, fd: RawFd) -> i32 {
+    fn sync_platform_fd(&self, fd: RawFd) -> i32 {
         let interest = self.merged_interest(fd);
         self.backend.sync_platform_fd(fd, interest)
     }

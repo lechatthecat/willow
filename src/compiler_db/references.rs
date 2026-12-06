@@ -107,7 +107,7 @@ impl ReferenceQueries {
     /// unchanged owners keep theirs in the retained snapshot. Capturing this
     /// partial inventory would mark every other use removed, so the tracked
     /// reference table keeps its last complete inventory instead.
-    pub(crate) fn patch(&self, references: Vec<Reference>) -> Vec<Reference> {
+    pub(crate) fn patch(references: Vec<Reference>) -> Vec<Reference> {
         Self::sorted(references)
     }
     fn sorted(mut result: Vec<Reference>) -> Vec<Reference> {

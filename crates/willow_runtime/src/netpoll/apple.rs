@@ -54,7 +54,7 @@ impl Backend {
         0
     }
 
-    pub(super) fn sync_platform_fd(&mut self, fd: RawFd, interest: Option<IoInterest>) -> i32 {
+    pub(super) fn sync_platform_fd(&self, fd: RawFd, interest: Option<IoInterest>) -> i32 {
         let Some(kqueue_fd) = self.kqueue_fd else {
             return 0;
         };

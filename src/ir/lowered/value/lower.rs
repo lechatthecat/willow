@@ -424,7 +424,6 @@ fn scalar<'e>(
 ) -> bool {
     plan.snapshots = false;
     expr.walk_postorder(false).all(|node| match &node.kind {
-        HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) | HirExprKind::Str(_) | HirExprKind::FnRef(_) => true,
         HirExprKind::ReferenceArg { place } => matches!(place.kind, HirExprKind::Var(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. }),
         HirExprKind::New { class, args } => {
             plan.snapshots = true;
@@ -447,7 +446,7 @@ fn scalar<'e>(
                 _ => false,
             },
         HirExprKind::Array { .. } => matches!(node.ty, Type::Array(_)),
-        HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. } | HirExprKind::Range { .. } => true,
+        HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) | HirExprKind::Str(_) | HirExprKind::FnRef(_) | HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. } | HirExprKind::Range { .. } => true,
         HirExprKind::Unary { .. } => matches!(node.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool),
         HirExprKind::Var(name) => names.contains_key(name),
         HirExprKind::Lambda { captures, .. } => captures.iter().all(|capture| names.contains_key(&capture.source)),

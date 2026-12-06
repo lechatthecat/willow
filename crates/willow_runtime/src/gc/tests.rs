@@ -3016,15 +3016,15 @@ fn test_gc_root_push_pop_symmetry() {
         willow_push_root(&raw mut slot1);
         willow_push_root(&raw mut slot2);
     }
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 2));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 2));
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_root() };
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 1));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 1));
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(1) };
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 0));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 0));
     reset_gc();
 }
 
@@ -3033,7 +3033,7 @@ fn test_gc_root_depth_mirror_tracks_mutations_and_stack_transfers() {
     let _guard = isolated_runtime();
     reset_gc();
     let check = |expected: usize| {
-        ROOT_STACK.with(|stack| assert_eq!(stack.borrow().len(), expected));
+        crate::generated_context::with_roots(|stack| assert_eq!(stack.borrow().len(), expected));
         assert_eq!(gc_thread_root_depth(), expected);
         assert_eq!(willow_root_depth(), expected as i32);
     };
@@ -3140,7 +3140,9 @@ fn test_gc_pop_roots_zero_is_noop() {
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(0) };
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 1, "pop_roots(0) must not change stack"));
+    crate::generated_context::with_roots(|rs| {
+        assert_eq!(rs.borrow().len(), 1, "pop_roots(0) must not change stack")
+    });
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_root() };
@@ -3160,7 +3162,9 @@ fn test_gc_pop_roots_excess_clamps_to_zero() {
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(100) };
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 0, "stack must clamp to 0"));
+    crate::generated_context::with_roots(|rs| {
+        assert_eq!(rs.borrow().len(), 0, "stack must clamp to 0")
+    });
     reset_gc();
 }
 
@@ -3529,7 +3533,7 @@ fn test_gc_push_root_n_times_increases_stack_by_n() {
         // including during collection.
         unsafe { willow_push_root(s as *mut *mut u8) };
     }
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 5));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 5));
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(5) };
@@ -3550,7 +3554,7 @@ fn test_gc_pop_roots_n_decreases_by_exactly_n() {
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(4) };
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 2));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 2));
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(2) };
@@ -3606,7 +3610,7 @@ fn test_gc_same_slot_pushed_twice_creates_two_entries() {
         willow_push_root(&raw mut slot);
         willow_push_root(&raw mut slot);
     }
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 2));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 2));
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(2) };
@@ -3621,7 +3625,7 @@ fn test_gc_pop_root_on_empty_stack_no_crash() {
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_root() };
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 0));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 0));
     reset_gc();
 }
 
@@ -3633,7 +3637,7 @@ fn test_gc_pop_roots_on_empty_stack_no_crash() {
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(5) };
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 0));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 0));
     reset_gc();
 }
 
@@ -3649,11 +3653,11 @@ fn test_gc_push_root_near_max_capacity() {
         // including during collection.
         unsafe { willow_push_root(s as *mut *mut u8) };
     }
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), N));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), N));
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
     // storage is still live.
     unsafe { willow_pop_roots(N as i32) };
-    ROOT_STACK.with(|rs| assert_eq!(rs.borrow().len(), 0));
+    crate::generated_context::with_roots(|rs| assert_eq!(rs.borrow().len(), 0));
     reset_gc();
 }
 

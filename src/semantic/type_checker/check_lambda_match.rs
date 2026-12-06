@@ -1180,13 +1180,13 @@ impl TypeChecker {
         out: &mut Vec<PatternBinding<'p>>,
     ) -> Option<Pattern> {
         if Self::contains_error_type(ty) {
-            self.poison_bindings(source, out);
+            Self::poison_bindings(source, out);
             return None;
         }
         if !self.pattern_type_in_scope(source, ty) {
             // The E0350 is the one root cause: matching a type the file
             // cannot name would only cascade.
-            self.poison_bindings(source, out);
+            Self::poison_bindings(source, out);
             return None;
         }
         let head = self.normalize_match_pattern(source, ty);
@@ -1221,7 +1221,7 @@ impl TypeChecker {
             && builtin_types::unary_arg(ty, B::Option).is_none()
         {
             self.push_option_pattern_mismatch(scrutinee, node, ty);
-            self.poison_bindings(source, out);
+            Self::poison_bindings(source, out);
             return None;
         }
         match node {
@@ -1270,7 +1270,7 @@ impl TypeChecker {
                 ..
             } if enum_name.is_empty() => {
                 self.push_unresolved_bare_variant(variant, *span, ty);
-                self.poison_bindings(source, out);
+                Self::poison_bindings(source, out);
             }
             Pattern::EnumVariantTuple {
                 enum_name,
@@ -1287,7 +1287,7 @@ impl TypeChecker {
                 let Some(payload) =
                     self.check_enum_variant_tuple_pattern(enum_name, variant, written, *span, ty)
                 else {
-                    self.poison_bindings(source, out);
+                    Self::poison_bindings(source, out);
                     return head;
                 };
                 if let Pattern::ClassDowncast { binding, span, .. } = source {
@@ -1362,7 +1362,7 @@ impl TypeChecker {
                     unreachable!("normalized patterns bind no names");
                 };
                 if self.push_misused_variant_downcast(class_name, *span, ty) {
-                    self.poison_bindings(source, out);
+                    Self::poison_bindings(source, out);
                     return None;
                 }
                 self.check_class_downcast_pattern(class_name, *span, ty);
@@ -1417,7 +1417,7 @@ impl TypeChecker {
 
     /// Every name under a pattern that cannot be typed, bound as the error
     /// type so later uses stay quiet.
-    fn poison_bindings<'p>(&self, source: &'p Pattern, out: &mut Vec<PatternBinding<'p>>) {
+    fn poison_bindings<'p>(source: &'p Pattern, out: &mut Vec<PatternBinding<'p>>) {
         out.extend(source.bindings().into_iter().map(|(name, span)| {
             #[cfg(test)]
             INVALID_PATTERN_BINDINGS.with(|count| count.set(count.get() + 1));

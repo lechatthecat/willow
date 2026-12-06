@@ -233,7 +233,7 @@ impl UnitCodegenContext<'_> {
     }
 
     fn pop_constructor_roots(
-        &mut self,
+        &self,
         builder: &mut FunctionBuilder<'_>,
         args: &ConstructorArguments,
     ) {
@@ -680,7 +680,7 @@ impl UnitCodegenContext<'_> {
             CoopMainDriverFrame {
                 descriptor,
                 first_param_slot: willow_abi::continuation_frame::PARAMETER_SLOT,
-                main_result: result_offset.zip(main_result_err_ty.clone()),
+                main_result: result_offset.zip(main_result_err_ty),
             },
         )?;
         self.compile_coop_main_poll(
@@ -1105,7 +1105,7 @@ impl UnitCodegenContext<'_> {
         self.define_with_diagnostics(ctor_fid, &mut ctx)?;
 
         self.compile_heap_frame_initializer(init_fid, ctor_fid)?;
-        self.compile_frame_spawn_wrapper(name, init_fid)?;
+        self.compile_frame_spawn_wrapper(name, init_fid);
         self.compile_native_frame_adapter(public, init_fid, &f.return_type.clone().into())?;
 
         // Poll fn = the state machine; params are bound from their frame slots
@@ -1560,7 +1560,7 @@ impl UnitCodegenContext<'_> {
         // frame slots; poll-local values are reconstructed on the fresh native
         // stack. Resume blocks therefore need no SSA block parameters.
         let body_start = builder.create_block();
-        let mut suspends = CoopSuspendPoints::default();
+        let suspends = CoopSuspendPoints::default();
         let defer_sites: Vec<AsyncDeferSite>;
         let lock_sites: Vec<AsyncLockSite>;
         let coop_root_slots: Vec<cranelift_codegen::ir::StackSlot>;
@@ -1577,9 +1577,9 @@ impl UnitCodegenContext<'_> {
             fg.suspension.async_frame_offsets = offsets;
             fg.suspension.lir_frame_offsets = lir_offsets;
             fg.suspension.cleanup_selector_offset = body.cleanup_selector;
-            fg.suspension.lir_defer_offsets = body.lir_defer_offsets.clone();
-            fg.suspension.lir_send_offsets = body.lir_send_offsets.clone();
-            fg.suspension.direct_await_tasks = body.direct_await_calls.clone();
+            fg.suspension.lir_defer_offsets = body.lir_defer_offsets;
+            fg.suspension.lir_send_offsets = body.lir_send_offsets;
+            fg.suspension.direct_await_tasks = body.direct_await_calls;
             fg.locals.current_class = body.current_class;
             fg.roots.coop_shadow_roots = Some(CoopShadowRoots {
                 poll_counter: Some(poll_counter),
@@ -1614,7 +1614,7 @@ impl UnitCodegenContext<'_> {
             } else if let Some((local, value, span)) = body.boundary {
                 fg.emit_task_boundary_callback(body.lir, local, value, span);
             } else {
-                fg.emit_coop_lir_function(body.lir, &mut suspends, frame);
+                fg.emit_coop_lir_function(body.lir, &suspends, frame);
             }
             poll_root_peak = fg.roots.root_peak_count;
             fg.finish_root_reservation();
@@ -1936,7 +1936,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
     pub(super) fn record_coop_suspend(
         &mut self,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         resume: cranelift_codegen::ir::Block,
     ) {
         let roots = self
@@ -1973,7 +1973,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// Cooperative locals are frame-backed, so no SSA values cross the boundary.
     fn emit_coop_safepoint_to(
         &mut self,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
         resume: cranelift_codegen::ir::Block,
     ) {
@@ -2040,7 +2040,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// preempt at the same statement without executing it.
     pub(super) fn emit_coop_statement_safepoint(
         &mut self,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         let continuation = self.builder.create_block();
@@ -2053,7 +2053,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// unwind, and resume registration cannot drift apart.
     fn finish_coop_builtin_suspend(
         &mut self,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         let state = (suspends.len() + 1) as i64;
@@ -2076,7 +2076,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         &mut self,
         millis: cranelift_codegen::ir::Value,
         deadline_slot: i32,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         let deadline = self.emit_value_runtime_call(rt::willow_sched_sleep_start, &[millis]);
@@ -2128,7 +2128,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
     pub(super) fn emit_coop_yield(
         &mut self,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         let yield_fid = self.func_id(rt::willow_sched_yield);
@@ -2173,7 +2173,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     pub(super) fn emit_coop_frame_await(
         &mut self,
         awaited_slot: i32,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         let check = self.builder.create_block();
@@ -2237,7 +2237,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         &mut self,
         awaited_slot: i32,
         drive_slot: i32,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         let ptr = reference_type(self.module.target_config());
@@ -2374,7 +2374,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         offsets: [i32; 4],
         members: &[super::LockGroupMember],
         header: crate::diagnostics::Span,
-        suspends: &mut CoopSuspendPoints,
+        suspends: &CoopSuspendPoints,
         frame: cranelift_codegen::ir::Value,
     ) {
         let mode = slots.mode;

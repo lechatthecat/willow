@@ -314,7 +314,7 @@ impl<'a> Request<'a> {
             Self::Overview {
                 parsed,
                 human_errors,
-            } => overview::run(parsed, human_errors),
+            } => Ok(overview::run(parsed, human_errors)),
             Self::VerifyEdit(parsed) => semantic_diff::run(parsed),
         }
     }

@@ -194,7 +194,7 @@ fn duplicate_declarations_never_share_body_ids() {
         let mut b = parse(after);
         let expected = without_spans(&b);
         let mut correspondence = Correspondence::default();
-        correspondence.reconcile(&a, &mut b).unwrap();
+        correspondence.reconcile(&a, &mut b);
         assert_eq!(without_spans(&b), expected);
         assert!(correspondence.unchanged.is_empty());
     }

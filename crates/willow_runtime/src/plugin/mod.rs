@@ -71,7 +71,6 @@ impl Cancellation {
             .0
             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
         {
-            Ok(_) => result,
             Err(1) => Err(Error::Cancelled),
             _ => result,
         }

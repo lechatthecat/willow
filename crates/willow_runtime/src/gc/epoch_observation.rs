@@ -32,7 +32,8 @@ pub(super) struct NoObservation {
 }
 #[cfg(not(test))]
 impl NoObservation {
-    pub(super) fn borrow(&self) -> std::marker::PhantomData<&()> {
+    // The returned marker remains tied to the observed owner even without test storage.
+    pub(super) fn borrow(_owner: &Self) -> std::marker::PhantomData<&()> {
         std::marker::PhantomData
     }
 }
@@ -137,8 +138,8 @@ mod tests {
         }
     }
     impl EpochObservation {
-        pub(crate) fn borrow(&self) -> &Self {
-            self
+        pub(crate) fn borrow(owner: &Self) -> &Self {
+            owner
         }
         pub(crate) fn reads(&self) -> usize {
             self.0

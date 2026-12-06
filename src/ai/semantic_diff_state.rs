@@ -171,7 +171,7 @@ impl ReportState {
         }
         (affected, edges)
     }
-    pub(super) fn replace_leaves(&mut self, patch: &Snapshot, causes: &mut CausePaths) {
+    pub(super) fn replace_leaves(&self, patch: &Snapshot, causes: &mut CausePaths) {
         for f in &patch.functions {
             let key = &self.ids[&f.id];
             if f.unknown && super::super::super::bundled_source(&f.module).is_none() {

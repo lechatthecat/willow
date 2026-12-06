@@ -441,7 +441,7 @@ impl UnitArtifacts {
         {
             let old = store.read(*record)?;
             let before = expanded_roots(program);
-            self.correspondence.reconcile(&old, program)?;
+            self.correspondence.reconcile(&old, program);
             let after = expanded_roots(program);
             self.reconciled_bodies
                 .extend(before.0.into_iter().zip(after.0));
@@ -464,7 +464,7 @@ impl UnitArtifacts {
             && let Some((_, record)) = records.get(&file)
         {
             let old = store.read(*record)?;
-            self.correspondence.reconcile(&old, program)?;
+            self.correspondence.reconcile(&old, program);
         }
         if let Some(queries) = &self.syntax_queries
             && let Some((old, new)) = queries.borrow_mut().take_token_pairs(path)

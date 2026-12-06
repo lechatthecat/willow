@@ -132,7 +132,12 @@ impl<'a> PackageImports<'a> {
             }
             None => (current, path),
         };
-        if let Some(file) = self.find_file(target, logical)? {
+        if let Some(file) = Self::find_file(
+            #[cfg(test)]
+            &self.file_probes,
+            target,
+            logical,
+        )? {
             return Ok(PackageImport::Module {
                 key: ModuleKey::new(target.id, logical),
                 file,
@@ -142,7 +147,12 @@ impl<'a> PackageImports<'a> {
         // Module-first precedence matches the legacy module loader. Stripping
         // the alias above prevents treating an alias itself as an item parent.
         if let Some((parent, item)) = QualifiedName::new(&logical).split_last()
-            && let Some(file) = self.find_file(target, parent)?
+            && let Some(file) = Self::find_file(
+                #[cfg(test)]
+                &self.file_probes,
+                target,
+                parent,
+            )?
         {
             return Ok(PackageImport::Module {
                 key: ModuleKey::new(target.id, parent),
@@ -157,7 +167,7 @@ impl<'a> PackageImports<'a> {
     }
 
     fn find_file(
-        &self,
+        #[cfg(test)] file_probes: &std::cell::Cell<usize>,
         package: &super::ResolvedPackage,
         logical: &str,
     ) -> Result<Option<PathBuf>, PackageImportError> {
@@ -173,7 +183,7 @@ impl<'a> PackageImports<'a> {
                 continue;
             }
             #[cfg(test)]
-            self.file_probes.set(self.file_probes.get() + 1);
+            file_probes.set(file_probes.get() + 1);
             match package.source_file(&candidate) {
                 Ok(file) if file.is_file() => return Ok(Some(file)),
                 Ok(_) => {}

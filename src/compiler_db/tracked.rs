@@ -445,9 +445,10 @@ impl TrackedQueryTable {
         if let InputNode::Source(path) = &node {
             self.source_inputs.insert(path.clone());
         }
-        self.input_bytes += Self::input_size(&node, &input);
-        if let Some(old) = self.inputs.insert(node.clone(), input) {
-            self.input_bytes -= Self::input_size(&node, &old);
+        let key_bytes = node.heap_bytes();
+        self.input_bytes += key_bytes + input.value.retained_bytes;
+        if let Some(old) = self.inputs.insert(node, input) {
+            self.input_bytes -= key_bytes + old.value.retained_bytes;
         }
     }
     fn remove_input(&mut self, node: &InputNode) {
@@ -802,7 +803,7 @@ impl TrackedQueryTable {
         self.inputs.contains_key(node)
     }
 
-    pub(crate) fn input(&self, node: &InputNode) -> Result<QueryValue> {
+    pub(crate) fn input(&self, node: &InputNode) -> QueryValue {
         self.assert_active_owner();
         // Missing inputs are programming errors, not memoizable query failures:
         // a failure without its dependency could otherwise remain green forever.
@@ -813,7 +814,7 @@ impl TrackedQueryTable {
             )
         });
         self.record(DependencyNode::Input(node.clone()), input.changed_at);
-        Ok(input.value.clone())
+        input.value.clone()
     }
     fn record(&self, node: DependencyNode, changed_at: Revision) {
         if let Some(frame) = self.stack.borrow_mut().last_mut().filter(|f| f.recording) {
@@ -1309,7 +1310,7 @@ mod tests {
             table: &TrackedQueryTable,
             _: &QueryNode,
         ) -> Result<QueryOutcome<QueryValue>> {
-            table.input(&self.0).map(QueryOutcome::Ready)
+            Ok(QueryOutcome::Ready(table.input(&self.0)))
         }
     }
     #[test]
@@ -1403,7 +1404,7 @@ mod tests {
                 _: &QueryNode,
             ) -> Result<QueryOutcome<QueryValue>> {
                 Ok(QueryOutcome::Ready(value(
-                    *table.input(&input(0))?.get::<i64>() % 2,
+                    *table.input(&input(0)).get::<i64>() % 2,
                 )))
             }
         }
@@ -1497,7 +1498,7 @@ mod tests {
                 node: &QueryNode,
             ) -> Result<QueryOutcome<QueryValue>> {
                 if node == &query(1) {
-                    let input = table.input(&input(0))?;
+                    let input = table.input(&input(0));
                     return Ok(if self.prepared.get() {
                         QueryOutcome::Ready(input)
                     } else {
@@ -1549,7 +1550,7 @@ mod tests {
                 table: &TrackedQueryTable,
                 _: &QueryNode,
             ) -> Result<QueryOutcome<QueryValue>> {
-                let n = *table.input(&input(0))?.get::<i64>();
+                let n = *table.input(&input(0)).get::<i64>();
                 anyhow::bail!("failure {n}")
             }
         }
@@ -1646,7 +1647,7 @@ mod tests {
                 if index < self.0 {
                     table.evaluate(self, query(index + 1))
                 } else {
-                    table.input(&input(0)).map(QueryOutcome::Ready)
+                    Ok(QueryOutcome::Ready(table.input(&input(0))))
                 }
             }
         }
@@ -1723,7 +1724,7 @@ mod tests {
             table: &TrackedQueryTable,
             node: &QueryNode,
         ) -> Result<QueryOutcome<QueryValue>> {
-            if node == &query(0) && *table.input(&input(0))?.get::<i64>() != 0 {
+            if node == &query(0) && *table.input(&input(0)).get::<i64>() != 0 {
                 return Ok(QueryOutcome::Ready(value(42)));
             }
             let QueryNode::Parse(path) = node else {
@@ -1823,7 +1824,7 @@ mod tests {
             let mut total = 0;
             for dep in &self.edges[node] {
                 let v = match dep {
-                    DependencyNode::Input(i) => table.input(i)?,
+                    DependencyNode::Input(i) => table.input(i),
                     DependencyNode::Query(q) => query_ready!(table.evaluate(self, q.clone())),
                 };
                 total += *v.get::<i64>();
@@ -1916,7 +1917,7 @@ mod tests {
                 let result = if node == &query(0) {
                     query_ready!(table.evaluate(self, query(1)))
                 } else {
-                    let input = table.input(&input(0))?;
+                    let input = table.input(&input(0));
                     QueryValue::new(
                         serde_json::json!({ "result": 42, "diagnostics": [{ "code": "E0800", "message": input.get::<i64>().to_string(), "severity": "error", "labels": [], "fixes": [], "notes": [] }] }),
                         ResultFingerprint(0),
@@ -1946,7 +1947,7 @@ mod tests {
                 _: &TrackedQueryTable,
                 _: &QueryNode,
             ) -> Result<QueryOutcome<QueryValue>> {
-                self.0.input(&input(0)).map(QueryOutcome::Ready)
+                Ok(QueryOutcome::Ready(self.0.input(&input(0))))
             }
         }
         let mut other = TrackedQueryTable::default();
@@ -2129,10 +2130,12 @@ mod tests {
                 table: &TrackedQueryTable,
                 _: &QueryNode,
             ) -> Result<QueryOutcome<QueryValue>> {
-                let selector = *table.input(&input(0))?.get::<i64>();
-                table
-                    .input(&input(if selector == 0 { 1 } else { 2 }))
-                    .map(QueryOutcome::Ready)
+                let selector = *table.input(&input(0)).get::<i64>();
+                Ok(QueryOutcome::Ready(table.input(&input(if selector == 0 {
+                    1
+                } else {
+                    2
+                }))))
             }
         }
         let mut table = TrackedQueryTable::default();

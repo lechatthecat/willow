@@ -340,7 +340,6 @@ pub(super) fn inst_locals(inst: &LirInst) -> Vec<LirLocalId> {
     };
     let mut out = Vec::new();
     match inst {
-        LirInst::Compute { .. } | LirInst::ClearScopeRoots { .. } => {}
         LirInst::Let { local, value, .. } | LirInst::Assign { local, value, .. } => {
             out.push(*local);
             out.extend(value.locals());
@@ -383,7 +382,9 @@ pub(super) fn inst_locals(inst: &LirInst) -> Vec<LirLocalId> {
             out.push(*scrutinee);
             out.extend(bindings.iter().copied());
         }
-        LirInst::LeaveDeferScope { .. }
+        LirInst::Compute { .. }
+        | LirInst::ClearScopeRoots { .. }
+        | LirInst::LeaveDeferScope { .. }
         | LirInst::RestoreCallPreparation { .. }
         | LirInst::FlushDefers { .. }
         | LirInst::Unsupported { .. } => {}

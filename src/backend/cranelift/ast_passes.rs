@@ -47,8 +47,7 @@ pub(crate) fn collect_reference_debug_strings_in_program(program: &Program) -> V
                     collect_reference_debug_strings_in_block(&ctor.body, &mut out);
                 }
             }
-            Item::Enum(_) => {}
-            Item::Interface(_) => {} // no bodies
+            Item::Enum(_) | Item::Interface(_) => {} // no bodies
         }
     }
 
@@ -133,8 +132,7 @@ pub(crate) fn collect_string_literals_in_program(
                     }
                 }
             }
-            Item::Enum(_) => {}
-            Item::Interface(_) => {} // no bodies
+            Item::Enum(_) | Item::Interface(_) => {} // no bodies
         }
     }
     out
@@ -211,8 +209,7 @@ pub(crate) fn collect_lambdas_in_program(program: &Program) -> Vec<(String, Lamb
                     }
                 }
             }
-            Item::Enum(_) => {}
-            Item::Interface(_) => {} // no bodies
+            Item::Enum(_) | Item::Interface(_) => {} // no bodies
         }
     }
     out
@@ -257,8 +254,7 @@ pub(crate) fn collect_nil_check_names(program: &Program) -> Vec<String> {
                     collect_nil_check_names_in_block(&ctor.body, &mut out);
                 }
             }
-            Item::Enum(_) => {}
-            Item::Interface(_) => {} // no bodies
+            Item::Enum(_) | Item::Interface(_) => {} // no bodies
         }
     }
     let mut out: Vec<_> = out.into_iter().collect();

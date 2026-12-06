@@ -43,10 +43,7 @@ impl Source {
         self.symbols.members.sort_by_key(|(_, d)| d.span.start);
         self.symbols.member_references.sort_by_key(|r| r.span.start);
     }
-    pub(super) fn selected_functions(
-        &self,
-        names: &std::collections::HashSet<String>,
-    ) -> Option<Self> {
+    pub(super) fn selected_functions(&self, names: &std::collections::HashSet<String>) -> Self {
         fn slice<T: Clone>(items: &[T], span: Span, location: impl Fn(&T) -> Span) -> Vec<T> {
             let start = items.partition_point(|item| location(item).start < span.start);
             let end = items.partition_point(|item| location(item).start < span.end);
@@ -147,7 +144,7 @@ impl Source {
             }
         }
         selected.index_symbols();
-        Some(selected)
+        selected
     }
 
     pub fn capture(program: &Program, checked: &crate::semantic::symbols::SymbolTable) -> Self {

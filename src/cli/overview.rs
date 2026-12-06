@@ -168,7 +168,7 @@ impl willow_compiler::diagnostics::DiagnosticEmitter for ErrorCount {
         Ok(())
     }
 }
-pub(super) fn run(parsed: Result<Options>, human_errors: bool) -> Result<i32> {
+pub(super) fn run(parsed: Result<Options>, human_errors: bool) -> i32 {
     let human_errors = parsed.as_ref().map_or(human_errors, |options| {
         options.format == OutputFormat::Human
     });
@@ -178,7 +178,7 @@ pub(super) fn run(parsed: Result<Options>, human_errors: bool) -> Result<i32> {
     match result {
         Ok((text, code)) => {
             print!("{text}");
-            Ok(code)
+            code
         }
         Err((code, error)) => {
             if human_errors {
@@ -189,7 +189,7 @@ pub(super) fn run(parsed: Result<Options>, human_errors: bool) -> Result<i32> {
                     serde_json::json!({"schema":1,"kind":"overview","status":if code == 2 {"invalid-arguments"} else {"error"},"message":format!("{error:#}")})
                 );
             }
-            Ok(code)
+            code
         }
     }
 }

@@ -120,13 +120,14 @@ impl<W: Write> EventWriter<W> {
             ));
         }
         self.failed = true;
-        serde_json::to_writer(
-            &mut self.writer,
-            &json!({
+        {
+            let mut envelope = json!({
                 "schema_version": 1, "stream_id": self.stream_id, "seq": self.seq,
-                "event": event, "code": code, "data": data
-            }),
-        )?;
+                "event": event, "code": code, "data": null
+            });
+            envelope["data"] = data;
+            serde_json::to_writer(&mut self.writer, &envelope)?;
+        }
         self.writer.write_all(b"\n")?;
         self.writer.flush()?;
         self.failed = false;

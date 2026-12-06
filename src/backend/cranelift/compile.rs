@@ -409,7 +409,7 @@ impl BodyPlanner {
     /// reads its IR out of `lir_functions` by name instead.
     pub fn module_body_plan<'a>(&self, unit: &'a DeclaredModule) -> Vec<UnitBody<'a>> {
         let mut plan = Vec::new();
-        self.push_lambda_targets(&unit.lambdas, &unit.lambda_bodies, &mut plan);
+        Self::push_lambda_targets(&unit.lambdas, &unit.lambda_bodies, &mut plan);
         for generated in &unit.generated_callables {
             plan.push(UnitBody {
                 body: None,
@@ -444,7 +444,7 @@ impl BodyPlanner {
     /// body phase has always emitted them.
     pub fn program_body_plan<'a>(&self, unit: &'a DeclaredProgram) -> Vec<UnitBody<'a>> {
         let mut plan = Vec::new();
-        self.push_lambda_targets(&unit.lambdas, &unit.lambda_bodies, &mut plan);
+        Self::push_lambda_targets(&unit.lambdas, &unit.lambda_bodies, &mut plan);
         for generated in &unit.generated_callables {
             plan.push(UnitBody {
                 body: None,
@@ -476,7 +476,6 @@ impl BodyPlanner {
     /// two orders are the same walk, which `bind_lambda_body_names` already
     /// relies on.
     fn push_lambda_targets<'a>(
-        &self,
         lambdas: &'a [(String, LambdaExpr)],
         bodies: &[crate::parser::ast::BodyId],
         plan: &mut Vec<UnitBody<'a>>,
@@ -669,7 +668,7 @@ impl UnitCodegenContext<'_> {
         // bare type even though their layouts have different identities. A
         // directly imported short name still compares equal through the shared
         // class type id.
-        let mut local_signature_type_names = local_type_names.clone();
+        let mut local_signature_type_names = local_type_names;
         local_signature_type_names.extend(local_class_names.iter().cloned());
 
         // Every type a module class mentions is qualified the same way this
@@ -1302,18 +1301,15 @@ impl UnitCodegenContext<'_> {
         // Pass 3: forward-declare methods and static storage, now that every
         // layout is final -- a constructor's parameter order IS the layout.
         for item in &program.items {
-            match item {
-                Item::Class(c) => {
-                    self.declare_class_methods(c)?;
-                    self.declare_static_storage_for_class(
-                        &c.name,
-                        c,
-                        InitUnitId::Entry,
-                        TypeId::local(&c.name),
-                    )?;
-                }
-                Item::Enum(_) => {} // enum infos are registered via register_enum_info before compile
-                _ => {}
+            // Enum infos are registered via register_enum_info before compile.
+            if let Item::Class(c) = item {
+                self.declare_class_methods(c)?;
+                self.declare_static_storage_for_class(
+                    &c.name,
+                    c,
+                    InitUnitId::Entry,
+                    TypeId::local(&c.name),
+                )?;
             }
         }
 
@@ -1975,7 +1971,7 @@ impl UnitCodegenContext<'_> {
             span: f.span,
             display_name: &f.name,
         })?;
-        self.compile_frame_spawn_wrapper(lookup_name, ctor)?;
+        self.compile_frame_spawn_wrapper(lookup_name, ctor);
         Ok(())
     }
 
@@ -2293,7 +2289,7 @@ impl UnitCodegenContext<'_> {
                 span: f.span,
                 display_name: &f.name,
             })?;
-            self.compile_frame_spawn_wrapper(name, ctor)?;
+            self.compile_frame_spawn_wrapper(name, ctor);
         }
         Ok(())
     }
@@ -3005,7 +3001,7 @@ impl UnitCodegenContext<'_> {
             span: m.span,
             display_name: &QualifiedName::join(class_name, &m.name),
         })?;
-        self.compile_frame_spawn_wrapper(&mangled, init)?;
+        self.compile_frame_spawn_wrapper(&mangled, init);
         Ok(())
     }
 }

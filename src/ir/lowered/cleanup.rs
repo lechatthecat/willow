@@ -252,7 +252,6 @@ impl CleanupGraph {
                     graph.before.insert(location, state);
                 }
                 match instruction {
-                    LirInst::RestoreCallPreparation { .. } => {}
                     LirInst::EnterDeferScope { resume, lock, .. } => {
                         let id = graph.enters[&(index, position)];
                         graph.scopes[id.0].parent_state = state;
@@ -373,7 +372,7 @@ impl CleanupGraph {
                     }
                     ir_variants!(
                         LirInst;
-                        Compute, Let, Assign, ClearScopeRoots, SelectInit, SelectProbe,
+                        RestoreCallPreparation, Compute, Let, Assign, ClearScopeRoots, SelectInit, SelectProbe,
                         SelectPick, SelectUnregister, SelectCommit, ReleaseLock, MatchTest,
                         MatchBind, Unsupported
                     ) => {}

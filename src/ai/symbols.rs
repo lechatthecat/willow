@@ -661,7 +661,7 @@ pub(super) fn declarations_of<'a>(
             None,
         );
     }
-    for item in items.clone() {
+    for item in items {
         match item {
             Item::Function(f) => {
                 declare(

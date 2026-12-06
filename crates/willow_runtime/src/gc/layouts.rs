@@ -108,7 +108,8 @@ impl Registry {
         address
     }
 
-    fn release(&self, address: usize) {
+    fn release(_registry: &Self, address: usize) {
+        // The registry borrow is the capability keeping reclamation excluded.
         // SAFETY: each runtime header acquires one reference and releases it
         // exactly once, under this registry's shared lock.
         let entry = unsafe { entry_at(address) };
@@ -150,7 +151,8 @@ fn owner_of(address: usize) -> &'static RwLock<Registry> {
 }
 
 pub(super) fn release(address: usize) {
-    willow_abi::sync::recover_lock(owner_of(address).read()).release(address);
+    let registry = willow_abi::sync::recover_lock(owner_of(address).read());
+    Registry::release(&registry, address);
 }
 
 /// Pins the interning registry during one reclamation without waiting behind
@@ -159,7 +161,7 @@ pub(super) fn release(address: usize) {
 pub(super) struct ReleaseGuard(RwLockReadGuard<'static, Registry>);
 impl ReleaseGuard {
     pub(super) fn release(&self, address: usize) {
-        self.0.release(address);
+        Registry::release(&self.0, address);
     }
 }
 pub(super) fn try_release_guard(address: usize) -> Option<ReleaseGuard> {
@@ -252,7 +254,7 @@ mod tests {
         // SAFETY: The descriptor registry retains the typed, aligned allocation while its address
         // is borrowed.
         assert_eq!(unsafe { *(address as *const GcLayoutDescriptor) }, key);
-        registry.release(address);
+        Registry::release(&registry, address);
         assert_eq!(registry.live_entries(), 0);
     }
 
@@ -276,14 +278,14 @@ mod tests {
             }
             assert_eq!(registry.entries.len(), n as usize);
             for address in addresses {
-                registry.release(address);
+                Registry::release(&registry, address);
                 assert_eq!(
                     // SAFETY: The descriptor registry retains the typed, aligned allocation while
                     // its address is borrowed.
                     unsafe { (*(address as *const GcLayoutDescriptor)).type_id },
                     7
                 );
-                registry.release(address);
+                Registry::release(&registry, address);
             }
             assert_eq!(registry.live_entries(), 0);
             println!(
@@ -306,12 +308,12 @@ mod tests {
         let mut registry = owner.write().unwrap();
         // A hot shape released to zero and reacquired keeps its entry.
         let hot = registry.acquire(owner, shape(1));
-        registry.release(hot);
+        Registry::release(&registry, hot);
         assert_eq!(registry.acquire(owner, shape(1)), hot);
-        registry.release(hot);
+        Registry::release(&registry, hot);
         for size in 2..=MIN_PURGE_ENTRIES as u64 {
             let address = registry.acquire(owner, shape(size));
-            registry.release(address);
+            Registry::release(&registry, address);
         }
         assert_eq!(registry.entries.len(), MIN_PURGE_ENTRIES);
         // The next insertion purges every zero-count entry once.
@@ -319,6 +321,6 @@ mod tests {
         assert_eq!(registry.entries.len(), 1);
         assert_eq!(registry.live_entries(), 1);
         assert_eq!(registry.purge_at, MIN_PURGE_ENTRIES);
-        registry.release(live);
+        Registry::release(&registry, live);
     }
 }

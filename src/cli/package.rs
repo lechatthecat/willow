@@ -241,9 +241,10 @@ impl PackageCommand {
                 use std::io::Write;
                 Ok(out.write_all(outdated_packages(&root, offline)?.human().as_bytes())?)
             }
-            Operation::Metadata => display_dependencies(&inspect_packages(&root)?, None, &mut out),
+            Operation::Metadata | Operation::Tree => {
+                display_dependencies(&inspect_packages(&root)?, None, &mut out)
+            }
             Operation::Mutate(mutation) => mutate_packages(&root, mutation, self.dry_run, &mut out),
-            Operation::Tree => display_dependencies(&inspect_packages(&root)?, None, &mut out),
             Operation::Why(target) => {
                 display_dependencies(&inspect_packages(&root)?, Some(&target), &mut out)
             }

@@ -59,7 +59,7 @@ impl Backend {
         0
     }
 
-    pub(super) fn sync_platform_fd(&mut self, fd: RawFd, interest: Option<IoInterest>) -> i32 {
+    pub(super) fn sync_platform_fd(&self, fd: RawFd, interest: Option<IoInterest>) -> i32 {
         if interest.is_none() {
             return 0;
         }

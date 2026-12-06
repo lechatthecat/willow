@@ -82,7 +82,7 @@ fn region_bitmap_01_new_bitmap_starts_clear() {
 
 #[test]
 fn region_bitmap_02_marks_across_machine_words() {
-    let mut bitmap = RegionMarkBitmap::new(GC_REGION_MARK_GRANULE * 130);
+    let bitmap = RegionMarkBitmap::new(GC_REGION_MARK_GRANULE * 130);
     for granule in [0, 63, 64, 65, 129] {
         bitmap.mark(GC_REGION_MARK_GRANULE * granule);
     }
@@ -93,7 +93,7 @@ fn region_bitmap_02_marks_across_machine_words() {
 
 #[test]
 fn region_bitmap_03_clear_removes_every_mark() {
-    let mut bitmap = RegionMarkBitmap::new(GC_REGION_MARK_GRANULE * 130);
+    let bitmap = RegionMarkBitmap::new(GC_REGION_MARK_GRANULE * 130);
     for granule in [0, 63, 64, 129] {
         bitmap.mark(GC_REGION_MARK_GRANULE * granule);
     }
@@ -105,7 +105,7 @@ fn region_bitmap_03_clear_removes_every_mark() {
 
 #[test]
 fn region_bitmap_04_unmark_preserves_neighboring_marks() {
-    let mut bitmap = RegionMarkBitmap::new(GC_REGION_MARK_GRANULE * 3);
+    let bitmap = RegionMarkBitmap::new(GC_REGION_MARK_GRANULE * 3);
     bitmap.mark(0);
     bitmap.mark(GC_REGION_MARK_GRANULE);
     bitmap.unmark(0);
@@ -115,7 +115,7 @@ fn region_bitmap_04_unmark_preserves_neighboring_marks() {
 
 #[test]
 fn region_bitmap_05_out_of_range_operations_are_safe() {
-    let mut bitmap = RegionMarkBitmap::new(GC_REGION_MARK_GRANULE);
+    let bitmap = RegionMarkBitmap::new(GC_REGION_MARK_GRANULE);
     let outside = GC_REGION_MARK_GRANULE * 100;
     bitmap.mark(outside);
     bitmap.unmark(outside);
@@ -540,7 +540,7 @@ fn region_verify_02_rejects_used_beyond_capacity() {
 
 #[test]
 fn region_verify_03_rejects_missing_mark_bit() {
-    let (mut state, object) = state_with_regular_object(8);
+    let (state, object) = state_with_regular_object(8);
     let offset = object.as_ptr() as usize - state.old_regions[0].start();
     state.old_regions[0].mark_bitmap.unmark(offset);
     let error = verify_old_region_metadata(&state).unwrap_err();
@@ -951,7 +951,7 @@ fn pinned_region_03_verifier_rejects_missing_mark() {
     // collection may rewrite it there.
     unsafe { willow_push_root(&raw mut young) };
     crate::gc::minor_collect_pinning_for_test();
-    let mut state = runtime().heap.lock().unwrap();
+    let state = runtime().heap.lock().unwrap();
     let chunk_index = state
         .tlab_chunks
         .iter()

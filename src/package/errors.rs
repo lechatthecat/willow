@@ -59,10 +59,7 @@ impl PackageError {
                 json!({"kind":"tag_manifest_version_mismatch", "tag":tag, "version":version})
             }
             Self::GitMaterialization(_) => json!({"kind":"git_materialization_failed"}),
-            Self::NotFound { path, .. } => {
-                json!({"kind":"source_unreachable", "path":path.to_string_lossy()})
-            }
-            Self::NotDirectory(path) => {
+            Self::NotFound { path, .. } | Self::NotDirectory(path) => {
                 json!({"kind":"source_unreachable", "path":path.to_string_lossy()})
             }
             Self::ManifestMissing(path) | Self::NotWillowPackage(path) => {

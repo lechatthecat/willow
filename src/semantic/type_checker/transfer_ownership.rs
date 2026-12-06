@@ -438,6 +438,9 @@ pub(super) fn isolated_body(body: &Block) -> bool {
     #[cfg(test)]
     ISOLATION_WALKS.with(|n| n.set(n.get() + 1));
     AstWalk::new(AstEvent::Block(body)).all(|event| match event {
+        AstEvent::Stmt(Stmt::FieldAssign(assign)) => {
+            matches!(&assign.object, Expr::Var(name, ..) if name == "self")
+        }
         AstEvent::Expr(
             Expr::Call(_)
             | Expr::MethodCall(_)
@@ -448,14 +451,7 @@ pub(super) fn isolated_body(body: &Block) -> bool {
             | Expr::Select(_)
             // `?` can invoke Into::into on its implicit return path.
             | Expr::TryPropagate(..),
-        ) => false,
-        AstEvent::Stmt(Stmt::StaticFieldAssign(_) | Stmt::IndexAssign(_) | Stmt::SuperInit(_)) => {
-            false
-        }
-        AstEvent::Stmt(Stmt::FieldAssign(assign)) => {
-            matches!(&assign.object, Expr::Var(name, ..) if name == "self")
-        }
-        AstEvent::Bind("self") => false,
+        ) | AstEvent::Stmt(Stmt::StaticFieldAssign(_) | Stmt::IndexAssign(_) | Stmt::SuperInit(_)) | AstEvent::Bind("self") => false,
         AstEvent::Stmt(Stmt::Assign(assign)) => assign.name != "self",
         _ => true,
     })
@@ -999,7 +995,7 @@ impl TypeChecker {
     }
 
     fn transfer_static_call(
-        &mut self,
+        &self,
         state: &mut OwnershipState,
         expr: &Expr,
         call: &StaticCallExpr,
@@ -1254,7 +1250,7 @@ impl TypeChecker {
         Some(*callee)
     }
 
-    fn enter_transfer_expr(&mut self, state: &mut OwnershipState, expr: &Expr) -> bool {
+    fn enter_transfer_expr(&self, state: &mut OwnershipState, expr: &Expr) -> bool {
         if let Expr::Match(m) = expr {
             // Each name aliases the value its pattern destructures: the
             // arm pattern the scrutinee, a guard `let` step its own scrutinee.

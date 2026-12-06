@@ -272,21 +272,20 @@ impl RuntimeDiagnostics {
         *self.verify_publication.get_or_init(|| {
             Setting::GcVerifyPublication.os().is_some()
                 || self.gc_stress_modes.verifies_publication()
-        }) || self.publication_verifier_overridden()
-    }
-
-    #[cfg(not(test))]
-    fn publication_verifier_overridden(&self) -> bool {
-        false
-    }
-
-    #[cfg(test)]
-    fn publication_verifier_overridden(&self) -> bool {
-        self.stress_override
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .is_some_and(|modes| modes.verifies_publication())
+        }) || {
+            #[cfg(test)]
+            {
+                self.stress_override
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .is_some_and(|modes| modes.verifies_publication())
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        }
     }
 
     /// Called by `willow_gc_init` before generated code and by test runtime selection.

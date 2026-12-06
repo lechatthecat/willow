@@ -214,17 +214,16 @@ impl Parser {
                     "no_panic" => EffectContractKind::NoPanic,
                     "no_alloc" => EffectContractKind::NoAlloc,
                     _ => {
-                        return Err(self
-                            .err_at(
-                                ErrorCode::E0102,
-                                format!("unknown effect contract `{name}`"),
-                                self.previous_span(),
-                            )
-                            .with_help(format!(
-                                "valid effect contracts: {}; did you mean `{}`?",
-                                EFFECT_CONTRACT_NAMES.join(", "),
-                                closest_effect_contract(&name),
-                            )));
+                        return Err(Self::err_at(
+                            ErrorCode::E0102,
+                            format!("unknown effect contract `{name}`"),
+                            self.previous_span(),
+                        )
+                        .with_help(format!(
+                            "valid effect contracts: {}; did you mean `{}`?",
+                            EFFECT_CONTRACT_NAMES.join(", "),
+                            closest_effect_contract(&name),
+                        )));
                     }
                 };
                 push(EffectContract {
@@ -266,7 +265,6 @@ impl Parser {
     /// and generic bodies are checked before their element types are known,
     /// so neither can carry it soundly yet.
     pub(super) fn reject_sending(
-        &self,
         contracts: &[EffectContract],
         params: &[Param],
         place: &str,
@@ -277,16 +275,15 @@ impl Parser {
             .map(|c| c.span)
             .or_else(|| params.iter().find(|p| p.sending).map(|p| p.span));
         match span {
-            Some(span) => Err(self
-                .err_at(
-                    ErrorCode::E0105,
-                    format!("`@sending` is not supported on {place}"),
-                    span,
-                )
-                .with_help(
-                    "declare `@sending` on a concrete top-level function or its parameters; \
+            Some(span) => Err(Self::err_at(
+                ErrorCode::E0105,
+                format!("`@sending` is not supported on {place}"),
+                span,
+            )
+            .with_help(
+                "declare `@sending` on a concrete top-level function or its parameters; \
                      call such a function from this declaration instead",
-                )),
+            )),
             None => Ok(()),
         }
     }
@@ -307,7 +304,7 @@ impl Parser {
             TokenKind::Fn => {
                 let mut function = self.parse_fn(modifiers & Modifiers::PUBLIC)?;
                 if !function.type_params.is_empty() {
-                    self.reject_sending(&contracts, &function.params, "generic functions")?;
+                    Self::reject_sending(&contracts, &function.params, "generic functions")?;
                 }
                 function.effect_contracts = contracts;
                 Ok(Some(Item::Function(function)))
@@ -531,13 +528,13 @@ impl Parser {
             match self.parse_member_head(&contracts)? {
                 MemberHead::Method(modifiers) => {
                     let mut method = self.parse_method(modifiers)?;
-                    self.reject_sending(&contracts, &method.params, "methods")?;
+                    Self::reject_sending(&contracts, &method.params, "methods")?;
                     method.effect_contracts = contracts;
                     methods.push(method);
                 }
                 MemberHead::Constructor(modifiers) => {
                     let constructor = self.parse_constructor(modifiers)?;
-                    self.reject_sending(&contracts, &constructor.params, "constructors")?;
+                    Self::reject_sending(&contracts, &constructor.params, "constructors")?;
                     constructors.push(constructor)
                 }
                 MemberHead::Field(modifiers) => fields.push(self.parse_field(modifiers)?),
@@ -662,7 +659,7 @@ impl Parser {
                 ));
             }
             let mut method = self.parse_interface_method()?;
-            self.reject_sending(&contracts, &method.params, "interface methods")?;
+            Self::reject_sending(&contracts, &method.params, "interface methods")?;
             method.effect_contracts = contracts;
             methods.push(method);
         }
@@ -1084,7 +1081,7 @@ impl Parser {
     pub(super) fn parse_param(&mut self) -> Result<Param, Diagnostic> {
         let sending = if self.eat(TokenKind::At) {
             if self.expect_ident()? != "sending" {
-                return Err(self.err_at(
+                return Err(Self::err_at(
                     ErrorCode::E0102,
                     "unknown parameter attribute; expected `sending`",
                     self.previous_span(),
@@ -1221,8 +1218,7 @@ fn is_array_const(declared: &Type, value: &Expr) -> bool {
     matches!(value, Expr::ArrayLiteral(..))
         || match declared {
             Type::Array(_) | Type::FixedArray(..) => true,
-            Type::Named(name) => name == "Array" || name == "FrozenArray",
-            Type::Generic(name, _) => name == "Array" || name == "FrozenArray",
+            Type::Named(name) | Type::Generic(name, _) => name == "Array" || name == "FrozenArray",
             _ => false,
         }
 }

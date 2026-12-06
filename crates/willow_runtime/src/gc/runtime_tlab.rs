@@ -577,11 +577,13 @@ mod tests {
             PART_STRING,
             young[1],
         ];
-        let caller_slots = ROOT_STACK.with(|stack| stack.borrow().to_vec());
+        let caller_slots = crate::generated_context::with_roots(|stack| stack.borrow().to_vec());
         // SAFETY: The string words come from the current rooted slots or fresh strings, with no
         // intervening GC point.
         let joined = unsafe { concat(&mut parts) };
-        ROOT_STACK.with(|stack| assert_eq!(stack.borrow().as_slice(), caller_slots));
+        crate::generated_context::with_roots(|stack| {
+            assert_eq!(stack.borrow().as_slice(), caller_slots)
+        });
         assert!(runtime().heap.lock().unwrap().minor_collections > minor_before);
         assert_ne!(
             [parts[1], parts[7]],

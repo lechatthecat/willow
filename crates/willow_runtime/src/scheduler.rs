@@ -698,7 +698,7 @@ impl RuntimeScheduler {
     /// The lifecycle itself lives in `AtomicTaskState`; this wrapper only keeps
     /// the O(1) blocked-syscall summary exact. Returns `None` for an unknown id.
     fn with_task_state<R>(
-        &mut self,
+        &self,
         id: RuntimeTaskId,
         mutate: impl FnOnce(&mut RuntimeTask, &ShardedTaskTable) -> R,
     ) -> Option<R> {
@@ -727,7 +727,7 @@ impl RuntimeScheduler {
     /// * no task record → `true`, because the queue-level unit tests push
     ///   synthetic ids that own no [`RuntimeTask`] to model locality; those
     ///   ids have no flag to track and no state to violate.
-    fn mark_queued(&mut self, id: RuntimeTaskId) -> bool {
+    fn mark_queued(&self, id: RuntimeTaskId) -> bool {
         self.tasks
             .with(id, |task| task.state.claim_queue_slot())
             .unwrap_or(true)
@@ -735,7 +735,7 @@ impl RuntimeScheduler {
 
     /// Publish a newly spawned task to the injection queue. Worker spawns
     /// share one notification at the next scheduler boundary.
-    fn enqueue_ready(&mut self, id: RuntimeTaskId) {
+    fn enqueue_ready(&self, id: RuntimeTaskId) {
         if self.mark_queued(id) {
             self.run_queues.push_spawned(id);
         }
@@ -762,7 +762,7 @@ impl RuntimeScheduler {
         self.pop_queue_entry(worker)
     }
 
-    fn pop_queue_entry(&mut self, worker: usize) -> Option<RuntimeTaskId> {
+    fn pop_queue_entry(&self, worker: usize) -> Option<RuntimeTaskId> {
         self.run_queues.pop_for_worker(worker)
     }
 
@@ -770,7 +770,7 @@ impl RuntimeScheduler {
     /// atomic queue token. This is used only by the bookkeeping-placeholder
     /// helpers (`set_running`, direct `park`, and direct terminal completion);
     /// production workers use `pop_for_worker` and never scan a queue.
-    fn remove_placeholder_queue_entry(&mut self, id: RuntimeTaskId) {
+    fn remove_placeholder_queue_entry(&self, id: RuntimeTaskId) {
         self.run_queues.remove(id);
     }
 
@@ -789,7 +789,7 @@ impl RuntimeScheduler {
     /// Validate and acquire one id that has already been physically removed
     /// from a run queue. Production workers call this only after popping from
     /// [`global_run_queues`] without holding the scheduler metadata mutex.
-    fn claim_popped(&mut self, id: RuntimeTaskId) -> Option<RuntimeTaskId> {
+    fn claim_popped(&self, id: RuntimeTaskId) -> Option<RuntimeTaskId> {
         let (outcome, has_cleanup, panic_context) = self.tasks.with_mut(id, |task| {
             let outcome = task.claim_for_poll();
             if outcome == ClaimOutcome::Poll {
@@ -826,7 +826,7 @@ impl RuntimeScheduler {
     }
 
     /// Mark a cancel-requested task Cancelled without polling it.
-    fn finalize_cancelled(&mut self, id: RuntimeTaskId) {
+    fn finalize_cancelled(&self, id: RuntimeTaskId) {
         self.finish_terminal(id, RuntimeTaskState::Cancelled);
     }
 
@@ -908,7 +908,7 @@ impl RuntimeScheduler {
     /// wait registrations, retires the frame root, and removes the heavy
     /// [`RuntimeTask`]. Channel/netpoll cleanup and actual frame unrooting are
     /// deliberately left to the two lock-free phases.
-    fn finish_terminal(&mut self, id: RuntimeTaskId, state: RuntimeTaskState) -> bool {
+    fn finish_terminal(&self, id: RuntimeTaskId, state: RuntimeTaskState) -> bool {
         self.prepare_placeholder_terminal_owner(id);
         TerminalTarget {
             tasks: &self.tasks,
@@ -923,7 +923,7 @@ impl RuntimeScheduler {
     /// directly, so acquire their frame token through the same atomic
     /// Ready/Parked/Blocked -> Running path before the terminal CAS. Executable
     /// tasks (`poll.is_some()`) are never force-claimed here.
-    fn prepare_placeholder_terminal_owner(&mut self, id: RuntimeTaskId) {
+    fn prepare_placeholder_terminal_owner(&self, id: RuntimeTaskId) {
         let Some((is_executable, lifecycle, is_queued)) = self.tasks.with(id, |task| {
             (
                 task.poll.is_some(),
@@ -1190,7 +1190,7 @@ impl RuntimeScheduler {
         self.finish_terminal(id, RuntimeTaskState::Completed);
     }
 
-    fn finalize_panicked(&mut self, id: RuntimeTaskId) {
+    fn finalize_panicked(&self, id: RuntimeTaskId) {
         self.finish_terminal(id, RuntimeTaskState::Panicked);
     }
 
@@ -1326,7 +1326,7 @@ impl RuntimeScheduler {
         self.finish_waiting_poll(id, true);
     }
 
-    fn finish_waiting_poll(&mut self, id: RuntimeTaskId, blocked_syscall: bool) {
+    fn finish_waiting_poll(&self, id: RuntimeTaskId, blocked_syscall: bool) {
         let tasks = Arc::clone(&self.tasks);
         let run_queues = Arc::clone(&self.run_queues);
         tasks.with_mut(id, |task| {

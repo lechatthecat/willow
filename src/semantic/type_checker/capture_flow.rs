@@ -87,8 +87,8 @@ impl Join {
             #[cfg(test)]
             FLOW_DIFFS.with(|n| n.set(n.get() + 1));
             let (key, value) = match difference {
-                im::ordmap::DiffItem::Add(key, value) => (*key, *value),
-                im::ordmap::DiffItem::Update {
+                im::ordmap::DiffItem::Add(key, value)
+                | im::ordmap::DiffItem::Update {
                     new: (key, value), ..
                 } => (*key, *value),
                 im::ordmap::DiffItem::Remove(key, _) => (*key, 0),

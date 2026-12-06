@@ -19,7 +19,7 @@ pub(crate) fn replace_root_base(base: usize) -> usize {
 pub extern "C" fn willow_reserve_roots(count: usize) {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
     claim_root_stack_owner();
-    ROOT_STACK.with(|roots| {
+    crate::generated_context::with_roots(|roots| {
         let mut roots = roots.borrow_mut();
         if roots
             .len()
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn willow_push_root(slot: *mut *mut u8) {
 pub(crate) unsafe fn push_root(slot: *mut *mut u8) {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
     claim_root_stack_owner();
-    ROOT_STACK.with(|rs| {
+    crate::generated_context::with_roots(|rs| {
         let mut stack = rs.borrow_mut();
         stack.push(slot);
     });
@@ -76,7 +76,7 @@ pub(crate) unsafe fn push_root(slot: *mut *mut u8) {
 #[willow_runtime_macros::ffi_boundary]
 pub unsafe extern "C" fn willow_pop_root() {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    ROOT_STACK.with(|rs| {
+    crate::generated_context::with_roots(|rs| {
         let mut stack = rs.borrow_mut();
         stack.pop();
     });
@@ -97,7 +97,7 @@ pub unsafe extern "C" fn willow_pop_roots(count: i32) {
 /// Runtime guards count slots at the native width of the shadow stack.
 pub(crate) fn pop_roots(count: usize) {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    ROOT_STACK.with(|rs| {
+    crate::generated_context::with_roots(|rs| {
         let mut stack = rs.borrow_mut();
         let new_len = depth_after_pop(stack.len(), count);
         stack.truncate(new_len);
@@ -160,7 +160,7 @@ pub(crate) unsafe fn park_current_roots(depth: usize) -> u64 {
     // A stack that parks without live shadow roots publishes nothing: the
     // token alone carries its relocation state, so the common park takes no
     // shared lock and allocates nothing.
-    let empty = ROOT_STACK.with(|roots| {
+    let empty = crate::generated_context::with_roots(|roots| {
         let roots = roots.borrow();
         assert!(depth <= roots.len(), "native stack root depth mismatch");
         depth == roots.len()
@@ -181,7 +181,7 @@ pub(crate) unsafe fn park_current_roots(depth: usize) -> u64 {
         "parked native stack token exhausted"
     );
     let mut parked = willow_abi::sync::recover_lock(runtime().parked_stack_roots.lock());
-    ROOT_STACK.with(|roots| {
+    crate::generated_context::with_roots(|roots| {
         let mut roots = roots.borrow_mut();
         retain_transferred_roots(roots[depth..].iter().copied());
         parked.insert(
@@ -229,7 +229,7 @@ pub(crate) unsafe fn resume_parked_roots(token: u64) {
     } = parked.remove(&token).expect("unknown parked native stack");
     set_relocation_safe(relocatable);
     retain_transferred_roots(slots.iter().map(|&slot| slot as *mut *mut u8));
-    ROOT_STACK.with(|roots| {
+    crate::generated_context::with_roots(|roots| {
         let mut roots = roots.borrow_mut();
         roots.extend(slots.into_iter().map(|slot| slot as *mut *mut u8));
     });

@@ -1357,14 +1357,14 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         );
     }
 
-    fn raise(&mut self, node: &'e HirExpr, message: Option<&'e HirExpr>) -> Option<LirLocalId> {
+    fn raise(&mut self, node: &'e HirExpr, message: Option<&'e HirExpr>) -> LirLocalId {
         let message = message
             .map(|child| self.values[&std::ptr::from_ref(child)].clone())
             .unwrap_or_else(|| self.values[&std::ptr::from_ref(node)].clone());
         let result = self.emit(LirRvalue::Panic { message }, Type::Never, node.span);
         // No enclosing operand, coercion, store, or later argument can
         // execute after this raise. Preserve only the evaluated prefix.
-        Some(result)
+        result
     }
 
     fn format_literal(&mut self, node: &'e HirExpr, text: String) {
@@ -1489,7 +1489,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
             } => {
                 self.enum_store(local, enum_ty, class, variant, index, child);
             }
-            Work::Raise { node, message } => return self.raise(node, message),
+            Work::Raise { node, message } => return Some(self.raise(node, message)),
             Work::FormatNext {
                 node,
                 template,

@@ -1182,14 +1182,6 @@ impl Expr {
 
     pub fn span(&self) -> Span {
         match self {
-            Expr::Char(_, s, _)
-            | Expr::Integer(_, s, _)
-            | Expr::Float(_, s, _)
-            | Expr::Bool(_, s, _)
-            | Expr::String(_, s, _)
-            | Expr::Var(_, s, _)
-            | Expr::Print(_, _, s, _) => *s,
-            Expr::FieldAccess(_, _, s, _) => *s,
             Expr::Binary(b) => b.span,
             Expr::Unary(u) => u.span,
             Expr::Call(c) => c.span,
@@ -1203,9 +1195,17 @@ impl Expr {
             Expr::Range(r) => r.span,
             Expr::Lambda(l) => l.span,
             Expr::Match(m) => m.span,
-            Expr::TryPropagate(_, s, _) => *s,
-            Expr::ArrayLiteral(_, s, _) => *s,
-            Expr::Index(_, _, s, _) => *s,
+            Expr::Char(_, s, _)
+            | Expr::Integer(_, s, _)
+            | Expr::Float(_, s, _)
+            | Expr::Bool(_, s, _)
+            | Expr::String(_, s, _)
+            | Expr::Var(_, s, _)
+            | Expr::Print(_, _, s, _)
+            | Expr::FieldAccess(_, _, s, _)
+            | Expr::TryPropagate(_, s, _)
+            | Expr::ArrayLiteral(_, s, _)
+            | Expr::Index(_, _, s, _) => *s,
         }
     }
 }
@@ -1511,13 +1511,15 @@ impl Pattern {
 
     pub fn span(&self) -> Span {
         match self {
-            Pattern::Wildcard(s, _) => *s,
-            Pattern::Binding { span, .. } => *span,
-            Pattern::LiteralBool(_, s, _) | Pattern::LiteralString(_, s, _) => *s,
-            Pattern::LiteralChar(_, s, _) | Pattern::LiteralInt(_, s, _) => *s,
-            Pattern::EnumVariant { span, .. } => *span,
-            Pattern::EnumVariantTuple { span, .. } => *span,
-            Pattern::ClassDowncast { span, .. } => *span,
+            Pattern::Binding { span, .. }
+            | Pattern::EnumVariant { span, .. }
+            | Pattern::EnumVariantTuple { span, .. }
+            | Pattern::ClassDowncast { span, .. } => *span,
+            Pattern::Wildcard(s, _)
+            | Pattern::LiteralBool(_, s, _)
+            | Pattern::LiteralString(_, s, _)
+            | Pattern::LiteralChar(_, s, _)
+            | Pattern::LiteralInt(_, s, _) => *s,
         }
     }
 

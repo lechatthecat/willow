@@ -115,7 +115,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // An indirect call cannot be cleared by one implementation's summary:
         // any reachable target's panic is this call site's panic.
         let panic_depth = if plan.may_panic {
-            self.emit_pre_willow_call_panic_depth()
+            Some(self.emit_pre_willow_call_panic_depth())
         } else {
             None
         };
@@ -323,7 +323,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // function any vtable slot for this method holds may skip the panic
         // bracket.
         let panic_depth = if frame_entry || slots.may_panic {
-            self.emit_pre_willow_call_panic_depth()
+            Some(self.emit_pre_willow_call_panic_depth())
         } else {
             None
         };

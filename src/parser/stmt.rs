@@ -54,7 +54,7 @@ impl Parser {
             for (_, span) in tails {
                 let Some(span) = span else { continue };
                 self.recovered_errors.push(
-                    self.err_at(
+                    Self::err_at(
                         ErrorCode::E0102,
                         "a value without `;` must be in the callable's tail position",
                         span,
@@ -86,13 +86,12 @@ impl Parser {
                 TokenKind::Fn | TokenKind::Pub | TokenKind::Class
             ) || (self.check(TokenKind::Async) && matches!(self.peek_kind_at(1), TokenKind::Fn))
             {
-                return Err(self
-                    .err_at(
-                        ErrorCode::E0103,
-                        "expected `}` to close block",
-                        self.current_span(),
-                    )
-                    .with_label(Label::secondary(start, "block opened here")));
+                return Err(Self::err_at(
+                    ErrorCode::E0103,
+                    "expected `}` to close block",
+                    self.current_span(),
+                )
+                .with_label(Label::secondary(start, "block opened here")));
             }
             if self.check(TokenKind::Semicolon) {
                 // A `;` with no statement before it, as in `f();;`. One error
@@ -582,13 +581,12 @@ impl Parser {
         let mut_span = self.current_span();
         let mutable = self.eat(TokenKind::Mut);
         if mutable && !mode.allows_mut_binding() {
-            return Err(self
-                .err_at(
-                    ErrorCode::E2601,
-                    "a `lock read` binding cannot be `mut`",
-                    mut_span,
-                )
-                .with_help("use `lock write` to mutate the protected value"));
+            return Err(Self::err_at(
+                ErrorCode::E2601,
+                "a `lock read` binding cannot be `mut`",
+                mut_span,
+            )
+            .with_help("use `lock write` to mutate the protected value"));
         }
 
         let binding_span = self.current_span();
@@ -1015,7 +1013,7 @@ impl Parser {
                 _ => break,
             };
             if rank && variant.is_some() {
-                return Err(self.err_at(
+                return Err(Self::err_at(
                     ErrorCode::E0103,
                     "a loop may have only one variant",
                     self.current_span(),
@@ -1080,13 +1078,13 @@ impl Parser {
             self.advance();
             let rhs = self.parse_expr()?;
             self.expect(TokenKind::Semicolon)?;
-            return self.make_compound_assignment(expr, op, rhs, span);
+            return Self::make_compound_assignment(expr, op, rhs, span);
         }
         if let Some(op) = compound_assignment_op(self.peek_kind()) {
             self.advance();
             let rhs = self.parse_expr()?;
             self.expect(TokenKind::Semicolon)?;
-            return self.make_compound_assignment(expr, op, rhs, span);
+            return Self::make_compound_assignment(expr, op, rhs, span);
         }
         // `array[index] = value;` — element assignment. Detected after parsing
         // the lvalue expression because the index can be an arbitrary expression
@@ -1189,8 +1187,7 @@ impl Parser {
             || self.match_arm_conditional_depth == Some(self.brace_depth))
             && self.check(TokenKind::RBrace)
         {
-            return Err(self
-                .err_at(ErrorCode::E0101, "block arms cannot yield a value", span.to(self.previous_span()))
+            return Err(Self::err_at(ErrorCode::E0101, "block arms cannot yield a value", span.to(self.previous_span()))
                 .with_help("move the block arm logic into a helper function and call it as an expression arm; add `;` if this is only a statement"));
         }
         if self.check(TokenKind::RBrace)
@@ -1204,7 +1201,6 @@ impl Parser {
     }
 
     fn make_compound_assignment(
-        &self,
         mut lhs: Expr,
         op: BinOp,
         rhs: Expr,

@@ -637,8 +637,7 @@ impl SyntaxQueries {
     pub(crate) fn capture_input(&mut self, node: InputNode, payload: QueryValue) -> Result<()> {
         if !self.captured_nodes.insert(node.clone()) {
             anyhow::ensure!(
-                self.table
-                    .matches_inputs(&[(node.clone(), payload.clone())]),
+                self.table.matches_inputs(&[(node.clone(), payload)]),
                 "input changed after capture in one candidate: {node:?}"
             );
             return Ok(());
@@ -1706,9 +1705,9 @@ impl QueryProvider for SyntaxProvider<'_> {
     ) -> Result<QueryOutcome<QueryValue>> {
         let value = match node {
             QueryNode::CompilerEnvironment => {
-                let compiler = table.input(&InputNode::CompilerStamp)?;
-                let stdlib = table.input(&InputNode::StdlibStamp)?;
-                let runtime = table.input(&InputNode::RuntimeAbiRevision)?;
+                let compiler = table.input(&InputNode::CompilerStamp);
+                let stdlib = table.input(&InputNode::StdlibStamp);
+                let runtime = table.input(&InputNode::RuntimeAbiRevision);
                 value(serde_json::json!([
                     compiler.get::<CompactJson>().decode::<Value>()?,
                     stdlib.get::<CompactJson>().decode::<Value>()?,
@@ -1717,7 +1716,7 @@ impl QueryProvider for SyntaxProvider<'_> {
             }
             QueryNode::Parse(path) => {
                 query_ready!(table.evaluate(self, QueryNode::CompilerEnvironment));
-                let input = table.input(&InputNode::Source(path.clone()))?;
+                let input = table.input(&InputNode::Source(path.clone()));
                 let source = input.get::<Source>();
                 let mut inventory = Vec::new();
                 let (program, diagnostics, lexer_failed) = if path
@@ -1806,7 +1805,7 @@ impl QueryProvider for SyntaxProvider<'_> {
                     InputNode::SyntaxSignature(path.clone(), owner.clone())
                 };
                 if table.contains_input(&input) {
-                    return table.input(&input).map(QueryOutcome::Ready);
+                    return Ok(QueryOutcome::Ready(table.input(&input)));
                 }
                 // An owner never observed in this file still has to track its
                 // possible future addition. A captured removal uses Null above.
@@ -1834,7 +1833,7 @@ impl QueryProvider for SyntaxProvider<'_> {
                 let Some(prepared) = self.derived.get(node) else {
                     return Ok(QueryOutcome::Deferred(Box::new(node.clone())));
                 };
-                let dependencies = table.input(&InputNode::DerivedDependencies(node.clone()))?;
+                let dependencies = table.input(&InputNode::DerivedDependencies(node.clone()));
                 for dependency in dependencies.get::<Vec<QueryNode>>() {
                     query_ready!(table.evaluate(self, dependency.clone()));
                 }
@@ -1852,7 +1851,7 @@ impl QueryProvider for SyntaxProvider<'_> {
                         + self.interface_dispatch.get(unit).map_or(0, Vec::len)
                         + prepared.source_units.len(),
                 );
-                table.input(&InputNode::EffectRoots(*unit))?;
+                table.input(&InputNode::EffectRoots(*unit));
                 // Source capture establishes the current unit inventory. Body
                 // journals separately force completion after type-only changes;
                 // no per-function dependency inventory is rebuilt here.
@@ -1874,7 +1873,7 @@ impl QueryProvider for SyntaxProvider<'_> {
             }
             QueryNode::EffectCapabilities(unit, function)
             | QueryNode::EffectEvidence(unit, function) => {
-                let captured = table.input(&InputNode::ComputedEffect(*unit, *function))?;
+                let captured = table.input(&InputNode::ComputedEffect(*unit, *function));
                 let effect = captured
                     .get::<Option<super::effects::CapturedEffect>>()
                     .as_ref()
@@ -1892,10 +1891,10 @@ impl QueryProvider for SyntaxProvider<'_> {
                 }
             }
             QueryNode::ResolvedReference(id) => {
-                table.input(&InputNode::ResolvedReference(id.clone()))
+                Ok(table.input(&InputNode::ResolvedReference(id.clone())))
             }
             QueryNode::SymbolReferences(symbol) => {
-                let members = table.input(&InputNode::ReferenceMembers(symbol.clone()))?;
+                let members = table.input(&InputNode::ReferenceMembers(symbol.clone()));
                 let mut references = Vec::new();
                 for id in members.get::<Vec<super::references::SymbolUseId>>() {
                     references.push((
@@ -1913,7 +1912,7 @@ impl QueryProvider for SyntaxProvider<'_> {
                 ))
             }
             QueryNode::InterfaceDispatchTargets(unit, id) => {
-                table.input(&InputNode::InterfaceDispatch(*unit, *id))
+                Ok(table.input(&InputNode::InterfaceDispatch(*unit, *id)))
             }
             QueryNode::DispatchTargets(..) => {
                 return super::dispatch::DispatchProvider.compute(table, node);
@@ -1924,12 +1923,12 @@ impl QueryProvider for SyntaxProvider<'_> {
                 {
                     return table.evaluate(self, QueryNode::DispatchTargets(*unit, class, method));
                 }
-                table.input(&InputNode::SemanticSymbol(*unit, key.clone()))
+                Ok(table.input(&InputNode::SemanticSymbol(*unit, key.clone())))
             }
             QueryNode::VisibleScope(unit, path) => {
                 query_ready!(table.evaluate(self, QueryNode::SyntaxDeclarations(path.clone())));
                 query_ready!(table.evaluate(self, QueryNode::SyntaxImports(path.clone())));
-                table.input(&InputNode::VisibleDeclarations(*unit))
+                Ok(table.input(&InputNode::VisibleDeclarations(*unit)))
             }
             QueryNode::TypedBody(body) => {
                 let binding = self

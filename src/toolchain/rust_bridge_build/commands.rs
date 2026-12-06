@@ -100,7 +100,6 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
             )?
             .context("Rust bridge missing")?
             .direct_dependencies
-            .clone()
         }
     } else {
         Value::Null

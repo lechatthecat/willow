@@ -379,9 +379,8 @@ impl<'a> Collector<'a> {
             Some(binding) if binding.depth < depth && !binding.capture_ok => {
                 *bad = (*bad).min(binding.depth)
             }
-            Some(_) => {}
             None if name == "self" || name == "super" => *bad = 0,
-            None => {}
+            Some(_) | None => {}
         }
     }
 

@@ -140,7 +140,7 @@ impl super::tracked::QueryProvider for LayoutProvider {
             let trace = GcTraceLayout::from_field_slots(&layout.fields, |ty| {
                 let (managed, interface) = match field_type_id(ty) {
                     Some(id) => *table
-                        .input(&InputNode::GcNamedType(id))?
+                        .input(&InputNode::GcNamedType(id))
                         .get::<(bool, bool)>(),
                     None => (false, false),
                 };
@@ -156,14 +156,14 @@ impl super::tracked::QueryProvider for LayoutProvider {
             )));
         }
         if let QueryNode::InterfaceLayout(id) = node {
-            return table
-                .input(&InputNode::InterfaceDeclaration(*id))
-                .map(QueryOutcome::Ready);
+            return Ok(QueryOutcome::Ready(
+                table.input(&InputNode::InterfaceDeclaration(*id)),
+            ));
         }
         let QueryNode::ClassLayout(id) = node else {
             anyhow::bail!("unexpected layout query {node:?}")
         };
-        let input = table.input(&InputNode::LayoutDeclaration(*id))?;
+        let input = table.input(&InputNode::LayoutDeclaration(*id));
         let declaration = input.get::<ClassLayoutDeclaration>();
         let parent = if let Some(id) = declaration.base {
             Some(query_ready!(

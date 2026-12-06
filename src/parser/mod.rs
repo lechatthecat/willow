@@ -519,7 +519,7 @@ impl Parser {
 
     /// Like [`Self::err`], but labels a span the parser already has instead of
     /// the current token (which has usually moved past the offending syntax).
-    fn err_at(&self, code: ErrorCode, msg: impl Into<String>, span: Span) -> Diagnostic {
+    fn err_at(code: ErrorCode, msg: impl Into<String>, span: Span) -> Diagnostic {
         let msg = msg.into();
         Diagnostic::new(Severity::Error, code, msg.clone()).with_label(Label::primary(span, msg))
     }

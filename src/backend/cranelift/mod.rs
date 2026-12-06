@@ -425,7 +425,7 @@ impl Codegen {
                 fn_types: FunctionMap::with_scope(function_scope.clone()),
                 func_param_modes: FunctionMap::with_scope(function_scope.clone()),
                 func_param_debug: FunctionMap::with_scope(function_scope.clone()),
-                function_may_panic: FunctionMap::with_scope(function_scope.clone()),
+                function_may_panic: FunctionMap::with_scope(function_scope),
                 known_modules: ModuleSymbols::default(),
                 method_functions: HashMap::new(),
                 lambda_body_names: HashMap::new(),
@@ -443,7 +443,7 @@ impl Codegen {
                 vtable_thunk_ids: HashMap::new(),
                 interface_slot_targets: HashMap::new(),
                 async_methods: HashSet::new(),
-                static_storage: TypeMap::with_scope(type_scope.clone()),
+                static_storage: TypeMap::with_scope(type_scope),
                 module_init_plan: ModuleInitPlan::default(),
             },
             output: EmissionState {
@@ -1204,7 +1204,7 @@ impl UnitCodegenContext<'_> {
     /// name, and an override keeps its inherited slot index. Work is bounded
     /// by the newly registered declarations plus the layouts they copy. The
     /// results stay in the shared queries; [`UnitCodegenContext::classes`] reads them.
-    fn finalize_class_layouts(&mut self) -> Result<()> {
+    fn finalize_class_layouts(&self) -> Result<()> {
         self.assert_declaring();
         let completed = self.layout_queries.complete_pending_classes()?;
         self.layout_queries.prepare_gc_layouts(&completed, |id| {

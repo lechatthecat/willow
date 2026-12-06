@@ -23,14 +23,14 @@ impl Policy {
         }
     }
 
-    fn bound(&self, bytes: usize, memory_limit: Option<usize>) -> usize {
+    fn bound(bytes: usize, memory_limit: Option<usize>) -> usize {
         // A hard reservation limit takes precedence even below the usual floor.
         // The allocator independently enforces the combined old + TLAB budget.
         bytes.min(CAP).min(memory_limit.unwrap_or(usize::MAX))
     }
 
     pub(super) fn initial(&self, memory_limit: Option<usize>) -> usize {
-        self.bound(self.fixed.unwrap_or_else(initial_budget), memory_limit)
+        Self::bound(self.fixed.unwrap_or_else(initial_budget), memory_limit)
     }
 
     pub(super) fn next(
@@ -73,7 +73,7 @@ impl Policy {
         } else {
             1024 * 1024 * allocators
         };
-        self.bound(target.max(floor), memory_limit)
+        Self::bound(target.max(floor), memory_limit)
     }
 }
 

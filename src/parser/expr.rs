@@ -86,8 +86,7 @@ impl Parser {
 
     fn reject_as_cast(&self) -> Result<(), Diagnostic> {
         if matches!(self.peek_kind(), TokenKind::As) {
-            return Err(self
-                .err_at(ErrorCode::E0102, "`as` casts are not supported", self.current_span())
+            return Err(Self::err_at(ErrorCode::E0102, "`as` casts are not supported", self.current_span())
                 .with_help("for a numeric constant, write an f64 literal such as `5.0`; runtime i64/f64 conversion is not yet available"));
         }
         Ok(())
@@ -244,7 +243,7 @@ impl Parser {
     }
 
     fn if_branch_statement_error(&self) -> Diagnostic {
-        self.err_at(
+        Self::err_at(
             ErrorCode::E0102,
             "if-expression branches must be a single expression",
             self.current_span(),
@@ -1386,7 +1385,7 @@ impl Parser {
                     {
                         let arg = m.args.remove(0);
                         if let CallArgMode::Reference { ampersand_span } = arg.mode {
-                            return Err(self.err_at(
+                            return Err(Self::err_at(
                                 ErrorCode::E1703,
                                 "unexpected reference argument: `send` takes its value by value",
                                 ampersand_span,
@@ -1402,7 +1401,7 @@ impl Parser {
                     {
                         let arg = c.args.remove(0);
                         if let CallArgMode::Reference { ampersand_span } = arg.mode {
-                            return Err(self.err_at(
+                            return Err(Self::err_at(
                                 ErrorCode::E1703,
                                 "unexpected reference argument: `sleep` takes `i64` by value",
                                 ampersand_span,
@@ -1415,13 +1414,12 @@ impl Parser {
             };
             self.expect(TokenKind::FatArrow)?;
             if !self.check(TokenKind::LBrace) {
-                return Err(self
-                    .err_at(
-                        ErrorCode::E0102,
-                        "select arm body must be a block",
-                        self.current_span(),
-                    )
-                    .with_help("wrap the arm body in braces, for example `=> { println(v); }`"));
+                return Err(Self::err_at(
+                    ErrorCode::E0102,
+                    "select arm body must be a block",
+                    self.current_span(),
+                )
+                .with_help("wrap the arm body in braces, for example `=> { println(v); }`"));
             }
             let scope = self.default_import_usage.scope();
             match &kind {
@@ -1602,13 +1600,12 @@ impl Parser {
                     .peek_kind()
                     .keyword_name()
                     .expect("break and continue tokens have keyword spellings");
-                let error = self
-                    .err_at(
-                        ErrorCode::E0102,
-                        format!("`{keyword}` in a match arm requires a block"),
-                        self.current_span(),
-                    )
-                    .with_help(format!("use a block: `{{ {keyword}; }}`"));
+                let error = Self::err_at(
+                    ErrorCode::E0102,
+                    format!("`{keyword}` in a match arm requires a block"),
+                    self.current_span(),
+                )
+                .with_help(format!("use a block: `{{ {keyword}; }}`"));
                 self.recovered_errors.push(error);
                 self.advance();
                 self.default_import_usage.restore(scope);
@@ -1621,7 +1618,7 @@ impl Parser {
                     || super::stmt::compound_assignment_op(self.peek_kind()).is_some()
                     || self.shift_assign_op().is_some()
                 {
-                    let error = self.err_at(
+                    let error = Self::err_at(
                         ErrorCode::E0102,
                         "assignment in a match arm requires a block",
                         self.current_span(),

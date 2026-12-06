@@ -1179,7 +1179,7 @@ impl TypeChecker {
             return self.check_object_literal(literal);
         }
 
-        if let Some(construction) = self.construction(expr) {
+        if let Some(construction) = Self::construction(expr) {
             return self.check_constructor_call(&construction);
         }
         if let Some((name, type_args, args)) = self.call_form_class(expr) {

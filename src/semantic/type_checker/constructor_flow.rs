@@ -581,11 +581,12 @@ impl<'a, 'f> Graph<'a, 'f> {
                             self.expr(&b.lhs, rhs, flow)
                         }
                         Expr::Unary(u) => self.expr(&u.expr, next, flow),
-                        Expr::FieldAccess(e, ..) | Expr::Print(e, ..) => self.expr(e, next, flow),
+                        Expr::FieldAccess(e, ..)
+                        | Expr::Print(e, ..)
+                        | Expr::TryPropagate(e, ..) => self.expr(e, next, flow),
                         // Constructors return void, so ? is already rejected by
                         // E1807. Retain its success path for useful E0842s;
                         // a failed propagation never constructs an object.
-                        Expr::TryPropagate(e, ..) => self.expr(e, next, flow),
                         Expr::Ternary(t) => {
                             let yes = self.expr(&t.then_expr, next, flow);
                             let no = self.expr(&t.else_expr, next, flow);

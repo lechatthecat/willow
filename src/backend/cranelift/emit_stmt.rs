@@ -524,7 +524,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         action: &super::DeferredAction,
         flag_offset: Option<i32>,
     ) {
-        if let (Some(frame), Some(mut suspends), Some(flag)) = (
+        if let (Some(frame), Some(suspends), Some(flag)) = (
             self.suspension.coop_frame,
             self.suspension.coop_suspend_points.clone(),
             flag_offset,
@@ -538,7 +538,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 flag,
                 self.cleanup.recover_eligible_depth > 0,
             );
-            self.emit_task_boundary(None, &symbol, &mut suspends, frame);
+            self.emit_task_boundary(None, &symbol, &suspends, frame);
         } else {
             self.emit_lir_cleanup_region(&action.function);
         }
@@ -1254,7 +1254,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let may_panic = effects.contains(crate::backend::abi::RuntimeEffects::MAY_PANIC);
         let no_preempt = effects.contains(crate::backend::abi::RuntimeEffects::NO_PREEMPT_REGION);
         let panic_depth = if may_panic {
-            self.emit_pre_call_panic_depth(false)
+            Some(self.emit_pre_call_panic_depth(false))
         } else {
             None
         };
@@ -1310,18 +1310,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
     /// Snapshot active panic depth before a participating Willow call. During
     /// panic-defer execution the depth may already be non-zero.
-    pub(super) fn emit_pre_willow_call_panic_depth(
-        &mut self,
-    ) -> Option<cranelift_codegen::ir::Value> {
+    pub(super) fn emit_pre_willow_call_panic_depth(&mut self) -> cranelift_codegen::ir::Value {
         self.emit_pre_call_panic_depth(true)
     }
 
     /// [`Self::emit_pre_willow_call_panic_depth`] for either a Willow call
     /// (`enters_willow`) or a raising runtime call.
-    fn emit_pre_call_panic_depth(
-        &mut self,
-        enters_willow: bool,
-    ) -> Option<cranelift_codegen::ir::Value> {
+    fn emit_pre_call_panic_depth(&mut self, enters_willow: bool) -> cranelift_codegen::ir::Value {
         let reusable = self
             .cleanup
             .panic_depth_snapshot
@@ -1340,7 +1335,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // proof before emitting this marker so debug metadata is not itself
         // an artificial invalidation at this call's snapshot point.
         self.emit_fault_site_for(enters_willow);
-        Some(reusable.unwrap_or_else(|| self.emit_value_runtime_call(rt::willow_panic_depth, &[])))
+        reusable.unwrap_or_else(|| self.emit_value_runtime_call(rt::willow_panic_depth, &[]))
     }
 
     /// Publish a synchronous helper in every build mode, independently of

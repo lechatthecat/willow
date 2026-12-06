@@ -277,8 +277,7 @@ impl ConcurrencyAnalyzer {
                         });
                     }
                 }
-                Item::Enum(_) => {}
-                Item::Interface(_) => {} // no method bodies to check
+                Item::Enum(_) | Item::Interface(_) => {} // no method bodies to check
             }
         }
         self

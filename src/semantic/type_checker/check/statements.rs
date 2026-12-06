@@ -882,7 +882,7 @@ impl TypeChecker {
         // Inside a lambda with no annotation: record the return type for inference.
         if let Some(slot) = self.local.lambda_return_stack.last_mut() {
             if slot.is_none() {
-                *slot = Some(ret_ty.clone());
+                *slot = Some(ret_ty);
             }
             return; // don't validate against outer current_return_type
         }

@@ -554,7 +554,7 @@ impl LirRvalue {
                 && *result == if *cancel_aware { Builtin::Result.apply(vec![result_ty.clone(), Builtin::Cancelled.apply(vec![])]) } else { result_ty.clone() },
             Self::AwaitFuture { future, result } => destination.ty == *result && matches!(plain_ty(future), Some(Type::Generic(name, payloads)) if builtin_types::resolve_name(name) == Some(Builtin::Future) && payloads == std::slice::from_ref(result)),
             Self::SelectIdleWait { deadlines, quiescent } => destination.ty == Type::Bool && plain_ty(quiescent) == Some(&Type::Bool) && deadlines.iter().all(|operand| plain_ty(operand) == Some(&Type::I64)),
-            Self::Coerce { value, source, target } => plain_ty(value) == Some(source) && destination.ty == *target,
+            Self::Coerce { value, source, target } | Self::RebindResultError { value, source, target } | Self::IntoError { value, source, target } => plain_ty(value) == Some(source) && destination.ty == *target,
             Self::ArrayAlloc { element, .. } => matches!(&destination.ty, Type::Array(inner) if inner.as_ref() == element),
             Self::ArrayStore { array, index, value, element } => matches!(plain_ty(array), Some(Type::Array(inner)) if inner.as_ref() == element) && plain_ty(index) == Some(&Type::I64) && plain_ty(value).is_some() && destination.ty == Type::Void,
             Self::Index { array, index, element } => plain_ty(index) == Some(&Type::I64) && destination.ty == *element && plain_ty(array).is_some_and(|array| match array { Type::Array(inner) => **inner == *element, Type::Generic(name, args) => crate::semantic::builtin_types::resolve_name(name) == Some(crate::semantic::builtin_types::BuiltinTypeId::FrozenArray) && args == std::slice::from_ref(element), _ => false }),
@@ -573,7 +573,6 @@ impl LirRvalue {
             Self::FormatScalar { value, ty: expected, format } => plain_ty(value) == Some(expected) && destination.ty == Type::String && if format.is_some() { *expected == Type::F64 } else { matches!(expected, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String) },
             Self::Panic { message } => plain_ty(message) == Some(&Type::String) && destination.ty == Type::Never,
             Self::Recover => destination.ty == Type::Generic(TypeId::local(Builtin::Option.source_name()), vec![Type::Named(TypeId::local("PanicInfo"))]),
-            Self::RebindResultError { value, source, target } | Self::IntoError { value, source, target } => plain_ty(value) == Some(source) && destination.ty == *target,
             Self::PrepareMethod { receiver, receiver_ty, .. } => plain_ty(receiver) == Some(receiver_ty) && destination.ty == *receiver_ty,
             Self::MethodCall { receiver, receiver_ty, args, arg_types, result, spawn, .. } => plain_ty(receiver) == Some(receiver_ty) && call_destination(*spawn, result, &destination.ty) && args.len() == arg_types.len() && args.iter().zip(arg_types).all(|(arg, expected)| arg.ty(locals).as_ref() == Some(expected)),
             Self::IntrinsicCall { intrinsic, method, receiver, receiver_ty, args, arg_types, result } => {

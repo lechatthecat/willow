@@ -403,7 +403,7 @@ impl TypeChecker {
             let ty = self.reject_call_form_construction(expr, &name, type_args, args);
             return self.finish_checked_expr(expr, ty, generation);
         }
-        if let Some(n) = self.construction(expr) {
+        if let Some(n) = Self::construction(expr) {
             let generation = self.error_generation;
             if let Some(ty) = self.contextual_new_type(&n, expected) {
                 let ty = if let Type::Named(name) = &ty {

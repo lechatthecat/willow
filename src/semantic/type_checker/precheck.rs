@@ -1382,7 +1382,7 @@ mod tests {
                         .insert(crate::parser::ast::Modifiers::STATIC);
                 }
                 let mut correspondence = Correspondence::default();
-                correspondence.reconcile(&program, &mut edited).unwrap();
+                correspondence.reconcile(&program, &mut edited);
                 let next = Rc::new(Cache::revision(Some(&cache), &correspondence));
                 next.reuse_body_facts(&cache, &correspondence, false, |id| id);
                 let (errors, visits) = validate(&edited, Some(Rc::clone(&next)));

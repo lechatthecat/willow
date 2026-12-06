@@ -2458,7 +2458,7 @@ impl SymbolSources<'_> {
         semantic.rename_scopes = rename::scopes(captured, paths, names, &semantic.symbols);
         semantic.rename_links = rename::links(captured, paths, names, functions, &semantic.symbols);
         semantic.references = if patch {
-            self.frontend.db.references.patch(symbol_references)
+            crate::compiler_db::references::ReferenceQueries::patch(symbol_references)
         } else {
             let ranges: Vec<_> = captured
                 .values()

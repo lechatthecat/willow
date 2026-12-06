@@ -5,15 +5,31 @@
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Value<T>(std::marker::PhantomData<fn() -> T>);
 
+// An erased store accepts the same borrows as a test store, but never invokes
+// observation closures. Static dispatch keeps both the store and its work empty.
+#[cfg(not(test))]
+trait ErasedStore<T> {
+    #[inline(always)]
+    fn observe(&self, _: impl FnOnce(&T)) {}
+    #[inline(always)]
+    fn observe_mut(&mut self, _: impl FnOnce(&mut T)) {}
+}
+#[cfg(not(test))]
+impl<T> ErasedStore<T> for std::marker::PhantomData<fn() -> T> {}
+
 #[cfg(not(test))]
 impl<T> Value<T> {
     pub(crate) fn new(_: impl FnOnce() -> T) -> Self {
         Self(std::marker::PhantomData)
     }
     #[inline]
-    pub(crate) fn observe(&self, _: impl FnOnce(&T)) {}
+    pub(crate) fn observe(&self, f: impl FnOnce(&T)) {
+        self.0.observe(f);
+    }
     #[inline]
-    pub(crate) fn observe_mut(&mut self, _: impl FnOnce(&mut T)) {}
+    pub(crate) fn observe_mut(&mut self, f: impl FnOnce(&mut T)) {
+        self.0.observe_mut(f);
+    }
 }
 
 #[cfg(not(test))]

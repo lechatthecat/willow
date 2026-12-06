@@ -437,7 +437,7 @@ impl NativeGcScope {
 
 impl Drop for NativeGcScope {
     fn drop(&mut self) {
-        ROOT_STACK.with(|roots| {
+        crate::generated_context::with_roots(|roots| {
             let mut roots = roots.borrow_mut();
             roots.truncate(self.depth - crate::generated_context::parent_depth());
         });

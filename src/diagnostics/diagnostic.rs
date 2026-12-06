@@ -93,7 +93,7 @@ impl Diagnostic {
     /// Backward-compatible with all existing call sites.
     pub fn error(message: impl Into<String>, span: Span) -> Self {
         let msg: String = message.into();
-        let mut d = Self::new(Severity::Error, ErrorCode::E0001, msg.clone());
+        let mut d = Self::new(Severity::Error, ErrorCode::E0001, msg);
         d.labels.push(Label::primary(span, ""));
         d
     }

@@ -516,11 +516,7 @@ impl UnitCodegenContext<'_> {
         self.define_with_diagnostics(init, &mut ctx)
     }
 
-    pub(in super::super) fn compile_frame_spawn_wrapper(
-        &mut self,
-        name: &str,
-        init: FuncId,
-    ) -> Result<()> {
+    pub(in super::super) fn compile_frame_spawn_wrapper(&mut self, name: &str, init: FuncId) {
         let symbol = self
             .output
             .module
@@ -565,6 +561,5 @@ impl UnitCodegenContext<'_> {
         builder.finalize(self.output.module.target_config());
         let _ = name;
         self.output.module.defer_function(spawn, &mut ctx);
-        Ok(())
     }
 }

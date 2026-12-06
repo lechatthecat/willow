@@ -192,10 +192,7 @@ fn pending_calls_only_copy_the_required_callee_snapshots() {
                     };
                     let source = ctx.builder.local_by_name["call"];
                     REBUILT_TYPE_NODES.set(0);
-                    assert_eq!(
-                        ctx.schedule_indirect_call(&root.span, *callee, &[], source),
-                        Some(false)
-                    );
+                    assert!(!ctx.schedule_indirect_call(&root.span, *callee, &[], source));
                     assert_eq!(REBUILT_TYPE_NODES.get(), 0);
                     assert_eq!(ctx.builder.locals.len(), initial_locals);
                     assert_eq!(ctx.pending.len(), 1);

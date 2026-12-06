@@ -1192,19 +1192,11 @@ impl Default for GcState {
 // by `GcRuntime::heap`. Concurrent marking holds an epoch reader and observes
 // initialized headers through atomic start bits; relocation is serialized.
 unsafe impl Send for GcState {}
-// Compatibility facade: runtime roots and generated roots share context storage.
-struct RootStackAccess;
-impl RootStackAccess {
-    fn with<R>(&self, f: impl FnOnce(&crate::generated_context::ShadowRoots) -> R) -> R {
-        crate::generated_context::with_roots(f)
-    }
-}
-static ROOT_STACK: RootStackAccess = RootStackAccess;
 // ---------------------------------------------------------------------------
 // Multi-mutator coordination: registration + stop-the-world safepoints.
 //
 //
-// The single-mutator runtime reads the current context through ROOT_STACK.
+// The single-mutator runtime reads the current context through generated_context::with_roots.
 // When more than one mutator thread is registered (for example, a
 // `WILLOW_WORKERS=N` worker pool), a collection stops the world: it asks every
 // other registered mutator to reach a safepoint, where the mutator publishes a
@@ -2067,10 +2059,13 @@ fn try_collect_internal_policy_in(
     }
 
     if gc_log {
-        let state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+        let (allocated_bytes, total_allocs, total_frees) = {
+            let state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+            (state.allocated_bytes, state.total_allocs, state.total_frees)
+        };
         eprintln!(
             "gc: heap_before={}B freed={}B heap_after={}B total_allocs={} total_frees={}",
-            heap_before, freed, state.allocated_bytes, state.total_allocs, state.total_frees,
+            heap_before, freed, allocated_bytes, total_allocs, total_frees,
         );
     }
     drop(_serialize);
@@ -2391,7 +2386,7 @@ unsafe fn reset_internal() {
     runtime()
         .registry_generation
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    ROOT_STACK.with(|rs| rs.borrow_mut().clear());
+    crate::generated_context::with_roots(|rs| rs.borrow_mut().clear());
     runtime().poll_requested.store(false, Ordering::Release);
     HAS_REGISTERED_TLAB.set(false);
     // Clear compiler-owned literal slots: their pointers are into the
