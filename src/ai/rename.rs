@@ -352,11 +352,24 @@ pub(super) fn scopes(
     result
 }
 
+// Field access and method calls have distinct checker namespaces, even for
+// callable fields. Keep instance/static fields together and constructors with
+// methods, preserving collision protection within each member namespace.
+fn collision_kind(kind: &SymbolKind) -> SymbolKind {
+    match kind {
+        SymbolKind::StaticField => SymbolKind::Field,
+        SymbolKind::Constructor => SymbolKind::Method,
+        _ => kind.clone(),
+    }
+}
+
 type Point<'a> = (&'a str, usize, usize);
+// DFS start, prefix-maximum end, and the declaration witnessing that end.
+type DestinationScopes<'a> = Vec<(usize, usize, &'a str)>;
 pub(super) struct Index<'a> {
     symbols: HashMap<&'a str, &'a symbols::Symbol>,
     scopes: &'a HashMap<String, Vec<(usize, usize)>>,
-    destinations: HashMap<&'a str, Vec<(usize, usize, &'a str)>>,
+    destinations: HashMap<(&'a str, SymbolKind), DestinationScopes<'a>>,
     references: HashMap<&'a str, Vec<&'a symbols::Reference>>,
     occurrences: HashMap<Point<'a>, HashSet<&'a str>>,
     links: HashMap<&'a str, Vec<&'a str>>,
@@ -476,7 +489,10 @@ impl<'a> Index<'a> {
             }
             for &(start, end) in result.scopes.get(&symbol.id).into_iter().flatten() {
                 by_start[start].push((
-                    QualifiedName::new(&symbol.name).last_segment(),
+                    (
+                        QualifiedName::new(&symbol.name).last_segment(),
+                        collision_kind(&symbol.kind),
+                    ),
                     end,
                     symbol.id.as_str(),
                 ));
@@ -722,7 +738,8 @@ impl<'a> Index<'a> {
                 .flatten()
                 .map(move |scope| (id, scope))
         }) {
-            let Some(candidates) = self.destinations.get(name) else {
+            let namespace = collision_kind(&self.symbols[member].kind);
+            let Some(candidates) = self.destinations.get(&(name, namespace)) else {
                 continue;
             };
             let before = candidates.partition_point(|&(other_start, _, _)| {
@@ -929,7 +946,14 @@ mod tests {
 
     #[test]
     fn unrelated_destination_queries_do_not_multiply_full_scans() {
-        for kind in ["field", "binding", "type-parameter"] {
+        for kind in [
+            "field",
+            "static-field",
+            "method",
+            "binding",
+            "type-parameter",
+        ] {
+            let member = matches!(kind, "field" | "static-field" | "method");
             for n in [16usize, 64, 256, 1024] {
                 let root = std::env::temp_dir().join("willow-collision-index");
                 let path = root.join("main.wi").to_str().unwrap().to_owned();
@@ -967,6 +991,26 @@ mod tests {
                         }),
                     });
                 }
+                if member {
+                    // Opposite-namespace destinations cover the entire forest.
+                    // They must not reject a disjoint same-namespace query or
+                    // become the prefix-max witness for that namespace.
+                    let distractions: Vec<_> = symbols
+                        .iter()
+                        .filter(|s| s.name == "next")
+                        .cloned()
+                        .collect();
+                    for mut symbol in distractions {
+                        symbol.id = format!("opposite-{}", symbol.id);
+                        symbol.kind = if kind == "method" {
+                            SymbolKind::Field
+                        } else {
+                            SymbolKind::Method
+                        };
+                        scopes.insert(symbol.id.clone(), vec![(0, 2 * n)]);
+                        symbols.push(symbol);
+                    }
+                }
                 let functions = if kind == "binding" {
                     symbols.iter().map(|s| serde_json::from_value(serde_json::json!({
                     "id":format!("fn{}", s.id), "module":"main", "name":format!("fn{}", s.id),
@@ -987,11 +1031,7 @@ mod tests {
                     sources: BTreeMap::from([(path, String::new())]),
                     semantic: SemanticFacts {
                         symbols,
-                        rename_scopes: if kind == "field" {
-                            scopes
-                        } else {
-                            HashMap::new()
-                        },
+                        rename_scopes: if member { scopes } else { HashMap::new() },
                         ..Default::default()
                     },
                 };

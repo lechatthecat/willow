@@ -1,0 +1,19 @@
+// Preview either rename, then apply it and check/run this program again:
+// willow rename CallbackStore::value_field value_method --source example/rename_member_namespaces.wi --dry-run --diff
+// willow rename Counter::value_method value_field --source example/rename_member_namespaces.wi --dry-run --diff
+// Expected output: 3, 4, 5 (one per line).
+open class CallbackStore {
+    pub value_field: fn(i64) -> i64;
+    pub init(self) { self.value_field = |x: i64| x + 1; }
+}
+class Counter extends CallbackStore {
+    pub init(self) { super.init(); }
+    pub fn value_method(self) -> i64 { (self.value_field)(3) }
+}
+fn main() {
+    let counter = new Counter();
+    println((counter.value_field)(2));
+    println(counter.value_method());
+    let callback = counter.value_field;
+    println(callback(4));
+}

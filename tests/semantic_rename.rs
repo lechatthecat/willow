@@ -39,6 +39,19 @@ impl Fixture {
         );
         serde_json::from_slice(&output.stdout).unwrap()
     }
+    fn run_source(&self, command: &str) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+            .current_dir(&self.0)
+            .args([command, "main.wi"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
     fn human(&self, args: &[&str], code: i32) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_willow"))
             .current_dir(&self.0)
@@ -1901,5 +1914,172 @@ fn nominal_type_rename_class_patterns_preserve_aliases() {
             fs::read_to_string(f.0.join("main.wi")).unwrap(),
             source.replace("Old", "Renamed")
         );
+    }
+}
+
+/// The checker resolves bare fields and method calls in separate namespaces,
+/// including callable fields: parentheses explicitly select the field value.
+#[test]
+fn member_namespace_rename_preserves_check_and_execution() {
+    let cases = [
+        (
+            "instance reads and writes",
+            "class A { pub value_field: i64; pub init(self) { self.value_field = 3; } pub fn value_method(self) -> i64 { self.value_field } } fn main() { let a = new A(); a.value_field = 4; println(a.value_field); println(a.value_method()); }",
+            "A",
+            "A",
+            "4\n4\n",
+        ),
+        (
+            "callable fn field and method with different signatures",
+            "fn inc(x: i64) -> i64 { x + 1 } class A { pub value_field: fn(i64) -> i64; pub fn value_method(self) -> i64 { (self.value_field)(3) } } fn main() { let a = new A(inc); println((a.value_field)(2)); println(a.value_method()); }",
+            "A",
+            "A",
+            "3\n4\n",
+        ),
+        (
+            "capturing callable field",
+            "class A { pub value_field: fn(i64) -> i64; pub fn value_method(self, x: i64) -> i64 { (self.value_field)(x) + 10 } } fn main() { let offset = 2; let a = new A(|x: i64| x + offset); let f = a.value_field; println(f(1)); println(a.value_method(1)); }",
+            "A",
+            "A",
+            "3\n13\n",
+        ),
+        (
+            "static field and static method",
+            "class A { pub static mut value_field: i64 = 3; pub static fn value_method() -> i64 { A::value_field } } fn main() { A::value_field = 4; println(A::value_field); println(A::value_method()); }",
+            "A",
+            "A",
+            "4\n4\n",
+        ),
+        (
+            "static field and instance method",
+            "class A { pub static value_field: i64 = 3; pub fn value_method(self) -> i64 { A::value_field + 1 } } fn main() { println(A::value_field); println(new A().value_method()); }",
+            "A",
+            "A",
+            "3\n4\n",
+        ),
+        (
+            "instance field and static method",
+            "class A { pub value_field: i64; pub static fn value_method() -> i64 { 4 } } fn main() { println(new A(3).value_field); println(A::value_method()); }",
+            "A",
+            "A",
+            "3\n4\n",
+        ),
+        (
+            "inherited field and descendant method",
+            "open class A { pub value_field: i64; pub init(self) { self.value_field = 3; } } class B extends A { pub init(self) { super.init(); } pub fn value_method(self) -> i64 { self.value_field + 1 } } fn main() { let b = new B(); println(b.value_field); println(b.value_method()); }",
+            "A",
+            "B",
+            "3\n4\n",
+        ),
+        (
+            "inherited method and descendant field",
+            "open class A { pub fn value_method(self) -> i64 { 4 } } class B extends A { pub value_field: i64; pub init(self) { super.init(); self.value_field = 3; } } fn main() { let b = new B(); println(b.value_field); println(b.value_method()); }",
+            "B",
+            "A",
+            "3\n4\n",
+        ),
+        (
+            "interface dispatch family and callable field",
+            "interface I { fn value_method(self) -> i64; } class A implements I { pub value_field: fn() -> i64; pub fn value_method(self) -> i64 { (self.value_field)() + 1 } } fn call(i: I) -> i64 { i.value_method() } fn main() { let a = new A(|| 3); println((a.value_field)()); println(call(a)); }",
+            "A",
+            "I",
+            "3\n4\n",
+        ),
+        (
+            "generic field and method",
+            "class A<T> { pub value_field: T; pub fn value_method(self) -> T { self.value_field } } fn main() { let a = new A<i64>(3); let b = new A<String>(\"text\"); println(a.value_field); println(a.value_method()); println(b.value_field); println(b.value_method()); }",
+            "A",
+            "A",
+            "3\n3\ntext\ntext\n",
+        ),
+        (
+            "inherited callable field example",
+            include_str!("../example/rename_member_namespaces.wi"),
+            "CallbackStore",
+            "Counter",
+            "3\n4\n5\n",
+        ),
+    ];
+    for (label, source, field_owner, method_owner, expected) in cases {
+        for field in [true, false] {
+            eprintln!("namespace perspective: {label}, rename field={field}");
+            let f = Fixture::new(source);
+            f.run_source("check");
+            assert_eq!(f.run_source("run"), expected, "{label}");
+            let (owner, old, new) = if field {
+                (field_owner, "value_field", "value_method")
+            } else {
+                (method_owner, "value_method", "value_field")
+            };
+            let selector = format!("main::{owner}::{old}");
+            let preview = f.run(&["rename", &selector, new, "--dry-run", "--diff"], 0);
+            assert!(
+                preview["result"]["edits"].as_u64().unwrap() >= 2,
+                "{preview}"
+            );
+            assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
+            assert!(!f.0.join(".willow-edits").exists());
+            let applied = f.run(&["rename", &selector, new], 0);
+            assert_eq!(applied["result"]["validation"], "passed", "{applied}");
+            assert_eq!(applied["result"]["edits"], preview["result"]["edits"]);
+            let after = fs::read_to_string(f.0.join("main.wi")).unwrap();
+            assert!(
+                !after
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .any(|line| line.contains(old)),
+                "{after}"
+            );
+            f.run_source("check");
+            assert_eq!(f.run_source("run"), expected, "{label}");
+        }
+    }
+}
+
+#[test]
+fn member_namespace_rename_keeps_same_kind_collisions_atomic() {
+    for (label, source, selector) in [
+        (
+            "field behind same-name method",
+            "class A { pub old: i64; pub dest: i64; pub fn dest(self) -> i64 { self.old + self.dest } } fn main() { println(new A(1, 2).dest()); }",
+            "main::A::old",
+        ),
+        (
+            "method behind callable field",
+            "class A { pub dest: fn() -> i64; pub fn dest(self) -> i64 { (self.dest)() } pub fn old(self) -> i64 { 4 } } fn main() { let a = new A(|| 3); println(a.dest()); println(a.old()); }",
+            "main::A::old",
+        ),
+        (
+            "inherited field behind same-name method",
+            "open class A { pub dest: i64; pub init(self) { self.dest = 1; } } class B extends A { pub old: i64; pub init(self) { super.init(); self.old = 2; } pub fn dest(self) -> i64 { self.old + self.dest } } fn main() { println(new B().dest()); }",
+            "main::B::old",
+        ),
+        (
+            "inherited method behind callable field",
+            "open class A { pub fn dest(self) -> i64 { 3 } } class B extends A { pub dest: fn() -> i64; pub init(self) { super.init(); self.dest = || 2; } pub fn old(self) -> i64 { (self.dest)() } } fn main() { println(new B().old()); }",
+            "main::B::old",
+        ),
+    ] {
+        eprintln!("namespace collision perspective: {label}");
+        let f = Fixture::new(source);
+        f.run_source("check");
+        for dry in [true, false] {
+            let mut args = vec!["rename", selector, "dest"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let rejected = f.run(&args, 1);
+            assert!(
+                rejected["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("conflicts with"),
+                "{label}: {rejected}"
+            );
+            assert_eq!(rejected["location"]["path"], "main.wi", "{rejected}");
+            assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
+            assert!(!f.0.join(".willow-edits/active").exists());
+        }
+        f.run_source("check");
     }
 }
