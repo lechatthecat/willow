@@ -1,0 +1,20 @@
+// Locals remain discoverable when a saved selector uses an old callable name.
+// willow symbol renamed_owner_selectors::Activity::pick::a --source example/renamed_owner_selectors.wi
+// willow symbol renamed_owner_selectors::search::result --source example/renamed_owner_selectors.wi
+// willow symbol renamed_owner_selectors::Activity::chose::a --source example/renamed_owner_selectors.wi
+class Activity {
+    pub init(self) {}
+    pub fn choose(self, input: i64) -> i64 {
+        let a = input + 1;
+        return a;
+    }
+}
+fn evaluate(input: i64) -> i64 {
+    let result = input + 2;
+    return result;
+}
+fn main() {
+    let activity = new Activity();
+    println(activity.choose(6));
+    println(evaluate(7));
+}

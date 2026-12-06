@@ -1003,9 +1003,11 @@ impl DirectSession {
         };
         let mut candidates = Vec::new();
         let mut suggestions = Vec::new();
+        let mut owner_fallback = Vec::new();
         let mut scope_fallback = Vec::new();
         let mut sole_local = None;
         let mut scoped_locals = 0;
+        let mut owner_exists = false;
         let mut hints: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
         for hint in edit::RenameHint::read(&self.session.snapshot)
             .into_iter()
@@ -1052,9 +1054,6 @@ impl DirectSession {
             if located.is_none() && symbol.kind == SymbolKind::BuiltinMethod {
                 continue;
             }
-            if !self.matches_filter(symbol, filter) {
-                continue;
-            }
             let qualified = self.selector(symbol);
             // Preserve reusable overload selectors, but accept and suggest the
             // source constructor spelling rather than its internal ordinal.
@@ -1065,6 +1064,17 @@ impl DirectSession {
             } else {
                 &qualified
             };
+            // Scope existence is independent of the requested local kind. Even
+            // an empty function must not borrow another function's locals.
+            owner_exists |= selector_scope.is_some_and(|scope| {
+                source_selector == scope
+                    || QualifiedName::new(source_selector)
+                        .strip_tail(scope)
+                        .is_some()
+            });
+            if !self.matches_filter(symbol, filter) {
+                continue;
+            }
             let local_name = local_plain(&symbol.kind, &qualified);
             let matches_name = |name: &str| {
                 selector == name || QualifiedName::new(name).strip_tail(selector).is_some()
@@ -1159,8 +1169,30 @@ impl DirectSession {
                     suggestions.sort_unstable();
                     suggestions.dedup();
                     suggestions.truncate(5);
+                } else if local_name.is_some() && renamed_owner_local_matches(name, &segments) {
+                    let position = symbol.location.as_ref().map_or(usize::MAX, |loc| loc.start);
+                    owner_fallback.push((
+                        true,
+                        lambda,
+                        usize::MAX - 2,
+                        position,
+                        qualified.to_owned(),
+                        anchor,
+                    ));
+                    owner_fallback.sort_unstable();
+                    owner_fallback.dedup();
+                    owner_fallback.truncate(5);
                 }
             }
+        }
+        // An absent callable can have been renamed beyond the typo budget.
+        // Keep spelling/history matches first, and do not mix another callable's
+        // locals into suggestions for a scope that still has matching symbols.
+        if !owner_exists && scoped_locals == 0 && scope_fallback.is_empty() {
+            suggestions.extend(owner_fallback);
+            suggestions.sort_unstable();
+            suggestions.dedup();
+            suggestions.truncate(5);
         }
         // Preserve a useful unambiguous same-scope fallback, without choosing
         // arbitrary locals when several declarations could have been renamed.
@@ -2635,6 +2667,27 @@ fn wrong_module_suggestion(name: &str, module: &str, selector: &str) -> bool {
         .is_some_and(|prefix| !prefix.is_empty() && prefix != module)
 }
 
+/// A renamed callable keeps its locals' leaf names and surrounding scope.
+/// Require a stable qualifier, allow only the immediate owner's replacement,
+/// and retain the same omitted-prefix semantics as exact selector resolution.
+fn renamed_owner_local_matches(name: &str, segments: &[(&str, Vec<char>)]) -> bool {
+    if segments.len() < 3 {
+        return false;
+    }
+    let mut names = QualifiedName::new(name).rev_segments();
+    for (i, (wanted, _)) in segments.iter().rev().enumerate() {
+        #[cfg(test)]
+        typo_tests::OWNER_SEGMENTS.with(|count| count.set(count.get() + 1));
+        let Some(actual) = names.next() else {
+            return false;
+        };
+        if wanted.is_empty() || actual.is_empty() || (i != 1 && actual != *wanted) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Compare aligned path segments from the leaf, permitting the same omitted
 /// module prefix as exact resolution. Each segment is visited at most once.
 fn selector_suggestion_score(name: &str, segments: &[(&str, Vec<char>)]) -> Option<usize> {
@@ -2756,6 +2809,7 @@ mod typo_tests {
 
     thread_local! { pub(super) static SEGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     thread_local! { pub(super) static CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    thread_local! { pub(super) static OWNER_SEGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     fn score(name: &str, selector: &str) -> Option<usize> {
         selector_suggestion_score(
             name,
@@ -2765,6 +2819,61 @@ mod typo_tests {
                 .collect::<Vec<_>>(),
         )
     }
+    #[test]
+    fn renamed_owner_local_matching_preserves_leaf_and_ancestor_scope() {
+        for (name, selector, expected) in [
+            ("m::Activity::choose::a", "m::Activity::pick::a", true),
+            ("m::Activity::choose::a", "Activity::pick::a", true),
+            ("m::evaluate::a", "m::search::a", true),
+            ("pkg::m::evaluate::a", "pkg::m::search::a", true),
+            ("pkg::m::evaluate::a", "m::search::a", true),
+            ("日本::計算::値", "日本::探す::値", true),
+            ("m::Activity::choose::a", "other::Activity::pick::a", false),
+            ("m::Activity::choose::a", "m::Other::pick::a", false),
+            ("m::Activity::choose::b", "m::Activity::pick::a", false),
+            ("m::Activity::choose::a", "m::pick::a", false),
+            ("m::evaluate::a", "pkg::m::search::a", false),
+            ("m::evaluate::a", "search::a", false),
+            ("m::evaluate::a", "a", false),
+            ("m::evaluate::a", "m::::a", false),
+            ("m::evaluate::a", "::search::a", false),
+        ] {
+            let segments = selector
+                .split("::")
+                .map(|s| (s, vec![]))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                super::renamed_owner_local_matches(name, &segments),
+                expected,
+                "{name}/{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_owner_local_work_scales_with_candidates_and_depth() {
+        for depth in [1, 4, 16, 64] {
+            let prefix = vec!["scope"; depth].join("::");
+            let selector = format!("{prefix}::pick::a");
+            let name = format!("{prefix}::choose::a");
+            let segments = selector
+                .split("::")
+                .map(|s| (s, vec![]))
+                .collect::<Vec<_>>();
+            for candidates in [1, 8, 64, 256] {
+                OWNER_SEGMENTS.set(0);
+                for _ in 0..candidates {
+                    assert!(super::renamed_owner_local_matches(&name, &segments));
+                }
+                let visits = OWNER_SEGMENTS.get();
+                assert_eq!(visits, candidates * (depth + 2));
+                println!(
+                    "owner-fallback candidates={candidates} depth={depth} segment_visits={visits}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn wrong_module_suggestions_preserve_the_entire_declaration_path() {
         for (name, module, selector, expected) in [

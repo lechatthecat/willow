@@ -9216,3 +9216,126 @@ fn inherited_selectors_keep_imports_generics_filters_and_formats() {
     f.json(&["rename", "Child::value", "renamed"], 1);
     assert_eq!(fs::read_to_string(f.0.join("src/main.wi")).unwrap(), before);
 }
+
+#[test]
+fn renamed_owner_local_suggestions_cover_methods_functions_and_middle_typos() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src/main.wi"), "class Activity { pub fn pick(self, input: i64) -> i64 { let a = input; return a; } } fn search(input: i64) -> i64 { let result = input; return result; } fn main() {}\n").unwrap();
+    f.json(&["rename", "main::Activity::pick", "choose"], 0);
+    f.json(&["rename", "main::search", "evaluate"], 0);
+    // Candidate discovery must also work without a local rename journal.
+    fs::remove_dir_all(f.0.join(".willow-edits")).unwrap();
+    for (stale, expected) in [
+        ("main::Activity::pick::a", "main::Activity::choose::a"),
+        ("Activity::pick::a", "main::Activity::choose::a"),
+        (
+            "main::Activity::pick::input",
+            "main::Activity::choose::input",
+        ),
+        ("main::search::result", "main::evaluate::result"),
+        ("main::search::input", "main::evaluate::input"),
+        ("main::Activity::chose::a", "main::Activity::choose::a"),
+        ("main::Actvity::choose::a", "main::Activity::choose::a"),
+        ("main::evalaute::result", "main::evaluate::result"),
+    ] {
+        for command in ["symbol", "refs", "type"] {
+            let value = f.json(&[command, stale], 1);
+            assert_eq!(value["status"], "unknown", "{value}");
+            assert_eq!(
+                value["result"]["suggestions"][0], expected,
+                "{stale}: {value}"
+            );
+        }
+        f.json(&["symbol", expected], 0);
+    }
+    let human = f.run(&["symbol", "main::Activity::pick::a"]);
+    assert_eq!(human.status.code(), Some(1));
+    assert!(
+        String::from_utf8(human.stdout)
+            .unwrap()
+            .contains("main::Activity::choose::a")
+    );
+}
+
+#[test]
+fn renamed_owner_local_suggestions_are_ranked_bounded_and_filtered() {
+    let f = Fixture::new();
+    let methods: String = [
+        "choose", "evaluate", "inspect", "collect", "execute", "decide", "picks",
+    ]
+    .into_iter()
+    .map(|name| format!("pub fn {name}(self) -> i64 {{ let a = 1; return a; }}\n"))
+    .collect();
+    fs::write(f.0.join("src/main.wi"), format!("import order; class Activity {{ {methods} }} class Elsewhere {{ pub fn choose(self) {{ let a = 1; }} }} fn main() {{}}\n")).unwrap();
+    fs::write(
+        f.0.join("src/order.wi"),
+        "module order; pub class Activity { pub fn choose(self) { let a = 1; } }\n",
+    )
+    .unwrap();
+    let expected = serde_json::json!([
+        "main::Activity::picks::a",
+        "main::Activity::choose::a",
+        "main::Activity::evaluate::a",
+        "main::Activity::inspect::a",
+        "main::Activity::collect::a"
+    ]);
+    for _ in 0..2 {
+        let value = f.json(&["symbol", "main::Activity::pick::a"], 1);
+        assert_eq!(value["result"]["suggestions"], expected, "{value}");
+    }
+    for filter in [
+        ["--kind", "method"],
+        ["--module", "order"],
+        ["--package", "missing"],
+    ] {
+        let value = f.json(
+            &["symbol", "main::Activity::pick::a", filter[0], filter[1]],
+            1,
+        );
+        assert_eq!(
+            value["result"]["suggestions"],
+            serde_json::json!([]),
+            "{value}"
+        );
+    }
+    let value = f.json(
+        &["symbol", "main::Activity::pick::a", "--kind", "binding"],
+        1,
+    );
+    assert_eq!(value["result"]["suggestions"], expected, "{value}");
+}
+
+#[test]
+fn renamed_owner_local_suggestions_keep_shadowed_locals_resolvable() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src/main.wi"), "fn choose(input: i64) -> i64 {\n    let a = input;\n    if input > 0 { let a = input + 1; return a; }\n    return a;\n}\nfn main() {}\n").unwrap();
+    let value = f.json(&["symbol", "main::pick::a"], 1);
+    let suggestions = value["result"]["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 2, "{value}");
+    for suggestion in suggestions {
+        let label = suggestion.as_str().unwrap();
+        assert!(label.starts_with("src/main.wi:"), "{value}");
+        assert!(!label.contains('@'), "{value}");
+        f.json(&["symbol", label], 0);
+    }
+}
+
+#[test]
+fn renamed_owner_local_suggestions_do_not_borrow_from_existing_empty_scopes() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/main.wi"),
+        "fn pick() {} fn choose() { let a = 1; } fn main() {}\n",
+    )
+    .unwrap();
+    for filter in [vec![], vec!["--kind", "binding"]] {
+        let mut args = vec!["symbol", "main::pick::a"];
+        args.extend(filter);
+        let value = f.json(&args, 1);
+        assert_eq!(
+            value["result"]["suggestions"],
+            serde_json::json!([]),
+            "{value}"
+        );
+    }
+}
