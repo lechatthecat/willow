@@ -32,9 +32,10 @@ impl Fixture {
         assert_eq!(
             output.status.code(),
             Some(code),
-            "{}\n{}",
+            "{args:?}\n{}\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stderr),
+            fs::read_to_string(self.0.join("main.wi")).unwrap()
         );
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -1510,20 +1511,395 @@ fn qualified_new_constructor_references_preserve_module_and_alias_tokens() {
                 .any(|r| r["location"]["start"] == expected_start),
             "{source}: {result}"
         );
-        // Class rename is deliberately unsupported by the existing CLI. It
-        // must reject without modifying either spelling or the module token.
-        let result = f.run(&["rename", "model::User", "Person"], 1);
-        assert!(
-            result["message"]
-                .as_str()
-                .unwrap()
-                .contains("unsupported rename target")
+        let result = f.run(&["rename", "model::User", "Person"], 0);
+        assert_eq!(result["result"]["validation"], "passed");
+        assert_eq!(
+            fs::read_to_string(f.0.join("main.wi")).unwrap(),
+            source.replace("User", "Person")
         );
-        assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
         assert!(
             fs::read_to_string(f.0.join("model.wi"))
                 .unwrap()
-                .contains("class User")
+                .contains("class Person")
+        );
+    }
+}
+
+#[test]
+fn nominal_type_rename_source_forms() {
+    for (source, kind) in [
+        (
+            "class Old {} fn main() { let item: Old = new Old(); }",
+            "class",
+        ),
+        (
+            "class Old {} fn identity(value: Old) -> Old { return value; } fn main() { identity(new Old()); }",
+            "class",
+        ),
+        (
+            "class Old {} class Holder { pub item: Old; } fn main() { new Holder(new Old()); }",
+            "class",
+        ),
+        (
+            "class Old<T> { pub item: T; } fn main() { let item: Old<i64> = new Old<i64>(1); }",
+            "class",
+        ),
+        (
+            "class Old {} class Holder<T> { pub item: T; } fn main() { new Holder<Old>(new Old()); }",
+            "class",
+        ),
+        (
+            "class Old { pub static fn value() -> i64 { return 1; } } fn main() { println(Old::value()); }",
+            "class",
+        ),
+        (
+            "class Old {} fn identity<T>(item: T) -> T { return item; } fn main() { identity<Old>(new Old()); }",
+            "class",
+        ),
+        (
+            "class Old {} fn main() { let f = |item: Old| item; f(new Old()); }",
+            "class",
+        ),
+        (
+            "class Old<T> {} fn unused<T>(item: Old<T>) -> Old<T> { return item; } fn main() {}",
+            "class",
+        ),
+        (
+            "enum Old { One, Two(i64) } fn main() { let item: Old = Old::Two(1); println(match item { Old::One => 0, Old::Two(n) => n }); }",
+            "enum",
+        ),
+        (
+            "enum Old<T> { One(T), None } fn main() { let item: Old<i64> = Old::One(1); println(match item { Old::One(n) => n, Old::None => 0 }); }",
+            "enum",
+        ),
+        (
+            "interface Old { fn value(self) -> i64; } class A implements Old { pub fn value(self) -> i64 { return 1; } } fn read(item: Old) -> i64 { return item.value(); } fn main() { println(read(new A())); }",
+            "interface",
+        ),
+        (
+            "interface Old<T> { fn value(self) -> T; } class A implements Old<i64> { pub fn value(self) -> i64 { return 1; } } fn main() {}",
+            "interface",
+        ),
+        (
+            "class Old {} class Other {} fn main() { let Old = 1; println(Old); new Old(); }",
+            "class",
+        ),
+    ] {
+        let f = Fixture::new(source);
+        let refs = f.run(&["refs", "main::Old", "--kind", kind, "--all"], 0);
+        let location = &refs["result"]["selected"]["location"];
+        let position = format!("main.wi:{}:{}", location["line"], location["column"]);
+        let preview = f.run(&["rename", &position, "Renamed", "--dry-run", "--diff"], 0);
+        assert_eq!(
+            preview["result"]["declarations_updated"], 1,
+            "{source}: {preview}"
+        );
+        assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
+        let result = f.run(&["rename", "main::Old", "Renamed", "--kind", kind], 0);
+        assert_eq!(
+            result["result"]["validation"], "passed",
+            "{source}: {result}"
+        );
+        let expected = if source.contains("let Old") {
+            source
+                .replace("class Old", "class Renamed")
+                .replace("new Old", "new Renamed")
+        } else {
+            source.replace("Old", "Renamed")
+        };
+        assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), expected);
+        f.run(&["refs", "main::Renamed", "--kind", kind], 0);
+    }
+}
+
+#[test]
+fn nominal_type_rename_imports_and_aliases() {
+    for (declaration, usage) in [
+        ("pub class Old {}", "let item: TYPE = new TYPE();"),
+        (
+            "pub class Old<T> { pub item: T; }",
+            "let item: TYPE<i64> = new TYPE<i64>(1);",
+        ),
+        (
+            "pub enum Old<T> { One(T), None }",
+            "let item: TYPE<i64> = TYPE::One(1); println(match item { TYPE::One(n) => n, TYPE::None => 0 });",
+        ),
+        (
+            "pub enum Old { One, Two }",
+            "let item: TYPE = TYPE::One; println(match item { TYPE::One => 1, TYPE::Two => 2 });",
+        ),
+        ("pub interface Old { fn read(self) -> i64; }", ""),
+    ] {
+        for (import, spelling) in [
+            ("import model;", "model::Old"),
+            ("import model as m;", "m::Old"),
+            ("import model::Old;", "Old"),
+            ("import model::{Old};", "Old"),
+            ("import model::Old as Alias;", "Alias"),
+            ("import model::Old as Old;", "Old"),
+        ] {
+            let source = if declaration.contains("interface") {
+                format!(
+                    "{import} class A implements {spelling} {{ pub fn read(self) -> i64 {{ return 1; }} }} fn accept(item: {spelling}) -> i64 {{ return item.read(); }} fn main() {{ println(accept(new A())); }}"
+                )
+            } else {
+                format!(
+                    "{import} fn main() {{ {} }}",
+                    usage.replace("TYPE", spelling)
+                )
+            };
+            let f = Fixture::new(&source);
+            f.write("model.wi", declaration);
+            let result = f.run(&["rename", "model::Old", "Renamed"], 0);
+            assert_eq!(result["result"]["validation"], "passed");
+            let expected = if import.contains(" as ") && !import.contains(" as m;") {
+                source.replacen("model::Old", "model::Renamed", 1)
+            } else {
+                source.replace("Old", "Renamed")
+            };
+            assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), expected);
+            assert_eq!(
+                fs::read_to_string(f.0.join("model.wi")).unwrap(),
+                declaration.replace("Old", "Renamed")
+            );
+        }
+    }
+}
+
+#[test]
+fn nominal_type_rename_rejects_collisions_and_keywords_atomically() {
+    for declaration in ["class Old {}", "enum Old { One }", "interface Old {}"] {
+        for destination in [
+            "Taken",
+            "Other",
+            "Contract",
+            "Alias",
+            "T",
+            "String",
+            "Array",
+            "void",
+            "i64",
+            "if",
+            "Old",
+            "invalid-name",
+        ] {
+            let source = format!(
+                "import model::Remote as Alias; {declaration} class Taken {{}} enum Other {{ One }} interface Contract {{}} fn identity<T>(x: T) -> T {{ return x; }} fn main() {{}}"
+            );
+            let f = Fixture::new(&source);
+            f.write("model.wi", "pub class Remote {}");
+            f.run(&["rename", "main::Old", destination, "--dry-run"], 1);
+            f.run(&["rename", "main::Old", destination], 1);
+            assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
+            assert_eq!(
+                fs::read_to_string(f.0.join("model.wi")).unwrap(),
+                "pub class Remote {}"
+            );
+            assert!(!f.0.join(".willow-edits/active").exists());
+        }
+    }
+}
+
+#[test]
+fn nominal_type_rename_work_scales_with_references() {
+    for n in [8, 32, 128] {
+        let source = format!("class Old {{}} fn main() {{ {} }}", "new Old(); ".repeat(n));
+        let f = Fixture::new(&source);
+        let preview = f.run(
+            &["rename", "main::Old", "Renamed", "--dry-run", "--diff"],
+            0,
+        );
+        assert_eq!(preview["result"]["edits"], n + 1);
+        assert_eq!(preview["result"]["work"]["references_visited"], n);
+        println!("nominal references={n} edits={} visits={n}", n + 1);
+    }
+}
+
+#[test]
+fn nominal_type_rename_preserves_executable_output() {
+    let f = Fixture::new("");
+    fs::create_dir(f.0.join("src")).unwrap();
+    f.write(
+        "src/main.wi",
+        include_str!("../example/rename_nominal_types.wi"),
+    );
+    f.write("project.toml", "[willow]\nmanifest-version=1\n[project]\nname='nominal_rename'\nversion='0.1.0'\nentry='src/main.wi'\n");
+    let run = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+            .current_dir(&f.0)
+            .args(["run", "."])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let before = run();
+    assert_eq!(String::from_utf8_lossy(&before).trim(), "10");
+    for (old, new) in [
+        ("Parcel", "Package"),
+        ("Delivery", "Shipment"),
+        ("Readable", "Reader"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+            .current_dir(&f.0)
+            .args([
+                "rename",
+                &format!("main::{old}"),
+                new,
+                "--project-dir",
+                ".",
+                "--format=json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["result"]["validation"], "passed");
+    }
+    assert_eq!(run(), before);
+}
+
+#[test]
+fn nominal_type_rename_repeated_module_names_and_scope_isolation() {
+    for import in [
+        "import Old::Old;",
+        "import Old::{Old};",
+        "import Old::Old as Alias;",
+        "import Old::Old as Old;",
+    ] {
+        let spelling = if import.contains("Alias") {
+            "Alias"
+        } else {
+            "Old"
+        };
+        let source =
+            format!("{import} import other; fn main() {{ new {spelling}(); new other::Old(); }}");
+        let f = Fixture::new(&source);
+        f.write("Old.wi", "pub class Old {}");
+        f.write("other.wi", "pub class Old {}");
+        f.run(&["rename", "Old::Old", "Renamed"], 0);
+        let expected = match import {
+            "import Old::Old;" => source
+                .replace("Old::Old", "Old::Renamed")
+                .replace("new Old()", "new Renamed()"),
+            "import Old::{Old};" => source
+                .replace("Old::{Old}", "Old::{Renamed}")
+                .replace("new Old()", "new Renamed()"),
+            _ => source.replace("Old::Old", "Old::Renamed"),
+        };
+        assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), expected);
+        assert_eq!(
+            fs::read_to_string(f.0.join("other.wi")).unwrap(),
+            "pub class Old {}"
+        );
+    }
+}
+
+#[test]
+fn nominal_type_rename_inheritance_static_fields_and_trivia() {
+    for source in [
+        "open class Old {} class Child extends Old {} fn main() { new Child(); }",
+        "interface Old { fn value(self) -> i64; } interface Child extends Old {} fn main() {}",
+        "class Old { pub static value: i64 = 7; } fn main() { println(Old::value); }",
+        "/* 日本語 Old */\r\nclass Old {}\r\nfn main() { new Old(); println(\"Old\"); }\r\n",
+    ] {
+        let f = Fixture::new(source);
+        f.run(&["rename", "main::Old", "Renamed"], 0);
+        let expected = source
+            .replace("Old", "Renamed")
+            .replace("日本語 Renamed", "日本語 Old")
+            .replace("\"Renamed\"", "\"Old\"");
+        assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), expected);
+    }
+}
+
+#[test]
+fn nominal_type_rename_alias_work_scales_without_editing_uses() {
+    for n in [8, 32, 128] {
+        let source = format!(
+            "import model::Old as Old; fn main() {{ {} }}",
+            "new Old<i64>(1); ".repeat(n)
+        );
+        let f = Fixture::new(&source);
+        f.write("model.wi", "pub class Old<T> { pub value: T; }");
+        let preview = f.run(
+            &["rename", "model::Old", "Renamed", "--dry-run", "--diff"],
+            0,
+        );
+        assert_eq!(preview["result"]["edits"], 2, "{preview}");
+        assert_eq!(
+            preview["result"]["work"]["references_visited"],
+            n + 1,
+            "{preview}"
+        );
+        println!(
+            "nominal alias references={} edits=2 visits={}",
+            n + 1,
+            n + 1
+        );
+    }
+}
+
+#[test]
+fn nominal_type_rename_qualified_repeated_tokens() {
+    for (declaration, source, expected) in [
+        (
+            "pub class Old<T> { pub value: T; pub static fn Old() -> i64 { return 1; } }",
+            "import Old; fn main() { let item: Old::Old<i64> = new Old::Old<i64>(Old::Old<i64>::Old()); println(item.value); }",
+            "import Old; fn main() { let item: Old::Renamed<i64> = new Old::Renamed<i64>(Old::Renamed<i64>::Old()); println(item.value); }",
+        ),
+        (
+            "pub class Old { pub value: i64; pub static fn Old() -> i64 { return 1; } }",
+            "import Old; fn main() { let item: Old::Old = new Old::Old(Old::Old::Old()); println(item.value); }",
+            "import Old; fn main() { let item: Old::Renamed = new Old::Renamed(Old::Renamed::Old()); println(item.value); }",
+        ),
+        (
+            "pub enum Old { Old(i64), Empty }",
+            "import Old; fn main() { let item: Old::Old = Old::Old::Old(1); println(match item { Old::Old::Old(n) => n, Old::Old::Empty => 0 }); }",
+            "import Old; fn main() { let item: Old::Renamed = Old::Renamed::Old(1); println(match item { Old::Renamed::Old(n) => n, Old::Renamed::Empty => 0 }); }",
+        ),
+        (
+            "pub interface Old { fn read(self) -> i64; }",
+            "import Old; class A implements Old::Old { pub fn read(self) -> i64 { return 1; } } fn read(item: Old::Old) -> i64 { return item.read(); } fn main() { println(read(new A())); }",
+            "import Old; class A implements Old::Renamed { pub fn read(self) -> i64 { return 1; } } fn read(item: Old::Renamed) -> i64 { return item.read(); } fn main() { println(read(new A())); }",
+        ),
+    ] {
+        let f = Fixture::new(source);
+        f.write("Old.wi", declaration);
+        let kind = declaration.split_whitespace().nth(1).unwrap();
+        f.run(&["rename", "Old::Old", "Renamed", "--kind", kind], 0);
+        assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), expected);
+        assert_eq!(
+            fs::read_to_string(f.0.join("Old.wi")).unwrap(),
+            declaration.replacen(" Old", " Renamed", 1)
+        );
+    }
+}
+
+#[test]
+fn nominal_type_rename_class_patterns_preserve_aliases() {
+    for (import, name) in [
+        ("import model::Old;", "Old"),
+        ("import model::Old as Alias;", "Alias"),
+    ] {
+        let source = format!(
+            "{import} import model::Reader; fn read(value: Reader) -> i64 {{ return match value {{ {name}(item) => item.read(), _ => 0 }}; }} fn main() {{ println(read(new {name}())); }}"
+        );
+        let f = Fixture::new(&source);
+        f.write("model.wi", "pub interface Reader { fn read(self) -> i64; } pub class Old implements Reader { pub fn read(self) -> i64 { return 7; } }");
+        f.run(&["rename", "model::Old", "Renamed"], 0);
+        assert_eq!(
+            fs::read_to_string(f.0.join("main.wi")).unwrap(),
+            source.replace("Old", "Renamed")
         );
     }
 }

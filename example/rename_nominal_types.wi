@@ -1,0 +1,15 @@
+// Runnable coverage for class, enum and interface renames.
+interface Readable { fn read(self) -> i64; }
+class Parcel<T> implements Readable {
+    pub value: T;
+    pub fn read(self) -> i64 { return 7; }
+    pub static fn count() -> i64 { return 3; }
+}
+enum Delivery { Sent(Parcel<i64>), Empty }
+fn inspect(value: Readable) -> i64 { return value.read(); }
+fn main() {
+    let parcel: Parcel<i64> = new Parcel<i64>(5);
+    let delivery: Delivery = Delivery::Sent(parcel);
+    let amount = match delivery { Delivery::Sent(item) => inspect(item), Delivery::Empty => 0 };
+    println(amount + Parcel<i64>::count());
+}

@@ -588,10 +588,13 @@ impl DirectSession {
                     | SymbolKind::Binding
                     | SymbolKind::Parameter
                     | SymbolKind::TypeParameter
+                    | SymbolKind::Class
+                    | SymbolKind::Enum
+                    | SymbolKind::Interface
             )
         {
             let message = format!(
-                "unsupported rename target `{selector}` ({}): rename supports source functions, methods, fields, enum variants, local bindings and type parameters; this symbol kind is not supported. No files changed",
+                "unsupported rename target `{selector}` ({}): rename supports source functions, methods, fields, enum variants, local bindings, type parameters, classes, enums and interfaces; this symbol kind is not supported. No files changed",
                 symbol.kind
             );
             if let Some(location) = &selected.location

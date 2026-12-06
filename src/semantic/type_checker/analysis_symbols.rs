@@ -33,6 +33,12 @@ impl TypeChecker {
                     &Type::Named(self.canonical_type_name(local)),
                     import.span,
                 );
+                // Import targets own the final path token, before any alias.
+                self.analysis_symbols
+                    .references
+                    .last_mut()
+                    .expect("type reference was just recorded")
+                    .role = "import-target".into();
             } else if let Some(info) = self.symbols.lookup_func(local) {
                 let name = QualifiedName::new(&import.path).last_segment();
                 self.analysis_symbols.reference(

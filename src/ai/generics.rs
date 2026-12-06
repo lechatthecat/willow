@@ -514,6 +514,56 @@ pub(super) fn restore(
                 SymbolKind::from(d.kind.as_str()) != SymbolKind::Import
                     || !import_spans.contains(&d.span)
             });
+            // Expansion may replace an item alias with an internal module alias.
+            // Restore import provenance for type uses from their source spelling,
+            // so edits keep explicit aliases (including `Old as Old`) intact.
+            let imported: HashMap<_, _> = source
+                .imports
+                .iter()
+                .map(|i| {
+                    let name = i
+                        .alias
+                        .as_deref()
+                        .unwrap_or_else(|| QualifiedName::new(&i.path).last_segment());
+                    (name, i.span)
+                })
+                .collect();
+            let mut known_imports: std::collections::HashSet<_> = capture
+                .symbols
+                .references
+                .iter()
+                .filter(|r| r.role == "import")
+                .map(|r| (r.span, r.target.span))
+                .collect();
+            let import_uses: Vec<_> = capture
+                .symbols
+                .references
+                .iter()
+                .filter_map(|r| {
+                    if r.role != "type"
+                        || !matches!(
+                            SymbolKind::from(r.target.kind.as_str()),
+                            SymbolKind::Class | SymbolKind::Enum | SymbolKind::Interface
+                        )
+                    {
+                        return None;
+                    }
+                    let name = QualifiedName::new(&r.written).first_segment();
+                    let span = *imported.get(name)?;
+                    known_imports
+                        .insert((r.span, span))
+                        .then(|| (r.span, name.to_owned(), span))
+                })
+                .collect();
+            for (span, name, declaration) in import_uses {
+                capture.symbols.reference(
+                    span,
+                    &name,
+                    Declaration::new(&name, "import", declaration, None),
+                    "import",
+                    false,
+                );
+            }
             for import in &source.imports {
                 let name = import
                     .alias

@@ -351,6 +351,7 @@ pub(super) struct Index<'a> {
     renamed: HashSet<&'a str>,
     unknown: HashMap<String, (String, Span)>,
     source_tokens: HashMap<Point<'a>, (&'a str, &'a Span)>,
+    alias_points: HashSet<Point<'a>>,
     type_names: HashSet<(&'a str, &'a str)>,
     local_ranges: HashMap<&'a str, Location>,
     named_tokens: HashMap<&'a str, Vec<(&'a str, &'a Span)>>,
@@ -368,6 +369,7 @@ impl<'a> Index<'a> {
         identifiers: &BTreeMap<&'a str, Vec<(&str, &'a Span)>>,
         qualifiers: &HashSet<(&str, usize, usize)>,
         member_tokens: &HashSet<(&str, usize, usize)>,
+        alias_points: &HashSet<(&Path, usize, usize)>,
     ) -> Self {
         let mut result = Self {
             symbols: HashMap::new(),
@@ -380,6 +382,7 @@ impl<'a> Index<'a> {
             unknown: HashMap::new(),
             source_tokens: HashMap::new(),
             local_ranges: HashMap::new(),
+            alias_points: HashSet::new(),
             type_names: HashSet::new(),
             named_tokens: HashMap::new(),
             #[cfg(test)]
@@ -518,6 +521,11 @@ impl<'a> Index<'a> {
                 ))
             })
             .collect();
+        for &(path, start, end) in alias_points {
+            if let Some(absolute) = path.to_str().and_then(|path| paths.get(path)) {
+                result.alias_points.insert((*absolute, start, end));
+            }
+        }
         for (&name, positions) in identifiers {
             for &(path, span) in positions {
                 #[cfg(test)]
@@ -561,6 +569,14 @@ impl<'a> Index<'a> {
         );
         result
     }
+    pub fn is_nominal(&self, id: &str) -> bool {
+        self.symbols.get(id).is_some_and(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Class | SymbolKind::Enum | SymbolKind::Interface
+            )
+        })
+    }
     pub fn supports(&self, id: &str) -> bool {
         self.symbols.get(id).is_some_and(|s| {
             matches!(
@@ -572,6 +588,9 @@ impl<'a> Index<'a> {
                     | SymbolKind::Binding
                     | SymbolKind::Parameter
                     | SymbolKind::TypeParameter
+                    | SymbolKind::Class
+                    | SymbolKind::Enum
+                    | SymbolKind::Interface
             )
         })
     }
@@ -588,6 +607,7 @@ impl<'a> Index<'a> {
         work: &mut EditWork,
     ) -> Result<()> {
         let selected = self.symbols[id];
+        let nominal = self.is_nominal(id);
         let old = QualifiedName::new(&selected.name).last_segment();
         validate_name(name)?;
         ensure!(name != old, "rename has no effect");
@@ -764,7 +784,10 @@ impl<'a> Index<'a> {
             for reference in self.references.get(id).into_iter().flatten() {
                 work.references_visited += 1;
                 let l = &reference.location;
-                allowed.insert((l.path.as_str(), l.start, l.end));
+                let point = (l.path.as_str(), l.start, l.end);
+                if !nominal || !self.alias_points.contains(&point) {
+                    allowed.insert(point);
+                }
             }
         }
         // Every declaration/reference must map to an editable token with this spelling.
@@ -784,7 +807,16 @@ impl<'a> Index<'a> {
             if self
                 .occurrences
                 .get(&(absolute, start, end))
-                .is_some_and(|ids| ids.iter().any(|id| !family.contains(id)))
+                .is_some_and(|ids| {
+                    ids.iter().any(|id| {
+                        !(family.contains(id)
+                            || nominal
+                                && self
+                                    .symbols
+                                    .get(id)
+                                    .is_some_and(|s| s.kind == SymbolKind::Import))
+                    })
+                })
             {
                 return Err(reject(
                     "rename occurrence has conflicting semantic targets",
@@ -956,6 +988,7 @@ mod tests {
                     &identifiers,
                     &HashSet::new(),
                     &HashSet::new(),
+                    &HashSet::new(),
                 );
                 let mut patches = BTreeMap::new();
                 let mut work = EditWork::default();
@@ -1064,6 +1097,7 @@ mod tests {
                     &snapshot,
                     &root,
                     &identifiers,
+                    &HashSet::new(),
                     &HashSet::new(),
                     &HashSet::new(),
                 );
@@ -1181,6 +1215,7 @@ mod tests {
                 &snapshot,
                 &root,
                 &identifiers,
+                &HashSet::new(),
                 &HashSet::new(),
                 &HashSet::new(),
             );

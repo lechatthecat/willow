@@ -782,10 +782,21 @@ pub(super) fn select(
     names: &HashMap<UnitId, Names>,
     paths: &HashMap<UnitId, String>,
 ) -> Option<Location> {
+    select_nth(span, name, last, 0, names, paths)
+}
+
+fn select_nth(
+    span: Span,
+    name: &str,
+    last: bool,
+    skip: usize,
+    names: &HashMap<UnitId, Names>,
+    paths: &HashMap<UnitId, String>,
+) -> Option<Location> {
     let unit = crate::module::ModuleId(span.file_id.0);
     let name = QualifiedName::new(name).last_segment();
     let occurrences = names.get(&unit)?.get(name)?;
-    let start = occurrences.partition_point(|&(start, _)| start < span.start);
+    let start = occurrences.partition_point(|&(start, _)| start < span.start) + skip;
     let end = occurrences.partition_point(|&(_, end)| end <= span.end);
     if start >= end {
         return None;
@@ -1065,7 +1076,39 @@ pub(super) fn finish(
             } else {
                 &r.role
             };
-            if let Some(location) = select(r.span, &r.written, r.last, names, paths) {
+            let mut span = r.span;
+            if r.role == "import-target"
+                && let Some(aliases) = names
+                    .get(&crate::module::ModuleId(span.file_id.0))
+                    .and_then(|n| n.get("as"))
+            {
+                let i = aliases.partition_point(|&(start, _)| start < span.start);
+                if let Some(&(start, _)) = aliases.get(i).filter(|&&(start, _)| start < span.end) {
+                    span.end = start;
+                }
+            }
+            // Type evidence can cover an entire expression. Select the head's
+            // final segment, skipping equally spelled module qualifiers, without
+            // jumping into a method name, generic argument or nested constructor.
+            let skip = if r.role == "type" {
+                let written = QualifiedName::new(&r.written);
+                let name = written.last_segment();
+                written
+                    .segments()
+                    .filter(|s| *s == name)
+                    .count()
+                    .saturating_sub(1)
+            } else {
+                0
+            };
+            if let Some(location) = select_nth(
+                span,
+                &r.written,
+                r.last || r.role == "import-target",
+                skip,
+                names,
+                paths,
+            ) {
                 let key = (
                     location.path.clone(),
                     location.start,

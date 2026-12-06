@@ -1498,6 +1498,7 @@ fn structured_changes(
             &index.identifiers,
             &index.qualifiers,
             &index.member_tokens,
+            &index.alias_points,
         )
     });
     for operation in operations {
@@ -1507,10 +1508,23 @@ fn structured_changes(
             | Operation::ParallelImport { function, .. } => function,
         };
         if let Operation::Rename { name, .. } = &operation
-            && let Some(index) = &mut semantic_renames
-            && index.supports(id)
+            && let Some(semantic_index) = &mut semantic_renames
+            && semantic_index.supports(id)
         {
-            index.plan(id, name, root, &mut state.patches, &mut state.work)?;
+            if semantic_index.is_nominal(id) {
+                super::rename::validate_name(name)?;
+                // Use the same conservative workspace capture check as functions.
+                // This also catches type parameters and import aliases.
+                // Check before planning so dry runs reject collisions too.
+                // Builtin type names need no source token to be reserved.
+                ensure!(
+                    crate::semantic::builtin_types::BuiltinTypeId::from_name(name).is_none()
+                        && !matches!(name.as_str(), "String" | "void"),
+                    "rename destination conflicts with a builtin type"
+                );
+                index.check_destination(name)?;
+            }
+            semantic_index.plan(id, name, root, &mut state.patches, &mut state.work)?;
             continue;
         }
         let function = index
@@ -1721,6 +1735,9 @@ impl<'a> StructuredIndex<'a> {
                         | SymbolKind::Binding
                         | SymbolKind::Parameter
                         | SymbolKind::TypeParameter
+                        | SymbolKind::Class
+                        | SymbolKind::Enum
+                        | SymbolKind::Interface
                 )
         });
         let local_ids: std::collections::HashSet<_> = snapshot
@@ -1734,7 +1751,12 @@ impl<'a> StructuredIndex<'a> {
             requested_renames.contains(symbol.id.as_str())
                 && matches!(
                     symbol.kind,
-                    SymbolKind::Binding | SymbolKind::Parameter | SymbolKind::TypeParameter
+                    SymbolKind::Binding
+                        | SymbolKind::Parameter
+                        | SymbolKind::TypeParameter
+                        | SymbolKind::Class
+                        | SymbolKind::Enum
+                        | SymbolKind::Interface
                 )
         }) {
             let mut destinations = std::collections::HashSet::new();
@@ -1742,7 +1764,7 @@ impl<'a> StructuredIndex<'a> {
                 if let Operation::Rename { name, .. } = operation {
                     ensure!(
                         destinations.insert(name),
-                        "batch rename with lexical bindings requires distinct destination names to prevent capture"
+                        "batch rename with lexical bindings or types requires distinct destination names to prevent capture"
                     );
                 }
             }
