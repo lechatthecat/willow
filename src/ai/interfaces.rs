@@ -10,13 +10,21 @@ use super::*;
 use crate::semantic::symbols::SymbolTable;
 use std::collections::HashSet;
 
+/// One checked call of a generic interface method.
+struct InterfaceCallSite {
+    caller: FunctionId,
+    method: FunctionId,
+    key: Option<String>,
+    span: Span,
+}
+
 /// `sites`: (caller, interface method, receiver key, source span); `targets`: (interface
 /// method, implementation, every instantiation key its class implements, or
 /// `None` when any of them is unknown); `monos`: (method of a `$mono$`
 /// instance, the same method of its template).
 #[derive(Default)]
 pub(super) struct Captured {
-    sites: Vec<(FunctionId, FunctionId, Option<String>, Span)>,
+    sites: Vec<InterfaceCallSite>,
     targets: Vec<(FunctionId, FunctionId, Option<Vec<String>>)>,
     monos: Vec<(FunctionId, FunctionId)>,
 }
@@ -45,7 +53,12 @@ impl Captured {
                 }))
             })
             .and_then(|receiver| symbols.interface_instance_key(receiver));
-        self.sites.push((caller, target, key, span));
+        self.sites.push(InterfaceCallSite {
+            caller,
+            method: target,
+            key,
+            span,
+        });
     }
 
     /// The implementations of the unit's generic interface methods, keyed by
@@ -233,7 +246,13 @@ pub(super) fn route<'a>(
                 }
             }
         }
-        for (caller, method, key, span) in &capture.sites {
+        for InterfaceCallSite {
+            caller,
+            method,
+            key,
+            span,
+        } in &capture.sites
+        {
             source_sites
                 .entry((resolve(unit, *caller), resolve(unit, *method)))
                 .or_default()
@@ -514,9 +533,12 @@ mod tests {
         let mut interfaces = Captured::default();
         interfaces.targets.push((method, a, Some(vec!["a".into()])));
         interfaces.targets.push((method, b, Some(vec!["b".into()])));
-        interfaces
-            .sites
-            .push((caller, method, Some("a".into()), Span::dummy()));
+        interfaces.sites.push(InterfaceCallSite {
+            caller,
+            method,
+            key: Some("a".into()),
+            span: Span::dummy(),
+        });
         let nodes = HashMap::from([
             ((unit, method), node("I::m", bits)),
             ((unit, a), node("A::m", 0)),

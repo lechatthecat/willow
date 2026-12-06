@@ -178,6 +178,13 @@ pub(crate) fn async_trace_of(task: crate::task::RuntimeTaskId) -> Option<TraceSi
     }
 }
 
+struct ActiveFrame {
+    function: std::borrow::Cow<'static, str>,
+    file: std::borrow::Cow<'static, str>,
+    line: usize,
+    col: usize,
+}
+
 impl RuntimeStackTrace {
     fn push(&mut self, site: TraceSite) {
         self.frames.push(CallFrame { site, active: true });
@@ -187,28 +194,17 @@ impl RuntimeStackTrace {
         self.frames.pop()
     }
 
-    /// Active frames, most recent call first, as `(function, file, line, col)`.
-    fn active_frames(
-        &self,
-    ) -> impl Iterator<
-        Item = (
-            std::borrow::Cow<'static, str>,
-            std::borrow::Cow<'static, str>,
-            usize,
-            usize,
-        ),
-    > + '_ {
+    /// Active frames, most recent call first.
+    fn active_frames(&self) -> impl Iterator<Item = ActiveFrame> + '_ {
         self.frames
             .iter()
             .rev()
             .filter(|frame| frame.active)
-            .map(|frame| {
-                (
-                    frame.site.function_name(),
-                    frame.site.file_name(),
-                    frame.site.line,
-                    frame.site.col,
-                )
+            .map(|frame| ActiveFrame {
+                function: frame.site.function_name(),
+                file: frame.site.file_name(),
+                line: frame.site.line,
+                col: frame.site.col,
             })
     }
 }
@@ -406,7 +402,16 @@ pub(crate) fn panic_call_stack_text(file: &str, line: usize, col: usize) -> Stri
             "\n  0: {} at {leaf_file}:{leaf_line}:{leaf_col}",
             current.function_name()
         );
-        for (i, (function, file, line, col)) in trace.active_frames().enumerate() {
+        for (
+            i,
+            ActiveFrame {
+                function,
+                file,
+                line,
+                col,
+            },
+        ) in trace.active_frames().enumerate()
+        {
             let _ = write!(out, "\n  {}: {function} at {file}:{line}:{col}", i + 1);
         }
         out
@@ -433,7 +438,16 @@ pub fn current_call_stack_text() -> String {
         }
         use std::fmt::Write;
         let mut out = String::from("call stack (most recent call first):");
-        for (i, (function, file, line, col)) in frames.enumerate() {
+        for (
+            i,
+            ActiveFrame {
+                function,
+                file,
+                line,
+                col,
+            },
+        ) in frames.enumerate()
+        {
             let _ = write!(out, "\n  {i}: {function} at {file}:{line}:{col}");
         }
         out
@@ -630,7 +644,12 @@ mod tests {
         trace.push(site);
         let frame = trace.active_frames().next().expect("frame");
         assert_eq!(
-            (frame.0.as_ref(), frame.1.as_ref(), frame.2, frame.3),
+            (
+                frame.function.as_ref(),
+                frame.file.as_ref(),
+                frame.line,
+                frame.col
+            ),
             ("main", "main.wi", 3, 5)
         );
         assert_eq!(trace.pop().unwrap().site.line, 3);

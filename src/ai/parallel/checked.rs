@@ -74,7 +74,7 @@ pub(super) fn lambda_bodies<'a>(
 ) -> Vec<(BodyId, BodyId, Expr<&'a LambdaExpr>)> {
     let mut pending: Vec<_> = crate::ai::capture_body_roots(program, Some(index))
         .into_iter()
-        .map(|(_, _, id, event)| (id, event))
+        .map(|root| (root.body_id, root.body))
         .collect();
     let mut found = Vec::new();
     while let Some((parent, event)) = pending.pop() {

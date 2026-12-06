@@ -37,13 +37,34 @@ struct CallArguments<'a> {
 }
 
 enum Work<'a> {
-    Eval(&'a HirExpr, bool, bool), // expression, place, root
+    Eval {
+        expr: &'a HirExpr,
+        place: bool,
+        root: bool,
+    },
     Finish(&'a HirExpr, usize, bool),
     FinishSpawn(&'a HirExpr, &'a HirExpr, usize),
     FinishAdt(&'a HirExpr, usize),
-    ArrayStore(LirLocalId, usize, &'a Type, Span),
-    FieldStore(LirLocalId, &'a Type, &'a str, Span),
-    EnumStore(LirLocalId, TypeId, &'a str, usize, &'a Type, Span),
+    ArrayStore {
+        array: LirLocalId,
+        index: usize,
+        element: &'a Type,
+        span: Span,
+    },
+    FieldStore {
+        object: LirLocalId,
+        object_ty: &'a Type,
+        field: &'a str,
+        span: Span,
+    },
+    EnumStore {
+        local: LirLocalId,
+        class: TypeId,
+        variant: &'a str,
+        index: usize,
+        enum_ty: &'a Type,
+        span: Span,
+    },
     Constructor {
         object: LirLocalId,
         class: TypeId,
@@ -57,7 +78,13 @@ enum Work<'a> {
         conversions: Vec<(usize, ParameterType<'a>)>,
         spawn: bool,
     },
-    MethodCall(&'a HirExpr, MethodOperands<'a>, LirLocalId, usize, bool),
+    MethodCall {
+        expr: &'a HirExpr,
+        call: MethodOperands<'a>,
+        receiver: LirLocalId,
+        start: usize,
+        spawn: bool,
+    },
     IndirectCall {
         span: &'a Span,
         name: FunctionId,
@@ -93,13 +120,18 @@ enum Work<'a> {
     },
     CoerceArgument(ParameterType<'a>),
     CoerceSnapshotArgument(LirLocalId, usize),
-    FormatLiteral(LirLocalId, &'a str, bool, Span),
-    FormatValue(
-        LirLocalId,
-        Option<crate::interpolate::F64Format>,
-        bool,
-        Span,
-    ),
+    FormatLiteral {
+        local: LirLocalId,
+        text: &'a str,
+        first: bool,
+        span: Span,
+    },
+    FormatValue {
+        local: LirLocalId,
+        format: Option<crate::interpolate::F64Format>,
+        first: bool,
+        span: Span,
+    },
 }
 
 fn call_result_type(result: &Type, spawn: bool) -> Type {
@@ -139,7 +171,11 @@ fn push_arguments<'e>(
             if let Some(work) = coercion(index, arg) {
                 pending.push(work);
             }
-            pending.push(Work::Eval(arg, false, false));
+            pending.push(Work::Eval {
+                expr: arg,
+                place: false,
+                root: false,
+            });
         }
     }
 }
@@ -201,7 +237,11 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             resolution: builder.resolution,
             builder,
             control_flow,
-            pending: vec![Work::Eval(value, false, true)],
+            pending: vec![Work::Eval {
+                expr: value,
+                place: false,
+                root: true,
+            }],
             values: Vec::new(),
             references: std::collections::HashMap::new(),
         }
@@ -325,23 +365,40 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         let mut children = args[1..].iter().rev();
         self.pending.reserve(segments.len().max(1) + args.len() - 1);
         if segments.is_empty() {
-            self.pending
-                .push(Work::FormatLiteral(local, "", true, span));
+            self.pending.push(Work::FormatLiteral {
+                local,
+                text: "",
+                first: true,
+                span,
+            });
         }
         for (index, segment) in segments.iter().enumerate().rev() {
             match segment {
-                crate::interpolate::SourceSegment::Literal(text) => self.pending.push(
-                    Work::FormatLiteral(local, &template[text.clone()], index == 0, span),
-                ),
+                crate::interpolate::SourceSegment::Literal(text) => {
+                    self.pending.push(Work::FormatLiteral {
+                        local,
+                        text: &template[text.clone()],
+                        first: index == 0,
+                        span,
+                    })
+                }
                 segment => {
                     let child = children.next().expect("format operand");
                     let format = match segment {
                         crate::interpolate::SourceSegment::F64(format) => Some(*format),
                         _ => None,
                     };
-                    self.pending
-                        .push(Work::FormatValue(local, format, index == 0, child.span));
-                    self.pending.push(Work::Eval(child, false, false));
+                    self.pending.push(Work::FormatValue {
+                        local,
+                        format,
+                        first: index == 0,
+                        span: child.span,
+                    });
+                    self.pending.push(Work::Eval {
+                        expr: child,
+                        place: false,
+                        root: false,
+                    });
                 }
             }
         }
@@ -432,9 +489,17 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         });
         self.values.push(self.builder.local_expr(local, expr.span));
         for (index, child) in elements.iter().enumerate().rev() {
-            self.pending
-                .push(Work::ArrayStore(local, index, element, child.span));
-            self.pending.push(Work::Eval(child, false, false));
+            self.pending.push(Work::ArrayStore {
+                array: local,
+                index,
+                element,
+                span: child.span,
+            });
+            self.pending.push(Work::Eval {
+                expr: child,
+                place: false,
+                root: false,
+            });
         }
         Some(true)
     }
@@ -467,10 +532,19 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         });
         self.values.push(self.builder.local_expr(local, expr.span));
         for (index, child) in args.iter().enumerate().rev() {
-            self.pending.push(Work::EnumStore(
-                local, *class, method, index, &expr.ty, child.span,
-            ));
-            self.pending.push(Work::Eval(child, false, false));
+            self.pending.push(Work::EnumStore {
+                local,
+                class: *class,
+                variant: method,
+                index,
+                enum_ty: &expr.ty,
+                span: child.span,
+            });
+            self.pending.push(Work::Eval {
+                expr: child,
+                place: false,
+                root: false,
+            });
         }
     }
 
@@ -497,9 +571,17 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         });
         self.values.push(self.builder.local_expr(local, expr.span));
         for (field, child) in fields.iter().rev() {
-            self.pending
-                .push(Work::FieldStore(local, &expr.ty, field, child.span));
-            self.pending.push(Work::Eval(child, false, false));
+            self.pending.push(Work::FieldStore {
+                object: local,
+                object_ty: &expr.ty,
+                field,
+                span: child.span,
+            });
+            self.pending.push(Work::Eval {
+                expr: child,
+                place: false,
+                root: false,
+            });
         }
     }
 
@@ -569,9 +651,17 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             );
         } else if let Some(fields) = fields {
             for ((field, _), child) in fields.zip(args.iter().rev()) {
-                self.pending
-                    .push(Work::FieldStore(local, &expr.ty, field, child.span));
-                self.pending.push(Work::Eval(child, false, false));
+                self.pending.push(Work::FieldStore {
+                    object: local,
+                    object_ty: &expr.ty,
+                    field,
+                    span: child.span,
+                });
+                self.pending.push(Work::Eval {
+                    expr: child,
+                    place: false,
+                    root: false,
+                });
             }
         }
         Some(true)
@@ -584,12 +674,12 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             HirExprKind::MethodCall { .. } if callback_adt_method(expr).is_some() => {
                 let operands = expr.children();
                 self.pending.push(Work::FinishAdt(expr, operands.len()));
-                self.pending.extend(
-                    operands
-                        .into_iter()
-                        .rev()
-                        .map(|operand| Work::Eval(operand, false, false)),
-                );
+                self.pending
+                    .extend(operands.into_iter().rev().map(|operand| Work::Eval {
+                        expr: operand,
+                        place: false,
+                        root: false,
+                    }));
                 Some(true)
             }
             HirExprKind::Call {
@@ -654,7 +744,11 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                     conversions,
                     spawn,
                 });
-                self.pending.push(Work::Eval(object, false, false));
+                self.pending.push(Work::Eval {
+                    expr: object,
+                    place: false,
+                    root: false,
+                });
                 Some(true)
             }
             HirExprKind::Spawn { call } => self.schedule_spawn(expr, call),
@@ -712,12 +806,12 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         let operands = call.children();
         self.pending
             .push(Work::FinishSpawn(expr, call, operands.len()));
-        self.pending.extend(
-            operands
-                .into_iter()
-                .rev()
-                .map(|operand| Work::Eval(operand, false, false)),
-        );
+        self.pending
+            .extend(operands.into_iter().rev().map(|operand| Work::Eval {
+                expr: operand,
+                place: false,
+                root: false,
+            }));
         Some(true)
     }
 
@@ -798,12 +892,12 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 operands.len(),
                 root || place || reference,
             ));
-            self.pending.extend(
-                operands
-                    .into_iter()
-                    .rev()
-                    .map(|operand| Work::Eval(operand, reference, false)),
-            );
+            self.pending
+                .extend(operands.into_iter().rev().map(|operand| Work::Eval {
+                    expr: operand,
+                    place: reference,
+                    root: false,
+                }));
         }
 
         Some(())
@@ -921,7 +1015,11 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 .into_iter()
                 .rev()
                 .flatten()
-                .map(|child| Work::Eval(child, false, false)),
+                .map(|child| Work::Eval {
+                    expr: child,
+                    place: false,
+                    root: false,
+                }),
         );
         Some(())
     }
@@ -1187,13 +1285,13 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 "reference_call",
             );
         }
-        self.pending.push(Work::MethodCall(
+        self.pending.push(Work::MethodCall {
             expr,
             call,
-            local,
-            self.values.len(),
+            receiver: local,
+            start: self.values.len(),
             spawn,
-        ));
+        });
         push_method_arguments(&mut self.pending, callee, call.args, conversions);
     }
 
@@ -1389,7 +1487,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
 
     fn step(&mut self, work: Work<'e>) -> Option<()> {
         match work {
-            Work::Eval(expr, place, root) => self.eval(expr, place, root)?,
+            Work::Eval { expr, place, root } => self.eval(expr, place, root)?,
             Work::CoerceArgument(target) => self.coerce_argument(match target {
                 ParameterType::Declared(ty) => ty.clone(),
                 ParameterType::Projected(p) => p.bindings.specialize(p.param),
@@ -1424,12 +1522,18 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 args,
                 spawn,
             } => self.static_call(expr, class, method, args, spawn),
-            Work::FormatLiteral(local, text, first, span) => {
-                self.format_literal(local, crate::interpolate::decode_literal(text), first, span)
-            }
-            Work::FormatValue(local, format, first, span) => {
-                self.format_value(local, format, first, span)
-            }
+            Work::FormatLiteral {
+                local,
+                text,
+                first,
+                span,
+            } => self.format_literal(local, crate::interpolate::decode_literal(text), first, span),
+            Work::FormatValue {
+                local,
+                format,
+                first,
+                span,
+            } => self.format_value(local, format, first, span),
             Work::IndirectCall {
                 span,
                 name,
@@ -1444,18 +1548,33 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 conversions,
                 spawn,
             } => self.prepare_method(expr, call, callee, conversions, spawn),
-            Work::MethodCall(expr, call, receiver, start, spawn) => {
-                self.method_call(expr, call, receiver, start, spawn)
-            }
-            Work::ArrayStore(array, index, element, span) => {
-                self.array_store(array, index, element, span)
-            }
-            Work::FieldStore(object, object_ty, field, span) => {
-                self.field_store(object, object_ty, field, span)
-            }
-            Work::EnumStore(local, class, variant, index, enum_ty, span) => {
-                self.enum_store(local, class, variant, index, enum_ty, span)
-            }
+            Work::MethodCall {
+                expr,
+                call,
+                receiver,
+                start,
+                spawn,
+            } => self.method_call(expr, call, receiver, start, spawn),
+            Work::ArrayStore {
+                array,
+                index,
+                element,
+                span,
+            } => self.array_store(array, index, element, span),
+            Work::FieldStore {
+                object,
+                object_ty,
+                field,
+                span,
+            } => self.field_store(object, object_ty, field, span),
+            Work::EnumStore {
+                local,
+                class,
+                variant,
+                index,
+                enum_ty,
+                span,
+            } => self.enum_store(local, class, variant, index, enum_ty, span),
             Work::Constructor {
                 object,
                 class,

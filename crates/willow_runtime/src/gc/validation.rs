@@ -27,11 +27,14 @@ pub(super) fn verify_remembered_set(
                 high.max((chunk.base as usize).saturating_add(chunk_used_bytes(state, chunk))),
             )
         });
-    type Scratch = (
-        Vec<*mut *mut u8>,
-        Option<(usize, raw_heap::TraceMetadata, Option<TraceFn>, u64)>,
-        usize,
-    );
+    #[derive(Clone, Copy)]
+    struct CachedLayout {
+        identity: usize,
+        metadata: raw_heap::TraceMetadata,
+        trace: Option<TraceFn>,
+        mask: u64,
+    }
+    type Scratch = (Vec<*mut *mut u8>, Option<CachedLayout>, usize);
     let mut scratch: Scratch = (Vec::new(), None, 0);
     #[inline(always)]
     fn verify_object(
@@ -60,14 +63,24 @@ pub(super) fn verify_remembered_set(
         *flagged += usize::from(object.remembered());
         let identity = object.descriptor_address();
         let (metadata, trace, inline_mask) = match *last_layout {
-            Some((last, metadata, trace, mask)) if identity == last => (metadata, trace, mask),
+            Some(CachedLayout {
+                identity: last,
+                metadata,
+                trace,
+                mask,
+            }) if identity == last => (metadata, trace, mask),
             _ => {
                 let metadata = object.trace_metadata();
                 let trace = trace_registry.get(&metadata.type_id).copied();
                 let words = (metadata.payload_size / GC_STORAGE_WORD_BYTES).min(64);
                 let mask = metadata.inline_ref_mask()
                     & u64::MAX.checked_shr((64 - words) as u32).unwrap_or(0);
-                *last_layout = Some((identity, metadata, trace, mask));
+                *last_layout = Some(CachedLayout {
+                    identity,
+                    metadata,
+                    trace,
+                    mask,
+                });
                 (metadata, trace, mask)
             }
         };

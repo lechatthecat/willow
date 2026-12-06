@@ -30,13 +30,40 @@ fn snapshot(bytes: &[u8]) -> Result<File, Error> {
         .map_err(|_| Error::IsolationUnavailable)?;
     Ok(file)
 }
+struct FilterInstruction {
+    code: u16,
+    jump_true: u8,
+    jump_false: u8,
+    operand: u32,
+}
+
 fn filter() -> Vec<u8> {
     // Architecture is checked before syscall numbers; x32 numbers are not allowed.
-    let mut instructions: Vec<(u16, u8, u8, u32)> = vec![
-        (0x20, 0, 0, 4),
-        (0x15, 1, 0, 0xc000003e),
-        (0x06, 0, 0, 0x80000000),
-        (0x20, 0, 0, 0),
+    let mut instructions: Vec<FilterInstruction> = vec![
+        FilterInstruction {
+            code: 0x20,
+            jump_true: 0,
+            jump_false: 0,
+            operand: 4,
+        },
+        FilterInstruction {
+            code: 0x15,
+            jump_true: 1,
+            jump_false: 0,
+            operand: 0xc000003e,
+        },
+        FilterInstruction {
+            code: 0x06,
+            jump_true: 0,
+            jump_false: 0,
+            operand: 0x80000000,
+        },
+        FilterInstruction {
+            code: 0x20,
+            jump_true: 0,
+            jump_false: 0,
+            operand: 0,
+        },
     ];
     for syscall in [
         libc::SYS_read,
@@ -90,16 +117,37 @@ fn filter() -> Vec<u8> {
         libc::SYS_exit_group,
         libc::SYS_execve,
     ] {
-        instructions.push((0x15, 0, 1, syscall as u32));
-        instructions.push((0x06, 0, 0, 0x7fff0000));
+        instructions.push(FilterInstruction {
+            code: 0x15,
+            jump_true: 0,
+            jump_false: 1,
+            operand: syscall as u32,
+        });
+        instructions.push(FilterInstruction {
+            code: 0x06,
+            jump_true: 0,
+            jump_false: 0,
+            operand: 0x7fff0000,
+        });
     }
-    instructions.push((0x06, 0, 0, 0x00050000 | libc::EPERM as u32));
+    instructions.push(FilterInstruction {
+        code: 0x06,
+        jump_true: 0,
+        jump_false: 0,
+        operand: 0x00050000 | libc::EPERM as u32,
+    });
     let mut bytes = Vec::with_capacity(instructions.len() * 8);
-    for (code, jt, jf, k) in instructions {
+    for FilterInstruction {
+        code,
+        jump_true,
+        jump_false,
+        operand,
+    } in instructions
+    {
         bytes.extend_from_slice(&code.to_ne_bytes());
-        bytes.push(jt);
-        bytes.push(jf);
-        bytes.extend_from_slice(&k.to_ne_bytes());
+        bytes.push(jump_true);
+        bytes.push(jump_false);
+        bytes.extend_from_slice(&operand.to_ne_bytes());
     }
     bytes
 }

@@ -179,6 +179,13 @@ pub struct ResolutionContext {
     effect_index: crate::compiler_db::effects::CallableIndex,
 }
 
+pub(crate) struct ModuleAlias<'a> {
+    pub id: crate::module::ModuleId,
+    pub spelling: &'a str,
+    pub registered: &'a str,
+    pub program: &'a Program,
+}
+
 pub struct TypeChecker {
     pub(crate) proofs: verification::VerificationSession,
     pub(crate) generics: generics::Generics,

@@ -333,6 +333,12 @@ fn snapshot_crossing_reads(
     graph: &EffectGraph,
 ) -> Vec<(usize, SourceInst)> {
     let ends = consumer_indices(nodes);
+    struct SnapshotLeaf {
+        node: usize,
+        part: usize,
+        source: LirLocalId,
+        write: usize,
+    }
     let mut leaves = Vec::new();
     let mut next_slot_write = HashMap::new();
     let mut next_external_write = usize::MAX;
@@ -353,7 +359,12 @@ fn snapshot_crossing_reads(
                     next_slot_write.get(&id).copied().unwrap_or(usize::MAX)
                 };
                 if write < ends[n] {
-                    leaves.push((n, part, id, write));
+                    leaves.push(SnapshotLeaf {
+                        node: n,
+                        part,
+                        source: id,
+                        write,
+                    });
                 }
             }
         }
@@ -378,7 +389,13 @@ fn snapshot_crossing_reads(
 
     let mut saved = HashMap::new();
     let mut instructions = Vec::new();
-    for (n, part, source, write) in leaves.into_iter().rev() {
+    for SnapshotLeaf {
+        node: n,
+        part,
+        source,
+        write,
+    } in leaves.into_iter().rev()
+    {
         let node = &mut nodes[n];
         let snapshot = *saved.entry((source, write)).or_insert_with(|| {
             let local = LirLocalId(locals.len() as u32);

@@ -260,7 +260,7 @@ impl<'a> ScopeCalls<'a> {
         let deferred = self.deferred.entry(path.to_owned()).or_default();
         let mut pending: Vec<_> = crate::ai::capture_body_roots(program, None)
             .into_iter()
-            .map(|(_, _, _, root)| root)
+            .map(|root| root.body)
             .collect();
         // Static field initializers can contain lambdas with their own locks.
         for item in &program.items {

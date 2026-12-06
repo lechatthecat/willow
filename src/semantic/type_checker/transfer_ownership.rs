@@ -95,6 +95,23 @@ impl OwnershipReason {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Transfer {
+    value: usize,
+    tick: usize,
+    loop_id: usize,
+    span: Span,
+}
+
+#[derive(Clone, Copy)]
+struct Escape {
+    value: usize,
+    tick: usize,
+    span: Span,
+    /// A known callee retains this value only if it retains its arguments.
+    callee: Option<FunctionId>,
+}
+
 #[derive(Default)]
 struct Graph {
     parents: Vec<usize>,
@@ -118,11 +135,8 @@ struct Graph {
     names: HashMap<String, Vec<usize>>,
     scopes: Vec<Vec<String>>,
     uses: Vec<(usize, usize, Span)>,
-    transfers: Vec<(usize, usize, usize, Span)>,
-    /// `(value, tick, span, callee)`: `callee` is the statically known
-    /// function the value was passed to, which retains it only if that
-    /// function retains its arguments.
-    escapes: Vec<(usize, usize, Span, Option<FunctionId>)>,
+    transfers: Vec<Transfer>,
+    escapes: Vec<Escape>,
     declarations: HashMap<usize, usize>,
     stores: Vec<(usize, usize, Span)>,
     ticks: usize,
@@ -409,7 +423,12 @@ impl Graph {
             let root = self.root(id);
             self.escaped[root] = true;
             self.unconditional_escaped[root] |= callee.is_none();
-            self.escapes.push((id, self.ticks, value.span(), callee));
+            self.escapes.push(Escape {
+                value: id,
+                tick: self.ticks,
+                span: value.span(),
+                callee,
+            });
         }
     }
 
@@ -419,8 +438,12 @@ impl Graph {
                 self.escape(value);
                 return;
             }
-            self.transfers
-                .push((id, self.ticks, self.loop_id, value.span()));
+            self.transfers.push(Transfer {
+                value: id,
+                tick: self.ticks,
+                loop_id: self.loop_id,
+                span: value.span(),
+            });
         }
     }
 }
@@ -650,7 +673,12 @@ impl TypeChecker {
                             // component's own freshness after the walk.
                             Some(id) if state.sending_return => {
                                 let tick = state.graph.ticks;
-                                state.graph.escapes.push((id, tick, value.span(), None));
+                                state.graph.escapes.push(Escape {
+                                    value: id,
+                                    tick,
+                                    span: value.span(),
+                                    callee: None,
+                                });
                                 state.sending_returns.push((id, value.span()));
                             }
                             _ => state.graph.escape(value),
@@ -706,10 +734,10 @@ impl TypeChecker {
         let mut moved = HashMap::new();
         let mut seen_targets = HashSet::new();
         for index in 0..state.graph.escapes.len() {
-            let (id, _, _, callee) = state.graph.escapes[index];
-            let root = state.graph.root(id);
+            let escape = state.graph.escapes[index];
+            let root = state.graph.root(escape.value);
             if !state.graph.unconditional_escaped[root]
-                && let Some(callee) = callee
+                && let Some(callee) = escape.callee
                 && seen_targets.insert((root, callee))
             {
                 state
@@ -720,9 +748,12 @@ impl TypeChecker {
             }
         }
         for index in 0..state.graph.transfers.len() {
-            let (id, tick, _, span) = state.graph.transfers[index];
-            let root = state.graph.root(id);
-            state.boundary_spans.entry((root, tick)).or_insert(span);
+            let transfer = state.graph.transfers[index];
+            let root = state.graph.root(transfer.value);
+            state
+                .boundary_spans
+                .entry((root, transfer.tick))
+                .or_insert(transfer.span);
         }
         for loan in &state.loans {
             let root = state.graph.root(loan.value);
@@ -733,35 +764,35 @@ impl TypeChecker {
                 .or_insert(loan.span);
         }
         let mut retention = LoanRetention::default();
-        for (id, tick, loop_id, span) in std::mem::take(&mut state.graph.transfers) {
-            let root = state.graph.root(id);
+        for transfer in std::mem::take(&mut state.graph.transfers) {
+            let root = state.graph.root(transfer.value);
             if state.graph.loan_borrowed[root] {
-                retention.retain_at(span);
+                retention.retain_at(transfer.span);
             }
             let reason = if state.graph.borrowed[root] {
                 Some(OwnershipReason::TransferBorrowed)
             } else if state.graph.unconditional_escaped[root] {
                 Some(OwnershipReason::TransferEscaped)
-            } else if state.graph.origins[root] != loop_id {
+            } else if state.graph.origins[root] != transfer.loop_id {
                 Some(OwnershipReason::TransferLoop)
-            } else if let Some(tick) = moved.get(&root) {
+            } else if let Some(moved_at) = moved.get(&root) {
                 state
                     .witnesses
-                    .insert(span, state.boundary_spans[&(root, *tick)]);
+                    .insert(transfer.span, state.boundary_spans[&(root, *moved_at)]);
                 Some(OwnershipReason::TransferRepeated)
             } else if state.graph.escaped[root] {
                 let reason = OwnershipReason::TransferEscaped;
                 state
                     .conditional_sites
-                    .insert((span, reason), EscapeCondition::Component(root));
+                    .insert((transfer.span, reason), EscapeCondition::Component(root));
                 Some(reason)
             } else {
                 None
             };
             if let Some(reason) = reason {
-                diagnostics.push((span, reason));
+                diagnostics.push((transfer.span, reason));
             }
-            moved.entry(root).or_insert(tick);
+            moved.entry(root).or_insert(transfer.tick);
         }
         let intervals = loan_intervals(state, &moved);
         // Unknown replacements may point into any outstanding ownership region.
@@ -849,28 +880,28 @@ impl TypeChecker {
             }
         }
         self.report_sending_returns(state);
-        for (id, tick, span, callee) in std::mem::take(&mut state.graph.escapes) {
-            if state.graph.scope_value[id] {
+        for escape in std::mem::take(&mut state.graph.escapes) {
+            if state.graph.scope_value[escape.value] {
                 continue;
             }
-            let root = state.graph.root(id);
+            let root = state.graph.root(escape.value);
             if state.graph.loan_borrowed[root] {
-                match callee {
-                    Some(callee) => retention.via(callee, span),
-                    None => retention.retain_at(span),
+                match escape.callee {
+                    Some(callee) => retention.via(callee, escape.span),
+                    None => retention.retain_at(escape.span),
                 }
             }
             if let Some((start, end_key)) = state.graph.locks[root] {
                 // An escape inside the lock lets the value out; one after it
                 // uses a value that already left.
-                let inside = start <= tick && tick <= state.graph.lock_ends[&end_key];
+                let inside = start <= escape.tick && escape.tick <= state.graph.lock_ends[&end_key];
                 let reason = OwnershipReason::ProtectedEscape;
-                if let Some(callee) = callee {
+                if let Some(callee) = escape.callee {
                     state
                         .conditional_sites
-                        .insert((span, reason), EscapeCondition::Call(callee));
+                        .insert((escape.span, reason), EscapeCondition::Call(callee));
                 }
-                lock_escapes.add(root, span, inside, reason);
+                lock_escapes.add(root, escape.span, inside, reason);
             }
         }
         self.report_loan_errors(state);
@@ -1401,10 +1432,12 @@ impl TypeChecker {
                 state.graph.escaped[root] = true;
                 state.graph.unconditional_escaped[root] = true;
                 let tick = state.graph.ticks;
-                state
-                    .graph
-                    .escapes
-                    .push((id, tick, _lambda_span.to_owned(), None));
+                state.graph.escapes.push(Escape {
+                    value: id,
+                    tick,
+                    span: _lambda_span.to_owned(),
+                    callee: None,
+                });
             }
             return true;
         }

@@ -334,7 +334,12 @@ pub(super) unsafe fn refill_and_allocate_in(
                 state.old_labs.len() - 1
             }
         };
-        let (region, offset, len, reused) = carve_in(owner, state, span)?;
+        let LabCarve {
+            region,
+            offset,
+            len,
+            reused,
+        } = carve_in(owner, state, span)?;
         let region_ref = &mut state.old_regions[region];
         region_ref.active_labs += 1;
         let mut inner = willow_abi::sync::recover_lock(lab.inner.lock());
@@ -375,14 +380,17 @@ pub(super) unsafe fn refill_and_allocate_in(
     .flatten()
 }
 
+struct LabCarve {
+    region: usize,
+    offset: usize,
+    len: usize,
+    reused: bool,
+}
+
 /// Reserve a carve of at least `span` bytes. Prefers a span of at least
 /// `OLD_LAB_MIN_BYTES` from the largest-available region, takes what the
 /// largest region still offers for `span`, and otherwise reserves a region.
-fn carve_in(
-    owner: &crate::runtime::Runtime,
-    state: &mut GcState,
-    span: usize,
-) -> Option<(usize, usize, usize, bool)> {
+fn carve_in(owner: &crate::runtime::Runtime, state: &mut GcState, span: usize) -> Option<LabCarve> {
     while state
         .old_region_candidates
         .last()
@@ -403,7 +411,12 @@ fn carve_in(
         if available >= GC_HEADER_SIZE {
             state.old_region_candidates.insert((available, index));
         }
-        return Some((index, offset, len, reused));
+        return Some(LabCarve {
+            region: index,
+            offset,
+            len,
+            reused,
+        });
     }
     let mut region = reserve_old_region_in(&owner.gc, state, RegionKind::Old, GC_OLD_REGION_SIZE)?;
     let (offset, len, reused) = region.carve(span, OLD_LAB_BYTES)?;
@@ -413,7 +426,12 @@ fn carve_in(
     state.old_reserved_bytes += GC_OLD_REGION_SIZE;
     note_reservation_growth_in(owner, state);
     index_old_region(state, index);
-    Some((index, offset, len, reused))
+    Some(LabCarve {
+        region: index,
+        offset,
+        len,
+        reused,
+    })
 }
 
 /// Private registration retirement releases its TLS cache while the runtime

@@ -124,7 +124,9 @@ impl UnitCodegenContext<'_> {
             - 2
             - usize::from(self.is_inline_pair(&self.canonical_enum_type(returns)));
         slots.splice(2..2, (0..padding).map(|_| AsyncFrameSlot::scalar_padding()));
-        let (layout, offsets, _, _, _) = self.lir_async_layout(stub, slots, 2 + padding)?;
+        let LirAsyncLayoutPlan {
+            layout, offsets, ..
+        } = self.lir_async_layout(stub, slots, 2 + padding)?;
         let parameter_offsets: Vec<i32> = stub
             .locals
             .iter()

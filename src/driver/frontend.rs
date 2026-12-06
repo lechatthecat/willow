@@ -1,4 +1,5 @@
 use super::*;
+use crate::semantic::type_checker::ModuleAlias;
 
 pub(crate) fn register_prelude(checker: &mut semantic::TypeChecker) -> Result<()> {
     let tokens = lexer::Lexer::new(prelude::PRELUDE_SOURCE)
@@ -1279,12 +1280,23 @@ pub(super) fn typecheck_phase_with_generics(
         // Resolve against package/module identity, never the graph's first alias.
         if let Some(spellings) = bindings.imported.get(&index) {
             for spelling in spellings {
-                aliases.push((m.id, *spelling, m.registration_name(), &m.program));
+                aliases.push(ModuleAlias {
+                    id: m.id,
+                    spelling,
+                    registered: m.registration_name(),
+                    program: &m.program,
+                });
             }
         }
     }
     checker.alias_module_spellings(&aliases);
-    for &(local, module, item, span) in &bindings.items {
+    for &ModuleItemImport {
+        local,
+        module,
+        item,
+        span,
+    } in &bindings.items
+    {
         checker.register_item_import(local, module, item, span);
     }
     // Preserve build-wide type identities, but expose only this file's names.
@@ -1353,11 +1365,19 @@ pub(super) fn check_module(
     Ok(artifacts.track(UnitKind::Checker, checker))
 }
 
+/// One item import with its consumer spelling and resolved module path.
+pub(crate) struct ModuleItemImport<'a> {
+    local: &'a str,
+    module: &'a str,
+    item: &'a str,
+    span: diagnostics::Span,
+}
+
 /// Consumer-local source spellings, indexed once by the resolved module index.
 /// Aliases retain source order and share a registration for the same ModuleId.
 pub(crate) struct ModuleImportBindings<'a> {
     pub(crate) imported: std::collections::HashMap<usize, Vec<&'a str>>,
-    pub(crate) items: Vec<(&'a str, &'a str, &'a str, diagnostics::Span)>,
+    pub(crate) items: Vec<ModuleItemImport<'a>>,
     #[cfg(test)]
     pub(crate) path_lookups: usize,
 }
@@ -1375,7 +1395,7 @@ impl<'a> ModuleImportBindings<'a> {
         let mut imported: std::collections::HashMap<usize, Vec<&str>> =
             std::collections::HashMap::new();
         let mut spellings_seen = std::collections::HashSet::new();
-        let mut items: Vec<(&str, &str, &str, diagnostics::Span)> = Vec::new();
+        let mut items: Vec<ModuleItemImport<'_>> = Vec::new();
         #[cfg(test)]
         let mut path_lookups = 0;
         for import in &program.imports {
@@ -1412,7 +1432,12 @@ impl<'a> ModuleImportBindings<'a> {
                 imported.entry(id).or_default().push(module_path);
             }
             let local = import.alias.as_deref().unwrap_or(item);
-            items.push((local, module_path, item, import.span));
+            items.push(ModuleItemImport {
+                local,
+                module: module_path,
+                item,
+                span: import.span,
+            });
         }
 
         Self {
@@ -1521,12 +1546,23 @@ pub(super) fn register_module_imports_with_closure(
             &dep.program,
         );
         for access in std::iter::once(first).chain(spellings) {
-            aliases.push((dep.id, access, registered, &dep.program));
+            aliases.push(ModuleAlias {
+                id: dep.id,
+                spelling: access,
+                registered,
+                program: &dep.program,
+            });
         }
     }
 
     checker.alias_module_spellings(&aliases);
-    for (local, module_path, item, span) in items {
+    for ModuleItemImport {
+        local,
+        module: module_path,
+        item,
+        span,
+    } in items
+    {
         checker.register_item_import(local, module_path, item, span);
     }
 }
@@ -1638,7 +1674,13 @@ pub(super) fn check_unit_concurrency(
         }
     }
     let mut reference_classes = std::collections::HashMap::new();
-    for &(local, path, item, _) in &bindings.items {
+    for &ModuleItemImport {
+        local,
+        module: path,
+        item,
+        ..
+    } in &bindings.items
+    {
         if let Some(&id) = by_path.get(path) {
             let classes = reference_classes.entry(id).or_insert_with(|| {
                 modules[id]
@@ -1665,7 +1707,13 @@ pub(super) fn check_unit_concurrency(
             }
         }
     }
-    for &(local, path, item, _) in &bindings.items {
+    for &ModuleItemImport {
+        local,
+        module: path,
+        item,
+        ..
+    } in &bindings.items
+    {
         if let Some(&id) = by_path.get(path)
             && let Some(index) = effects.completed_helpers(modules[id].id)
         {

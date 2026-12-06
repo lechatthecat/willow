@@ -906,10 +906,24 @@ fn wake_reserved_waiters(channel: &ChannelCore, receive: bool) {
     // storage on this path; a remaining fanout uses bounded batches below.
     let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0))];
     let (count, closed, exhausted) = reserve_waiter_batch(channel, receive, &mut first);
-    publish_first_waiter(channel, receive, (first, count, closed, exhausted));
+    publish_first_waiter(
+        channel,
+        receive,
+        FirstWaiter {
+            candidates: first,
+            count,
+            closed,
+            exhausted,
+        },
+    );
 }
 
-type FirstWaiter = ([WakeCandidate; 1], usize, bool, bool);
+struct FirstWaiter {
+    candidates: [WakeCandidate; 1],
+    count: usize,
+    closed: bool,
+    exhausted: bool,
+}
 
 fn reserve_first_waiter(
     channel: &ChannelCore,
@@ -919,11 +933,21 @@ fn reserve_first_waiter(
     let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0))];
     let (count, closed, exhausted) =
         reserve_waiter_batch_locked(channel, state, receive, &mut first);
-    (first, count, closed, exhausted)
+    FirstWaiter {
+        candidates: first,
+        count,
+        closed,
+        exhausted,
+    }
 }
 
 fn publish_first_waiter(channel: &ChannelCore, receive: bool, first: FirstWaiter) {
-    let (first, count, closed, exhausted) = first;
+    let FirstWaiter {
+        candidates: first,
+        count,
+        closed,
+        exhausted,
+    } = first;
     let released = publish_waiter_batch(channel, &first[..count], &mut Default::default());
     if exhausted && !released {
         if receive && closed {
@@ -940,7 +964,12 @@ fn publish_first_waiter_bounded(
     receive: bool,
     first: FirstWaiter,
 ) -> *mut c_void {
-    let (first, count, closed, exhausted) = first;
+    let FirstWaiter {
+        candidates: first,
+        count,
+        closed,
+        exhausted,
+    } = first;
     // Publication is non-safepointing except for the explicit scheduler stress
     // hook. Keep its optional relocation visible before creating a deferred job.
     let root = (count != 0 && crate::gc::gc_stress_enabled(StressKind::Scheduler))
@@ -956,7 +985,17 @@ fn publish_first_waiter_bounded(
 fn wake_waiters_bounded(raw: *mut c_void, channel: &ChannelCore, receive: bool) -> *mut c_void {
     let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0))];
     let (count, closed, exhausted) = reserve_waiter_batch(channel, receive, &mut first);
-    publish_first_waiter_bounded(raw, channel, receive, (first, count, closed, exhausted))
+    publish_first_waiter_bounded(
+        raw,
+        channel,
+        receive,
+        FirstWaiter {
+            candidates: first,
+            count,
+            closed,
+            exhausted,
+        },
+    )
 }
 
 // Keep large scratch setup out of the frequent zero/single-waiter call frame.

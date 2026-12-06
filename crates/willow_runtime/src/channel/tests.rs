@@ -74,8 +74,12 @@ fn ownership_cycle_keeps_one_identity_until_consumed_and_rejects_old_cleanup() {
                 if receive {
                     state.values.push_back(WillowChannelValue { i64_value: 7 });
                 }
-                let (candidates, count, _, exhausted) =
-                    reserve_first_waiter(channel, &mut state, receive);
+                let FirstWaiter {
+                    candidates,
+                    count,
+                    exhausted,
+                    ..
+                } = reserve_first_waiter(channel, &mut state, receive);
                 assert_eq!(count, 1);
                 assert!(exhausted);
                 assert_eq!(

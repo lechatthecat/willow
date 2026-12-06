@@ -2248,7 +2248,9 @@ pub fn test_set_time(millis: i64) {
         .unwrap();
     assert!(
         review.status.success(),
-        "{}",
+        "rust-bridge review failed ({}):\nstdout: {}\nstderr: {}",
+        review.status,
+        String::from_utf8_lossy(&review.stdout),
         String::from_utf8_lossy(&review.stderr)
     );
     let review: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();

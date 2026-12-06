@@ -2,13 +2,13 @@
 use super::*;
 use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
-type CapturedExpression = (
-    Span,
-    Option<Type>,
-    Option<FunctionId>,
-    Option<Operation>,
-    usize,
-);
+pub(super) struct CapturedExpression {
+    pub span: Span,
+    pub ty: Option<Type>,
+    pub target: Option<FunctionId>,
+    pub operation: Option<Operation>,
+    pub node: usize,
+}
 pub(super) struct Body {
     pub function: FunctionId,
     pub nodes: Vec<(Span, Vec<usize>, bool)>,
@@ -23,9 +23,25 @@ struct Exits {
     cont: Option<usize>,
 }
 enum Job<'a> {
-    Block(&'a Block, usize, Exits, usize),
-    Expr(&'a Expr, usize, Exits, usize),
-    Condition(&'a Expr, usize, usize, Exits, usize),
+    Block {
+        block: &'a Block,
+        next: usize,
+        exits: Exits,
+        entry: usize,
+    },
+    Expr {
+        expr: &'a Expr,
+        next: usize,
+        exits: Exits,
+        entry: usize,
+    },
+    Condition {
+        expr: &'a Expr,
+        yes: usize,
+        no: usize,
+        exits: Exits,
+        entry: usize,
+    },
 }
 impl Body {
     pub fn build(function: FunctionId, root: AstEvent<'_>, types: &CaptureContext<'_>) -> Self {
@@ -54,13 +70,25 @@ impl Body {
         };
         while let Some(job) = jobs.pop() {
             match job {
-                Job::Block(b, next, exits, entry) => {
-                    body.build_block(&mut jobs, b, next, exits, entry, types)
-                }
-                Job::Expr(e, next, exits, entry) => {
-                    body.build_expr(&mut jobs, e, next, exits, entry, types)
-                }
-                Job::Condition(e, yes, no, exits, entry) => {
+                Job::Block {
+                    block: b,
+                    next,
+                    exits,
+                    entry,
+                } => body.build_block(&mut jobs, b, next, exits, entry, types),
+                Job::Expr {
+                    expr: e,
+                    next,
+                    exits,
+                    entry,
+                } => body.build_expr(&mut jobs, e, next, exits, entry, types),
+                Job::Condition {
+                    expr: e,
+                    yes,
+                    no,
+                    exits,
+                    entry,
+                } => {
                     let target = match e {
                         Expr {
                             kind: ExprKind::Bool { value },
@@ -128,7 +156,12 @@ impl Body {
         exits: Exits,
     ) -> usize {
         let entry = self.node(b.span, vec![], false);
-        jobs.push(Job::Block(b, next, exits, entry));
+        jobs.push(Job::Block {
+            block: b,
+            next,
+            exits,
+            entry,
+        });
         entry
     }
     fn expr<'a>(
@@ -139,7 +172,12 @@ impl Body {
         exits: Exits,
     ) -> usize {
         let entry = self.node(e.span(), vec![], false);
-        jobs.push(Job::Expr(e, next, exits, entry));
+        jobs.push(Job::Expr {
+            expr: e,
+            next,
+            exits,
+            entry,
+        });
         entry
     }
     fn condition<'a>(
@@ -151,7 +189,13 @@ impl Body {
         exits: Exits,
     ) -> usize {
         let entry = self.node(e.span(), vec![], false);
-        jobs.push(Job::Condition(e, yes, no, exits, entry));
+        jobs.push(Job::Condition {
+            expr: e,
+            yes,
+            no,
+            exits,
+            entry,
+        });
         entry
     }
     fn capture(&mut self, e: &Expr, node: usize, types: &CaptureContext<'_>) {
@@ -189,13 +233,13 @@ impl Body {
             } => Some("allocate:new".into()),
             _ => None,
         };
-        self.expressions.push((
-            e.span(),
-            types.get(&e.id()).cloned(),
+        self.expressions.push(CapturedExpression {
+            span: e.span(),
+            ty: types.get(&e.id()).cloned(),
             target,
             operation,
             node,
-        ));
+        });
     }
     // Direct deferred call operands run at registration. Its operation runs at
     // scope exit. Block/match defer bodies evaluate all their operands at exit.
@@ -344,13 +388,13 @@ impl Body {
                 Stmt::Lock(s) => {
                     let inner = self.block(jobs, &s.body, next, exits);
                     let acquire = self.node(s.header_span(), vec![inner], false);
-                    self.expressions.push((
-                        s.header_span(),
-                        None,
-                        None,
-                        Some("wait:lock".into()),
-                        acquire,
-                    ));
+                    self.expressions.push(CapturedExpression {
+                        span: s.header_span(),
+                        ty: None,
+                        target: None,
+                        operation: Some("wait:lock".into()),
+                        node: acquire,
+                    });
                     let mut entry = acquire;
                     for member in s.additional.iter().rev() {
                         entry = self.expr(jobs, &member.target, entry, exits);
@@ -394,8 +438,13 @@ impl Body {
                             },
                             _ => None,
                         };
-                        self.expressions
-                            .push((stmt.span(), ty, None, Some(op.into()), node));
+                        self.expressions.push(CapturedExpression {
+                            span: stmt.span(),
+                            ty,
+                            target: None,
+                            operation: Some(op.into()),
+                            node,
+                        });
                     }
                     self.sequence(jobs, Self::children(AstEvent::Stmt(stmt)), node, exits)
                 }
@@ -555,8 +604,13 @@ impl Body {
                         }
                         SelectCaseKind::Default => "select:default",
                     };
-                    self.expressions
-                        .push((case.span, None, None, Some(op.into()), arm));
+                    self.expressions.push(CapturedExpression {
+                        span: case.span,
+                        ty: None,
+                        target: None,
+                        operation: Some(op.into()),
+                        node: arm,
+                    });
                     arms.push(arm);
                 }
                 let fork = self.node(_select_span.to_owned(), arms, false);

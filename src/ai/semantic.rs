@@ -143,12 +143,19 @@ impl std::ops::Deref for CaptureContext<'_> {
         self.types
     }
 }
+pub(super) struct CapturedCallSite {
+    pub caller: FunctionId,
+    pub span: Span,
+    pub target: Option<FunctionId>,
+    pub operation: String,
+}
+
 #[derive(Default)]
 pub(super) struct Captured {
     pub rename_relations: super::rename::Relations,
     pub async_functions: std::collections::HashSet<FunctionId>,
     bodies: Vec<Body>,
-    pub call_sites: Vec<(FunctionId, Span, Option<FunctionId>, String)>,
+    pub call_sites: Vec<CapturedCallSite>,
     /// Call span -> `spawn` keyword span, for spawned calls only.
     pub spawn_sites: HashMap<Span, Span>,
     pub field_call_names: HashMap<Span, String>,
@@ -164,7 +171,7 @@ pub(super) struct Captured {
 }
 #[path = "flow.rs"]
 mod flow;
-use flow::Body;
+use flow::{Body, CapturedExpression};
 // Prefer an explicit allocation over an incidental panic path or a propagated
 // capability. Equal-ranked witnesses retain stable traversal order.
 fn prefer_allocation(effect: u8, candidate: &Witness, existing: &Witness) -> bool {
@@ -179,7 +186,7 @@ fn prefer_allocation(effect: u8, candidate: &Witness, existing: &Witness) -> boo
 impl Captured {
     pub(super) fn map_types(&mut self, normalize: impl Fn(&Type) -> Type) {
         for body in &mut self.bodies {
-            for (_, ty, _, _, _) in &mut body.expressions {
+            for CapturedExpression { ty, .. } in &mut body.expressions {
                 if let Some(ty) = ty {
                     *ty = normalize(ty);
                 }
@@ -347,7 +354,7 @@ impl Captured {
     pub fn spans(&self) -> impl Iterator<Item = Span> + '_ {
         self.bodies
             .iter()
-            .flat_map(|b| b.expressions.iter().map(|e| e.0))
+            .flat_map(|b| b.expressions.iter().map(|e| e.span))
     }
     pub fn body(&mut self, function: FunctionId, root: AstEvent<'_>, types: &CaptureContext<'_>) {
         self.bodies.push(Body::build(function, root, types));
@@ -389,13 +396,14 @@ pub(super) fn finish(
     // Retain one span per caller/target pair without rescanning call sites.
     let mut boundary_sites = HashMap::new();
     for (&unit, capture) in captures {
-        let calls = capture
-            .semantic
-            .call_sites
-            .iter()
-            .filter_map(|(caller, span, target, _)| {
-                target.as_ref().map(|target| (caller, span, target))
-            });
+        let calls = capture.semantic.call_sites.iter().filter_map(
+            |CapturedCallSite {
+                 caller,
+                 span,
+                 target,
+                 ..
+             }| { target.as_ref().map(|target| (caller, span, target)) },
+        );
         let builtins = capture
             .semantic
             .builtin_calls
@@ -435,7 +443,13 @@ pub(super) fn finish(
     units.sort();
     for &unit in &units {
         let spawn_sites = &captures[&unit].semantic.spawn_sites;
-        for (caller, span, target, operation) in &captures[&unit].semantic.call_sites {
+        for CapturedCallSite {
+            caller,
+            span,
+            target,
+            operation,
+        } in &captures[&unit].semantic.call_sites
+        {
             let task_site = spawn_sites
                 .get(span)
                 .map(|keyword| {
@@ -632,7 +646,14 @@ pub(super) fn finish(
                     .collect::<Result<_>>()?,
             });
             let mut expressions = HashMap::new();
-            for (span, ty, target, operation, node) in &body.expressions {
+            for CapturedExpression {
+                span,
+                ty,
+                target,
+                operation,
+                node,
+            } in &body.expressions
+            {
                 let key = (*span, operation.as_ref());
                 if let Some(&i) = expressions.get(&key) {
                     let expression: &mut Expression = &mut result.expressions[i];
@@ -916,6 +937,16 @@ fn indirect_reference_index(
     index
 }
 
+// Field order preserves the sweep's lexicographic ordering: end before start
+// at the same position, then kind and snapshot index.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PositionEvent {
+    at: usize,
+    add: bool,
+    kind: u8,
+    index: usize,
+}
+
 impl QuerySession {
     pub fn new(snapshot: Snapshot) -> Result<Self> {
         snapshot.validate()?;
@@ -928,12 +959,22 @@ impl QuerySession {
         let mut references: HashMap<String, Vec<usize>> = HashMap::new();
         // Expression, declaration, call and write spans share one sweep, so a
         // position query is a single binary search over one segment index.
-        let mut events: HashMap<String, Vec<(usize, bool, u8, usize)>> = HashMap::new();
+        let mut events: HashMap<String, Vec<PositionEvent>> = HashMap::new();
         let mut span = |l: &Location, kind: u8, i: usize| {
             if l.start < l.end {
                 let file = events.entry(l.path.clone()).or_default();
-                file.push((l.start, true, kind, i));
-                file.push((l.end, false, kind, i));
+                file.push(PositionEvent {
+                    at: l.start,
+                    add: true,
+                    kind,
+                    index: i,
+                });
+                file.push(PositionEvent {
+                    at: l.end,
+                    add: false,
+                    kind,
+                    index: i,
+                });
             }
         };
         for (i, e) in snapshot.semantic.expressions.iter().enumerate() {
@@ -966,9 +1007,14 @@ impl QuerySession {
                 let mut segments = Vec::new();
                 let mut p = 0;
                 while p < events.len() {
-                    let at = events[p].0;
-                    while p < events.len() && events[p].0 == at {
-                        let (_, add, kind, i) = events[p];
+                    let at = events[p].at;
+                    while p < events.len() && events[p].at == at {
+                        let PositionEvent {
+                            add,
+                            kind,
+                            index: i,
+                            ..
+                        } = events[p];
                         if kind == EXPRESSION {
                             let l = &snapshot.semantic.expressions[i].location;
                             let key = (l.end - l.start, i);
@@ -996,7 +1042,7 @@ impl QuerySession {
                         });
                         segments.push(Segment {
                             start: at,
-                            end: events[p].0,
+                            end: events[p].at,
                             declared,
                             expression,
                         });
@@ -1840,7 +1886,12 @@ fn merge_reference_locations(refs: Vec<ReferenceRecord>) -> Vec<ReferenceRecord>
 
 /// A deferred edge to a function value supplied from outside the queried
 /// function: target, reaching function, indirect-call origin and call site.
-type ForeignEdge = (usize, usize, usize, Option<TaskRelationship>);
+struct ForeignEdge {
+    target: usize,
+    via: usize,
+    origin: usize,
+    call: Option<TaskRelationship>,
+}
 
 /// The evidence walk of one `Effects` query: breadth-first over callees of
 /// `root`, each body visited once.
@@ -1944,7 +1995,12 @@ impl<'a> EffectWalk<'a> {
         loop {
             if let Some(next) = self.queue.pop_front() {
                 return Some(next);
-            } else if let Some((k, j, origin, call)) = self
+            } else if let Some(ForeignEdge {
+                target: k,
+                via: j,
+                origin,
+                call,
+            }) = self
                 .foreign
                 .pop_front()
                 .or_else(|| self.unlocated_foreign.pop_front())
@@ -2205,8 +2261,13 @@ impl<'a> EffectWalk<'a> {
                 None
             };
             if let Some(origin) = origin {
-                let pending = (k, j, origin, call);
-                if spawned && pending.3.is_none() && !self.task_routes.contains_key(&j) {
+                let pending = ForeignEdge {
+                    target: k,
+                    via: j,
+                    origin,
+                    call,
+                };
+                if spawned && pending.call.is_none() && !self.task_routes.contains_key(&j) {
                     self.unlocated_foreign.push_back(pending);
                 } else {
                     self.foreign.push_back(pending);

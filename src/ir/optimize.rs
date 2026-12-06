@@ -471,6 +471,13 @@ pub(crate) fn simplify_cfg(blocks: &mut [SourceBlock]) {
     }
 }
 
+struct TailCallSite {
+    block: super::lowered::BlockId,
+    index: usize,
+    args: Vec<super::lowered::LirOperand>,
+    span: crate::diagnostics::Span,
+}
+
 /// Eliminate direct self tail calls in synchronous scalar bodies. Restrict the
 /// whole body so reusing a frame cannot retain references, roots or cleanup.
 pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunction) {
@@ -580,7 +587,12 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
                     && *callee == function.name
                     && args.len() == params.len() =>
                 {
-                    sites.push((block.id, index, args.clone(), *span));
+                    sites.push(TailCallSite {
+                        block: block.id,
+                        index,
+                        args: args.clone(),
+                        span: *span,
+                    });
                     break;
                 }
                 ir_variants!(
@@ -600,12 +612,12 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
     // after the backend's ABI parameter initialization.
     let header = BlockId(function.blocks.len());
     let mut used_names: std::collections::HashSet<_> = names.into_keys().collect();
-    for (block, index, args, span) in sites {
-        let instrs = &mut function.blocks[block.0].instrs;
-        instrs.truncate(index);
+    for site in sites {
+        let instrs = &mut function.blocks[site.block.0].instrs;
+        instrs.truncate(site.index);
         // Snapshot ALL arguments before rebinding any parameter (parallel copy).
         let mut copies = Vec::new();
-        for (arg, param) in args.into_iter().zip(&params) {
+        for (arg, param) in site.args.into_iter().zip(&params) {
             let id = LirLocalId(function.locals.len() as u32);
             let mut name = format!("__lir_tail_{}", id.0);
             while !used_names.insert(name.clone()) {
@@ -616,14 +628,14 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
                 id,
                 name,
                 ty: function.locals[param.0 as usize].ty.clone(),
-                source_span: Some(span),
+                source_span: Some(site.span),
                 synthetic: true,
                 parameter: false,
             });
             instrs.push(SourceInst::Compute {
                 local: id,
                 value: LirRvalue::Use(arg),
-                span,
+                span: site.span,
             });
             copies.push(id);
         }
@@ -631,10 +643,10 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
             instrs.push(SourceInst::Compute {
                 local: *param,
                 value: LirRvalue::Use(LirOperand::Local(copy)),
-                span,
+                span: site.span,
             });
         }
-        function.blocks[block.0].terminator = SourceTerminator::Jump(header);
+        function.blocks[site.block.0].terminator = SourceTerminator::Jump(header);
     }
     for block in &mut function.blocks {
         let remap = |id: &mut BlockId| {
@@ -853,6 +865,14 @@ fn inline_scalar_type(ty: &Type) -> bool {
     )
 }
 
+#[derive(Clone)]
+struct LeafOperation {
+    local: LirLocalId,
+    value: super::lowered::LirRvalue,
+    ty: Type,
+    span: crate::diagnostics::Span,
+}
+
 /// Inline only bounded, single-block scalar leaves. No allocation, calls,
 /// faults, loops, references, or cleanup can cross this transformation.
 /// Keeping the expansion budget small also bounds work between safepoints.
@@ -872,7 +892,7 @@ pub(crate) fn inline_scalar_leaves(
     #[derive(Clone)]
     struct Leaf {
         params: Vec<LirLocalId>,
-        operations: Vec<(LirLocalId, LirRvalue, Type, crate::diagnostics::Span)>,
+        operations: Vec<LeafOperation>,
         result: LirOperand,
     }
     fn candidate(
@@ -922,12 +942,12 @@ pub(crate) fn inline_scalar_leaves(
                             IndirectCall, Binary, StringConcat
                         ) => return None,
                     }
-                    operations.push((
-                        *local,
-                        value.clone(),
-                        function.locals[local.0 as usize].ty.clone(),
-                        *span,
-                    ));
+                    operations.push(LeafOperation {
+                        local: *local,
+                        value: value.clone(),
+                        ty: function.locals[local.0 as usize].ty.clone(),
+                        span: *span,
+                    });
                 }
                 SourceInst::ClearScopeRoots { .. } => {} // all locals proved scalar
                 ir_variants!(
@@ -991,7 +1011,13 @@ pub(crate) fn inline_scalar_leaves(
                         .copied()
                         .zip(args.iter().cloned())
                         .collect();
-                    for (source, value, ty, source_span) in &leaf.operations {
+                    for LeafOperation {
+                        local: source,
+                        value,
+                        ty,
+                        span: source_span,
+                    } in &leaf.operations
+                    {
                         let value = match value {
                             LirRvalue::Use(input) => LirRvalue::Use(remap(input, &mapping)),
                             LirRvalue::Unary { op, operand, ty } => LirRvalue::Unary {

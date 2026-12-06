@@ -916,14 +916,47 @@ fn contract_difference(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ComparisonSide<'a> {
+    capture: &'a Capture,
+    key: &'a str,
+    bits: u8,
+    side: Side,
+}
+
+impl<'a> ComparisonSide<'a> {
+    fn base(capture: &'a Capture, key: &'a str, bits: u8) -> Self {
+        Self {
+            capture,
+            key,
+            bits,
+            side: Side::Base,
+        }
+    }
+    fn target(capture: &'a Capture, key: &'a str, bits: u8) -> Self {
+        Self {
+            capture,
+            key,
+            bits,
+            side: Side::Target,
+        }
+    }
+}
+
 fn comparison_causes(
-    sides: [(&Capture, &str, u8, Side); 2],
+    sides: [ComparisonSide<'_>; 2],
     emitted_hops: &mut usize,
 ) -> Result<Vec<Cause>> {
     let mut causes = Vec::new();
     for i in 0..RuntimeEffects::BIT_COUNT {
         let bit = RuntimeEffects::from_bit(i).bits();
-        for (capture, key, bits, side) in sides {
+        for ComparisonSide {
+            capture,
+            key,
+            bits,
+            side,
+        } in sides
+        {
             if bits & bit != 0 {
                 let mut cause = capture.causes.render(key, bit);
                 *emitted_hops += cause.chain.len();
@@ -1094,8 +1127,8 @@ fn compare_keys(
         let contract = contract_difference(ca, cb, av, bv);
         let causes = comparison_causes(
             [
-                (before, key, removed | av, Side::Base),
-                (after, target_key, added | bv, Side::Target),
+                ComparisonSide::base(before, key, removed | av),
+                ComparisonSide::target(after, target_key, added | bv),
             ],
             &mut emitted_hops,
         )?;

@@ -2125,17 +2125,21 @@ fn lower_lambda_expr(
     };
     // Resolve every capture in the ENCLOSING namespace first: after the
     // scope below, `n` means the lambda's own copy.
-    let capture_sources: Vec<(String, String, Type, bool)> = ctx
+    struct CaptureSource {
+        source_name: String,
+        source: String,
+        ty: Type,
+        cell: bool,
+    }
+    let capture_sources: Vec<CaptureSource> = ctx
         .tables
         .lambda_captures(&l.id)
         .iter()
-        .map(|c| {
-            (
-                c.name.clone(),
-                ctx.hir_name(&c.name),
-                ctx.normalize(&c.ty),
-                ctx.tables.cell_declaration(&c.declaration_span),
-            )
+        .map(|c| CaptureSource {
+            source_name: c.name.clone(),
+            source: ctx.hir_name(&c.name),
+            ty: ctx.normalize(&c.ty),
+            cell: ctx.tables.cell_declaration(&c.declaration_span),
         })
         .collect();
     let mut params = Vec::with_capacity(l.params.len());
@@ -2157,23 +2161,30 @@ fn lower_lambda_expr(
     // stay distinct locals in the lifted function.
     let captures: Vec<HirCapture> = capture_sources
         .into_iter()
-        .map(|(source_name, source, ty, cell)| HirCapture {
-            name: ctx.bind_with_storage(
-                source_name,
-                ty.clone(),
-                if cell {
-                    BindingStorage::Cell
+        .map(
+            |CaptureSource {
+                 source_name,
+                 source,
+                 ty,
+                 cell,
+             }| HirCapture {
+                name: ctx.bind_with_storage(
+                    source_name,
+                    ty.clone(),
+                    if cell {
+                        BindingStorage::Cell
+                    } else {
+                        BindingStorage::Stable
+                    },
+                ),
+                source,
+                ty: if cell {
+                    Type::Array(Box::new(ty)).into()
                 } else {
-                    BindingStorage::Stable
+                    ty.into()
                 },
-            ),
-            source,
-            ty: if cell {
-                Type::Array(Box::new(ty)).into()
-            } else {
-                ty.into()
             },
-        })
+        )
         .collect();
     for (i, p) in l.params.iter().enumerate() {
         let Some(ty) =

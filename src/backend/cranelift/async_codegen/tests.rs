@@ -209,7 +209,9 @@ mod task_boundary_callback_tests {
                 ty: local.ty.clone(),
             })
             .collect();
-        let (layout, offsets, _, _, _) = codegen.lir_async_layout(&lir, reserved, 0).unwrap();
+        let LirAsyncLayoutPlan {
+            layout, offsets, ..
+        } = codegen.lir_async_layout(&lir, reserved, 0).unwrap();
         (lir, layout, offsets)
     }
 
@@ -321,7 +323,11 @@ mod task_boundary_callback_tests {
             let (lir, _, _) = print_frame_layout(&source);
             let mut backend = Codegen::for_tests(&crate::CompilerOptions::debug()).unwrap();
             let codegen = backend.declaration_context();
-            let (layout, _, _, scratch, _) = codegen.lir_async_layout(&lir, Vec::new(), 0).unwrap();
+            let LirAsyncLayoutPlan {
+                layout,
+                send_offsets: scratch,
+                ..
+            } = codegen.lir_async_layout(&lir, Vec::new(), 0).unwrap();
             assert_eq!(scratch.len(), count);
             assert_eq!(
                 scratch
@@ -355,7 +361,8 @@ mod task_boundary_callback_tests {
                 reserved.push(slot("pair", pair.clone()));
                 reserved.push(slot("reference", Type::String));
             }
-            let (layout, _, _, _, _) = codegen.lir_async_layout(&lir, reserved, 2).unwrap();
+            let LirAsyncLayoutPlan { layout, .. } =
+                codegen.lir_async_layout(&lir, reserved, 2).unwrap();
             assert_eq!(layout.slot_count(), 3 + count * 3);
             assert_eq!(layout.slots[1].name, "__task_id");
             for word in 0..layout.slot_count() {

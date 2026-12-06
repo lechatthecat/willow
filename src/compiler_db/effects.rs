@@ -1482,12 +1482,19 @@ fn lock_cause_witness(owner: FunctionId, cause: &LockEffectCause) -> Option<Effe
     })
 }
 
+struct ForeignDeclaration {
+    id: FunctionId,
+    span: crate::diagnostics::Span,
+    nonblocking: bool,
+    no_io: bool,
+}
+
 /// Declarations of one unit, collected by a single pass over its items.
 struct UnitInventory<'a> {
     contract_spans: HashMap<BodyId, ContractRuntimeEffects>,
     pending: Vec<(FunctionId, BodyId, &'a Block)>,
     helpers: HashMap<FunctionId, crate::diagnostics::Span>,
-    foreign: Vec<(FunctionId, crate::diagnostics::Span, bool, bool, bool)>,
+    foreign: Vec<ForeignDeclaration>,
     value_constructors: Vec<FunctionId>,
     /// Injected default copies the checker skipped: they have no typed body in
     /// this unit and reuse their declaring interface's check.
@@ -1514,13 +1521,12 @@ impl<'a> UnitInventory<'a> {
                         inventory.contract_spans.insert(f.body.id, contract);
                     }
                     if let Some(bridge) = &f.rust_bridge {
-                        inventory.foreign.push((
-                            FunctionId::free_from_source_name(&f.name),
-                            f.span,
-                            bridge.assumes_no_block(),
-                            bridge.is_async,
-                            bridge.assumes_no_io(),
-                        ));
+                        inventory.foreign.push(ForeignDeclaration {
+                            id: FunctionId::free_from_source_name(&f.name),
+                            span: f.span,
+                            nonblocking: bridge.assumes_no_block(),
+                            no_io: bridge.assumes_no_io(),
+                        });
                         continue;
                     }
                     inventory.pending.push((id, f.body.id, &f.body));
@@ -1669,7 +1675,7 @@ impl<'a> ColdUnitSolve<'a> {
     fn seed_declarations(
         &mut self,
         value_constructors: Vec<FunctionId>,
-        foreign: Vec<(FunctionId, crate::diagnostics::Span, bool, bool, bool)>,
+        foreign: Vec<ForeignDeclaration>,
     ) -> usize {
         // Memberwise and enum initialization only store already-evaluated arguments.
         // Publish its empty summary even when no body in this unit constructs the
@@ -1680,7 +1686,13 @@ impl<'a> ColdUnitSolve<'a> {
             self.own.insert(id);
             self.seed(id, RuntimeEffects::NONE, None);
         }
-        for (id, span, nonblocking, _is_async, no_io) in foreign {
+        for ForeignDeclaration {
+            id,
+            span,
+            nonblocking,
+            no_io,
+        } in foreign
+        {
             self.seed(
                 id,
                 PANIC.union(RuntimeEffects::MAY_ALLOCATE),

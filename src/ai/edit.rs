@@ -131,6 +131,36 @@ pub struct PreparedPreview {
     pub work: EditWork,
     pub verification_manifest: Option<super::verify::EditManifest>,
 }
+// Keep the persisted transaction format as a four-element JSON array.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    from = "(usize, usize, usize, usize)",
+    into = "(usize, usize, usize, usize)"
+)]
+struct EditOffset {
+    start: usize,
+    end: usize,
+    new_start: usize,
+    new_end: usize,
+}
+
+impl From<(usize, usize, usize, usize)> for EditOffset {
+    fn from((start, end, new_start, new_end): (usize, usize, usize, usize)) -> Self {
+        Self {
+            start,
+            end,
+            new_start,
+            new_end,
+        }
+    }
+}
+
+impl From<EditOffset> for (usize, usize, usize, usize) {
+    fn from(offset: EditOffset) -> Self {
+        (offset.start, offset.end, offset.new_start, offset.new_end)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
@@ -138,7 +168,7 @@ pub struct Change {
     before: String,
     after: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    offsets: Vec<(usize, usize, usize, usize)>,
+    offsets: Vec<EditOffset>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -388,9 +418,13 @@ impl Workspace {
             }
             let index = change
                 .offsets
-                .partition_point(|&(start, _, _, _)| start <= hint.start);
-            if let Some(&(start, end, new_start, new_end)) =
-                index.checked_sub(1).map(|i| &change.offsets[i])
+                .partition_point(|offset| offset.start <= hint.start);
+            if let Some(&EditOffset {
+                start,
+                end,
+                new_start,
+                new_end,
+            }) = index.checked_sub(1).map(|i| &change.offsets[i])
             {
                 if hint.start == start {
                     hint.start = new_start;
@@ -2140,7 +2174,12 @@ fn apply_structured_patches(
             );
             let new_start = after.len();
             after.push_str(&edit.text);
-            offsets.push((edit.start, edit.end, new_start, after.len()));
+            offsets.push(EditOffset {
+                start: edit.start,
+                end: edit.end,
+                new_start,
+                new_end: after.len(),
+            });
             cursor = edit.end;
         }
         after.push_str(&before[cursor..]);
@@ -2178,6 +2217,33 @@ mod visibility_tests;
 #[cfg(test)]
 mod member_token_tests {
     use super::*;
+
+    #[test]
+    fn edit_offsets_preserve_transaction_array_format() {
+        let legacy = r#"{"path":"main.wi","before":"abcdef","after":"axyef","offsets":[[1,4,1,3],[6,6,5,5]]}"#;
+        let change: Change = serde_json::from_str(legacy).unwrap();
+        let first = &change.offsets[0];
+        assert_eq!(
+            (first.start, first.end, first.new_start, first.new_end),
+            (1, 4, 1, 3)
+        );
+        assert_eq!(serde_json::to_string(&change).unwrap(), legacy);
+        for invalid in [
+            "[]",
+            "[1,2,3]",
+            "[1,2,3,4,5]",
+            r#"{"start":1,"end":2,"new_start":3,"new_end":4}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<EditOffset>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        let empty: Change =
+            serde_json::from_str(r#"{"path":"main.wi","before":"a","after":"b"}"#).unwrap();
+        assert!(empty.offsets.is_empty());
+        assert!(!serde_json::to_string(&empty).unwrap().contains("offsets"));
+    }
 
     #[test]
     fn qualified_members_are_excluded_from_local_capture_candidates() {

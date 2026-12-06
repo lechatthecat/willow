@@ -472,6 +472,13 @@ impl Suggestions {
     }
 }
 
+struct PreparedFile {
+    source: String,
+    names: HashSet<String>,
+    ordinal: usize,
+    ranges: SourceRanges,
+    map_alias: Option<String>,
+}
 /// Generate one body replacement per function from exact compiler-owned ranges.
 /// Every identifier and input hash is checked before creating a transaction.
 pub fn prepare_request(
@@ -524,10 +531,22 @@ pub fn prepare_request(
             let ranges = SourceRanges::new(&source)?;
             files.insert(
                 body.path.clone(),
-                (source, names, 0usize, ranges, None::<String>),
+                PreparedFile {
+                    source,
+                    names,
+                    ordinal: 0,
+                    ranges,
+                    map_alias: None,
+                },
             );
         }
-        let (source, names, ordinal, ranges, map_alias) = files
+        let PreparedFile {
+            source,
+            names,
+            ordinal,
+            ranges,
+            map_alias,
+        } = files
             .get_mut(&body.path)
             .expect("the source file cache was populated before preparing its edits");
         // query emits each body in source order; filtering and grouping retain it.

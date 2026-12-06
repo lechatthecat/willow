@@ -107,7 +107,15 @@ fn wide_enum_stores_borrow_metadata_before_a_propagating_payload() {
             );
             assert_eq!(ctx.pending.len(), 2 * width);
             for work in ctx.pending.iter().step_by(2) {
-                let Work::EnumStore(_, _, _, _, ty, _) = work else {
+                let Work::EnumStore {
+                    local: _,
+                    class: _,
+                    variant: _,
+                    index: _,
+                    enum_ty: ty,
+                    span: _,
+                } = work
+                else {
                     panic!("expected store");
                 };
                 assert!(std::ptr::eq(*ty, &root.ty));
@@ -268,7 +276,7 @@ fn interface_argument_validation_skips_the_declared_result() {
         let work = ctx.pending.pop().unwrap();
         ctx.step(work).unwrap();
         assert!(
-            matches!(&ctx.pending[..], [Work::PrepareMethod { conversions, .. }, Work::Eval(..)] if conversions.is_empty())
+            matches!(&ctx.pending[..], [Work::PrepareMethod { conversions, .. }, Work::Eval { .. }] if conversions.is_empty())
         );
         assert_eq!(REBUILT_TYPE_NODES.get(), 0, "result depth {depth}");
 
@@ -314,12 +322,12 @@ fn queued_argument_coercions_use_the_validated_parameter() {
             [
                 Work::IndirectCall { callee, .. },
                 Work::CoerceSnapshotArgument(snapshot, 0),
-                Work::Eval(..),
+                Work::Eval { .. },
             ] => assert!(indirect && callee == snapshot),
             [
                 Work::DirectCall { .. },
                 Work::CoerceArgument(ParameterType::Declared(target)),
-                Work::Eval(..),
+                Work::Eval { .. },
             ] => assert!(!indirect && std::ptr::eq(*target, &params[0])),
             _ => panic!("expected callee, conversion, and operand"),
         }
@@ -374,19 +382,29 @@ fn wide_format_pushes_borrowed_segments_in_evaluation_order() {
             if literal_first {
                 assert!(matches!(
                     actions.next(),
-                    Some(Work::FormatLiteral(_, "α{{x}}", true, _))
+                    Some(Work::FormatLiteral {
+                        local: _,
+                        text: "α{{x}}",
+                        first: true,
+                        span: _
+                    })
                 ));
             }
             for (i, arg) in args[1..].iter().enumerate() {
                 assert!(
-                    matches!(actions.next(), Some(Work::Eval(child, false, false)) if std::ptr::eq(*child,arg))
+                    matches!(actions.next(), Some(Work::Eval { expr: child, place: false, root: false }) if std::ptr::eq(*child,arg))
                 );
                 assert!(
-                    matches!(actions.next(), Some(Work::FormatValue(_, None, first, _)) if *first == (i==0 && !literal_first))
+                    matches!(actions.next(), Some(Work::FormatValue { local: _, format: None, first, span: _ }) if *first == (i==0 && !literal_first))
                 );
                 assert!(matches!(
                     actions.next(),
-                    Some(Work::FormatLiteral(_, "!", false, _))
+                    Some(Work::FormatLiteral {
+                        local: _,
+                        text: "!",
+                        first: false,
+                        span: _
+                    })
                 ));
             }
             while let Some(work) = ctx.pending.pop() {

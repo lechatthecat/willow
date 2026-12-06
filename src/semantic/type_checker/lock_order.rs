@@ -628,15 +628,21 @@ pub(crate) fn collect(
         diagnostics: Vec::new(),
         external: HashMap::new(),
     };
+    struct LockBody<'a> {
+        id: FunctionId,
+        body: &'a Block,
+        params: &'a [Param],
+        generics: HashSet<&'a str>,
+    }
     let mut bodies = Vec::new();
     for item in &program.items {
         match item {
-            Item::Function(function) => bodies.push((
-                FunctionId::free(&function.name),
-                &function.body,
-                function.params.as_slice(),
-                function.type_params.iter().map(String::as_str).collect(),
-            )),
+            Item::Function(function) => bodies.push(LockBody {
+                id: FunctionId::free(&function.name),
+                body: &function.body,
+                params: function.params.as_slice(),
+                generics: function.type_params.iter().map(String::as_str).collect(),
+            }),
             Item::Class(class) => {
                 for field in &class.fields {
                     if field.is_static() && !field.is_mut() && field.initializer.as_ref().is_some_and(|expr| matches!(expr, Expr { kind: ExprKind::StaticCall { data: call },   .. } if BuiltinConstructor::resolve(&call.class, &call.method).is_some_and(BuiltinConstructor::scheduler_lock))) {
@@ -646,26 +652,26 @@ pub(crate) fn collect(
                     }
                 }
                 for method in &class.methods {
-                    bodies.push((
-                        FunctionId::method(TypeId::local(&class.name), &method.name),
-                        &method.body,
-                        method.params.as_slice(),
-                        class.type_params.iter().map(String::as_str).collect(),
-                    ));
+                    bodies.push(LockBody {
+                        id: FunctionId::method(TypeId::local(&class.name), &method.name),
+                        body: &method.body,
+                        params: method.params.as_slice(),
+                        generics: class.type_params.iter().map(String::as_str).collect(),
+                    });
                 }
                 for constructor in &class.constructors {
-                    bodies.push((
-                        FunctionId::method(TypeId::local(&class.name), "init"),
-                        &constructor.body,
-                        constructor.params.as_slice(),
-                        class.type_params.iter().map(String::as_str).collect(),
-                    ));
+                    bodies.push(LockBody {
+                        id: FunctionId::method(TypeId::local(&class.name), "init"),
+                        body: &constructor.body,
+                        params: constructor.params.as_slice(),
+                        generics: class.type_params.iter().map(String::as_str).collect(),
+                    });
                 }
             }
             Item::Interface(_) | Item::Enum(_) => {}
         }
     }
-    for &(id, ..) in &bodies {
+    for &LockBody { id, .. } in &bodies {
         analysis
             .functions
             .entry(id)
@@ -741,7 +747,13 @@ pub(crate) fn collect(
             );
         }
     }
-    for (id, body, params, generics) in bodies {
+    for LockBody {
+        id,
+        body,
+        params,
+        generics,
+    } in bodies
+    {
         let owner = analysis.functions[&id];
         analysis.body(owner, body, params, &generics);
     }

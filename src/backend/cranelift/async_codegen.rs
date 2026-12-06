@@ -149,13 +149,13 @@ pub(super) struct CoopMainDriverFrame {
     main_result: Option<(i32, Type)>,
 }
 
-type LirAsyncLayoutPlan = (
-    AsyncFrameLayout,
-    HashMap<LirLocalId, i32>,
-    HashMap<LirDeferId, i32>,
-    HashMap<LirLocalId, i32>,
-    Option<i32>,
-);
+struct LirAsyncLayoutPlan {
+    layout: AsyncFrameLayout,
+    offsets: HashMap<LirLocalId, i32>,
+    defer_offsets: HashMap<LirDeferId, i32>,
+    send_offsets: HashMap<LirLocalId, i32>,
+    cleanup_selector: Option<i32>,
+}
 
 struct ConstructorArguments {
     values: Vec<cranelift_codegen::ir::Value>,
@@ -474,13 +474,13 @@ impl UnitCodegenContext<'_> {
             offset
         });
         let layout = AsyncFrameLayout::try_new(reserved, &self.enum_infos)?;
-        Ok((
+        Ok(LirAsyncLayoutPlan {
             layout,
             offsets,
             defer_offsets,
             send_offsets,
             cleanup_selector,
-        ))
+        })
     }
 
     /// A proven nonwaiting main keeps native locals and loop optimizations.
@@ -650,8 +650,13 @@ impl UnitCodegenContext<'_> {
             name: p.name.clone(),
             ty: p.ty.clone().into(),
         }));
-        let (layout, lir_offsets, lir_defer_offsets, lir_send_offsets, cleanup_selector) =
-            self.lir_async_layout(&lir, slots, first_param_slot)?;
+        let LirAsyncLayoutPlan {
+            layout,
+            offsets: lir_offsets,
+            defer_offsets: lir_defer_offsets,
+            send_offsets: lir_send_offsets,
+            cleanup_selector,
+        } = self.lir_async_layout(&lir, slots, first_param_slot)?;
         let parameter_offsets: Vec<_> = lir
             .locals
             .iter()
@@ -859,8 +864,13 @@ impl UnitCodegenContext<'_> {
         // Lowered parameters always start at slot 2: instance methods include
         // the receiver as their first lowered parameter. Locals follow the
         // parameters, frame-backed across suspensions and keyed by LirLocalId.
-        let (layout, lir_offsets, lir_defer_offsets, lir_send_offsets, cleanup_selector) =
-            self.lir_async_layout(&lir, slots, first_parameter_slot)?;
+        let LirAsyncLayoutPlan {
+            layout,
+            offsets: lir_offsets,
+            defer_offsets: lir_defer_offsets,
+            send_offsets: lir_send_offsets,
+            cleanup_selector,
+        } = self.lir_async_layout(&lir, slots, first_parameter_slot)?;
         let parameter_offsets: Vec<_> = lir
             .locals
             .iter()

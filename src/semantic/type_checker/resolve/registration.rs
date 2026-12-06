@@ -220,14 +220,16 @@ impl TypeChecker {
         registered: &str,
         program: &Program,
     ) {
-        self.alias_module_spellings(&[(id, spelling, registered, program)]);
+        self.alias_module_spellings(&[ModuleAlias {
+            id,
+            spelling,
+            registered,
+            program,
+        }]);
     }
 
     /// Freeze every target before any source spelling shadows a declaration.
-    pub(crate) fn alias_module_spellings(
-        &mut self,
-        bindings: &[(crate::module::ModuleId, &str, &str, &Program)],
-    ) {
+    pub(crate) fn alias_module_spellings(&mut self, bindings: &[ModuleAlias<'_>]) {
         enum TypeTarget {
             Class(ClassInfo),
             Enum(EnumInfo),
@@ -244,55 +246,62 @@ impl TypeChecker {
         }
         let targets: Vec<_> = bindings
             .iter()
-            .filter(|(_, spelling, registered, _)| spelling != registered)
-            .map(|&(id, spelling, registered, program)| {
-                let mut types = Vec::new();
-                let mut functions = Vec::new();
-                let mut classes = Vec::new();
-                for item in &program.items {
-                    let declared = match item {
-                        Item::Class(c) => &c.name,
-                        Item::Interface(i) => &i.name,
-                        Item::Enum(e) => &e.name,
-                        Item::Function(f) if !f.type_params.is_empty() => &f.name,
-                        Item::Function(_) => continue,
-                    };
-                    let from = QualifiedName::join(registered, declared);
-                    let to = QualifiedName::join(spelling, declared);
-                    match item {
-                        Item::Function(f) if !f.type_params.is_empty() => {
-                            if let Some(template) = self.generics.functions.get(&from) {
-                                functions.push((to, std::rc::Rc::clone(template)));
+            .filter(|alias| alias.spelling != alias.registered)
+            .map(
+                |&ModuleAlias {
+                     id,
+                     spelling,
+                     registered,
+                     program,
+                 }| {
+                    let mut types = Vec::new();
+                    let mut functions = Vec::new();
+                    let mut classes = Vec::new();
+                    for item in &program.items {
+                        let declared = match item {
+                            Item::Class(c) => &c.name,
+                            Item::Interface(i) => &i.name,
+                            Item::Enum(e) => &e.name,
+                            Item::Function(f) if !f.type_params.is_empty() => &f.name,
+                            Item::Function(_) => continue,
+                        };
+                        let from = QualifiedName::join(registered, declared);
+                        let to = QualifiedName::join(spelling, declared);
+                        match item {
+                            Item::Function(f) if !f.type_params.is_empty() => {
+                                if let Some(template) = self.generics.functions.get(&from) {
+                                    functions.push((to, std::rc::Rc::clone(template)));
+                                }
                             }
-                        }
-                        Item::Function(_) => {}
-                        _ => {
-                            if let Some(info) = self.symbols.lookup_class(&from) {
-                                types.push((to.clone(), TypeTarget::Class(info.clone())));
-                            } else if let Some(info) = self.symbols.lookup_interface(&from) {
-                                types.push((to.clone(), TypeTarget::Interface(info.clone())));
-                            } else if let Some(info) = self.symbols.lookup_enum(&from) {
-                                types.push((to.clone(), TypeTarget::Enum(info.clone())));
-                            }
-                            if let Item::Class(c) = item
-                                && !c.type_params.is_empty()
-                                && let Some(template) = self.generics.classes.get(&from)
-                            {
-                                classes.push((to, std::rc::Rc::clone(template)));
+                            Item::Function(_) => {}
+                            _ => {
+                                if let Some(info) = self.symbols.lookup_class(&from) {
+                                    types.push((to.clone(), TypeTarget::Class(info.clone())));
+                                } else if let Some(info) = self.symbols.lookup_interface(&from) {
+                                    types.push((to.clone(), TypeTarget::Interface(info.clone())));
+                                } else if let Some(info) = self.symbols.lookup_enum(&from) {
+                                    types.push((to.clone(), TypeTarget::Enum(info.clone())));
+                                }
+                                if let Item::Class(c) = item
+                                    && !c.type_params.is_empty()
+                                    && let Some(template) = self.generics.classes.get(&from)
+                                {
+                                    classes.push((to, std::rc::Rc::clone(template)));
+                                }
                             }
                         }
                     }
-                }
-                Targets {
-                    id,
-                    spelling,
-                    registered,
-                    types,
-                    functions,
-                    classes,
-                    module: self.symbols.lookup_module(registered).cloned(),
-                }
-            })
+                    Targets {
+                        id,
+                        spelling,
+                        registered,
+                        types,
+                        functions,
+                        classes,
+                        module: self.symbols.lookup_module(registered).cloned(),
+                    }
+                },
+            )
             .collect();
         for target in targets {
             for (name, info) in target.types {

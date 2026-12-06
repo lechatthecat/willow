@@ -167,57 +167,67 @@ static VOID: Type = Type::Void;
 
 /// Every source body the contract checker scans: functions with their
 /// requires/ensures, constructors, methods and interface defaults.
-fn contract_body_roots(
-    program: &Program,
-) -> Vec<(
-    FunctionId,
-    crate::parser::ast::BodyId,
-    &Type,
-    crate::parser::iter::AstEvent<'_>,
-)> {
+struct ContractBodyRoot<'a> {
+    function: FunctionId,
+    body_id: crate::parser::ast::BodyId,
+    return_type: &'a Type,
+    root: crate::parser::iter::AstEvent<'a>,
+}
+
+fn contract_body_roots(program: &Program) -> Vec<ContractBodyRoot<'_>> {
     use crate::parser::iter::AstEvent;
     let mut pending = Vec::new();
     for item in &program.items {
         match item {
             Item::Function(f) => {
                 let id = FunctionId::free(&f.name);
-                pending.push((id, f.body.id, &f.return_type, AstEvent::Block(&f.body)));
+                pending.push(ContractBodyRoot {
+                    function: id,
+                    body_id: f.body.id,
+                    return_type: &f.return_type,
+                    root: AstEvent::Block(&f.body),
+                });
                 pending.extend(
                     f.requires
                         .iter()
                         .chain(&f.ensures)
-                        .map(|e| (id, f.body.id, &f.return_type, AstEvent::Expr(e))),
+                        .map(|e| ContractBodyRoot {
+                            function: id,
+                            body_id: f.body.id,
+                            return_type: &f.return_type,
+                            root: AstEvent::Expr(e),
+                        }),
                 );
             }
             Item::Class(c) => {
                 for constructor in &c.constructors {
-                    pending.push((
-                        FunctionId::method(TypeId::local(&c.name), "init"),
-                        constructor.body.id,
-                        &VOID,
-                        AstEvent::Block(&constructor.body),
-                    ));
+                    pending.push(ContractBodyRoot {
+                        function: FunctionId::method(TypeId::local(&c.name), "init"),
+                        body_id: constructor.body.id,
+                        return_type: &VOID,
+                        root: AstEvent::Block(&constructor.body),
+                    });
                 }
                 // Injected interface defaults are checked under the interface
                 // identity; their class copy is an unproven (has_unknown) node.
                 for m in c.methods.iter().filter(|m| !m.is_default_injected) {
-                    pending.push((
-                        FunctionId::method(TypeId::local(&c.name), &m.name),
-                        m.body.id,
-                        &m.return_type,
-                        AstEvent::Block(&m.body),
-                    ));
+                    pending.push(ContractBodyRoot {
+                        function: FunctionId::method(TypeId::local(&c.name), &m.name),
+                        body_id: m.body.id,
+                        return_type: &m.return_type,
+                        root: AstEvent::Block(&m.body),
+                    });
                 }
             }
             Item::Interface(i) => {
                 for m in &i.methods {
                     if let Some(body) = &m.default_body {
-                        pending.push((
-                            interface_default_effect_id(&i.name, &m.name),
-                            body.id,
-                            &m.return_type,
-                            AstEvent::Block(body),
-                        ));
+                        pending.push(ContractBodyRoot {
+                            function: interface_default_effect_id(&i.name, &m.name),
+                            body_id: body.id,
+                            return_type: &m.return_type,
+                            root: AstEvent::Block(body),
+                        });
                     }
                 }
             }
@@ -246,7 +256,7 @@ fn earliest_allocation(allocations: &mut HashMap<FunctionId, Span>, owner: Funct
 fn source_span_index(program: &Program) -> HashMap<(u32, usize, usize), Span> {
     use crate::parser::iter::{AstEvent, AstWalk};
     let mut index = HashMap::new();
-    for (_, _, _, root) in contract_body_roots(program) {
+    for ContractBodyRoot { root, .. } in contract_body_roots(program) {
         for event in AstWalk::new(root) {
             let span = match event {
                 AstEvent::Expr(expr) => expr.span(),
@@ -432,7 +442,13 @@ impl TypeChecker {
         let mut conversion_hubs = HashSet::new();
         // Loop invariants/variants are proof-only; lowering drops them.
         let mut ghosts = HashSet::new();
-        while let Some((owner, body_id, return_type, root)) = pending.pop() {
+        while let Some(ContractBodyRoot {
+            function: owner,
+            body_id,
+            return_type,
+            root,
+        }) = pending.pop()
+        {
             let mut walk = AstWalk::new(root);
             while let Some(event) = walk.next() {
                 #[cfg(test)]
@@ -581,18 +597,13 @@ impl TypeChecker {
                                 _ => None,
                             });
                         if let Some(id) = id {
-                            pending.push((
-                                FunctionId::lambda(id),
-                                id,
-                                match self.expr_types.get(&_lambda_id.to_owned()) {
+                            pending.push(ContractBodyRoot { function: FunctionId::lambda(id), body_id: id, return_type: match self.expr_types.get(&_lambda_id.to_owned()) {
                                     Some(Type::Fn(_, ret) | Type::Closure(_, ret)) => ret.as_ref(),
                                     _ => lambda.return_type.as_ref().unwrap_or(&VOID),
-                                },
-                                match &lambda.body {
+                                }, root: match &lambda.body {
                                     LambdaBody::Block(b) => AstEvent::Block(b),
                                     LambdaBody::Expr(e) => AstEvent::Expr(e),
-                                },
-                            ));
+                                } });
                         }
                         // Only a captured environment allocates per evaluation;
                         // a captureless value is one shared, permanent object.

@@ -661,15 +661,21 @@ pub(crate) fn resolve(
         let fields: std::sync::Arc<[usize]> = names.iter().map(|name| b.field(name)).collect();
         b.memberwise.insert(*span, fields);
     }
+    struct FlowRoot<'a> {
+        id: FunctionId,
+        params: &'a [Param],
+        event: AstEvent<'a>,
+        public: bool,
+    }
     let mut roots = Vec::new();
     for item in &program.items {
         match item {
-            Item::Function(f) if f.rust_bridge.is_none() => roots.push((
-                FunctionId::free_from_source_name(&f.name),
-                f.params.as_slice(),
-                AstEvent::Block(&f.body),
-                f.public(),
-            )),
+            Item::Function(f) if f.rust_bridge.is_none() => roots.push(FlowRoot {
+                id: FunctionId::free_from_source_name(&f.name),
+                params: f.params.as_slice(),
+                event: AstEvent::Block(&f.body),
+                public: f.public(),
+            }),
             Item::Class(c) => {
                 b.classes.insert(c.name.clone());
                 b.storage_escape |= c.public();
@@ -678,26 +684,26 @@ pub(crate) fn resolve(
                         b.open_methods
                             .insert(FunctionId::method(TypeId::local(&c.name), &m.name));
                     }
-                    roots.push((
-                        FunctionId::method(TypeId::local(&c.name), &m.name),
-                        m.params.as_slice(),
-                        AstEvent::Block(&m.body),
-                        m.public() || c.is_open() || m.is_open(),
-                    ));
+                    roots.push(FlowRoot {
+                        id: FunctionId::method(TypeId::local(&c.name), &m.name),
+                        params: m.params.as_slice(),
+                        event: AstEvent::Block(&m.body),
+                        public: m.public() || c.is_open() || m.is_open(),
+                    });
                 }
                 for m in &c.constructors {
-                    roots.push((
-                        FunctionId::method(TypeId::local(&c.name), "init"),
-                        m.params.as_slice(),
-                        AstEvent::Block(&m.body),
-                        false,
-                    ));
+                    roots.push(FlowRoot {
+                        id: FunctionId::method(TypeId::local(&c.name), "init"),
+                        params: m.params.as_slice(),
+                        event: AstEvent::Block(&m.body),
+                        public: false,
+                    });
                 }
             }
             _ => {}
         }
     }
-    for (owner, &(id, params, _, _)) in (0u32..).zip(&roots) {
+    for (owner, &FlowRoot { id, params, .. }) in (0u32..).zip(&roots) {
         b.solver.owner = owner;
         b.signature(id, params.len());
         for (p, reference) in params.iter().zip(
@@ -720,7 +726,13 @@ pub(crate) fn resolve(
         }
     }
     let mut owner = 0u32;
-    for (id, params, root, public) in roots {
+    for FlowRoot {
+        id,
+        params,
+        event: root,
+        public,
+    } in roots
+    {
         b.solver.owner = owner;
         owner += 1;
         b.root(id, params, root, public);

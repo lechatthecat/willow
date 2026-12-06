@@ -245,7 +245,13 @@ pub(crate) fn capture(
     let super_calls: std::collections::HashSet<_> =
         symbol_facts.super_calls.iter().copied().collect();
     let mut lambda_roots = HashMap::new();
-    while let Some((id, span, body_id, body)) = pending.pop() {
+    while let Some(CapturedBodyRoot {
+        id,
+        span,
+        body_id,
+        body,
+    }) = pending.pop()
+    {
         result.identities.insert(id, body_id);
         let body_span = match body {
             AstEvent::Block(b) => b.span,
@@ -346,7 +352,12 @@ pub(crate) fn capture(
                             child_id,
                             format!("<lambda {root}@{}:{}>", l.span.start, l.span.end),
                         );
-                        pending.push((child_id, l.span, child, event));
+                        pending.push(CapturedBodyRoot {
+                            id: child_id,
+                            span: l.span,
+                            body_id: child,
+                            body: event,
+                        });
                     } else {
                         bits |= RuntimeEffects::ALL.bits();
                     }
@@ -537,67 +548,74 @@ fn capture_compiler_effects(
     }
 }
 
+struct CapturedBodyRoot<'a> {
+    id: FunctionId,
+    span: Span,
+    body_id: BodyId,
+    body: AstEvent<'a>,
+}
+
 fn capture_body_roots<'a>(
     program: &'a Program,
     index: Option<&crate::compiler_db::ids::BodyIndex>,
-) -> Vec<(FunctionId, Span, BodyId, AstEvent<'a>)> {
+) -> Vec<CapturedBodyRoot<'a>> {
     let mut pending = Vec::new();
     for item in &program.items {
         match item {
-            Item::Function(f) => pending.push((
-                FunctionId::free(&f.name),
-                f.span,
-                f.body.id,
-                AstEvent::Block(&f.body),
-            )),
+            Item::Function(f) => pending.push(CapturedBodyRoot {
+                id: FunctionId::free(&f.name),
+                span: f.span,
+                body_id: f.body.id,
+                body: AstEvent::Block(&f.body),
+            }),
             Item::Class(c) => {
                 for field in &c.fields {
                     if let Some(expr) = &field.initializer
                         && let Some(body) = index.and_then(|i| i.initializer_body(expr.id()))
                     {
-                        pending.push((
-                            FunctionId::synthetic_method(
+                        pending.push(CapturedBodyRoot {
+                            id: FunctionId::synthetic_method(
                                 TypeId::local(&c.name),
                                 format!("$static${}", field.name),
                                 crate::qualified_name::SyntheticKind::StaticInitializer,
                             ),
-                            field.span,
-                            body,
-                            AstEvent::Expr(expr),
-                        ));
+                            span: field.span,
+                            body_id: body,
+                            body: AstEvent::Expr(expr),
+                        });
                     }
                 }
                 for m in &c.methods {
                     // Injected copies retain the original file's source span.
-                    pending.push((
-                        FunctionId::method(TypeId::local(&c.name), &m.name),
-                        m.span,
-                        m.body.id,
-                        AstEvent::Block(&m.body),
-                    ));
+                    pending.push(CapturedBodyRoot {
+                        id: FunctionId::method(TypeId::local(&c.name), &m.name),
+                        span: m.span,
+                        body_id: m.body.id,
+                        body: AstEvent::Block(&m.body),
+                    });
                 }
                 for init in &c.constructors {
-                    pending.push((
-                        FunctionId::method(TypeId::local(&c.name), "init"),
-                        init.span,
-                        init.body.id,
-                        AstEvent::Block(&init.body),
-                    ));
+                    pending.push(CapturedBodyRoot {
+                        id: FunctionId::method(TypeId::local(&c.name), "init"),
+                        span: init.span,
+                        body_id: init.body.id,
+                        body: AstEvent::Block(&init.body),
+                    });
                 }
             }
             Item::Interface(i) => {
                 for m in &i.methods {
                     if let Some(body) = &m.default_body {
-                        pending.push((
-                            FunctionId::synthetic_method(
+                        pending.push(CapturedBodyRoot {
+                            id: FunctionId::synthetic_method(
                                 TypeId::local(&i.name),
                                 format!("$default${}", m.name),
                                 crate::qualified_name::SyntheticKind::InterfaceDefault,
                             ),
-                            m.span,
-                            body.id,
-                            AstEvent::Block(body),
-                        ));
+                            span: m.span,
+                            body_id: body.id,
+                            body: AstEvent::Block(body),
+                        });
                     }
                 }
             }
@@ -845,10 +863,12 @@ impl CaptureExpressionContext<'_> {
                 if let Some(keyword) = e.spawn_keyword() {
                     result.semantic.spawn_sites.insert(e.span(), keyword);
                 }
-                result
-                    .semantic
-                    .call_sites
-                    .push((id, e.span(), *target, operation));
+                result.semantic.call_sites.push(semantic::CapturedCallSite {
+                    caller: id,
+                    span: e.span(),
+                    target: *target,
+                    operation,
+                });
             }
         }
         if let Expr {
@@ -1408,7 +1428,13 @@ type CallKey = (UnitId, FunctionId);
 /// item for an item import.
 type ImportAliases = HashMap<UnitId, HashMap<String, (UnitId, Option<String>)>>;
 /// Item imports to attach as rename sites: consumer, target, item and span.
-type ItemImports<'a> = Vec<(UnitId, UnitId, &'a str, Span)>;
+struct ItemImport<'a> {
+    unit: UnitId,
+    target: UnitId,
+    item: &'a str,
+    span: Span,
+}
+type ItemImports<'a> = Vec<ItemImport<'a>>;
 
 /// Source paths, hashes and token fingerprints of every checked unit.
 struct SourceIndex<'a> {
@@ -1610,7 +1636,12 @@ fn import_aliases<'a>(
             {
                 map.insert(local.to_string(), (target, Some(item.to_string())));
                 if full {
-                    item_imports.push((unit, target, item, import.span));
+                    item_imports.push(ItemImport {
+                        unit,
+                        target,
+                        item,
+                        span: import.span,
+                    });
                 }
                 if full
                     && let Some(declaration) = frontend
@@ -1999,7 +2030,13 @@ where
             HashMap::new();
         let mut unknown_masks = HashMap::<FunctionId, u8>::new();
         let mut located_unknown = std::collections::HashSet::new();
-        for (caller, span, target, _) in &capture.semantic.call_sites {
+        for semantic::CapturedCallSite {
+            caller,
+            span,
+            target,
+            ..
+        } in &capture.semantic.call_sites
+        {
             let recorded_unknown = capture
                 .graph
                 .get(caller)
@@ -2381,7 +2418,13 @@ fn attach_item_imports(
         .enumerate()
         .map(|(i, f)| ((f.module.clone(), f.name.clone()), i))
         .collect();
-    for (unit, target, item, span) in item_imports {
+    for ItemImport {
+        unit,
+        target,
+        item,
+        span,
+    } in item_imports
+    {
         if let Some(&i) = by_source.get(&(paths[&target].clone(), item.to_owned())) {
             functions[i].rename_imports.push(Location {
                 display: None,
@@ -2834,9 +2877,12 @@ mod tests {
         let unknown_span = sites.unknown_span.unwrap_or(Span::new(20, 30, 1, 1));
         let mut semantic = semantic::Captured::default();
         if let Some(spawned) = spawned_unknown {
-            semantic
-                .call_sites
-                .push((caller, unknown_span, None, "unknown".into()));
+            semantic.call_sites.push(semantic::CapturedCallSite {
+                caller,
+                span: unknown_span,
+                target: None,
+                operation: "unknown".into(),
+            });
             if spawned {
                 semantic.spawn_sites.insert(unknown_span, unknown_span);
             }
