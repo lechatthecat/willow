@@ -664,6 +664,16 @@ impl CaptureExpressionContext<'_> {
                 .and_then(|target| target.as_ref())
                 .and_then(crate::semantic::intrinsics::builtin_target_effects)
                 .map_or(0, |effects| effects.bits()),
+            // Both bare/imported calls and qualified static-call syntax resolve
+            // to the same output identity. Capture before namespace handling,
+            // which cannot classify the synthetic output owner.
+            Expr::Call(_) | Expr::StaticCall(_) if is_output_call(calls, e.id()) => calls
+                .get(&e.id())
+                .and_then(Option::as_ref)
+                .and_then(crate::semantic::intrinsics::builtin_target_effects)
+                .map_or(0, |effects| {
+                    effects.intersection(RuntimeEffects::ALL).bits()
+                }),
             Expr::StaticCall(_) => calls
                 .get(&e.id())
                 .and_then(|target| target.as_ref())
@@ -676,15 +686,6 @@ impl CaptureExpressionContext<'_> {
                     crate::semantic::intrinsics::builtin_static_effects(target, builtin_aliases)
                 })
                 .map_or(0, |effects| effects.bits()),
-            // `print`/`println` parse as calls to the resolved `$output`
-            // builtin; a user function of the same name never resolves here.
-            Expr::Call(c) if is_output_call(calls, c.id) => calls
-                .get(&c.id)
-                .and_then(|target| target.as_ref())
-                .and_then(crate::semantic::intrinsics::builtin_target_effects)
-                .map_or(0, |effects| {
-                    effects.intersection(RuntimeEffects::ALL).bits()
-                }),
             Expr::Call(c)
                 if symbols
                     .lookup_func(&c.callee)
@@ -854,7 +855,7 @@ impl CaptureExpressionContext<'_> {
             Expr::ObjectLiteral(_) => "object-literal-allocation",
             Expr::Select(_) => "select",
             Expr::Print(..) => "print",
-            Expr::Call(c) if is_output_call(calls, c.id) => "print",
+            Expr::Call(_) | Expr::StaticCall(_) if is_output_call(calls, e.id()) => "print",
             Expr::Binary(b) if matches!(types.get(&b.id), Some(Type::String)) => {
                 "string-concatenation"
             }

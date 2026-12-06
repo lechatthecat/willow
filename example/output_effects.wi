@@ -1,0 +1,19 @@
+// Bare, imported and qualified output share call-site effect evidence.
+// willow effects relay --source example/output_effects.wi --explain
+import std::io as out;
+import std::io::println as line;
+
+fn leaf() { std::io::println(1); }
+fn middle() { leaf(); }
+fn relay() { middle(); }
+fn task_output() { yield(); out::println(2); }
+fn closure_output() { let emit = || { line(3); }; emit(); }
+fn loop_output() { for n in 0..2 { out::print(n); } }
+fn quiet() -> i64 { return 4; }
+fn main() {
+    relay();
+    (spawn task_output()).join();
+    closure_output();
+    loop_output();
+    println(quiet());
+}

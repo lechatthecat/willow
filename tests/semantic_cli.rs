@@ -8473,3 +8473,175 @@ fn dispatch_effects_generic_imports_keep_distinct_interface_keys() {
         );
     }
 }
+
+#[test]
+fn output_effects_resolved_forms_keep_call_site_evidence() {
+    use willow_compiler::semantic::effects::RuntimeEffects as E;
+    for (imports, operation) in [
+        ("", "print"),
+        ("", "println"),
+        ("", "std::io::print"),
+        ("", "std::io::println"),
+        ("import std::io as out;", "out::print"),
+        ("import std::io as out;", "out::println"),
+        ("import std::io::print;", "print"),
+        ("import std::io::println;", "println"),
+        ("import std::io::print as write;", "write"),
+        ("import std::io::println as line;", "line"),
+        ("import std::io::print as println;", "println"),
+        ("import std::io::println as print;", "print"),
+    ] {
+        for context in ["direct", "suspending", "lambda", "loop", "spawn"] {
+            let call = format!("{operation}(1)");
+            let body = match context {
+                "direct" => format!("{call};"),
+                "suspending" => format!("yield(); {call};"),
+                "lambda" => format!("let emit = || {{ {call}; }}; emit();"),
+                "loop" => format!("for n in 0..2 {{ {call}; }}"),
+                "spawn" => format!("(spawn {call}).join();"),
+                _ => unreachable!(),
+            };
+            let source = format!(
+                "{imports}\nfn emit() {{ {body} }}\nfn main() {{ (spawn emit()).join(); }}\n"
+            );
+            let f = Fixture::new();
+            fs::write(f.0.join("src/main.wi"), &source).unwrap();
+            for source_mode in [false, true] {
+                // Query the lambda body itself: function-value callers retain
+                // their deliberately conservative indirect-call state.
+                let selector = if context == "lambda" {
+                    let start = source.find("||").unwrap();
+                    let column = start - source[..start].rfind('\n').unwrap();
+                    format!(
+                        "{}:2:{column}",
+                        if source_mode {
+                            "main.wi"
+                        } else {
+                            "src/main.wi"
+                        }
+                    )
+                } else {
+                    "main::emit".into()
+                };
+                let mut args = vec!["effects", &selector, "--explain"];
+                if source_mode {
+                    args.extend(["--source", "src/main.wi"]);
+                }
+                let value = f.json(&args, 0);
+                let result = &value["result"];
+                assert_eq!(result["status"], "ok", "{source}: {value}");
+                assert!(!value.to_string().contains("missing-witness"), "{value}");
+                for effect in [E::MAY_IO, E::MAY_BLOCK] {
+                    let state = result["effects"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|e| e["effect"] == effect.bits())
+                        .unwrap();
+                    assert_eq!(state["state"], "may", "{source}: {value}");
+                    assert_eq!(state["unknown_reasons"], serde_json::json!([]), "{value}");
+                    let witness = &state["witness"];
+                    assert_eq!(witness["operation"], "print", "{source}: {value}");
+                    let location = &witness["location"];
+                    assert_eq!(
+                        location["path"],
+                        if source_mode {
+                            "main.wi"
+                        } else {
+                            "src/main.wi"
+                        }
+                    );
+                    assert_eq!(
+                        location["start"],
+                        source.find(&call).unwrap(),
+                        "{source}: {value}"
+                    );
+                    assert_eq!(location["line"], 2, "{value}");
+                    let evidence = result["effect_evidence"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|e| e["effect"] == effect.bits())
+                        .unwrap();
+                    assert!(evidence["via_function"].is_string(), "{value}");
+                    assert_eq!(
+                        evidence["witness"]["cause"]["location"], *location,
+                        "{value}"
+                    );
+                }
+                let output = f.run(&args);
+                assert!(output.status.success());
+                let text = String::from_utf8(output.stdout).unwrap();
+                assert!(
+                    text.contains("may-io: may") && text.contains("may-block: may"),
+                    "{text}"
+                );
+                assert!(!text.contains("missing-witness"), "{text}");
+                args[0] = "impact";
+                let impact = f.json(&args, 0);
+                let node = impact["result"]["impact"]["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|node| node["distance"] == 0)
+                    .unwrap();
+                assert_eq!(node["effects"], result["effects"], "{source}: {impact}");
+            }
+        }
+    }
+}
+
+#[test]
+fn output_effects_call_chain_and_quiet_functions() {
+    use willow_compiler::semantic::effects::RuntimeEffects as E;
+    let f = Fixture::new();
+    let source = include_str!("../example/output_effects.wi");
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    let mut ids = Vec::new();
+    for name in ["leaf", "middle", "relay"] {
+        let value = f.json(&["effects", name, "--explain"], 0);
+        ids.insert(0, value["result"]["selected"]["id"].clone());
+        for bit in [E::MAY_IO, E::MAY_BLOCK] {
+            let evidence = value["result"]["effect_evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["effect"] == bit.bits())
+                .unwrap();
+            assert_eq!(evidence["call_chain"], serde_json::json!(ids), "{value}");
+            assert_eq!(evidence["via_function"], *ids.last().unwrap(), "{value}");
+            assert_eq!(
+                evidence["witness"]["cause"]["location"]["start"],
+                source.find("std::io::println(1)").unwrap(),
+                "{value}"
+            );
+        }
+    }
+    let value = f.json(&["effects", "quiet"], 0);
+    assert_eq!(value["result"]["bounds"]["runtime"], 0, "{value}");
+    let output = f.run(&["effects", "quiet"]);
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("may-io: none")
+    );
+    for source in [
+        "fn print(n: i64) {} fn main() { print(1); }",
+        "fn println(n: i64) {} fn main() { println(1); }",
+        "fn quiet(n: i64) {} fn main() { let println = quiet; println(1); }",
+        "import std::io::println as line; fn quiet(n: i64) {} fn main() { let line = quiet; line(1); }",
+        "class Writer { pub static fn println(n: i64) {} } fn main() { Writer::println(1); }",
+    ] {
+        fs::write(f.0.join("src/main.wi"), source).unwrap();
+        let value = f.json(&["effects", "main::main"], 0);
+        for bit in [E::MAY_IO, E::MAY_BLOCK] {
+            let state = value["result"]["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["effect"] == bit.bits())
+                .unwrap();
+            assert_eq!(state["state"], "none", "{source}: {value}");
+        }
+    }
+}

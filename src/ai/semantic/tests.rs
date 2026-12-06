@@ -779,3 +779,86 @@ fn function_field_effects_header_reflects_remaining_unresolved_site() {
     assert_eq!(result["result"]["status"], "unknown", "{result}");
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn output_effects_evidence_counts_scale_with_sites_and_edges() {
+    let directory =
+        std::env::temp_dir().join(format!("willow-output-evidence-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("main.wi");
+    for shape in ["repeated", "chain", "fanout"] {
+        for n in [8, 32, 128] {
+            let source = match shape {
+                "repeated" => format!("fn main() {{ {} }}", "std::io::println(1);".repeat(n)),
+                "chain" => {
+                    let mut source = String::from("fn node0() { std::io::println(1); }\n");
+                    for i in 1..n {
+                        source.push_str(&format!("fn node{i}() {{ node{}(); }}\n", i - 1));
+                    }
+                    source.push_str(&format!("fn main() {{ node{}(); }}", n - 1));
+                    source
+                }
+                "fanout" => {
+                    let mut source = String::new();
+                    let mut calls = String::new();
+                    for i in 0..n {
+                        source.push_str(&format!("fn node{i}() {{ std::io::println(1); }}\n"));
+                        calls.push_str(&format!("node{i}();"));
+                    }
+                    source.push_str(&format!("fn main() {{ {calls} }}"));
+                    source
+                }
+                _ => unreachable!(),
+            };
+            std::fs::write(&path, source).unwrap();
+            let snapshot = crate::CompilerSession::new(
+                path.to_str().unwrap(),
+                "",
+                &crate::CompilerOptions::debug(),
+                None,
+            )
+            .analysis_with_emitter(&mut crate::diagnostics::HumanEmitter)
+            .unwrap();
+            let function = snapshot
+                .functions
+                .iter()
+                .find(|f| f.name == "main")
+                .unwrap()
+                .id
+                .clone();
+            let output_witnesses = snapshot
+                .semantic
+                .witnesses
+                .values()
+                .flatten()
+                .filter(|fact| {
+                    fact.witness
+                        .operation()
+                        .is_some_and(|op| op.as_str() == "print")
+                })
+                .count();
+            assert_eq!(output_witnesses, if shape == "fanout" { 2 * n } else { 2 });
+            let edges: usize = snapshot.functions.iter().map(|f| f.callees.len()).sum();
+            let revision = snapshot.revision.clone();
+            let mut session = QuerySession::new(snapshot).unwrap();
+            let value = session.query(QueryRequest::Effects { revision, function });
+            let evidence = value["result"]["effect_evidence"].as_array().unwrap();
+            assert_eq!(evidence.len(), 2, "{value}");
+            let chain = evidence[0]["call_chain"].as_array().unwrap().len();
+            assert_eq!(
+                chain,
+                match shape {
+                    "chain" => n + 1,
+                    "fanout" => 2,
+                    _ => 1,
+                }
+            );
+            assert!(session.effect_edge_visits <= edges);
+            println!(
+                "output shape={shape} n={n} stored_witnesses={output_witnesses} edges={edges} visits={} emitted_chain={chain}",
+                session.effect_edge_visits
+            );
+        }
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
