@@ -49,18 +49,16 @@ on a channel and points at the line that does.
 
 These run on all code, with no annotations:
 
-| Check | Rule | Limits |
-| --- | --- | --- |
-| [E2402 / E2408](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A task captures only shareable values, or values lent to it until it is joined. A transferred value can't be used through old aliases. Tasks can't reach non-`Sync` immutable statics. | The analysis is conservative and can reject safe code. Native shared memory isn't analyzed. |
-| [E2604](guide/concurrency.md#e2604-a-lock-body-never-waits) | A `lock` body never waits, including inside the functions it calls. Calls with unknown effects are rejected. | Console output is allowed. Rust functions marked `#[willow::assume(no_block)]` are trusted. Long computations are allowed. |
-| [E2605](guide/concurrency.md#e2605-nested-locks-follow-one-acyclic-order) | Nested locks follow one acyclic order and never reacquire a held lock. | Locks the analysis can't tell apart can't be nested; use a [group lock](guide/concurrency.md#acquiring-multiple-locks) instead. |
+| Check | Rule |
+| --- | --- |
+| [E2402 / E2408](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A task captures only shareable values, or values lent to it until it is joined. A transferred value can't be used through old aliases. |
+| [E2604](guide/concurrency.md#e2604-a-lock-body-never-waits) | A `lock` body never waits, including inside the functions it calls. |
+| [E2605](guide/concurrency.md#e2605-nested-locks-follow-one-acyclic-order) | Nested locks follow one acyclic order and never reacquire a held lock. |
 
 Where you want more, add contracts:
 
 - [`@effects(no_block, no_alloc, no_panic, ...)`](guide/concurrency.md#effect-contracts-declare-the-property-on-any-function):
-  the function and everything it calls lacks these effects. Unknown effects
-  are rejected; native declarations are trusted, and `no_alloc` covers Willow
-  allocation, not native allocation.
+  the function and everything it calls lacks these effects.
 - [`requires` / `ensures`](guide/concurrency.md#pure-and-run-time-contracts):
   checked at run time.
 - [`@verified`](guide/concurrency.md#verified-prove-a-contract-with-z3):
@@ -69,9 +67,6 @@ Where you want more, add contracts:
 At run time, if `main` and all its tasks are stuck on channels or joins, the
 program prints which tasks wait on what and exits
 ([deadlock detection](guide/concurrency.md#runtime-channeljoin-deadlock-detection)).
-[E2607](guide/concurrency.md#e2607-a-bug-finder-for-some-permanent-waits)
-reports some permanent waits at compile time; it is a bug finder, so a program
-without it can still hang.
 
 These checks don't rule out every deadlock or data race. See
 [current limits](#current-limits).
