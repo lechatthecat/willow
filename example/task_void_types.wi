@@ -1,0 +1,14 @@
+// Unit task results keep the same spelling in source and semantic CLI output.
+fn done() -> void {
+    yield();
+}
+
+fn relay() -> void {
+    let task: Task<void> = spawn done();
+    task.join();
+}
+
+fn main() {
+    relay();
+    println("done");
+}

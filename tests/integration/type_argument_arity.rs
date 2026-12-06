@@ -446,7 +446,7 @@ fn missing_task_arguments_render_actionable_help_without_cascade() {
         stderr.contains("type `Task` requires type arguments"),
         "{stderr}"
     );
-    assert!(stderr.contains("Task<()>"), "{stderr}");
+    assert!(stderr.contains("Task<void>"), "{stderr}");
     assert!(
         !stderr.contains("did you mean") && !stderr.contains("E0350") && !stderr.contains(NO_ICE),
         "{stderr}"

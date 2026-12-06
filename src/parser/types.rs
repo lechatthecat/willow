@@ -182,10 +182,12 @@ impl Parser {
                         Type::Named(name)
                     }
                 }
-                _ => return Err(self.err(
-                    ErrorCode::E0107,
-                    "expected type (`i64`, `f64`, `bool`, `void` / `()`, `fn(...)`, or type name)",
-                )),
+                _ => {
+                    return Err(self.err(
+                        ErrorCode::E0107,
+                        "expected type (`i64`, `f64`, `bool`, `void`, `fn(...)`, or type name)",
+                    ));
+                }
             };
             loop {
                 while self.eat(TokenKind::Question) {
@@ -335,10 +337,8 @@ mod tests {
         for ty in ["(,)", "(i64,, bool)", "(i64, bool,,)"] {
             let errors = check(&format!("fn consume(t: {ty}) {{}} fn main() {{}}"));
             assert!(!errors.is_empty(), "{ty}");
-            assert!(
-                errors[0].message.contains("`void` / `()`"),
-                "{ty}: {errors:?}"
-            );
+            assert!(errors[0].message.contains("`void`"), "{ty}: {errors:?}");
+            assert!(!errors[0].message.contains("`()`"), "{ty}: {errors:?}");
         }
     }
 

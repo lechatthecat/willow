@@ -46,7 +46,7 @@ pub(super) fn present_witness_types(snapshot: &mut Snapshot, names: &TypeNames) 
         let module = witness
             .location()
             .and_then(|location| modules.get(location.path.as_str()).copied());
-        let operand = awaited.operand.as_ref().map(|ty| names.awaited(ty, module));
+        let operand = awaited.operand.as_ref().map(|ty| names.render(ty, module));
         let operand_name = operand.as_deref().unwrap_or("an unresolved operand type");
         witness.reason = Some(if awaited.parks {
             format!(
@@ -234,6 +234,10 @@ impl TypeNames {
                     work.extend([Work::Text(">"), Work::Type(element)]);
                 }
                 Type::Generic(name, args) if crate::parser::tuples::is_tuple(name) => {
+                    if args.is_empty() {
+                        out.push_str("void");
+                        continue;
+                    }
                     out.push('(');
                     work.push(Work::Text(if args.len() == 1 { ",)" } else { ")" }));
                     list(&mut work, args);
@@ -252,20 +256,6 @@ impl TypeNames {
             }
         }
         out
-    }
-
-    /// Keep the source unit spelling for task payloads; Future<void> retains
-    /// its existing spelling. All other nodes use the canonical type renderer.
-    fn awaited(&self, ty: &Type, module: Option<&str>) -> String {
-        match ty {
-            Type::Generic(name, args)
-                if matches!(args.as_slice(), [Type::Void])
-                    && crate::semantic::type_checker::awaitable_task_type(ty).is_some() =>
-            {
-                format!("{}<()>", self.name(name, module))
-            }
-            _ => self.render(ty, module),
-        }
     }
 
     /// Generic binders belong to declarations, not to callable value types.
@@ -338,6 +328,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn witness_types_use_canonical_void_in_tasks_and_nested_types() {
+        use super::super::evidence::{AwaitType, EffectFact, Witness, WitnessKind};
+        let payloads = [
+            (Type::Void, "void"),
+            (Type::I64, "i64"),
+            (Type::Bool, "bool"),
+            (Type::String, "String"),
+            (
+                Type::Generic("Option".into(), vec![Type::Void]),
+                "Option<void>",
+            ),
+            (
+                Type::Generic("$Tuple2".into(), vec![Type::I64, Type::Void]),
+                "(i64, void)",
+            ),
+            (Type::Fn(vec![], Box::new(Type::Void)), "fn() -> void"),
+            (
+                Type::Closure(vec![Type::Void], Box::new(Type::Void)),
+                "fn(void) -> void",
+            ),
+        ];
+        for head in ["Task", "Future", "JoinHandle"] {
+            for (payload, spelling) in &payloads {
+                let ty = Type::Generic(head.into(), vec![payload.clone()]);
+                let expected = format!("{head}<{spelling}>");
+                assert_eq!(names().render(&ty, None), expected);
+                assert_eq!(crate::semantic::type_checker::type_name(&ty), expected);
+                for parks in [false, true] {
+                    let mut witness = Witness::new(WitnessKind::RuntimeCapability);
+                    witness.awaited = Some(AwaitType {
+                        operand: Some(ty.clone()),
+                        parks,
+                    });
+                    let mut snapshot = Snapshot {
+                        edit_context: None,
+                        version: 1,
+                        compiler: String::new(),
+                        compatibility: String::new(),
+                        workspace: String::new(),
+                        revision: String::new(),
+                        sources: BTreeMap::new(),
+                        functions: vec![],
+                        semantic: Default::default(),
+                    };
+                    snapshot.semantic.witnesses.insert(
+                        "work".into(),
+                        vec![EffectFact {
+                            effect: 1,
+                            witness,
+                            paths: None,
+                        }],
+                    );
+                    present_witness_types(&mut snapshot, &names());
+                    let witness = &snapshot.semantic.witnesses["work"][0].witness;
+                    assert_eq!(witness.awaited_type, Some(Some(expected.clone())));
+                    let prefix = if parks {
+                        "Waiting on"
+                    } else {
+                        "Conservative await bound for"
+                    };
+                    assert!(
+                        witness
+                            .reason
+                            .as_deref()
+                            .unwrap()
+                            .starts_with(&format!("{prefix} {expected}"))
+                    );
+                    let wire = serde_json::to_value(witness).unwrap();
+                    assert_eq!(wire["awaited_type"], expected);
+                    assert_eq!(wire["reason"], witness.reason.as_deref().unwrap());
+                    assert!(witness.awaited.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn witness_type_projection_preserves_nullable_fields_and_storage() {
         use super::super::evidence::{AwaitType, EffectFact, Witness, WitnessKind};
         for count in [1, 16, 256, 1024] {
@@ -346,7 +413,7 @@ mod tests {
                 vec![Type::Generic(
                     "Result".into(),
                     vec![
-                        Type::Generic("$local::model::Box".into(), vec![Type::I64]),
+                        Type::Generic("$local::model::Box".into(), vec![Type::Void]),
                         Type::String,
                     ],
                 )],
@@ -401,12 +468,12 @@ mod tests {
             for fact in &facts[..count] {
                 assert_eq!(
                     fact.witness.awaited_type.as_ref().unwrap().as_deref(),
-                    Some("Task<Result<model::Box<i64>, String>>")
+                    Some("Task<Result<model::Box<void>, String>>")
                 );
                 assert_eq!(
                     fact.witness.reason.as_deref(),
                     Some(
-                        "Waiting on Task<Result<model::Box<i64>, String>> lowers to a scheduler suspension: the task parks until the operation completes; no OS thread blocks."
+                        "Waiting on Task<Result<model::Box<void>, String>> lowers to a scheduler suspension: the task parks until the operation completes; no OS thread blocks."
                     )
                 );
                 assert_eq!(fact.effect, 1);
@@ -518,7 +585,7 @@ mod tests {
         let cases = [
             (pair.clone(), "(i64, bool)"),
             (Type::Generic("$Tuple1".into(), vec![Type::I64]), "(i64,)"),
-            (Type::Generic("$Tuple0".into(), vec![]), "()"),
+            (Type::Generic("$Tuple0".into(), vec![]), "void"),
             (Type::Array(Box::new(pair.clone())), "Array<(i64, bool)>"),
             (
                 Type::Generic("Box".into(), vec![pair.clone()]),
@@ -550,6 +617,7 @@ mod tests {
         ];
         for (ty, expected) in cases {
             assert_eq!(names().render(&ty, None), expected);
+            assert_eq!(crate::semantic::type_checker::type_name(&ty), expected);
         }
     }
 

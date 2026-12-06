@@ -2429,6 +2429,129 @@ fn semantic_await_witness_types_match_type_queries() {
 }
 
 #[test]
+fn semantic_void_types_use_source_spelling_in_every_output_format() {
+    for (declaration, expected) in [
+        ("fn work() {}", "Task<void>"),
+        ("fn work() -> void {}", "Task<void>"),
+        ("fn work() -> () {}", "Task<void>"),
+        (
+            "fn work() -> Option<void> { return None; }",
+            "Task<main::Option<void>>",
+        ),
+        (
+            "fn work() -> fn() -> void { return done; } fn done() {}",
+            "Task<fn() -> void>",
+        ),
+    ] {
+        let f = Fixture::new();
+        fs::write(
+            f.0.join("src/main.wi"),
+            format!("{declaration}\nfn relay() {{ let task = spawn work(); task.join(); }}\nfn main() {{ relay(); }}\n"),
+        ).unwrap();
+        for format in ["human", "json", "ndjson"] {
+            for (command, selector) in [
+                ("effects", "main::relay"),
+                ("effects", "main::main"),
+                ("impact", "main::relay"),
+                ("type", "main::relay::task"),
+                ("symbol", "main::relay::task"),
+            ] {
+                for explain in [false, true] {
+                    let mut args = vec![command, selector, "--format", format, "--all"];
+                    if explain {
+                        args.push("--explain");
+                    }
+                    let output = f.run(&args);
+                    let text = String::from_utf8(output.stdout).unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{args:?}: {text} {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    for legacy in ["<()>", "-> ()", ", ()", "((),"] {
+                        assert!(!text.contains(legacy), "{args:?}: {text}");
+                    }
+                    if command == "effects" && (explain || format == "human") {
+                        assert!(
+                            text.contains(&format!("Waiting on {expected}")),
+                            "{args:?}: {text}"
+                        );
+                        if format != "human" {
+                            let value: Value = serde_json::from_str(&text).unwrap();
+                            let witnesses = value["result"]["effect_evidence"].as_array().unwrap();
+                            assert!(
+                                witnesses
+                                    .iter()
+                                    .any(|fact| fact["witness"]["awaited_type"] == expected),
+                                "{text}"
+                            );
+                        }
+                    } else if matches!(command, "type" | "symbol") {
+                        assert!(text.contains(expected), "{args:?}: {text}");
+                    } else if command == "impact" {
+                        assert!(
+                            text.contains("main::relay") && text.contains("main::main"),
+                            "{args:?}: {text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn void_type_diagnostics_use_source_spelling_in_every_output_format() {
+    let f = Fixture::new();
+    for (source, expected) in [
+        ("fn work(task: Task) {} fn main() {}", "Task<void>"),
+        ("fn work(task: (,)) {} fn main() {}", "`void`"),
+        (
+            "fn done() {} fn work() { let task: i64 = spawn done(); } fn main() {}",
+            "Task<void>",
+        ),
+    ] {
+        fs::write(f.0.join("src/main.wi"), source).unwrap();
+        for format in ["human", "json", "ndjson"] {
+            let output = f.run(&["effects", "main::work", "--format", format]);
+            assert!(!output.status.success());
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(text.contains(expected), "{format}: {text}");
+            assert!(
+                !text.contains("Task<()>") && !text.contains("`()`"),
+                "{format}: {text}"
+            );
+            if format != "human" {
+                let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(value["status"], "error", "{value}");
+            }
+        }
+        let output = f.run(&["check", ".", "--format", "ndjson"]);
+        assert!(!output.status.success());
+        let events: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let diagnostics: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "diagnostic")
+            .collect();
+        assert!(!diagnostics.is_empty(), "{events:?}");
+        let text = serde_json::to_string(&diagnostics).unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert!(
+            !text.contains("Task<()>") && !text.contains("`()`"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn await_block_bounds_explain_lowering_without_blaming_locks() {
     use willow_compiler::semantic::effects::RuntimeEffects;
     for (mode, ty) in [
@@ -2440,7 +2563,7 @@ fn await_block_bounds_explain_lowering_without_blaming_locks() {
             ("", "sleep(0);", "void"),
             ("", "sleep(1);", "void"),
             ("", "yield();", "void"),
-            ("let timer = spawn sleep(0);", "timer.join();", "Task<()>"),
+            ("let timer = spawn sleep(0);", "timer.join();", "Task<void>"),
         ] {
             let f = Fixture::new();
             fs::write(f.0.join("src/main.wi"), format!("fn fees(m: {ty}<i64>) {{ {mode} m as value {{ }} }}\nfn transfer(m: {ty}<i64>) {{\n{setup}\n{wait}\n{mode} m as value {{ }}\n}}\nfn relay(m: {ty}<i64>) {{ spawn transfer(m); }}\nfn main() {{}}\n")).unwrap();
@@ -2531,8 +2654,8 @@ fn async_task_await_parks_instead_of_blocking() {
     };
     for (name, awaited) in [
         ("a1", "Task<i64>"),
-        ("a2", "Task<()>"),
-        ("a3", "Task<()>"),
+        ("a2", "Task<void>"),
+        ("a3", "Task<void>"),
         ("a4", "Task<i64>"),
         ("a5", "Task<i64>"),
         ("a6", "Task<i64>"),
@@ -4419,7 +4542,7 @@ fn effect_witness_precision_shadowed_scheduler_names_are_task_awaits() {
         .iter()
         .find(|e| e["witness"]["cause"]["operation"] == "await")
         .unwrap();
-    assert_eq!(suspend["witness"]["awaited_type"], "Task<()>", "{value}");
+    assert_eq!(suspend["witness"]["awaited_type"], "Task<void>", "{value}");
     // The same spelling with an ordinary result cannot fabricate a wait site.
     fs::write(
         f.0.join("src/main.wi"),

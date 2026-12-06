@@ -838,7 +838,7 @@ fn missing_task_arguments_cover_annotation_positions() {
             .collect();
         assert_eq!(errors.len(), 1, "{source}: {diagnostics:?}");
         assert_eq!(errors[0].code, ErrorCode::E0201);
-        assert!(errors[0].helps.iter().any(|h| h.contains("Task<()>")));
+        assert!(errors[0].helps.iter().any(|h| h.contains("Task<void>")));
         assert!(
             !diagnostics.iter().any(|d| d.code == ErrorCode::E0350),
             "{diagnostics:?}"

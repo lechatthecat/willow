@@ -112,6 +112,10 @@ pub(super) fn type_name_with<'a, N: std::fmt::Display>(
                 }
                 Type::Generic(name, args) => {
                     let tuple = crate::parser::tuples::is_tuple(&name.to_string());
+                    if tuple && args.is_empty() {
+                        output.push_str("void");
+                        continue;
+                    }
                     work.push(Part::Text(if tuple { ")" } else { ">" }));
                     if tuple && args.len() == 1 {
                         work.push(Part::Text(","));

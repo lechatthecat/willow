@@ -2671,7 +2671,7 @@ fn imported_class_info_from_decl(
 
 fn missing_builtin_type_arguments(name: &str) -> Option<&'static str> {
     match B::from_name(name) {
-        Some(B::Task) => Some("()"),
+        Some(B::Task) => Some("void"),
         Some(B::Map | B::FrozenMap) => Some("K, V"),
         Some(B::Result) => Some("T, E"),
         Some(
