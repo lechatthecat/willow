@@ -40,13 +40,37 @@ fn effects(snapshot: Snapshot, name: &str) -> serde_json::Value {
         .take()
 }
 
+// A complete workspace bound can still lack a source witness at an indirect
+// call. Its header must report that uncertainty, without losing the bound.
+fn assert_bounded_status(result: &serde_json::Value) {
+    let reasons: Vec<_> = result["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|e| e["unknown_reasons"].as_array().unwrap())
+        .collect();
+    assert!(
+        reasons.iter().all(|r| r["code"] == "indirect-call"),
+        "{result}"
+    );
+    assert_eq!(
+        result["status"],
+        if reasons.is_empty() {
+            "ok"
+        } else {
+            "incomplete"
+        },
+        "{result}"
+    );
+}
+
 #[test]
 fn closure_effects_comparator_and_route_are_known() {
     let source = "fn before(f: fn(i64, i64) -> bool) -> bool { return f(1, 2); }\nclass Dijkstra { pub fn route(self) -> bool { let offset = 1; return before(|a: i64, b: i64| a + offset < b); } }\nfn main() { let d = new Dijkstra(); println(d.route()); }";
     let snapshot = snapshot(source, "comparator");
     for name in ["before", "Dijkstra::route"] {
         let result = effects(snapshot.clone(), name);
-        assert_eq!(result["status"], "ok", "{name}: {result}");
+        assert_bounded_status(&result);
         assert_eq!(
             result["bounds"]["runtime"].as_u64().unwrap() & 6,
             0,
@@ -64,7 +88,7 @@ fn closure_effects_blocking_body_is_preserved() {
         ),
         "apply",
     );
-    assert_eq!(result["status"], "ok", "{result}");
+    assert_bounded_status(&result);
     assert_ne!(
         result["bounds"]["runtime"].as_u64().unwrap() & 2,
         0,
@@ -190,7 +214,7 @@ fn closure_effects_body_inference_perspectives() {
     for (label, body, declarations, blocking) in cases {
         let source = format!("{declarations}\nfn main() {{ {body} }}");
         let result = effects(snapshot(&source, label), "main");
-        assert_eq!(result["status"], "ok", "{label}: {result}");
+        assert_bounded_status(&result);
         let bits = result["bounds"]["runtime"].as_u64().unwrap();
         assert_eq!(bits & 4, 0, "{label}: {result}");
         assert_eq!(bits & 2 != 0, blocking, "{label}: {result}");
@@ -229,7 +253,7 @@ fn closure_effects_imported_heap_and_dijkstra_route() {
             .unwrap();
     for name in ["Heap::before", "Dijkstra::route"] {
         let result = effects(snapshot.clone(), name);
-        assert_eq!(result["status"], "ok", "{name}: {result}");
+        assert_bounded_status(&result);
         assert_eq!(
             result["bounds"]["runtime"].as_u64().unwrap() & 6,
             0,
@@ -241,7 +265,7 @@ fn closure_effects_imported_heap_and_dijkstra_route() {
         let result = direct
             .query("effects", selector, &Default::default(), true)
             .unwrap();
-        assert_eq!(result["status"], "ok", "{selector}: {result}");
+        assert_bounded_status(&result);
         assert_eq!(
             result["bounds"]["runtime"].as_u64().unwrap() & 6,
             0,
@@ -320,14 +344,14 @@ fn closure_effects_distinct_arities_do_not_share_blocking_bounds() {
     let source = "fn compare(f: fn(i64, i64) -> bool) -> bool { return f(1, 2); } fn main() { let c = BlockingCell::new(false); let read = || c.get(); let k = 1; compare(|a: i64, b: i64| a + k < b); read(); }";
     let snapshot = snapshot(source, "separate");
     let compare = effects(snapshot.clone(), "compare");
-    assert_eq!(compare["status"], "ok", "{compare}");
+    assert_bounded_status(&compare);
     assert_eq!(
         compare["bounds"]["runtime"].as_u64().unwrap() & 6,
         0,
         "{compare}"
     );
     let main = effects(snapshot, "main");
-    assert_eq!(main["status"], "ok", "{main}");
+    assert_bounded_status(&main);
     assert_ne!(main["bounds"]["runtime"].as_u64().unwrap() & 2, 0, "{main}");
 }
 
@@ -371,7 +395,7 @@ fn closure_effects_repeated_values_do_not_duplicate_edges() {
 fn closure_effects_known_method_and_indirect_call_compose() {
     let source = "class Heap { pub fn count(self) -> i64 { return 2; } pub fn before(self, compare: fn(i64, i64) -> bool) -> bool { return compare(1, self.count()); } } fn main() { let heap = new Heap(); let k = 0; heap.before(|a: i64, b: i64| a + k < b); }";
     let result = effects(snapshot(source, "method-and-indirect"), "Heap::before");
-    assert_eq!(result["status"], "ok", "{result}");
+    assert_bounded_status(&result);
     assert_eq!(
         result["bounds"]["runtime"].as_u64().unwrap() & 6,
         0,

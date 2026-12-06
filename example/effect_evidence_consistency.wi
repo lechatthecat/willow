@@ -1,0 +1,28 @@
+// Query length, Bag::n and count_rec: no panic/allocation evidence from len.
+// Query worker --explain: each lock/send suspension site appears once.
+// Expected output: 3, 3, 3, 7 (one per line).
+import std::collections::Array;
+
+fn length(xs: Array<i64>) -> i64 { return xs.len(); }
+fn frozen_length(xs: FrozenArray<i64>) -> i64 { return xs.len(); }
+class Bag<T> {
+    pub items: Array<T>;
+    pub fn n(self) -> i64 { return self.items.len(); }
+}
+fn count_rec(xs: Array<i64>, depth: i64) -> i64 {
+    if depth <= 0 { return xs.len(); }
+    return count_rec(xs, depth.wrapping_sub(1));
+}
+fn worker(cell: Mutex<i64>, channel: Channel<i64>) {
+    lock cell as mut value { value = 7; }
+    channel.send(7);
+}
+fn main() {
+    let xs = [1, 2, 3];
+    println(length(xs));
+    println(new Bag<i64>(xs).n());
+    println(count_rec(xs, 3));
+    let channel = Channel<i64>::with_capacity(1);
+    worker(Mutex::new(0), channel);
+    println(channel.recv());
+}

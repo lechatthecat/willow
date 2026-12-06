@@ -953,6 +953,7 @@ fn effect_lines(
         compact_effect_evidence(result, target, all, lines);
         return;
     }
+    let mut seen = std::collections::HashSet::new();
     for (label, facts) in [
         ("Runtime evidence", result.effect_evidence.as_deref()),
         (
@@ -967,6 +968,16 @@ fn effect_lines(
             .into_iter()
             .flatten()
             .filter(|fact| fact.paths.is_none())
+            .filter(|fact| {
+                let Some(witness) = &fact.witness else {
+                    return true;
+                };
+                let Some(at) = witness.location() else {
+                    return true;
+                };
+                // Chain/via are provenance, not a second source occurrence.
+                seen.insert((fact.effect, witness.operation(), at))
+            })
             .collect();
         lines.push(format!("{label} for {target}: {}", evidence.len()));
         let shown = if all {
@@ -1984,7 +1995,7 @@ mod tests {
                 .iter()
                 .filter(|l| l.contains("operation=lock"))
                 .collect();
-            assert_eq!(explained.len(), 2, "{lines:?}");
+            assert_eq!(explained.len(), 1, "{lines:?}");
             assert!(
                 explained
                     .iter()
@@ -2004,6 +2015,60 @@ mod tests {
             &mut lines,
         );
         assert!(!lines.join("\n").contains("locked="), "{lines:?}");
+    }
+
+    #[test]
+    fn explained_effect_evidence_deduplicates_sites_linearly() {
+        for count in [1, 16, 64, 256, 1024] {
+            let facts: Vec<_> = (0..count)
+                .map(|i| {
+                    json!({"effect":4,
+                "witness":{"kind":"wait","cause":{"operation":"lock",
+                    "location":{"path":"pool.wi","line":i+1,"column":1}}}})
+                })
+                .collect();
+            let mut runtime = facts.clone();
+            for fact in &mut runtime {
+                fact["via_function"] = json!("pool::worker");
+            }
+            let value = json!({"effect_evidence":runtime,"compiler_witnesses":facts});
+            for all in [false, true] {
+                let mut lines = Vec::new();
+                effect_lines(&fixture_effects(&value), None, all, true, &mut lines);
+                let text = lines.join("\n");
+                let shown = if all { count } else { count.min(50) };
+                assert_eq!(text.matches("operation=lock").count(), shown);
+                assert_eq!(text.matches("via=pool::worker").count(), shown);
+                assert!(text.contains("Local evidence (compiler facts and runtime capabilities) for selected function: 0"), "{text}");
+            }
+        }
+        let first = json!({"effect":4,"witness":{"kind":"wait","cause":{"operation":"lock","location":{"path":"a.wi","line":1,"column":1}}}});
+        let mut other_operation = first.clone();
+        other_operation["witness"]["cause"]["operation"] = json!("channel-send");
+        let mut other_effect = first.clone();
+        other_effect["effect"] = json!(2);
+        let mut other_file = first.clone();
+        other_file["witness"]["cause"]["location"]["path"] = json!("b.wi");
+        let mut other_column = first.clone();
+        other_column["witness"]["cause"]["location"]["column"] = json!(2);
+        let value = json!({"effect_evidence":[first.clone(),first],"compiler_witnesses":[other_operation,other_effect,other_file,other_column,{"effect":1,"status":"missing-witness"}]});
+        let mut lines = Vec::new();
+        effect_lines(&fixture_effects(&value), None, true, true, &mut lines);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("operation="))
+                .count(),
+            5,
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("missing-witness"))
+                .count(),
+            1
+        );
     }
 
     #[test]

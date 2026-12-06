@@ -281,19 +281,13 @@ impl Captured {
             }
             let mut witness = Witness::new(WitnessKind::RuntimeCapability);
             witness.certainty = Some(Certainty::ConservativeBound);
-            let mut cause = Cause::captured(span, operation.clone());
+            let cause = Cause::captured(span, operation.clone());
             if effect == RuntimeEffects::MAY_BLOCK.bits() && operation == CapabilityOperation::Await
             {
                 witness.reason = Some("conservative await bound for the checked operand type: waiting may park or block depending on the selected lowering; this summary does not establish which path executes".into());
             }
             if operation == CapabilityOperation::StringLiteralAllocation {
                 witness.reason = Some("The literal slot allocates and permanently roots its string on first use; subsequent uses load the cached object without allocating. This capability includes cold initialization, not an allocation on every evaluation.".into());
-            }
-            if operation == CapabilityOperation::ArrayLengthNullPanic {
-                witness.reason = Some("Normal Array.len()/FrozenArray.len() reads the length without allocating. Only a null receiver (or a malformed negative length) reaches willow_array_len's panic path, which may allocate the panic payload; receiver non-nullness is not proven by this summary.".into());
-                if effect == RuntimeEffects::MAY_ALLOCATE.bits() {
-                    cause.operation = CapabilityOperation::PanicPayloadAllocation;
-                }
             }
             witness.cause = Some(cause);
             let value = EffectFact {
@@ -1730,8 +1724,8 @@ impl QuerySession {
         self.present_lock_types(&mut evidence);
         self.attach_call_chains(&witness, &mut evidence);
         let compiler_witnesses = self.local_compiler_witnesses(f);
-        // A checked candidate union is a complete conservative bound. Other
-        // unknown facts must not be hidden by an otherwise complete graph.
+        // Resolution failures are unknown; bounded indirect calls and missing
+        // evidence are incomplete. No Unknown reason may produce an ok header.
         let unresolved = states.iter().any(|state| {
             state.unknown_reasons.iter().any(|reason| {
                 !matches!(
@@ -1747,7 +1741,8 @@ impl QuerySession {
                 state.unknown_reasons.iter().any(|reason| {
                     matches!(
                         reason.code,
-                        effect_states::UnknownReasonCode::MissingWitness
+                        effect_states::UnknownReasonCode::IndirectCall
+                            | effect_states::UnknownReasonCode::MissingWitness
                             | effect_states::UnknownReasonCode::MissingSource
                     )
                 })
@@ -1756,7 +1751,7 @@ impl QuerySession {
             status: if f.unknown || unresolved { Status::Unknown } else if missing { Status::Incomplete } else { Status::Ok },
             data: QueryData::Effects(EffectResult {
                 schema: effect_states::SCHEMA, effects: states, assumptions: Some(assumptions),
-                reason: f.unknown_reason().or(if unresolved { Some("Effect facts remain unknown: see the named callee, source location, and unknown reasons below.") } else { None }).or(if missing { Some("Effect evidence is incomplete: see the named capability and missing-witness or missing-source reason below.") } else { None }).map(str::to_owned),
+                reason: f.unknown_reason().or(if unresolved { Some("Effect facts remain unknown: see the named callee, source location, and unknown reasons below.") } else { None }).or(if missing { Some("Effect evidence is incomplete: see the named capability and unknown reasons below.") } else { None }).map(str::to_owned),
                 unknown_causes: Some(unknown_causes), bounds: Some(EffectBounds { runtime: f.runtime_effects, compiler: self.snapshot.semantic.compiler_effects.get(&f.id).copied() }),
                 effect_evidence: Some(evidence), no_panic: Some(self.snapshot.semantic.panic_evidence.get(&f.id).cloned()),
                 witness: Some(witness), compiler_witnesses: Some(compiler_witnesses),

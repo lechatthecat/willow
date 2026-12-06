@@ -784,3 +784,35 @@ fn builtin_catalog_storage_facts_merge_and_round_trip() {
     }
     assert_eq!(Intrinsic::ChannelSend.storage_flow(), None);
 }
+
+#[test]
+fn array_length_language_effects_exclude_invalid_handle_faults() {
+    for intrinsic in [Intrinsic::ArrayLen, Intrinsic::FrozenArrayLen] {
+        assert_eq!(
+            builtin_target_effects(&intrinsic.function_id()),
+            Some(RuntimeEffects::NONE)
+        );
+        assert_eq!(
+            builtin_contract_effects(&intrinsic.function_id(), &std::collections::HashMap::new()),
+            Some(RuntimeEffects::NONE)
+        );
+        assert!(
+            intrinsic
+                .runtime_effects()
+                .contains(RuntimeEffects::MAY_PANIC.union(RuntimeEffects::MAY_ALLOCATE))
+        );
+        assert_eq!(intrinsic.runtime_symbols(), &[rt::willow_array_len]);
+    }
+    // Bounds checks and mutations still retain their real effects.
+    for intrinsic in [
+        Intrinsic::ArrayResize,
+        Intrinsic::ArrayInit,
+        Intrinsic::StringByteAt,
+    ] {
+        assert!(
+            builtin_target_effects(&intrinsic.function_id())
+                .unwrap()
+                .contains(RuntimeEffects::MAY_PANIC)
+        );
+    }
+}

@@ -1455,3 +1455,44 @@ fn main() {
     assert!(ok, "{stdout}");
     assert_eq!(stdout, "Infinity\nNaN\n8\n8\n2\n1\n9.0\n8\nNaN\n8\n");
 }
+
+#[test]
+fn array_length_queries_and_codegen_preserve_real_panic_paths() {
+    let source = r#"
+import std::collections::Array;
+fn length(xs: Array<i64>) -> i64 { return xs.len(); }
+fn frozen_length(xs: FrozenArray<i64>) -> i64 { return xs.len(); }
+fn indexed(xs: Array<i64>) -> i64 { return xs[9]; }
+fn checked(xs: Array<i64>, n: i64) -> i64 { return xs.len() + n; }
+fn catch_index(xs: Array<i64>) {
+    defer match recover() { Some(_) => println(99), None => {} }
+    println(indexed(xs));
+}
+fn main() {
+    let xs = [1, 2, 3];
+    println(length(xs));
+    println(frozen_length(xs.freeze()));
+    catch_index(xs);
+    println(checked(xs, 4));
+}
+"#;
+    for compile in [compile_with_compiler_env, compile_release_with_compiler_env] {
+        let (ok, stderr) = compile(source, &[("WILLOW_PANIC_EFFECTS_LOG", "1")]);
+        assert!(ok, "{stderr}");
+        for function in ["length", "frozen_length"] {
+            assert!(
+                stderr.contains(&format!("[panic-effects] {function}: no-panic")),
+                "{stderr}"
+            );
+        }
+        for function in ["indexed", "checked"] {
+            assert!(
+                stderr.contains(&format!("[panic-effects] {function}: may-panic")),
+                "{stderr}"
+            );
+        }
+    }
+    let (output, ok) = compile_and_run_release(source);
+    assert!(ok, "{output}");
+    assert_eq!(output, "3\n3\n99\n7\n");
+}

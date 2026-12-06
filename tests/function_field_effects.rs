@@ -75,7 +75,21 @@ fn function_field_effects_exported_field_is_workspace_bounded() {
 }
 
 fn assert_bounded(result: &serde_json::Value, label: &str, blocking: bool) {
-    assert_eq!(result["status"], "ok", "{label}: {result}");
+    let reasons: Vec<_> = result["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|e| e["unknown_reasons"].as_array().unwrap())
+        .collect();
+    assert_eq!(
+        result["status"],
+        if reasons.is_empty() {
+            "ok"
+        } else {
+            "incomplete"
+        },
+        "{label}: {result}"
+    );
     let bits = result["bounds"]["runtime"].as_u64().unwrap();
     assert_eq!(bits & 2 != 0, blocking, "{label}: {result}");
     for effect in result["effects"].as_array().unwrap() {
@@ -362,14 +376,14 @@ fn function_field_effects_explain_names_unknowns_and_reports_bounds() {
                 .unwrap();
             let text = String::from_utf8(output.stdout).unwrap();
             assert_eq!(
-                output.status.success(),
-                known,
+                output.status.code(),
+                Some(1),
                 "{text} {}",
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(
                 text.starts_with(if known {
-                    "effects Bag::run: ok"
+                    "effects Bag::run: incomplete"
                 } else {
                     "effects Bag::run: unknown"
                 }),

@@ -1496,7 +1496,8 @@ fn contract_injected_defaults_and_enum_members_fail_closed() {
 fn no_alloc_fault_reporting_and_proof_only_clauses() {
     let prelude = "import std::collections::Array;";
     for (body, contract, expected) in [
-        // Allocation only on the fault path (message of the raised panic).
+        // Typed array length is total; other checked operations allocate only
+        // while reporting a fault.
         (
             "fn f(a: FrozenArray<i64>) -> i64 { return a.len(); }",
             "no_alloc",
@@ -1522,9 +1523,20 @@ fn no_alloc_fault_reporting_and_proof_only_clauses() {
             "no_alloc",
             None,
         ),
-        // The fault itself is still a panic.
+        // A length read cannot fault on a valid typed array.
         (
             "fn f(a: Array<i64>) -> i64 { return a.len(); }",
+            "no_panic, no_alloc",
+            None,
+        ),
+        (
+            "fn f(a: FrozenArray<i64>) -> i64 { return a.len(); }",
+            "no_panic, no_alloc",
+            None,
+        ),
+        // Indexing and unwrap still have real panic paths.
+        (
+            "fn f(a: Array<i64>) -> i64 { return a[0]; }",
             "no_panic",
             Some("E2610"),
         ),

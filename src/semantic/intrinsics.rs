@@ -833,13 +833,16 @@ pub(crate) fn builtin_target_effects(target: &FunctionId) -> Option<RuntimeEffec
         let effects = intrinsic.runtime_effects();
         // Language joins are compiler suspension points. The runtime adapter
         // also serves foreign frames and therefore has a wider blocking ABI.
-        return Some(
-            if matches!(intrinsic, Intrinsic::TaskJoin | Intrinsic::TaskJoinResult) {
+        return Some(match intrinsic {
+            Intrinsic::TaskJoin | Intrinsic::TaskJoinResult => {
                 effects.difference(RuntimeEffects::MAY_BLOCK)
-            } else {
-                effects
-            },
-        );
+            }
+            // A typed array value has a live handle and a nonnegative length.
+            // The ABI additionally defends against invalid foreign values;
+            // its panic/allocation mask still governs the emitted fallback.
+            Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen => RuntimeEffects::NONE,
+            _ => effects,
+        });
     }
     if let Some(method) = target.adt_method() {
         return (!method.callback()).then(|| {

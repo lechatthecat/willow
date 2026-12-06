@@ -3152,7 +3152,7 @@ fn main() {}
 }
 
 #[test]
-fn length_queries_attribute_only_panic_allocation_and_resolved_dispatch_stays_known() {
+fn length_queries_have_no_allocation_and_resolved_dispatch_stays_known() {
     use willow_compiler::semantic::effects::RuntimeEffects as E;
     let f = Fixture::new();
     fs::write(
@@ -3173,34 +3173,30 @@ fn length_queries_attribute_only_panic_allocation_and_resolved_dispatch_stays_kn
         let result = &value["result"];
         assert_eq!(result["status"], "ok", "{name}: {value}");
         assert!(result["reason"].is_null(), "{value}");
+        assert_eq!(
+            result["bounds"]["runtime"].as_u64().unwrap() & u64::from(E::MAY_ALLOCATE.bits()),
+            0,
+            "{value}"
+        );
         if ["array_len", "frozen_len"].contains(&name) {
-            let allocation = result["effect_evidence"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|e| e["effect"] == E::MAY_ALLOCATE.bits())
-                .unwrap();
-            assert_eq!(
-                allocation["witness"]["cause"]["operation"], "panic-payload-allocation",
-                "{value}"
-            );
-            let reason = allocation["witness"]["reason"].as_str().unwrap();
-            assert!(
-                reason.contains("without allocating") && reason.contains("null receiver"),
-                "{value}"
-            );
-            let output = f.run(&["effects", &format!("main::{name}")]);
+            for effect in [E::MAY_ALLOCATE, E::MAY_PANIC] {
+                assert_eq!(
+                    result["bounds"]["runtime"].as_u64().unwrap() & u64::from(effect.bits()),
+                    0,
+                    "{value}"
+                );
+                assert!(
+                    result["effect_evidence"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|e| e["effect"] != effect.bits()),
+                    "{value}"
+                );
+            }
+            let output = f.run(&["effects", &format!("main::{name}"), "--explain"]);
             let text = String::from_utf8(output.stdout).unwrap();
-            assert!(
-                text.contains(reason) && text.contains("panic-payload-allocation"),
-                "{text}"
-            );
-        } else {
-            assert_eq!(
-                result["bounds"]["runtime"].as_u64().unwrap() & u64::from(E::MAY_ALLOCATE.bits()),
-                0,
-                "{value}"
-            );
+            assert!(!text.contains("panic-payload-allocation"), "{text}");
         }
     }
 }
@@ -3636,8 +3632,16 @@ fn effect_precision_arithmetic_select_concat_and_allocation() {
             "{name}: {value}"
         );
     }
+    let length = f.json(&["effects", "main::len_only", "--explain"], 0);
+    assert!(
+        length["result"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["state"] == "none"),
+        "{length}"
+    );
     for (name, operation) in [
-        ("len_only", "panic-payload-allocation"),
         ("allocate_after_len", "array-allocation"),
         ("allocate_before_len", "array-allocation"),
         ("allocate_in_callee", "array-allocation"),
@@ -4354,9 +4358,9 @@ fn effect_witness_precision_literals_scheduler_and_unknown_origins() {
         }
     }
     // `increment` is the only checked arity-1 function value, so the indirect
-    // call in `apply` is bounded rather than unknown.
+    // call in `apply` is bounded, with incomplete evidence.
     for name in ["apply", "relay", "dispatch"] {
-        let value = f.json(&["effects", &format!("main::{name}"), "--explain"], 0);
+        let value = f.json(&["effects", &format!("main::{name}"), "--explain"], 1);
         assert_eq!(
             value["result"]["unknown_causes"],
             serde_json::json!([]),
@@ -4603,9 +4607,9 @@ fn generic_closure_value_calls_keep_queries_available() {
         ("coll::Box::map", 1),
         ("coll::Box::twice", 2),
     ] {
-        let value = f.json(&["effects", selector], 0);
+        let value = f.json(&["effects", selector], 1);
         let text = value.to_string();
-        assert_eq!(value["result"]["status"], "ok", "{text}");
+        assert_eq!(value["result"]["status"], "incomplete", "{text}");
         assert_eq!(
             value["result"]["bounds"]["runtime"].as_u64().unwrap() & 6,
             0,
@@ -4634,10 +4638,10 @@ fn generic_closure_value_calls_keep_queries_available() {
         assert!(!text.contains("$pkg"), "{selector}: {text}");
     }
     // Known bounds propagate through merged generic identities to callers.
-    let relay = f.json(&["effects", "coll::relay"], 0);
-    assert_eq!(relay["result"]["status"], "ok", "{relay}");
-    let main = f.json(&["effects", "main::main"], 0);
-    assert_eq!(main["result"]["status"], "ok", "{main}");
+    let relay = f.json(&["effects", "coll::relay"], 1);
+    assert_eq!(relay["result"]["status"], "incomplete", "{relay}");
+    let main = f.json(&["effects", "main::main"], 1);
+    assert_eq!(main["result"]["status"], "incomplete", "{main}");
     let binding = f.json(&["type", "main::main::b"], 0);
     assert_eq!(
         binding["result"]["type_display"], "coll::Box<i64>",
@@ -7994,7 +7998,7 @@ fn inherited_method_effects_show_override_witness_chain() {
 fn inherited_method_effects_keep_imported_override_and_std_chain() {
     let f = Fixture::new();
     fs::write(f.0.join("src/base.wi"), "module base; import std::collections::Array; pub open class Base { pub fn charge(self, xs: Array<i64>) -> i64 { return self.cost(xs); } pub open fn cost(self, xs: Array<i64>) -> i64 { return 0; } }").unwrap();
-    fs::write(f.0.join("src/main.wi"), "import base; import std::collections::Array; class Child extends base::Base { pub override fn cost(self, xs: Array<i64>) -> i64 { return xs.len(); } pub fn work(self, xs: Array<i64>) -> i64 { return self.charge(xs); } } fn main() { println(new Child().work([1, 2])); }").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import base; import std::collections::Array; class Child extends base::Base { pub override fn cost(self, xs: Array<i64>) -> i64 { return xs.freeze().len(); } pub fn work(self, xs: Array<i64>) -> i64 { return self.charge(xs); } } fn main() { println(new Child().work([1, 2])); }").unwrap();
     for source in [false, true] {
         let mut args = vec!["effects", "main::Child::work", "--explain"];
         if source {
@@ -8012,7 +8016,7 @@ fn inherited_method_effects_keep_imported_override_and_std_chain() {
         );
         let output = f.run(&args);
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.contains("chain=main::Child::work -> base::Base::charge -> main::Child::cost -> <std>::collections::Array::len"), "{text}");
+        assert!(text.contains("chain=main::Child::work -> base::Base::charge -> main::Child::cost -> <std>::collections::Array::freeze"), "{text}");
     }
 }
 
@@ -8840,6 +8844,146 @@ fn multi_output_effects_witness_at_call_and_display_panic() {
                 .find(|e| e["effect"] == E::MAY_PANIC.bits())
                 .unwrap();
             assert_eq!(panic["state"], "may", "{value}");
+        }
+    }
+}
+
+#[test]
+fn effect_consistency_length_generic_recursion_and_explain() {
+    use willow_compiler::semantic::effects::RuntimeEffects as E;
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/main.wi"),
+        include_str!("../example/effect_evidence_consistency.wi"),
+    )
+    .unwrap();
+    for name in ["length", "frozen_length", "Bag::n", "count_rec"] {
+        for source in [false, true] {
+            let selector = format!("main::{name}");
+            let mut args = vec!["effects", selector.as_str(), "--explain"];
+            if source {
+                args.extend(["--source", "src/main.wi"]);
+            }
+            let value = f.json(&args, 0);
+            let result = &value["result"];
+            for effect in [E::MAY_ALLOCATE, E::MAY_PANIC] {
+                let state = result["effects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["effect"] == effect.bits())
+                    .unwrap();
+                assert_eq!(state["state"], "none", "{name}: {value}");
+                assert!(
+                    state["unknown_reasons"].as_array().unwrap().is_empty(),
+                    "{value}"
+                );
+                assert!(
+                    result["effect_evidence"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|e| e["effect"] != effect.bits()),
+                    "{value}"
+                );
+            }
+            assert!(
+                !value.to_string().contains("panic-payload-allocation"),
+                "{value}"
+            );
+        }
+    }
+    for all in [false, true] {
+        let mut args = vec!["effects", "main::worker", "--explain"];
+        if all {
+            args.push("--all");
+        }
+        let output = f.run(&args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        for operation in ["lock", "channel-send"] {
+            let sites: Vec<_> = text
+                .lines()
+                .filter(|line| {
+                    line.trim_start().starts_with("may-suspend:")
+                        && line.contains(&format!("operation={operation}"))
+                })
+                .collect();
+            assert_eq!(sites.len(), 1, "{operation}: {text}");
+            assert!(sites[0].contains("via=main::worker"), "{text}");
+        }
+    }
+    let output = f.run(&["run"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace('\r', ""),
+        "3\n3\n3\n7\n"
+    );
+}
+
+#[test]
+fn effect_consistency_status_matches_unknown_reasons_in_all_formats() {
+    let f = Fixture::new();
+    // Function flow is deliberately open at this exported boundary. The
+    // available candidate has a real panic witness, plus an indirect reason.
+    fs::write(f.0.join("src/main.wi"), "pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); } fn checked(x: i64) -> i64 { return x + 1; } pub fn mixed(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) + 1; } fn relay(x: i64) -> i64 { return apply(checked, x); } fn main() { println(relay(1)); }").unwrap();
+    for name in ["apply", "relay", "mixed"] {
+        let selector = format!("main::{name}");
+        for explain in [false, true] {
+            for format in ["json", "ndjson", "human"] {
+                let mut args = vec!["effects", selector.as_str(), "--format", format];
+                if explain {
+                    args.push("--explain");
+                }
+                let output = f.run(&args);
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{} {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let text = String::from_utf8(output.stdout).unwrap();
+                if format == "human" {
+                    assert!(
+                        text.contains(&format!("effects {selector}: incomplete")),
+                        "{text}"
+                    );
+                    assert!(text.contains("Unknown: indirect-call"), "{text}");
+                } else {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(value["result"]["status"], "incomplete", "{value}");
+                    if name == "mixed" {
+                        let panic = value["result"]["effects"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|e| e["effect"] == 32)
+                            .unwrap();
+                        assert_eq!(panic["state"], "may", "{value}");
+                        assert!(
+                            !panic["unknown_reasons"].as_array().unwrap().is_empty(),
+                            "{value}"
+                        );
+                    }
+                    assert!(
+                        value["result"]["effects"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|e| !e["unknown_reasons"].as_array().unwrap().is_empty()),
+                        "{value}"
+                    );
+                }
+            }
         }
     }
 }

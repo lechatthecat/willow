@@ -992,19 +992,6 @@ impl CaptureExpressionContext<'_> {
             Expr {
                 kind: ExprKind::MethodCall { .. },
                 ..
-            } if calls
-                .get(&e.id())
-                .and_then(|target| target.as_ref())
-                .and_then(Intrinsic::from_function_id)
-                .is_some_and(|intrinsic| {
-                    matches!(intrinsic, Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen)
-                }) =>
-            {
-                "array-length-null-panic"
-            }
-            Expr {
-                kind: ExprKind::MethodCall { .. },
-                ..
             } => "builtin-method-call",
             Expr {
                 kind: ExprKind::Call { .. },
