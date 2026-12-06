@@ -484,6 +484,22 @@ or set `WILLOW_Z3`. See [the proof example](example/static_verification.wi),
 [loops](example/verified_loops.wi) and
 [no-panic proofs](example/proven_no_panic.wi).
 
+Proofs also apply when a pure function runs inside a task. All functions use
+`fn`; the former `async fn` and `await` syntax has been removed. An ordinary
+call completes in the current task, and a proved callee contributes its contract
+to the caller's proof. See [verified task calls](example/verified_tasks.wi).
+`spawn` and task joins belong outside the pure function. Sleep, clocks, channels,
+select, locks and waiting on a `Task` parameter are rejected with E2620 under
+plain `@verified`. The separate `@verified(heap)` mode supports its documented
+local lock invariants.
+
+Proofs check arithmetic and callee preconditions, and loops need the supported
+invariant/termination evidence. They do not promise that a scheduler runs a task
+to completion or that another task will not cancel it. Runtime contract checks
+remain active, including for callers that do not satisfy a proved function's
+preconditions. Contract comparison and `contracts.lock` include these functions
+just like other verified functions.
+
 A failed proof points at the clause that failed. Replacing `non_negative`'s
 body in [this example](example/verification_diagnostics.wi) with `return x;`
 gives:

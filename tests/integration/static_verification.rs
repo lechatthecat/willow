@@ -483,3 +483,48 @@ fn purity_spelling_interface_defaults_run_after_expansion() {
         }
     }
 }
+
+#[test]
+fn verified_task_example_both_modes() {
+    let source = include_str!("../../example/verified_tasks.wi");
+    for (output, ok) in [compile_and_run(source), compile_and_run_release(source)] {
+        assert!(ok, "{output}");
+        assert_eq!(output, "42\n42\n");
+    }
+}
+
+#[test]
+fn verified_task_clock_is_rejected() {
+    assert_compile_error_contains(
+        "import std::time; @verified fn f()->i64 {return time::now_ns();} fn main() {}",
+        &["E2620"],
+    );
+}
+
+#[test]
+fn verified_task_caller_still_checks_requires() {
+    let source = "@verified fn f(x:i64)->i64 requires x>0 ensures result==x {return x;} fn main(){let t=spawn f(0); println(t.join());}";
+    for release in [false, true] {
+        let id = unique_test_id();
+        let path = temp_path(format!("verified_task_guard_{id}.wi"));
+        let binary = temp_path(format!("verified_task_guard_{id}"));
+        fs::write(&path, source).unwrap();
+        let mut build = Command::new(env!("CARGO_BIN_EXE_willow"));
+        build.args(["build", &path, "-o", &binary]);
+        if release {
+            build.arg("--release");
+        }
+        let built = build.test_output().unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let run = Command::new(&binary).test_output().unwrap();
+        assert!(!run.status.success(), "{run:?}");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains("requires"), "{stderr}");
+        fs::remove_file(path).unwrap();
+        remove_output_artifacts(&binary);
+    }
+}

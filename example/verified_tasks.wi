@@ -1,0 +1,24 @@
+// Calls run to completion in the current task. The same pure functions can
+// run in a spawned task; task creation and joining stay outside the proof.
+@verified
+fn increment(value: i64) -> i64
+    requires value >= 0 && value < 100
+    ensures result == value + 1
+{
+    return value + 1;
+}
+
+@verified
+fn compute(value: i64) -> i64
+    requires value >= 0 && value < 99
+    ensures result == value + 2
+{
+    // Each call uses increment's proved contract, without expanding its body.
+    return increment(increment(value));
+}
+
+fn main() {
+    println(compute(40));
+    let task = spawn compute(40);
+    println(task.join());
+}

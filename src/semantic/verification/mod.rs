@@ -7,6 +7,8 @@ pub(crate) mod modular;
 #[cfg(test)]
 mod panic_effect_tests;
 #[cfg(test)]
+mod task_tests;
+#[cfg(test)]
 thread_local! {
     static PROOF_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOLVER_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

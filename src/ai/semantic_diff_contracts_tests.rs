@@ -737,3 +737,67 @@ fn contract_policy_undetermined_known_name_and_unknown_call() {
         );
     }
 }
+
+#[test]
+fn verified_task_verify_edit_and_contract_lock() {
+    let (dir, mut options, mut policy) = fixture();
+    let source = include_str!("../../example/verified_tasks.wi");
+    fs::write(dir.0.join("main.wi"), source).unwrap();
+    git(&dir.0, &["add", "main.wi"]);
+    git(&dir.0, &["commit", "-qm", "Verified task fixture"]);
+    options.base = resolve_base(&dir.0, "HEAD").unwrap();
+    policy.protected_base = Some(git(&dir.0, &["rev-parse", "HEAD"]));
+    let unchanged = verify(&options, &policy).unwrap();
+    assert_eq!(unchanged.exit_code(), 0, "{unchanged:?}");
+    policy.write_lock = true;
+    fs::write(
+        dir.0.join("main.wi"),
+        source.replace("return value + 1;", "return 1 + value;"),
+    )
+    .unwrap();
+    let equivalent = verify(&options, &policy).unwrap();
+    // A helper implementation edit changes the protected semantic dependency
+    // identity even when every contract is preserved. Proof is not approval.
+    assert_eq!(equivalent.exit_code(), 1, "{equivalent:?}");
+    assert!(
+        equivalent.changes.iter().all(|c| c.implementation_verified
+            && c.contract_preserved == comparison::Preservation::Proven),
+        "{equivalent:?}"
+    );
+    let lock: comparison::Lock =
+        serde_json::from_slice(&fs::read(dir.0.join("contracts.lock")).unwrap()).unwrap();
+    for name in ["increment", "compute"] {
+        assert!(lock.functions.contains_key(name), "{lock:?}");
+    }
+    policy.write_lock = false;
+    fs::write(
+        dir.0.join("main.wi"),
+        source.replace("ensures result == value + 2", "ensures result >= value + 2"),
+    )
+    .unwrap();
+    let stale = verify(&options, &policy).unwrap();
+    assert_eq!(stale.exit_code(), 3, "{stale:?}");
+    assert!(
+        stale
+            .summary
+            .semantic
+            .uncertainty
+            .iter()
+            .any(|reason| reason == "local contracts.lock does not match analyzed contracts")
+    );
+    fs::remove_file(dir.0.join("contracts.lock")).unwrap();
+    let weakened = verify(&options, &policy).unwrap();
+    assert_eq!(weakened.exit_code(), 1, "{weakened:?}");
+    assert!(
+        weakened.changes.iter().any(|c| c.symbol == "compute"
+            && c.contract_preserved == comparison::Preservation::NotPreserved),
+        "{weakened:?}"
+    );
+    fs::write(
+        dir.0.join("main.wi"),
+        source.replace("return value + 1;", "return increment(value);"),
+    )
+    .unwrap();
+    let unknown = verify(&options, &policy).unwrap();
+    assert_eq!(unknown.exit_code(), 3, "{unknown:?}");
+}

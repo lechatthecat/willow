@@ -472,3 +472,41 @@ fn modular_proof_dependency_reordering_preserves_cache_and_exports() {
         println!("dependency_reordering dependencies={n} cold=4 reordered=0 cache_hits=4");
     }
 }
+
+#[test]
+fn verified_task_imported_contract_with_external_spawn() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "math.wi",
+        "@verified pub fn id(x:i64)->i64 ensures result==x {return x;}",
+    );
+    fixture.write("main.wi", "import math; @verified fn caller(x:i64)->i64 ensures result==x {return math::id(x);} fn main(){let task=spawn caller(42); println(task.join());}");
+    let frontend = fixture.check(None);
+    {
+        let world = frontend.db.effects.proofs.borrow();
+        assert!(world.exports["caller"].error.is_none());
+        let diagnostics = frontend
+            .db
+            .unit_diagnostics(crate::module::UnitId::ENTRY)
+            .unwrap();
+        assert!(
+            !diagnostics.iter().any(|d| d.severity == Severity::Error),
+            "{diagnostics:?}"
+        );
+    }
+    // A weaker exported contract must invalidate the caller even if the callee
+    // body still returns exactly x. Reuse the incremental frontend as the CLI does.
+    fixture.write(
+        "math.wi",
+        "@verified pub fn id(x:i64)->i64 ensures result>=x {return x;}",
+    );
+    let changed = fixture.check(Some(&frontend));
+    let diagnostics = changed
+        .db
+        .unit_diagnostics(crate::module::UnitId::ENTRY)
+        .unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d.code == ErrorCode::E2630),
+        "{diagnostics:?}"
+    );
+}
