@@ -2528,3 +2528,226 @@ fn native_ownership_debug_site_codegen_is_linear_and_absent_in_release() {
         );
     }
 }
+
+#[test]
+fn native_enum_example_executes() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "src/native.rs",
+        include_str!("../example/rust_enum/src/native.rs"),
+    );
+    fixture.write(
+        "src/main.wi",
+        include_str!("../example/rust_enum/src/main.wi"),
+    );
+    let output = fixture.success(&["run", ".", "--offline"]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "missing\nhello\nmissing\n42\nerror\n1\nmarker\nnamed unit\n"
+    );
+}
+
+#[test]
+fn native_enum_unit_fields_roundtrip_and_remain_exhaustive() {
+    let fixture = Fixture::new();
+    fixture.write("src/native.rs", r#"
+        pub enum U { Tuple(()), Named { unit: () }, Empty }
+        pub fn unit(v:Result<U,U>)->Result<U,U> { v }
+        pub enum E { A(()), B { unit: (), text: String, tail: () }, C }
+        pub fn echo(v:E)->E { v }
+        pub async fn asynchronous(v:E)->E { v }
+        pub fn result(v:Result<(),E>)->Result<(),E> { v }
+        pub fn make(n:i64)->E { match n { 0 => E::A(()), 1 => E::B { unit: (), text: "named".into(), tail: () }, _ => E::C } }
+        pub fn inspect(v:E)->i64 { match v { E::A(()) => 10, E::B { unit: (), text, tail: () } => if text == "named" { 20 } else { 99 }, E::C => 30 } }
+    "#);
+    fixture.write("src/main.wi", r#"
+        import native;
+        import native::E;
+        import native::U;
+        fn inspect(v:E)->i64 {
+            return match v { E::A => 10, E::B(text) => if text == "named" { 20 } else { 99 }, E::C => 30 };
+        }
+        fn main() {
+            println(inspect(native::echo(E::A)));
+            println(inspect(native::echo(E::B("named"))));
+            println(inspect(native::echo(E::C)));
+            println(native::inspect(E::A));
+            println(native::inspect(E::B("named")));
+            println(native::inspect(E::C));
+            println(inspect(native::make(0)));
+            println(inspect(native::make(1)));
+            println(inspect(native::make(2)));
+            println(inspect(native::asynchronous(E::A)));
+            println(inspect(native::asynchronous(E::B("named"))));
+            println(inspect(native::asynchronous(E::C)));
+            println(inspect(native::result(Err(E::A)).unwrap_err()));
+            println(inspect(native::result(Err(E::B("named"))).unwrap_err()));
+            println(inspect(native::result(Err(E::C)).unwrap_err()));
+            println(native::result(Ok()).is_ok());
+            println(match native::unit(Ok(U::Tuple)).unwrap() { U::Tuple => 1, U::Named => 2, U::Empty => 3 });
+            println(match native::unit(Err(U::Named)).unwrap_err() { U::Tuple => 1, U::Named => 2, U::Empty => 3 });
+            println(match native::unit(Ok(U::Empty)).unwrap() { U::Tuple => 1, U::Named => 2, U::Empty => 3 });
+        }
+    "#);
+    let output = fixture.success(&["run", ".", "--offline"]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{}true\n1\n2\n3\n", "10\n20\n30\n".repeat(5))
+    );
+    fixture.write(
+        "src/main.wi",
+        "import native; fn main() { println(match native::make(0) { native::E::C => 0 }); }",
+    );
+    let output = fixture
+        .command(&["check", ".", "--offline"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("exhaustive") && error.contains("main.wi"),
+        "{error}"
+    );
+}
+
+#[test]
+fn native_enum_diagnostics_and_exhaustiveness_use_original_locations() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "src/native.rs",
+        "pub enum Failure { Empty, Code(i64) } pub fn get() -> Failure { Failure::Empty }",
+    );
+    fixture.write("src/main.wi", "import native; fn main() { println(match native::get() { native::Failure::Empty => 0 }); }");
+    let output = fixture
+        .command(&["check", ".", "--offline"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("exhaustive") && error.contains("main.wi"),
+        "{error}"
+    );
+    fixture.write("src/main.wi", "import native; fn main() {}");
+    for source in [
+        "pub enum Failure<T> { Code(T) }",
+        "#[repr(u8)] pub enum Failure { Empty }",
+        "pub enum Failure { Empty = 4 }",
+        "pub enum Failure { Code(usize) }",
+    ] {
+        fixture.write("src/native.rs", &format!("// heading\n{source}"));
+        let output = fixture
+            .command(&["check", ".", "--offline"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("native.rs:2:"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn native_enum_variant_edits_rebuild_without_tag_confusion() {
+    let fixture = Fixture::new();
+    fixture.write("src/main.wi", "import native; fn main() { println(match native::get() { native::Choice::A => 10, native::Choice::B => 20, _ => 30 }); }");
+    for declaration in ["A, B", "B, A", "C, B, A", "B, A, C", "B, A"] {
+        fixture.write(
+            "src/native.rs",
+            &format!("pub enum Choice {{ {declaration} }} pub fn get() -> Choice {{ Choice::B }}"),
+        );
+        let output = fixture.success(&["run", ".", "--offline"]);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "20\n",
+            "{declaration}"
+        );
+    }
+    fixture.write(
+        "src/native.rs",
+        "pub enum Choice { A } pub fn get() -> Choice { Choice::A }",
+    );
+    let output = fixture
+        .command(&["check", ".", "--offline"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("B"));
+}
+
+#[test]
+fn native_enum_nested_payloads_async_and_string_results_roundtrip() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "src/native.rs",
+        r#"
+        pub enum Unit { A, B }
+        pub struct Leaf { pub text: String }
+        pub enum Payload {
+            Empty,
+            Scalars(i8, i16, i32, i64, u8, u16, u32, u64, char, f64, bool),
+            Text(String, Vec<u8>, Vec<String>, Vec<i64>),
+            Nested(Option<String>, Result<i64, String>, Leaf, Unit),
+        }
+        pub enum Outer { Empty, Value(Payload) }
+        pub struct Envelope { pub value: Outer }
+        pub fn echo(value: Payload) -> Payload { value }
+        pub fn envelope(value: Envelope) -> Envelope { value }
+        pub async fn asynchronous(value: Payload) -> Payload { value }
+        pub fn legacy(value: Result<i64, String>) -> Result<i64, String> { value }
+        pub fn optional(value: Option<Unit>) -> Option<Unit> { value }
+        pub fn either(value: Result<Unit, i64>) -> Result<Unit, i64> { value }
+        pub fn nested(value: Option<Payload>) -> Option<Payload> { value }
+    "#,
+    );
+    fixture.write("src/main.wi", r#"
+        import native;
+        import native::Payload;
+        import native::Outer;
+        import native::Unit;
+        import native::Envelope;
+        import native::Leaf;
+        fn inspect(p: Payload) -> bool {
+            return match p {
+                Payload::Empty => true,
+                Payload::Scalars(a,b,c,d,e,f,g,h,i,j,k) => a == -128 && b == -32768 && c == -2147483648 && d == -42 && e == 255 && f == 65535 && g == 4294967295 && h == 18446744073709551615 && i == '🌲' && j == 2.5 && k,
+                Payload::Text(a,b,c,d) => a == "日本語" && b[1] == 255 && c[0] == "hi" && d[1] == 42,
+                Payload::Nested(a,b,c,d) => a.unwrap() == "some" && b.unwrap_err() == "bad" && c.text == "leaf" && match d { Unit::A => false, Unit::B => true },
+            };
+        }
+        fn main() {
+            println(inspect(native::echo(Payload::Empty)));
+            println(inspect(native::echo(Payload::Scalars(-128,-32768,-2147483648,-42,255,65535,4294967295,18446744073709551615,'🌲',2.5,true))));
+            println(inspect(native::echo(Payload::Text("日本語",[0,255],["hi"],[-42,42]))));
+            println(inspect(native::echo(Payload::Nested(Some("some"),Err("bad"),new Leaf("leaf"),Unit::B))));
+            println(inspect(native::asynchronous(Payload::Text("日本語",[0,255],["hi"],[-42,42]))));
+            println(inspect(native::asynchronous(Payload::Nested(Some("some"),Err("bad"),new Leaf("leaf"),Unit::B))));
+            let envelope = native::envelope(new Envelope(Outer::Value(Payload::Empty)));
+            println(match envelope.value { Outer::Value(p) => inspect(p), Outer::Empty => false });
+            println(native::legacy(Ok(42)).unwrap() == 42);
+            println(native::legacy(Err("legacy")).unwrap_err() == "legacy");
+            println(match native::optional(Some(Unit::B)).unwrap() { Unit::A => false, Unit::B => true });
+            println(native::optional(None).is_none());
+            println(match native::either(Ok(Unit::B)).unwrap() { Unit::A => false, Unit::B => true });
+            println(native::either(Err(42)).unwrap_err() == 42);
+            println(inspect(native::nested(Some(Payload::Empty)).unwrap()));
+            println(native::nested(None).is_none());
+        }
+    "#);
+    let output = fixture.success(&["run", ".", "--offline"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\n".repeat(15));
+}
+
+#[test]
+fn native_enum_handle_payload_and_multiple_module_identities() {
+    let fixture = Fixture::new();
+    fixture.write("src/native.rs", "pub struct Handle { value: i64 } pub enum Failure { Empty, Resource(Box<Handle>) } pub fn make()->Failure { Failure::Resource(Box::new(Handle {value:42})) } pub fn read(v:&Handle)->i64 {v.value}");
+    fixture.write("src/other.rs", "pub enum Failure { Message(String), Empty } pub fn make()->Failure { Failure::Message(\"other\".into()) }");
+    fixture.write("src/main.wi", r#"import native; import other; fn main() {
+        println(match native::make() { native::Failure::Empty => 0, native::Failure::Resource(h) => native::read(h) });
+        println(match other::make() { other::Failure::Empty => "empty", other::Failure::Message(text) => text });
+    }"#);
+    let output = fixture.success(&["run", ".", "--offline"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "42\nother\n");
+}

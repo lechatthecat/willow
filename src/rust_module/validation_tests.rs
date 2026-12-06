@@ -175,6 +175,8 @@ fn finalization_validates_shared_helpers_and_later_adapters() {
             file: FileId(7),
             module: native.module.clone(),
             structs: HashMap::new(),
+            enums: HashMap::new(),
+            payload_enums: HashSet::new(),
             opaque: HashSet::new(),
             bindings: TypeBindings::default(),
         };

@@ -1,0 +1,22 @@
+import native;
+import native::Failure;
+import native::Direction;
+fn describe(value: Failure) -> String {
+    return match value {
+        Failure::Missing => "missing",
+        Failure::Message(text) => text,
+        Failure::Detail(code, text) => text,
+        Failure::Marker => "marker",
+        Failure::NamedUnit => "named unit",
+    };
+}
+fn main() {
+    println(describe(native::echo(Failure::Missing)));
+    println(describe(native::echo(Failure::Message("hello"))));
+    println(describe(native::lookup(false).unwrap_err()));
+    println(native::result(Ok(42)).unwrap());
+    println(describe(native::result(Err(Failure::Message("error"))).unwrap_err()));
+    println(match native::direction(Direction::South) { Direction::North => 0, Direction::South => 1 });
+    println(describe(native::echo(Failure::Marker)));
+    println(describe(native::result(Err(Failure::NamedUnit)).unwrap_err()));
+}

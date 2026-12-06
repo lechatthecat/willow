@@ -24,6 +24,8 @@ impl Scalar {
         )
     }
     pub fn pair(&self) -> bool {
+        // Named fieldless enums are immediate tags, but Willow still boxes
+        // Option/Result over nominal types; only builtin scalars form pairs.
         match self {
             Self::Option(t) => !t.aggregate(),
             Self::Result(a, b) => !a.aggregate() && !b.aggregate(),
@@ -31,7 +33,7 @@ impl Scalar {
         }
     }
     pub fn reference(&self) -> bool {
-        self.aggregate() && !self.pair()
+        self.aggregate() && !self.pair() && !matches!(self, Self::Enum(_, true))
     }
     fn niche(&self) -> bool {
         matches!(self, Self::Option(t) if t.reference() && !matches!(**t, Self::Option(_)))
@@ -42,7 +44,12 @@ impl Scalar {
         result
     }
     // Append each type node once; never rebuild every prefix of a deep chain.
-    fn append_rust_type(&self, output: &mut String, input: bool, lifetime: Option<&str>) {
+    pub(super) fn append_rust_type(
+        &self,
+        output: &mut String,
+        input: bool,
+        lifetime: Option<&str>,
+    ) {
         #[cfg(test)]
         TYPE_NODE_VISITS.set(TYPE_NODE_VISITS.get() + 1);
         match self {
@@ -88,6 +95,13 @@ impl Scalar {
             } else {
                 "Vec<u8>"
             }),
+            Self::Enum(name, _) => {
+                let module = if input { "enum_inputs" } else { "enum_outputs" };
+                write!(output, "crate::{module}::r#{name}").expect("String write");
+                if input {
+                    write!(output, "<{}>", lifetime.unwrap_or("'_")).expect("String write");
+                }
+            }
             Self::Record(name) => {
                 let module = if input {
                     "record_inputs"
@@ -138,10 +152,13 @@ impl Scalar {
         self.append_owned_type(&mut output);
         output
     }
-    fn append_owned_type(&self, output: &mut String) {
+    pub(super) fn append_owned_type(&self, output: &mut String) {
         match self {
             Self::Opaque(name) => write!(output, "crate::AsyncHandle<crate::bridge::r#{name}>")
                 .expect("formatting into a String cannot fail"),
+            Self::Enum(name, _) => {
+                write!(output, "crate::enum_owned::r#{name}").expect("String write")
+            }
             Self::Record(name) => write!(output, "crate::record_owned::r#{name}")
                 .expect("formatting into a String cannot fail"),
             Self::Option(t) | Self::Array(t) => {
@@ -163,7 +180,12 @@ impl Scalar {
             _ => self.append_rust_type(output, false, Some("'static")),
         }
     }
-    fn borrow_owned(&self, source: &mut String, value: &str, serial: &mut usize) -> String {
+    pub(super) fn borrow_owned(
+        &self,
+        source: &mut String,
+        value: &str,
+        serial: &mut usize,
+    ) -> String {
         let n = *serial;
         *serial += 1;
         let out = format!("b{n}");
@@ -171,6 +193,9 @@ impl Scalar {
             Self::String | Self::Bytes | Self::Opaque(_) => {
                 writeln!(source, "let {out} = &**({value});")
                     .expect("formatting into a String cannot fail");
+            }
+            Self::Enum(name, _) => {
+                writeln!(source, "let {out} = borrow_enum_{name}({value});").expect("String write");
             }
             Self::Record(name) => {
                 writeln!(source, "let {out} = borrow_record_{name}({value});")
@@ -211,10 +236,10 @@ impl Scalar {
         }
         out
     }
-    fn decode(&self, source: &mut String, value: &str, serial: &mut usize) -> String {
+    pub(super) fn decode(&self, source: &mut String, value: &str, serial: &mut usize) -> String {
         self.decode_mode(source, value, serial, false)
     }
-    fn decode_mode(
+    pub(super) fn decode_mode(
         &self,
         source: &mut String,
         value: &str,
@@ -228,6 +253,7 @@ impl Scalar {
             Self::Opaque(name) if owned => writeln!(source, "let {out} = AsyncHandle::<bridge::r#{name}>::new(frame.payload({value}, false).low, std::any::TypeId::of::<opaque_tags::r#{name}>());").expect("formatting into a String cannot fail"),
             Self::String if owned => writeln!(source, "let {out} = frame.string({value}.low).to_owned();").expect("formatting into a String cannot fail"),
             Self::Bytes if owned => writeln!(source, "let {out} = frame.owned_bytes({value}.low);").expect("formatting into a String cannot fail"),
+            Self::Enum(name, _) => writeln!(source, "let {out} = decode_{}enum_{name}(&frame, {value});", if owned { "owned_" } else { "" }).expect("String write"),
             Self::Record(name) if owned => writeln!(source, "let {out} = decode_owned_record_{name}(&frame, {value});").expect("formatting into a String cannot fail"),
             Self::Opaque(name) => writeln!(source, "let {out} = frame.handle::<bridge::r#{name}>(frame.payload({value}, false).low, std::any::TypeId::of::<opaque_tags::r#{name}>());").expect("formatting into a String cannot fail"),
             Self::I8 | Self::I16 | Self::I32 | Self::I64
@@ -292,7 +318,7 @@ impl Scalar {
             .expect("formatting into a String cannot fail");
         }
     }
-    fn encode(&self, source: &mut String, value: &str, serial: &mut usize) -> String {
+    pub(super) fn encode(&self, source: &mut String, value: &str, serial: &mut usize) -> String {
         let n = *serial;
         *serial += 1;
         let out = format!("r{n}");
@@ -330,6 +356,10 @@ impl Scalar {
                     };
                     writeln!(source, "let {out} = frame.{method}(&{value});")
                         .expect("formatting into a String cannot fail");
+                }
+                Self::Enum(name, _) => {
+                    writeln!(source, "let {out} = encode_enum_{name}(&frame, {value});")
+                        .expect("String write");
                 }
                 Self::Record(name) => {
                     writeln!(source, "let {out} = encode_record_{name}(&frame, {value});")
@@ -393,7 +423,7 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
         |native| native.target.as_str(),
     );
     let guard = symbol.entry_guard();
-    let records = &symbol.records;
+    let records = symbol.descriptor_records();
     let metadata = if records.is_empty() {
         ""
     } else {
@@ -402,7 +432,14 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
     let consumed: std::collections::HashSet<_> = symbol.consume_inputs.iter().copied().collect();
     let mutable = if symbol.close_handle { "" } else { "mut " };
     writeln!(source, "#[unsafe(no_mangle)] pub unsafe extern \"C\" fn {}(input: *const BridgeValue, output: *mut BridgeValue{metadata}) {{\nunsafe {{ {guard}({revision}); }}\nlet outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\nlet {mutable}frame = BridgeFrame::new();",symbol.abi_symbol).expect("formatting into a String cannot fail");
-    for (i, record) in records.iter().enumerate() {
+    if symbol.native.is_some() && !records.is_empty() {
+        source.push_str("frame.native_descriptors = records;\n");
+    }
+    for (i, record) in records.iter().enumerate().take(if symbol.native.is_none() {
+        records.len()
+    } else {
+        0
+    }) {
         let name = &record.name;
         writeln!(
             source,
@@ -465,7 +502,14 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
     }
     if symbol.is_async {
         // The task constructor copies inputs now; user Rust only runs on the executor.
-        for (i, _) in records.iter().enumerate() {
+        if symbol.native.is_some() && !records.is_empty() {
+            source.push_str("let descriptor_table = records as usize;\n");
+        }
+        for (i, _) in records.iter().enumerate().take(if symbol.native.is_none() {
+            records.len()
+        } else {
+            0
+        }) {
             writeln!(
                 source,
                 "let descriptor{i} = unsafe {{ *records.add({i}) }} as usize;"
@@ -474,7 +518,10 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
         }
         writeln!(source, "let future = Box::pin(async move {{ let result: {} = bridge::r#{target}({}).await; Box::new(move |frame: &mut BridgeFrame| {{", symbol.output_type.rust_type(false), arguments.join(",")).expect("formatting into a String cannot fail");
         // Descriptors are immutable process-lifetime metadata, not GC values.
-        if !records.is_empty() {
+        if symbol.native.is_some() && !records.is_empty() {
+            source.push_str("frame.native_descriptors = descriptor_table as *const *const u64;\n");
+        }
+        if symbol.native.is_none() && !records.is_empty() {
             for (i, record) in records.iter().enumerate() {
                 writeln!(
                     source,
@@ -539,11 +586,24 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
 // Adapter structs have ordinary Rust layout. Only generated field conversions
 // cross the ABI, so a Rust repr attribute or layout agreement is unnecessary.
 pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) {
+    let native_indices: std::collections::HashMap<_, _> = symbols
+        .iter()
+        .filter_map(|s| s.native.as_ref())
+        .flat_map(|n| {
+            n.definitions
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.name.as_str(), i))
+        })
+        .collect();
     let mut seen = std::collections::HashMap::new();
     let mut records = Vec::new();
+    let mut groups = std::collections::HashSet::new();
     for record in symbols.iter().flat_map(|s| {
+        let fresh = groups.insert(std::sync::Arc::as_ptr(&s.records.0));
         s.records
             .iter()
+            .take(if fresh { s.records.len() } else { 0 })
             .chain(s.native.iter().flat_map(|native| native.definitions.iter()))
     }) {
         if let Some(previous) = seen.insert(&record.name, record) {
@@ -687,7 +747,11 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
             offset += if ty.pair() { 2 } else { 1 };
         }
         let digest = willow_abi::gc_bitmap_fingerprint(&bitmap[1..]);
-        writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated record adapters preserve source names and may be unused\")] fn encode_record_{name}(frame: &BridgeFrame, value: record_outputs::r#{name}) -> BridgeValue {{ let object = frame.record_new(frame.descriptors[{name:?}], {words}, &{bitmap:?}, {digest});").expect("formatting into a String cannot fail");
+        let descriptor = native_indices.get(name.as_str()).map_or_else(
+            || format!("frame.descriptors[{name:?}]"),
+            |i| format!("frame.native_descriptor({i})"),
+        );
+        writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated record adapters preserve source names and may be unused\")] fn encode_record_{name}(frame: &BridgeFrame, value: record_outputs::r#{name}) -> BridgeValue {{ let object = frame.record_new({descriptor}, {words}, &{bitmap:?}, {digest});").expect("formatting into a String cannot fail");
         offset = 1;
         for (field, ty) in fields {
             let child = ty.encode(source, &format!("value.r#{field}"), &mut serial);

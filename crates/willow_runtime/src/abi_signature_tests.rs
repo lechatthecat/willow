@@ -744,6 +744,13 @@ fn aggregate_bridge_runtime_abi_matches_schema() {
         willow_rust_bridge_record_get;
     let _: unsafe extern "C" fn(u64, usize, *const WillowBridgeValue, u32, u32) =
         willow_rust_bridge_record_set;
+    let _: unsafe extern "C" fn(*mut u8, u64, usize, *const u64, u64) -> u64 =
+        willow_rust_bridge_enum_new;
+    assert_schema(
+        "willow_rust_bridge_enum_new",
+        &[Ptr, I64, I64, Ptr, I64],
+        Some(I64),
+    );
     let _: unsafe extern "C" fn(u64) -> u64 = willow_rust_bridge_tag;
     let _: unsafe extern "C" fn(u64, u32, *mut WillowBridgeValue) = willow_rust_bridge_payload;
     let _: unsafe extern "C" fn(*mut u8, u64, *const WillowBridgeValue, u32, u32) -> u64 =

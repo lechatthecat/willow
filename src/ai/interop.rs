@@ -360,7 +360,7 @@ fn native_signature_names(
     }
     while let Some(ty) = pending.pop() {
         match ty {
-            Scalar::Record(name) | Scalar::Opaque(name) => rename(name),
+            Scalar::Record(name) | Scalar::Enum(name, _) | Scalar::Opaque(name) => rename(name),
             Scalar::Array(inner) | Scalar::Option(inner) => pending.push(inner),
             Scalar::Result(ok, error) => {
                 pending.push(ok);

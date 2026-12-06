@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
-pub(crate) const WRAPPER_SCHEMA: &str = "11";
+pub(crate) const WRAPPER_SCHEMA: &str = "13";
 
 pub type RustBridgeSymbols = Vec<((u32, String), RustBridgeSymbol)>;
 
@@ -27,6 +27,8 @@ pub enum Scalar {
     Bytes,
     Array(Box<Scalar>),
     Record(String),
+    /// Wire identity and whether every variant is payload-free.
+    Enum(String, bool),
     Opaque(String),
     Option(Box<Scalar>),
     Result(Box<Scalar>, Box<Scalar>),
@@ -88,6 +90,24 @@ pub struct Record {
     pub fields: Vec<(String, Scalar)>,
 }
 
+/// Named variants use positional payloads in Willow, in Rust field declaration order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeEnum {
+    pub name: String,
+    pub variants: Vec<(String, Vec<Scalar>)>,
+}
+#[cfg(test)]
+thread_local! { pub(crate) static ENUM_LAYOUT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+impl BridgeEnum {
+    pub fn fieldless(&self) -> bool {
+        self.variants.iter().all(|(_, fields)| {
+            #[cfg(test)]
+            ENUM_LAYOUT_VISITS.set(ENUM_LAYOUT_VISITS.get() + 1);
+            fields.is_empty()
+        })
+    }
+}
+
 /// Copy-on-write declarations: repeated native signatures share their record
 /// closure, while existing callers can still mutate a symbol's own records.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,6 +148,11 @@ pub struct RustBridgeSymbol {
     pub input_types: Vec<Scalar>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: RecordDefinitions,
+    #[serde(default)]
+    pub enums: std::sync::Arc<Vec<BridgeEnum>>,
+    /// Module-order descriptor table shared by all native record conversions.
+    #[serde(default)]
+    pub native_records: RecordDefinitions,
     pub output_type: Scalar,
     pub effects: u8,
     /// Developer assertion; effective only while the shared review is current.
@@ -162,6 +187,14 @@ impl RustBridgeSymbol {
             .and_then(|native| wire.strip_prefix(&native.module))
             .and_then(|name| name.strip_prefix('_'))
             .unwrap_or(wire)
+    }
+
+    pub(crate) fn descriptor_records(&self) -> &[Record] {
+        if self.native.is_some() {
+            &self.native_records
+        } else {
+            &self.records
+        }
     }
 
     pub fn resolve_records(&mut self, definitions: &std::collections::HashMap<String, Record>) {
@@ -217,6 +250,8 @@ impl RustBridgeSymbol {
             willow_function: name,
             input_types: inputs,
             records: RecordDefinitions::default(),
+            enums: Default::default(),
+            native_records: Default::default(),
             output_type: output,
             effects: effects.bits() | willow_abi::ffi::FOREIGN_CALL,
         }
@@ -266,7 +301,15 @@ impl RustBridgeSymbol {
     pub fn bind(&self, identity: &str) -> Self {
         let mut bound = self.clone();
         bound.rust_crate = identity.into();
-        let bytes = if self.records.is_empty() {
+        let bytes = if !self.enums.is_empty() {
+            serde_json::to_vec(&(
+                &self.willow_function,
+                &self.input_types,
+                &self.output_type,
+                &self.records,
+                &self.enums,
+            ))
+        } else if self.records.is_empty() {
             serde_json::to_vec(&(&self.willow_function, &self.input_types, &self.output_type))
         } else {
             serde_json::to_vec(&(
@@ -318,9 +361,11 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
     ));
     source.push_str("\n}\nmod opaque_tags {\n");
     let mut names = std::collections::HashSet::new();
+    let mut record_groups = std::collections::HashSet::new();
     let mut pending: Vec<_> = symbols
         .iter()
         .flat_map(|symbol| {
+            let fresh = record_groups.insert(std::sync::Arc::as_ptr(&symbol.records.0));
             symbol
                 .input_types
                 .iter()
@@ -329,10 +374,24 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
                     symbol
                         .records
                         .iter()
+                        .take(if fresh { symbol.records.len() } else { 0 })
                         .flat_map(|r| r.fields.iter().map(|(_, ty)| ty)),
                 )
         })
         .collect();
+    let mut enum_groups = std::collections::HashSet::new();
+    pending.extend(
+        symbols
+            .iter()
+            .flat_map(|s| {
+                let fresh = enum_groups.insert(std::sync::Arc::as_ptr(&s.enums));
+                s.enums
+                    .iter()
+                    .take(if fresh { s.enums.len() } else { 0 })
+                    .chain(s.native.iter().flat_map(|n| n.enum_definitions.iter()))
+            })
+            .flat_map(|e| e.variants.iter().flat_map(|(_, f)| f)),
+    );
     while let Some(ty) = pending.pop() {
         match ty {
             Scalar::Opaque(name) if names.insert(name) => {
@@ -348,10 +407,12 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
         }
     }
     source.push_str("}\n");
-    if symbols
-        .iter()
-        .any(|s| s.aggregate() || s.native.as_ref().is_some_and(|n| !n.definitions.is_empty()))
-    {
+    if symbols.iter().any(|s| {
+        s.aggregate()
+            || s.native
+                .as_ref()
+                .is_some_and(|n| !n.definitions.is_empty() || !n.enum_definitions.is_empty())
+    }) {
         source.push_str(include_str!("rust_bridge_ir/support.rs"));
     }
     if symbols.iter().any(|s| s.is_async || s.uses_blocking_pool()) {
@@ -364,6 +425,7 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
         source.push_str(include_str!("rust_bridge_ir/futures.rs"));
     }
     aggregate::record_structs(&mut source, symbols);
+    enums::enum_support(&mut source, symbols);
     for symbol in symbols {
         if symbol.aggregate() {
             aggregate_wrapper(&mut source, symbol, revision);
@@ -423,6 +485,8 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
 }
 
 mod aggregate;
+mod enums;
+pub(crate) mod metadata;
 use aggregate::aggregate_wrapper;
 
 #[cfg(test)]

@@ -2004,7 +2004,10 @@ impl UnitCodegenContext<'_> {
         while let Some((boundary, ty)) = pending.pop() {
             use crate::rust_bridge_ir::Scalar;
             match (boundary, ty) {
-                (Scalar::Record(name), crate::parser::ast::Type::Named(actual)) => {
+                (
+                    Scalar::Record(name) | Scalar::Enum(name, _),
+                    crate::parser::ast::Type::Named(actual),
+                ) => {
                     namespace = actual
                         .strip_suffix(bridge.willow_record_name(name))
                         .context("record signature identity mismatch")?;
@@ -2020,18 +2023,46 @@ impl UnitCodegenContext<'_> {
                 _ => {}
             }
         }
-        let mut descriptors = Vec::new();
-        for record in bridge.records.iter() {
-            let name = bridge.willow_record_name(&record.name);
-            let name = format!("{namespace}{name}");
-            self.declare_one_class_descriptor(&name, f.span)?;
-            descriptors.push(
-                *self
-                    .class_descriptor_ids
-                    .get(&name)
-                    .context("missing Rust bridge record descriptor")?,
-            );
-        }
+        let table_name = format!(
+            "__willow_rust_descriptors_{}",
+            bridge.native.as_ref().map_or(symbol, |n| n.module.as_str())
+        );
+        let descriptor_table = if bridge.descriptor_records().is_empty() {
+            None
+        } else if let Some(cranelift_module::FuncOrDataId::Data(id)) =
+            self.output.module.get_name(&table_name)
+        {
+            Some(id)
+        } else {
+            let mut descriptors = Vec::new();
+            for record in bridge.descriptor_records() {
+                let name = format!("{namespace}{}", bridge.willow_record_name(&record.name));
+                self.declare_one_class_descriptor(&name, f.span)?;
+                descriptors.push(
+                    *self
+                        .class_descriptor_ids
+                        .get(&name)
+                        .context("missing Rust bridge record descriptor")?,
+                );
+            }
+            let id = self
+                .output
+                .module
+                .declare_data(&table_name, Linkage::Local, false, false)?;
+            let mut data = DataDescription::new();
+            // Relocated pointers require a data section, not zero-fill/BSS.
+            data.define(vec![0; descriptors.len() * 8].into_boxed_slice());
+            data.set_align(8);
+            for (i, descriptor) in descriptors.into_iter().enumerate() {
+                let reference = self
+                    .output
+                    .module
+                    .declare_data_in_data(descriptor, &mut data);
+                data.write_data_addr(u32::try_from(i * 8)?, reference, 0);
+            }
+            self.output.module.define_data(id, &data)?;
+            Some(id)
+        };
         let ptr = reference_type(self.output.module.target_config());
         let mut signature = self.output.module.make_signature();
         for parameter in &f.params {
@@ -2109,19 +2140,9 @@ impl UnitCodegenContext<'_> {
             let output_address = b.ins().stack_addr(ptr, output, 0);
             let callee = self.output.module.declare_func_in_func(target, b.func);
             let mut call_args = vec![input_address, output_address];
-            if !descriptors.is_empty() {
-                let metadata = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    u32::try_from(descriptors.len() * 8)?,
-                    3,
-                ));
-                for (i, descriptor) in descriptors.iter().enumerate() {
-                    let global = self.output.module.declare_data_in_func(*descriptor, b.func);
-                    let address = b.ins().symbol_value(ptr, global);
-                    b.ins()
-                        .stack_store(ptr, address, metadata, i32::try_from(i * 8)?);
-                }
-                call_args.push(b.ins().stack_addr(ptr, metadata, 0));
+            if let Some(table) = descriptor_table {
+                let global = self.output.module.declare_data_in_func(table, b.func);
+                call_args.push(b.ins().symbol_value(ptr, global));
             }
             b.ins().call(callee, &call_args);
             if bridge.is_async {

@@ -735,6 +735,7 @@ mod tests {
             adapter: String::new(),
             target: String::new(),
             definitions: vec![],
+            enum_definitions: vec![],
         });
         assert!(!required(&root, [&symbol]));
         symbol.declare_no_block();
@@ -770,6 +771,7 @@ mod tests {
                 adapter: String::new(),
                 target: String::new(),
                 definitions: vec![],
+                enum_definitions: vec![],
             });
             LAYOUT_VISITS.set(0);
             let expected = fingerprint(&root, &[symbol.clone()], "lock", "input").unwrap();
@@ -920,6 +922,7 @@ mod tests {
                         adapter: String::new(),
                         target: String::new(),
                         definitions: vec![],
+                        enum_definitions: vec![],
                     });
                     s
                 })

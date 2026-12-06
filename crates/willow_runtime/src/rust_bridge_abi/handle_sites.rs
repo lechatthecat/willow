@@ -114,6 +114,14 @@ unsafe fn visit_one(
                         work.push(Visit::Value(*(value as *const u64).add(1), child));
                     }
                 }
+                op::ENUM => {
+                    let tag = *(value as *const u64) as usize;
+                    assert!(tag < *shape.add(node + 1) as usize, "enum debug tag");
+                    let child = *shape.add(node + 2 + tag) as usize;
+                    if child != 0 {
+                        work.push(Visit::Value(value, child));
+                    }
+                }
                 op::ARRAY => work.push(Visit::Array {
                     value,
                     child: *shape.add(node + 1) as usize,
@@ -186,6 +194,43 @@ pub unsafe extern "C" fn willow_debug_report_handle_site(id: u64, name: *const u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enum_sites_dispatch_to_only_the_selected_variant() {
+        let id = (1u64 << 32) | 1;
+        let handle = [0u64, id];
+        let value = [2u64, handle.as_ptr() as u64];
+        // Enum: 3 tags, only tag 2 has a payload; that payload is a record
+        // traversal at the enum object's address, with a handle at word 1.
+        let shape = [1, op::ENUM, 3, 0, 0, 6, op::RECORD, 1, 1, 10, op::HANDLE];
+        let mut sites = Sites::default();
+        let mut work = vec![Visit::Value(value.as_ptr() as u64, 1)];
+        let mut visits = 0;
+        while let Some(next) = work.pop() {
+            // SAFETY: Local arrays remain live and match the descriptor offsets.
+            unsafe {
+                visit_one(next, shape.as_ptr(), &mut work, &mut sites, "enum.wi", 7);
+            }
+            visits += 1;
+        }
+        assert_eq!(sites.get(id).unwrap().line, 7);
+        assert_eq!(sites.0.len(), 1);
+        assert!(visits <= 5);
+        let empty = [0u64];
+        work.push(Visit::Value(empty.as_ptr() as u64, 1));
+        // SAFETY: Tag 0 has no payload, so no field outside empty is read.
+        unsafe {
+            visit_one(
+                work.pop().unwrap(),
+                shape.as_ptr(),
+                &mut work,
+                &mut sites,
+                "empty.wi",
+                1,
+            );
+        }
+        assert!(work.is_empty());
+    }
 
     #[test]
     fn creation_sites_are_bounded_by_peak_slots_and_preserve_generations() {

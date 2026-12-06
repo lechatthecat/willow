@@ -9,7 +9,8 @@ use syn::{spanned::Spanned, visit::Visit};
 
 use crate::diagnostics::{Diagnostic, ErrorCode, FileId, Label, Severity, Span};
 use crate::parser::ast::*;
-use crate::rust_bridge_ir::{Record, RustBridgeSymbol, Scalar};
+use crate::rust_bridge_ir::{BridgeEnum, Record, RustBridgeSymbol, Scalar};
+mod enums;
 
 /// Captured source is attached only to the first declaration in a module.
 /// The remaining declarations carry only their own adapter and module identity.
@@ -22,6 +23,8 @@ pub struct NativeBridge {
     pub target: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definitions: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_definitions: Vec<BridgeEnum>,
 }
 
 #[cfg(test)]
@@ -38,6 +41,7 @@ enum NativeType {
     String { borrowed: bool },
     Bytes { borrowed: bool },
     Record(String),
+    Enum(String, bool),
     Opaque(String),
     OwnedOpaque(String),
     Array(Box<Self>),
@@ -51,6 +55,7 @@ impl NativeType {
             Self::String { .. } => Scalar::String,
             Self::Bytes { .. } => Scalar::Bytes,
             Self::Record(n) => Scalar::Record(format!("{module}_{n}")),
+            Self::Enum(n, fieldless) => Scalar::Enum(format!("{module}_{n}"), *fieldless),
             Self::Opaque(n) | Self::OwnedOpaque(n) => Scalar::Opaque(format!("{module}_{n}")),
             Self::Array(t) => Scalar::Array(Box::new(t.scalar(module))),
             Self::Option(t) => Scalar::Option(Box::new(t.scalar(module))),
@@ -63,7 +68,9 @@ impl NativeType {
         match self {
             Self::String { .. } => Type::String,
             Self::Bytes { .. } => Type::Array(Box::new(Type::U8)),
-            Self::Record(n) | Self::Opaque(n) | Self::OwnedOpaque(n) => Type::Named(n.clone()),
+            Self::Record(n) | Self::Enum(n, _) | Self::Opaque(n) | Self::OwnedOpaque(n) => {
+                Type::Named(n.clone())
+            }
             Self::Array(t) => Type::Array(Box::new(t.willow())),
             Self::Option(t) => Type::Generic("Option".into(), vec![t.willow()]),
             Self::Result(a, b) => Type::Generic("Result".into(), vec![a.willow(), b.willow()]),
@@ -89,7 +96,7 @@ impl NativeType {
         CONVERSION_VISITS.set(CONVERSION_VISITS.get() + 1);
         match self {
             Self::String { borrowed } | Self::Bytes { borrowed } => input && !borrowed,
-            Self::Record(_) | Self::OwnedOpaque(_) => true,
+            Self::Record(_) | Self::Enum(_, _) | Self::OwnedOpaque(_) => true,
             Self::Array(t) | Self::Option(t) => t.needs_conversion(input),
             Self::Result(a, b) => a.needs_conversion(input) || b.needs_conversion(input),
             _ => false,
@@ -121,7 +128,7 @@ impl NativeType {
             Self::Bytes { borrowed: false } if input => {
                 write!(out, "({value}).to_vec()").expect("formatting into a String cannot fail")
             }
-            Self::Record(n) => write!(
+            Self::Record(n) | Self::Enum(n, _) => write!(
                 out,
                 "{}_{module}_{n}({value})",
                 if input { "to_native" } else { "from_native" }
@@ -153,7 +160,7 @@ impl NativeType {
         CONVERSION_VISITS.set(CONVERSION_VISITS.get() + 1);
         match self {
             Self::String { borrowed } | Self::Bytes { borrowed } => *borrowed,
-            Self::Record(_) | Self::Opaque(_) => true,
+            Self::Record(_) | Self::Enum(_, _) | Self::Opaque(_) => true,
             Self::OwnedOpaque(_) => false,
             Self::Array(t) | Self::Option(t) => t.needs_owned_conversion(),
             Self::Result(a, b) => a.needs_owned_conversion() || b.needs_owned_conversion(),
@@ -204,8 +211,10 @@ impl NativeType {
             Self::Opaque(_) => {
                 write!(out, "&**({value})").expect("formatting into a String cannot fail")
             }
-            Self::Record(name) => write!(out, "to_native_owned_{module}_{name}({value})")
-                .expect("formatting into a String cannot fail"),
+            Self::Record(name) | Self::Enum(name, _) => {
+                write!(out, "to_native_owned_{module}_{name}({value})")
+                    .expect("formatting into a String cannot fail")
+            }
             // Array elements are limited to scalars and strings, so this
             // predicate does not rescan a nested container subtree.
             Self::Array(t) if t.needs_owned_conversion() => {
@@ -239,6 +248,8 @@ struct Deriver<'a> {
     file: FileId,
     module: String,
     structs: HashMap<String, &'a syn::ItemStruct>,
+    enums: HashMap<String, &'a syn::ItemEnum>,
+    payload_enums: HashSet<String>,
     opaque: HashSet<String>,
     bindings: TypeBindings,
 }
@@ -414,6 +425,10 @@ impl Deriver<'_> {
             "f64" => Scalar::F64,
             "bool" => Scalar::Bool,
             "String" => return Ok(NativeType::String { borrowed: false }),
+            _ if self.enums.contains_key(&n) => {
+                let fieldless = !self.payload_enums.contains(&n);
+                return Ok(NativeType::Enum(n, fieldless));
+            }
             _ if self.opaque.contains(&n) => return Ok(NativeType::OwnedOpaque(n)),
             _ if self.structs.contains_key(&n) && !self.opaque.contains(&n) => {
                 return Ok(NativeType::Record(n));
@@ -576,6 +591,7 @@ impl Deriver<'_> {
             adapter,
             target,
             definitions: vec![],
+            enum_definitions: vec![],
         });
         let modifiers = Modifiers::PUBLIC;
         Ok(FunctionDecl {
@@ -978,6 +994,8 @@ pub(crate) fn parse(path: &Path, source: &str, file: FileId) -> (Program, Vec<Di
             crate::hex::Hex(&Sha256::digest(path.to_string_lossy().as_bytes()))
         ),
         structs: HashMap::new(),
+        enums: HashMap::new(),
+        payload_enums: HashSet::new(),
         opaque: HashSet::new(),
         bindings: TypeBindings::default(),
     };
@@ -989,6 +1007,9 @@ pub(crate) fn parse(path: &Path, source: &str, file: FileId) -> (Program, Vec<Di
         return (program, vec![e]);
     }
     d.bindings = TypeBindings::collect(&syntax);
+    if let Err(e) = enums::collect(&mut d, &syntax) {
+        return (program, vec![e]);
+    }
     for item in &syntax.items {
         if let syn::Item::Struct(s) = item
             && matches!(s.vis, syn::Visibility::Public(_))
@@ -1065,7 +1086,14 @@ fn derive_items(
             records.add_struct(d, s, path, program)?;
         }
     }
-    check_record_cycles(d, &records.records)?;
+    for item in &syntax.items {
+        if let syn::Item::Enum(e) = item
+            && matches!(e.vis, syn::Visibility::Public(_))
+        {
+            records.add_enum(d, e, program)?;
+        }
+    }
+    check_record_cycles(d, &records.records, &records.enums)?;
     for item in &syntax.items {
         if let syn::Item::Fn(f) = item
             && matches!(f.vis, syn::Visibility::Public(_))
@@ -1202,6 +1230,7 @@ fn resolve_native_closers(program: &mut Program) {
 #[derive(Default)]
 struct RecordInterfaces {
     records: HashMap<String, Record>,
+    enums: HashMap<String, BridgeEnum>,
     helpers: String,
     input_helpers: HashMap<String, String>,
     owned_input_helpers: HashMap<String, String>,
@@ -1304,6 +1333,7 @@ impl RecordInterfaces {
             adapter: String::new(),
             target: String::new(),
             definitions: vec![],
+            enum_definitions: vec![],
         });
         program.items.push(Item::Function(FunctionDecl {
             requires: vec![],
@@ -1498,16 +1528,25 @@ impl RecordInterfaces {
             .collect();
         while let Some(ty) = pending.pop() {
             match ty {
-                Scalar::Record(name) if input_records.insert(name.clone()) => {
-                    let record = &self.records[name];
-                    let mut fields: Vec<_> = record.fields.iter().map(|(_, t)| t).collect();
+                Scalar::Record(name) | Scalar::Enum(name, _)
+                    if input_records.insert(name.clone()) =>
+                {
+                    let mut fields: Vec<_> = if let Some(record) = self.records.get(name) {
+                        record.fields.iter().map(|(_, t)| t).collect()
+                    } else {
+                        self.enums[name]
+                            .variants
+                            .iter()
+                            .flat_map(|(_, f)| f)
+                            .collect()
+                    };
                     while let Some(field) = fields.pop() {
                         match field {
                             Scalar::Opaque(_) => {
                                 let name = name.strip_prefix(&format!("{}_", d.module)).expect("record identities are qualified with their defining module prefix");
-                                return Err(d.error(d.structs[name].span(), "record inputs cannot consume owned opaque handles; pass &T as a function argument"));
+                                return Err(d.error(d.structs.get(name).map_or_else(|| d.enums[name].span(), |s| s.span()), "record inputs cannot consume owned opaque handles; pass &T as a function argument"));
                             }
-                            Scalar::Record(_) => pending.push(field),
+                            Scalar::Record(_) | Scalar::Enum(_, _) => pending.push(field),
                             Scalar::Option(t) | Scalar::Array(t) => fields.push(t),
                             Scalar::Result(a, b) => {
                                 fields.push(a);
@@ -1533,8 +1572,12 @@ impl RecordInterfaces {
         let owned_input_records = self.input_record_names(d, program, true)?;
         // Source declaration order makes generated text deterministic without a sort.
         for item in &program.items {
-            if let Item::Class(c) = item {
-                let name = format!("{}_{}", d.module, c.name);
+            if let Some(local) = match item {
+                Item::Class(c) => Some(&c.name),
+                Item::Enum(e) => Some(&e.name),
+                _ => None,
+            } {
+                let name = format!("{}_{local}", d.module);
                 if input_records.contains(&name) {
                     self.helpers.push_str(&self.input_helpers[&name]);
                 }
@@ -1554,9 +1597,24 @@ impl RecordInterfaces {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let native_records: crate::rust_bridge_ir::RecordDefinitions = definitions.clone().into();
         let mut definitions = Some(definitions);
-        let mut record_groups: HashMap<Vec<String>, crate::rust_bridge_ir::RecordDefinitions> =
-            HashMap::new();
+        let enum_definitions = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Enum(e) => self.enums.get(&format!("{}_{}", d.module, e.name)).cloned(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut enum_definitions = Some(enum_definitions);
+        let mut record_groups: HashMap<
+            Vec<String>,
+            (
+                crate::rust_bridge_ir::RecordDefinitions,
+                std::sync::Arc<Vec<BridgeEnum>>,
+            ),
+        > = HashMap::new();
         let mut first = true;
         for item in &mut program.items {
             if let Item::Function(f) = item
@@ -1564,10 +1622,14 @@ impl RecordInterfaces {
             {
                 let roots = record_roots(symbol);
                 if let Some(shared) = record_groups.get(&roots) {
-                    symbol.records = shared.clone();
+                    symbol.records = shared.0.clone();
+                    symbol.enums = shared.1.clone();
                 } else {
-                    symbol.resolve_records(&self.records);
-                    record_groups.insert(roots, symbol.records.clone());
+                    enums::resolve_definitions(symbol, &self.records, &self.enums);
+                    record_groups.insert(roots, (symbol.records.clone(), symbol.enums.clone()));
+                }
+                if !symbol.records.is_empty() {
+                    symbol.native_records = native_records.clone();
                 }
                 if first {
                     // Shared record definitions and conversions are emitted once per module.
@@ -1577,6 +1639,9 @@ impl RecordInterfaces {
                     native.definitions = definitions
                         .take()
                         .expect("record definitions are taken only for the first native function");
+                    native.enum_definitions = enum_definitions
+                        .take()
+                        .expect("first native function owns enum definitions");
                     native.source = Some(d.source.to_owned());
                     native.adapter.insert_str(0, &self.helpers);
                     first = false;
@@ -1628,7 +1693,9 @@ fn record_roots(symbol: &RustBridgeSymbol) -> Vec<String> {
         .collect();
     while let Some(ty) = pending.pop() {
         match ty {
-            Scalar::Record(name) if seen.insert(name) => roots.push(name.clone()),
+            Scalar::Record(name) | Scalar::Enum(name, _) if seen.insert(name) => {
+                roots.push(name.clone())
+            }
             Scalar::Option(t) | Scalar::Array(t) => pending.push(t),
             Scalar::Result(a, b) => {
                 pending.push(a);
@@ -1643,14 +1710,23 @@ fn record_roots(symbol: &RustBridgeSymbol) -> Vec<String> {
 fn check_record_cycles(
     d: &Deriver<'_>,
     records: &HashMap<String, Record>,
+    enums: &HashMap<String, BridgeEnum>,
 ) -> Result<(), Diagnostic> {
     let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (name, record) in records {
-        let mut pending: Vec<_> = record.fields.iter().map(|(_, t)| t).collect();
+    for (name, fields) in records
+        .iter()
+        .map(|(n, r)| (n, r.fields.iter().map(|(_, t)| t).collect::<Vec<_>>()))
+        .chain(
+            enums
+                .iter()
+                .map(|(n, e)| (n, e.variants.iter().flat_map(|(_, f)| f).collect())),
+        )
+    {
+        let mut pending = fields;
         let children = edges.entry(name).or_default();
         while let Some(t) = pending.pop() {
             match t {
-                Scalar::Record(n) => children.push(n),
+                Scalar::Record(n) | Scalar::Enum(n, _) => children.push(n),
                 Scalar::Option(t) | Scalar::Array(t) => pending.push(t),
                 Scalar::Result(a, b) => {
                     pending.push(a);
@@ -1662,7 +1738,7 @@ fn check_record_cycles(
     }
     let mut done = HashSet::new();
     let mut active = HashSet::new();
-    for start in records.keys() {
+    for start in records.keys().chain(enums.keys()) {
         let mut stack = vec![(start.as_str(), false)];
         while let Some((n, exit)) = stack.pop() {
             if exit {
@@ -1678,8 +1754,10 @@ fn check_record_cycles(
                     .strip_prefix(&format!("{}_", d.module))
                     .expect("record identities are qualified with their defining module prefix");
                 return Err(d.error(
-                    d.structs[raw].span(),
-                    "recursive value records are unsupported",
+                    d.structs
+                        .get(raw)
+                        .map_or_else(|| d.enums[raw].span(), |s| s.span()),
+                    "recursive value records and enums are unsupported",
                 ));
             }
             stack.push((n, true));
@@ -1771,3 +1849,6 @@ mod interface_name_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod enum_tests;

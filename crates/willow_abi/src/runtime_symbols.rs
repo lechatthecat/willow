@@ -573,6 +573,7 @@ runtime_abi_schema! {
     NONE; willow_rust_bridge_record_set => ([I64, I64, Ptr, I32, I32] -> None);
     NONE; willow_rust_bridge_tag => ([I64] -> Some(I64));
     NONE; willow_rust_bridge_payload => ([I64, I32, Ptr] -> None);
+    ALLOC; willow_rust_bridge_enum_new => ([Ptr, I64, I64, Ptr, I64] -> Some(I64));
     ALLOC; willow_rust_bridge_enum => ([Ptr, I64, Ptr, I32, I32] -> Some(I64));
     NONE; willow_sched_current_task => ([] -> Some(I64));
     // Tag the running task with its function name for async stack traces: (name_ptr, name_len).

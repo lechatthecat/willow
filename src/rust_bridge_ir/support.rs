@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn willow_rust_bridge_array_new(frame: *mut u8, len: usize, reference: u32) -> u64;
     fn willow_rust_bridge_array_get(object: u64, index: usize) -> u64;
     fn willow_rust_bridge_array_set(object: u64, index: usize, value: u64);
+    fn willow_rust_bridge_enum_new(frame: *mut u8, tag: u64, words: usize, bitmap: *const u64, digest: u64) -> u64;
     fn willow_rust_bridge_record_new(frame: *mut u8, descriptor: *const u64, words: usize, bitmap: *const u64, digest: u64) -> u64;
     fn willow_rust_bridge_record_get(object: u64, offset: usize, pair: u32, out: *mut BridgeValue);
     fn willow_rust_bridge_record_set(object: u64, offset: usize, value: *const BridgeValue, pair: u32, reference: u32);
@@ -26,6 +27,7 @@ unsafe extern "C" {
 }
 struct BridgeFrame {
     raw: *mut u8,
+    native_descriptors: *const *const u64,
     descriptors: std::collections::HashMap<&'static str, *const u64>,
     handles: std::cell::RefCell<Vec<handles::Lease>>,
     // Each inner allocation remains stable when the outer vector grows.
@@ -35,6 +37,7 @@ impl BridgeFrame {
     fn new() -> Self {
         Self {
             raw: unsafe { willow_rust_bridge_frame_new() },
+            native_descriptors: std::ptr::null(),
             descriptors: Default::default(),
             bytes: Default::default(),
             handles: Default::default(),
@@ -116,6 +119,12 @@ impl BridgeFrame {
     }
     fn array_set(&self, object: BridgeValue, index: usize, value: BridgeValue) {
         unsafe { willow_rust_bridge_array_set(object.low, index, value.low) }
+    }
+    fn enum_new(&self, tag: u64, words: usize, bitmap: &'static [u64], digest: u64) -> BridgeValue {
+        BridgeValue { low: unsafe { willow_rust_bridge_enum_new(self.raw, tag, words, bitmap.as_ptr(), digest) }, high: 0 }
+    }
+    fn native_descriptor(&self, index: usize) -> *const u64 {
+        unsafe { *self.native_descriptors.add(index) }
     }
     fn record_new(&self, descriptor: *const u64, words: usize, bitmap: &'static [u64], digest: u64) -> BridgeValue {
         BridgeValue { low: unsafe { willow_rust_bridge_record_new(self.raw, descriptor, words, bitmap.as_ptr(), digest) }, high: 0 }

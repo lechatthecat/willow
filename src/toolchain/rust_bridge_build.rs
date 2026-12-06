@@ -605,10 +605,10 @@ fn prepare_bridge(
     )?;
     let manifest_path = directory.join("Cargo.toml");
     let lib_path = directory.join("src/lib.rs");
-    write_changed(
-        &directory.join("willow-symbols.json"),
-        &serde_json::to_vec_pretty(&options.symbols)?,
-    )?;
+    // Persist shared definitions once and hash exactly that metadata below.
+    let symbol_metadata = crate::rust_bridge_ir::metadata::encode(&options.symbols)?;
+    let symbol_metadata_hash = hash(&symbol_metadata);
+    write_changed(&directory.join("willow-symbols.json"), &symbol_metadata)?;
     let input_hash = crate::package::lock::rust_input_hash(
         project,
         &options.wrapper_schema,
@@ -654,7 +654,7 @@ fn prepare_bridge(
     }
     let (bridge_hash, review) =
         bridge_reviews(&root, options, action, native_hash, &rust_lock, &metadata)?;
-    let source_hash = hash(&serde_json::to_vec(&(&bridge_hash, &options.symbols))?);
+    let source_hash = hash(&serde_json::to_vec(&(&bridge_hash, symbol_metadata_hash))?);
     let manifest_hash = hash(manifest.as_bytes());
     let cache_key = BridgeCacheKey {
         target,
@@ -1152,6 +1152,7 @@ mod tests {
         );
         symbol.native = Some(crate::rust_module::NativeBridge {
             definitions: vec![],
+            enum_definitions: vec![],
             module: module.into(),
             source_path: PathBuf::from("/source-must-not-be-read.rs"),
             source: source.map(str::to_owned),

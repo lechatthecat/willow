@@ -6,3 +6,5 @@ pub const NULLABLE: u64 = 2;
 pub const TAGGED: u64 = 3;
 pub const ARRAY: u64 = 4;
 pub const RECORD: u64 = 5;
+/// Count followed by one record-shaped payload node per enum tag.
+pub const ENUM: u64 = 6;

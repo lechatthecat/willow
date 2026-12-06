@@ -256,6 +256,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enum_payload_bitmap_survives_gc_and_visits_only_selected_fields() {
+        const KEY: &str = "WILLOW_BRIDGE_ENUM_CHILD";
+        if std::env::var_os(KEY).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "rust_bridge_abi::aggregate::tests::enum_payload_bitmap_survives_gc_and_visits_only_selected_fields", "--nocapture"])
+                .env(KEY,"1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        for fields in [0usize, 1, 16, 64, 128] {
+            let frame = willow_rust_bridge_frame_new();
+            let words = fields + 3; // Tag, scalar pair, then reference payloads.
+            let mut bitmap = vec![0; words.div_ceil(64) + 1];
+            bitmap[0] = (bitmap.len() - 1) as u64;
+            for offset in 3..words {
+                bitmap[1 + offset / 64] |= 1 << (offset % 64);
+            }
+            let bitmap = Box::leak(bitmap.into_boxed_slice());
+            // SAFETY: Static bitmap covers this allocation; frame is exclusively owned.
+            let object = unsafe {
+                willow_rust_bridge_enum_new(
+                    frame,
+                    37,
+                    words,
+                    bitmap.as_ptr(),
+                    willow_abi::gc_bitmap_fingerprint(&bitmap[1..]),
+                )
+            };
+            let child = willow_rust_bridge_frame_new();
+            // SAFETY: The input byte slice is live throughout the synchronous copy.
+            let text = unsafe { willow_rust_bridge_buffer(child, b"enum".as_ptr(), 4, 1) };
+            INPUT_COPIES.set(0);
+            OUTPUT_COPIES.set(0);
+            // SAFETY: Slots 1 and 2 are a scalar pair in the generated layout.
+            unsafe {
+                willow_rust_bridge_record_set(
+                    object,
+                    1,
+                    &WillowBridgeValue { low: 7, high: 42 },
+                    1,
+                    0,
+                );
+            }
+            for offset in 3..words {
+                // SAFETY: Each initially null reference slot is initialized once.
+                unsafe {
+                    willow_rust_bridge_record_set(
+                        object,
+                        offset,
+                        &WillowBridgeValue { low: text, high: 0 },
+                        0,
+                        1,
+                    );
+                }
+            }
+            // SAFETY: No borrowed child data escapes. Only enum references retain the string.
+            unsafe {
+                willow_rust_bridge_frame_drop(child);
+            }
+            gc::willow_gc_collect();
+            // SAFETY: The frame pins the enum and its tag is initialized.
+            assert_eq!(unsafe { willow_rust_bridge_tag(object) }, 37);
+            for offset in std::iter::once(1).chain(3..words) {
+                let mut value = WillowBridgeValue::default();
+                // SAFETY: The selected field has its declared width and is initialized.
+                unsafe {
+                    willow_rust_bridge_record_get(
+                        object,
+                        offset,
+                        u32::from(offset == 1),
+                        &mut value,
+                    );
+                }
+                if offset == 1 {
+                    assert_eq!((value.low, value.high), (7, 42));
+                } else {
+                    assert_eq!(
+                        // SAFETY: The enum retains this string through the tracing bitmap.
+                        unsafe { string::willow_string_len(value.low as *const u8) },
+                        4
+                    );
+                }
+            }
+            assert_eq!(INPUT_COPIES.get(), fields + 1);
+            assert_eq!(OUTPUT_COPIES.get(), fields + 1);
+            eprintln!(
+                "enum_fields={fields} reads={} writes={}",
+                INPUT_COPIES.get(),
+                OUTPUT_COPIES.get()
+            );
+            // SAFETY: All borrows ended and the test exclusively owns this frame.
+            unsafe {
+                willow_rust_bridge_frame_drop(frame);
+            }
+        }
+    }
+
+    #[test]
     fn aggregate_roundtrip_roots_and_linear_buffers() {
         const KEY: &str = "WILLOW_BRIDGE_AGGREGATE_CHILD";
         if std::env::var_os(KEY).is_none() {
@@ -506,6 +608,39 @@ pub unsafe extern "C" fn willow_rust_bridge_array_set(object: u64, index: usize,
     // SAFETY: The adapter passes its frame-owned output array and encodes the value for its
     // declared storage layout.
     unsafe { array::willow_array_set(object as *mut u8, index as i64, value as i64) };
+}
+
+/// Allocate a payload enum using a scalable, static tracing bitmap.
+/// # Safety
+/// The frame must be live and exclusively owned by the caller. The immutable,
+/// aligned bitmap contains its word count followed by the tracing words, covers
+/// `words` payload words (including the scalar tag), and outlives the object.
+/// `digest` must be its fingerprint. Generated code initializes payload slots
+/// before publishing the result, using the bridge's reference write barriers.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_rust_bridge_enum_new(
+    frame: *mut u8,
+    tag: u64,
+    words: usize,
+    bitmap: *const u64,
+    digest: u64,
+) -> u64 {
+    let bytes = words
+        .checked_mul(8)
+        .filter(|_| words != 0)
+        .and_then(|n| i64::try_from(n).ok())
+        .unwrap_or_else(|| crate::failure::fatal_invariant("rust_bridge_enum_size"));
+    let layout =
+        willow_abi::gc_bitmap_layout_id(bytes, willow_abi::GcObjectKind::Enum as i64, digest);
+    // SAFETY: The caller supplies the static tracing bitmap matching this size.
+    let object = unsafe { gc::willow_gc_alloc_bitmap(layout as i64, bytes, bitmap) };
+    // SAFETY: The live frame pins the newly allocated object before further allocation.
+    unsafe {
+        willow_rust_bridge_root(frame, object as u64);
+        *object.cast::<u64>() = tag;
+    }
+    object as u64
 }
 
 /// # Safety

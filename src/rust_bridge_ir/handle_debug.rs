@@ -1,5 +1,5 @@
 //! Debug-only output traversal. Repeated record definitions share DAG nodes.
-use super::{Record, RustBridgeSymbol, Scalar};
+use super::{BridgeEnum, Record, RustBridgeSymbol, Scalar};
 use std::collections::HashMap;
 use willow_abi::handle_debug as op;
 
@@ -9,6 +9,7 @@ impl RustBridgeSymbol {
             words: vec![0],
             records: self.records.iter().map(|r| (r.name.as_str(), r)).collect(),
             record_nodes: HashMap::new(),
+            enums: self.enums.iter().map(|e| (e.name.as_str(), e)).collect(),
         };
         let root = builder.node(&self.output_type);
         builder.words[0] = root;
@@ -19,6 +20,7 @@ impl RustBridgeSymbol {
 struct Builder<'a> {
     words: Vec<u64>,
     records: HashMap<&'a str, &'a Record>,
+    enums: HashMap<&'a str, &'a BridgeEnum>,
     record_nodes: HashMap<String, u64>,
 }
 
@@ -52,6 +54,41 @@ impl Builder<'_> {
                 } else {
                     self.append(&[op::TAGGED, a, b])
                 }
+            }
+            Scalar::Enum(name, _) => {
+                if let Some(&node) = self.record_nodes.get(name) {
+                    return node;
+                }
+                let e = self.enums[name.as_str()];
+                let mut variants = Vec::new();
+                for (_, payload) in &e.variants {
+                    let mut fields = Vec::new();
+                    let mut offset = 1;
+                    for ty in payload {
+                        let child = self.node(ty);
+                        if child != 0 {
+                            fields.extend([offset, child]);
+                        }
+                        offset += 1 + u64::from(ty.pair());
+                    }
+                    let node = if fields.is_empty() {
+                        0
+                    } else {
+                        let node = self.append(&[op::RECORD, (fields.len() / 2) as u64]);
+                        self.words.extend(fields);
+                        node
+                    };
+                    variants.push(node);
+                }
+                let node = if variants.iter().all(|n| *n == 0) {
+                    0
+                } else {
+                    let node = self.append(&[op::ENUM, variants.len() as u64]);
+                    self.words.extend(variants);
+                    node
+                };
+                self.record_nodes.insert(name.clone(), node);
+                node
             }
             Scalar::Record(name) => {
                 if let Some(&node) = self.record_nodes.get(name) {
