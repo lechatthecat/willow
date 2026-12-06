@@ -1,0 +1,29 @@
+// Both symbol and type distinguish static calls from receiver calls.
+// willow symbol Base::build --source example/semantic_static_methods.wi
+// willow type Named::name --source example/semantic_static_methods.wi
+interface Named {
+    fn name(self) -> i64;
+    fn default_value(self) -> i64 { return 3; }
+}
+open class Base implements Named {
+    pub static fn build(n: i64) -> i64 { return n; }
+    pub fn name(self) -> i64 { return 2; }
+}
+class Child extends Base {}
+class Box<T> {
+    pub static fn echo(value: T) -> T { return value; }
+    pub fn value(self, value: T) -> T { return value; }
+}
+fn plain() -> i64 { return 6; }
+fn main() {
+    println(Base::build(1));
+    println(Child::build(4));
+    println(new Child().name());
+    let named: Named = new Child();
+    println(named.name());
+    println(named.default_value());
+    println(new Child().default_value());
+    println(Box<i64>::echo(5));
+    println(new Box<i64>().value(7));
+    println(plain());
+}

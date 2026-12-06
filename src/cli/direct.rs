@@ -607,12 +607,16 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
     match &result.data {
         DirectQueryData::Ambiguous { candidates } => {
             for candidate in candidates {
+                let kind = if candidate.is_static == Some(true) {
+                    "static method"
+                } else {
+                    candidate.kind.as_str()
+                };
                 lines.push(match &candidate.qualified_name {
-                    Some(name) => format!("  {} ({}) [{name}]", candidate.selector, candidate.kind),
+                    Some(name) => format!("  {} ({kind}) [{name}]", candidate.selector),
                     None => format!(
-                        "  {} ({}) {}",
+                        "  {} ({kind}) {}",
                         candidate.selector,
-                        candidate.kind,
                         selected_location(candidate.location.as_ref())
                     ),
                 });
@@ -674,7 +678,12 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
             .qualified_name
             .as_deref()
             .unwrap_or(&selected.selector);
-        lines.push(format!("Symbol: {name} ({})", selected.kind));
+        let modifier = if selected.is_static == Some(true) {
+            "static "
+        } else {
+            ""
+        };
+        lines.push(format!("Symbol: {name} ({modifier}{})", selected.kind));
         if result.is_default {
             lines.push(format!(
                 "Body: {name} (default) [inherited copies use this declaration]"
@@ -702,6 +711,9 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
         .or_else(|| declared.and_then(|d| d.type_display.as_deref()))
     {
         lines.push(format!("Type: {ty}"));
+    }
+    if let Some(call_form) = selected.and_then(|symbol| symbol.call_form.as_deref()) {
+        lines.push(format!("Call: {call_form}(...)"));
     }
     if let Some(payload) = typed
         .map(|t| &t.payload_display)
@@ -1627,6 +1639,8 @@ mod tests {
             name: "α猫".into(),
             qualified_name: None,
             selector: "α猫".into(),
+            is_static: None,
+            call_form: None,
         }
     }
     fn fixture_diff(diffs: Vec<&str>) -> CommandOutput {

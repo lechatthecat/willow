@@ -642,10 +642,16 @@ impl TypeChecker {
                 id: _call_id,
                 ..
             } => {
+                // The body target can be an ancestor for a static method.
+                // Navigation/rename still belongs to the written receiver type.
                 let name = self
-                    .static_call_classes
-                    .get(&_call_id.to_owned())
-                    .map(ToString::to_string)
+                    .resolve_static_call_class_quiet(&call.class)
+                    .filter(|name| self.symbols.lookup_class(name).is_some())
+                    .or_else(|| {
+                        self.static_call_classes
+                            .get(&_call_id.to_owned())
+                            .map(ToString::to_string)
+                    })
                     .unwrap_or_else(|| call.class.clone());
                 self.record_type_use(&call.class, &Type::Named(name), _call_span.to_owned());
             }

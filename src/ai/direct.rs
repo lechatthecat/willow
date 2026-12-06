@@ -83,6 +83,34 @@ pub struct SelectedSymbol {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qualified_name: Option<String>,
     pub selector: String,
+    /// Present only for source methods; selectors still classify both forms as `method`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_static: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_form: Option<String>,
+}
+impl SelectedSymbol {
+    fn declaration(symbol: &symbols::Symbol, selector: String) -> Self {
+        let is_static = (symbol.kind == SymbolKind::Method).then_some(symbol.details.is_static);
+        let call_form = is_static.map(|is_static| {
+            if is_static {
+                selector.clone()
+            } else {
+                format!("receiver.{}", QualifiedName::new(&selector).last_segment())
+            }
+        });
+        Self {
+            id: symbol.id.clone(),
+            selector,
+            name: symbol.name.clone(),
+            kind: symbol.kind.clone(),
+            location: symbol.location.clone().map(SelectedLocation::from),
+            identity: symbol.identity.clone(),
+            qualified_name: None,
+            is_static,
+            call_form,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
@@ -1086,15 +1114,7 @@ impl DirectSession {
                 || local_name.is_some_and(|name| constructor_local_matches(name, selector))
                 || selector == symbol.name
             {
-                candidates.push(SelectedSymbol {
-                    id: symbol.id.clone(),
-                    selector: qualified,
-                    name: symbol.name.clone(),
-                    kind: symbol.kind.clone(),
-                    location: symbol.location.clone().map(SelectedLocation::from),
-                    identity: symbol.identity.clone(),
-                    qualified_name: None,
-                });
+                candidates.push(SelectedSymbol::declaration(symbol, qualified));
             } else if symbol.kind != SymbolKind::Import {
                 // Imports alias declarations owned elsewhere; suggest those
                 // declarations rather than the importing module's alias.
@@ -1348,6 +1368,19 @@ impl DirectSession {
                 self.session.type_query(file.clone(), byte)
             }
             .into();
+            // Position-based type queries bypass name resolution to preserve
+            // instantiated signatures and expression types. Attach method
+            // presentation from the existing token index, without a symbol scan.
+            if result.status == Status::Ok {
+                let symbols = self.session.symbols_at(&file, byte);
+                if let [symbol] = symbols.as_slice()
+                    && symbol.kind == SymbolKind::Method
+                {
+                    result.selected =
+                        Some(SelectedSymbol::declaration(symbol, self.selector(symbol)));
+                    result.is_default = self.is_default_method(&symbol.id);
+                }
+            }
             if result.status == Status::Unknown {
                 result.reason = Some(format!(
                     "No typed expression or declaration at this position. {}",

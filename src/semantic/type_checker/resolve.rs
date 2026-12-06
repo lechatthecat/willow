@@ -1690,7 +1690,7 @@ impl TypeChecker {
             span,
             ..
         } = *call;
-        let Some(class) = self.symbols.lookup_class(class_name).cloned() else {
+        if self.symbols.lookup_class(class_name).is_none() {
             if PRIMITIVE_TYPE_NAMES.contains(&class_name) {
                 self.push_unknown_primitive_static(call);
                 return Self::error_type();
@@ -1702,20 +1702,44 @@ impl TypeChecker {
                 "unknown module or class",
             );
             return Type::Void;
-        };
-        let Some(mi) = class.methods.get(method_name).cloned() else {
+        }
+        let Some((owner, mi)) = self.lookup_method_in_hierarchy(class_name, method_name) else {
+            let class = self
+                .symbols
+                .lookup_class(class_name)
+                .cloned()
+                .expect("static receiver class was checked above");
             self.push_unknown_static_method(call, &class);
             return Type::Void;
         };
-        self.request_class_method(class_name, method_name);
-        self.record_method_use(method_name, "method", span, mi.declaration_span, args);
+        self.request_class_method(&owner, method_name);
+        self.record_typed_method_use(
+            method_name,
+            "method",
+            span,
+            mi.declaration_span,
+            args,
+            Some((&mi.params, &mi.return_type)),
+        );
         if !mi.is_static {
             self.push_instance_method_static_call(call);
             return method_call_return_type(&mi);
         }
         if !mi.public {
-            self.check_static_method_access(call, &mi);
+            self.check_static_method_access(
+                &StaticCall {
+                    class_name: &owner,
+                    ..*call
+                },
+                &mi,
+            );
         }
+        // Static inheritance calls the declaring body directly; no forwarding
+        // body or runtime dispatch is needed for the written subclass.
+        self.static_call_classes.insert(
+            call.id,
+            crate::semantic::ids::TypeId::from_source_name(&owner),
+        );
         if mi.params.len() != args.len() {
             self.push_wrong_argument_count(
                 ErrorCode::E0201,

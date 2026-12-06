@@ -1354,3 +1354,57 @@ fn main() { println(Child::name); }
     );
     assert_eq!(out, "willow\n");
 }
+
+#[test]
+fn inherited_static_method_calls_use_declaring_body() {
+    let (out, ok) = compile_and_run(
+        r#"
+open class Base {
+    pub static fn value(n: i64) -> i64 { return n; }
+    prot static fn protected_value() -> i64 { return 8; }
+    static fn private_value() -> i64 { return 9; }
+    pub static fn private_through_child() -> i64 { return Child::private_value(); }
+}
+open class Child extends Base {
+    pub static fn through_self() -> i64 { return Self::value(3); }
+    pub static fn protected_through_sibling() -> i64 { return Sibling::protected_value(); }
+}
+class Grandchild extends Child {}
+class Sibling extends Base {}
+fn main() {
+    println(Base::value(1));
+    println(Child::value(2));
+    println(Grandchild::through_self());
+    println(Grandchild::value(4));
+    println(Child::protected_through_sibling());
+    println(Child::private_through_child());
+    let task = spawn Grandchild::value(5);
+    println(task.join());
+}
+"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n2\n3\n4\n8\n9\n5\n");
+}
+
+#[test]
+fn inherited_static_method_calls_preserve_rejections() {
+    for (body, error) in [
+        ("Child::secret();", "error[E0501]"),
+        ("Child::guarded();", "error[E0503]"),
+        ("Child::value();", "error[E0201]"),
+        ("Child::value(true);", "error[E0201]"),
+        ("new Child().value(1);", "error[E0834]"),
+        ("Child::instance();", "error[E0835]"),
+    ] {
+        let source = format!(
+            "open class Base {{ static fn secret() {{}} prot static fn guarded() {{}} pub static fn value(n: i64) {{}} pub fn instance(self) {{}} }} class Child extends Base {{}} fn main() {{ {body} }}"
+        );
+        let stderr = compile_error_stderr(&source);
+        assert!(stderr.contains(error), "{body}: {stderr}");
+    }
+    let stderr = compile_error_stderr(
+        "open class Base { static fn secret() {} } class Child extends Base { pub static fn bad() { Self::secret(); } } fn main() {}",
+    );
+    assert!(stderr.contains("error[E0501]"), "{stderr}");
+}

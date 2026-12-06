@@ -9339,3 +9339,240 @@ fn renamed_owner_local_suggestions_do_not_borrow_from_existing_empty_scopes() {
         );
     }
 }
+
+#[test]
+fn method_call_forms_cover_declarations_tokens_inheritance_and_formats() {
+    let f = Fixture::new();
+    let source = include_str!("../example/semantic_static_methods.wi");
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    // Six declarations and eight call tokens, each through both commands and
+    // all three formats: static/instance, generic, contract/default, inherited.
+    let cases = [
+        ("fn build", 3, "Base::build", true),
+        ("pub fn name", 7, "Base::name", false),
+        ("fn name(self)", 3, "Named::name", false),
+        ("fn default_value", 3, "Named::default_value", false),
+        ("fn echo", 3, "Box::echo", true),
+        ("fn value", 3, "Box::value", false),
+        ("Base::build(1)", 6, "Base::build", true),
+        ("Child::build(4)", 7, "Base::build", true),
+        ("Child().name", 8, "Base::name", false),
+        ("named.name", 6, "Named::name", false),
+        ("named.default_value", 6, "Named::default_value", false),
+        ("Child().default_value", 8, "Named::default_value", false),
+        ("Box<i64>::echo", 10, "Box::echo", true),
+        ("Box<i64>().value", 11, "Box::value", false),
+    ];
+    for (needle, offset, method, is_static) in cases {
+        let byte = source.find(needle).unwrap() + offset;
+        let prefix = &source[..byte];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+        let position = format!("src/main.wi:{line}:{column}");
+        let qualified = format!("main::{method}");
+        let expected = if is_static {
+            qualified.clone()
+        } else {
+            format!("receiver.{}", method.rsplit("::").next().unwrap())
+        };
+        for selector in [&qualified, &position] {
+            for command in ["symbol", "type"] {
+                for format in ["human", "json", "ndjson"] {
+                    let output = f.run(&[command, selector, "--format", format]);
+                    let text = String::from_utf8(output.stdout).unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{command} {selector} {format}: {text}\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    if format == "human" {
+                        let kind = if is_static { "static method" } else { "method" };
+                        assert!(
+                            text.contains(&format!("Symbol: {qualified} ({kind})")),
+                            "{text}"
+                        );
+                        assert!(text.contains(&format!("Call: {expected}(...)")), "{text}");
+                        assert!(text.contains("Type: fn"), "{text}");
+                    } else {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        let selected = &value["result"]["selected"];
+                        assert_eq!(
+                            selected["is_static"], is_static,
+                            "{command} {selector}: {text}"
+                        );
+                        assert_eq!(selected["call_form"], expected, "{text}");
+                        assert_eq!(selected["kind"], "method", "{text}");
+                        assert_eq!(selected["selector"], qualified, "{text}");
+                        if command == "type" && selector == &position && needle.contains("Box<i64>")
+                        {
+                            assert_eq!(value["result"]["type_display"], "fn(i64) -> i64", "{text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A call expression has its result type, not the method's invocation metadata.
+    let byte = source.find("Base::build(1)").unwrap() + "Base::build".len();
+    let prefix = &source[..byte];
+    let position = format!(
+        "src/main.wi:{}:{}",
+        prefix.bytes().filter(|&b| b == b'\n').count() + 1,
+        prefix.rsplit('\n').next().unwrap().len() + 1
+    );
+    let value = f.json(&["type", &position], 0);
+    assert_eq!(value["result"]["type_display"], "i64", "{value}");
+    assert!(value["result"].get("selected").is_none(), "{value}");
+    for command in ["symbol", "type"] {
+        let value = f.json(&[command, "plain"], 0);
+        assert!(
+            value["result"]["selected"].get("is_static").is_none(),
+            "{value}"
+        );
+        assert!(
+            value["result"]["selected"].get("call_form").is_none(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn method_call_forms_preserve_imports_filters_and_ambiguity() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src/model.wi"), "pub open class Base { pub static fn build(n: i64) -> i64 { return n; } pub fn read(self) -> i64 { return 2; } } pub class Child extends Base {} pub class Other { pub fn build(self, n: i64) -> i64 { return n; } }").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import model; import model::Child as Derived; fn main() { println(Derived::build(1)); println(new model::Child().read()); }").unwrap();
+    for command in ["symbol", "type"] {
+        for standalone in [false, true] {
+            for (selector, is_static, call) in [
+                ("model::Base::build", true, "model::Base::build"),
+                ("model::Base::read", false, "receiver.read"),
+                ("model::Other::build", false, "receiver.build"),
+            ] {
+                let mut args = vec![command, selector, "--kind", "method"];
+                if standalone {
+                    args.extend(["--source", "src/main.wi"]);
+                }
+                let value = f.json(&args, 0);
+                assert_eq!(
+                    value["result"]["selected"]["is_static"], is_static,
+                    "{value}"
+                );
+                assert_eq!(value["result"]["selected"]["call_form"], call, "{value}");
+            }
+        }
+        let value = f.json(&[command, "build"], 1);
+        let candidates = value["result"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "{value}");
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c["is_static"] == true && c["call_form"] == "model::Base::build"),
+            "{value}"
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c["is_static"] == false && c["call_form"] == "receiver.build"),
+            "{value}"
+        );
+        let value = f.json(&[command, "model::Child::build"], 1);
+        assert_eq!(
+            value["result"]["suggestions"][0], "model::Base::build",
+            "{value}"
+        );
+        let output = f.run(&[command, "build"]);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            text.contains("model::Base::build (static method)"),
+            "{text}"
+        );
+        assert!(text.contains("model::Other::build (method)"), "{text}");
+    }
+    let value = f.json(
+        &["rename", "model::Child", "Leaf", "--dry-run", "--diff"],
+        0,
+    );
+    let text = value.to_string();
+    assert!(text.contains("Leaf"), "{text}");
+    // The receiver type token names the child, even when the body belongs to Base.
+    let source = fs::read_to_string(f.0.join("src/main.wi")).unwrap();
+    let column = source.find("Derived::build").unwrap() + 1;
+    let value = f.json(&["symbol", &format!("src/main.wi:1:{column}")], 0);
+    assert_eq!(
+        value["result"]["selected"]["selector"], "model::Child",
+        "{value}"
+    );
+    let output = f.run(&["run"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "1\n2\n");
+}
+
+#[test]
+fn method_call_forms_scale_with_calls_without_inherited_body_copies() {
+    use willow_compiler::{
+        CompilerOptions, CompilerSession,
+        ai::direct::{DirectCommand, DirectSession, SelectorFilter},
+        diagnostics::HumanEmitter,
+    };
+    let f = Fixture::new();
+    let path = f.0.join("src/main.wi");
+    for n in [8, 32, 128] {
+        for fanout in [false, true] {
+            let mut source =
+                String::from("open class C0 { pub static fn value() -> i64 { return 1; } }\n");
+            for i in 1..n {
+                source.push_str(&format!(
+                    "open class C{i} extends C{} {{}}\n",
+                    if fanout { 0 } else { i - 1 }
+                ));
+            }
+            source.push_str("fn main() {\n");
+            for i in 0..n {
+                source.push_str(&format!("    println(C{i}::value());\n"));
+            }
+            source.push_str("}\n");
+            fs::write(&path, source).unwrap();
+            let snapshot =
+                CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                    .analysis_with_emitter(&mut HumanEmitter)
+                    .unwrap();
+            let bodies = snapshot
+                .functions
+                .iter()
+                .filter(|f| f.name.ends_with("::value"))
+                .count();
+            assert_eq!(bodies, 1);
+            let mut session = DirectSession::new(snapshot).unwrap();
+            let mut metadata_bytes = 0;
+            for i in 0..n {
+                let selector = format!(
+                    "{}:{}:{}",
+                    path.display(),
+                    n + 2 + i,
+                    16 + i.to_string().len()
+                );
+                let result = session
+                    .query_typed(
+                        DirectCommand::Type,
+                        &selector,
+                        &SelectorFilter::default(),
+                        false,
+                    )
+                    .unwrap();
+                let selected = result.selected.unwrap();
+                assert_eq!(selected.is_static, Some(true));
+                assert_eq!(selected.call_form.as_deref(), Some("main::C0::value"));
+                metadata_bytes += selected.call_form.unwrap().len();
+            }
+            assert_eq!(metadata_bytes, n * "main::C0::value".len());
+            println!(
+                "method presentation: classes={n} fanout={fanout} calls={n} bodies={bodies} call_form_bytes={metadata_bytes}"
+            );
+        }
+    }
+}

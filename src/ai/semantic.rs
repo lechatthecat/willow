@@ -1152,7 +1152,7 @@ impl QuerySession {
             effect_edge_visits: 0,
         })
     }
-    fn symbols_at(&self, file: &str, byte: usize) -> Vec<&symbols::Symbol> {
+    pub(super) fn symbols_at(&self, file: &str, byte: usize) -> Vec<&symbols::Symbol> {
         let file = if Path::new(file).is_absolute() {
             file.to_owned()
         } else {
