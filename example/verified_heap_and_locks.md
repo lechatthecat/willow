@@ -7,9 +7,10 @@ framework, runtime checks, or replacement locking implementation.
 ## Phase 1: owned heap frames
 
 `@verified(heap)` selects stateful verification. Plain `@verified` retains its
-existing implication of `@pure`; an explicit `@pure @verified(heap)` still has
-to satisfy purity checking. Existing `@effects(...)` declarations are checked
-independently. A heap proof does not assert purity.
+existing implication of `@effects(pure)`; an explicit
+`@effects(pure) @verified(heap)` still has to satisfy purity checking.
+Existing `@effects(...)` declarations are checked independently. A heap proof
+does not assert purity.
 
 ```willow
 class Cell { pub value: i64; pub preserved: i64; }
