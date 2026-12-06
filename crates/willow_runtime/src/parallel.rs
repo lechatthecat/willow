@@ -109,8 +109,8 @@ fn chunk_ranges(len: i64, workers: usize) -> Vec<(i64, i64)> {
     let chunk_size = len / chunk_count_i64 + i64::from(len % chunk_count_i64 != 0);
     (0..chunk_count)
         .map(|chunk| {
-            let start = (chunk as i64) * chunk_size;
-            let end = (start + chunk_size).min(len);
+            let start = (chunk as i64).saturating_mul(chunk_size);
+            let end = start.saturating_add(chunk_size).min(len);
             (start, end)
         })
         .take_while(|(start, _)| *start < len)
@@ -430,6 +430,18 @@ mod tests {
                 }
                 assert!(ranges.iter().all(|(start, end)| start < end));
             }
+        }
+    }
+
+    #[test]
+    fn parallel_chunk_ranges_cover_maximum_length_without_overflow() {
+        for workers in [1, 2, 3, 7, 64] {
+            let ranges = chunk_ranges(i64::MAX, workers);
+            assert!(ranges.len() <= workers);
+            assert_eq!(ranges.first().map(|r| r.0), Some(0));
+            assert_eq!(ranges.last().map(|r| r.1), Some(i64::MAX));
+            assert!(ranges.iter().all(|&(start, end)| start < end));
+            assert!(ranges.windows(2).all(|p| p[0].1 == p[1].0));
         }
     }
 

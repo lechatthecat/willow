@@ -1,3 +1,4 @@
+mod maps;
 use super::regions::{Footprint as Regions, Root};
 use super::*;
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
     parser::ast::*,
 };
 use anyhow::{Context, Result};
+pub(super) use maps::MapSite;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy)]
@@ -77,6 +79,7 @@ impl RawOperation {
     }
 }
 pub(super) struct Body {
+    pub maps: Vec<MapSite>,
     pub operations: Vec<RawOperation>,
     pub nonretaining: bool,
     pub location: Location,
@@ -90,6 +93,7 @@ pub(super) struct Body {
 struct Index<'a> {
     complete_indirect: std::collections::HashSet<&'a str>,
     shareable_targets: std::collections::HashSet<&'a str>,
+    noncapturing_targets: std::collections::HashSet<&'a str>,
     symbols: HashMap<&'a str, &'a crate::ai::symbols::Symbol>,
     declarations: HashMap<&'a str, BTreeMap<usize, Vec<&'a crate::ai::symbols::Symbol>>>,
     capture_bindings: HashMap<(&'a str, Span, &'a str), &'a crate::ai::symbols::Symbol>,
@@ -104,6 +108,11 @@ impl<'a> Index<'a> {
         checked: Option<&'a HashMap<String, super::checked::Checked>>,
     ) -> Self {
         let mut this = Self {
+            noncapturing_targets: checked
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, fact)| fact.noncapturing_callable.then_some(id.as_str()))
+                .collect(),
             shareable_targets: checked
                 .into_iter()
                 .flatten()
@@ -325,6 +334,7 @@ pub(super) fn capture_mode(
                 work: &mut work,
             };
             let mut operations = builder.block_operations(block);
+            let maps = builder.map_sites(block);
             let exhausted = block.stmts.len() > OP_LIMIT
                 || builder.expressions >= EXPR_LIMIT
                 || builder.budget_exhausted;
@@ -346,6 +356,7 @@ pub(super) fn capture_mode(
             bodies.insert(
                 function.id.clone(),
                 Body {
+                    maps,
                     nonretaining: builder.checked.is_some_and(|f| f.nonretaining),
                     operations,
                     location: location(&function.module, block.span),
@@ -415,6 +426,7 @@ pub(super) fn capture_mode(
                 bodies.insert(
                     function.id.clone(),
                     Body {
+                        maps: Vec::new(),
                         nonretaining: fact.nonretaining,
                         operations,
                         location: location(&function.module, span),
@@ -495,6 +507,7 @@ fn union_body(snapshot: &Snapshot, f: &crate::ai::Function, at: Location) -> Bod
         .collect();
 
     Body {
+        maps: Vec::new(),
         nonretaining: false,
         operations: vec![RawOperation {
             value,

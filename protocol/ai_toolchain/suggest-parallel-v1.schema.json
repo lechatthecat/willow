@@ -140,7 +140,10 @@
             "NATIVE_UNKNOWN",
             "WAIT_PROTOCOL",
             "CONTROL_FLOW",
-            "UNSUPPORTED_PATTERN"
+            "UNSUPPORTED_PATTERN",
+            "MAP_SIGNATURE",
+            "MAPPER_CAPTURE_UNKNOWN",
+            "EXTERNAL_IO_REVIEW"
           ]
         },
         "witness": {
@@ -187,7 +190,11 @@
           "type": "string"
         },
         "kind": {
-          "const": "overlap_adjacent_calls"
+          "enum": [
+            "overlap_adjacent_calls",
+            "parallel_map",
+            "review_external_io"
+          ]
         },
         "eligibility": {
           "enum": [
@@ -200,7 +207,9 @@
           "enum": [
             "LIKELY_BENEFICIAL",
             "LIKELY_NOT_BENEFICIAL",
-            "UNKNOWN"
+            "UNKNOWN",
+            "MEASURED_BENEFICIAL",
+            "MEASURED_NOT_BENEFICIAL"
           ]
         },
         "spans": {
@@ -227,6 +236,9 @@
             "null"
           ],
           "minimum": 0
+        },
+        "profile": {
+          "$ref": "#/$defs/profile_evidence"
         }
       },
       "allOf": [
@@ -327,6 +339,80 @@
           "additionalProperties": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "trial": {
+      "type": "object",
+      "required": [
+        "wall_ns",
+        "cpu_ns",
+        "peak_bytes"
+      ],
+      "properties": {
+        "wall_ns": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cpu_ns": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "peak_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "profile_evidence": {
+      "type": "object",
+      "required": [
+        "candidate_id",
+        "workload",
+        "provenance",
+        "workers",
+        "settings",
+        "original",
+        "candidate"
+      ],
+      "properties": {
+        "candidate_id": {
+          "type": "string"
+        },
+        "workload": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provenance": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workers": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "settings": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "original": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "$ref": "#/$defs/trial"
+          }
+        },
+        "candidate": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "$ref": "#/$defs/trial"
           }
         }
       },

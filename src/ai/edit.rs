@@ -24,8 +24,20 @@ use std::{
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Operation {
-    Rename { function: String, name: String },
-    ReplaceBody { function: String, body: String },
+    Rename {
+        function: String,
+        name: String,
+    },
+    ReplaceBody {
+        function: String,
+        body: String,
+    },
+    /// Compiler-owned map edits may add one collision-free standard import.
+    #[serde(skip)]
+    ParallelImport {
+        function: String,
+        alias: String,
+    },
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1456,9 +1468,9 @@ fn structured_changes(
     });
     for operation in operations {
         let id = match &operation {
-            Operation::Rename { function, .. } | Operation::ReplaceBody { function, .. } => {
-                function
-            }
+            Operation::Rename { function, .. }
+            | Operation::ReplaceBody { function, .. }
+            | Operation::ParallelImport { function, .. } => function,
         };
         if let Operation::Rename { name, .. } = &operation
             && let Some(index) = &mut semantic_renames
@@ -1485,6 +1497,25 @@ fn structured_changes(
         let end = file_tokens.partition_point(|t| t.span.end <= location.end);
         let declaration = &file_tokens[start..end];
         match operation {
+            Operation::ParallelImport { alias, .. } => {
+                ensure!(
+                    alias.starts_with("__willow_parallel_map_")
+                        && alias
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    "invalid parallel import alias"
+                );
+                let newline = if sources[path].contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                state.patches.entry(path.into()).or_default().push(Patch {
+                    start: 0,
+                    end: 0,
+                    text: format!("import std::parallel as {alias};{newline}"),
+                });
+            }
             Operation::ReplaceBody { body, .. } => {
                 plan_body_replacement(function, path, body, &mut state.patches)?;
             }

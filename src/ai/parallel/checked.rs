@@ -35,6 +35,7 @@ pub(super) struct Checked {
     /// Proven fresh allocation types; the value records an explicit initializer.
     pub fresh_types: Arc<HashMap<Type, bool>>,
     pub shareable_callable: bool,
+    pub noncapturing_callable: bool,
     dispatch: bool,
     /// Unconditional absence of panic, never a proof conditional on requires.
     pub no_panic: bool,
@@ -352,7 +353,8 @@ pub(super) fn capture(
                        body: AstEvent<'_>,
                        result: &Type,
                        verified_total: bool,
-                       shareable_callable: bool| {
+                       shareable_callable: bool,
+                       noncapturing_callable: bool| {
             let Some(function) = bodies.get(&body_id) else {
                 return;
             };
@@ -393,6 +395,7 @@ pub(super) fn capture(
                     loan_types: Arc::clone(&loan_types),
                     fresh_types: Arc::clone(&fresh_types),
                     shareable_callable,
+                    noncapturing_callable,
                     dispatch: false,
                     no_panic,
                     immutable_result: immutable_value(result, &immutable),
@@ -416,6 +419,7 @@ pub(super) fn capture(
                 AstEvent::Block(body),
                 result,
                 verified_total,
+                true,
                 true,
             );
         });
@@ -441,25 +445,30 @@ pub(super) fn capture(
                 result,
                 false,
                 matches!(callable, Type::Fn(..)),
+                captures.get(&lambda.id).is_some_and(Vec::is_empty),
             );
         }
     }
     let _visits = finish_facts(snapshot, &mut checked, &finite_intrinsics);
     #[cfg(test)]
-    {
-        let edges: usize = snapshot.functions.iter().map(|f| f.callees.len()).sum();
-        assert!(_visits <= 5 * snapshot.functions.len() + 10 * edges);
-        eprintln!(
-            "checked functions={} edges={edges} graph_visits={_visits}",
-            snapshot.functions.len()
-        );
-    }
+    assert_fact_work(snapshot, _visits);
     Ok(checked)
+}
+
+#[cfg(test)]
+fn assert_fact_work(snapshot: &Snapshot, visits: usize) {
+    let edges: usize = snapshot.functions.iter().map(|f| f.callees.len()).sum();
+    assert!(visits <= 6 * snapshot.functions.len() + 10 * edges);
+    eprintln!(
+        "checked functions={} edges={edges} graph_visits={visits}",
+        snapshot.functions.len()
+    );
 }
 
 #[derive(Clone, Copy)]
 enum Property {
     ShareableCallable,
+    NoncapturingCallable,
     Pure,
     ImmutableResult,
     Finite,
@@ -469,6 +478,7 @@ impl Property {
     fn known(self, fact: &Checked) -> bool {
         match self {
             Self::ShareableCallable => fact.shareable_callable,
+            Self::NoncapturingCallable => fact.noncapturing_callable,
             Self::Pure => fact.pure,
             Self::ImmutableResult => fact.immutable_result,
             Self::Finite => fact.verified_total && fact.pure,
@@ -477,7 +487,10 @@ impl Property {
     }
     fn local(self, fact: &Checked) -> bool {
         match self {
-            Self::ShareableCallable | Self::Pure | Self::ImmutableResult => fact.dispatch,
+            Self::ShareableCallable
+            | Self::NoncapturingCallable
+            | Self::Pure
+            | Self::ImmutableResult => fact.dispatch,
             Self::Finite => fact.local_finite,
             Self::NoPanic => fact.local_no_panic,
         }
@@ -485,6 +498,7 @@ impl Property {
     fn prove(self, fact: &mut Checked) {
         match self {
             Self::ShareableCallable => fact.shareable_callable = true,
+            Self::NoncapturingCallable => fact.noncapturing_callable = true,
             Self::Pure => fact.pure = true,
             Self::ImmutableResult => fact.immutable_result = true,
             Self::Finite => fact.finite = true,
@@ -515,6 +529,7 @@ fn finish_facts(
                     loan_types: Default::default(),
                     fresh_types: Default::default(),
                     shareable_callable: false,
+                    noncapturing_callable: false,
                     dispatch: true,
                     no_panic: false,
                     immutable_result: false,
@@ -535,10 +550,11 @@ fn finish_facts(
     // their ABI panic path accepts null/malformed raw storage, outside the
     // compiler's valid typed-data model. The ABI and ordinary checker retain
     // those guards. No representative witness is used to erase other causes.
-    // Five monotone DAG peels visit each node/edge a constant number of times.
+    // Six monotone DAG peels visit each node/edge a constant number of times.
     let mut visits = 0;
     for property in [
         Property::ShareableCallable,
+        Property::NoncapturingCallable,
         Property::Pure,
         Property::ImmutableResult,
         Property::Finite,

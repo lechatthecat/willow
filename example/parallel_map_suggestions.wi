@@ -1,0 +1,14 @@
+// Query `collect` with `willow suggest parallel collect --source` to preview
+// replacing the ordered collection loop with bounded parallel::map.
+import std::collections::Array;
+import std::parallel;
+fn low_bit(value: i64) -> i64 { return value & 1; }
+fn collect(values: FrozenArray<i64>) -> Array<i64> {
+    let mut result: Array<i64> = [];
+    for value in values { result.push(low_bit(value)); }
+    return result;
+}
+fn main() {
+    let values: Array<i64> = [5, 2, 9, 4, 7];
+    println(collect(values.freeze()).to_string());
+}

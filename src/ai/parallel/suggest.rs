@@ -1,5 +1,6 @@
 //! Adjacent-call suggestions reuse checked parallel summaries and edit transactions.
 use super::*;
+pub mod profile;
 use crate::ai::{Location, edit};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -45,6 +46,10 @@ pub struct Candidate {
     pub edit_available: bool,
     #[serde(skip)]
     sites: Vec<CallSite>,
+    #[serde(skip)]
+    map: Option<capture::MapSite>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<profile::Evidence>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +71,9 @@ pub struct Suggestions {
 
 fn code(reason: &Reason) -> &'static str {
     match reason.code {
+        "map.signature" => "MAP_SIGNATURE",
+        "map.capture" => "MAPPER_CAPTURE_UNKNOWN",
+        "external.review" => "EXTERNAL_IO_REVIEW",
         "data.raw" | "data.war" | "data.waw" => "DATA_DEPENDENCY",
         "effect.panic" => "PANIC_ORDER",
         "effect.io" => "IO_ORDER",
@@ -298,6 +306,7 @@ pub fn query(
                     reasons.push(r);
                 }
             }
+            let external_io = external_review(&mut reasons, &ops[0].location);
             let (eligibility, obligations) = obligations(reasons, ops);
             let estimated_work = pair.iter().try_fold(0usize, |total, op| {
                 op.calls
@@ -317,7 +326,11 @@ pub fn query(
                     .copied()
                     .unwrap_or(function)
                     .to_owned(),
-                kind: "overlap_adjacent_calls",
+                kind: if external_io {
+                    "review_external_io"
+                } else {
+                    "overlap_adjacent_calls"
+                },
                 eligibility,
                 estimated_work,
                 profitability: match estimated_work {
@@ -329,15 +342,27 @@ pub fn query(
                 obligations,
                 edit_available: eligibility == Eligibility::Eligible,
                 sites: vec![left.clone(), right.clone()],
+                map: None,
+                profile: None,
             });
+        }
+        for site in &body.maps {
+            candidates.push(map_candidate(
+                snapshot,
+                inputs,
+                function,
+                body,
+                site,
+                names.get(function.as_str()).copied().unwrap_or(function),
+                &mut work,
+            ));
         }
     }
     // Rank only by static work; safety is never affected. Source order breaks ties.
-    candidates.sort_by_key(|c| {
-        std::cmp::Reverse(match c.estimated_work {
-            Some(n @ 0..=32) => (0, n),
-            None => (1, 0),
-            Some(n) => (2, n),
+    candidates.sort_by(|left, right| {
+        cost_rank(right).cmp(&cost_rank(left)).then_with(|| {
+            (&left.spans[0].path, left.spans[0].start)
+                .cmp(&(&right.spans[0].path, right.spans[0].start))
         })
     });
     let total = candidates.len();
@@ -361,6 +386,77 @@ pub fn query(
         candidates,
         work,
     })
+}
+
+fn cost_rank(candidate: &Candidate) -> (usize, usize) {
+    match candidate.estimated_work {
+        Some(n @ 0..=32) => (0, n),
+        None => (1, 0),
+        Some(n) => (2, n),
+    }
+}
+
+fn external_review(reasons: &mut Vec<Reason>, at: &Location) -> bool {
+    let external_io = reasons.iter().any(|r| r.code == "effect.io");
+    if external_io {
+        let mut reason = Reason::new("external.review", Certainty::Unknown, at.clone());
+        reason.detail = Some("Review external resource independence, error order, cancellation, retries and rate limits; distinct resource names do not prove independence. No edit is available.".into());
+        reasons.push(reason);
+    }
+    external_io
+}
+
+fn map_candidate(
+    snapshot: &Snapshot,
+    inputs: &Inputs,
+    function: &str,
+    body: &capture::Body,
+    site: &capture::MapSite,
+    selector: &str,
+    work: &mut Work,
+) -> Candidate {
+    work.candidate_pairs += 1;
+    let operation = graph::resolved(&site.operation, &inputs.summaries, work).0;
+    let mut reasons = operation.reasons.clone();
+    if let Some(restrictions) = inputs.restrictions.get(function) {
+        reasons.extend(restrictions.iter().cloned());
+    }
+    if body.exhausted {
+        reasons.push(Reason::new(
+            "analysis.budget",
+            Certainty::Unknown,
+            body.location.clone(),
+        ));
+    }
+    if !operation.footprint.complete && reasons.is_empty() {
+        reasons.push(Reason::new(
+            "memory.alias-unknown",
+            Certainty::Unknown,
+            site.loop_location.clone(),
+        ));
+    }
+    let (eligibility, mut proof) = obligations(reasons, [&operation, &operation]);
+    if eligibility == Eligibility::Eligible {
+        proof.push(Obligation { kind: "map_semantics", status: "DISCHARGED", reason_code: "PROVEN", witness: site.loop_location.clone(), origin: None, detail: "Frozen i64 input, noncapturing finite nonpanicking mapper, fresh unaliased destination; source-order results, bounded worker chunks, immediate join. No freeze/copy inserted.".into() });
+    }
+    Candidate {
+        id: crate::ai::hash(format!(
+            "{}:{function}:map:{}:{}",
+            snapshot.revision, site.declaration.start, site.loop_location.end
+        )),
+        function: function.to_owned(),
+        selector: selector.to_owned(),
+        kind: "parallel_map",
+        eligibility,
+        estimated_work: None,
+        profitability: "UNKNOWN",
+        spans: vec![site.declaration.clone(), site.loop_location.clone()],
+        obligations: proof,
+        edit_available: eligibility == Eligibility::Eligible,
+        sites: Vec::new(),
+        map: Some(site.clone()),
+        profile: None,
+    }
 }
 
 impl Suggestions {
@@ -426,9 +522,12 @@ pub fn prepare_request(
                 .map(str::to_owned)
                 .collect();
             let ranges = SourceRanges::new(&source)?;
-            files.insert(body.path.clone(), (source, names, 0usize, ranges));
+            files.insert(
+                body.path.clone(),
+                (source, names, 0usize, ranges, None::<String>),
+            );
         }
-        let (source, names, ordinal, ranges) = files
+        let (source, names, ordinal, ranges, map_alias) = files
             .get_mut(&body.path)
             .expect("the source file cache was populated before preparing its edits");
         // query emits each body in source order; filtering and grouping retain it.
@@ -440,6 +539,42 @@ pub fn prepare_request(
         );
         let mut edits = Vec::new();
         for candidate in candidates {
+            if let Some(site) = candidate.map {
+                if map_alias.is_none() {
+                    let alias = loop {
+                        let name = format!("__willow_parallel_map_{}", *ordinal);
+                        *ordinal += 1;
+                        if names.insert(name.clone()) {
+                            break name;
+                        }
+                    };
+                    operations.push(edit::Operation::ParallelImport {
+                        function: function.clone(),
+                        alias: alias.clone(),
+                    });
+                    *map_alias = Some(alias);
+                }
+                let alias = map_alias.as_ref().expect("map import initialized");
+                let input = ranges.map_input(source, &site)?;
+                let (start, end) = ranges.map_initializer(&site)?;
+                let mapper = if site.adapter {
+                    let expression = ranges.map_expression(source, &site)?;
+                    format!("|{}: i64| {expression}", site.element)
+                } else {
+                    ranges.map_callable(source, &site.mapper)?.to_owned()
+                };
+                edits.push((
+                    start,
+                    end,
+                    format!("{alias}::map({input}, {mapper}).join()"),
+                ));
+                edits.push((
+                    site.loop_location.start,
+                    site.loop_location.end,
+                    String::new(),
+                ));
+                continue;
+            }
             let (indent, newline) = ranges.line_layout(source, candidate.spans[0].start)?;
             let mut starts = String::new();
             let mut joins = Vec::with_capacity(2);
@@ -555,6 +690,99 @@ impl SourceRanges {
         };
         Ok((&prefix[..indent_len], newline))
     }
+    fn map_expression<'a>(&self, source: &'a str, site: &capture::MapSite) -> Result<&'a str> {
+        use crate::lexer::token::TokenKind as K;
+        let method = self
+            .tokens
+            .partition_point(|t| t.span.start < site.push_method.start);
+        let end = self
+            .tokens
+            .partition_point(|t| t.span.end <= site.loop_location.end);
+        let open = method + 1;
+        ensure!(
+            open < end
+                && self.tokens[method].span.start == site.push_method.start
+                && matches!(&self.tokens[method].kind, K::Ident(name) if name == "push")
+                && self.tokens[open].kind == K::LParen,
+            "missing checked push argument"
+        );
+        let close = self.closes[open];
+        ensure!(close < end, "invalid checked push range");
+        source
+            .get(self.tokens[open].span.end..self.tokens[close].span.start)
+            // A trailing newline can terminate a line comment. Keep it before
+            // generated punctuation; only horizontal padding is disposable.
+            .map(|text| text.trim_start().trim_end_matches([' ', '\t']))
+            .context("invalid mapper expression")
+    }
+    fn map_input<'a>(&self, source: &'a str, site: &capture::MapSite) -> Result<&'a str> {
+        use crate::lexer::token::TokenKind as K;
+        let start = self
+            .tokens
+            .partition_point(|t| t.span.start < site.loop_location.start);
+        let end = self
+            .tokens
+            .partition_point(|t| t.span.start < site.input.end);
+        let keyword = (start..end)
+            .find(|&i| self.tokens[i].kind == K::In)
+            .context("invalid map iterable")?;
+        ensure!(keyword + 1 < end, "missing map iterable");
+        source
+            .get(self.tokens[keyword + 1].span.start..site.input.end)
+            .map(|text| text.trim_start().trim_end_matches([' ', '\t']))
+            .context("invalid map input range")
+    }
+    fn map_callable<'a>(&self, source: &'a str, call: &Location) -> Result<&'a str> {
+        use crate::lexer::token::TokenKind as K;
+        let mut start = self.tokens.partition_point(|t| t.span.start < call.start);
+        let end = self.tokens.partition_point(|t| t.span.end <= call.end);
+        let open = (start..end)
+            .find(|&i| {
+                self.tokens[i].kind == K::LParen
+                    && self.closes[i] >= end
+                    && self.closes[i] != usize::MAX
+            })
+            .context("invalid map callable range")?;
+        // The checked call starts at the callee token, omitting grouping opens.
+        // Recover only groups closed before the invocation's argument list;
+        // groups around the whole invocation belong to the mapped expression.
+        while start > 0 && self.tokens[start - 1].kind == K::LParen && self.closes[start - 1] < open
+        {
+            start -= 1;
+        }
+        source
+            .get(self.tokens[start].span.start..self.tokens[open].span.start)
+            .context("invalid map callable")
+    }
+    fn map_initializer(&self, site: &capture::MapSite) -> Result<(usize, usize)> {
+        use crate::lexer::token::TokenKind as K;
+        let start = self
+            .tokens
+            .partition_point(|t| t.span.start < site.declaration.start);
+        let mut end = self
+            .tokens
+            .partition_point(|t| t.span.end <= site.declaration.end);
+        ensure!(
+            start < end && self.tokens[start].kind == K::Let,
+            "invalid map declaration"
+        );
+        let first = start
+            + self.tokens[start..end]
+                .iter()
+                .position(|t| matches!(t.kind, K::Eq | K::GtEq))
+                .context("missing map initializer")?
+            + 1;
+        if self.tokens[end - 1].kind == K::Semicolon {
+            end -= 1;
+        }
+        ensure!(
+            first < end
+                && self.tokens[first].span.start <= site.initializer.start
+                && self.tokens[end - 1].span.end >= site.initializer.end,
+            "map initializer identity mismatch"
+        );
+        Ok((self.tokens[first].span.start, self.tokens[end - 1].span.end))
+    }
     fn ungroup(&self, mut start: usize, mut end: usize) -> (usize, usize) {
         while start < end && self.closes[start] == end - 1 {
             start += 1;
@@ -576,7 +804,7 @@ impl SourceRanges {
         if self.tokens[start].kind == K::Let {
             start += self.tokens[start..end]
                 .iter()
-                .position(|t| t.kind == K::Eq)
+                .position(|t| matches!(t.kind, K::Eq | K::GtEq))
                 .context("missing checked initializer")?
                 + 1;
         }

@@ -1,4 +1,4 @@
-# Safe adjacent-call suggestions
+# Safe parallel suggestions
 
 `willow suggest parallel [SELECTOR]` reports compiler-proven opportunities to
 overlap adjacent ordinary calls or immediately joined explicit tasks. An omitted
@@ -123,7 +123,7 @@ Unresolved mutable aliases, task handles from callers, unresolved function value
 dispatch, external native bodies, time, random/task identity, I/O, synchronization,
 unknown recursion, failing arithmetic/contracts, unproven borrowed capture and cleanup
 contexts fail closed. The analyzer does not turn Sync into immutability. It does
-not cross branches, loops or lock/defer boundaries, rewrite loops, introduce
+not cross branches or lock/defer boundaries, introduce
 public wrappers, alter signatures, or restore removed async/await syntax. E0816/E0817
 remain normal diagnostics. Known contracts on the selected body and callers are
 checked against introduced task creation/join effects.
@@ -269,3 +269,81 @@ number of adjacent candidates. Fresh-root invalidation releases table capacity;
 repeated sparse refills do not rescan an earlier peak-sized table. Internal
 regression counters include discarded table capacity as well as syntax work.
 No analysis is added to normal execution.
+
+## Ordered collection loops
+
+`parallel_map` candidates recognize an adjacent empty `Array<i64>` declaration
+and `for item in frozen { result.push(mapper(item)); }` over a checked
+`FrozenArray<i64>` expression. The destination is new and unaliased. Closed
+scalar expressions using the loop element and constants also qualify through
+a noncapturing adapter. The mapper must resolve completely to finite, nonpanicking, noncapturing scalar functions;
+noncapturing local function values are supported. The current transformation
+keeps this narrow callable contract even though the runtime also supports some
+immutable captures. Caller contracts and active cleanup still apply. Mutable
+iteration, reductions, early exits, additional loop statements, and dependencies
+on the destination or captured outer values do not supply this transformation.
+`MAP_SIGNATURE` and `MAPPER_CAPTURE_UNKNOWN` identify missing compatibility.
+
+Preparation replaces the empty initializer with
+`alias::map(frozen, mapper).join()` using a collision-free standard-module import
+and removes the collection loop. It
+preserves the binding, input evaluation and subsequent uses; it never inserts a
+freeze or copy. Chunk tasks are bounded by the active worker count and element
+count (plus one coordinator), and write original result indices. The result is
+available only after completion. Cancellation cannot return partial success;
+a mapper panic uses the runtime task abort policy, so automatic rewrites require
+proof that the mapper cannot panic. Try
+[parallel_map_suggestions.wi](../../example/parallel_map_suggestions.wi).
+
+## External I/O and migration review
+
+Candidates with checked I/O effects use `review_external_io` and always have
+`edit_available=false`. `EXTERNAL_IO_REVIEW` asks for resource independence,
+error order, cancellation, retry and rate-limit semantics. Distinct filenames,
+URLs or handles prove none of these. Existing concrete hazard witnesses are
+retained alongside the review obligation. These candidates cannot enter the edit
+transaction path, including when supplied with favorable measurements.
+
+The interprocedural migration plan uses existing private task entries: inspect
+resolved callee summaries, inspect transitive caller contracts and cleanup/lock
+restrictions, introduce task creation only at a proven caller window, and join
+before exposing results. Keep public signatures and synchronous inner calls
+unchanged. For collection loops use the existing bounded map coordinator. For
+I/O stop at the review obligation. The tool does not propagate async signatures
+or introduce public wrappers; the language already supports private task entries
+for ordinary calls. The plan's concrete dependencies and blockers are the
+candidate's source spans, proof witnesses and caller-contract origins.
+
+## Explicit performance evidence
+
+`--profile FILE` reads up to 1 MiB of JSON; it never executes a workload. The
+object has `schema: "willow.parallel.profile.v1"`, the exact query `revision`,
+`compiler`, `configuration`, and `measurements`. Each measurement contains:
+
+- `candidate_id`, nonempty `workload` and `provenance`;
+- positive `workers` and a nonempty string-valued `settings` object shared by both versions;
+- `original` and `candidate`, equal-length arrays of at least three trials, each
+  with positive integer `wall_ns`, `cpu_ns`, and `peak_bytes`.
+
+Run original and prepared candidate explicitly with identical inputs/settings.
+Record optimization, hardware/runtime settings and measurement method in settings
+and provenance. The input is caller-supplied evidence, not authenticated telemetry.
+Stale identities, unknown/duplicate candidate IDs and incomplete costs are rejected.
+The full evidence is returned as candidate `profile` in JSON and human output.
+`MEASURED_BENEFICIAL` requires every candidate wall-time trial to be faster than
+every original trial; `MEASURED_NOT_BENEFICIAL` requires the converse (including
+equality). Overlapping ranges remain `UNKNOWN`. CPU and memory costs are reported
+without implying they improved. None of these fields affects eligibility,
+obligations, candidate IDs, ordering or preparation. Profiles are query-only.
+
+Generic mapper invocations, with inferred or explicit type arguments, retain
+their original invocation in a generated noncapturing scalar adapter. The checked
+callee declaration determines whether specialization requires an adapter; a
+generic declaration cannot be passed as a bare function value. The adapter reuses
+the original loop-element binding in its private scope and adds one constant-size
+private callable per selected loop. Direct non-generic mapper calls use the
+original function value; closed scalar expressions use the same adapter mechanism.
+Iterable expressions, including an explicit snapshot already present in the
+source, are evaluated once in the parent. Source extraction uses the checked
+`push` method token, retains balanced callee parentheses, and preserves newlines
+terminating line comments, including with parenthesized receivers and CRLF source.

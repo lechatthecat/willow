@@ -6,7 +6,7 @@ use willow_compiler::ai::{
     parallel::suggest,
 };
 
-pub(super) const HELP: &str = "willow suggest parallel [SELECTOR] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--all] [--include-unknown] [--explain] [--absolute-paths]\nExplicit preparation: add --prepare CANDIDATE_ID [--prepare ID ...] --revision REV. Then use edit preview/validate/apply with the returned transaction. Suggestions never apply edits.";
+pub(super) const HELP: &str = "willow suggest parallel [SELECTOR] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--all] [--include-unknown] [--explain] [--absolute-paths] [--profile FILE]\nExplicit preparation: add --prepare CANDIDATE_ID [--prepare ID ...] --revision REV. Then use edit preview/validate/apply with the returned transaction. Suggestions never apply edits.";
 
 #[derive(Default)]
 struct Options {
@@ -21,6 +21,7 @@ struct Options {
     prepare: Vec<String>,
     revision: Option<String>,
     warnings: bool,
+    profile: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -69,6 +70,7 @@ fn parse(args: &[String]) -> Result<Options> {
                     | "--package"
                     | "--prepare"
                     | "--revision"
+                    | "--profile"
             ),
             "unknown option {key}"
         );
@@ -93,6 +95,7 @@ fn parse(args: &[String]) -> Result<Options> {
             }
             "--module" => options.filter.module = Some(value.into()),
             "--package" => options.filter.package = Some(value.into()),
+            "--profile" => options.profile = Some(value.into()),
             "--prepare" => options.prepare.push(value.into()),
             _ => options.revision = Some(value.into()),
         }
@@ -112,6 +115,10 @@ fn parse(args: &[String]) -> Result<Options> {
                 && options.filter.module.is_none()
                 && options.filter.package.is_none()),
         "prepare uses candidate IDs; omit selector and symbol filters"
+    );
+    anyhow::ensure!(
+        options.profile.is_none() || options.prepare.is_empty(),
+        "profile is query-only"
     );
     Ok(options)
 }
@@ -200,6 +207,15 @@ fn execute(options: Options, warnings: &mut usize) -> Result<Value> {
         if let Some(name) = names.get(&candidate.function) {
             candidate.selector.clone_from(name);
         }
+    }
+    if let Some(path) = options.profile {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(1_048_577)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= 1_048_576, "profile exceeds 1 MiB");
+        report.with_profile(serde_json::from_slice(&bytes)?)?;
     }
     report.present(options.all, options.unknown, options.explain);
     let mut result = serde_json::to_value(report)?;
@@ -371,6 +387,9 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
                     .as_str()
                     .expect("suggestion results serialize this field as a string")
             );
+            if !candidate["profile"].is_null() {
+                println!("  measurements={}", candidate["profile"]);
+            }
             for obligation in candidate["obligations"]
                 .as_array()
                 .expect("serialized suggestion candidates contain an obligations array")
