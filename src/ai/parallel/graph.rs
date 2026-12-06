@@ -820,6 +820,7 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
     }
     let total = body.operations.len();
     Report {
+        extended: None,
         symbol: String::new(),
         proof_policy: "strict-v1",
         guidance: PARALLEL_GUIDANCE,

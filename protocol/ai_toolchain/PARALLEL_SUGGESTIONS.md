@@ -347,3 +347,19 @@ Iterable expressions, including an explicit snapshot already present in the
 source, are evaluated once in the parent. Source extraction uses the checked
 `push` method token, retains balanced callee parentheses, and preserves newlines
 terminating line comments, including with parenthesized receivers and CRLF source.
+
+## Lexical scopes and indexed loans
+
+The checked engine also enumerates independent branch-local and loop-body regions.
+Every candidate remains confined to one lexical region and one loop iteration.
+Ancestor lock/cleanup and callable contracts still apply. Ambient mutable captures
+require ownership evidence; entering a scope does not invent fresh identities for
+outer heap values. Fresh scalar arrays can supply distinct constant-index loans
+when their literal bounds remain valid. A call receiving the array invalidates
+that size evidence; unknown/dynamic indices and aliases cannot discharge bounds or
+exclusive-loan conflicts. Nested mutable elements remain unsupported.
+
+`willow parallel SELECTOR --extended` presents these same candidate IDs alongside
+strict graphs and synchronization witnesses. Its [extended policy](PARALLEL_EXTENDED.md)
+documents the additional proof surface. Preparation still reproves the complete
+revision and validates the generated replacement before any explicit apply.

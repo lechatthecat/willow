@@ -540,8 +540,16 @@ fn suggestions_branch_and_declared_loan_work_scales() {
                 if shape == "loans" { n - 1 } else { 1 },
                 "{shape} n={n}"
             );
-            assert!(report.work.statements <= 3 * n + 8, "{shape} n={n}");
-            assert!(report.work.expressions <= 8 * n + 16, "{shape} n={n}");
+            assert!(
+                report.work.statements - report.work.scoped_statements <= 3 * n + 8,
+                "{shape} n={n}"
+            );
+            assert!(report.work.scoped_statements <= 3 * n, "{shape} n={n}");
+            assert!(
+                report.work.expressions - report.work.scoped_expressions <= 8 * n + 16,
+                "{shape} n={n}"
+            );
+            assert!(report.work.scoped_expressions <= 8 * n, "{shape} n={n}");
             assert!(report.work.candidate_pairs <= 2 * n + 4, "{shape} n={n}");
             assert!(
                 report.work.region_access_visits <= 12 * n + 24,
@@ -567,7 +575,7 @@ fn suggestions_conditional_boundaries_and_budget() {
         std::process::id()
     ));
     for (source, eligible, budget) in [
-        ("fn id(x:i64)->i64{return x;} fn subject(flag:bool){id(1);if flag{id(2);id(3);}id(4);id(5);} fn main(){}".to_owned(), 1, false),
+        ("fn id(x:i64)->i64{return x;} fn subject(flag:bool){id(1);if flag{id(2);id(3);}id(4);id(5);} fn main(){}".to_owned(), 2, false),
         (format!("class Cell{{pub value:i64;}} fn put(c:Cell,flag:bool){{if flag{{{}}}}} fn subject(){{let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);}} fn main(){{}}", "c.value=7;".repeat(OP_LIMIT+1)), 0, true),
     ] {
         std::fs::write(&path, &source).unwrap();
@@ -575,13 +583,17 @@ fn suggestions_conditional_boundaries_and_budget() {
             .suggest_parallel_with_emitter(&mut HumanEmitter).unwrap();
         let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
         assert_eq!(report.eligible, eligible);
-        assert_eq!(report.total, 1);
+        assert_eq!(report.total, if budget { 1 } else { 2 });
         let candidate = &report.candidates[0];
         if budget {
             assert!(candidate.obligations.iter().any(|o| o.reason_code == "ANALYSIS_LIMIT"));
-            assert!(report.work.statements <= OP_LIMIT + 8);
+            assert!(report.work.statements - report.work.scoped_statements <= OP_LIMIT + 8);
+            // Entry capture and loop-event indexing each have an independent cap.
+            assert!(report.work.scoped_statements <= 2 * OP_LIMIT);
         } else {
-            assert_eq!(&source[candidate.spans[0].start..candidate.spans[0].end], "id(4);");
+            assert_eq!(&source[candidate.spans[0].start..candidate.spans[0].end], "id(2);");
+            let outer = &report.candidates[1];
+            assert_eq!(&source[outer.spans[0].start..outer.spans[0].end], "id(4);");
         }
     }
     std::fs::remove_file(path).unwrap();
@@ -855,7 +867,7 @@ fn suggestions_sparse_root_invalidation_work_scales() {
         for n in [8_usize, 32, 128] {
             for m in [8_usize, 32, 128] {
                 let mut body = String::from(if shape == "storage" {
-                    "let values=[1];"
+                    "let values=[[1]];"
                 } else {
                     "let uncertain=opaque();"
                 });
@@ -879,10 +891,10 @@ fn suggestions_sparse_root_invalidation_work_scales() {
                 }
                 body.push_str("let left=new Cell(1);let right=new Cell(2);put(left);put(right);");
                 let source = format!(
-                    "class Cell{{pub value:i64;}} fn put(c:Cell){{c.value=7;}} fn opaque()->Cell{{return new Cell(0);}} fn subject(){{{body}}} fn invalidated_alias(){{let values=[1];let a=new Cell(1);let alias=a;values[0];put(a);put(alias);}} fn main(){{}}"
+                    "class Cell{{pub value:i64;}} fn put(c:Cell){{c.value=7;}} fn opaque()->Cell{{return new Cell(0);}} fn subject(){{{body}}} fn invalidated_alias(){{let values=[[1]];let a=new Cell(1);let alias=a;values[0];put(a);put(alias);}} fn main(){{}}"
                 );
                 std::fs::write(&path, source).unwrap();
-                capture::ROOT_INVALIDATIONS.with(|counts| counts.set((0, 0, 0)));
+                capture::ROOT_INVALIDATIONS.with(|counts| counts.set((0, 0)));
                 let (snapshot, mut inputs) = CompilerSession::new(
                     path.to_str().unwrap(),
                     "",
@@ -892,7 +904,7 @@ fn suggestions_sparse_root_invalidation_work_scales() {
                 .suggest_parallel_with_emitter(&mut HumanEmitter)
                 .unwrap();
                 let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
-                let (invalidations, entries, capacity) =
+                let (invalidations, entries) =
                     capture::ROOT_INVALIDATIONS.with(std::cell::Cell::get);
                 assert_eq!(report.eligible, 1, "{shape} n={n} m={m}");
                 let alias = report
@@ -912,12 +924,8 @@ fn suggestions_sparse_root_invalidation_work_scales() {
                     entries <= 4 * (n + m) + 32,
                     "{shape} n={n} m={m}: entries={entries}"
                 );
-                assert!(
-                    capacity <= 8 * (n + m) + 128,
-                    "{shape} n={n} m={m}: invalidations={invalidations} entries={entries} capacity={capacity}"
-                );
                 eprintln!(
-                    "sparse-root shape={shape} n={n} m={m} invalidations={invalidations} entries={entries} capacity={capacity} windows={}",
+                    "sparse-root shape={shape} n={n} m={m} invalidations={invalidations} entries={entries} windows={}",
                     report.work.candidate_pairs
                 );
             }

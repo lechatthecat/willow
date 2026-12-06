@@ -557,65 +557,7 @@
           "minimum": 0
         },
         "work": {
-          "type": "object",
-          "properties": {
-            "bodies": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "statements": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "expressions": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "summary_edges": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "access_visits": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "dependency_edges": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "call_resolutions": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "contract_nodes": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "contract_edges": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "contract_scope_events": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "event_edges": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          "required": [
-            "bodies",
-            "statements",
-            "expressions",
-            "summary_edges",
-            "access_visits",
-            "dependency_edges",
-            "call_resolutions",
-            "contract_nodes",
-            "contract_edges",
-            "contract_scope_events"
-          ]
+          "$ref": "#/$defs/work"
         },
         "total_statements": {
           "type": "integer",
@@ -645,7 +587,10 @@
           "type": "string"
         },
         "proof_policy": {
-          "const": "strict-v1"
+          "enum": [
+            "strict-v1",
+            "extended-v1"
+          ]
         },
         "guidance": {
           "type": "string",
@@ -678,6 +623,9 @@
         },
         "budget": {
           "$ref": "#/$defs/budget"
+        },
+        "extended": {
+          "$ref": "#/$defs/extended"
         }
       },
       "required": [
@@ -689,6 +637,22 @@
         "cancellation_policy",
         "segments",
         "budget"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "proof_policy": {
+                "const": "extended-v1"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "extended"
+            ]
+          }
+        }
       ]
     },
     "call_execution": {
@@ -724,6 +688,261 @@
         "join",
         "start_location",
         "join_location"
+      ]
+    },
+    "opportunity": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "spans",
+        "independence",
+        "rewrite_safety",
+        "edit_available",
+        "obligations",
+        "profitability"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "spans": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          }
+        },
+        "independence": {
+          "$ref": "#/$defs/proof"
+        },
+        "rewrite_safety": {
+          "$ref": "#/$defs/proof"
+        },
+        "edit_available": {
+          "type": "boolean"
+        },
+        "obligations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "witness",
+              "origin",
+              "status",
+              "kind",
+              "reason_code",
+              "detail"
+            ],
+            "properties": {
+              "witness": {
+                "$ref": "#/$defs/location"
+              },
+              "origin": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/location"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "enum": [
+                  "DISCHARGED",
+                  "FAILED",
+                  "UNKNOWN"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "reason_code": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "profitability": {
+          "type": "string"
+        }
+      }
+    },
+    "extended": {
+      "type": "object",
+      "required": [
+        "revision",
+        "compiler",
+        "configuration",
+        "assumptions",
+        "opportunities",
+        "scopes",
+        "protocols",
+        "coverage",
+        "work"
+      ],
+      "properties": {
+        "revision": {
+          "type": "string"
+        },
+        "compiler": {
+          "type": "string"
+        },
+        "configuration": {
+          "type": "string"
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "opportunities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/opportunity"
+          }
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "location",
+              "coverage",
+              "segments"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "branch_then",
+                  "branch_else",
+                  "loop_body",
+                  "lock_body"
+                ]
+              },
+              "location": {
+                "$ref": "#/$defs/location"
+              },
+              "coverage": {
+                "$ref": "#/$defs/coverage"
+              },
+              "segments": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/region"
+                    },
+                    {
+                      "$ref": "#/$defs/barrier"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "protocols": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "location",
+              "status",
+              "reason"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "location": {
+                "$ref": "#/$defs/location"
+              },
+              "status": {
+                "$ref": "#/$defs/proof"
+              },
+              "reason": {
+                "$ref": "#/$defs/reason"
+              }
+            }
+          }
+        },
+        "coverage": {
+          "$ref": "#/$defs/coverage"
+        },
+        "work": {
+          "$ref": "#/$defs/work"
+        }
+      }
+    },
+    "work": {
+      "type": "object",
+      "properties": {
+        "bodies": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "statements": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expressions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "summary_edges": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "access_visits": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dependency_edges": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "call_resolutions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contract_nodes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contract_edges": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contract_scope_events": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "event_edges": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "bodies",
+        "statements",
+        "expressions",
+        "summary_edges",
+        "access_visits",
+        "dependency_edges",
+        "call_resolutions",
+        "contract_nodes",
+        "contract_edges",
+        "contract_scope_events"
       ]
     }
   }

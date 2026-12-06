@@ -1382,3 +1382,416 @@ fn parallel_query_rewrite_cleanup_scopes_and_task_boundaries() {
     assert_eq!(groups(&value)[0]["rewrite_safety"], "blocked", "{value}");
     assert!(has_code(&value, "rewrite.contract") && has_code(&value, "cleanup.unwind"));
 }
+
+#[test]
+fn parallel_extended_scopes_heap_protocol_and_map() {
+    let f = Fixture::new(include_str!("../example/parallel_extended.wi"));
+    for (name, count, scopes) in [
+        ("fields", 1, 0),
+        ("indices", 1, 0),
+        ("branch", 2, 2),
+        ("main::iteration", 1, 1),
+        ("protocol", 1, 0),
+        ("collect", 1, 1),
+    ] {
+        let query = f.query(name, &["--extended"]);
+        assert_eq!(query["result"]["proof_policy"], "extended-v1");
+        let extended = &query["result"]["extended"];
+        let candidates = extended["opportunities"].as_array().unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|c| c["rewrite_safety"] == "proven")
+                .count(),
+            count,
+            "{name}: {query}"
+        );
+        assert_eq!(extended["scopes"].as_array().unwrap().len(), scopes);
+        for candidate in candidates
+            .iter()
+            .filter(|c| c["rewrite_safety"] == "proven")
+        {
+            assert_eq!(candidate["independence"], "proven");
+            assert_eq!(candidate["edit_available"], true);
+            assert!(
+                candidate["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|o| o["status"] == "DISCHARGED")
+            );
+            for span in candidate["spans"].as_array().unwrap() {
+                assert!(span["line"].as_u64().unwrap() > 0);
+            }
+        }
+        if name == "protocol" {
+            assert_eq!(
+                extended["protocols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p["status"] == "proven")
+                    .count(),
+                2
+            );
+        }
+        if name == "branch" {
+            for candidate in candidates
+                .iter()
+                .filter(|c| c["rewrite_safety"] == "proven")
+            {
+                let spans = candidate["spans"].as_array().unwrap();
+                assert!(extended["scopes"].as_array().unwrap().iter().any(|scope| {
+                    spans.iter().all(|span| {
+                        span["start"].as_u64() >= scope["location"]["start"].as_u64()
+                            && span["end"].as_u64() <= scope["location"]["end"].as_u64()
+                    })
+                }));
+            }
+        }
+        assert!(f.query(name, &[])["result"]["extended"].is_null());
+    }
+}
+
+#[test]
+fn parallel_extended_adversarial_alias_bounds_control_and_cleanup() {
+    let prefix = "import std::collections::Array; fn id(x:i64)->i64{return x;} fn store(x:&mut i64){x=7;} class Cell{pub value:i64;} fn set(c:Cell){c.value=7;} ";
+    for (definition, reason) in [
+        (
+            "fn subject(){let a=new Cell(1);let b=a;set(a);set(b);}",
+            "LOAN_CONFLICT",
+        ),
+        ("fn subject(a:Cell,b:Cell){set(a);set(b);}", "ALIAS_UNKNOWN"),
+        (
+            "fn subject(flag:bool){if flag{let mut a=1;let mut b=2;if flag{let mutate=||{a=7;};mutate();}store(&a);store(&b);}}",
+            "ALIAS_UNKNOWN",
+        ),
+        (
+            "fn subject(){let a=new Cell(1);let b=new Cell(2);let capture=||a.value;set(a);set(b);}",
+            "ALIAS_UNKNOWN",
+        ),
+        (
+            "fn subject(){let m=Mutex::new(0);lock m as v {let a=id(1);let b=id(2);}}",
+            "LOCK_CONTEXT",
+        ),
+        (
+            "fn subject(){let a:Array<i64>=[1,2];a.pop();store(&a[0]);store(&a[1]);}",
+            "PANIC_ORDER",
+        ),
+        (
+            "fn subject(){if true{let a=id(1);let b=id(a);}}",
+            "DATA_DEPENDENCY",
+        ),
+        (
+            "fn subject(){let a:Array<i64>=[1,2];store(&a[0]);store(&a[0]);}",
+            "LOAN_CONFLICT",
+        ),
+        (
+            "fn subject(i:i64){let a:Array<i64>=[1,2];store(&a[i]);store(&a[1]);}",
+            "PANIC_ORDER",
+        ),
+        (
+            "fn subject(){let a:Array<i64>=[1,2];store(&a[2]);store(&a[1]);}",
+            "PANIC_ORDER",
+        ),
+        (
+            "fn subject(){defer{println(0);}if true{let a=id(1);let b=id(2);}}",
+            "LIFETIME_CHANGE",
+        ),
+        (
+            "fn panic_value(x:i64)->i64{return 1/x;} fn subject(){let a=(spawn panic_value(0)).join();let b=(spawn id(2)).join();}",
+            "PANIC_ORDER",
+        ),
+        (
+            "@effects(no_suspend)fn subject(){if true{let a=id(1);let b=id(2);}}",
+            "CONTRACT_CHANGE",
+        ),
+        (
+            "fn io(x:i64)->i64{println(x);return x;} fn subject(values:FrozenArray<i64>)->Array<i64>{let mut out:Array<i64>=[];for value in values{out.push(io(value));}return out;}",
+            "IO_ORDER",
+        ),
+        (
+            "fn subject(){let a:Array<i64>=[1,2];let b=a;store(&a[0]);store(&b[0]);}",
+            "LOAN_CONFLICT",
+        ),
+    ] {
+        let f = Fixture::new(&format!("{prefix}{definition}fn main(){{}}"));
+        let query = f.query("subject", &["--extended"]);
+        let candidates = query["result"]["extended"]["opportunities"]
+            .as_array()
+            .unwrap();
+        assert!(!candidates.is_empty(), "{definition}: {query}");
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c["rewrite_safety"] != "proven" && c["edit_available"] == false),
+            "{definition}: {query}"
+        );
+        assert!(
+            candidates.iter().any(|c| c["obligations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["reason_code"] == reason && o["witness"]["line"].as_u64().unwrap() > 0)),
+            "{definition}: {query}"
+        );
+    }
+    for definition in [
+        "fn subject(flag:bool){if flag{let a=id(1);}else{let b=id(2);}}",
+        "fn subject(values:FrozenArray<i64>){for value in values{let a=id(value);}}",
+        "fn subject(){return;if true{let a=id(1);let b=id(2);}}",
+    ] {
+        let query = Fixture::new(&format!("{prefix}{definition}fn main(){{}}"))
+            .query("subject", &["--extended"]);
+        assert!(
+            query["result"]["extended"]["opportunities"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn parallel_extended_formats_profiles_and_revision() {
+    let f = Fixture::new(PURE);
+    let baseline = f.query("test", &["--extended"]);
+    let mut profile = serde_json::json!({"schema":"willow.parallel.profile.v1","revision":baseline["revision"],"compiler":baseline["result"]["extended"]["compiler"],"configuration":baseline["result"]["extended"]["configuration"],"measurements":[{"candidate_id":baseline["result"]["extended"]["opportunities"][0]["id"],"workload":"synthetic validation fixture","provenance":"unit input; not a measured performance claim","workers":2,"settings":{"test":"true"},"original":vec![serde_json::json!({"wall_ns":100,"cpu_ns":100,"peak_bytes":100});3],"candidate":vec![serde_json::json!({"wall_ns":50,"cpu_ns":100,"peak_bytes":100});3]}]});
+    fs::write(
+        f.0.join("profile.json"),
+        serde_json::to_vec(&profile).unwrap(),
+    )
+    .unwrap();
+    let measured = f.query("test", &["--extended", "--profile", "profile.json"]);
+    let candidate = &measured["result"]["extended"]["opportunities"][0];
+    assert_eq!(candidate["profitability"], "MEASURED_BENEFICIAL");
+    assert_eq!(
+        candidate["rewrite_safety"],
+        baseline["result"]["extended"]["opportunities"][0]["rewrite_safety"]
+    );
+    profile["revision"] = serde_json::json!("stale");
+    fs::write(
+        f.0.join("profile.json"),
+        serde_json::to_vec(&profile).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !f.run(&[
+            "parallel",
+            "test",
+            "--extended",
+            "--source",
+            "main.wi",
+            "--profile",
+            "profile.json"
+        ])
+        .status
+        .success()
+    );
+    for format in ["json", "ndjson", "human"] {
+        let output = f.run(&[
+            "parallel",
+            "test",
+            "--extended",
+            "--source",
+            "main.wi",
+            "--all",
+            "--format",
+            format,
+        ]);
+        assert!(output.status.success());
+        if format != "human" {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                baseline
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Extended opportunities"));
+        }
+    }
+    assert!(
+        !f.run(&["effects", "test", "--extended", "--source", "main.wi"])
+            .status
+            .success()
+    );
+    assert!(
+        !f.run(&[
+            "parallel",
+            "test",
+            "--profile",
+            "profile.json",
+            "--source",
+            "main.wi"
+        ])
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn parallel_extended_named_handle_protocol_uses_checked_identity() {
+    for (body, expected) in [
+        (
+            "let a=spawn id(1);let b=spawn id(2);let x=a.join();let y=b.join();",
+            2,
+        ),
+        ("let a=spawn id(1);let alias=a;let x=alias.join();", 0),
+        ("let a=spawn id(1);if true{}let x=a.join();", 0),
+        (
+            "let mut a=spawn id(1);let b=spawn id(2);a=b;let x=a.join();",
+            0,
+        ),
+        ("let a=spawn id(1);if flag{let x=a.join();}", 0),
+        (
+            "let a=spawn id(1);if flag{let x=a.join();}else{let y=a.join();}",
+            0,
+        ),
+        ("if flag{let a=spawn id(1);let x=a.join();}", 1),
+    ] {
+        let query = Fixture::new(&format!(
+            "fn id(x:i64)->i64{{return x;}}fn subject(flag:bool){{{body}}}fn main(){{}}"
+        ))
+        .query("subject", &["--extended"]);
+        let protocols = query["result"]["extended"]["protocols"].as_array().unwrap();
+        let matched: Vec<_> = protocols
+            .iter()
+            .filter(|p| p["kind"] == "handle_join")
+            .collect();
+        assert_eq!(matched.len(), expected, "{body}: {query}");
+        for protocol in matched {
+            assert_eq!(protocol["status"], "unknown");
+            assert_eq!(protocol["reason"]["certainty"], "known");
+            assert!(
+                protocol["reason"]["origin"]["start"].as_u64()
+                    < protocol["reason"]["location"]["start"].as_u64()
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_extended_reassigned_array_has_new_bounded_identity() {
+    let f = Fixture::new(
+        "import std::collections::Array; fn set(x:&mut i64){x=7;} fn subject(){let mut a:Array<i64>=[1];let old=a;a=[2,3];set(&old[0]);set(&a[1]);} fn main(){}",
+    );
+    let query = f.query("subject", &["--extended"]);
+    let candidates = query["result"]["extended"]["opportunities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["rewrite_safety"], "proven", "{query}");
+}
+
+#[test]
+fn parallel_extended_entry_facts_survive_only_sound_scope_edges() {
+    let prefix = "import std::collections::Array; class Pair{pub left:i64;pub right:i64;} fn store(x:&mut i64){x=7;} fn shrink(a:Array<i64>)->bool{a.pop();return true;} fn replace(x:&mut Pair,y:Pair)->bool{x=y;return true;} fn touch(p:Pair)->bool{p.left=3;return true;} ";
+    for (body, proven) in [
+        (
+            "let pair=new Pair(1,2);if flag{store(&pair.left);store(&pair.right);}",
+            true,
+        ),
+        (
+            "let pair=new Pair(1,2);if flag{if flag{store(&pair.left);store(&pair.right);}}",
+            true,
+        ),
+        (
+            "let pair=new Pair(1,2);if flag{store(&pair.left);store(&pair.left);}else{store(&pair.left);store(&pair.right);}",
+            true,
+        ),
+        (
+            "let a:Array<i64>=[1,2];if flag{store(&a[0]);store(&a[1]);}",
+            true,
+        ),
+        (
+            "let pair=new Pair(1,2);for value in values{store(&pair.left);store(&pair.right);}",
+            true,
+        ),
+        (
+            "let a:Array<i64>=[1,2];for value in values{store(&a[0]);store(&a[1]);}",
+            true,
+        ),
+        (
+            "let pair=new Pair(1,2);let mut count=0;while count<2{store(&pair.left);store(&pair.right);count=count+1;}",
+            true,
+        ),
+        (
+            "let a:Array<i64>=[1,2];if shrink(a){store(&a[0]);store(&a[1]);}",
+            false,
+        ),
+        (
+            "let a:Array<i64>=[1,2];for value in values{store(&a[0]);store(&a[1]);a.pop();}",
+            false,
+        ),
+        (
+            "let a:Array<i64>=[1,2];while shrink(a){store(&a[0]);store(&a[1]);}",
+            false,
+        ),
+        (
+            "let mut a=new Pair(1,2);let b=new Pair(3,4);for value in values{store(&a.left);store(&b.left);a=b;}",
+            false,
+        ),
+        (
+            "for value in values{let mut a=new Pair(1,2);let b=new Pair(3,4);for other in values{store(&a.left);store(&b.left);a=b;}}",
+            false,
+        ),
+        (
+            "let mut a=new Pair(1,2);let b=new Pair(3,4);if replace(&a,b){store(&a.left);store(&b.left);}",
+            false,
+        ),
+        (
+            "let pair=new Pair(1,2);if touch(pair){store(&pair.left);store(&pair.right);}",
+            true,
+        ),
+    ] {
+        let source =
+            format!("{prefix}fn subject(flag:bool,values:FrozenArray<i64>){{{body}}}fn main(){{}}");
+        let q = Fixture::new(&source).query("subject", &["--extended"]);
+        let candidates = q["result"]["extended"]["opportunities"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{body}: {q}");
+        assert_eq!(
+            candidates.iter().any(|c| c["rewrite_safety"] == "proven"),
+            proven,
+            "{body}: {q}"
+        );
+        if body.contains("else") {
+            assert_eq!(
+                candidates
+                    .iter()
+                    .filter(|c| c["rewrite_safety"] == "proven")
+                    .count(),
+                1,
+                "{q}"
+            );
+            assert!(
+                candidates.iter().any(|c| c["independence"] == "blocked"),
+                "{q}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_extended_dependency_proof_is_separate_from_schedule_safety() {
+    for (definition, safety) in [
+        (
+            "fn div(x:i64)->i64{return 1/x;}fn subject(x:i64,y:i64){div(x);div(y);}",
+            "blocked",
+        ),
+        (
+            "fn id(x:i64)->i64{return x;}@effects(no_suspend)fn subject(x:i64,y:i64){id(x);id(y);}",
+            "blocked",
+        ),
+        (
+            "fn recurse(x:i64)->i64{return recurse(x);}fn subject(x:i64,y:i64){recurse(x);recurse(y);}",
+            "unknown",
+        ),
+    ] {
+        let q =
+            Fixture::new(&format!("{definition}fn main(){{}}")).query("subject", &["--extended"]);
+        let c = &q["result"]["extended"]["opportunities"][0];
+        assert_eq!(c["independence"], "proven", "{q}");
+        assert_eq!(c["rewrite_safety"], safety, "{q}");
+        assert_eq!(c["edit_available"], false);
+    }
+}

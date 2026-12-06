@@ -1,0 +1,76 @@
+// Explicit lexical/heap proof policy: willow parallel branch --extended --source example/parallel_extended.wi --all
+import std::collections::Array;
+fn identity(x: i64) -> i64 { return x; }
+fn store(x: &mut i64) { x = 7; }
+class Pair { pub left: i64; pub right: i64; }
+fn fields() {
+    let pair = new Pair(1, 2);
+    store(&pair.left);
+    store(&pair.right);
+    println(pair.left);
+    println(pair.right);
+}
+fn indices() {
+    let values: Array<i64> = [1, 2];
+    store(&values[0]);
+    store(&values[1]);
+    println(values[0]);
+    println(values[1]);
+}
+fn branch(flag: bool) {
+    if flag {
+        let first = identity(1);
+        let second = identity(2);
+        println(first);
+        println(second);
+    } else {
+        let first = identity(3);
+        let second = identity(4);
+        println(first);
+        println(second);
+    }
+}
+fn iteration(values: FrozenArray<i64>) {
+    for value in values {
+        let first = identity(value);
+        let second = identity(2);
+        println(first);
+        println(second);
+    }
+}
+fn protocol() {
+    let first = (spawn identity(5)).join();
+    let second = (spawn identity(6)).join();
+    println(first);
+    println(second);
+}
+fn collect(values: FrozenArray<i64>) -> Array<i64> {
+    let mut result: Array<i64> = [];
+    for value in values { result.push(identity(value)); }
+    return result;
+}
+fn entry_fields(flag: bool) {
+    let pair = new Pair(1, 2);
+    if flag { store(&pair.left); store(&pair.right); }
+    println(pair.left);
+    println(pair.right);
+}
+fn entry_indices(flag: bool) {
+    let values: Array<i64> = [1, 2];
+    if flag { store(&values[0]); store(&values[1]); }
+    println(values[0]);
+    println(values[1]);
+}
+fn entry_loop(values: FrozenArray<i64>) {
+    let pair = new Pair(1, 2);
+    for value in values { store(&pair.left); store(&pair.right); }
+    println(pair.left);
+    println(pair.right);
+}
+fn main() {
+    fields(); indices(); branch(true); branch(false);
+    let values: Array<i64> = [9];
+    iteration(values.freeze()); protocol();
+    entry_fields(true); entry_indices(true); entry_loop(values.freeze());
+    println(collect(values.freeze()).to_string());
+}

@@ -383,3 +383,5 @@ the query does not infer that permission from missing context facts.
 ## Adjacent-call suggestions
 
 The `suggest_parallel` capability exposes `willow suggest parallel [SELECTOR]` and explicit revision-bound preparation. Use `--format json --all --explain` to inspect eligibility, benefit, coverage and witnesses. Only ELIGIBLE may be prepared; UNKNOWN/BLOCKED is never edit authorization. Preparation requires `--prepare ID --revision REV` with matching source/project scope and no selector. Preview, cold validate, explicit apply and requery remain separate steps. See [the suggestion protocol](PARALLEL_SUGGESTIONS.md) and [schema](suggest-parallel-v1.schema.json). Compilation is necessary but does not establish behavioral equivalence.
+
+The explicit [extended policy](PARALLEL_EXTENDED.md) adds `parallel --extended`, lexical scope reports, checked opportunities, synchronization evidence, `--profile FILE`, and the revision-bound compiler batch API. Strict-v1 remains the default.

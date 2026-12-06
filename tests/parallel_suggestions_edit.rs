@@ -1702,3 +1702,62 @@ fn parallel_suggestion_edit_late_value_and_object_read_conflicts() {
         assert_eq!(f.source(), source);
     }
 }
+
+#[test]
+fn parallel_extended_edit_lifecycle_native_equivalence() {
+    let f = Fixture::new(include_str!("../example/parallel_extended.wi"));
+    let original = f.compile_and_observe("extended_original");
+    assert_eq!(original[0], original[1]);
+    let mut ids = Vec::<String>::new();
+    let mut revision = String::new();
+    for name in [
+        "entry_fields",
+        "entry_indices",
+        "entry_loop",
+        "fields",
+        "indices",
+        "branch",
+        "main::iteration",
+        "protocol",
+        "collect",
+    ] {
+        let output = f.run(&[
+            "parallel",
+            name,
+            "--extended",
+            "--source",
+            "main.wi",
+            "--all",
+            "--format",
+            "json",
+        ]);
+        success(&output);
+        let query: Value = serde_json::from_slice(&output.stdout).unwrap();
+        revision = query["revision"].as_str().unwrap().to_owned();
+        ids.extend(
+            query["result"]["extended"]["opportunities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["edit_available"] == true)
+                .map(|c| c["id"].as_str().unwrap().to_owned()),
+        );
+    }
+    assert_eq!(ids.len(), 10);
+    let output = f.prepare_output(
+        &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        &revision,
+    );
+    success(&output);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let transaction = result["result"]["transaction"].as_str().unwrap();
+    assert_eq!(f.source(), include_str!("../example/parallel_extended.wi"));
+    f.edit("preview", transaction);
+    assert_eq!(
+        f.edit("validate", transaction)["verification"]["complete"],
+        true
+    );
+    f.edit("apply", transaction);
+    assert_eq!(f.compile_and_observe("extended_transformed"), original);
+    assert!(!f.prepare_output(&[&ids[0]], &revision).status.success());
+}

@@ -4,14 +4,14 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trial {
     pub wall_ns: u64,
     pub cpu_ns: u64,
     pub peak_bytes: u64,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub candidate_id: String,
@@ -33,27 +33,50 @@ pub struct Profile {
 }
 impl Suggestions {
     pub fn with_profile(&mut self, profile: Profile) -> Result<()> {
-        ensure!(
-            profile.schema == "willow.parallel.profile.v1",
-            "unsupported profile schema"
-        );
-        ensure!(
-            profile.revision == self.revision
-                && profile.compiler == self.compiler
-                && profile.configuration == self.configuration,
-            "stale or incompatible profile"
-        );
         let indices: std::collections::HashMap<_, _> = self
             .candidates
             .iter()
             .enumerate()
             .map(|(i, c)| (c.id.clone(), i))
             .collect();
+        profile.validate(
+            &self.revision,
+            &self.compiler,
+            &self.configuration,
+            indices.keys().map(String::as_str).collect(),
+        )?;
+        for evidence in profile.measurements {
+            let candidate = &mut self.candidates[indices[&evidence.candidate_id]];
+            candidate.profitability = evidence.profitability();
+            candidate.profile = Some(evidence);
+        }
+        Ok(())
+    }
+}
+
+impl Profile {
+    pub(crate) fn validate(
+        &self,
+        revision: &str,
+        compiler: &str,
+        configuration: &str,
+        known: HashSet<&str>,
+    ) -> Result<()> {
+        ensure!(
+            self.schema == "willow.parallel.profile.v1",
+            "unsupported profile schema"
+        );
+        ensure!(
+            self.revision == revision
+                && self.compiler == compiler
+                && self.configuration == configuration,
+            "stale or incompatible profile"
+        );
         let mut seen = HashSet::new();
         // Validate all input before mutating even the performance fields.
-        for evidence in &profile.measurements {
+        for evidence in &self.measurements {
             ensure!(
-                indices.contains_key(&evidence.candidate_id),
+                known.contains(evidence.candidate_id.as_str()),
                 "unknown profile candidate"
             );
             ensure!(
@@ -80,24 +103,24 @@ impl Suggestions {
                 "profile costs must be positive"
             );
         }
-        for evidence in profile.measurements {
-            let candidate = &mut self.candidates[indices[&evidence.candidate_id]];
-            let range = |trials: &[Trial]| {
-                trials.iter().fold((u64::MAX, 0), |(lo, hi), t| {
-                    (lo.min(t.wall_ns), hi.max(t.wall_ns))
-                })
-            };
-            let original = range(&evidence.original);
-            let measured = range(&evidence.candidate);
-            candidate.profitability = if measured.1 < original.0 {
-                "MEASURED_BENEFICIAL"
-            } else if measured.0 >= original.1 {
-                "MEASURED_NOT_BENEFICIAL"
-            } else {
-                "UNKNOWN"
-            };
-            candidate.profile = Some(evidence);
-        }
         Ok(())
+    }
+}
+impl Evidence {
+    pub(crate) fn profitability(&self) -> &'static str {
+        let range = |trials: &[Trial]| {
+            trials.iter().fold((u64::MAX, 0), |(lo, hi), t| {
+                (lo.min(t.wall_ns), hi.max(t.wall_ns))
+            })
+        };
+        let original = range(&self.original);
+        let measured = range(&self.candidate);
+        if measured.1 < original.0 {
+            "MEASURED_BENEFICIAL"
+        } else if measured.0 >= original.1 {
+            "MEASURED_NOT_BENEFICIAL"
+        } else {
+            "UNKNOWN"
+        }
     }
 }

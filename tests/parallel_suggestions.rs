@@ -1815,7 +1815,7 @@ const REGION_CASES: &[(&str, &str, bool, &str)] = &[
         "mutable_array_alias",
         r#"import std::collections::Array; class Cell { pub value:i64; } fn put(c:Cell){c.value=7;} fn read(c:Cell)->i64{return c.value;} fn forward(c:Cell){put(c);} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn array(a:Array<i64>){a[0]=1;} fn subject(){let a=[1];let b=a;array(a);array(b);} fn main(){}"#,
         false,
-        "ALIAS_UNKNOWN",
+        "LOAN_CONFLICT",
     ),
     (
         "shared_task_state",

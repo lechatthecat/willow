@@ -9,6 +9,7 @@ pub(super) enum Root {
     Fresh(String),
     Stack(String),
     Field(Box<Root>, String),
+    Index(Box<Root>, Option<i128>),
     Immutable,
     Unknown,
 }
@@ -17,6 +18,7 @@ impl Root {
         match self {
             Self::Parameter(i) => arguments.get(*i).cloned().unwrap_or(Self::Unknown),
             Self::Field(owner, field) => owner.instantiate(arguments).field(field),
+            Self::Index(owner, index) => owner.instantiate(arguments).index(*index),
             other => other.clone(),
         }
     }
@@ -34,8 +36,17 @@ impl Root {
             _ => Self::Unknown,
         }
     }
+    pub fn index(self, index: Option<i128>) -> Self {
+        match self {
+            Self::Parameter(_) | Self::Fresh(_) | Self::Stack(_) => {
+                Self::Index(Box::new(self), index)
+            }
+            Self::Immutable => Self::Immutable,
+            _ => Self::Unknown,
+        }
+    }
     pub fn owner(&self) -> &Self {
-        if let Self::Field(owner, _) = self {
+        if let Self::Field(owner, _) | Self::Index(owner, _) = self {
             owner
         } else {
             self
@@ -47,23 +58,42 @@ impl Root {
 struct Overlaps<'a> {
     exact: &'a BTreeMap<Root, Location>,
     fields: BTreeMap<&'a Root, &'a Location>,
+    wildcard: BTreeMap<&'a Root, &'a Location>,
 }
 impl<'a> Overlaps<'a> {
     fn new(exact: &'a BTreeMap<Root, Location>, work: &mut Work) -> Self {
         let mut fields = BTreeMap::new();
+        let mut wildcard = BTreeMap::new();
         for (root, at) in exact {
             work.region_access_visits += 1;
-            if let Root::Field(owner, _) = root {
+            if let Root::Index(owner, None) = root {
+                wildcard.entry(owner.as_ref()).or_insert(at);
+            }
+            if let Root::Field(owner, _) | Root::Index(owner, _) = root {
                 fields.entry(owner.as_ref()).or_insert(at);
             }
         }
-        Self { exact, fields }
+        Self {
+            exact,
+            fields,
+            wildcard,
+        }
     }
     fn get(&self, root: &Root) -> Option<&'a Location> {
         self.exact
             .get(root)
             .or_else(|| self.exact.get(root.owner()))
             .or_else(|| self.fields.get(root).copied())
+            .or_else(|| {
+                matches!(root, Root::Index(_, _))
+                    .then(|| self.wildcard.get(root.owner()).copied())
+                    .flatten()
+            })
+            .or_else(|| {
+                matches!(root, Root::Index(_, None))
+                    .then(|| self.fields.get(root.owner()).copied())
+                    .flatten()
+            })
     }
 }
 #[derive(Clone, Default)]
@@ -230,7 +260,12 @@ pub(super) fn reasons(
             if !matches!(root, Root::Unknown)
                 && let Some(origin) = left_writes.get(root).or_else(|| left_reads.get(root))
             {
-                let mut reason = Reason::new("data.waw", Certainty::Known, at.clone());
+                let code = if left_writes.get(root).is_some() {
+                    "data.waw"
+                } else {
+                    "data.war"
+                };
+                let mut reason = Reason::new(code, Certainty::Known, at.clone());
                 reason.origin = Some(origin.clone());
                 reasons.push(reason);
             }

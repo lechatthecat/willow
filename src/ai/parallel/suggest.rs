@@ -22,7 +22,7 @@ pub enum Eligibility {
     Unknown,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Obligation {
     pub kind: &'static str,
     pub status: &'static str,
@@ -39,6 +39,8 @@ pub struct Candidate {
     pub selector: String,
     pub kind: &'static str,
     pub eligibility: Eligibility,
+    #[serde(skip)]
+    pub(super) independence: Proof,
     pub estimated_work: Option<usize>,
     pub profitability: &'static str,
     pub spans: Vec<Location>,
@@ -104,6 +106,37 @@ fn resolve_operations(
         .iter()
         .map(|raw| graph::resolved(raw, summaries, work).0)
         .collect()
+}
+
+// Dependency evidence is separate from schedule, progress and failure policy.
+// Unknown reason categories cannot silently become dependency proofs.
+fn dependency_proof(reasons: &[Reason]) -> Proof {
+    if reasons.iter().any(|r| {
+        matches!(
+            r.code,
+            "data.raw" | "data.war" | "data.waw" | "ownership.loan"
+        )
+    }) {
+        return Proof::Blocked;
+    }
+    if reasons.iter().any(|r| {
+        !matches!(
+            r.code,
+            "effect.panic"
+                | "progress.unknown"
+                | "rewrite.contract"
+                | "cleanup.defer"
+                | "cleanup.resource"
+                | "cleanup.unwind"
+                | "rewrite.cleanup"
+                | "rewrite.lock"
+                | "task.lifetime"
+        )
+    }) {
+        Proof::Unknown
+    } else {
+        Proof::Proven
+    }
 }
 
 fn obligations(reasons: Vec<Reason>, ops: [&Operation; 2]) -> (Eligibility, Vec<Obligation>) {
@@ -176,6 +209,37 @@ fn invalidate_previous(
     }
 }
 
+fn selected_bodies<'a>(
+    inputs: &'a Inputs,
+    selected: Option<&HashSet<String>>,
+) -> Vec<(&'a String, &'a capture::Body)> {
+    let mut roots: Vec<_> = if let Some(selected) = selected {
+        selected
+            .iter()
+            .filter_map(|id| inputs.bodies.get_key_value(id))
+            .collect()
+    } else {
+        inputs.bodies.iter().collect()
+    };
+    roots.sort_by_key(|(id, body)| (&body.location.path, body.location.start, *id));
+    let mut functions = Vec::new();
+    for (id, body) in roots {
+        if !body.selectable {
+            continue;
+        }
+        functions.push((id, body));
+        functions.extend(
+            inputs
+                .scopes
+                .get(id)
+                .into_iter()
+                .flatten()
+                .map(|scope| (id, &scope.body)),
+        );
+    }
+    functions
+}
+
 /// Each adjacent statement pair is considered once. No pair/subset enumeration.
 pub fn query(
     snapshot: &Snapshot,
@@ -189,18 +253,8 @@ pub fn query(
     let mut candidates = Vec::new();
     let mut complete = true;
     let mut work = inputs.work.clone();
-    let names: HashMap<_, _> = snapshot
-        .semantic
-        .symbols
-        .iter()
-        .map(|s| (s.id.as_str(), s.name.as_str()))
-        .collect();
-    let mut functions: Vec<_> = inputs
-        .bodies
-        .iter()
-        .filter(|(id, b)| b.selectable && selected.is_none_or(|s| s.contains(*id)))
-        .collect();
-    functions.sort_by_key(|(_, b)| (&b.location.path, b.location.start));
+    let names = &inputs.names;
+    let functions = selected_bodies(inputs, selected);
     for (function, body) in functions {
         complete &= !body.exhausted;
         let region_footprints: Vec<_> = body
@@ -307,6 +361,7 @@ pub fn query(
                 }
             }
             let external_io = external_review(&mut reasons, &ops[0].location);
+            let independence = dependency_proof(&reasons);
             let (eligibility, obligations) = obligations(reasons, ops);
             let estimated_work = pair.iter().try_fold(0usize, |total, op| {
                 op.calls
@@ -323,7 +378,7 @@ pub fn query(
                 function: function.clone(),
                 selector: names
                     .get(function.as_str())
-                    .copied()
+                    .map(String::as_str)
                     .unwrap_or(function)
                     .to_owned(),
                 kind: if external_io {
@@ -332,6 +387,7 @@ pub fn query(
                     "overlap_adjacent_calls"
                 },
                 eligibility,
+                independence,
                 estimated_work,
                 profitability: match estimated_work {
                     Some(0..=32) => "LIKELY_NOT_BENEFICIAL",
@@ -353,7 +409,9 @@ pub fn query(
                 function,
                 body,
                 site,
-                names.get(function.as_str()).copied().unwrap_or(function),
+                names
+                    .get(function.as_str())
+                    .map_or(function.as_str(), String::as_str),
                 &mut work,
             ));
         }
@@ -435,6 +493,7 @@ fn map_candidate(
             site.loop_location.clone(),
         ));
     }
+    let independence = dependency_proof(&reasons);
     let (eligibility, mut proof) = obligations(reasons, [&operation, &operation]);
     if eligibility == Eligibility::Eligible {
         proof.push(Obligation { kind: "map_semantics", status: "DISCHARGED", reason_code: "PROVEN", witness: site.loop_location.clone(), origin: None, detail: "Frozen i64 input, noncapturing finite nonpanicking mapper, fresh unaliased destination; source-order results, bounded worker chunks, immediate join. No freeze/copy inserted.".into() });
@@ -448,6 +507,7 @@ fn map_candidate(
         selector: selector.to_owned(),
         kind: "parallel_map",
         eligibility,
+        independence,
         estimated_work: None,
         profitability: "UNKNOWN",
         spans: vec![site.declaration.clone(), site.loop_location.clone()],

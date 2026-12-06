@@ -968,3 +968,265 @@ fn parallel_query_cleanup_contexts_scale_and_invalidate() {
         );
     }
 }
+
+#[test]
+fn extended_batch_revision_resolution_cache_and_bounds() {
+    let f = Fixture::new(
+        "fn id(x:i64)->i64{return x;} fn test(){if true {let a=id(1);let b=id(2);}} fn other(){let a=id(1);let b=id(2);} fn main(){}",
+    );
+    let (snapshot, inputs) = crate::CompilerSession::new(
+        f.0.join("main.wi").to_str().unwrap(),
+        "",
+        &crate::CompilerOptions::debug(),
+        None,
+    )
+    .parallel_extended_with_emitter(&mut crate::diagnostics::HumanEmitter)
+    .unwrap();
+    let revision = snapshot.revision.clone();
+    let mut inputs = inputs;
+    let ids: HashMap<_, _> = snapshot
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.id.clone()))
+        .collect();
+    let functions = vec![
+        ids["test"].clone(),
+        ids["other"].clone(),
+        ids["test"].clone(),
+        "missing".into(),
+    ];
+    let cold = inputs
+        .report_batch(&snapshot, &revision, &functions, true)
+        .unwrap();
+    let warm = inputs
+        .report_batch(&snapshot, &revision, &functions, true)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&cold).unwrap(),
+        serde_json::to_value(&warm).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&cold[0]).unwrap(),
+        serde_json::to_value(&cold[2]).unwrap()
+    );
+    assert!(cold[3].is_none());
+    assert!(
+        inputs
+            .report_batch(&snapshot, "stale", &functions, true)
+            .is_err()
+    );
+    assert!(
+        inputs
+            .report_batch(&snapshot, &revision, &[], true)
+            .is_err()
+    );
+    assert!(
+        inputs
+            .report_batch(&snapshot, &revision, &vec![ids["test"].clone(); 257], true)
+            .is_err()
+    );
+}
+
+#[test]
+fn extended_scoped_capture_and_output_scale_with_statements() {
+    for shape in ["fanout", "chain", "root_chain"] {
+        for n in [8, 32, 128] {
+            let body = if shape == "fanout" {
+                "if true{let a=id(1);let b=id(2);}".repeat(n)
+            } else if shape == "root_chain" {
+                format!(
+                    "{}{}store(&p0.left);store(&p0.right);{}",
+                    (0..n)
+                        .map(|i| format!("let p{i}=new Pair(1,2);"))
+                        .collect::<String>(),
+                    "if true{".repeat(n),
+                    "}".repeat(n)
+                )
+            } else {
+                format!(
+                    "{}let a=id(1);let b=id(2);{}",
+                    "if true{".repeat(n),
+                    "}".repeat(n)
+                )
+            };
+            let f = Fixture::new(&format!(
+                "class Pair{{pub left:i64;pub right:i64;}}fn store(x:&mut i64){{x=7;}}fn id(x:i64)->i64{{return x;}}fn test(){{{body}}}fn main(){{}}"
+            ));
+            let (snapshot, mut inputs) = crate::CompilerSession::new(
+                f.0.join("main.wi").to_str().unwrap(),
+                "",
+                &crate::CompilerOptions::debug(),
+                None,
+            )
+            .parallel_extended_with_emitter(&mut crate::diagnostics::HumanEmitter)
+            .unwrap();
+            let id = snapshot
+                .functions
+                .iter()
+                .find(|f| f.name == "test")
+                .unwrap()
+                .id
+                .clone();
+            let report = inputs.report(&snapshot, &id, true).unwrap();
+            let extended = report.extended.unwrap();
+            assert_eq!(extended.scopes.len(), n);
+            assert_eq!(
+                extended
+                    .opportunities
+                    .iter()
+                    .filter(|c| c.rewrite_safety == Proof::Proven)
+                    .count(),
+                if shape == "fanout" { n } else { 1 }
+            );
+            assert!(
+                extended.work.statements <= 8 * n + 32,
+                "{shape} {n}: {:?}",
+                extended.work
+            );
+            assert!(
+                extended.work.expressions <= 16 * n + 32,
+                "{shape} {n}: {:?}",
+                extended.work
+            );
+            assert!(extended.work.candidate_pairs <= 4 * n + 16);
+            eprintln!(
+                "extended {shape} n={n} statements={} expressions={} candidates={}",
+                extended.work.statements, extended.work.expressions, extended.work.candidate_pairs
+            );
+        }
+    }
+}
+
+#[test]
+fn extended_index_overlap_is_symmetric_and_wildcards_overlap() {
+    use super::regions::{Footprint as Regions, Root};
+    let at = crate::ai::Location {
+        path: "test.wi".into(),
+        start: 0,
+        end: 1,
+        display: None,
+    };
+    for (left, right, conflict) in [
+        (Some(0), Some(1), false),
+        (Some(0), Some(0), true),
+        (None, Some(1), true),
+        (Some(1), None, true),
+        (None, None, true),
+    ] {
+        let mut a = Regions::default();
+        let mut b = Regions::default();
+        a.writes
+            .insert(Root::Fresh("array".into()).index(left), at.clone());
+        b.reads
+            .insert(Root::Fresh("array".into()).index(right), at.clone());
+        let reasons = regions::reasons(&a, &b, &Default::default(), &mut Work::default());
+        assert_eq!(!reasons.is_empty(), conflict, "{left:?} {right:?}");
+    }
+}
+
+#[test]
+fn extended_limits_are_not_safety_evidence() {
+    for n in [64, OP_LIMIT + 2] {
+        let f = Fixture::new(&format!(
+            "fn id(x:i64)->i64{{return x;}}fn test(values:FrozenArray<i64>){{for value in values{{{}}}}}fn main(){{}}",
+            "id(1);id(2);".repeat(n)
+        ));
+        let (snapshot, mut inputs) = crate::CompilerSession::new(
+            f.0.join("main.wi").to_str().unwrap(),
+            "",
+            &crate::CompilerOptions::debug(),
+            None,
+        )
+        .parallel_extended_with_emitter(&mut crate::diagnostics::HumanEmitter)
+        .unwrap();
+        let id = snapshot
+            .functions
+            .iter()
+            .find(|f| f.name == "test")
+            .unwrap()
+            .id
+            .clone();
+        let all = inputs
+            .report(&snapshot, &id, true)
+            .unwrap()
+            .extended
+            .unwrap();
+        let short = inputs
+            .report(&snapshot, &id, false)
+            .unwrap()
+            .extended
+            .unwrap();
+        assert!(short.coverage.truncated);
+        assert!(short.coverage.shown <= 50);
+        assert_eq!(short.coverage.total, all.coverage.total);
+        if n > OP_LIMIT {
+            assert!(!all.coverage.complete);
+            assert!(
+                all.opportunities
+                    .iter()
+                    .all(|c| c.rewrite_safety != Proof::Proven)
+            );
+        } else {
+            assert!(all.coverage.complete);
+            assert!(
+                short
+                    .opportunities
+                    .iter()
+                    .all(|c| c.rewrite_safety == Proof::Proven)
+            );
+        }
+    }
+}
+
+#[test]
+fn extended_assignment_receiver_identity_precedes_value_rebinding() {
+    for (source, indexed) in [
+        (
+            "class Cell{pub value:i64;} fn replace(slot:&mut Cell,other:Cell)->i64{slot=other;return 7;} fn subject(){let mut current=new Cell(1);let other=new Cell(2);current.value=replace(&current,other);}fn main(){}",
+            false,
+        ),
+        (
+            "import std::collections::Array; fn replace(slot:&mut Array<i64>,other:Array<i64>)->i64{slot=other;return 7;} fn subject(){let mut current:Array<i64>=[1,2];let other:Array<i64>=[3,4];current[0]=replace(&current,other);}fn main(){}",
+            true,
+        ),
+    ] {
+        let f = Fixture::new(source);
+        let (snapshot, inputs) = crate::CompilerSession::new(
+            f.0.join("main.wi").to_str().unwrap(),
+            "",
+            &crate::CompilerOptions::debug(),
+            None,
+        )
+        .suggest_parallel_with_emitter(&mut crate::diagnostics::HumanEmitter)
+        .unwrap();
+        let id = &snapshot
+            .functions
+            .iter()
+            .find(|f| f.name == "subject")
+            .unwrap()
+            .id;
+        let body = &inputs.bodies[id];
+        let root = regions::Root::Fresh(body.operations[0].value.binding.clone().unwrap());
+        let expected = if indexed {
+            root.index(Some(0))
+        } else {
+            root.field("value")
+        };
+        assert!(body.operations[2].regions.writes.contains_key(&expected));
+        assert!(
+            !body.operations[2]
+                .regions
+                .writes
+                .contains_key(&regions::Root::Unknown)
+        );
+        if indexed {
+            assert!(
+                body.operations[2]
+                    .value
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "effect.panic")
+            );
+        }
+    }
+}

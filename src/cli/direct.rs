@@ -116,6 +116,8 @@ pub(super) struct Options {
     verbose: bool,
     warnings: bool,
     max_chars: Option<usize>,
+    extended: bool,
+    profile: Option<PathBuf>,
 }
 pub(super) struct Parser<'a> {
     options: Options,
@@ -145,6 +147,8 @@ impl<'a> Parser<'a> {
                 verbose: false,
                 warnings: false,
                 max_chars: None,
+                extended: false,
+                profile: None,
             },
             seen: Default::default(),
             pending: None,
@@ -172,9 +176,10 @@ impl<'a> Parser<'a> {
             anyhow::ensure!(self.seen.insert(key), "duplicate option {key}");
             match key {
                 "--all" | "--absolute-paths" | "--explain" | "--show-id" | "--dry-run"
-                | "--verbose" | "--diff" | "--warnings" => {
+                | "--verbose" | "--diff" | "--warnings" | "--extended" => {
                     anyhow::ensure!(inline.is_none(), "unexpected value for {key}");
                     match key {
+                        "--extended" => result.extended = true,
                         "--all" => result.all = true,
                         "--absolute-paths" => result.absolute = true,
                         "--explain" => result.explain = true,
@@ -186,7 +191,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "--format" | "--source" | "--project-dir" | "--kind" | "--module" | "--package"
-                | "--max-chars" => {
+                | "--max-chars" | "--profile" => {
                     if let Some(value) = inline {
                         return self.value(key, value);
                     }
@@ -232,6 +237,7 @@ impl<'a> Parser<'a> {
                 );
                 result.filter.kind = Some(value.into());
             }
+            "--profile" => result.profile = Some(value.into()),
             "--module" => result.filter.module = Some(value.into()),
             _ => result.filter.package = Some(value.into()),
         }
@@ -264,6 +270,14 @@ impl<'a> Parser<'a> {
         anyhow::ensure!(
             result.command != DirectCommand::Parallel || result.max_chars.is_none(),
             "parallel uses complete-segment presentation limits; --max-chars is unsupported"
+        );
+        anyhow::ensure!(
+            result.profile.is_none() || result.extended,
+            "--profile requires --extended"
+        );
+        anyhow::ensure!(
+            !result.extended || result.command == DirectCommand::Parallel,
+            "--extended requires parallel"
         );
         Ok(result)
     }
@@ -325,7 +339,11 @@ impl Options {
         };
         let mut parallel = None;
         let snapshot = if self.command == DirectCommand::Parallel {
-            let (snapshot, inputs) = compiler.parallel_with_emitter(emitter)?;
+            let (snapshot, inputs) = if self.extended {
+                compiler.parallel_extended_with_emitter(emitter)?
+            } else {
+                compiler.parallel_with_emitter(emitter)?
+            };
             parallel = Some(inputs);
             snapshot
         } else if self.command == DirectCommand::Rename {
@@ -374,8 +392,23 @@ impl Options {
             output.result = Some(CommandResult::Rename(result));
             return Ok(output);
         }
-        let mut result =
-            session.query_typed(self.command, &self.selector, &self.filter, self.all)?;
+        let mut result = session.query_typed(
+            self.command,
+            &self.selector,
+            &self.filter,
+            self.all || self.profile.is_some(),
+        )?;
+        if let Some(path) = &self.profile {
+            let DirectQueryData::Parallel(report) = &mut result.data else {
+                anyhow::bail!("profile requires a resolved callable");
+            };
+            let extended = report
+                .extended
+                .as_mut()
+                .context("profile requires extended facts")?;
+            extended.with_profile(serde_json::from_slice(&std::fs::read(path)?)?)?;
+            report.present(self.all);
+        }
         if matches!(self.command, DirectCommand::Effects | DirectCommand::Impact)
             && self.format == OutputFormat::Human
         {

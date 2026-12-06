@@ -1,5 +1,6 @@
 use crate::parser::ast::ExprKind;
 mod maps;
+mod scopes;
 use super::regions::{Footprint as Regions, Root};
 use super::*;
 use crate::{
@@ -53,8 +54,8 @@ impl<'a> Invocation<'a> {
 #[cfg(test)]
 thread_local! {
     pub(super) static ARGUMENT_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Invalidations, discarded entries, and cumulative table capacity visited.
-    pub(super) static ROOT_INVALIDATIONS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    /// Invalidations and discarded logical entries (persistent nodes may be shared).
+    pub(super) static ROOT_INVALIDATIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[derive(Clone)]
@@ -69,6 +70,7 @@ pub(super) struct Call {
 }
 #[derive(Clone)]
 pub(super) struct RawOperation {
+    pub joined_handle: Option<String>,
     pub value: Operation,
     pub regions: Regions,
     pub cost: usize,
@@ -98,6 +100,8 @@ pub(super) struct Body {
     pub inherited_contracts: bool,
 }
 struct Index<'a> {
+    nonretaining_targets: std::collections::HashSet<&'a str>,
+    mutable_captures: std::collections::HashSet<&'a str>,
     complete_indirect: std::collections::HashSet<&'a str>,
     shareable_targets: std::collections::HashSet<&'a str>,
     noncapturing_targets: std::collections::HashSet<&'a str>,
@@ -115,6 +119,12 @@ impl<'a> Index<'a> {
         checked: Option<&'a HashMap<String, super::checked::Checked>>,
     ) -> Self {
         let mut this = Self {
+            nonretaining_targets: checked
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, fact)| fact.nonretaining.then_some(id.as_str()))
+                .collect(),
+            mutable_captures: Default::default(),
             noncapturing_targets: checked
                 .into_iter()
                 .flatten()
@@ -192,6 +202,15 @@ impl<'a> Index<'a> {
                         })
                 {
                     entry.insert(symbol);
+                }
+                if capture.mutable
+                    && let Some(symbol) = this.capture_bindings.get(&(
+                        function.module.as_str(),
+                        capture.declaration_span,
+                        capture.name.as_str(),
+                    ))
+                {
+                    this.mutable_captures.insert(symbol.id.as_str());
                 }
             }
         }
@@ -272,18 +291,26 @@ fn invocation(expression: &Expr) -> bool {
         _ => false,
     }
 }
+pub(super) struct Scope {
+    pub body: Body,
+    pub kind: &'static str,
+    pub restrictions: Vec<Reason>,
+}
+
 pub(super) struct Captured {
+    pub scopes: HashMap<String, Vec<Scope>>,
     pub bodies: HashMap<String, Body>,
     pub work: Work,
     pub scoped: super::contracts::ScopedRestrictions,
 }
 pub(super) fn capture(frontend: &crate::Frontend, snapshot: &Snapshot) -> Result<Captured> {
-    capture_mode(frontend, snapshot, None)
+    capture_mode(frontend, snapshot, None, false)
 }
 pub(super) fn capture_mode(
     frontend: &crate::Frontend,
     snapshot: &Snapshot,
     checked: Option<&HashMap<String, super::checked::Checked>>,
+    nested: bool,
 ) -> Result<Captured> {
     let artifacts = frontend
         .module_graph
@@ -298,6 +325,7 @@ pub(super) fn capture_mode(
         .filter_map(|f| Some((f.body_id?, f)))
         .collect();
     let mut bodies = HashMap::new();
+    let mut nested_scopes = HashMap::new();
     let mut work = Work::default();
     let mut scopes = super::contracts::ScopeCalls::new(snapshot);
     for (unit, summary, path) in std::iter::once((
@@ -326,31 +354,23 @@ pub(super) fn capture_mode(
             if bodies.contains_key(&function.id) {
                 return;
             }
-            let mut builder = Builder {
-                checked: checked.and_then(|facts| facts.get(&function.id)),
-                index: &index,
-                owner: &function.id,
-                path: &function.module,
-                reference_params: params
-                    .iter()
-                    .filter(|p| !matches!(p.mode, ParamMode::Value))
-                    .map(|p| p.name.as_str())
-                    .collect(),
-                roots: HashMap::new(),
-                escaped_roots: Default::default(),
-                captured_bindings: Default::default(),
-                conditional: false,
-                parameters: params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| (p.name.as_str(), i + usize::from(receiver)))
-                    .chain(receiver.then_some(("self", 0)))
-                    .collect(),
-                expressions: 0,
-                statements: 0,
-                budget_exhausted: false,
-                work: &mut work,
-            };
+            let mut builder = Builder::new(
+                &index,
+                function,
+                checked.and_then(|facts| facts.get(&function.id)),
+                &mut work,
+            );
+            builder.reference_params = params
+                .iter()
+                .filter(|p| !matches!(p.mode, ParamMode::Value))
+                .map(|p| p.name.as_str())
+                .collect();
+            builder.parameters = params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.name.as_str(), i + usize::from(receiver)))
+                .chain(receiver.then_some(("self", 0)))
+                .collect();
             let mut operations = builder.block_operations(block);
             let maps = builder.map_sites(block);
             let exhausted = block.stmts.len() > OP_LIMIT
@@ -370,6 +390,9 @@ pub(super) fn capture_mode(
                 &function.module,
                 checked.is_some(),
             );
+            if nested {
+                nested_scopes.insert(function.id.clone(), builder.scopes(block));
+            }
             builder.work.bodies += 1;
             bodies.insert(
                 function.id.clone(),
@@ -418,22 +441,7 @@ pub(super) fn capture_mode(
                 let Some(fact) = facts.get(&function.id) else {
                     continue;
                 };
-                let mut builder = Builder {
-                    checked: Some(fact),
-                    index: &index,
-                    owner: &function.id,
-                    path: &function.module,
-                    reference_params: Default::default(),
-                    parameters: HashMap::new(),
-                    roots: HashMap::new(),
-                    escaped_roots: Default::default(),
-                    captured_bindings: Default::default(),
-                    conditional: false,
-                    expressions: 0,
-                    statements: 0,
-                    budget_exhausted: false,
-                    work: &mut work,
-                };
+                let mut builder = Builder::new(&index, function, Some(fact), &mut work);
                 let (mut operations, span, total) = builder.lambda_operations(lambda.kind);
                 let mut effects = effect_reasons(snapshot, function);
                 attach_effect_reasons(&mut operations, &mut effects, &function.module, true);
@@ -481,6 +489,7 @@ pub(super) fn capture_mode(
     }
     let scoped = scopes.finish(&mut work);
     Ok(Captured {
+        scopes: nested_scopes,
         bodies,
         work,
         scoped,
@@ -528,6 +537,7 @@ fn union_body(snapshot: &Snapshot, f: &crate::ai::Function, at: Location) -> Bod
         maps: Vec::new(),
         nonretaining: false,
         operations: vec![RawOperation {
+            joined_handle: None,
             value,
             regions: Regions::default(),
             cost: 0,
@@ -725,19 +735,55 @@ struct Builder<'a, 'b> {
     owner: &'a str,
     path: &'a str,
     reference_params: std::collections::HashSet<&'a str>,
-    roots: HashMap<String, Root>,
-    escaped_roots: std::collections::HashSet<Root>,
-    captured_bindings: std::collections::HashSet<String>,
+    roots: im::HashMap<String, Root>,
+    array_lengths: im::HashMap<Root, usize>,
+    escaped_roots: im::HashSet<Root>,
+    captured_bindings: im::HashSet<String>,
+    active_loops: im::Vector<Span>,
+    loop_writes: HashMap<String, std::collections::BTreeSet<usize>>,
+    array_mutations: std::collections::BTreeSet<usize>,
     conditional: bool,
+    scope_mode: bool,
     parameters: HashMap<&'a str, usize>,
     expressions: usize,
     statements: usize,
     budget_exhausted: bool,
     work: &'a mut Work,
 }
+impl<'a, 'b> Builder<'a, 'b> {
+    fn new(
+        index: &'a Index<'b>,
+        function: &'a crate::ai::Function,
+        checked: Option<&'a super::checked::Checked>,
+        work: &'a mut Work,
+    ) -> Self {
+        Self {
+            checked,
+            index,
+            owner: &function.id,
+            path: &function.module,
+            reference_params: Default::default(),
+            roots: im::HashMap::new(),
+            array_lengths: im::HashMap::new(),
+            escaped_roots: Default::default(),
+            captured_bindings: Default::default(),
+            conditional: false,
+            scope_mode: false,
+            active_loops: im::Vector::new(),
+            loop_writes: HashMap::new(),
+            array_mutations: Default::default(),
+            parameters: HashMap::new(),
+            expressions: 0,
+            statements: 0,
+            budget_exhausted: false,
+            work,
+        }
+    }
+}
 impl Builder<'_, '_> {
     fn empty(&self, span: Span, ordinal: usize) -> RawOperation {
         RawOperation {
+            joined_handle: None,
             regions: Regions::default(),
             cost: 0,
             value: Operation {
@@ -916,6 +962,12 @@ impl Builder<'_, '_> {
         {
             return self.root(object, false).field(field);
         }
+        if reference
+            && let ExprKind::Index { array, index } = &expression.kind
+            && self.ty(expression).is_some_and(|ty| self.immutable(ty))
+        {
+            return self.root(array, false).index(Self::constant_index(index));
+        }
         if !reference && self.fresh(expression) {
             return Root::Fresh(format!(
                 "{}:allocation:{}",
@@ -924,7 +976,10 @@ impl Builder<'_, '_> {
             ));
         }
         if let Some(symbol) = self.symbol(expression) {
-            if self.captured_bindings.contains(&symbol.id) {
+            if self.loop_rebound(symbol)
+                || self.captured_bindings.contains(&symbol.id)
+                || self.scope_mode && self.index.mutable_captures.contains(symbol.id.as_str())
+            {
                 return Root::Unknown;
             }
             // Immutable values can still occupy distinct mutable reference slots.
@@ -957,7 +1012,56 @@ impl Builder<'_, '_> {
             Root::Unknown
         }
     }
+    fn constant_index(index: &Expr) -> Option<i128> {
+        if let ExprKind::Integer { value } = index.kind {
+            Some(value)
+        } else {
+            None
+        }
+    }
+    fn bounded_index(&self, array: &Expr, index: &Expr) -> bool {
+        let root = self.root(array, false);
+        Self::constant_index(index)
+            .and_then(|i| usize::try_from(i).ok())
+            .zip(self.array_lengths.get(&root))
+            .is_some_and(|(i, len)| i < *len)
+    }
+    fn indexed_access(&self, op: &mut RawOperation, array: &Expr, index: &Expr, write: bool) {
+        self.indexed_root_access(op, self.root(array, false), index, array.span(), write);
+    }
+    fn indexed_root_access(
+        &self,
+        op: &mut RawOperation,
+        owner: Root,
+        index: &Expr,
+        span: Span,
+        write: bool,
+    ) {
+        let constant = Self::constant_index(index);
+        let bounded = constant
+            .and_then(|i| usize::try_from(i).ok())
+            .zip(self.array_lengths.get(&owner))
+            .is_some_and(|(i, len)| i < *len);
+        let accesses = if write {
+            &mut op.regions.writes
+        } else {
+            &mut op.regions.reads
+        };
+        accesses
+            .entry(owner.index(constant))
+            .or_insert_with(|| location(self.path, span));
+        if !bounded {
+            self.reason(op, "effect.panic", Certainty::MayConflict, index.span());
+        }
+    }
     fn fresh(&self, expression: &Expr) -> bool {
+        if self.checked.is_some()
+            && let ExprKind::ArrayLiteral { elements } = &expression.kind
+        {
+            return elements
+                .iter()
+                .all(|e| self.ty(e).is_some_and(|ty| self.immutable(ty)));
+        }
         matches!(
             expression,
             Expr {
@@ -981,16 +1085,13 @@ impl Builder<'_, '_> {
     fn invalidate_roots(&mut self) {
         #[cfg(test)]
         ROOT_INVALIDATIONS.with(|counts| {
-            let (invalidations, entries, capacity) = counts.get();
-            counts.set((
-                invalidations + 1,
-                entries + self.roots.len(),
-                capacity + self.roots.capacity(),
-            ));
+            let (invalidations, entries) = counts.get();
+            counts.set((invalidations + 1, entries + self.roots.len()));
         });
-        // clear() retains peak capacity and scans it on each sparse refill.
-        // Release the table so later invalidations cost only their own growth.
-        self.roots = HashMap::new();
+        // Persistent snapshots share unchanged trie nodes. Dropping a snapshot
+        // never scans retained sparse capacity. The test counter charges entries.
+        self.roots = im::HashMap::new();
+        self.array_lengths = im::HashMap::new();
     }
     fn invalidate_captures(
         &mut self,
@@ -1038,6 +1139,11 @@ impl Builder<'_, '_> {
             } else {
                 self.root(&stmt.init, false)
             };
+            if root.private()
+                && let ExprKind::ArrayLiteral { elements } = &stmt.init.kind
+            {
+                self.array_lengths.insert(root.clone(), elements.len());
+            }
             if root.private() || !symbol.ty.as_ref().is_some_and(|ty| self.immutable(ty)) {
                 self.roots.insert(symbol.id.clone(), root);
             }
@@ -1074,6 +1180,11 @@ impl Builder<'_, '_> {
         };
         if self.captured_bindings.contains(&symbol.id) {
             self.escaped_roots.insert(root.owner().clone());
+        }
+        if root.private()
+            && let ExprKind::ArrayLiteral { elements } = &stmt.value.kind
+        {
+            self.array_lengths.insert(root.clone(), elements.len());
         }
         self.roots.insert(symbol.id.clone(), root);
     }
@@ -1160,13 +1271,29 @@ impl Builder<'_, '_> {
                     self.assignment(s);
                 }
             }
+            Stmt::IndexAssign(s)
+                if self.checked.is_some()
+                    && self.ty(&s.value).is_some_and(|ty| self.immutable(ty)) =>
+            {
+                self.expression(op, &s.array);
+                let owner = self.root(&s.array, false);
+                self.expression(op, &s.index);
+                self.expression(op, &s.value);
+                self.indexed_root_access(op, owner, &s.index, s.array.span(), true);
+            }
             Stmt::FieldAssign(s)
                 if self.checked.is_some()
                     && self.ty(&s.value).is_some_and(|ty| self.immutable(ty)) =>
             {
-                self.expression(op, &s.value);
+                // Lowering evaluates the receiver before the value. Preserve
+                // that identity when the value rebinds the receiver's variable.
                 self.expression(op, &s.object);
-                self.region_access(op, &s.object, &s.field, true);
+                let root = self.root(&s.object, false).field(&s.field);
+                self.expression(op, &s.value);
+                op.regions
+                    .writes
+                    .entry(root)
+                    .or_insert_with(|| location(self.path, s.object.span()));
             }
             Stmt::Expr(s) => {
                 if self.checked.is_some() {
@@ -1182,7 +1309,7 @@ impl Builder<'_, '_> {
                 op.barrier = true;
                 self.reason(op, "control.exit", Certainty::Policy, s.span);
             }
-            Stmt::If(branch) if self.checked.is_some() => {
+            Stmt::If(branch) if self.checked.is_some() && !self.scope_mode => {
                 self.conditional(op, branch, ordinal);
             }
             Stmt::If(_) => {
@@ -1274,6 +1401,9 @@ impl Builder<'_, '_> {
         self.conditional = previous;
         // Only summary facts cross a call boundary. The caller's conditional
         // stays one barrier operation and can never supply a rewrite site.
+        op.joined_handle = None;
+        op.value.execution = None;
+        op.value.binding = None;
         op.value.kind = "conditional";
         op.rewrite = None;
         op.barrier = true;
@@ -1282,6 +1412,17 @@ impl Builder<'_, '_> {
     /// Binding and discarded values have identical execution evidence. Only
     /// binding writes differ; neither result use nor statement syntax proves safety.
     fn value_expression(&mut self, op: &mut RawOperation, expression: &Expr, ordinal: usize) {
+        if let ExprKind::MethodCall { data: call } = &expression.kind
+            && call.args.is_empty()
+            && self.ty(&call.object).is_some_and(|ty| {
+                matches!(
+                    crate::semantic::intrinsics::resolve_intrinsic(ty, &call.method, 0),
+                    Some(crate::semantic::intrinsics::Intrinsic::TaskJoin)
+                )
+            })
+        {
+            op.joined_handle = self.symbol(&call.object).map(|symbol| symbol.id.clone());
+        }
         let immediate = self.immediate_join(expression);
         let computation = immediate.unwrap_or(expression);
         if immediate.is_some() {
@@ -1402,6 +1543,27 @@ impl Builder<'_, '_> {
             retain_arguments,
         } = invocation;
         let span = expr.span();
+        // An array receiver/argument can resize its allocation even when raw
+        // call capture is complete: transitive mutation is resolved later.
+        // Discard size evidence at invocation, after ordered argument snapshots.
+        for argument in receiver.into_iter().chain(args.iter().map(|a| &a.expr)) {
+            if self.ty(argument).is_some_and(|ty| {
+                crate::semantic::builtin_types::unary_arg(
+                    ty,
+                    crate::semantic::builtin_types::BuiltinTypeId::Array,
+                )
+                .is_some()
+            }) {
+                if self.scope_mode {
+                    self.array_mutations.insert(span.start);
+                }
+                if let Some(root) = values.get(&argument.id()).filter(|root| root.private()) {
+                    self.array_lengths.remove(root.owner());
+                } else {
+                    self.array_lengths = im::HashMap::new();
+                }
+            }
+        }
         if self.checked.is_some()
             && let (
                 Expr {
@@ -2036,6 +2198,30 @@ impl Builder<'_, '_> {
                     } else {
                         stack.extend(n.args.iter().rev().map(|a| ExpressionStep::Visit(&a.expr)));
                     }
+                }
+                Expr {
+                    kind: ExprKind::ArrayLiteral { elements },
+                    ..
+                } if self.fresh(e) => {
+                    stack.extend(elements.iter().rev().map(ExpressionStep::Visit));
+                }
+                Expr {
+                    kind: ExprKind::Index { array, index },
+                    ..
+                } if self.checked.is_some() && self.ty(e).is_some_and(|ty| self.immutable(ty)) => {
+                    if self.bounded_index(array, index) {
+                        op.typed_no_panic_sites.push(location(self.path, e.span()));
+                    }
+                    if !self
+                        .checked
+                        .is_some_and(|f| f.reference_arg_modes.contains_key(&e.id()))
+                    {
+                        self.indexed_access(op, array, index, false);
+                    } else if !self.bounded_index(array, index) {
+                        self.reason(op, "effect.panic", Certainty::MayConflict, e.span());
+                    }
+                    stack.push(ExpressionStep::Visit(index));
+                    stack.push(ExpressionStep::Visit(array));
                 }
                 Expr {
                     kind:
