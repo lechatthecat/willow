@@ -80,7 +80,7 @@ let (sum, name) = join(spawn total([10, 20]), spawn label(7));
 For safe shared mutation, see [shared_object_safety.wi](shared_object_safety.wi):
 share a mutex, transfer a channel payload, or join an exclusive local loan.
 If a program receives E2402/E2408, follow the
-[ownership migration guidance](../README.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values).
+[ownership migration guidance](../guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values).
 The boundary-witness diagnostics do not change which programs are accepted.
 
 ## Synchronous helpers in tasks

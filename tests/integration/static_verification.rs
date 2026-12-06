@@ -430,7 +430,7 @@ fn verified_source_diagnostics_readme_and_example() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let line = "error[E2630]: @verified `non_negative`: COUNTEREXAMPLE: ensures truth: sat; candidate inputs x = -1; result = -1";
     assert!(stderr.contains(line), "{stderr}");
-    assert!(include_str!("../../README.md").contains(line));
+    assert!(include_str!("../../guide/concurrency.md").contains(line));
     assert!(stderr.contains("ensures result >= 0"), "{stderr}");
     fs::remove_file(path).unwrap();
     fs::remove_dir_all(artifacts).unwrap();

@@ -1,6 +1,6 @@
 # Rust bridge query, update impact, and repair
 
-Start with the [README Rust interop introduction](../../README.md#rust-interop)
+Start with the [Rust interop introduction](../../guide/language.md#rust-interop)
 for a runnable crate adapter, boundary types and the scope of effect guarantees.
 
 The executable in this repository is `willow` (older design discussions call it
@@ -261,7 +261,7 @@ query and review the resolved graph before updating any review record.
 
 ## Remaining interop directions
 
-The current [async bridge](../../README.md#async-calls-willow-task-awaits-rust-future)
+The current [async bridge](../../guide/language.md#async-calls-willow-task-awaits-rust-future)
 supports Willow tasks waiting for Rust futures through explicit adapters. Reverse
 Rust-to-Willow callbacks, Rust awaiting Willow Tasks, and automatic bindings for
 arbitrary generic or trait APIs are not supported. Callbacks and a limited form

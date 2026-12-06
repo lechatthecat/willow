@@ -1,0 +1,214 @@
+# Concurrency, contracts and proofs
+
+[README](../README.md) · [Language](language.md) · [Concurrency](concurrency.md) · [Semantic CLI](semantic-cli.md) · [Benchmarks](benchmarks.md)
+
+## Concurrency rules
+
+The [concurrency core](../formal/README.md) defines the Send/Sync and loan, E2604
+and lock-order rules, with executable models and differential tests.
+
+<a id="e2402-async-calls-capture-only-shareable-or-exclusively-lent-values"></a>
+
+**Captures and transfers (E2402/E2408).** `Send` and `Sync` are inferred from a
+type's structure. Mutable arrays and maps aren't `Sync`. A fresh local value
+with `Send` contents can be lent to one task until that task is joined
+unconditionally in the same block. Loans across loops or through escaping
+aliases have stricter rules. Tasks can't reach non-`Sync` statics, even through
+helpers. See [loans](../example/owned_task_loans.wi) and
+[ownership transfer](../example/ownership_transfer.wi).
+
+**Shared mutable objects.** `spawn f(args)` starts a task. An ordinary `f(args)`
+runs the call in the current task and returns its result. A mutable object
+can't be shared with another task through arguments, closures, channels or
+fields while unprotected access to it remains.
+The diagnostic names the boundary or alias involved.
+
+To share mutable state, use `Mutex<T>`, `RwLock<T>` or atomics, or share frozen
+data. Sending a non-`Sync` object through a channel transfers it: the sender
+and its aliases can't use it afterwards. A fresh local object can be lent to one
+task and used again after that task is joined unconditionally in the block
+that lent it. See the
+[shared-object example](../example/shared_object_safety.wi).
+
+To fix rejected code, create the object inside the task, wrap it in a mutex and
+share the mutex, send it and stop using it, or send a frozen copy. A factory
+function needs a `@sending` return contract to show its result is fresh. Some
+race-free code needs these changes because branches, loops, unknown calls and
+escaping aliases are analyzed conservatively.
+
+<a id="sending-after-channel-close"></a>
+
+**Closed channels.** Sending on a closed channel raises a recoverable panic;
+values already buffered can still be received. A `select` send arm on a closed
+channel panics before its body runs. See the
+[closed-send example](../example/channel_closed_send.wi).
+
+<a id="e2604-a-lock-body-never-waits"></a>
+<a id="how-the-effect-analysis-follows-calls"></a>
+
+**Lock bodies (E2604).** If the lock is taken, the task parks until it is
+free. The lock is released on every exit from the body. Task joins, `select`,
+channel waits, blocking cells and synchronous file APIs are rejected inside a
+lock body, including through helpers, dynamic dispatch and imports. Console output and reviewed nonblocking
+Rust calls are allowed. See the [lock example](../example/scheduler_aware_lock.wi).
+
+<a id="effect-contracts-declare-the-property-on-any-function"></a>
+
+**Effect contracts.** `no_block` excludes blocking, `no_suspend` excludes
+suspension and `no_wait` excludes both. `no_panic` excludes language faults,
+`no_alloc` excludes Willow allocation and `no_io` excludes external access.
+Each covers called functions too, and an override can't weaken an inherited
+contract. `no_alloc` doesn't cover allocation for panic reports or runtime
+bookkeeping, `no_io` isn't an OS sandbox, and `no_panic` doesn't cover running
+out of memory. See [contract examples](../example/effect_contracts.wi),
+[I/O examples](../example/io_contracts.wi) and
+[tests](../tests/effect_contracts.rs).
+
+<a id="e2607-a-bug-finder-for-some-permanent-waits"></a>
+
+**Permanent waits (E2607).** [E2607](../src/semantic/permanent_wait.rs)
+reports some permanent waits in simple straight-line code. It is a bug finder:
+a program without E2607 can still hang. See the
+[supported and unsupported cases](../src/semantic/permanent_wait/tests.rs).
+
+## Contracts and proofs
+
+<a id="verified-prove-a-contract-with-z3"></a>
+
+**`@verified`** implies purity and proves a function's contracts with Z3. It
+supports integers, bool, char, String equality and byte length, frozen arrays
+and immutable data. Other String methods aren't supported yet. Unsupported code
+and failed proofs are compile errors. Install Z3 4.15.4 and put `z3` on PATH,
+or set `WILLOW_Z3`. See [the proof example](../example/static_verification.wi),
+[strings](../example/verified_strings.wi), [immutable data](../example/verified_data.wi),
+[loops](../example/verified_loops.wi) and
+[no-panic proofs](../example/proven_no_panic.wi).
+
+Proofs also apply when a pure function runs inside a task. All functions use
+`fn`; the former `async fn` and `await` syntax has been removed. An ordinary
+call completes in the current task, and a proved callee contributes its contract
+to the caller's proof. See [verified task calls](../example/verified_tasks.wi).
+`spawn` and task joins belong outside the pure function. Sleep, clocks, channels,
+select, locks and waiting on a `Task` parameter are rejected with E2620 under
+plain `@verified`. The separate `@verified(heap)` mode supports its documented
+local lock invariants.
+
+Proofs check arithmetic and callee preconditions, and loops need the supported
+invariant/termination evidence. They do not promise that a scheduler runs a task
+to completion or that another task will not cancel it. Runtime contract checks
+remain active, including for callers that do not satisfy a proved function's
+preconditions. Contract comparison and `contracts.lock` include these functions
+just like other verified functions.
+
+A failed proof points at the clause that failed. Replacing `non_negative`'s
+body in [this example](../example/verification_diagnostics.wi) with `return x;`
+gives:
+
+```text
+error[E2630]: @verified `non_negative`: COUNTEREXAMPLE: ensures truth: sat; candidate inputs x = -1; result = -1
+```
+
+The label points at `result >= 0`. Inputs use source names and Willow values
+such as `[-3]`, `new Point(-4)` and `Choice::Yes(-6)`; records built by
+explicit constructors are shown as `Point { x: -4 }`. The values come from the
+solver, so with loops or abstracted calls they may not reproduce the failure
+when run. `UNKNOWN` also fails the proof.
+
+The same diagnostics are available as structured JSON for tools. See the
+[AI toolchain protocol](../protocol/ai_toolchain/README.md) for output formats.
+
+<a id="pure-and-run-time-contracts"></a>
+
+**`@effects(pure)`** forbids any interaction beyond arguments and results,
+including reads of mutable heap data and calls to unknown functions. It
+combines with other effects, as in `@effects(pure, no_panic)`. Purity alone
+allows panics and allocation. Impure bodies are rejected with E2620, also under
+`@verified` alone. `@pure` is an alias, and repeating a contract has no extra
+effect. An override that lists its effects must keep inherited purity (E2611);
+an override without a list inherits it.
+
+**`requires` / `ensures`** are checked at run time in debug and release builds
+and raise recoverable panics. See [pure functions](../example/pure_functions.wi)
+and [runtime contract cases](../tests/regressions/runtime_contracts.wi).
+
+## Locks
+
+<a id="e2605-nested-locks-follow-one-acyclic-order"></a>
+
+**Nested locks (E2605)** follow one project-wide order and can't reacquire a
+held lock. Locks the compiler can't tell apart, such as two parameters of the
+same lock type, can't be nested. Locks are released on every exit, panic and
+cancellation; writes are not rolled back. See [ordered locks](../example/ordered_locks.wi),
+[parent/child locks](../example/parent_child_locks.wi) and
+[tests](../tests/integration/concurrency/ordered_locks.rs).
+
+<a id="acquiring-multiple-locks"></a>
+
+**Group locks**, such as `lock from as mut debit, to as mut credit { ... }`,
+acquire their members in runtime identity order. If one is taken, the group
+releases the others before parking. Duplicate handles are rejected. Group
+acquisition isn't fair, so a group can starve. See the
+[implementation](../crates/willow_runtime/src/lock_group.rs).
+
+**Hand-over-hand traversal** uses `lock walk cursor as node { ... }`, where
+`cursor` is a local `Mutex<T>` variable. Set `cursor` to the next node in the
+body. At the end of each iteration, the walk takes the next lock before
+releasing the current one. `break` ends the walk; `return`, panic and
+cancellation release the held lock. Body `defer`s run at the end of each
+iteration.
+
+The first lock is waited for normally. Each handover tries once: if the next
+lock is taken, or the cursor points back at the held node, the walk panics.
+Two walks in opposite directions therefore can't deadlock. In a longer cycle
+the walk can revisit an earlier node, so the program decides when to stop. At
+most two locks are held during a handover and one while the body runs.
+Nesting a walk and another lock is rejected by E2605. See the
+[linked-list example](../example/lock_coupling.wi).
+
+<a id="runtime-channelawait-deadlock-detection"></a>
+
+## Runtime channel/join deadlock detection
+
+When an unfinished `main` and all of its tasks are suspended on channel
+operations, task joins or `select`, and nothing else can wake them (no runnable
+task, timer, I/O waiter or blocking operation), the runtime prints
+`runtime deadlock` with a wait witness and exits with status 1. This covers
+empty receives, full bounded sends, channel cycles and join chains.
+
+```text
+runtime deadlock: task 1 (main) blocked on await; no runnable task or wake source remains
+witness (registered waits; select entries are alternatives):
+  task 1 (main) blocked on await
+    await -> task 2
+  task 2 (receiver) blocked on channel/select
+    RecvWait -> channel 0x1234
+```
+
+The report follows task joins from `main` and lists the tasks and channel
+operations involved. It includes task names and spawn sites to help locate
+the wait in source code.
+
+Pending timers, I/O and blocking calls prevent this check from firing.
+Returning from `main` does not wait for detached tasks. See the
+[channel protocol example](../example/channel_wait_protocol.wi).
+
+Not detected:
+
+- Some tasks are stuck while another keeps running, or keeps a timer, I/O
+  registration or blocking call outstanding.
+- An external peer never answers, a system call never returns, native code
+  breaks its declared effects, or the program livelocks.
+- Nested native scheduler drives and native blocking paths.
+- Detached tasks still blocked after main returns.
+
+See the [deadlock tests](../tests/integration/concurrency/async_deadlock.rs) for examples.
+
+<a id="current-boundaries"></a>
+
+## Current limits
+
+- The checks cover Willow code. Rust adapters, native threads and native memory
+  aren't analyzed; Rust effect declarations are trusted.
+- The checks don't prove termination, fair scheduling, freedom from every data
+  race or freedom from deadlock outside locks.
+- Conservative analysis can reject correct programs.

@@ -1,0 +1,150 @@
+# Language reference
+
+[README](../README.md) · [Language](language.md) · [Concurrency](concurrency.md) · [Semantic CLI](semantic-cli.md) · [Benchmarks](benchmarks.md)
+
+## Basics
+
+A function, method or block lambda returns its final expression when it has no
+trailing semicolon. Each branch of a final `if` / `else` or `match` can supply
+the value. Use `return value;` for early returns. A semicolon
+discards a value; a non-void function that can reach its end without one
+reports E0205. Loop and `defer` bodies never return from the enclosing function.
+
+```willow
+class User { pub score: i64; }
+
+fn score(user: User) -> i64 {
+    match user.score { 0 => 10, n => n }
+}
+
+fn main() {
+    let user = new User(2);
+    println(score(user));
+    println(2.0); // 2.0
+}
+```
+
+Objects are created with `new`, as in `new User(args...)` or
+`new model::Box<i64>(...)`; `User(args...)` without `new` is error E0843. Enum
+variants, static factories, functions and callable values are called without
+`new`, even when a function or local callable is named like a class.
+
+`print` and `println` are ordinary functions from `std::io`, available without
+an import. They can be imported, aliased, shadowed or called as
+`std::io::println("x =", x)`. Both accept zero or more displayable values,
+separated by one ASCII space. `println` adds one newline (`println()` writes a
+blank line); `print()` writes nothing. Scalars keep their existing formatting;
+collections and records with a `to_string()` method returning `String` use that
+method. Each call writes its output as one unit across concurrent tasks.
+To pass an output function as a
+callback, give it a concrete type with a lambda such as
+`|value: i64| println(value)`. Printing scalars never panics, so it adds no
+panic path to the caller.
+
+`f64` values print with a decimal point when integral: `2.0`, `0.0`, `-0.0`.
+This applies to output, `.to_string()`, `format` and array display. Values
+outside `1e-6 <= abs(x) < 1e21` use scientific notation (`1e30`), and finite
+values round-trip exactly. Integers print as `2`. JSON numbers keep
+their source spelling, so parsing and writing `2` yields `2`. See the
+[language example](../example/concise_surface.wi) and
+[float display example](../example/f64_integral_display.wi).
+
+## Tasks
+
+An ordinary call `f(args)` runs in the current task and returns its result.
+It can wait without a special function declaration or call-site keyword.
+`spawn f(args)` evaluates the callable, receiver and arguments once, in order,
+then starts a separate task and returns `Task<T>`. Task capture and loan checks
+apply at that boundary.
+
+```willow
+fn square(x: i64) -> i64 { x * x }
+
+fn main() {
+    let a = spawn square(3); // runs alongside main
+    let b = square(4);       // returns in this task
+    spawn square(5);         // detached on purpose
+    println(a.join() + b);   // 25
+    let (c, d) = join(spawn square(6), spawn square(7));
+    println(c + d);          // 85
+}
+```
+
+`t.join()` waits for one task; `join(a, b, ...)` evaluates all task operands
+before waiting and returns their results in order. `t.join_result()` reports
+cancellation as a result. Join and channel operations can also be selected with
+`select`. `async fn`, call-site `async` and `await` are rejected with migration
+diagnostics; there is no compatibility mode.
+
+The statement `spawn f(args);` detaches the task without a warning. A spawned
+task bound to a local that is never read is warning W0803. See the
+[task example](../example/spawn_await.wi) and the
+[same-task call example](../example/same_task_await.wi).
+
+`willow debug file.wi` is shorthand for `willow run file.wi --debug`: it builds
+and runs the program in debug mode. Use `run` for project directories, release
+builds or program arguments after `--`.
+
+## Integer overflow checks
+
+Integer arithmetic is checked in debug and release builds. Turn the checks off
+with `--overflow-checks=false`:
+
+```sh
+willow run example/integer_overflow.wi --release
+willow run example/integer_overflow.wi --release --overflow-checks=false
+```
+
+`build`, `run` and `debug` accept `--overflow-checks=true|false` or
+`--overflow-checks true|false`; the last value wins. In the library API, set
+`options.target.overflow_checks: Option<bool>`, where `None` means checked.
+
+The setting covers `+`, `-`, `*`, `**`, unary `-`, `+=`, `-=` and `*=` on every
+integer width, and shift amounts outside the type's bit width, in every
+compiled module. A failed check raises a recoverable `integer overflow` panic
+with the source location and runs `defer`. `wrapping_*` and `checked_*`
+methods, division, remainder and array bounds keep their own behavior. See the
+[example](../example/integer_overflow.wi).
+
+## Runtime instances
+
+A Willow program runs on one process-wide runtime. Creating and managing
+several runtimes from a host application isn't supported yet; see
+[embedding](../crates/willow_runtime/EMBEDDING.md).
+
+## Native task stacks
+
+Native task stacks default to 8 MiB on Linux, macOS and Windows. Set
+`WILLOW_TASK_STACK_BYTES` before running a built program to raise the budget for
+main and spawned tasks without rebuilding, for example
+`WILLOW_TASK_STACK_BYTES=67108864 ./program` on Linux/macOS or
+`$env:WILLOW_TASK_STACK_BYTES="67108864"` before `./program.exe` in PowerShell.
+Values must be decimal bytes from 1 MiB (1048576) to 1 GiB (1073741824);
+invalid values fail at startup. Larger stacks reserve more virtual memory per
+active stack and may retain more resident memory, including in the bounded idle
+stack cache. See [native stack budgets](../crates/willow_runtime/NATIVE_STACKS.md)
+and the [runnable example](../example/task_stack_size.wi).
+
+For compiler and runtime settings, see the [configuration reference](../crates/willow_abi/ENVIRONMENT.md).
+
+## Rust interop
+
+Put Rust code in `src/native.rs` and write `import native;` in Willow. Public
+functions and structs become the interface, and inherent methods become Willow
+methods: `pub fn add(a: i64, b: i64) -> i64 { a + b }` is called as
+`native::add(20, 22)`. List Cargo crates under `[rust-dependencies]`. Bind an
+owned resource with `use resource = native::Resource::new();` to close it when
+the scope exits, including on errors and cancellation. See the
+[native module example](../example/rust_modules).
+
+Willow generates the ABI wrappers but doesn't analyze Rust function bodies.
+Synchronous Rust calls made from tasks run on a bounded blocking pool, so the
+worker keeps running other tasks while one waits. Inside `no_wait`,
+`no_suspend` or a lock body, a Rust call needs a reviewed
+`#[willow::assume(no_block)]` attribute. See the
+[parallel example](../example/rust_blocking_pool) and the
+[execution policy](../protocol/ai_toolchain/RUST_BRIDGE.md#synchronous-foreign-execution-paths).
+
+- <a id="boundary-types"></a>**Boundary types:** scalars, strings, supported arrays, records, opaque handles, and Option/Result built from them. Classes, closures and raw pointers can't cross. See the [record mapping](../example/rust_record_bridge/README.md).
+- <a id="async-calls-willow-task-awaits-rust-future"></a>**Rust futures:** Willow can wait for a Rust `Future` that is `Send + 'static` and owns its inputs. Rust can't call back into Willow. See the [async example](../example/rust_async_pull) and [interop directions](../protocol/ai_toolchain/RUST_BRIDGE.md#remaining-interop-directions).
+- <a id="where-the-guarantees-stop"></a>**Assumptions:** `#[willow::assume(no_block)]` and `no_io` are the developer's claims about Rust code, including its conversions and destructors. Each needs a current review fingerprint. See [bounded calls](../protocol/ai_toolchain/RUST_BRIDGE.md#bounded-synchronous-calls-from-tasks) and [reviewed assumptions](../protocol/ai_toolchain/RUST_BRIDGE.md#reviewed-effect-assumptions).
