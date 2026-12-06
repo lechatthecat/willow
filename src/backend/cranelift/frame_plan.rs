@@ -201,10 +201,17 @@ impl Codegen {
         let endian = self.output.module.isa().endianness();
         for (i, id) in ids.iter().enumerate() {
             let plan = &self.output.frame_plans[id];
-            let words = [plan.bytes as u64, plan.bitmap.len() as u64]
+            use willow_abi::compiler_frame_descriptor as abi;
+            let mut header = [0; abi::HEADER_WORDS];
+            header[abi::OWN_BYTES_WORD] = plan.bytes as u64;
+            header[abi::BITMAP_WORDS_WORD] = plan.bitmap.len() as u64;
+            let mut trailer = [0; abi::TRAILER_WORDS];
+            trailer[abi::CAPACITY_WORD] = capacities[i] as u64;
+            trailer[abi::SCC_WORD] = components[i] as u64;
+            let words = header
                 .into_iter()
                 .chain(plan.bitmap.iter().copied())
-                .chain([capacities[i] as u64, components[i] as u64]);
+                .chain(trailer);
             let bytes: Vec<_> = words
                 .flat_map(|word| match endian {
                     cranelift_codegen::ir::Endianness::Little => word.to_le_bytes(),

@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
+use willow_abi::async_frame::HEADER_WORDS;
 
 use crate::stack_trace::{AsyncTaskTrace, async_trace_snapshot, restore_async_trace};
 use crate::task::{RUNTIME_POLL_PANICKED, RUNTIME_POLL_READY, RuntimeCancelFn, RuntimePollFn};
@@ -97,7 +98,7 @@ fn root_nested(frame: *mut c_void) {
         let flags = unsafe {
             &*frame
                 .cast::<std::sync::atomic::AtomicUsize>()
-                .add(3 + willow_abi::continuation_frame::FLAGS_SLOT)
+                .add(HEADER_WORDS as usize + willow_abi::continuation_frame::FLAGS_SLOT)
         };
         let old = flags.fetch_or(
             willow_abi::continuation_frame::NESTED_ROOT as usize,
@@ -118,7 +119,7 @@ fn root_nested(frame: *mut c_void) {
 unsafe fn entry_of(frame: *mut c_void) -> NestedFrame {
     use willow_abi::continuation_frame as abi;
     // SAFETY: The caller guarantees this initialized compiler frame layout.
-    let read = |slot| unsafe { *frame.cast::<usize>().add(3 + slot) };
+    let read = |slot| unsafe { *frame.cast::<usize>().add(HEADER_WORDS as usize + slot) };
     let poll = read(abi::POLL_SLOT);
     let cancel = read(abi::CANCEL_SLOT);
     NestedFrame {
@@ -162,7 +163,7 @@ unsafe fn child_entry(caller: *mut c_void) -> NestedFrame {
     let child = unsafe {
         *caller
             .cast::<usize>()
-            .add(3 + willow_abi::continuation_frame::CHILD_SLOT)
+            .add(HEADER_WORDS as usize + willow_abi::continuation_frame::CHILD_SLOT)
     };
     assert_ne!(child, 0, "Call without an initialized child frame");
     // SAFETY: The child is rooted by the explicit enter operation.
@@ -305,7 +306,8 @@ pub unsafe extern "C" fn willow_frame_enter(
         mark_nested(callee);
         *this
             .cast::<usize>()
-            .add(3 + willow_abi::continuation_frame::CHILD_SLOT) = callee as usize;
+            .add(HEADER_WORDS as usize + willow_abi::continuation_frame::CHILD_SLOT) =
+            callee as usize;
     }
     // SAFETY: the caller passes its own live frame.
     if unsafe { is_nested(this) } {

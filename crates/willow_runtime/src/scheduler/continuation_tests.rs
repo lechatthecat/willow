@@ -9,6 +9,7 @@ use crate::scheduler::{
 use crate::task::{RUNTIME_POLL_PENDING, RUNTIME_POLL_YIELD};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use willow_abi::{async_frame, compiler_frame_descriptor as descriptor_abi};
 
 /// Frame slots of the test function `rec(depth, leaf)`.
 const STATE: usize = willow_abi::continuation_frame::PARAMETER_SLOT;
@@ -17,9 +18,17 @@ const DEPTH: usize = STATE + 2;
 const CHILD: usize = STATE + 3;
 const LEAF: usize = STATE + 4;
 const SLOTS: i64 = (STATE + 5) as i64;
-const FRAME_BYTES: u64 = (SLOTS as u64 + 3) * 8;
+const FRAME_BYTES: u64 = (SLOTS as u64 + async_frame::HEADER_WORDS as u64) * 8;
 // One recursive SCC: every activation owns an independently allocated frame.
-static LAYOUT: [u64; 5] = [FRAME_BYTES, 1, 1 << (CHILD + 3), FRAME_BYTES, 1];
+static LAYOUT: [u64; descriptor_abi::HEADER_WORDS + 1 + descriptor_abi::TRAILER_WORDS] = {
+    let mut words = [0; descriptor_abi::HEADER_WORDS + 1 + descriptor_abi::TRAILER_WORDS];
+    words[descriptor_abi::OWN_BYTES_WORD] = FRAME_BYTES;
+    words[descriptor_abi::BITMAP_WORDS_WORD] = 1;
+    words[descriptor_abi::HEADER_WORDS] = 1 << (CHILD + async_frame::HEADER_WORDS as usize);
+    words[descriptor_abi::HEADER_WORDS + 1 + descriptor_abi::CAPACITY_WORD] = FRAME_BYTES;
+    words[descriptor_abi::HEADER_WORDS + 1 + descriptor_abi::SCC_WORD] = 1;
+    words
+};
 
 /// Leaf behaviour: finish at once, yield once, or park until cancelled.
 const LEAF_READY: i64 = 0;

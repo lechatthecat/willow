@@ -1815,8 +1815,8 @@ impl VarStorage {
 /// The header layout is shared with the runtime through [`willow_abi::async_frame`].
 /// Every async/task frame begins with these fixed data slots after its header:
 /// slot 0 holds the task's RESULT value, slot 1 holds its scheduler TASK ID.
-const FRAME_SLOT_RESULT: usize = 0;
-const FRAME_SLOT_TASK_ID: usize = 1;
+const FRAME_SLOT_RESULT: usize = willow_abi::continuation_frame::RESULT_SLOT;
+const FRAME_SLOT_TASK_ID: usize = willow_abi::continuation_frame::TASK_ID_SLOT;
 
 /// Frame-header status bits and terminal codes come from [`willow_abi::frame_status`]
 /// and [`willow_abi::FrameTerminalStatus`], shared with the runtime.

@@ -1135,6 +1135,8 @@ pub mod continuation_frame {
     pub const NATIVE_POLL: i64 = 2;
     /// A same-task heap activation owns a runtime root until its result is consumed.
     pub const NESTED_ROOT: i64 = 4;
+    pub const RESULT_SLOT: usize = 0;
+    pub const TASK_ID_SLOT: usize = 1;
     pub const POLL_SLOT: usize = 3;
     pub const CANCEL_SLOT: usize = 4;
     pub const FLAGS_SLOT: usize = 5;
@@ -1145,4 +1147,16 @@ pub mod continuation_frame {
     /// This activation's immutable [own_bytes, bitmap_words, bits...] descriptor.
     pub const LAYOUT_SLOT: usize = 9;
     pub const PARAMETER_SLOT: usize = 10;
+}
+
+/// Immutable compiler-frame descriptor, separate from the async-frame header.
+/// Words are `[own_bytes, bitmap_words, bits..., capacity_bytes, scc_id]`.
+pub mod compiler_frame_descriptor {
+    pub const OWN_BYTES_WORD: usize = 0;
+    pub const BITMAP_WORDS_WORD: usize = 1;
+    pub const HEADER_WORDS: usize = 2;
+    /// Offsets relative to the end of the bitmap.
+    pub const CAPACITY_WORD: usize = 0;
+    pub const SCC_WORD: usize = 1;
+    pub const TRAILER_WORDS: usize = 2;
 }

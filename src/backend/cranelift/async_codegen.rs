@@ -634,7 +634,9 @@ impl UnitCodegenContext<'_> {
         if !self.is_inline_pair(&self.canonical_enum_type(&f.return_type)) {
             slots.push(AsyncFrameSlot::scalar_padding());
         }
-        for _ in 3..willow_abi::continuation_frame::PARAMETER_SLOT {
+        for _ in willow_abi::continuation_frame::POLL_SLOT
+            ..willow_abi::continuation_frame::PARAMETER_SLOT
+        {
             slots.push(AsyncFrameSlot::scalar_padding());
         }
         let first_param_slot = slots.len();
@@ -821,7 +823,9 @@ impl UnitCodegenContext<'_> {
         if !self.is_inline_pair(&self.canonical_enum_type(&f.return_type)) {
             slots.push(AsyncFrameSlot::scalar_padding());
         }
-        for _ in 3..willow_abi::continuation_frame::PARAMETER_SLOT {
+        for _ in willow_abi::continuation_frame::POLL_SLOT
+            ..willow_abi::continuation_frame::PARAMETER_SLOT
+        {
             slots.push(AsyncFrameSlot::scalar_padding());
         }
         let first_parameter_slot = slots.len();

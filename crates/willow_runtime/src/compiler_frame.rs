@@ -8,11 +8,13 @@
 use std::sync::{Mutex, TryLockError};
 
 use crate::gc::{NativeGcRegistration, NativeGcType, TraceSliceProgress};
-use willow_abi::{continuation_frame as abi, runtime_type_ids::COMPILER_FRAME_TYPE_ID};
+use willow_abi::{
+    async_frame, compiler_frame_descriptor as descriptor_abi, continuation_frame as abi,
+    runtime_type_ids::COMPILER_FRAME_TYPE_ID,
+};
 
 const WORD_BYTES: usize = 8;
-const HEADER_WORDS: usize = 3;
-const PREFIX_WORDS: usize = HEADER_WORDS + abi::PARAMETER_SLOT;
+const PREFIX_WORDS: usize = async_frame::HEADER_WORDS as usize + abi::PARAMETER_SLOT;
 
 // Embedded reservations up to 512 bytes keep their bitmap in the
 // sidecar instead of making a second allocation for a single word.
@@ -95,7 +97,12 @@ impl Layout<'_> {
         assert!(!descriptor.is_null());
         assert_eq!(descriptor.addr() % std::mem::align_of::<u64>(), 0);
         // SAFETY: The descriptor contract supplies the two header words.
-        let (own_bytes, bitmap_words) = unsafe { (*descriptor, *descriptor.add(1)) };
+        let (own_bytes, bitmap_words) = unsafe {
+            (
+                *descriptor.add(descriptor_abi::OWN_BYTES_WORD),
+                *descriptor.add(descriptor_abi::BITMAP_WORDS_WORD),
+            )
+        };
         let own_bytes = usize::try_from(own_bytes).expect("compiler frame extent fits usize");
         assert!(own_bytes >= PREFIX_WORDS * WORD_BYTES && own_bytes % WORD_BYTES == 0);
         assert!(own_bytes <= isize::MAX as usize);
@@ -104,17 +111,36 @@ impl Layout<'_> {
         // SAFETY: The caller supplies the declared immutable bitmap and two trailing words.
         let (bits, capacity_bytes, scc) = unsafe {
             (
-                std::slice::from_raw_parts(descriptor.add(2), own_words.div_ceil(64)),
-                *descriptor.add(2 + own_words.div_ceil(64)),
-                *descriptor.add(3 + own_words.div_ceil(64)),
+                std::slice::from_raw_parts(
+                    descriptor.add(descriptor_abi::HEADER_WORDS),
+                    own_words.div_ceil(64),
+                ),
+                *descriptor.add(
+                    descriptor_abi::HEADER_WORDS
+                        + own_words.div_ceil(64)
+                        + descriptor_abi::CAPACITY_WORD,
+                ),
+                *descriptor.add(
+                    descriptor_abi::HEADER_WORDS
+                        + own_words.div_ceil(64)
+                        + descriptor_abi::SCC_WORD,
+                ),
             )
         };
         let capacity_bytes = usize::try_from(capacity_bytes).expect("compiler capacity fits usize");
         assert!(capacity_bytes >= own_bytes && capacity_bytes % WORD_BYTES == 0);
         assert!(capacity_bytes <= isize::MAX as usize && capacity_bytes <= i64::MAX as usize);
-        assert_eq!(bits[0] & 7, 0, "compiler frame header is scalar");
-        assert_eq!(bits[0] & (1 << (HEADER_WORDS + 1)), 0, "task id is scalar");
-        for word in HEADER_WORDS + abi::POLL_SLOT..PREFIX_WORDS {
+        assert_eq!(
+            bits[0] & ((1u64 << async_frame::HEADER_WORDS) - 1),
+            0,
+            "compiler frame header is scalar"
+        );
+        assert_eq!(
+            bits[0] & (1 << (async_frame::HEADER_WORDS as usize + abi::TASK_ID_SLOT)),
+            0,
+            "task id is scalar"
+        );
+        for word in async_frame::HEADER_WORDS as usize + abi::POLL_SLOT..PREFIX_WORDS {
             assert_eq!(
                 bits[word / 64] & (1 << (word % 64)),
                 0,
@@ -150,8 +176,12 @@ impl Layout<'_> {
 /// # Safety
 /// The live frame contains the fixed compiler continuation prefix.
 unsafe fn prefix_slot(frame: *mut u8, slot: usize) -> *mut usize {
-    // SAFETY: ABI data slots follow the three-word header and are word aligned.
-    unsafe { frame.add((HEADER_WORDS + slot) * WORD_BYTES).cast() }
+    // SAFETY: ABI data slots follow the shared async-frame header and are word aligned.
+    unsafe {
+        frame
+            .add((async_frame::HEADER_WORDS as usize + slot) * WORD_BYTES)
+            .cast()
+    }
 }
 
 /// Exact allocation base for a heap or embedded compiler frame.
@@ -180,10 +210,13 @@ unsafe fn fixed_bitmap<'a>(frame: *mut u8) -> (usize, &'a [u64]) {
     // SAFETY: The initialized prefix retains the validated static descriptor.
     unsafe {
         let descriptor = *prefix_slot(frame, abi::LAYOUT_SLOT) as *const u64;
-        let words = *descriptor as usize / WORD_BYTES;
+        let words = *descriptor.add(descriptor_abi::OWN_BYTES_WORD) as usize / WORD_BYTES;
         (
             words,
-            std::slice::from_raw_parts(descriptor.add(2), words.div_ceil(64)),
+            std::slice::from_raw_parts(
+                descriptor.add(descriptor_abi::HEADER_WORDS),
+                words.div_ceil(64),
+            ),
         )
     }
 }
@@ -196,11 +229,13 @@ pub(crate) unsafe fn result_is_reference(allocation: *mut u8) -> bool {
     // SAFETY: Forwarded live-owner contract.
     let Some(state) = (unsafe { trace_state(allocation) }) else {
         // SAFETY: Fixed owners never reinterpret their reference slots.
-        return unsafe { fixed_bitmap(allocation) }.1[0] & (1 << HEADER_WORDS) != 0;
+        return unsafe { fixed_bitmap(allocation) }.1[0]
+            & (1 << (async_frame::HEADER_WORDS as usize + abi::RESULT_SLOT))
+            != 0;
     };
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
     let active = willow_abi::sync::recover_lock(state.active.lock());
-    active.as_slice()[0] & (1 << HEADER_WORDS) != 0
+    active.as_slice()[0] & (1 << (async_frame::HEADER_WORDS as usize + abi::RESULT_SLOT)) != 0
 }
 
 /// # Safety
@@ -393,7 +428,7 @@ unsafe fn allocate_with_layout(
         (
             willow_abi::GC_BITMAP_FRAME_TYPE_ID,
             // SAFETY: Layout::read validated this immutable process-lifetime suffix.
-            unsafe { layout.add(1) as u64 },
+            unsafe { layout.add(descriptor_abi::BITMAP_WORDS_WORD) as u64 },
         )
     };
     // SAFETY: Both descriptors exactly describe the initialized payload below.
@@ -598,16 +633,20 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    const RESULT_WORD: usize = async_frame::HEADER_WORDS as usize + abi::RESULT_SLOT;
+
     fn descriptor(own: usize, capacity: usize, scc: u64, references: &[usize]) -> &'static [u64] {
         let count = own.div_ceil(64);
-        let mut words = vec![0; count + 4];
-        words[0] = (own * WORD_BYTES) as u64;
-        words[1] = count as u64;
+        let mut words =
+            vec![0; descriptor_abi::HEADER_WORDS + count + descriptor_abi::TRAILER_WORDS];
+        words[descriptor_abi::OWN_BYTES_WORD] = (own * WORD_BYTES) as u64;
+        words[descriptor_abi::BITMAP_WORDS_WORD] = count as u64;
         for &word in references {
-            words[2 + word / 64] |= 1 << (word % 64);
+            words[descriptor_abi::HEADER_WORDS + word / 64] |= 1 << (word % 64);
         }
-        words[2 + count] = (capacity * WORD_BYTES) as u64;
-        words[3 + count] = scc;
+        words[descriptor_abi::HEADER_WORDS + count + descriptor_abi::CAPACITY_WORD] =
+            (capacity * WORD_BYTES) as u64;
+        words[descriptor_abi::HEADER_WORDS + count + descriptor_abi::SCC_WORD] = scc;
         Box::leak(words.into_boxed_slice())
     }
 
@@ -627,6 +666,28 @@ mod tests {
             .into_iter()
             .map(|slot| (slot as usize - frame as usize) / WORD_BYTES)
             .collect()
+    }
+
+    #[test]
+    fn compiler_frame_descriptor_preserves_wire_layout_and_bitmap_boundaries() {
+        // Literal words pin the existing wire format independently of the shared constants.
+        assert_eq!(
+            descriptor(16, 32, 17, &[RESULT_WORD, PREFIX_WORDS]),
+            &[128, 1, 8200, 256, 17]
+        );
+        for own in [16, 63, 64, 65, 127, 128, 129, 4096] {
+            let encoded = descriptor(own, own + 16, 17, &[RESULT_WORD, own - 1]);
+            assert_eq!(encoded.len(), own.div_ceil(64) + 4);
+            // SAFETY: The fixture owns a complete, immutable, valid descriptor.
+            let layout = unsafe { Layout::read(encoded.as_ptr()) };
+            assert_eq!(layout.own_words, own);
+            assert_eq!(layout.capacity_bytes, (own + 16) * WORD_BYTES);
+            assert_eq!(layout.scc, 17);
+            assert_eq!(
+                layout.reference_words().collect::<Vec<_>>(),
+                [RESULT_WORD, own - 1]
+            );
+        }
     }
 
     #[test]
@@ -678,9 +739,14 @@ mod tests {
         let _runtime = isolated_runtime();
         for capacity in [32, 64, 128, 1024] {
             LAYOUT_READS.set(0);
-            let outer = allocate(descriptor(16, capacity, 1, &[3]));
+            let outer = allocate(descriptor(16, capacity, 1, &[RESULT_WORD]));
             assert_eq!(LAYOUT_READS.get(), 1);
-            let child_layout = descriptor(capacity - 16, capacity - 16, 2, &[3, 13]);
+            let child_layout = descriptor(
+                capacity - 16,
+                capacity - 16,
+                2,
+                &[RESULT_WORD, PREFIX_WORDS],
+            );
             for repetitions in [1, 8, 32, 128] {
                 LAYOUT_READS.set(0);
                 for _ in 0..repetitions {
@@ -708,7 +774,7 @@ mod tests {
     fn fresh_compiler_frame_bitmaps_trace_only_initialized_own_storage() {
         let _runtime = isolated_runtime();
         for own in [16, 63, 64, 65, 128, 513] {
-            let references = [3, own - 1];
+            let references = [RESULT_WORD, own - 1];
             let outer = allocate(descriptor(own, own + 16, 1, &references));
             assert_eq!(slots(outer.load()), references);
             for &word in &references {
@@ -733,7 +799,7 @@ mod tests {
                 willow_compiler_frame_enter(
                     outer.load(),
                     (own * WORD_BYTES) as i64,
-                    descriptor(16, 16, 2, &[3]).as_ptr(),
+                    descriptor(16, 16, 2, &[RESULT_WORD]).as_ptr(),
                 )
             };
             assert_eq!(slots(outer.load()), [3, own - 1, own + 3]);
@@ -746,8 +812,8 @@ mod tests {
     #[test]
     fn embedded_reference_storage_reuses_as_scalar_without_false_edges() {
         let _runtime = isolated_runtime();
-        let outer = allocate(descriptor(16, 32, 1, &[3]));
-        let references = descriptor(16, 16, 2, &[3, 13]);
+        let outer = allocate(descriptor(16, 32, 1, &[RESULT_WORD]));
+        let references = descriptor(16, 16, 2, &[RESULT_WORD, PREFIX_WORDS]);
         let scalar = descriptor(16, 16, 3, &[]);
         // SAFETY: The newly allocated parent has an inactive 16-word child reservation.
         let child = unsafe { willow_compiler_frame_prepare(outer.load(), references.as_ptr()) };
@@ -756,7 +822,7 @@ mod tests {
         assert_eq!(child as usize - outer.load() as usize, 16 * WORD_BYTES);
         // SAFETY: Scalar leaf has no references and is immediately rooted.
         let leaf = GcRootHandle::new(unsafe { crate::gc::willow_alloc_object(0, 8) });
-        for word in [3, 13] {
+        for word in [RESULT_WORD, PREFIX_WORDS] {
             // SAFETY: Descriptor marks these child slots as references; barrier uses
             // the exact owner while the store addresses the embedded slot.
             unsafe {
@@ -776,7 +842,7 @@ mod tests {
         assert!(unsafe { result_is_reference(outer.load()) });
         // SAFETY: Child is complete, no result is consumed and no borrow remains.
         unsafe { willow_compiler_frame_retire(child) };
-        for word in [3, 13] {
+        for word in [RESULT_WORD, PREFIX_WORDS] {
             assert!(
                 // SAFETY: Retired storage remains allocated by the outer owner.
                 unsafe { crate::gc::load_gc_reference(child.add(word * WORD_BYTES).cast()) }
@@ -788,13 +854,18 @@ mod tests {
         let reused = unsafe { willow_compiler_frame_prepare(outer.load(), scalar.as_ptr()) };
         assert_eq!(reused, child);
         assert_eq!(crate::gc::willow_gc_allocated_bytes(), before);
-        // SAFETY: Word 13 is now exclusively scalar storage, absent from the active bitmap.
-        unsafe { reused.add(13 * WORD_BYTES).cast::<u64>().write(u64::MAX) };
+        // SAFETY: The first parameter is now scalar storage, absent from the active bitmap.
+        unsafe {
+            reused
+                .add(PREFIX_WORDS * WORD_BYTES)
+                .cast::<u64>()
+                .write(u64::MAX)
+        };
         assert_eq!(slots(outer.load()), [3]);
         willow_gc_collect();
         assert_eq!(
             // SAFETY: Collection retains the exact owner and the untraced scalar remains intact.
-            unsafe { reused.add(13 * WORD_BYTES).cast::<u64>().read() },
+            unsafe { reused.add(PREFIX_WORDS * WORD_BYTES).cast::<u64>().read() },
             u64::MAX
         );
     }
@@ -803,8 +874,8 @@ mod tests {
     fn embedded_descendants_share_one_old_allocation_base() {
         let _runtime = isolated_runtime();
         let outer = allocate(descriptor(16, 48, 10, &[]));
-        let mid_layout = descriptor(16, 32, 11, &[13]);
-        let leaf_layout = descriptor(16, 16, 12, &[13]);
+        let mid_layout = descriptor(16, 32, 11, &[PREFIX_WORDS]);
+        let leaf_layout = descriptor(16, 16, 12, &[PREFIX_WORDS]);
         // SAFETY: Each call uses its parent's disjoint reserved suffix.
         let middle = unsafe { willow_compiler_frame_prepare(outer.load(), mid_layout.as_ptr()) };
         // SAFETY: The middle descriptor reserves the final 16 words.
@@ -832,7 +903,7 @@ mod tests {
     fn embedded_bitmap_bits_cross_owner_words_at_unaligned_child_offsets() {
         let _runtime = isolated_runtime();
         let outer = allocate(descriptor(61, 128, 1, &[]));
-        let layout = descriptor(67, 67, 2, &[3, 13, 66]);
+        let layout = descriptor(67, 67, 2, &[RESULT_WORD, PREFIX_WORDS, 66]);
         // SAFETY: The child fills the parent's inactive 67-word suffix.
         let child = unsafe { willow_compiler_frame_prepare(outer.load(), layout.as_ptr()) };
         assert_eq!(slots(outer.load()), [64, 74, 127]);
@@ -882,7 +953,7 @@ mod tests {
     #[test]
     fn compiler_frame_trace_slices_bound_physical_work_and_cover_wide_bitmaps() {
         let _runtime = isolated_runtime();
-        let reference_words = [3, 64, 511, 512, 1024, 1499];
+        let reference_words = [RESULT_WORD, 64, 511, 512, 1024, 1499];
         let frame = allocate(descriptor(1500, 1500, 1, &reference_words));
         // SAFETY: This fixed-layout owner remains rooted throughout inspection.
         assert!(unsafe { trace_state(frame.load()) }.is_none());
@@ -916,7 +987,7 @@ mod tests {
     fn fixed_compiler_frames_keep_reference_roots_without_a_bitmap_allocation() {
         let _runtime = isolated_runtime();
         for words in [16, 64, 1024] {
-            let frame = allocate(descriptor(words, words, 1, &[3, words - 1]));
+            let frame = allocate(descriptor(words, words, 1, &[RESULT_WORD, words - 1]));
             // SAFETY: The retained exact payload has a live GC header.
             let object = unsafe { crate::gc::GcHeader::live_descriptor(frame.load()) };
             assert_eq!(
@@ -934,7 +1005,7 @@ mod tests {
             unsafe {
                 assert!(trace_state(frame.load()).is_none());
                 leaf.load().cast::<u64>().write(42);
-                for index in [3, words - 1] {
+                for index in [RESULT_WORD, words - 1] {
                     crate::gc::willow_gc_write_barrier(
                         frame.load(),
                         std::ptr::null_mut(),
@@ -951,11 +1022,11 @@ mod tests {
             willow_gc_collect();
             // SAFETY: The frame retains its result until the reader roots it.
             let result = GcRootHandle::new(unsafe {
-                crate::gc::load_gc_reference(frame.load().add(3 * WORD_BYTES).cast())
+                crate::gc::load_gc_reference(frame.load().add(RESULT_WORD * WORD_BYTES).cast())
             });
             // SAFETY: The result is consumed/rooted and no borrow remains.
             unsafe { willow_compiler_frame_retire(frame.load()) };
-            for index in [3, words - 1] {
+            for index in [RESULT_WORD, words - 1] {
                 assert!(
                     // SAFETY: Fixed reference slots remain valid, cleared words.
                     unsafe {
@@ -974,7 +1045,7 @@ mod tests {
     #[test]
     fn compiler_frame_trace_contention_returns_retry_without_partial_children() {
         let _runtime = isolated_runtime();
-        let frame = allocate(descriptor(16, 32, 1, &[3, 13]));
+        let frame = allocate(descriptor(16, 32, 1, &[RESULT_WORD, PREFIX_WORDS]));
         // SAFETY: Root retains this owner's sidecar throughout the test.
         let state = unsafe { trace_state(frame.load()) }.expect("reserved tail owns a bitmap");
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
@@ -998,7 +1069,7 @@ mod tests {
     #[test]
     fn poisoned_compiler_frame_bitmap_preserves_both_trace_paths() {
         let _runtime = isolated_runtime();
-        let frame = allocate(descriptor(16, 32, 1, &[3, 13]));
+        let frame = allocate(descriptor(16, 32, 1, &[RESULT_WORD, PREFIX_WORDS]));
         // SAFETY: The root retains this initialized frame and its sidecar.
         let state = unsafe { trace_state(frame.load()) }.unwrap();
         assert!(
@@ -1044,7 +1115,7 @@ mod tests {
     #[test]
     fn compiler_frame_nested_heap_root_survives_completion_until_result_retirement() {
         let _runtime = isolated_runtime();
-        let frame = allocate(descriptor(16, 32, 1, &[3]));
+        let frame = allocate(descriptor(16, 32, 1, &[RESULT_WORD]));
         let payload = frame.load();
         let probe = Arc::new(AtomicUsize::new(0));
         // SAFETY: The pointer-free result is rooted before any later allocation.
@@ -1060,7 +1131,7 @@ mod tests {
                 crate::gc::GcStoreDestination::AsyncFrameSlot as i64,
             );
             crate::gc::store_gc_reference(
-                payload.add(HEADER_WORDS * WORD_BYTES).cast(),
+                payload.add(RESULT_WORD * WORD_BYTES).cast(),
                 result.load(),
             );
             let state = *prefix_slot(payload, abi::TRACE_SLOT) as *mut TraceState;
@@ -1084,7 +1155,7 @@ mod tests {
         let result_reader = GcRootHandle::new(payload);
         // SAFETY: The completed frame retains its initialized result until retirement.
         let returned_result = GcRootHandle::new(unsafe {
-            crate::gc::load_gc_reference(payload.add(HEADER_WORDS * WORD_BYTES).cast())
+            crate::gc::load_gc_reference(payload.add(RESULT_WORD * WORD_BYTES).cast())
         });
         // SAFETY: The runtime root retains the completed frame. Its result has
         // been consumed; repeat retirement before collection checks single release.
@@ -1111,15 +1182,27 @@ mod tests {
     fn compiler_frame_layout_rejects_invalid_extent_and_scalar_prefix_bits() {
         let valid = descriptor(16, 32, 1, &[]);
         for (word, value) in [
-            (0, 7),
-            (0, u64::MAX),
-            (1, 2),
-            (2, 1),
-            (2, 1 << 4),
-            (2, 1 << 10),
-            (2, 1 << 16),
-            (3, 120),
-            (3, u64::MAX),
+            (descriptor_abi::OWN_BYTES_WORD, 7),
+            (descriptor_abi::OWN_BYTES_WORD, u64::MAX),
+            (descriptor_abi::BITMAP_WORDS_WORD, 2),
+            (descriptor_abi::HEADER_WORDS, 1),
+            (
+                descriptor_abi::HEADER_WORDS,
+                1 << (async_frame::HEADER_WORDS as usize + abi::TASK_ID_SLOT),
+            ),
+            (
+                descriptor_abi::HEADER_WORDS,
+                1 << (async_frame::HEADER_WORDS as usize + abi::OWNER_SLOT),
+            ),
+            (descriptor_abi::HEADER_WORDS, 1 << 16),
+            (
+                descriptor_abi::HEADER_WORDS + 1 + descriptor_abi::CAPACITY_WORD,
+                120,
+            ),
+            (
+                descriptor_abi::HEADER_WORDS + 1 + descriptor_abi::CAPACITY_WORD,
+                u64::MAX,
+            ),
         ] {
             let mut invalid = valid.to_vec();
             invalid[word] = value;
