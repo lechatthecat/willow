@@ -1,0 +1,18 @@
+// Inspect inherited selectors with, for example:
+// willow symbol inherited_selectors::DeepSquare::flat --source example/inherited_selectors.wi
+// The first suggestion names the source declaration to use with every query command.
+interface Shape { fn flat(self) -> bool { return true; } }
+open class Square implements Shape {}
+class DeepSquare extends Square {}
+class OwnSquare implements Shape { pub fn flat(self) -> bool { return false; } }
+open class Base { pub open fn value(self) -> i64 { return 1; } }
+open class Child extends Base {}
+class DeepChild extends Child {}
+open class Override extends Base { pub override fn value(self) -> i64 { return 2; } }
+class DeepOverride extends Override {}
+fn main() {
+    println(new DeepSquare().flat());
+    println(new OwnSquare().flat());
+    println(new DeepChild().value());
+    println(new DeepOverride().value());
+}

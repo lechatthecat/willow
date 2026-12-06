@@ -34,6 +34,7 @@ pub(super) struct Relations {
 }
 #[derive(Clone)]
 struct Class {
+    name: String,
     span: Span,
     base: Option<Span>,
     methods: Vec<(String, Span, bool)>,
@@ -100,6 +101,7 @@ pub(super) fn relations_of<'a>(
                     }
                 }
                 result.classes.push(Class {
+                    name: crate::semantic::ids::source_name(&c.name),
                     span: c.span,
                     base,
                     members: c
@@ -121,6 +123,7 @@ pub(super) fn relations_of<'a>(
                     continue;
                 };
                 result.classes.push(Class {
+                    name: crate::semantic::ids::source_name(&i.name),
                     span: i.span,
                     base: None,
                     methods: vec![],
@@ -150,6 +153,7 @@ pub(super) fn relations_of<'a>(
                 }
             }
             Item::Enum(e) => result.classes.push(Class {
+                name: e.name.clone(),
                 span: e.span,
                 base: None,
                 methods: vec![],
@@ -285,6 +289,7 @@ pub(super) fn scopes(
     paths: &HashMap<UnitId, String>,
     names: &HashMap<UnitId, symbols::Names>,
     symbols: &[symbols::Symbol],
+    owners: &mut HashMap<String, Vec<usize>>,
 ) -> HashMap<String, Vec<(usize, usize)>> {
     let classes: Vec<_> = captures
         .values()
@@ -312,12 +317,19 @@ pub(super) fn scopes(
             pending.push((i, false));
         }
     }
+    owners.clear();
     let mut clock = 0;
     let mut starts = vec![0; classes.len()];
     let mut result: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     let mut locations = HashMap::new();
     while let Some((i, exit)) = pending.pop() {
         if !exit {
+            if let Some(id) =
+                symbols::select(classes[i].span, &classes[i].name, false, names, paths)
+                    .and_then(|l| by_location.get(&(l.path.as_str(), l.start, l.end)).copied())
+            {
+                owners.entry(id.to_owned()).or_default().push(clock);
+            }
             starts[i] = clock;
             clock += 1;
             pending.push((i, true));
@@ -879,6 +891,7 @@ mod tests {
                 let span = |i| Span::new(i * 10, i * 10 + 1, 1, 1);
                 let classes: Vec<_> = (0..n)
                     .map(|i| Class {
+                        name: format!("C{i}"),
                         span: span(i),
                         members: vec![],
                         base: (i > 0).then(|| span(if shape == "chain" { i - 1 } else { 0 })),

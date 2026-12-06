@@ -8987,3 +8987,109 @@ fn effect_consistency_status_matches_unknown_reasons_in_all_formats() {
         }
     }
 }
+
+#[test]
+fn inherited_selectors_suggest_declarations_across_commands() {
+    let f = Fixture::new();
+    let source = include_str!("../example/inherited_selectors.wi");
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    for command in [
+        "symbol",
+        "type",
+        "refs",
+        "references",
+        "effects",
+        "impact",
+        "rename",
+    ] {
+        for (owner, method, declaration) in [
+            ("Square", "flat", "Shape"),
+            ("DeepSquare", "flat", "Shape"),
+            ("Child", "value", "Base"),
+            ("DeepChild", "value", "Base"),
+            ("DeepOverride", "value", "Override"),
+        ] {
+            let selector = format!("main::{owner}::{method}");
+            let mut args = vec![command, &selector];
+            if command == "rename" {
+                args.extend(["renamed", "--dry-run"]);
+            }
+            let value = f.json(&args, 1);
+            assert_eq!(value["result"]["status"], "unknown", "{value}");
+            assert_eq!(
+                value["result"]["suggestions"][0],
+                format!("main::{declaration}::{method}"),
+                "{command} {selector}: {value}"
+            );
+        }
+        for selector in ["main::OwnSquare::flat", "main::Override::value"] {
+            let mut args = vec![command, selector];
+            if command == "rename" {
+                args.extend(["renamed", "--dry-run", "--diff"]);
+            }
+            let value = f.json(&args, 0);
+            let field = if command == "impact" {
+                "symbol"
+            } else {
+                "selected"
+            };
+            assert_eq!(value["result"][field]["selector"], selector, "{value}");
+        }
+    }
+    assert_eq!(fs::read_to_string(f.0.join("src/main.wi")).unwrap(), source);
+}
+
+#[test]
+fn inherited_selectors_keep_imports_generics_filters_and_formats() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src/shapes.wi"), "pub interface Shape<T> { fn flat(self) -> bool { return true; } } pub class Square<T> implements Shape<T> {} pub class Unused<T> implements Shape<T> {} pub interface Plain { fn flat(self) -> bool { return true; } } pub interface More extends Plain {} pub class Other implements More {} pub open class Base { pub open fn value(self) -> i64 { return 1; } }").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import shapes; import shapes::Base as Parent; class Child extends Parent {} fn main() { println(new shapes::Square<i64>().flat()); println(new Child().value()); }").unwrap();
+    for (selector, expected) in [
+        ("shapes::Square::flat", "shapes::Shape::flat"),
+        ("Square::flat", "shapes::Shape::flat"),
+        ("shapes::Unused::flat", "shapes::Shape::flat"),
+        ("shapes::Other::flat", "shapes::Plain::flat"),
+        ("shapes.Square.flat", "shapes::Shape::flat"),
+        ("main::Child::value", "shapes::Base::value"),
+        ("Child::value", "shapes::Base::value"),
+    ] {
+        for command in ["symbol", "type", "refs", "effects", "impact", "rename"] {
+            for source in [false, true] {
+                let mut args = vec![command, selector];
+                if command == "rename" {
+                    args.extend(["renamed", "--dry-run"]);
+                }
+                if source {
+                    args.extend(["--source", "src/main.wi"]);
+                }
+                let value = f.json(&args, 1);
+                assert_eq!(
+                    value["result"]["suggestions"][0], expected,
+                    "{args:?}: {value}"
+                );
+            }
+        }
+    }
+    for format in ["human", "ndjson"] {
+        let output = f.run(&["symbol", "Child::value", "--format", format]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("shapes::Base::value")
+        );
+    }
+    let filtered = f.json(&["symbol", "Child::value", "--kind", "field"], 1);
+    assert_eq!(filtered["result"]["suggestions"], serde_json::json!([]));
+    let filtered = f.json(&["symbol", "Child::value", "--module", "main"], 1);
+    assert!(
+        !filtered["result"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("shapes::Base::value"))
+    );
+    // An unknown inherited name must also leave source untouched on apply.
+    let before = fs::read_to_string(f.0.join("src/main.wi")).unwrap();
+    f.json(&["rename", "Child::value", "renamed"], 1);
+    assert_eq!(fs::read_to_string(f.0.join("src/main.wi")).unwrap(), before);
+}

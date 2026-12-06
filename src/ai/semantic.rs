@@ -25,6 +25,9 @@ pub struct SemanticFacts {
     pub(crate) rename_links: Vec<(String, String)>,
     #[serde(skip)]
     pub(crate) rename_scopes: HashMap<String, Vec<(usize, usize)>>,
+    /// Live owner points in the same inheritance forest as rename scopes.
+    #[serde(skip)]
+    pub(crate) selector_owners: HashMap<String, Vec<usize>>,
     #[serde(default)]
     pub modules: Vec<ModuleEvidence>,
     pub symbols: Vec<symbols::Symbol>,

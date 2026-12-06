@@ -2617,7 +2617,13 @@ impl SymbolSources<'_> {
         let (symbol_definitions, symbol_references) =
             symbols::finish(captured, paths, names, functions);
         semantic.symbols = symbol_definitions;
-        semantic.rename_scopes = rename::scopes(captured, paths, names, &semantic.symbols);
+        semantic.rename_scopes = rename::scopes(
+            captured,
+            paths,
+            names,
+            &semantic.symbols,
+            &mut semantic.selector_owners,
+        );
         semantic.rename_links = rename::links(captured, paths, names, functions, &semantic.symbols);
         semantic.references = if patch {
             crate::compiler_db::references::ReferenceQueries::patch(symbol_references)

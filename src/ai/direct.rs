@@ -329,6 +329,29 @@ pub fn split_location(selector: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
+/// Sorted owner points let each declaration scope probe ambiguous owners in
+/// logarithmic time, instead of multiplying scopes by matching owner count.
+fn inherited_method_rank(
+    scopes: impl Iterator<Item = (usize, usize)>,
+    points: &[usize],
+) -> Option<usize> {
+    scopes
+        .filter_map(|(start, end)| {
+            #[cfg(test)]
+            tests::INHERITED_SCOPE_VISITS.set(tests::INHERITED_SCOPE_VISITS.get() + 1);
+            let index = points.partition_point(|&point| {
+                #[cfg(test)]
+                tests::INHERITED_POINT_PROBES.set(tests::INHERITED_POINT_PROBES.get() + 1);
+                point < start
+            });
+            points
+                .get(index)
+                .filter(|&&point| point < end)
+                .map(|_| end - start)
+        })
+        .min()
+}
+
 pub struct DirectSession {
     pub session: QuerySession,
     pub parallel: Option<super::parallel::Inputs>,
@@ -878,6 +901,51 @@ impl DirectSession {
             .map(|s| (s.id.clone(), self.selector(s)))
             .collect()
     }
+    /// Reuse the checked inheritance forest, without expanding every class's
+    /// inherited members or following a parent chain for each method query.
+    fn inherited_method_suggestions(&self, selector: &str, filter: &SelectorFilter) -> Vec<String> {
+        let Some((owner, method)) = QualifiedName::new(selector).split_last() else {
+            return vec![];
+        };
+        let facts = &self.snapshot().semantic;
+        let mut points = Vec::new();
+        for symbol in &facts.symbols {
+            if !matches!(symbol.kind, SymbolKind::Class | SymbolKind::Interface) {
+                continue;
+            }
+            let name = self.selector(symbol);
+            if name == owner || QualifiedName::new(&name).strip_tail(owner).is_some() {
+                points.extend(facts.selector_owners.get(&symbol.id).into_iter().flatten());
+            }
+        }
+        points.sort_unstable();
+        points.dedup();
+        if points.is_empty() {
+            return vec![];
+        }
+        let mut ranked = Vec::new();
+        for symbol in &facts.symbols {
+            if symbol.kind != SymbolKind::Method || !self.matches_filter(symbol, filter) {
+                continue;
+            }
+            let name = self.selector(symbol);
+            if QualifiedName::new(&name).last_segment() != method {
+                continue;
+            }
+            let Some(scopes) = facts.rename_scopes.get(&symbol.id) else {
+                continue;
+            };
+            if let Some(width) = inherited_method_rank(scopes.iter().copied(), &points) {
+                // The narrowest containing interval is the nearest declaration,
+                // so an inherited override precedes its overridden base method.
+                ranked.push((width, name));
+                ranked.sort_unstable();
+                ranked.dedup();
+                ranked.truncate(5);
+            }
+        }
+        ranked.into_iter().map(|(_, name)| name).collect()
+    }
     pub fn resolve(&mut self, selector: &str, filter: &SelectorFilter) -> Result<Value> {
         Ok(serde_json::to_value(self.resolve_typed(selector, filter)?)?)
     }
@@ -1132,6 +1200,14 @@ impl DirectSession {
         for ((suggestion, anchor), count) in suggestions.iter_mut().zip(anchors).zip(counts) {
             if let Some((path, start)) = anchor.filter(|_| suggestion.contains('@') || count > 1) {
                 *suggestion = self.source_label(&path, start)?;
+            }
+        }
+        if candidates.is_empty() && located.is_none() {
+            let inherited = self.inherited_method_suggestions(&suggestion_selector, filter);
+            if !inherited.is_empty() {
+                suggestions.retain(|name| !inherited.contains(name));
+                suggestions.splice(0..0, inherited);
+                suggestions.truncate(5);
             }
         }
         self.display_local_candidates(&mut candidates)?;
@@ -1987,6 +2063,45 @@ impl DirectSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! {
+        pub(super) static INHERITED_SCOPE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static INHERITED_POINT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn inherited_selector_scopes_scale_without_owner_times_scope_walks() {
+        for n in [16usize, 64, 256, 1024] {
+            for shape in ["chain", "fanout", "fragmented"] {
+                let points: Vec<_> = (0..n).map(|i| i * 2).collect();
+                let scopes = (0..n).map(|i| match shape {
+                    "chain" => (i * 2, n * 2),
+                    "fanout" => (i * 2, i * 2 + 1),
+                    _ => (i * 2 + 1, i * 2 + 2),
+                });
+                INHERITED_SCOPE_VISITS.set(0);
+                INHERITED_POINT_PROBES.set(0);
+                let rank = inherited_method_rank(scopes, &points);
+                assert_eq!(
+                    rank,
+                    match shape {
+                        "chain" => Some(2),
+                        "fanout" => Some(1),
+                        _ => None,
+                    }
+                );
+                assert_eq!(INHERITED_SCOPE_VISITS.get(), n);
+                assert!(INHERITED_POINT_PROBES.get() <= n * (n.ilog2() as usize + 2));
+                println!(
+                    "shape={shape} owners={n} scopes={} point_probes={}",
+                    INHERITED_SCOPE_VISITS.get(),
+                    INHERITED_POINT_PROBES.get()
+                );
+            }
+        }
+        assert_eq!(inherited_method_rank([(1, 2)].into_iter(), &[]), None);
+        assert_eq!(inherited_method_rank([(0, 2)].into_iter(), &[2]), None);
+    }
+
     thread_local! { pub(super) static CONSTRUCTOR_MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
     #[test]
