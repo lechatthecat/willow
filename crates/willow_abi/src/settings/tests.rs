@@ -288,7 +288,7 @@ fn probes() -> Vec<Probe> {
         probe(
             "WILLOW_QUERY_CACHE",
             || observe(query_cache),
-            ["false", "false", "false", "false", "true"],
+            ["true", "true", "false", "true", "true"],
         ),
         probe(
             "WILLOW_VERIFICATION_TIMEOUT_MS",

@@ -74,6 +74,30 @@ impl DiagnosticEmitter for Diagnostics {
 const SOURCE: &str = "fn first() -> i64 { return 1; } fn second() -> i64 { return first(); } fn main() { let value = second(); }";
 
 #[test]
+fn persistent_cache_failed_write_preserves_complete_snapshot_and_bounds_scratch() {
+    use std::io::Write;
+    let fixture = Fixture::new();
+    let path = fixture.saved();
+    let original = std::fs::read(&path).unwrap();
+    let failed = replace_cache_with(&path, |file| {
+        file.write_all(b"partial")?;
+        // Inject disk-full at the shared writer boundary, independently of
+        // the test machine's free capacity.
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+    });
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!path.with_extension("partial").exists());
+    assert!(load(&path, &fixture.key()).is_ok());
+    std::fs::write(path.with_extension("partial"), b"abandoned").unwrap();
+    for _ in 0..4 {
+        assert!(replace_cache(&path, b"replacement").is_err());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 3);
+}
+
+#[test]
 fn persistent_cache_storage_and_restore_counts_follow_live_bodies() {
     let mut previous_counts: Option<(usize, usize, usize, usize)> = None;
     let mut small_counts = None;

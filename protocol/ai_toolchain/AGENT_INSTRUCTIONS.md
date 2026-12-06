@@ -32,6 +32,12 @@ After modifications run `willow check .`, and build when executable validation
 is needed. Advanced query/edit integrations use current-source queries and reject
 stale revisions.
 
+Generated instructions explain default persistent-cache admission and the
+`WILLOW_QUERY_CACHE=0` opt-out. Initial check/build population is calibrated;
+unprofitable or changed inputs use clean analysis without recurring population.
+Semantic queries only read snapshots. Explicit `WILLOW_QUERY_CACHE=1` preserves
+incremental diagnostics and may incur more work than a clean check.
+
 `willow agent sync` examines AGENTS.md and CLAUDE.md in the current directory.
 It prints instruction-version transitions and asks `[Y/n]` before updating;
 `--yes` accepts updates, while non-TTY use without it leaves files unchanged.

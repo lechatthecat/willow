@@ -4,6 +4,25 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Exact-revision admission must not decode per-body density records. Its work
+/// depends on source files, not on the number of declarations in an old branch.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SourceFingerprint {
+    pub path: PathBuf,
+    pub file: FileId,
+    source: [u8; 32],
+}
+
+impl SourceFingerprint {
+    pub(crate) fn matches_fingerprint(&self, fingerprint: [u8; 32]) -> bool {
+        self.source == fingerprint
+    }
+
+    pub(crate) fn unchanged(&self, source: &str) -> bool {
+        self.source == hash(source.as_bytes())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SourceAdmission {
     pub path: PathBuf,
@@ -86,6 +105,18 @@ impl SyntaxQueries {
 }
 
 impl SourceAdmission {
+    pub(crate) fn fingerprint(&self) -> SourceFingerprint {
+        SourceFingerprint {
+            path: self.path.clone(),
+            file: self.file,
+            source: self.source,
+        }
+    }
+
+    pub(crate) fn unchanged(&self, source: &str) -> bool {
+        self.source == hash(source.as_bytes())
+    }
+
     pub(crate) fn owners(&self) -> usize {
         self.owners.len()
     }
@@ -95,7 +126,7 @@ impl SourceAdmission {
     /// count and byte weight need a majority of unchanged candidates: a large
     /// replaced body must not hide behind many tiny stable declarations.
     pub(crate) fn density(&self, source: &str) -> Result<Option<ReuseDensity>> {
-        if self.source == hash(source.as_bytes()) {
+        if self.unchanged(source) {
             let bytes = self
                 .owners
                 .iter()

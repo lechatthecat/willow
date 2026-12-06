@@ -133,6 +133,7 @@ pub fn render_agent_instructions(agent: Agent, caps: AgentCapabilities) -> Strin
         }
         if caps.machine_build.is_some() {
             text.push_str("When executable validation is needed, run `willow build .`.\n");
+            text.push_str("The persistent query cache uses automatic performance admission by default. The first check/build may create and calibrate a snapshot; compatible later semantic queries can reuse it without writing files. Changed or unprofitable inputs take the clean path without repeated population. Set WILLOW_QUERY_CACHE=0 to disable it; explicit WILLOW_QUERY_CACHE=1 is a diagnostic incremental mode that can be slower.\n");
         }
         text.push_str("\n## Optional deeper analysis\n\nUse effects or impact when the question needs transitive behavior or cross-file risk analysis, especially with heavy dispatch or a large codebase. Source reading is often enough for small local changes; do not run every query as a checklist.\n");
         for (label, command) in [

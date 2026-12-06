@@ -107,9 +107,9 @@ struct BodyTracking {
 /// into the session's temporary artifact pack. Symbol identities use their
 /// existing name-based serializers.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct BodySnapshot {
+pub(crate) struct BodySnapshot<Record = TypedBody> {
     checks: Vec<((BodyId, CheckKind), CheckRecord)>,
-    records: Vec<TypedBody>,
+    records: Vec<Record>,
     typed: Vec<(BodyId, usize)>,
     dependencies: Vec<(BodyId, Vec<SymbolRead>)>,
     signatures: Vec<(SignatureKey, serde_json::Value)>,
@@ -212,7 +212,7 @@ impl BodyQueries {
         self.checks.borrow().len()
     }
 
-    pub(crate) fn disk_snapshot(&self) -> Result<BodySnapshot> {
+    pub(crate) fn disk_snapshot(&self) -> Result<BodySnapshot<Box<serde_json::value::RawValue>>> {
         let mut records = Vec::new();
         let mut typed = Vec::new();
         let mut copied = HashMap::new();
@@ -224,7 +224,13 @@ impl BodyQueries {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let slot = records.len();
-                    records.push(self.store.read(*record)?);
+                    // The pack already owns the serialized record.
+                    // Preserve it without constructing another typed tree just
+                    // to serialize it again; restoration still decodes TypedBody.
+                    records.push(
+                        self.store
+                            .read::<Box<serde_json::value::RawValue>>(*record)?,
+                    );
                     *entry.insert(slot)
                 }
             };

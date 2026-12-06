@@ -42,7 +42,24 @@ defaults, diagnostics or sampling lifetimes changed in this consolidation.
 | --- | --- |
 | `WILLOW_GC_CONCURRENT_MARK`, `WILLOW_GC_ASSIST`, `WILLOW_GC_PACER`, `WILLOW_PANIC_SNAPSHOT_REUSE` | Enabled unless the value is exactly `0`; unset, empty, `false`, whitespace and non-Unicode values enable it |
 | `WILLOW_PANIC_EFFECTS` | Enabled unless exactly `0` or ASCII case-insensitive `false`; no trimming; unset/non-Unicode enables it |
-| `WILLOW_QUERY_CACHE` | Enabled only by exactly `1`; all other values, including unset, disable it |
+| `WILLOW_QUERY_CACHE` | Automatic admission by default; exactly `0` disables all persistent-cache work. Exactly `1` retains explicit incremental reuse for diagnostics, bypassing automatic performance admission |
+
+The first successful check/build can populate and calibrate a persistent snapshot.
+This initial work has a cost; subsequent automatic invocations reuse it only when
+calibration found a substantial saving and every captured source/configuration
+still matches. Otherwise they use a clean check without rebuilding the snapshot.
+Entry changes are rejected from the small policy record; dependency/configuration
+checks read a compact source-fingerprint prefix capped at 16 KiB, without decoding
+per-body reuse data from the old revision. Returning to a saved revision can
+reuse it again. Cache format changes reject incompatible saved snapshots.
+Semantic queries never populate or update it. The current format uses one snapshot
+(at most 512 MiB), one small admission record, and at most one partial write for
+each. Changing entry points replaces the explicit-mode slot rather than creating
+unbounded entries. To request fresh automatic calibration, remove that cache
+directory. Explicit `1` can be slower than a clean check and is useful for inspecting
+reuse with `WILLOW_QUERY_CACHE_STATS=1`.
+Files left by older cache formats are not read or expanded by automatic admission;
+removing the cache directory also removes those legacy files.
 
 ## The two memory limits
 

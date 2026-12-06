@@ -180,10 +180,9 @@ fn first_check_after_shrink_or_replacement_does_not_restore_old_payloads() {
 }
 
 #[test]
-fn persistent_cache_requires_explicit_opt_in_and_preserves_diagnostics() {
+fn persistent_cache_opt_out_preserves_diagnostics_and_cache_files() {
     let fixture = Fixture::new(SOURCE);
-    // Even an existing warm cache and a configured cache directory/statistics
-    // must not opt users into persistence.
+    // Explicit opt-out bypasses even an existing snapshot and configured stats.
     fixture.warm();
     for source in [
         SOURCE.to_owned(),
@@ -196,31 +195,26 @@ fn persistent_cache_requires_explicit_opt_in_and_preserves_diagnostics() {
     ] {
         fixture.write(&source);
         let before = tree(&fixture.0);
-        let baseline = fixture.run(&["check", "main.wi", "--warnings"], true);
-        for setting in [None, Some(""), Some("0"), Some("true"), Some("2")] {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
-            command
-                .current_dir(&fixture.0)
-                .args(["check", "main.wi", "--warnings"])
-                .env_remove("WILLOW_QUERY_CACHE")
-                .env("WILLOW_QUERY_CACHE_DIR", fixture.0.join("cache"))
-                .env("WILLOW_QUERY_CACHE_STATS", "1");
-            if let Some(value) = setting {
-                command.env("WILLOW_QUERY_CACHE", value);
-            }
-            let output = command.output().unwrap();
-            assert_eq!(output.status.code(), baseline.status.code(), "{setting:?}");
-            assert_eq!(output.stdout, baseline.stdout, "{setting:?}");
-            assert_eq!(output.stderr, baseline.stderr, "{setting:?}");
-            assert_eq!(tree(&fixture.0), before, "{setting:?}");
-        }
+        let baseline = fixture.run(&["check", "main.wi"], true);
+        let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+            .current_dir(&fixture.0)
+            .args(["check", "main.wi"])
+            .env("WILLOW_QUERY_CACHE", "0")
+            .env("WILLOW_QUERY_CACHE_DIR", fixture.0.join("cache"))
+            .env("WILLOW_QUERY_CACHE_STATS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), baseline.status.code());
+        assert_eq!(output.stdout, baseline.stdout);
+        assert_eq!(output.stderr, baseline.stderr);
+        assert_eq!(tree(&fixture.0), before);
     }
     fs::remove_dir_all(fixture.0.join("cache")).unwrap();
     fixture.write(SOURCE);
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .current_dir(&fixture.0)
         .args(["check", "main.wi"])
-        .env_remove("WILLOW_QUERY_CACHE")
+        .env("WILLOW_QUERY_CACHE", "0")
         .env("WILLOW_QUERY_CACHE_DIR", fixture.0.join("cache"))
         .output()
         .unwrap();

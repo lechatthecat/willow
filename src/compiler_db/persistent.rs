@@ -26,9 +26,11 @@ use std::{
 };
 use willow_abi::environment::Setting;
 
-// Version 4 prefixes payloads with compact input-admission metadata.
-const FORMAT: u32 = 4;
+// Version 5 separates exact source fingerprints from per-body reuse density.
+const FORMAT: u32 = 5;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
+const ADMISSION_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+const AUTOMATIC_ADMISSION_BYTES: u64 = 16 * 1024;
 type ModuleIdentity = (UnitId, PathBuf, Option<SymbolModule>);
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,11 +45,19 @@ struct CacheKey {
 }
 impl CacheKey {
     fn new(inputs: &CompilerInputs, entry: &Path) -> Result<Self> {
-        let configuration =
-            super::captured::configuration(inputs, entry, Some(&inputs.project_root))?
-                .into_iter()
-                .map(|(_, value)| value.get::<Vec<u8>>().clone())
-                .collect();
+        Self::with_limit(inputs, entry, None)
+    }
+
+    fn with_limit(inputs: &CompilerInputs, entry: &Path, limit: Option<usize>) -> Result<Self> {
+        let configuration = super::captured::configuration_with_limit(
+            inputs,
+            entry,
+            Some(&inputs.project_root),
+            limit,
+        )?
+        .into_iter()
+        .map(|(_, value)| value.get::<Vec<u8>>().clone())
+        .collect();
         Ok(Self {
             format: FORMAT,
             compiler: format!(
@@ -67,25 +77,29 @@ impl CacheKey {
 #[derive(Serialize, Deserialize)]
 struct Admission {
     key: CacheKey,
-    sources: Vec<super::incremental::admission::SourceAdmission>,
+    sources: Vec<super::incremental::admission::SourceFingerprint>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot<
     Records = Vec<(String, crate::semantic::type_checker::precheck::Record)>,
     Facts = [crate::semantic::type_checker::precheck::ClassBodyFacts; 2],
+    ProgramRecord = Program,
+    Bodies = BodySnapshot,
 > {
     // Must remain first: admission reads this field before loading any payload.
     admission: Admission,
+    // Must follow admission for the explicit incremental-mode prefix reader.
+    density: Vec<super::incremental::admission::SourceAdmission>,
     prechecks: Records,
     class_body_facts: Facts,
     key: CacheKey,
     id_ends: [u64; 2],
     modules: Vec<ModuleIdentity>,
-    parsed: Vec<(FileId, String, Program)>,
-    expanded: Vec<(FileId, Program)>,
+    parsed: Vec<(FileId, String, ProgramRecord)>,
+    expanded: Vec<(FileId, ProgramRecord)>,
     index: Rc<BodyIndex>,
-    bodies: BodySnapshot,
+    bodies: Bodies,
     syntax: SyntaxSnapshot,
     effects: super::effects::EffectSnapshot,
     definitions: Vec<(
@@ -110,25 +124,63 @@ pub(crate) struct DiskRevision {
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", crate::hex::Hex(&Sha256::digest(bytes)))
 }
-fn cache_path(root: &Path, entry: &Path) -> PathBuf {
+
+fn create_cache_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// One fixed scratch slot bounds abandoned writes as well as live cache data.
+/// A crashed writer leaves a conservative unwritable cache, never a torn read.
+fn replace_cache(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    replace_cache_with(path, |file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+
+fn replace_cache_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let scratch = path.with_extension("partial");
+    let mut file = create_cache_file(&scratch)?;
+    let result = (|| -> Result<()> {
+        write(&mut file)?;
+        drop(file);
+        std::fs::rename(&scratch, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&scratch);
+    }
+    result
+}
+fn cache_path(root: &Path, _entry: &Path) -> PathBuf {
     Setting::QueryCacheDir
         .os()
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target").join("willow-query-cache"))
-        .join(format!(
-            "{}.cache",
-            digest(entry.as_os_str().as_encoded_bytes())
-        ))
+        .join("analysis.cache")
 }
 
 #[derive(Default, Serialize)]
 struct RestoreWork {
+    policy_metadata_checks: usize,
     admission_bytes: u64,
     validated_sources: usize,
     validated_owners: usize,
     current_source_bytes: usize,
     payload_bytes: u64,
     payload_loads: usize,
+    changed_sources: usize,
 }
 
 fn load_admitted(
@@ -137,7 +189,19 @@ fn load_admitted(
     source: &str,
     work: &mut RestoreWork,
 ) -> Result<(DiskRevision, SyntaxQueries)> {
+    load_admitted_revision(path, key, source, work, None, None)
+}
+
+fn load_admitted_revision(
+    path: &Path,
+    key: &CacheKey,
+    source: &str,
+    work: &mut RestoreWork,
+    entry_fingerprint: Option<[u8; 32]>,
+    expected_checksum: Option<&str>,
+) -> Result<(DiskRevision, SyntaxQueries)> {
     use std::io::{BufReader, Read, Seek, SeekFrom};
+    let unchanged_only = entry_fingerprint.is_some();
     // Bound speculative metadata reads independently of the semantic payload.
     // A rejected header is only a miss. Accepted files still undergo full
     // checksum, compiler-key and record validation in load().
@@ -155,55 +219,102 @@ fn load_admitted(
     let file = std::fs::File::open(path)?;
     let length = file.metadata()?.len();
     anyhow::ensure!(length <= MAX_BYTES, "invalid cache size");
-    let mut reader = BufReader::new(Counted {
-        reader: file.take(16 * 1024 * 1024),
-        bytes: 0,
-    });
+    let budget = if unchanged_only {
+        AUTOMATIC_ADMISSION_BYTES
+    } else {
+        16 * 1024 * 1024
+    };
+    let mut reader = BufReader::with_capacity(
+        512,
+        Counted {
+            reader: file.take(budget),
+            bytes: 0,
+        },
+    );
     let mut prefix = [0; 78];
-    reader.read_exact(&mut prefix)?;
+    let prefix_result = reader.read_exact(&mut prefix);
+    let prefix_bytes = reader.get_ref().bytes;
+    work.admission_bytes += prefix_bytes;
+    prefix_result?;
+    anyhow::ensure!(
+        expected_checksum.is_none_or(|expected| prefix[..64] == *expected.as_bytes()),
+        "uncalibrated cache snapshot"
+    );
     anyhow::ensure!(
         &prefix[64..] == b"\n{\"admission\":",
         "missing admission metadata"
     );
     let admission = Admission::deserialize(&mut serde_json::Deserializer::from_reader(&mut reader));
-    work.admission_bytes = reader.get_ref().bytes;
+    work.admission_bytes += reader.get_ref().bytes - prefix_bytes;
     let admission = admission?;
     anyhow::ensure!(admission.key == *key, "incompatible admission metadata");
-    let mut density = super::incremental::admission::ReuseDensity::default();
-    for input in admission.sources {
-        work.validated_sources += 1;
-        work.validated_owners += input.owners();
-        if input.path.starts_with("<std>") {
-            continue;
-        }
-        let current = if input.file == FileId::ENTRY {
-            std::borrow::Cow::Borrowed(source)
-        } else {
-            match super::captured::FileInput::read(input.path.clone()) {
-                Ok(file) => std::borrow::Cow::Owned(file.source),
-                // A deleted module keeps none of its owners; reuse density
-                // (and the dependency graph after restore) accounts for it.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::borrow::Cow::Borrowed("")
-                }
-                Err(error) => return Err(error.into()),
+    if unchanged_only {
+        for input in admission.sources {
+            work.validated_sources += 1;
+            if input.file == FileId::ENTRY {
+                anyhow::ensure!(
+                    input.matches_fingerprint(entry_fingerprint.expect("automatic admission")),
+                    "inconsistent entry fingerprint"
+                );
+                continue;
             }
-        };
-        work.current_source_bytes += current.len();
-        let matched = input
-            .density(&current)?
-            .context("changed cache declarations")?;
-        density.owners += matched.owners;
-        density.matched += matched.matched;
-        density.bytes += matched.bytes;
-        density.matched_bytes += matched.matched_bytes;
+            let current = super::captured::FileInput::read_limited(
+                input.path.clone(),
+                ADMISSION_SOURCE_BYTES.saturating_sub(work.current_source_bytes),
+            )?
+            .source;
+            work.current_source_bytes += current.len();
+            if !input.unchanged(&current) {
+                work.changed_sources += 1;
+                anyhow::bail!("uncalibrated source revision");
+            }
+        }
+    } else {
+        let before = reader.get_ref().bytes;
+        let sources = (|| -> Result<Vec<super::incremental::admission::SourceAdmission>> {
+            let mut separator = [0; b",\"density\":".len()];
+            reader.read_exact(&mut separator)?;
+            anyhow::ensure!(&separator == b",\"density\":", "missing reuse density");
+            Ok(Vec::deserialize(
+                &mut serde_json::Deserializer::from_reader(&mut reader),
+            )?)
+        })();
+        work.admission_bytes += reader.get_ref().bytes - before;
+        let mut density = super::incremental::admission::ReuseDensity::default();
+        for input in sources? {
+            work.validated_sources += 1;
+            work.validated_owners += input.owners();
+            if input.path.starts_with("<std>") {
+                continue;
+            }
+            let current = if input.file == FileId::ENTRY {
+                std::borrow::Cow::Borrowed(source)
+            } else {
+                match super::captured::FileInput::read(input.path.clone()) {
+                    Ok(file) => std::borrow::Cow::Owned(file.source),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        std::borrow::Cow::Borrowed("")
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            work.current_source_bytes += current.len();
+            if !input.unchanged(&current) {
+                work.changed_sources += 1;
+            }
+            let matched = input
+                .density(&current)?
+                .context("changed cache declarations")?;
+            density.owners += matched.owners;
+            density.matched += matched.matched;
+            density.bytes += matched.bytes;
+            density.matched_bytes += matched.matched_bytes;
+        }
+        anyhow::ensure!(
+            density.matched * 2 >= density.owners && density.matched_bytes * 2 >= density.bytes,
+            "insufficient reusable cache payload"
+        );
     }
-    // Aggregate real source modules, not bundled declarations: editing one
-    // small imported module must preserve reuse of the rest of the project.
-    anyhow::ensure!(
-        density.matched * 2 >= density.owners && density.matched_bytes * 2 >= density.bytes,
-        "insufficient reusable cache payload"
-    );
     work.payload_bytes = length.saturating_sub(65);
     work.payload_loads = 1;
     // Keep the opened inode across admission and restore. An atomic writer may
@@ -296,7 +407,15 @@ fn save(path: &Path, key: CacheKey, frontend: &Frontend, syntax: &SyntaxQueries)
     let mut parsed = artifacts
         .parsed
         .iter()
-        .map(|(&file, (hash, record))| Ok((file, hash.clone(), artifacts.store.read(*record)?)))
+        .map(|(&file, (hash, record))| {
+            Ok((
+                file,
+                hash.clone(),
+                artifacts
+                    .store
+                    .read::<Box<serde_json::value::RawValue>>(*record)?,
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
     parsed.sort_by_key(|(file, _, _)| file.0);
     let definitions =
@@ -304,11 +423,22 @@ fn save(path: &Path, key: CacheKey, frontend: &Frontend, syntax: &SyntaxQueries)
             .into_iter()
             .map(|(id, key)| (key, id))
             .collect();
+    let density = syntax.disk_admission()?;
+    let mut sources = density
+        .iter()
+        .filter(|input| !input.path.starts_with("<std>"))
+        .map(|input| input.fingerprint())
+        .collect::<Vec<_>>();
+    // Reject a changed entry before reading any dependencies from the old tree.
+    if let Some(entry) = sources.iter().position(|input| input.file == FileId::ENTRY) {
+        sources.swap(0, entry);
+    }
     let snapshot = Snapshot {
         admission: Admission {
             key: key.clone(),
-            sources: syntax.disk_admission()?,
+            sources,
         },
+        density,
         prechecks: frontend.db.prechecks.active_records(),
         class_body_facts: &frontend.db.prechecks.body_facts,
         key,
@@ -323,7 +453,14 @@ fn save(path: &Path, key: CacheKey, frontend: &Frontend, syntax: &SyntaxQueries)
         expanded: artifacts
             .expanded
             .iter()
-            .map(|(&file, &record)| Ok((file, artifacts.store.read(record)?)))
+            .map(|(&file, &record)| {
+                Ok((
+                    file,
+                    artifacts
+                        .store
+                        .read::<Box<serde_json::value::RawValue>>(record)?,
+                ))
+            })
             .collect::<Result<_>>()?,
         index: Rc::clone(&artifacts.bodies),
         bodies: frontend.db.typed_bodies.disk_snapshot()?,
@@ -331,15 +468,29 @@ fn save(path: &Path, key: CacheKey, frontend: &Frontend, syntax: &SyntaxQueries)
         effects: frontend.db.effects.disk_snapshot(),
         definitions,
     };
-    let mut bytes = vec![b' '; 65];
-    serde_json::to_writer(&mut bytes, &snapshot)?;
+    struct BoundedBytes(Vec<u8>);
+    impl std::io::Write for BoundedBytes {
+        fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+            if input.len() as u64 > MAX_BYTES.saturating_sub(self.0.len() as u64) {
+                return Err(std::io::Error::other("compiler cache size limit"));
+            }
+            self.0.extend_from_slice(input);
+            Ok(input.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedBytes(vec![b' '; 65]);
+    serde_json::to_writer(&mut writer, &snapshot)?;
+    let mut bytes = writer.0;
     drop(snapshot);
     anyhow::ensure!(bytes.len() as u64 <= MAX_BYTES, "compiler cache size limit");
     let checksum = digest(&bytes[65..]);
     bytes[..64].copy_from_slice(checksum.as_bytes());
     bytes[64] = b'\n';
     std::fs::create_dir_all(path.parent().context("cache parent")?)?;
-    crate::project::init::atomic_replace(path, &bytes)
+    replace_cache(path, &bytes)
 }
 
 pub(crate) fn run(
@@ -358,12 +509,15 @@ pub(crate) fn run(
     {
         return crate::run_frontend_revision(source, root, map, inputs, emitter, None, None);
     }
-    // Persistence is experimental: its restore/save cost can exceed a clean
-    // check. Neither a cache directory nor statistics implicitly enables it.
     if !willow_abi::settings::query_cache() {
         return crate::run_frontend_revision(source, root, map, inputs, emitter, None, None);
     }
-    run_enabled(source, root, map, inputs, emitter)
+    if Setting::QueryCache.os().as_deref() == Some(std::ffi::OsStr::new("1")) {
+        // Preserve explicit opt-in for cache diagnostics and incremental probes.
+        run_enabled(source, root, map, inputs, emitter)
+    } else {
+        automatic::run(source, root, map, inputs, emitter)
+    }
 }
 
 fn run_enabled(
@@ -414,11 +568,17 @@ fn run_enabled(
         serde_json::json!({"loaded": hit, "restore_work": restore_work, "cache_restore_us": restore_us, "frontend_us": frontend_us, "effects_scanned": frontend.db.effects.work().0, "effects_recomputed": frontend.db.effects.work().1, "precheck_replay_us": frontend.db.prechecks.replay_us.get(), "precheck_semantic_us": frontend.db.prechecks.semantic_us.get(), "declaration_validations": frontend.db.prechecks.validations.get(), "precheck_declarations": frontend.db.prechecks.declarations.get(), "precheck_bodies": frontend.db.prechecks.bodies.get(), "precheck_signatures": frontend.db.prechecks.signatures.get(), "precheck_instances": frontend.db.prechecks.instances.get(), "precheck_templates": frontend.db.prechecks.templates.get(), "signature_checks": frontend.db.typed_bodies.signature_checks.get(), "concurrency_checks": frontend.db.typed_bodies.concurrency_checks.get(), "async_borrow_checks": frontend.db.typed_bodies.async_borrow_checks.get(), "typechecks": frontend.db.typed_bodies.typechecks(), "reused_bodies": frontend.db.typed_bodies.reused(), "queries_recomputed": stats.recomputed, "queries_validated": stats.validated, "dependency_edges_visited": stats.dependency_edges_visited}).to_string()
     });
     // Cache failures never change successful compilation into a failure.
-    if !read_only && let Err(error) = save(&path, key, &frontend, &syntax.borrow()) {
+    if !read_only
+        && (!hit || restore_work.changed_sources != 0 || frontend.db.typed_bodies.typechecks() != 0)
+        && let Err(error) = save(&path, key, &frontend, &syntax.borrow())
+    {
         crate::query_stats::query_cache(|| format!("write skipped: {error}"));
     }
     Ok(frontend)
 }
+
+#[path = "persistent_automatic.rs"]
+mod automatic;
 
 #[cfg(test)]
 #[path = "persistent_tests.rs"]

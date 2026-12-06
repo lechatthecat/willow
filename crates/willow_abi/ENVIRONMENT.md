@@ -38,7 +38,7 @@ settings are specified in [TUNING.md](TUNING.md).
 | `WILLOW_GC_PACER` | GC pacing switch |
 | `WILLOW_PANIC_SNAPSHOT_REUSE` | Panic snapshot reuse |
 | `WILLOW_PANIC_EFFECTS` | Panic effect optimization |
-| `WILLOW_QUERY_CACHE` | Experimental persistent compiler cache |
+| `WILLOW_QUERY_CACHE` | Persistent compiler cache with automatic admission by default; `0` disables, `1` explicitly selects incremental reuse |
 | `WILLOW_VERIFICATION_TIMEOUT_MS` | Solver time budget |
 | `WILLOW_VERIFICATION_RLIMIT` | Solver resource budget |
 

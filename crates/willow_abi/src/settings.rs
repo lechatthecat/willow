@@ -170,7 +170,7 @@ pub fn panic_effects() -> bool {
 }
 
 pub fn query_cache() -> bool {
-    Setting::QueryCache.os().as_deref() == Some(OsStr::new("1"))
+    enabled_unless_zero(Setting::QueryCache.os().as_deref())
 }
 
 /// Invalid verification budgets must still reach the verifier's diagnostic.

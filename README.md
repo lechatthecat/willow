@@ -138,8 +138,12 @@ decided about safety:
   the current binary; `willow agent sync` writes them into `AGENTS.md` or
   `CLAUDE.md`. See [agent instructions](protocol/ai_toolchain/AGENT_INSTRUCTIONS.md).
 
-With the experimental persistent cache (`WILLOW_QUERY_CACHE=1`), later
-queries reuse checked results saved by earlier runs.
+The persistent query cache is enabled by default with performance admission.
+An initial check/build can create and calibrate a snapshot; later checks and
+semantic queries reuse it when profitable and compatible. Unprofitable or changed
+inputs use a clean check without rebuilding the cache on every invocation.
+Set `WILLOW_QUERY_CACHE=0` to disable it. See [cache tuning](crates/willow_abi/TUNING.md)
+for initial-generation costs and explicit incremental diagnostics.
 
 ### Find work that can run in parallel
 

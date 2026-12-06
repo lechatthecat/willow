@@ -3,7 +3,7 @@ use super::{
     inputs::CompilerInputs,
     tracked::{InputNode, QueryValue, ResultFingerprint},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 // This is a scoped candidate-filesystem transaction, shared by source reads,
@@ -76,6 +76,25 @@ pub(crate) struct FileInput {
     pub path: PathBuf,
     pub source: String,
 }
+#[cfg(test)]
+thread_local! {
+    static LIMITED_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn read_limited_bytes(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    #[cfg(test)]
+    LIMITED_READ_BYTES.set(bytes.len());
+    if bytes.len() > limit {
+        return Err(std::io::Error::other(
+            "input exceeds cache admission budget",
+        ));
+    }
+    Ok(bytes)
+}
 impl FileInput {
     pub(crate) fn capture(path: &Path) -> Result<Self> {
         super::tracked::assert_frozen_read();
@@ -85,7 +104,14 @@ impl FileInput {
     /// Resolution already selected a physical path. Capture once before lexing;
     /// the resolver spools this exact value for later semantic reads.
     pub(crate) fn read(path: PathBuf) -> std::io::Result<Self> {
+        Self::read_with_limit(path, None)
+    }
+    pub(crate) fn read_limited(path: PathBuf, limit: usize) -> std::io::Result<Self> {
+        Self::read_with_limit(path, Some(limit))
+    }
+    fn read_with_limit(path: PathBuf, limit: Option<usize>) -> std::io::Result<Self> {
         super::tracked::assert_frozen_read();
+        let too_large = || std::io::Error::other("source exceeds cache admission budget");
         let overlaid = SOURCE_OVERLAY.with(|current| {
             let current = current.borrow();
             if let Some(inventory) = &current.inventory
@@ -97,11 +123,23 @@ impl FileInput {
                     "source absent from candidate inventory",
                 ));
             }
-            Ok(current.sources.get(&path).cloned())
+            let source = current.sources.get(&path);
+            if source.is_some_and(|source| limit.is_some_and(|limit| source.len() > limit)) {
+                return Err(too_large());
+            }
+            Ok(source.cloned())
         })?;
         let source = match overlaid {
             Some(source) => source,
-            None => crate::diagnostics::source_encoding::read(&path)?,
+            None => match limit {
+                None => crate::diagnostics::source_encoding::read(&path)?,
+                Some(limit) => {
+                    let bytes = read_limited_bytes(&path, limit)?;
+                    String::from_utf8(bytes).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                    })?
+                }
+            },
         };
         Ok(Self { path, source })
     }
@@ -118,6 +156,15 @@ pub(crate) fn configuration(
     inputs: &CompilerInputs,
     entry: &Path,
     project: Option<&Path>,
+) -> Result<Vec<(InputNode, QueryValue)>> {
+    configuration_with_limit(inputs, entry, project, None)
+}
+
+pub(crate) fn configuration_with_limit(
+    inputs: &CompilerInputs,
+    entry: &Path,
+    project: Option<&Path>,
+    limit: Option<usize>,
 ) -> Result<Vec<(InputNode, QueryValue)>> {
     super::tracked::assert_frozen_read();
     use serde_json::json;
@@ -194,6 +241,12 @@ pub(crate) fn configuration(
         .into_iter()
         .map(|(node, v)| Ok((node, bytes(serde_json::to_vec(&v)?))))
         .collect::<Result<Vec<_>>>()?;
+    let mut remaining = limit.unwrap_or(usize::MAX);
+    for (_, value) in &result {
+        remaining = remaining
+            .checked_sub(value.get::<Vec<u8>>().len())
+            .context("configuration exceeds cache admission budget")?;
+    }
     let roots: std::collections::BTreeSet<_> = project
         .into_iter()
         .map(Path::to_path_buf)
@@ -211,6 +264,9 @@ pub(crate) fn configuration(
         if let Some(digest) =
             crate::toolchain::rust_bridge_build::review::source_input_fingerprint(&root)?
         {
+            remaining = remaining
+                .checked_sub(digest.len())
+                .context("configuration exceeds cache admission budget")?;
             result.push((
                 InputNode::Lock(root.join(".willow/review-source-inputs")),
                 bytes(digest.into_bytes()),
@@ -223,7 +279,11 @@ pub(crate) fn configuration(
             (".willow/rust/Cargo.lock", false),
         ] {
             let path = root.join(name);
-            let captured = match std::fs::read(&path) {
+            let read = match limit {
+                Some(_) => read_limited_bytes(&path, remaining.saturating_sub(1)),
+                None => std::fs::read(&path),
+            };
+            let captured = match read {
                 Ok(bytes) => Some(bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
@@ -238,6 +298,9 @@ pub(crate) fn configuration(
             if let Some(captured) = captured {
                 encoded.extend(captured);
             }
+            remaining = remaining
+                .checked_sub(encoded.len())
+                .context("configuration exceeds cache admission budget")?;
             result.push((node, bytes(encoded)));
         }
     }
@@ -248,6 +311,68 @@ pub(crate) fn configuration(
 mod tests {
     use super::*;
     use crate::compiler_db::tracked::TrackedQueryTable;
+
+    #[test]
+    fn cache_configuration_limits_reads_and_preserves_identity() {
+        let root =
+            std::env::temp_dir().join(format!("willow-config-admission-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let entry = root.join("main.wi");
+        let inputs = CompilerInputs::native(crate::CompilerOptions::debug(), root.clone());
+        let capture = |limit| configuration_with_limit(&inputs, &entry, Some(&root), limit);
+        std::fs::write(root.join("project.lock"), "small configuration").unwrap();
+        let clean = capture(None).unwrap();
+        let bounded = capture(Some(4096)).unwrap();
+        assert_eq!(clean.len(), bounded.len());
+        for ((left_node, left), (right_node, right)) in clean.iter().zip(&bounded) {
+            assert_eq!(left_node, right_node);
+            assert_eq!(left.get::<Vec<u8>>(), right.get::<Vec<u8>>());
+        }
+        for size in [8192, 65536] {
+            std::fs::write(root.join("project.lock"), vec![b'x'; size]).unwrap();
+            LIMITED_READ_BYTES.set(0);
+            assert!(capture(Some(4096)).is_err());
+            assert!(LIMITED_READ_BYTES.get() <= 4097);
+            assert!(capture(None).is_ok());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn limited_source_admission_bounds_reads_and_respects_overlays() {
+        let root =
+            std::env::temp_dir().join(format!("willow-source-admission-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("module.wi");
+        for size in [8, 128, 2048] {
+            std::fs::write(&path, "x".repeat(size)).unwrap();
+            LIMITED_READ_BYTES.set(0);
+            assert!(FileInput::read_limited(path.clone(), 7).is_err());
+            assert_eq!(LIMITED_READ_BYTES.get(), 8);
+            assert_eq!(FileInput::read(path.clone()).unwrap().source.len(), size);
+        }
+        std::fs::write(&path, "日本").unwrap();
+        assert_eq!(
+            FileInput::read_limited(path.clone(), 6).unwrap().source,
+            "日本"
+        );
+        assert!(FileInput::read_limited(path.clone(), 5).is_err());
+        {
+            let _overlay = SourceOverlay::enter([(path.clone(), "a long candidate".into())].into());
+            LIMITED_READ_BYTES.set(0);
+            assert!(FileInput::read_limited(path.clone(), 7).is_err());
+            assert_eq!(LIMITED_READ_BYTES.get(), 0);
+            assert_eq!(
+                FileInput::read(path.clone()).unwrap().source,
+                "a long candidate"
+            );
+        }
+        std::fs::write(&path, [0xff]).unwrap();
+        let error = FileInput::read_limited(path, 7).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(crate::diagnostics::source_encoding::invalid_utf8(&error).is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn configuration_invalidates_on_unimported_review_source_changes() {
