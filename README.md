@@ -614,4 +614,15 @@ cases yourself.
 
 MIT licensed. See [LICENSE](LICENSE).
 
+Native task stacks default to 8 MiB on Linux, macOS and Windows. Set
+`WILLOW_TASK_STACK_BYTES` before running a built program to raise the budget for
+main and spawned tasks without rebuilding, for example
+`WILLOW_TASK_STACK_BYTES=67108864 ./program` on Linux/macOS or
+`$env:WILLOW_TASK_STACK_BYTES="67108864"` before `./program.exe` in PowerShell.
+Values must be decimal bytes from 1 MiB (1048576) to 1 GiB (1073741824);
+invalid values fail at startup. Larger stacks reserve more virtual memory per
+active stack and may retain more resident memory, including in the bounded idle
+stack cache. See [native stack budgets](crates/willow_runtime/NATIVE_STACKS.md)
+and the [runnable example](example/task_stack_size.wi).
+
 For compiler and runtime settings, see the [configuration reference](crates/willow_abi/ENVIRONMENT.md).

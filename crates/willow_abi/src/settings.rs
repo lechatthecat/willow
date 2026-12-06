@@ -4,7 +4,8 @@
 //! class: advisory counts use the default, resource constraints fail closed,
 //! verification budgets return the invalid sentinel for the existing diagnostic.
 //! Switches are predicates (not boolean parsers); their complete value domains
-//! are documented. Non-Unicode numeric values behave as absent, as before.
+//! are documented. Task stack sizes reject non-Unicode; legacy numeric settings
+//! treat non-Unicode values as absent.
 //!
 //! Reads are deliberately uncached here: owners retain their existing sampling
 //! lifetimes. This module adds no per-task state or eager environment snapshot.
@@ -207,3 +208,27 @@ pub fn handshake_timeout_seconds(default: u64) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+/// Requested native task stack bytes, excluding platform guard/entry overhead.
+pub const DEFAULT_TASK_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub const MIN_TASK_STACK_BYTES: usize = 1024 * 1024;
+pub const MAX_TASK_STACK_BYTES: usize = 1024 * 1024 * 1024;
+pub const TASK_STACK_BYTES_ERROR: &str = "WILLOW_TASK_STACK_BYTES must be an ASCII decimal byte count from 1048576 (1 MiB) to 1073741824 (1 GiB); default is 8388608 (8 MiB)";
+
+/// Fail closed, including malformed OS strings; never silently ignore a budget.
+/// Strict digits avoid ambiguous units, signs, or whitespace in launch settings.
+pub fn task_stack_bytes_value(value: Option<&OsStr>) -> Result<usize, &'static str> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_TASK_STACK_BYTES);
+    };
+    value
+        .to_str()
+        .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|bytes| (MIN_TASK_STACK_BYTES..=MAX_TASK_STACK_BYTES).contains(bytes))
+        .ok_or(TASK_STACK_BYTES_ERROR)
+}
+
+pub fn task_stack_bytes() -> Result<usize, &'static str> {
+    task_stack_bytes_value(Setting::TaskStackBytes.os().as_deref())
+}

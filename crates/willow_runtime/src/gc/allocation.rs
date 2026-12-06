@@ -227,6 +227,7 @@ pub extern "C" fn willow_gc_set_memory_limit(bytes: u64) -> u64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub unsafe extern "C" fn willow_gc_init() {
+    crate::task_stack_config::bytes();
     crate::runtime::current().diagnostics.initialize_stress();
     // SAFETY: The caller has quiesced this runtime and relinquished access to its old heap.
     unsafe { reset_internal() };

@@ -22,6 +22,7 @@ settings are specified in [TUNING.md](TUNING.md).
 | `WILLOW_WORKERS` | Scheduler workers and compiler worker configuration |
 | `WILLOW_BLOCKING_THREADS` | Maximum threads per blocking pool |
 | `WILLOW_BLOCKING_QUEUE` | Blocking pool queue limit |
+| `WILLOW_TASK_STACK_BYTES` | Native task stack reservation, including main and spawn |
 | `WILLOW_TASK_BUDGET` | Cooperative poll budget |
 | `WILLOW_TIME_QUANTUM_MS` | Preemption time quantum |
 | `WILLOW_GC_REMARK_MAX_SLOTS` | Remark slot budget |

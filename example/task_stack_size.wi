@@ -1,0 +1,21 @@
+// Build once: willow build example/task_stack_size.wi -o task_stack_size
+// POSIX: WILLOW_TASK_STACK_BYTES=67108864 ./task_stack_size
+// PowerShell: $env:WILLOW_TASK_STACK_BYTES="67108864"; ./task_stack_size.exe
+// Larger budgets reserve more virtual memory for every active native stack.
+import std::collections::Array;
+
+fn dive(n: i64) -> Result<i64, String> {
+    if n == 0 { return Ok(0); }
+    return Ok(dive(n - 1)? + 1);
+}
+
+fn entry(depth: i64) -> i64 {
+    return dive(depth).unwrap();
+}
+
+fn main(args: Array<String>) {
+    // Optional argument length selects a deterministic recursion depth.
+    let depth = args.len() == 0 ? 256 : args[0].len() * 1024;
+    println(entry(depth));
+    println((spawn entry(depth)).join());
+}

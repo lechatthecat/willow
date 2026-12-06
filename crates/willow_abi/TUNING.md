@@ -17,8 +17,9 @@ These classes are intentional: silently discarding a malformed hard memory
 limit removes a requested constraint, while rejecting an advisory scheduler
 hint would unnecessarily prevent startup.
 
-All numeric classes treat absent and non-Unicode values as unset. Unsigned
-integer parsing accepts an optional `+`; negatives, empty strings, non-digits
+Except for `TASK_STACK_BYTES`, numeric classes treat absent and non-Unicode
+values as unset and unsigned integer parsing accepts an optional `+`. Negatives,
+empty strings, non-digits
 and integer overflow are invalid. Only the rows marked “trim” accept surrounding
 whitespace. Zero and range handling are part of each class below. No values,
 defaults, diagnostics or sampling lifetimes changed in this consolidation.
@@ -34,6 +35,7 @@ defaults, diagnostics or sampling lifetimes changed in this consolidation.
 | Advisory bounded count | `GC_SATB_BUFFER_ENTRIES` | 1–65,536 | 256 |
 | Advisory saturating count | `GC_MARK_THREADS` | Any `usize`; zero disables background markers; valid counts above 64 become 64 | Available parallelism minus one, clamped to 1–4; detection failure gives 1 |
 | Advisory timeout (trim) | `GC_HANDSHAKE_TIMEOUT_SECS` | Any `u64`; zero disables the timeout | 120 seconds |
+| Native task stack budget | `TASK_STACK_BYTES` | ASCII digits only, 1048576–1073741824 bytes inclusive; no sign, suffix or whitespace | Unset: 8388608 (8 MiB). Invalid, including non-Unicode: configuration diagnostic and exit 1 before user code |
 | Resource constraint | `GC_MEMORY_LIMIT`, `GC_NURSERY_BYTES` | Positive `usize` bytes | Unset: no hard limit / adaptive nursery. Invalid (including zero): panic with the existing setting-specific positive-byte-count message |
 | Resource constraint | `GC_MEMORY_LIMIT_BYTES` | Any `u64` bytes; zero disables the target | Unset: zero. Invalid: panic with the existing nonnegative-byte-count message and parse error |
 | Verification budget | `VERIFICATION_TIMEOUT_MS`, `VERIFICATION_RLIMIT` | Parsed `u64`, then checked by the verifier (1–60,000 ms; 1–1,000,000,000 resources) | Unset: 5,000 / 1,000,000. Invalid parse: zero, which the verifier rejects with its existing diagnostic |
@@ -76,6 +78,12 @@ API does not change the hard reservation cap. The runtime telemetry reports pres
 
 ## Sampling and cost
 
+Task stack bytes are cached once per process at runtime initialization, before
+user code, keeping recycled stacks compatible. The cached value is read only
+when allocating a new native stack; reuse, resume and safepoint paths do not
+read it. See [native stack budgets](../willow_runtime/NATIVE_STACKS.md) for
+platform overhead, memory tradeoffs and examples.
+
 The shared module performs only requested reads. Owners retain their sampling
 points: preemption once per process; worker configuration, marker count and
 handshake timeout at their existing runtime-owned initialization points; pool
@@ -83,7 +91,7 @@ configuration when a pool is created; collector constraints during construction
 and reset; remark, SATB, assist and pacing at their existing policy boundaries.
 Compiler switches remain read at their existing decision points.
 
-No eager snapshot, new cache, per-object field or hot-path branch is introduced.
+No eager snapshot, per-object field or hot-path branch is introduced.
 A single setting read retains its environment lookup plus linear parsing in the
 value length, with constant auxiliary parser space. Unrelated variables are not
 read. Existing lazy locks continue to keep environment lookup off the preemption

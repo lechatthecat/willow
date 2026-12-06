@@ -71,6 +71,7 @@ settings! {
     RuntimeLib => "WILLOW_RUNTIME_LIB",
     SchedTrace => "WILLOW_SCHED_TRACE",
     TaskBudget => "WILLOW_TASK_BUDGET",
+    TaskStackBytes => "WILLOW_TASK_STACK_BYTES",
     TaskTrace => "WILLOW_TASK_TRACE",
     TestLirBlockOrder => "WILLOW_TEST_LIR_BLOCK_ORDER",
     TimeQuantumMs => "WILLOW_TIME_QUANTUM_MS",

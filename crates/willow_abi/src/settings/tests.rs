@@ -369,3 +369,62 @@ fn run_child(child: &str, case: usize, value: Option<std::ffi::OsString>) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn task_stack_bytes_validates_twenty_configuration_perspectives() {
+    assert_eq!(task_stack_bytes_value(None), Ok(8 * 1024 * 1024));
+    for (text, expected) in [
+        ("1048576", 1048576),
+        ("1048577", 1048577),
+        ("8388608", 8388608),
+        ("67108864", 67108864),
+        ("1073741824", 1073741824),
+        ("0001048576", 1048576),
+    ] {
+        assert_eq!(task_stack_bytes_value(Some(OsStr::new(text))), Ok(expected));
+    }
+    for text in [
+        "",
+        "0",
+        "1",
+        "1048575",
+        "1073741825",
+        "18446744073709551616",
+        "-1048576",
+        "+1048576",
+        " 1048576",
+        "1048576 ",
+        "1MiB",
+        "1.5",
+        "0x100000",
+        "1_048_576",
+        "abc",
+        "１０４８５７６",
+        "1048576\n",
+    ] {
+        assert_eq!(
+            task_stack_bytes_value(Some(OsStr::new(text))),
+            Err(TASK_STACK_BYTES_ERROR),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn task_stack_bytes_rejects_non_unicode() {
+    #[cfg(unix)]
+    let value = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let value = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800])
+    };
+    #[cfg(any(unix, windows))]
+    assert_eq!(
+        task_stack_bytes_value(Some(&value)),
+        Err(TASK_STACK_BYTES_ERROR)
+    );
+}

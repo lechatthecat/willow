@@ -176,9 +176,12 @@ impl NativeStack {
     ) -> Box<Self> {
         // Windows stacks inherit the current thread's overflow guarantee.
         crate::stack_overflow::protect_current_thread();
-        let storage = corosensei::stack::DefaultStack::new(8 * 1024 * 1024).unwrap_or_else(|_| {
-            crate::failure::resource_exhausted(format_args!("cannot allocate task native stack"))
-        });
+        let storage = corosensei::stack::DefaultStack::new(crate::task_stack_config::bytes())
+            .unwrap_or_else(|_| {
+                crate::failure::resource_exhausted(format_args!(
+                    "cannot allocate task native stack"
+                ))
+            });
         #[cfg(unix)]
         let guard = {
             let lower = storage.limit().get();
@@ -986,22 +989,28 @@ mod tests {
             unsafe { NativeStack::resume(&mut *stack) };
             panic!("task stack exhaustion was not fatal");
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "native_stack::tests::native_stack_overflow_reports_the_runtime_diagnostic",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(101), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("task stack overflow while executing synchronous helper recurse"),
-            "{output:?}"
-        );
+        for size in [None, Some("1048576"), Some("16777216")] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "native_stack::tests::native_stack_overflow_reports_the_runtime_diagnostic",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env_remove("WILLOW_TASK_STACK_BYTES");
+            if let Some(size) = size {
+                command.env("WILLOW_TASK_STACK_BYTES", size);
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(101), "size={size:?}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("task stack overflow while executing synchronous helper recurse"),
+                "size={size:?}: {output:?}"
+            );
+        }
     }
 
     #[test]

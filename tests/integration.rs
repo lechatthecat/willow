@@ -480,3 +480,6 @@ mod interface_leaf_return;
 
 #[path = "integration/cancellation_epoch_return.rs"]
 mod cancellation_epoch_return;
+
+#[path = "integration/task_stack_size.rs"]
+mod task_stack_size;
