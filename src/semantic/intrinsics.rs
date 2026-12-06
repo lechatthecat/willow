@@ -22,6 +22,30 @@ use crate::semantic::ids::{FunctionId, TypeId};
 use willow_abi::RuntimeEffects;
 use willow_abi::runtime_symbols::names as rt;
 
+/// Element flow of a primitive storage operation, independent of spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum StorageFlow {
+    StoreArgument(usize),
+    Empty,
+    ReceiverToResult,
+    ArgumentToResult(usize),
+    ReceiverAndArgumentToResult(usize),
+    NoElements,
+}
+
+impl Intrinsic {
+    pub(crate) const fn storage_flow(self) -> Option<StorageFlow> {
+        match self {
+            Self::ArrayInit => Some(StorageFlow::StoreArgument(1)),
+            Self::ArrayCopy => Some(StorageFlow::ReceiverToResult),
+            Self::ArrayLen | Self::ArrayResize | Self::FrozenArrayLen => {
+                Some(StorageFlow::NoElements)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A builtin method, resolved to an identity the backend can match on.
 ///
 /// Fieldless on purpose: the variant names an operation, not its
@@ -207,9 +231,29 @@ pub enum IntrinsicReturn<N = String> {
 pub struct BuiltinCalls(
     IdMap<crate::parser::ast::ExprId, (BuiltinMethod, bool)>,
     IdMap<crate::parser::ast::ExprId, FreeBuiltin>,
+    #[serde(default)] IdMap<crate::parser::ast::ExprId, StorageFlow>,
 );
 
 impl BuiltinCalls {
+    /// Called only after resolving a source-backed Array receiver/constructor.
+    pub(crate) fn record_array_storage(
+        &mut self,
+        id: crate::parser::ast::ExprId,
+        method: &str,
+        arity: usize,
+        is_static: bool,
+    ) {
+        if let Some(flow) = crate::stdlib_schema::array_storage_flow(method, arity, is_static) {
+            self.2.insert(id, flow);
+        }
+    }
+
+    pub(crate) fn storage_flow(&self, id: &crate::parser::ast::ExprId) -> Option<StorageFlow> {
+        self.get(id)
+            .and_then(|intrinsic| intrinsic.storage_flow())
+            .or_else(|| self.2.get(id).copied())
+    }
+
     pub(crate) fn record_free(&mut self, id: crate::parser::ast::ExprId, builtin: FreeBuiltin) {
         self.1.insert(id, builtin);
     }
@@ -267,6 +311,7 @@ impl BuiltinCalls {
     pub(crate) fn extend(&mut self, other: Self) {
         self.0.extend(other.0);
         self.1.extend(other.1);
+        self.2.extend(other.2);
     }
 }
 
@@ -858,20 +903,8 @@ pub(crate) fn builtin_contract_effects(
 /// (`emit_lir_static_call_values_inner`). The caller rules out user classes of
 /// the same name first: a declared static method always wins.
 pub(crate) fn builtin_static_constructor(class: &str, method: &str) -> Option<&'static str> {
-    Some(match (B::from_name(class), method) {
-        (Some(B::Map), "new") => rt::willow_map_new,
-        (Some(B::Channel), "new") => rt::willow_channel_new,
-        (Some(B::Channel), "with_capacity") => rt::willow_channel_new_bounded,
-        (Some(B::CancellationToken), "new") => rt::willow_cancellation_token_new,
-        (Some(B::TaskScope), "new") => rt::willow_task_scope_new,
-        (Some(B::AtomicI64), "new") => rt::willow_atomic_i64_new,
-        (Some(B::AtomicBool), "new") => rt::willow_atomic_bool_new,
-        (Some(B::BlockingCell), "new") => rt::willow_blocking_cell_new,
-        (Some(B::BlockingRwCell), "new") => rt::willow_blocking_rw_cell_new,
-        (Some(B::Mutex), "new") => rt::willow_async_mutex_new,
-        (Some(B::RwLock), "new") => rt::willow_async_rwlock_new,
-        _ => return None,
-    })
+    crate::semantic::builtin_constructors::BuiltinConstructor::lookup(B::from_name(class), method)
+        .map(|constructor| constructor.runtime())
 }
 
 /// Effects of a static call whose target has no Willow body: a builtin
@@ -889,7 +922,9 @@ pub(crate) fn builtin_static_effects(
     let method = method.as_ref();
     // Array construction has its own typed lowering, but the same runtime
     // preemption/effect contract as its allocation ABI entry.
-    if (B::from_name(owner), method) == (Some(B::Array), "new") {
+    if B::from_name(owner) == Some(B::Array)
+        && crate::stdlib_schema::is_empty_array_constructor(method)
+    {
         return Some(symbol_effects(rt::willow_array_new_literal));
     }
     if let Some(runtime) = builtin_static_constructor(owner, method) {

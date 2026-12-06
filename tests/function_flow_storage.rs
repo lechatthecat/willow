@@ -32,7 +32,7 @@ fn verify(label: &str, library: &str, declarations: &str, body: &str, waits: boo
     }
     let path = directory.join("main.wi");
     let prefix = format!(
-        "import std::collections::Array; {} fn safe(x:i64)->i64 {{ return x; }} fn slow(x:i64)->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} {declarations} fn run()->i64 {{ {body} }}",
+        "import std::collections::Array; {} {declarations} fn safe(x:i64)->i64 {{ return x; }} fn slow(x:i64)->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} fn run()->i64 {{ {body} }}",
         if library.is_empty() {
             ""
         } else {
@@ -253,5 +253,100 @@ fn function_flow_memberwise_imported_base() {
             target == "slow",
             false,
         );
+    }
+}
+
+#[test]
+fn function_flow_array_catalog_storage() {
+    for target in ["safe", "slow"] {
+        for (label, body) in [
+            (
+                "push",
+                format!("let a=[safe]; a.push({target}); let f=a[1]; return f(1);"),
+            ),
+            (
+                "fill",
+                format!("let a=[safe]; a.fill({target}); let f=a[0]; return f(1);"),
+            ),
+            (
+                "insert-remove",
+                format!("let a=[safe]; a.insert(0,{target}); let f=a.remove(0); return f(1);"),
+            ),
+            (
+                "pop",
+                format!("let a=[{target}]; let f=a.pop(); return f(1);"),
+            ),
+            (
+                "with-len",
+                format!(
+                    "let a=Array<fn(i64)->i64>::with_len(2,{target}); let f=a[0]; return f(1);"
+                ),
+            ),
+            (
+                "freeze",
+                format!("let a=[{target}]; let b=a.freeze(); let f=b[0]; return f(1);"),
+            ),
+            (
+                "slice",
+                format!("let a=[{target}]; let b=a.slice(0,1); let f=b[0]; return f(1);"),
+            ),
+            (
+                "concat",
+                format!(
+                    "let a=[safe]; let b=[{target}]; let c=a.concat(b); let f=c[1]; return f(1);"
+                ),
+            ),
+        ] {
+            verify(
+                &format!("array-catalog-{label}-{target}"),
+                "",
+                "",
+                &body,
+                target == "slow",
+                false,
+            );
+        }
+    }
+    verify(
+        "array-catalog-store-only",
+        "",
+        "",
+        "let a=[slow]; a.push(slow); a.fill(slow); a.insert(0,slow); return a.len();",
+        false,
+        false,
+    );
+}
+
+#[test]
+fn function_flow_fs_catalog_imports() {
+    for (name, args, blocking) in [
+        ("temp_path", "\"name\"", false),
+        ("read_to_string", "\"path\"", true),
+        ("write_string", "\"path\", \"contents\"", true),
+        ("exists", "\"path\"", true),
+        ("remove_file", "\"path\"", true),
+        ("read_to_string_async", "\"path\"", false),
+        ("write_string_async", "\"path\", \"contents\"", false),
+        ("exists_async", "\"path\"", false),
+        ("remove_file_async", "\"path\"", false),
+    ] {
+        for alias in [false, true] {
+            let import = if alias {
+                format!("import std::fs::{name} as operation;")
+            } else {
+                format!("import std::fs::{name};")
+            };
+            // Item imports validate the export; namespace calls are the
+            // established builtin function surface, including after aliases.
+            let callee = format!("fs::{name}");
+            verify(
+                &format!("fs-catalog-{name}-{alias}"),
+                "",
+                &import,
+                &format!("{callee}({args}); return 0;"),
+                blocking,
+                false,
+            );
+        }
     }
 }

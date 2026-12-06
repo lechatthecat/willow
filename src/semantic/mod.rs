@@ -1,4 +1,5 @@
 pub mod async_borrows;
+pub(crate) mod builtin_constructors;
 pub mod builtin_types;
 pub mod call_graph;
 pub(crate) mod callable_slots;

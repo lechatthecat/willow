@@ -2,6 +2,7 @@
 //! region, never establishes safety. Summaries are built once; leaf task bodies
 //! are instantiated without recursive call expansion or repeated AST walks.
 use crate::id_collections::IdMap;
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use std::collections::HashMap;
 
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
@@ -193,16 +194,22 @@ fn summarize(
                     Expr::StaticCall(c)
                         if builtin(e, B::Channel)
                             && owners.get(&c.id).is_some_and(|owner| {
-                                builtin_types::resolve(&Type::Named(*owner))
-                                    .is_some_and(|t| t.id == B::Channel)
-                            })
-                            && matches!(c.method.as_str(), "new" | "with_capacity") =>
+                                matches!(
+                                    BuiltinConstructor::resolve(owner, &c.method),
+                                    Some(
+                                        BuiltinConstructor::Channel
+                                            | BuiltinConstructor::BoundedChannel
+                                    )
+                                )
+                            }) =>
                     {
+                        let bounded = BuiltinConstructor::resolve(&owners[&c.id], &c.method)
+                            == Some(BuiltinConstructor::BoundedChannel);
                         summary.ops.push(Op::Channel {
                             out: slot,
                             span: c.span,
-                            bounded: c.method == "with_capacity",
-                            safe_capacity: c.method == "new"
+                            bounded,
+                            safe_capacity: !bounded
                                 || matches!(c.args.first().map(|a| &a.expr), Some(Expr::Integer(n, ..)) if *n > 0),
                         });
                         out = slot;

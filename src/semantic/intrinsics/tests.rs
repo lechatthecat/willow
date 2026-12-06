@@ -751,3 +751,36 @@ fn array_bulk_initialization_contract() {
     }
     assert!(MethodName::classify("__abi_init").is_abi_storage());
 }
+
+#[test]
+fn builtin_catalog_storage_facts_merge_and_round_trip() {
+    let source_call = crate::parser::ast::ExprId::fresh();
+    let invalid = crate::parser::ast::ExprId::fresh();
+    let mut calls = BuiltinCalls::default();
+    calls.record_array_storage(source_call, "push", 1, false);
+    calls.record_array_storage(invalid, "push", 2, false);
+    assert_eq!(
+        calls.storage_flow(&source_call),
+        Some(StorageFlow::StoreArgument(0))
+    );
+    assert_eq!(calls.storage_flow(&invalid), None);
+    let encoded = serde_json::to_vec(&calls).unwrap();
+    let decoded: BuiltinCalls = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, calls);
+    let mut merged = BuiltinCalls::default();
+    merged.extend(decoded);
+    assert_eq!(
+        merged.storage_flow(&source_call),
+        Some(StorageFlow::StoreArgument(0))
+    );
+    for intrinsic in [
+        Intrinsic::ArrayLen,
+        Intrinsic::ArrayResize,
+        Intrinsic::ArrayInit,
+        Intrinsic::ArrayCopy,
+        Intrinsic::FrozenArrayLen,
+    ] {
+        assert!(intrinsic.storage_flow().is_some());
+    }
+    assert_eq!(Intrinsic::ChannelSend.storage_flow(), None);
+}

@@ -1043,15 +1043,11 @@ impl TypeChecker {
             ..*call
         };
 
-        let builtin_class = Builtin::from_name(class_name);
-        // Built-in `Map<K, V>` constructor. The type parameters are resolved
-        // from the binding's annotation (Map<Void, Void> is a placeholder, like
-        // an empty array literal).
-        if builtin_class == Some(Builtin::Map) && method_name == "new" {
-            return self.resolve_map_new(&call);
+        let constructor = BuiltinConstructor::lookup(Builtin::from_name(class_name), method_name);
+        // Preserve enum resolution precedence for every non-Map constructor.
+        if constructor == Some(BuiltinConstructor::Map) {
+            return self.resolve_map_new(&call, BuiltinConstructor::Map);
         }
-
-        // An enum receiver constructs a variant. Every enum path returns here.
         if let Some(enum_info) = self.symbols.lookup_enum(class_name).cloned() {
             return if enum_info.type_params.is_empty() {
                 self.resolve_enum_variant_call(&call, &enum_info)
@@ -1059,33 +1055,24 @@ impl TypeChecker {
                 self.resolve_generic_enum_variant_call(&call, &enum_info)
             };
         }
-
-        if method_name == "new" {
-            match builtin_class {
-                Some(
-                    Builtin::Mutex
-                    | Builtin::RwLock
-                    | Builtin::BlockingCell
-                    | Builtin::BlockingRwCell,
-                ) => {
-                    return self.resolve_lock_new(&call);
+        if let Some(constructor) = constructor {
+            return match constructor {
+                BuiltinConstructor::Map => self.resolve_map_new(&call, constructor),
+                BuiltinConstructor::Mutex
+                | BuiltinConstructor::RwLock
+                | BuiltinConstructor::BlockingCell
+                | BuiltinConstructor::BlockingRwCell => self.resolve_lock_new(&call, constructor),
+                BuiltinConstructor::AtomicI64 | BuiltinConstructor::AtomicBool => {
+                    self.resolve_atomic_new(&call, constructor)
                 }
-                Some(Builtin::AtomicI64 | Builtin::AtomicBool) => {
-                    return self.resolve_atomic_new(&call);
+                BuiltinConstructor::CancellationToken | BuiltinConstructor::TaskScope => {
+                    self.resolve_no_arg_new(&call, constructor)
                 }
-                Some(Builtin::CancellationToken | Builtin::TaskScope) => {
-                    return self.resolve_no_arg_new(&call);
+                BuiltinConstructor::Channel => self.resolve_channel_new(&call, constructor),
+                BuiltinConstructor::BoundedChannel => {
+                    self.resolve_channel_with_capacity(&call, constructor)
                 }
-                _ => {}
-            }
-        }
-
-        if builtin_class == Some(Builtin::Channel) && method_name == "with_capacity" {
-            return self.resolve_channel_with_capacity(&call);
-        }
-
-        if builtin_class == Some(Builtin::Channel) && method_name == "new" {
-            return self.resolve_channel_new(&call);
+            };
         }
 
         if let Some(entry) =
@@ -1111,7 +1098,7 @@ impl TypeChecker {
         self.push_error(code, message, span, "wrong number of arguments");
     }
 
-    fn resolve_map_new(&mut self, call: &StaticCall<'_>) -> Type {
+    fn resolve_map_new(&mut self, call: &StaticCall<'_>, constructor: BuiltinConstructor) -> Type {
         let StaticCall {
             type_args,
             args,
@@ -1120,15 +1107,15 @@ impl TypeChecker {
         } = *call;
         self.check_collection_type_imported(Builtin::Map.source_name(), span);
         self.check_builtin_arity(
-            constructor_arity(Builtin::Map.source_name(), "new"),
+            constructor_arity(constructor),
             Builtin::Map.source_name(),
             "new",
             args.len(),
             span,
         );
         match type_args {
-            [] => Builtin::Map.apply(vec![Type::Void, Type::Void]),
-            [key, value] => Builtin::Map.apply(vec![key.clone(), value.clone()]),
+            [] => constructor.placeholder_result(),
+            [key, value] => constructor.result_type(vec![key.clone(), value.clone()]),
             _ => {
                 self.push_error(
                     ErrorCode::E0201,
@@ -1139,7 +1126,7 @@ impl TypeChecker {
                     span,
                     "wrong number of type arguments",
                 );
-                Builtin::Map.apply(vec![Type::Void, Type::Void])
+                constructor.placeholder_result()
             }
         }
     }
@@ -1311,7 +1298,7 @@ impl TypeChecker {
     /// Lock primitives: `Mutex::new(v)` / `RwLock::new(v)` / native
     /// compatibility-cell constructors infer their element type from the
     /// argument, e.g. `Mutex<i64>::new(0)`.
-    fn resolve_lock_new(&mut self, call: &StaticCall<'_>) -> Type {
+    fn resolve_lock_new(&mut self, call: &StaticCall<'_>, constructor: BuiltinConstructor) -> Type {
         let StaticCall {
             class_name,
             type_args,
@@ -1322,13 +1309,13 @@ impl TypeChecker {
         } = *call;
         self.reject_reference_args(&QualifiedName::join(class_name, "new"), args);
         if !self.check_builtin_arity(
-            constructor_arity(class_name, "new"),
+            constructor_arity(constructor),
             class_name,
             "new",
             args.len(),
             span,
         ) {
-            return Type::Generic(class_name.to_string(), vec![Type::Void]);
+            return constructor.placeholder_result();
         }
         // The written type argument, else the expected lock's element, is
         // the argument's context: `Mutex::new([])` expected as
@@ -1367,12 +1354,16 @@ impl TypeChecker {
                 arg_ty.clone()
             }
         };
-        Type::Generic(class_name.to_string(), vec![elem])
+        constructor.result_type(vec![elem])
     }
 
     /// Atomic primitives: `AtomicI64::new(i64)` / `AtomicBool::new(bool)`
     /// return the (non-generic) atomic type.
-    fn resolve_atomic_new(&mut self, call: &StaticCall<'_>) -> Type {
+    fn resolve_atomic_new(
+        &mut self,
+        call: &StaticCall<'_>,
+        constructor: BuiltinConstructor,
+    ) -> Type {
         let StaticCall {
             class_name,
             args,
@@ -1380,13 +1371,13 @@ impl TypeChecker {
             ..
         } = *call;
         self.reject_reference_args(&QualifiedName::join(class_name, "new"), args);
-        let expected = if Builtin::from_name(class_name) == Some(Builtin::AtomicI64) {
-            Type::I64
-        } else {
-            Type::Bool
+        let expected = match constructor.param() {
+            ConstructorParam::I64 => Type::I64,
+            ConstructorParam::Bool => Type::Bool,
+            _ => unreachable!("atomic constructor has a scalar parameter"),
         };
         if self.check_builtin_arity(
-            constructor_arity(class_name, "new"),
+            constructor_arity(constructor),
             class_name,
             "new",
             args.len(),
@@ -1402,11 +1393,15 @@ impl TypeChecker {
                 args[0].expr.span(),
             );
         }
-        Type::Named(class_name.to_string())
+        constructor.result_type(vec![])
     }
 
     /// `CancellationToken::new()` / `TaskScope::new()`.
-    fn resolve_no_arg_new(&mut self, call: &StaticCall<'_>) -> Type {
+    fn resolve_no_arg_new(
+        &mut self,
+        call: &StaticCall<'_>,
+        constructor: BuiltinConstructor,
+    ) -> Type {
         let StaticCall {
             class_name,
             type_args,
@@ -1417,18 +1412,22 @@ impl TypeChecker {
         self.reject_reference_args(&QualifiedName::join(class_name, "new"), args);
         if !type_args.is_empty() || !args.is_empty() {
             self.check_discarded_builtin_args(args);
-            self.push(constructor_arity(class_name, "new").diagnostic(
+            self.push(constructor_arity(constructor).diagnostic(
                 class_name,
                 "new",
                 args.len(),
                 span,
             ));
         }
-        Type::Named(class_name.to_string())
+        constructor.result_type(vec![])
     }
 
     /// Bounded channel: one i64 capacity argument.
-    fn resolve_channel_with_capacity(&mut self, call: &StaticCall<'_>) -> Type {
+    fn resolve_channel_with_capacity(
+        &mut self,
+        call: &StaticCall<'_>,
+        constructor: BuiltinConstructor,
+    ) -> Type {
         let StaticCall {
             type_args,
             args,
@@ -1437,7 +1436,7 @@ impl TypeChecker {
         } = *call;
         self.reject_reference_args("Channel::with_capacity", args);
         if self.check_builtin_arity(
-            constructor_arity("Channel", "with_capacity"),
+            constructor_arity(constructor),
             "Channel",
             "with_capacity",
             args.len(),
@@ -1454,8 +1453,8 @@ impl TypeChecker {
             );
         }
         match type_args {
-            [] => Type::Generic("Channel".to_string(), vec![Type::Void]),
-            [element_ty] => Type::Generic("Channel".to_string(), vec![element_ty.clone()]),
+            [] => constructor.placeholder_result(),
+            [element_ty] => constructor.result_type(vec![element_ty.clone()]),
             _ => {
                 self.push_error(
                     ErrorCode::E0201,
@@ -1466,12 +1465,16 @@ impl TypeChecker {
                     span,
                     "wrong number of type arguments",
                 );
-                Type::Generic("Channel".to_string(), vec![Type::Void])
+                constructor.placeholder_result()
             }
         }
     }
 
-    fn resolve_channel_new(&mut self, call: &StaticCall<'_>) -> Type {
+    fn resolve_channel_new(
+        &mut self,
+        call: &StaticCall<'_>,
+        constructor: BuiltinConstructor,
+    ) -> Type {
         let StaticCall {
             type_args,
             args,
@@ -1479,15 +1482,15 @@ impl TypeChecker {
             ..
         } = *call;
         self.check_builtin_arity(
-            constructor_arity("Channel", "new"),
+            constructor_arity(constructor),
             "Channel",
             "new",
             args.len(),
             span,
         );
         match type_args {
-            [] => Type::Generic("Channel".to_string(), vec![Type::Void]),
-            [element_ty] => Type::Generic("Channel".to_string(), vec![element_ty.clone()]),
+            [] => constructor.placeholder_result(),
+            [element_ty] => constructor.result_type(vec![element_ty.clone()]),
             _ => {
                 self.push_error(
                     ErrorCode::E0201,
@@ -1572,7 +1575,7 @@ impl TypeChecker {
             self.reject_static_call_type_args(call);
         }
         self.check_builtin_arity(
-            constructor_arity(class_name, method_name),
+            BuiltinArity::new(1, ArityText::Function),
             class_name,
             method_name,
             args.len(),

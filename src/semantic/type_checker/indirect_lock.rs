@@ -25,6 +25,7 @@ impl TypeChecker {
             program,
             &self.expr_types,
             &self.analysis_calls,
+            &self.builtin_calls,
             &mut self.indirect_lock,
         );
         let mut complete: HashMap<FunctionId, bool> = HashMap::new();
@@ -127,7 +128,9 @@ impl TypeChecker {
     pub(super) fn record_indirect_uses(&mut self, expr: &Expr, targets: &[FunctionId]) {
         // Constructing a container or object stores its callback; it does not
         // invoke it. Explicit constructors still reach their checked bodies.
-        if self.enum_variant_resolutions.contains_key(&expr.id()) {
+        if self.enum_variant_resolutions.contains_key(&expr.id())
+            || self.builtin_calls.storage_flow(&expr.id()).is_some()
+        {
             return;
         }
         if matches!(expr, Expr::New(_))

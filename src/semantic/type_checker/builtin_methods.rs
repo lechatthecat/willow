@@ -1,7 +1,6 @@
 //! Builtin call contracts. Keep legacy diagnostic spelling and evaluation
 //! policy separate: an arity error must not change which expressions are checked.
 use super::*;
-use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 
 #[cfg(test)]
 thread_local! {
@@ -165,23 +164,22 @@ pub(super) fn adt_arity(method: AdtMethod) -> BuiltinArity {
     })
 }
 
-pub(super) fn constructor_arity(owner: &str, method: &str) -> BuiltinArity {
-    let owner_id = Builtin::from_name(owner);
-    if owner_id == Some(Builtin::Map) {
-        return BuiltinArity::new(0, ArityText::Method("")).label("unexpected arguments");
+pub(super) fn constructor_arity(constructor: BuiltinConstructor) -> BuiltinArity {
+    let count = constructor.arity();
+    match constructor {
+        BuiltinConstructor::Map => {
+            BuiltinArity::new(count, ArityText::Method("")).label("unexpected arguments")
+        }
+        BuiltinConstructor::CancellationToken | BuiltinConstructor::TaskScope => {
+            BuiltinArity::new(count, ArityText::Constructor).label("wrong constructor arguments")
+        }
+        BuiltinConstructor::Channel => {
+            let mut arity = BuiltinArity::new(count, ArityText::Function);
+            arity.help = Some("use `Channel::with_capacity(n)` to create a bounded channel");
+            arity
+        }
+        _ => BuiltinArity::new(count, ArityText::Function),
     }
-    if matches!(
-        owner_id,
-        Some(Builtin::CancellationToken | Builtin::TaskScope)
-    ) {
-        return BuiltinArity::new(0, ArityText::Constructor).label("wrong constructor arguments");
-    }
-    if owner_id == Some(Builtin::Channel) && method == "new" {
-        let mut arity = BuiltinArity::new(0, ArityText::Function);
-        arity.help = Some("use `Channel::with_capacity(n)` to create a bounded channel");
-        return arity;
-    }
-    BuiltinArity::new(1, ArityText::Function)
 }
 
 impl TypeChecker {

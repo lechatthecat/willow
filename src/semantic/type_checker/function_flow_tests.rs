@@ -364,3 +364,70 @@ fn function_flow_checked_memberwise_layout_matches_argument_order() {
         println!("memberwise-layout depth={depth} calls={depth} recorded_slots={slots}");
     }
 }
+
+#[test]
+fn function_flow_array_catalog_stores_and_results() {
+    for target in ["safe", "slow"] {
+        for (before, invoke) in [
+            (
+                format!("let a=[safe]; a.push({target}); let f=a[1];"),
+                "f(1);",
+            ),
+            (
+                format!("let a=[safe]; a.fill({target}); let f=a[0];"),
+                "f(1);",
+            ),
+            (
+                format!("let a=[safe]; a.insert(0, {target}); let f=a.remove(0);"),
+                "f(1);",
+            ),
+            (format!("let a=[{target}]; let f=a.pop();"), "f(1);"),
+            (
+                format!("let a=Array<fn(i64)->i64>::with_len(2, {target}); let f=a[0];"),
+                "f(1);",
+            ),
+            (
+                format!("let a=[{target}]; let b=a.freeze(); let f=b[0];"),
+                "f(1);",
+            ),
+            (
+                format!("let a=[{target}]; let b=a.slice(0, 1); let f=b[0];"),
+                "f(1);",
+            ),
+        ] {
+            if target == "safe" {
+                accept("", &before, invoke);
+            } else {
+                reject("", &before, invoke);
+            }
+        }
+    }
+}
+
+#[test]
+fn function_flow_array_catalog_does_not_invoke_stored_callbacks() {
+    accept(
+        "",
+        "",
+        "let a=[slow]; a.push(slow); a.fill(slow); a.insert(0, slow); let n=a.len();",
+    );
+    reject(
+        "class User { pub fn len(self) { slow(1); } }",
+        "let value=new User();",
+        "value.len();",
+    );
+}
+
+#[test]
+fn function_flow_array_catalog_preserves_argument_evaluation() {
+    reject(
+        "fn factory()->fn(i64)->i64 { slow(0); return safe; }",
+        "let a=[safe]; let make=factory;",
+        "a.push(make());",
+    );
+    reject(
+        "",
+        "let a=[1,2];",
+        "a.sort_by(|x:i64,y:i64| { slow(x); return x<y; });",
+    );
+}

@@ -1,0 +1,33 @@
+import std::collections::{Array, Map};
+
+// Compiler-owned constructors share a catalog; Array uses its source declaration.
+fn main() {
+    let map: Map<String, i64> = Map::new();
+    map.insert("value", 11);
+    println(map.get("value").unwrap());
+    let channel: Channel<String> = Channel::new();
+    channel.send("channel");
+    println(channel.recv());
+    let bounded = Channel<String>::with_capacity(1);
+    bounded.send("bounded");
+    println(bounded.recv());
+    let mutex = Mutex::new("mutex");
+    lock mutex as value { println(value); }
+    let rwlock = RwLock::new("rwlock");
+    lock read rwlock as value { println(value); }
+    let cell = BlockingCell::new("cell");
+    println(cell.get());
+    let rwcell = BlockingRwCell::new("rwcell");
+    println(rwcell.read());
+    let number = AtomicI64::new(42);
+    println(number.load());
+    let flag = AtomicBool::new(true);
+    println(flag.load());
+    let token = CancellationToken::new();
+    println(token.is_cancelled());
+    let scope = TaskScope::new();
+    println(scope.is_cancelled());
+    let values: Array<i64> = Array::new();
+    values.push(7);
+    println(values[0]);
+}

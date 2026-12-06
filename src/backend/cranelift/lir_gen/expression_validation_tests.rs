@@ -1771,75 +1771,15 @@ fn supported_expr_node<'n>(
             // symbol they mangle — sees the one name.
             let class_spelling = class.to_string();
             let class = ctx.resolved_class(&class_spelling);
-            let builtin_class = B::from_name(class);
-            // `Map::new` is the one builtin constructor in the subset. The
-            // result type decides, not the spelling, so a user class called
-            // `Map` cannot reach `willow_map_new`: it would have a `Named` type
-            // and fall through to the class path below. The empty map is either
-            // already instantiated (and then vetted by `supported_type` above)
-            // or carries the untyped `Map<Void, Void>` the checker gives it.
-            if builtin_class == Some(B::Map) && method == "new" && args.is_empty() {
-                return matches!(lir_collection(&e.ty), Some((LirCollection::Map, _)));
-            }
-            if builtin_class == Some(B::Channel)
-                && matches!(method.as_str(), "new" | "with_capacity")
-                && builtin_types::unary_arg(&e.ty, B::Channel).is_some()
-                && ctx.supported_type(&e.ty)
+            if let Some(constructor) =
+                crate::semantic::builtin_constructors::BuiltinConstructor::lookup(
+                    B::from_name(class),
+                    method,
+                )
             {
-                return (method == "new" && args.is_empty())
-                    || (method == "with_capacity"
-                        && args.len() == 1
-                        && args[0].ty == Type::I64
-                        && child_supported(&args[0]));
-            }
-            // `AtomicI64::new(i64)` / `AtomicBool::new(bool)`
-            //. The RESULT type picks the cell, and the
-            // operand is vetted against that cell's word: the emitter passes it
-            // to the runtime unchanged, so a mismatch would be a
-            // reinterpretation rather than a coercion. Any other spelling —
-            // a user `static fn new` that happens to return a cell — falls
-            // through to the class path below and is compiled as the call it
-            // is; the emitter keys on the same class name so the two stay in
-            // step.
-            if let Some(cell) = atomic_cell(&e.ty)
-                && method == "new"
-                && builtin_class == Some(cell.type_id())
-            {
-                return matches!(args.as_slice(), [a] if a.ty == cell.word())
-                    && child_supported(&args[0]);
-            }
-            // `BlockingCell<T>::new(v)` / `BlockingRwCell<T>::new(v)`
-            //. Keyed on the class as well as the result
-            // type, for the same reason the atomic constructor above is. The
-            // initial value is a STORE into the cell's element slot, but the
-            // emitter coerces it to a word rather than boxing it, so this is
-            // `assignable_repr` rather than `storable`.
-            if let Some((kind, elem)) = blocking_cell(&e.ty)
-                && method == "new"
-                && builtin_class == Some(kind.type_id())
-            {
-                return matches!(args.as_slice(), [a] if ctx.same_repr(elem, &a.ty))
-                    && child_supported(&args[0]);
-            }
-            // `Mutex<T>::new(v)` / `RwLock<T>::new(v)`.
-            // Same shape as the blocking cells above — the handle is a
-            // one-word cell built from an initial value — and keyed the same
-            // way, on the class as well as the result type.
-            if let Some((_, protected)) = scheduler_lock(&e.ty)
-                && method == "new"
-                && matches!(builtin_class, Some(B::Mutex | B::RwLock))
-            {
-                return matches!(args.as_slice(), [a] if ctx.same_repr(protected, &a.ty))
-                    && child_supported(&args[0]);
-            }
-            // `CancellationToken::new` / `TaskScope::new`
-            //. Keyed on the class as well as the result
-            // type, for the same reason the cell constructor above is.
-            if let Some(handle) = cancellation_handle(&e.ty)
-                && method == "new"
-                && builtin_class == Some(handle.type_id())
-            {
-                return args.is_empty();
+                return constructor.accepts(&e.ty, args, |expected, actual| {
+                    ctx.same_repr(expected, &actual.ty)
+                }) && args.iter().all(&child_supported);
             }
             // The `env`, `fs` and `net` builtin namespaces and the two `f64::`
             // calls: fixed-signature

@@ -787,18 +787,11 @@ impl TypeChecker {
                         self.imported_output_functions
                             .insert(local.to_string(), output);
                     }
-                    if *module == "fs" {
-                        let operation = match *item {
-                            "read_to_string" => Some("fs::read_to_string"),
-                            "write_string" => Some("fs::write_string"),
-                            "exists" => Some("fs::exists"),
-                            "remove_file" => Some("fs::remove_file"),
-                            _ => None,
-                        };
-                        if let Some(operation) = operation {
-                            self.imported_blocking_std_functions
-                                .insert(local.to_string(), operation);
-                        }
+                    if let Some(operation) = crate::stdlib_schema::item(module, item)
+                        .and_then(|item| item.blocking_operation)
+                    {
+                        self.imported_blocking_std_functions
+                            .insert(local.to_string(), operation);
                     }
                 }
                 ["std", module] => {

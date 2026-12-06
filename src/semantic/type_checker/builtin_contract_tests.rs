@@ -267,3 +267,112 @@ fn builtin_contract_combinators_retain_bypassed_payloads() {
         );
     }
 }
+
+#[test]
+fn constructor_catalog_contexts_and_errors() {
+    for (ty, valid, invalid) in [
+        ("Map<String, i64>", "Map::new()", "Map::new(1)"),
+        ("Channel<i64>", "Channel::new()", "Channel::new(1)"),
+        (
+            "Channel<i64>",
+            "Channel::with_capacity(1)",
+            "Channel::with_capacity(true)",
+        ),
+        ("Mutex<i64>", "Mutex::new(1)", "Mutex<i64>::new(true)"),
+        ("RwLock<i64>", "RwLock::new(1)", "RwLock<i64>::new(true)"),
+        (
+            "BlockingCell<i64>",
+            "BlockingCell::new(1)",
+            "BlockingCell<i64>::new(true)",
+        ),
+        (
+            "BlockingRwCell<i64>",
+            "BlockingRwCell::new(1)",
+            "BlockingRwCell<i64>::new(true)",
+        ),
+        ("AtomicI64", "AtomicI64::new(1)", "AtomicI64::new(true)"),
+        ("AtomicBool", "AtomicBool::new(true)", "AtomicBool::new(1)"),
+        (
+            "CancellationToken",
+            "CancellationToken::new()",
+            "CancellationToken::new(1)",
+        ),
+        ("TaskScope", "TaskScope::new()", "TaskScope::new(1)"),
+    ] {
+        for (call, succeeds) in [(valid, true), (invalid, false)] {
+            let source =
+                format!("import std::collections::Map; fn test() {{ let value: {ty} = {call}; }}");
+            let errors: Vec<_> = check_source(&source)
+                .into_iter()
+                .filter(|d| d.severity == crate::diagnostics::Severity::Error)
+                .collect();
+            assert_eq!(errors.is_empty(), succeeds, "{source}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn builtin_catalog_fs_blocking_effects() {
+    use crate::diagnostics::{ErrorCode, Severity};
+    for (name, args, blocking) in [
+        ("temp_path", "\"name\"", false),
+        ("read_to_string", "\"path\"", true),
+        ("write_string", "\"path\", \"contents\"", true),
+        ("exists", "\"path\"", true),
+        ("remove_file", "\"path\"", true),
+        ("read_to_string_async", "\"path\"", false),
+        ("write_string_async", "\"path\", \"contents\"", false),
+        ("exists_async", "\"path\"", false),
+        ("remove_file_async", "\"path\"", false),
+    ] {
+        for (import, callee) in [
+            ("import std::fs;".to_string(), format!("fs::{name}")),
+            (
+                "import std::fs as files;".to_string(),
+                format!("files::{name}"),
+            ),
+        ] {
+            let source = format!(
+                "{import} fn test() {{ let m=Mutex::new(0); lock m as value {{ {callee}({args}); }} }}"
+            );
+            let errors: Vec<_> = check_source(&source)
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+            assert_eq!(
+                errors.iter().any(|d| d.code == ErrorCode::E2604),
+                blocking,
+                "{source}: {errors:?}"
+            );
+            assert!(
+                errors.iter().all(|d| d.code == ErrorCode::E2604),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn builtin_catalog_fs_item_import_metadata() {
+    for item in crate::stdlib_schema::module("fs").unwrap().items {
+        for alias in [false, true] {
+            let local = if alias { "operation" } else { item.name };
+            let source = if alias {
+                format!("import std::fs::{} as operation; fn test() {{}}", item.name)
+            } else {
+                format!("import std::fs::{}; fn test() {{}}", item.name)
+            };
+            let (program, errors) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                    .parse();
+            assert!(errors.is_empty());
+            let mut checker = super::TypeChecker::new();
+            checker.check_program(&program);
+            assert_eq!(
+                checker.imported_blocking_std_functions.get(local).copied(),
+                item.blocking_operation,
+                "{source}"
+            );
+        }
+    }
+}

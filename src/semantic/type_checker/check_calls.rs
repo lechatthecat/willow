@@ -622,9 +622,8 @@ impl TypeChecker {
             && name == expected_name
             && args.len() == expected_args.len()
             && args.iter().all(|arg| *arg == Type::Void)
-            && ((B::from_name(name) == Some(B::Map) && call.method == "new")
-                || (B::from_name(name) == Some(B::Channel)
-                    && matches!(call.method.as_str(), "new" | "with_capacity")))
+            && BuiltinConstructor::lookup(B::from_name(name), &call.method)
+                .is_some_and(BuiltinConstructor::contextual_placeholders)
         {
             return expected.clone();
         }
@@ -2167,17 +2166,11 @@ impl TypeChecker {
                 ),
                 Expr::StaticCall(s) => (
                     s.args.as_slice(),
-                    s.method == "new"
-                        && self
-                            .resolve_static_call_class_quiet(&s.class)
-                            .as_deref()
-                            .and_then(B::from_name)
-                            .is_some_and(|kind| {
-                                matches!(
-                                    kind,
-                                    B::Mutex | B::RwLock | B::BlockingCell | B::BlockingRwCell
-                                )
-                            }),
+                    self.resolve_static_call_class_quiet(&s.class)
+                        .as_deref()
+                        .and_then(B::from_name)
+                        .and_then(|class| BuiltinConstructor::lookup(Some(class), &s.method))
+                        .is_some_and(BuiltinConstructor::transfers),
                 ),
                 _ => unreachable!(),
             };

@@ -226,7 +226,7 @@ impl TypeChecker {
         let Expr::StaticCall(call) = value else {
             return false;
         };
-        call.method == "new"
+        crate::stdlib_schema::is_empty_array_constructor(&call.method)
             && call.type_args.is_empty()
             && self
                 .resolve_static_call_class_quiet(&call.class)

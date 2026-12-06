@@ -3,6 +3,7 @@
 //! local copy, and no handle may leave the function. Unknown uses keep locks.
 use crate::ir::ir_variants;
 use crate::ir::lowered::{LirFunction, LirInst, LirOperand, LirRvalue, Terminator};
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use crate::semantic::builtin_types::{self, BuiltinTypeId};
 use crate::semantic::ids::SemanticType as Type;
 use crate::semantic::intrinsics::Intrinsic;
@@ -80,9 +81,8 @@ pub(super) fn confined_scalar_maps(f: &LirFunction) -> bool {
                                 args,
                                 ..
                             } => {
-                                crate::semantic::builtin_types::resolve_name(class)
-                                    == Some(crate::semantic::builtin_types::BuiltinTypeId::Map)
-                                    && method == "new"
+                                BuiltinConstructor::resolve(class, method)
+                                    == Some(BuiltinConstructor::Map)
                                     && args.is_empty()
                             }
                             ir_variants!(

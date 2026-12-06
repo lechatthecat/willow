@@ -402,6 +402,8 @@ impl TypeChecker {
 
     fn record_array_method_owner(&mut self, call: &MethodCallExpr, spelling: &str, owner: &str) {
         let owner = TypeId::from_source_name(owner);
+        self.builtin_calls
+            .record_array_storage(call.id, spelling, call.args.len(), false);
         self.static_call_classes.insert(call.id, owner);
         self.record_spawnable_lock_effect_call(
             FunctionId::method(owner, spelling),

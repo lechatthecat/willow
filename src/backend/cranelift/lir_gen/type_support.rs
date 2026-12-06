@@ -1,6 +1,8 @@
 //! Type representation and layout eligibility.
 
 use super::*;
+#[cfg(test)]
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use crate::semantic::ids::is_self_type_name;
 
 pub(super) fn scalar(ty: &Type) -> bool {
@@ -119,7 +121,7 @@ fn empty_map_type(ty: &Type) -> bool {
 #[cfg(test)]
 pub(super) fn is_fresh_empty_map(e: &HirExpr) -> bool {
     matches!(&e.kind, HirExprKind::StaticCall { class, method, args }
-        if crate::semantic::builtin_types::resolve_name(class) == Some(crate::semantic::builtin_types::BuiltinTypeId::Map) && method == "new" && args.is_empty())
+        if BuiltinConstructor::resolve(class, method) == Some(BuiltinConstructor::Map) && args.is_empty())
         && empty_map_type(&e.ty)
 }
 

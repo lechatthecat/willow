@@ -249,3 +249,13 @@ fn output_identity_imported_calls_survive_cache_and_alias_changes() {
         }
     }
 }
+
+#[test]
+fn builtin_constructor_catalog_example_debug_and_release() {
+    let source = include_str!("../../example/builtin_constructors.wi");
+    let expected = "11\nchannel\nbounded\nmutex\nrwlock\ncell\nrwcell\n42\ntrue\nfalse\nfalse\n7\n";
+    runs(source, expected);
+    let (out, ok) = compile_and_run_release(source);
+    assert!(ok, "{out}");
+    assert_eq!(out, expected);
+}

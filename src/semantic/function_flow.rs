@@ -15,6 +15,7 @@ use crate::parser::{
     ast::*,
     iter::{AstEvent, AstWalk},
 };
+use crate::semantic::intrinsics::{BuiltinCalls, StorageFlow};
 use crate::semantic::{
     builtin_types::BuiltinTypeId,
     ids::{FunctionId, TypeId},
@@ -70,6 +71,7 @@ struct Builder<'a> {
     forwarded: HashMap<Span, usize>,
     types: &'a IdMap<ExprId, Type>,
     resolved: &'a IdMap<ExprId, Option<FunctionId>>,
+    builtin_calls: &'a BuiltinCalls,
     super_calls: HashMap<Span, FunctionId>,
     escape: usize,
 }
@@ -320,11 +322,7 @@ impl Builder<'_> {
                                 self.invoke(e, &c.args, out);
                             }
                         }
-                        Expr::MethodCall(c) => {
-                            if !self.collection(c, out) {
-                                self.invoke(e, &c.args, out);
-                            }
-                        }
+                        Expr::MethodCall(c) => self.invoke(e, &c.args, out),
                         Expr::StaticCall(c) => self.invoke(e, &c.args, out),
                         Expr::New(c) => self.invoke(e, &c.args, out),
                         Expr::Var(..)
@@ -415,30 +413,40 @@ impl Builder<'_> {
         }
     }
 
-    /// Summaries for standard array storage operations. They store callbacks;
-    /// they do not invoke or export those callbacks. Other receiver operations
-    /// retain the external-storage fallback in `invoke`.
-    fn collection(&mut self, call: &MethodCallExpr, out: usize) -> bool {
-        if !matches!(self.types.get(&call.object.id()), Some(Type::Array(_))) {
+    /// Consume checked storage identities, including source-backed Array
+    /// summaries recorded by the checker from the standard-library catalog.
+    fn collection(
+        &mut self,
+        id: ExprId,
+        object: Option<&Expr>,
+        args: &[CallArg],
+        out: usize,
+    ) -> bool {
+        let Some(flow) = self.builtin_calls.storage_flow(&id) else {
             return false;
-        }
-        let stored = match call.method.as_str() {
-            "push" | "fill" => Some(0),
-            "insert" => Some(1),
-            "pop" | "remove" => {
-                let receiver = self.expr(&call.object);
-                self.solver.edge(receiver, out);
-                return true;
-            }
-            // These operations cannot introduce new element values.
-            "len" | "swap" | "sort" | "index_of" | "contains" | "content_equals" | "join"
-            | "to_string" => return true,
-            _ => return false,
         };
-        if let Some(value) = stored.and_then(|index| call.args.get(index)) {
+        match flow {
+            StorageFlow::StoreArgument(index) => {
+                if let (Some(value), Some(object)) = (args.get(index), object) {
+                    let source = self.expr(&value.expr);
+                    let receiver = self.expr(object);
+                    self.solver.edge(source, receiver);
+                }
+            }
+            StorageFlow::ReceiverToResult | StorageFlow::ReceiverAndArgumentToResult(_) => {
+                if let Some(object) = object {
+                    let receiver = self.expr(object);
+                    self.solver.edge(receiver, out);
+                }
+            }
+            StorageFlow::ArgumentToResult(_) | StorageFlow::Empty | StorageFlow::NoElements => {}
+        }
+        if let StorageFlow::ArgumentToResult(index)
+        | StorageFlow::ReceiverAndArgumentToResult(index) = flow
+            && let Some(value) = args.get(index)
+        {
             let source = self.expr(&value.expr);
-            let receiver = self.expr(&call.object);
-            self.solver.edge(source, receiver);
+            self.solver.edge(source, out);
         }
         true
     }
@@ -474,6 +482,14 @@ impl Builder<'_> {
     }
 
     fn invoke(&mut self, e: &Expr, args: &[CallArg], out: usize) {
+        let summarized = match e {
+            Expr::MethodCall(call) => self.collection(call.id, Some(&call.object), args, out),
+            Expr::StaticCall(call) => self.collection(call.id, None, args, out),
+            _ => false,
+        };
+        if summarized {
+            return;
+        }
         let target = self.resolved.get(&e.id()).copied().flatten();
         if self.invoke_target(target, args, out, e.span()) {
             if matches!(e, Expr::MethodCall(_))
@@ -506,6 +522,7 @@ pub(crate) fn resolve(
     program: &Program,
     types: &IdMap<ExprId, Type>,
     calls: &IdMap<ExprId, Option<FunctionId>>,
+    builtin_calls: &BuiltinCalls,
     inputs: &mut IndirectInputs,
 ) -> bool {
     if inputs.calls.is_empty() {
@@ -524,6 +541,7 @@ pub(crate) fn resolve(
         forwarded: HashMap::new(),
         types,
         resolved: calls,
+        builtin_calls,
         super_calls: inputs.super_calls.iter().copied().collect(),
         escape: 0,
     };

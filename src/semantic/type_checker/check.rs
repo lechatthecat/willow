@@ -454,6 +454,8 @@ impl TypeChecker {
                 return Self::error_type();
             }
             self.check_collection_type_imported(B::Array.source_name(), s.span);
+            self.builtin_calls
+                .record_array_storage(s.id, &s.method, s.args.len(), true);
             if context.checked
                 && (!s.type_args.is_empty() || !matches!(context.expected, Some(Type::Array(_))))
             {
@@ -592,10 +594,9 @@ impl TypeChecker {
         // Only a lock constructor can use a result hint in the remaining
         // static resolvers. All ordinary argument checks already ran.
         if context.checked {
-            let lock_context = s.method == "new"
-                && s.type_args.is_empty()
+            let lock_context = s.type_args.is_empty()
                 && matches!(context.expected, Some(Type::Generic(name, args)) if args.len() == 1
-                    && matches!(B::from_name(name), Some(B::Mutex | B::RwLock | B::BlockingCell | B::BlockingRwCell))
+                    && BuiltinConstructor::resolve(name, &s.method).is_some_and(BuiltinConstructor::transfers)
                     && self.resolve_static_call_class_quiet(&s.class).as_deref() == Some(name));
             if !lock_context {
                 return self.reuse_checked_type(s.id);
@@ -1987,23 +1988,14 @@ impl TypeChecker {
     /// worker. Their `_async` counterparts only create a Task here and suspend
     /// later when joined, so they are intentionally absent.
     fn record_static_builtin_lock_effect(&mut self, call: &StaticCallExpr) {
-        let is_fs = call.class == "fs"
-            || call.class == "std::fs"
-            || self
-                .imported_std_modules
-                .get(&call.class)
-                .is_some_and(|module| module.module == "fs");
-        if !is_fs {
-            return;
-        }
-        let operation = match call.method.as_str() {
-            "read_to_string" => Some("fs::read_to_string"),
-            "write_string" => Some("fs::write_string"),
-            "exists" => Some("fs::exists"),
-            "remove_file" => Some("fs::remove_file"),
-            _ => None,
-        };
-        if let Some(operation) = operation {
+        let module = self
+            .imported_std_modules
+            .get(&call.class)
+            .map(|module| module.module.as_str())
+            .unwrap_or_else(|| call.class.strip_prefix("std::").unwrap_or(&call.class));
+        if let Some(operation) = crate::stdlib_schema::item(module, &call.method)
+            .and_then(|item| item.blocking_operation)
+        {
             self.record_direct_lock_effect(call.span, operation, LockEffectKind::Block);
         }
     }

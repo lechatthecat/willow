@@ -11,7 +11,7 @@
 //! anything taken under it. Nesting two such locks of one type is then a cycle,
 //! while a parent reached before its differently typed child is ordered.
 use crate::id_collections::IdMap;
-use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
@@ -265,10 +265,8 @@ impl Analysis<'_> {
                 .cloned()
                 .unwrap_or_default(),
             Expr::StaticCall(call)
-                if matches!(
-                    Builtin::from_name(call.class.as_str()),
-                    Some(Builtin::Mutex | Builtin::RwLock)
-                ) && call.method == "new" =>
+                if BuiltinConstructor::resolve(&call.class, &call.method)
+                    .is_some_and(BuiltinConstructor::scheduler_lock) =>
             {
                 Identity {
                     class: Some(Class::Allocation(expr.id())),
@@ -350,10 +348,8 @@ impl Analysis<'_> {
             Expr::Call(call) if locals.contains_key(&call.callee) => Some(self.opaque),
             Expr::Call(call) => self.target_node(FunctionId::free_from_source_name(&call.callee)),
             Expr::StaticCall(call)
-                if matches!(
-                    Builtin::from_name(call.class.as_str()),
-                    Some(Builtin::Mutex | Builtin::RwLock)
-                ) && call.method == "new" =>
+                if BuiltinConstructor::resolve(&call.class, &call.method)
+                    .is_some_and(BuiltinConstructor::scheduler_lock) =>
             {
                 None
             }
@@ -600,7 +596,7 @@ pub(crate) fn collect(
             )),
             Item::Class(class) => {
                 for field in &class.fields {
-                    if field.is_static() && !field.is_mut() && field.initializer.as_ref().is_some_and(|expr| matches!(expr, Expr::StaticCall(call) if matches!(Builtin::from_name(call.class.as_str()), Some(Builtin::Mutex | Builtin::RwLock)) && call.method == "new")) {
+                    if field.is_static() && !field.is_mut() && field.initializer.as_ref().is_some_and(|expr| matches!(expr, Expr::StaticCall(call) if BuiltinConstructor::resolve(&call.class, &call.method).is_some_and(BuiltinConstructor::scheduler_lock))) {
                         analysis.globals.insert((class.name.clone(), field.name.clone()), Identity {
                             class: Some(Class::Global(field.span)), same: Some(field.span),
                         });

@@ -3,6 +3,7 @@
 //! Shared and mutable scalar declarations are supported; this pass still rejects task
 //! escape independently of the declaration restrictions for other references.
 use crate::id_collections::{IdMap, IdSet};
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use std::collections::{HashMap, HashSet};
 
 use super::builtin_types::{self, BuiltinTypeId};
@@ -756,7 +757,7 @@ impl<'a> WalkState<'a> {
             return;
         };
         if let Some(name) = binding
-            && matches!(root, Expr::StaticCall(c) if c.spawn.is_none() && BuiltinTypeId::from_name(&c.class) == Some(BuiltinTypeId::TaskScope) && c.method == "new" && c.args.is_empty())
+            && matches!(root, Expr::StaticCall(c) if c.spawn.is_none() && BuiltinConstructor::resolve(&c.class, &c.method) == Some(BuiltinConstructor::TaskScope) && c.args.is_empty())
         {
             let scope = self.task_scopes.len();
             self.task_scopes.push(TaskScopeState {

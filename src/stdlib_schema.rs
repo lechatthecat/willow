@@ -113,6 +113,8 @@ pub enum StdItemKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StdItemSchema {
+    /// Synchronous operation executed on the current worker, if any.
+    pub blocking_operation: Option<&'static str>,
     pub name: &'static str,
     pub kind: StdItemKind,
 }
@@ -127,6 +129,7 @@ macro_rules! std_type {
     ($name:literal, $arity:literal, $builtin:literal) => {
         StdItemSchema {
             name: $name,
+            blocking_operation: None,
             kind: StdItemKind::Type {
                 type_params: $arity,
                 builtin_name: $builtin,
@@ -136,9 +139,16 @@ macro_rules! std_type {
 }
 
 macro_rules! std_function {
+    (blocking $module:literal, $name:literal, [$($param:expr),* $(,)?] -> $ret:expr) => {
+        StdItemSchema {
+            blocking_operation: Some(concat!($module, "::", $name)),
+            ..std_function!($name, [$($param),*] -> $ret)
+        }
+    };
     ($name:literal, [$($param:expr),* $(,)?] -> $ret:expr) => {
         StdItemSchema {
             name: $name,
+            blocking_operation: None,
             kind: StdItemKind::Function {
                 params: &[$($param),*],
                 return_type: $ret,
@@ -165,6 +175,7 @@ const STREAM_IO: StdType = T::Result(&TCP_STREAM, &IO_ERROR);
 const COLLECTIONS: &[StdItemSchema] = &[
     StdItemSchema {
         name: "Array",
+        blocking_operation: None,
         kind: StdItemKind::SourceType,
     },
     std_type!("Map", 2, "Map"),
@@ -182,10 +193,10 @@ const IO: &[StdItemSchema] = &[
 // file operations on the bounded blocking pool and return scheduler Tasks.
 const FS: &[StdItemSchema] = &[
     std_function!("temp_path", [T::String] -> T::String),
-    std_function!("read_to_string", [T::String] -> STRING_IO),
-    std_function!("write_string", [T::String, T::String] -> VOID_IO),
-    std_function!("exists", [T::String] -> T::Bool),
-    std_function!("remove_file", [T::String] -> VOID_IO),
+    std_function!(blocking "fs", "read_to_string", [T::String] -> STRING_IO),
+    std_function!(blocking "fs", "write_string", [T::String, T::String] -> VOID_IO),
+    std_function!(blocking "fs", "exists", [T::String] -> T::Bool),
+    std_function!(blocking "fs", "remove_file", [T::String] -> VOID_IO),
     std_function!("read_to_string_async", [T::String] -> T::Task(&STRING_IO)),
     std_function!("write_string_async", [T::String, T::String] -> T::Task(&VOID_IO)),
     std_function!("exists_async", [T::String] -> T::Task(&T::Bool)),
@@ -830,6 +841,39 @@ mod recursive_schema_tests {
         assert_ne!(ast(STRING_IO), ast(StdType::Task(&STRING_IO)));
         assert_ne!(ast(LISTENER_IO), ast(STREAM_IO));
     }
+}
+
+/// The source-backed empty constructor is the only Array call whose omitted
+/// element type can be supplied by the surrounding expression.
+pub(crate) fn is_empty_array_constructor(method: &str) -> bool {
+    array_storage_flow(method, 0, true) == Some(crate::semantic::intrinsics::StorageFlow::Empty)
+}
+
+/// Storage summaries for the bundled Array API across compilation-unit
+/// boundaries. These describe element flow, not method dispatch: signatures
+/// and implementations still come from the bundled declaration. The checker
+/// records a summary only for a resolved Array call with this arity.
+/// Methods that invoke callbacks (such as sort_by) retain ordinary call analysis.
+pub(crate) fn array_storage_flow(
+    method: &str,
+    arity: usize,
+    is_static: bool,
+) -> Option<crate::semantic::intrinsics::StorageFlow> {
+    use crate::semantic::intrinsics::StorageFlow::*;
+    Some(match (is_static, method, arity) {
+        (true, "new", 0) => Empty,
+        (true, "with_len", 2) => ArgumentToResult(1),
+        (false, "push" | "fill", 1) => StoreArgument(0),
+        (false, "insert", 2) => StoreArgument(1),
+        (false, "pop" | "freeze", 0) | (false, "remove", 1) | (false, "slice", 2) => {
+            ReceiverToResult
+        }
+        (false, "concat", 1) => ReceiverAndArgumentToResult(0),
+        (false, "len" | "sort" | "to_string", 0)
+        | (false, "index_of" | "contains" | "content_equals" | "join", 1)
+        | (false, "swap", 2) => NoElements,
+        _ => return None,
+    })
 }
 
 /// Assign only representation metadata and derive a forwarding optimization

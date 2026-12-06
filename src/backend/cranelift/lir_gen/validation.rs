@@ -3,6 +3,7 @@
 use super::*;
 use crate::ir::ir_variants;
 use crate::ir::lowered::LirRvalue;
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use crate::semantic::intrinsics::FreeBuiltin;
 
 #[cfg(test)]
@@ -716,36 +717,10 @@ fn flat_static_call_supported(
     {
         return false;
     }
-    if builtin_class == Some(B::Map) && method == "new" && args.is_empty() {
-        return matches!(lir_collection(result), Some((LirCollection::Map, _)));
-    }
-    if builtin_class == Some(B::Channel) && builtin_types::unary_arg(result, B::Channel).is_some() {
-        return (method == "new" && args.is_empty())
-            || (method == "with_capacity" && args == [Type::I64]);
-    }
-    if let Some(cell) = atomic_cell(result)
-        && builtin_class == Some(cell.type_id())
-        && method == "new"
-    {
-        return args == [cell.word()];
-    }
-    if let Some((kind, elem)) = blocking_cell(result)
-        && builtin_class == Some(kind.type_id())
-        && method == "new"
-    {
-        return args.len() == 1 && ctx.same_repr(elem, &args[0]);
-    }
-    if let Some((_, elem)) = scheduler_lock(result)
-        && matches!(builtin_class, Some(B::Mutex | B::RwLock))
-        && method == "new"
-    {
-        return args.len() == 1 && ctx.same_repr(elem, &args[0]);
-    }
-    if let Some(handle) = cancellation_handle(result)
-        && builtin_class == Some(handle.type_id())
-        && method == "new"
-    {
-        return args.is_empty();
+    if let Some(constructor) = BuiltinConstructor::lookup(builtin_class, method) {
+        return constructor.accepts(result, args, |expected, actual| {
+            ctx.same_repr(expected, actual)
+        });
     }
     if let Some(entry) =
         namespace_builtin_call(ctx.known_modules, ctx.builtin_module_aliases, class, method)

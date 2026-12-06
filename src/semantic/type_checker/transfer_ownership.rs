@@ -14,6 +14,7 @@ use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
 
 use super::{Intrinsic, TypeChecker};
 use crate::compiler_db::effects::{ConditionalOwnership, LoanRetention, TaskMethodCall};
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use crate::semantic::ids::FunctionId;
 
 /// Semantic identity for ownership findings, independent of diagnostic prose.
@@ -1008,8 +1009,8 @@ impl TypeChecker {
         // a user helper returning Result may retain its inputs.
         let owner = self.resolve_static_call_class_quiet(&call.class);
         let builtin = owner.as_deref().and_then(B::from_name);
-        if builtin == Some(B::TaskScope)
-            && call.method == "new"
+        let constructor = BuiltinConstructor::lookup(builtin, &call.method);
+        if constructor == Some(BuiltinConstructor::TaskScope)
             && call.args.is_empty()
             && call.spawn.is_none()
         {
@@ -1018,15 +1019,11 @@ impl TypeChecker {
             }
             return;
         }
-        let transfers = call.method == "new"
-            && matches!(
-                builtin,
-                Some(B::Mutex | B::RwLock | B::BlockingCell | B::BlockingRwCell)
-            );
+        let transfers = constructor.is_some_and(BuiltinConstructor::transfers);
         // Source Array constructors dispatch to a specialized
         // provider class. Match its recorded target identity,
         // rather than accepting every method returning Array.
-        let array_constructor = call.method == "new"
+        let array_constructor = crate::stdlib_schema::is_empty_array_constructor(&call.method)
             && self
                 .expr_types
                 .get(&expr.id())
@@ -1037,7 +1034,7 @@ impl TypeChecker {
                 });
         let aggregate = self.static_call_enum_key(&call.class).is_some()
             || array_constructor
-            || (call.method == "new" && matches!(builtin, Some(B::Array | B::Map)));
+            || constructor == Some(BuiltinConstructor::Map);
         // A checked `@sending` result never aliases the call's arguments.
         let sending = self.local.sending_results.contains(&call.id);
         let callee = self.known_callee(state, expr);

@@ -4,7 +4,7 @@ use crate::ir::lowered::{
     HirCallBinding, LoweringDeclarations, ParameterType, ProjectedParameter, ResolvedSignature,
     match_bound_parameter,
 };
-use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use crate::semantic::intrinsics::FreeBuiltin;
 use std::borrow::Cow;
 
@@ -96,64 +96,14 @@ fn static_call<'a>(
     {
         return false;
     }
-    let class_name = class.to_string();
-    let builtin = Builtin::from_name(&class_name);
-    let valid = match (builtin, method, args) {
-        (
-            Some(Builtin::Map | Builtin::Channel | Builtin::CancellationToken | Builtin::TaskScope),
-            "new",
-            [],
-        ) => true,
-        (Some(Builtin::Channel), "with_capacity", [arg]) => arg.ty == Type::I64,
-        (id, "new", [arg])
-            if matches!(
-                id,
-                Some(
-                    Builtin::AtomicI64
-                        | Builtin::AtomicBool
-                        | Builtin::Mutex
-                        | Builtin::RwLock
-                        | Builtin::BlockingCell
-                        | Builtin::BlockingRwCell
-                )
-            ) || matches!(class_name.as_str(), "CellI64" | "CellBool") =>
-        {
-            use crate::semantic::builtin_types;
-            matches!(result, Type::Generic(name, payloads) if name == class && matches!(payloads.as_slice(), [ty] if argument_coercible(ty, arg, callables.resolution)))
-                || builtin_types::resolve(result)
-                    .filter(|resolved| {
-                        !matches!(
-                            resolved.id,
-                            Builtin::Mutex | Builtin::RwLock | Builtin::Range
-                        )
-                    })
-                    .is_some_and(|resolved| {
-                        resolved
-                            .args
-                            .first()
-                            .is_some_and(|ty| argument_coercible(ty, arg, callables.resolution))
-                    })
-                || matches!(
-                    (id, &arg.ty),
-                    (Some(Builtin::AtomicI64), Type::I64) | (Some(Builtin::AtomicBool), Type::Bool)
-                )
-                || matches!(
-                    (class_name.as_str(), &arg.ty),
-                    ("CellI64", Type::I64) | ("CellBool", Type::Bool)
-                )
-        }
-        (None, "new", []) if matches!(class_name.as_str(), "CancelToken" | "CancelSource") => true,
-        // Only these builtin constructor and argument shapes have flat lowering.
-        _ => false,
-    };
+    let constructor = BuiltinConstructor::resolve(class, method);
+    let valid = constructor.is_some_and(|constructor| {
+        constructor.accepts(result, args, |ty, arg| {
+            argument_coercible(ty, arg, callables.resolution)
+        })
+    });
     if valid
-        && method == "new"
-        && matches!(
-            builtin,
-            Some(
-                Builtin::Mutex | Builtin::RwLock | Builtin::BlockingCell | Builtin::BlockingRwCell
-            )
-        )
+        && constructor.is_some_and(BuiltinConstructor::transfers)
         && let Type::Generic(_, params) = result
     {
         for (arg, target) in args.iter().zip(params) {
@@ -857,7 +807,7 @@ fn lower_blocks_with(
             }
             match &mut inst {
                 SourceInst::Let { value, ty, .. } => {
-                    if matches!(&value.kind, HirExprKind::StaticCall { class, method, args } if crate::semantic::builtin_types::resolve_name(class) == Some(crate::semantic::builtin_types::BuiltinTypeId::Map) && method == "new" && args.is_empty())
+                    if matches!(&value.kind, HirExprKind::StaticCall { class, method, args } if BuiltinConstructor::resolve(class, method) == Some(BuiltinConstructor::Map) && args.is_empty())
                     {
                         value.ty = ty.clone();
                     }

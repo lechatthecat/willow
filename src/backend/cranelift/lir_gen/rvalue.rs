@@ -3,6 +3,7 @@
 use super::*;
 use crate::ir::ir_variants;
 use crate::ir::lowered::LirOperand;
+use crate::semantic::builtin_constructors::BuiltinConstructor;
 use willow_abi::runtime_symbols::names as rt;
 
 impl<'a, 'b> FuncGen<'a, 'b> {
@@ -1507,14 +1508,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     ) -> cranelift_codegen::ir::Value {
         let resolved_class = self.static_call_class_name(class);
         let class = resolved_class.as_str();
-        let builtin_class = B::from_name(class);
-        if builtin_class == Some(B::Map) && method == "new" {
+        let constructor = BuiltinConstructor::lookup(B::from_name(class), method);
+        if constructor == Some(BuiltinConstructor::Map) {
             let (key, value) = builtin_types::binary_args(ret_ty, B::Map)
                 .expect("map constructor must carry checked type arguments");
             return self.emit_map_new(key, value);
         }
-        if builtin_class == Some(B::Channel)
-            && let Type::Generic(_, type_args) = ret_ty
+        if matches!(
+            constructor,
+            Some(BuiltinConstructor::Channel | BuiltinConstructor::BoundedChannel)
+        ) && let Type::Generic(_, type_args) = ret_ty
             && let Some(element_ty) = type_args.first()
         {
             let is_ref = self.builder.ins().iconst(
@@ -1526,33 +1529,30 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     ),
                 ),
             );
-            if method == "new" {
+            if constructor == Some(BuiltinConstructor::Channel) {
                 return self.emit_value_runtime_call(rt::willow_channel_new, &[is_ref]);
             }
-            if method == "with_capacity" {
+            if constructor == Some(BuiltinConstructor::BoundedChannel) {
                 let capacity = args[0];
                 return self
                     .emit_value_runtime_call(rt::willow_channel_new_bounded, &[is_ref, capacity]);
             }
         }
         if let Some(handle) = cancellation_handle(ret_ty)
-            && method == "new"
-            && builtin_class == Some(handle.type_id())
+            && constructor.is_some_and(|c| c.class() == handle.type_id())
         {
             let runtime = handle.constructor();
             return self.emit_value_runtime_call(runtime, &[]);
         }
         if let Some(cell) = atomic_cell(ret_ty)
-            && method == "new"
-            && builtin_class == Some(cell.type_id())
+            && constructor.is_some_and(|c| c.class() == cell.type_id())
         {
             let initial = args[0];
             let runtime = cell.constructor();
             return self.emit_value_runtime_call(runtime, &[initial]);
         }
         if let Some((kind, elem)) = blocking_cell(ret_ty)
-            && method == "new"
-            && builtin_class == Some(kind.type_id())
+            && constructor.is_some_and(|c| c.class() == kind.type_id())
         {
             // The runtime allocates the cell on the GC heap  and
             // roots a reference word itself across that allocation, so no
@@ -1569,8 +1569,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             return self.emit_value_runtime_call(runtime, &[word, flag]);
         }
         if let Some((runtime, protected)) = scheduler_lock(ret_ty)
-            && method == "new"
-            && matches!(builtin_class, Some(B::Mutex | B::RwLock))
+            && constructor.is_some_and(BuiltinConstructor::scheduler_lock)
         {
             let protected = protected.clone();
             let mut initial = self.emit_to_storage_word(args[0], &protected);

@@ -65,6 +65,7 @@ fn function_flow_storage_constraint_construction_is_linear() {
             forwarded: HashMap::new(),
             types: &types,
             resolved: &resolved,
+            builtin_calls: &BuiltinCalls::default(),
             super_calls,
             escape: 0,
         };
@@ -139,6 +140,7 @@ fn function_flow_field_binding_construction_is_linear() {
             forwarded: HashMap::new(),
             types: &types,
             resolved: &resolved,
+            builtin_calls: &BuiltinCalls::default(),
             super_calls: HashMap::new(),
             escape: 0,
         };
