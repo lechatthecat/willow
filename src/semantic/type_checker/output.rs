@@ -37,8 +37,6 @@ impl TypeChecker {
             Expr::StaticCall(call) => (&call.args, &call.type_args),
             _ => unreachable!(),
         };
-        let name = output.name();
-        self.check_call_argument_count(name, 1, args.len(), expr.span());
         if !types.is_empty() {
             self.generic_error(
                 expr.span(),

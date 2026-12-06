@@ -265,9 +265,16 @@ fn format_expr(e: &HirExpr) -> String {
                 .join(", ");
             format!("{callee}({args})")
         }
-        HirExprKind::Print { value, newline } => {
+        HirExprKind::Print { values, newline } => {
             let name = if *newline { "println" } else { "print" };
-            format!("{name}({})", format_expr(value))
+            format!(
+                "{name}({})",
+                values
+                    .iter()
+                    .map(format_expr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         }
         HirExprKind::Array { elements } => {
             let items = elements

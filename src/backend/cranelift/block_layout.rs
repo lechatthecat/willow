@@ -308,6 +308,29 @@ mod tests {
         functions
     }
 
+    #[test]
+    fn multi_output_descriptor_stores_scale_linearly() {
+        let mut fixed_stores = None;
+        for arguments in [2, 8, 32, 128] {
+            let values = std::iter::repeat_n("n", arguments)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let source =
+                format!("fn show(n: i64) {{ println({values}); }} fn main() {{ show(42); }}");
+            let functions = compiled_named_function(&source, "show");
+            let function = &functions[0];
+            let stores = function
+                .layout
+                .blocks()
+                .flat_map(|block| function.layout.block_insts(block))
+                .filter(|&inst| function.dfg.insts[inst].opcode() == Opcode::Store)
+                .count();
+            let fixed = *fixed_stores.get_or_insert(stores - 2 * arguments);
+            assert_eq!(stores, 2 * arguments + fixed, "{}", function.display());
+            eprintln!("arguments={arguments} descriptor_stores={stores}");
+        }
+    }
+
     fn helper_publication_symbols(function: &Function) -> Vec<cranelift_codegen::ir::GlobalValue> {
         use cranelift_codegen::ir::{InstructionData, ValueDef};
         let mut symbols = Vec::new();

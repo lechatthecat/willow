@@ -802,6 +802,8 @@ pub(crate) fn builtin_target_effects(target: &FunctionId) -> Option<RuntimeEffec
         // Union the ABI rows so future overload-specific effects remain sound.
         return Some(
             [
+                rt::willow_print_values,
+                rt::willow_print_scalar,
                 rt::willow_print_i64,
                 rt::willow_println_i64,
                 rt::willow_print_bool,

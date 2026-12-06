@@ -1388,7 +1388,7 @@ fn eligibility_wrapper(leaf: HirExpr, position: usize) -> HirExpr {
         ),
         _ => eligibility_node(
             HirExprKind::Print {
-                value: Box::new(leaf),
+                values: vec![leaf],
                 newline: true,
             },
             Type::Void,

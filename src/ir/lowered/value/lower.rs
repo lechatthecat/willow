@@ -451,7 +451,7 @@ fn scalar<'e>(
         HirExprKind::Unary { .. } => matches!(node.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool),
         HirExprKind::Var(name) => names.contains_key(name),
         HirExprKind::Lambda { captures, .. } => captures.iter().all(|capture| names.contains_key(&capture.source)),
-        HirExprKind::Print { value, .. } => matches!(value.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String | Type::Never),
+        HirExprKind::Print { values, .. } => values.iter().all(|value| matches!(value.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String | Type::Never)),
         HirExprKind::MethodCall { object, method, args, super_class, builtin } => {
             plan.snapshots = true;
             match builtin {

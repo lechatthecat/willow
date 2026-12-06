@@ -430,6 +430,16 @@ error[E0201]: no method `toString` on type `i64`; it was renamed to `to_string`
 A class that declares its own `toString` keeps it; the rule covers the names
 Willow provides. See [method_naming.wi](method_naming.wi).
 
+### Printing several values
+
+`print("x =", 7, true)` writes `x = 7 true`; `println` also appends a newline.
+Both accept zero or more mixed displayable values, with one ASCII space between
+values. `println()` writes a blank line and `print()` writes nothing. Collections
+and records with `to_string() -> String` use their existing display method.
+Argument expressions run in order before the output is written as one unit, so
+concurrent calls do not interleave within a line. Scalar arguments do not need
+individual string conversions. See [print_and_println.wi](print_and_println.wi).
+
 ### Default floating-point display
 
 `println(value)`, `value.to_string()`, `format("{}", value)`, and

@@ -65,6 +65,7 @@ use crate::semantic::intrinsics::{BuiltinMethod, Intrinsic};
 /// borrow one checked unit; no fact maps are cloned at this boundary.
 pub struct SemanticFacts<'a> {
     pub analysis_calls: &'a IdMap<ExprId, Option<crate::semantic::ids::FunctionId>>,
+    pub output_conversions: &'a IdMap<ExprId, ExprId>,
     pub symbols: &'a symbols::SymbolTable,
     pub expr_types: &'a IdMap<ExprId, Type>,
     pub enum_variant_resolutions: &'a IdMap<ExprId, String>,
@@ -80,6 +81,7 @@ impl<'a> SemanticFacts<'a> {
     pub fn from_checker(checker: &'a crate::semantic::TypeChecker) -> Self {
         Self {
             analysis_calls: &checker.analysis_calls,
+            output_conversions: &checker.output_conversions,
             symbols: &checker.symbols,
             expr_types: &checker.expr_types,
             enum_variant_resolutions: &checker.enum_variant_resolutions,
@@ -95,6 +97,7 @@ impl<'a> SemanticFacts<'a> {
     fn lowering(&self) -> PartialCheckerTables<'a> {
         PartialCheckerTables {
             analysis_calls: Some(self.analysis_calls),
+            output_conversions: Some(self.output_conversions),
             checked: true,
             mutable_capture_declarations: Default::default(),
             symbols: Some(self.symbols),
@@ -165,6 +168,7 @@ pub(crate) fn lower_resolution(
 #[derive(Default)]
 pub struct PartialCheckerTables<'a> {
     pub analysis_calls: Option<&'a IdMap<ExprId, Option<crate::semantic::ids::FunctionId>>>,
+    pub output_conversions: Option<&'a IdMap<ExprId, ExprId>>,
     pub(crate) checked: bool,
     /// One unit-wide index, shared by all lowered functions and nested lambdas.
     pub mutable_capture_declarations: std::sync::OnceLock<std::collections::HashSet<Span>>,
@@ -394,6 +398,7 @@ pub fn lower_program_with_partial(
             &PartialCheckerTables {
                 builtin_calls: Some(&builtins),
                 analysis_calls: tables.analysis_calls,
+                output_conversions: tables.output_conversions,
                 checked: tables.checked,
                 mutable_capture_declarations: Default::default(),
                 arm_leaves: tables.arm_leaves.or(Some(&arm_leaves)),

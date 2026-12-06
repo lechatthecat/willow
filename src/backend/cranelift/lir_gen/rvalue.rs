@@ -279,6 +279,61 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         .expect("willow_string_concat_n returns a string")
     }
 
+    /// Fill descriptors after the call preparation, with no intervening GC point.
+    /// The runtime consumes every managed pointer before it can park for stdout.
+    fn emit_print_values(
+        &mut self,
+        function: &LirFunction,
+        values: &[LirOperand],
+        value_types: &[Type],
+        newline: bool,
+    ) {
+        use willow_abi::output;
+        let bytes = u32::try_from(values.len().max(1) * 16).expect("output argument count");
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            bytes,
+            3,
+        ));
+        let ptr_ty = reference_type(self.module.target_config());
+        self.emit_runtime_call_late_args(
+            rt::willow_print_values,
+            |this| {
+                for (index, (value, ty)) in values.iter().zip(value_types).enumerate() {
+                    let kind = match ty {
+                        Type::U64 => output::U64,
+                        Type::Char => output::CHAR,
+                        Type::Bool => output::BOOL,
+                        Type::F64 => output::F64,
+                        Type::String => output::STRING,
+                        _ => output::I64,
+                    };
+                    let offset = (index * 16) as i32;
+                    let kind = this.builder.ins().iconst(types::I64, kind as i64);
+                    this.builder.ins().stack_store(ptr_ty, kind, slot, offset);
+                    let value = this.emit_lir_operand(function, value);
+                    let value = if *ty == Type::F64 {
+                        this.builder
+                            .ins()
+                            .bitcast(types::I64, MemFlagsData::new(), value)
+                    } else if *ty == Type::Bool {
+                        this.builder.ins().uextend(types::I64, value)
+                    } else {
+                        this.widen_integer(value, ty)
+                    };
+                    this.builder
+                        .ins()
+                        .stack_store(ptr_ty, value, slot, offset + 8);
+                }
+                let array = this.builder.ins().stack_addr(ptr_ty, slot, 0);
+                let count = this.builder.ins().iconst(types::I64, values.len() as i64);
+                let newline = this.builder.ins().iconst(types::I8, i64::from(newline));
+                vec![array, count, newline]
+            },
+            |_| {},
+        );
+    }
+
     pub(super) fn emit_lir_rvalue(
         &mut self,
         function: &LirFunction,
@@ -633,8 +688,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     span,
                 )
             }
-            LirRvalue::Print { value, ty, newline } => {
-                let value = self.emit_lir_operand(function, value);
+            LirRvalue::Print {
+                values,
+                types: value_types,
+                newline,
+            } => {
+                if values.len() != 1 {
+                    self.emit_print_values(function, values, value_types, *newline);
+                    return self.builder.ins().iconst(types::I8, 0);
+                }
+                let ty = &value_types[0];
+                let value = self.emit_lir_operand(function, &values[0]);
                 if matches!(ty, Type::Char | Type::U64) {
                     let value = self.widen_integer(value, ty);
                     let kind = self

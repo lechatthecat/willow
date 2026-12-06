@@ -16,6 +16,12 @@ pub const ABI_HASH_64: u64 = abi_hash(&RUNTIME_ABI, 8, CONTRACT_CONSTANTS);
 
 const CONTRACT_CONSTANTS: &[u64] = &[
     CONTRACT_REVISION,
+    output::I64,
+    output::U64,
+    output::CHAR,
+    output::BOOL,
+    output::F64,
+    output::STRING,
     FUNCTION_CODE_MAY_PANIC as u64,
     FUNCTION_CODE_LEAF as u64,
     FUNCTION_CODE_FLAGS as u64,

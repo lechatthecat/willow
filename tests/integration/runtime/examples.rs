@@ -981,7 +981,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ("example/result_propagation.wi", "84\n-1\n52\n-1\n-1\n"),
         (
             "example/print_and_println.wi",
-            "1230\n42\ntrue\nfalsetrue\n",
+            "1230\n42\ntrue\nfalsetrue\nx = 7 true 2.0\njoined values\n\n",
         ),
         (
             "tests/regressions/closure_enum_identity/main.wi",

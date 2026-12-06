@@ -394,8 +394,8 @@ pub enum LirRvalue {
         ty: Type,
     },
     Print {
-        value: LirOperand,
-        ty: Type,
+        values: Vec<LirOperand>,
+        types: Vec<Type>,
         newline: bool,
     },
     IntrinsicCall {
@@ -585,8 +585,8 @@ impl LirRvalue {
             Self::FunctionRef { ty, .. } => destination.ty == *ty && matches!(ty, Type::Fn(..) | Type::Closure(..)),
             Self::Closure { captures, ty: result, .. } => destination.ty == *result
                 && matches!(result, Type::Fn(..) | Type::Closure(..)) && captures.iter().all(|capture| plain_ty(capture).is_some()),
-            Self::Print { value, ty: expected, .. } => destination.ty == Type::Void
-                && plain_ty(value) == Some(expected) && matches!(expected, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String),
+            Self::Print { values, types, .. } => destination.ty == Type::Void
+                && values.len() == types.len() && values.iter().zip(types).all(|(value, expected)| plain_ty(value) == Some(expected) && matches!(expected, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String)),
             Self::DirectCall { args, params, result, .. } => destination.ty == *result
                 && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| arg.ty(locals).as_ref() == Some(param)),
             Self::IndirectCall { callee, args, params, result, spawn, .. } => call_destination(*spawn, result, &destination.ty)
@@ -669,7 +669,6 @@ impl LirRvalue {
             | Self::PrepareMethod {
                 receiver: value, ..
             }
-            | Self::Print { value, .. }
             | Self::Unary { operand: value, .. } => (Some(value), None, &[]),
             Self::CaptureArrayOwner { array, index } | Self::Index { array, index, .. } => {
                 (Some(array), Some(index), &[])
@@ -693,6 +692,7 @@ impl LirRvalue {
                 quiescent,
             } => (Some(quiescent), None, deadlines),
             Self::Closure { captures, .. } => (None, None, captures),
+            Self::Print { values, .. } => (None, None, values),
             Self::StringConcat { parts, .. } => (None, None, parts),
             Self::ConstructorCall { object, args, .. } => (Some(object), None, args),
             Self::EnumMethod { receiver, args, .. }

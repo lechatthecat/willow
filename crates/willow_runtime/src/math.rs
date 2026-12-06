@@ -21,14 +21,21 @@ const PARSE_INVALID_TAG: i64 = 0;
 /// `f64::parse` accepts every output, preserving the sign bit. Explicit
 /// precision formatting uses its own rules.
 pub fn format_f64_shortest(value: f64) -> String {
+    let mut out = String::with_capacity(32);
+    write_f64_shortest(&mut out, value).expect("String formatting cannot fail");
+    out
+}
+
+/// Write default float display without allocating an intermediate String.
+pub(crate) fn write_f64_shortest(out: &mut impl std::fmt::Write, value: f64) -> std::fmt::Result {
     if value.is_nan() {
-        return "NaN".to_string();
+        return out.write_str("NaN");
     }
     if value == f64::INFINITY {
-        return "Infinity".to_string();
+        return out.write_str("Infinity");
     }
     if value == f64::NEG_INFINITY {
-        return "-Infinity".to_string();
+        return out.write_str("-Infinity");
     }
     let mut sci = SciText::default();
     // `{:e}` writes the shortest round-trip digits as `-d.ddde<exp>`.
@@ -37,37 +44,39 @@ pub fn format_f64_shortest(value: f64) -> String {
     let (mantissa, exp) = text.split_once('e').expect("exponent form");
     let exp: i32 = exp.parse().expect("decimal exponent");
     if !(FIXED_MIN_EXP..=FIXED_MAX_EXP).contains(&exp) {
-        return text.to_string();
+        return out.write_str(text);
     }
     let (negative, mantissa) = match mantissa.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, mantissa),
     };
     let (lead, rest) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = lead.len() + rest.len();
-    let mut out = String::with_capacity(digits + exp.unsigned_abs() as usize + 3);
     if negative {
-        out.push('-');
+        out.write_char('-')?;
     }
     if exp < 0 {
-        out.push_str("0.");
-        out.extend(std::iter::repeat_n('0', (-exp - 1) as usize));
-        out.push_str(lead);
-        out.push_str(rest);
+        out.write_str("0.")?;
+        for _ in 0..(-exp - 1) {
+            out.write_char('0')?;
+        }
+        out.write_str(lead)?;
+        out.write_str(rest)?;
     } else {
         let point = exp as usize;
-        out.push_str(lead);
+        out.write_str(lead)?;
         if rest.len() <= point {
-            out.push_str(rest);
-            out.extend(std::iter::repeat_n('0', point - rest.len()));
-            out.push_str(".0");
+            out.write_str(rest)?;
+            for _ in 0..point - rest.len() {
+                out.write_char('0')?;
+            }
+            out.write_str(".0")?;
         } else {
-            out.push_str(&rest[..point]);
-            out.push('.');
-            out.push_str(&rest[point..]);
+            out.write_str(&rest[..point])?;
+            out.write_char('.')?;
+            out.write_str(&rest[point..])?;
         }
     }
-    out
+    Ok(())
 }
 
 /// Smallest and largest decimal exponents printed in fixed notation.

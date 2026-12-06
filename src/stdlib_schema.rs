@@ -185,6 +185,8 @@ const COLLECTIONS: &[StdItemSchema] = &[
 const OPTION: &[StdItemSchema] = &[std_type!("Option", 1, "Option")];
 const RESULT: &[StdItemSchema] = &[std_type!("Result", 2, "Result")];
 const IO: &[StdItemSchema] = &[
+    // Printable is a polymorphic marker, not a fixed parameter signature.
+    // print/println accept zero or more values through the output checker.
     std_function!("println", [T::Printable] -> T::Void),
     std_function!("print", [T::Printable] -> T::Void),
     std_function!("eprintln", [T::Printable] -> T::Void),
@@ -759,7 +761,7 @@ mod recursive_schema_tests {
         );
     }
 
-    /// Perspective 19: `std::io`'s functions take one `Printable` and return
+    /// Perspective 19: `std::io` functions carry the `Printable` marker and return
     /// void. Their parameter is deliberately not lowerable.
     #[test]
     fn p19_io_signatures_are_printable_to_void() {

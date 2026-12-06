@@ -128,6 +128,7 @@ runtime_abi_schema! {
     // Stdout locking, writing and flushing can block the current OS thread.
     // Native formatting allocations do not enter the Willow GC, and I/O
     // failures are fatal rather than recoverable Willow panics.
+    IO_BLOCK; willow_print_values => ([Ptr, I64, I8] -> None);
     IO_BLOCK; willow_print_scalar => ([I64, I64, I8] -> None);
     IO_BLOCK; willow_print_i64 => ([I64] -> None);
     IO_BLOCK; willow_println_i64 => ([I64] -> None);

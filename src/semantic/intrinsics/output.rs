@@ -155,10 +155,88 @@ mod tests {
     }
 
     #[test]
+    fn multi_output_nested_display_has_one_conversion_per_argument() {
+        for depth in [1, 8, 32] {
+            let mut argument = "new Record()".to_string();
+            for _ in 0..depth {
+                argument =
+                    format!("(|| -> Record {{ println({argument}); return new Record(); }})()");
+            }
+            let source = format!(
+                "class Record {{ pub fn to_string(self) -> String {{ return \"record\"; }} }} fn main() {{ println({argument}); }}"
+            );
+            let program = parse(&source);
+            let mut checker = TypeChecker::new();
+            checker.check_program(&program);
+            assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+            assert_eq!(checker.output_conversions.len(), depth + 1);
+            let (hir, errors) =
+                lower_program_with(&program, &SemanticFacts::from_checker(&checker));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(flags(&hir).len(), depth + 1);
+            eprintln!(
+                "nested_output_depth={depth} conversions={}",
+                checker.output_conversions.len()
+            );
+        }
+    }
+
+    #[test]
+    fn multi_output_invalid_arguments_keep_individual_spans() {
+        let source =
+            "fn noop() {} fn main() { let callback = || 1; println(7, callback, true, noop()); }";
+        let program = parse(source);
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program);
+        let errors: Vec<_> = checker
+            .errors
+            .iter()
+            .filter(|e| e.code == crate::diagnostics::ErrorCode::E1402)
+            .collect();
+        assert_eq!(errors.len(), 2, "{:?}", checker.errors);
+        let spans: Vec<_> = errors
+            .iter()
+            .map(|e| {
+                let span = e.labels[0].span;
+                &source[span.start..span.end]
+            })
+            .collect();
+        // Call-expression spans identify the callee token in the parser.
+        assert_eq!(spans, ["callback", "noop"]);
+    }
+
+    #[test]
+    fn multi_output_zero_many_aliases_lower_every_operand() {
+        for source in [
+            "fn main() { print(); println(); print(1, true, 2.0); println(1, true, 2.0); }",
+            "import std::io::{print, println}; fn main() { print(); println(); print(1, true, 2.0); println(1, true, 2.0); }",
+        ] {
+            let program = parse(source);
+            let mut checker = TypeChecker::new();
+            checker.check_program(&program);
+            assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+            let (hir, errors) =
+                lower_program_with(&program, &SemanticFacts::from_checker(&checker));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(flags(&hir), [false, true, false, true]);
+            let counts: Vec<_> = hir
+                .functions
+                .iter()
+                .flat_map(|f| &f.body)
+                .flat_map(|s| s.child_exprs())
+                .flat_map(|e| e.walk_postorder(true))
+                .filter_map(|e| match &e.kind {
+                    HirExprKind::Print { values, .. } => Some(values.len()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(counts, [0, 0, 3, 3]);
+        }
+    }
+
+    #[test]
     fn output_identity_diagnostics_preserved() {
         for (source, message) in [
-            ("fn main() { println(); }", "takes 1 argument"),
-            ("fn main() { print(1, 2); }", "takes 1 argument"),
             ("fn main() { print<i64>(1); }", "remove the type arguments"),
             ("fn main() { let n = 1; println(&n); }", "remove `&`"),
             (

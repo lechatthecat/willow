@@ -68,7 +68,7 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
         };
         let spawned = expr.spawn_keyword().is_some();
         let call = lower_print_expr(
-            &args[0].expr,
+            &args.iter().map(|arg| &arg.expr).collect::<Vec<_>>(),
             output.newline(),
             expr.span(),
             if spawned {
@@ -109,10 +109,9 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
         if let Some((name, args)) = site
             && let Some(output) =
                 OutputBuiltin::from_name(name.strip_prefix("std::io::").unwrap_or(&name))
-            && args.len() == 1
         {
             return lower_print_expr(
-                &args[0].expr,
+                &args.iter().map(|arg| &arg.expr).collect::<Vec<_>>(),
                 output.newline(),
                 expr.span(),
                 checked_type,
@@ -202,7 +201,7 @@ fn lower_expr_inner(
         Expr::Binary(_) | Expr::Unary(_) => lower_operator_tree(expr, ctx),
         Expr::Call(c) => lower_call_expr(c, checked_type, ctx),
         Expr::Print(inner, newline, span, _) => {
-            lower_print_expr(inner, *newline, *span, checked_type, ctx)
+            lower_print_expr(&[inner.as_ref()], *newline, *span, checked_type, ctx)
         }
         Expr::ArrayLiteral(elements, span, _) => {
             lower_array_literal_expr(elements, *span, checked_type, ctx)
@@ -294,7 +293,7 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
                 .for_each(&mut parameterize);
         }
         HirExprKind::StaticCall { args, .. } => args.iter_mut().for_each(&mut parameterize),
-        HirExprKind::Print { value, .. } => parameterize(value),
+        HirExprKind::Print { values, .. } => values.iter_mut().for_each(&mut parameterize),
         HirExprKind::MethodCall { object, args, .. } => {
             parameterize(object);
             args.iter_mut().for_each(&mut parameterize);
@@ -908,18 +907,52 @@ fn lower_call_expr(
     lower_value_args
 )]
 fn lower_print_expr(
-    inner: &Expr,
+    args: &[&Expr],
     newline: bool,
     span: Span,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
-    let value = lower_expr(inner, ctx)?;
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(id) = ctx
+            .tables
+            .output_conversions
+            .and_then(|calls| calls.get(&arg.id()))
+            .copied()
+        {
+            let object = lower_expr(arg, ctx)?;
+            // Reuse the checked method identity. The receiver is lowered once;
+            // nested output arguments must not cause repeated AST cloning.
+            let kind = if let Some(target) = ctx.tables.native_target(id) {
+                native_call_kind(target, vec![object])
+            } else {
+                HirExprKind::MethodCall {
+                    object: Box::new(object),
+                    method: "to_string".into(),
+                    args: vec![],
+                    builtin: ctx
+                        .tables
+                        .builtin_calls
+                        .and_then(|calls| calls.checked(&id)),
+                    super_class: ctx
+                        .tables
+                        .static_call_classes
+                        .and_then(|owners| owners.get(&id))
+                        .copied(),
+                }
+            };
+            values.push(HirExpr {
+                kind,
+                ty: crate::semantic::ids::SemanticType::String,
+                span: arg.span(),
+            });
+        } else {
+            values.push(lower_expr(arg, ctx)?);
+        }
+    }
     Ok(HirExpr {
-        kind: HirExprKind::Print {
-            value: Box::new(value),
-            newline,
-        },
+        kind: HirExprKind::Print { values, newline },
         ty: ctx.result_type(checked_type, || Type::Void),
         span,
     })

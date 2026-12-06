@@ -1547,12 +1547,9 @@ fn l05_if_without_else_shape() {
     assert!(f.blocks[else_block.0].instrs.iter().any(|inst| matches!(
         inst,
         SourceInst::Compute {
-            value: LirRvalue::Print {
-                value: LirOperand::Int(2),
-                ..
-            },
+            value: LirRvalue::Print { values, .. },
             ..
-        }
+        } if values == &[LirOperand::Int(2)]
     )));
 }
 

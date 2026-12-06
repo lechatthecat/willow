@@ -483,3 +483,6 @@ mod cancellation_epoch_return;
 
 #[path = "integration/task_stack_size.rs"]
 mod task_stack_size;
+
+#[path = "integration/multi_value_output.rs"]
+mod multi_value_output;

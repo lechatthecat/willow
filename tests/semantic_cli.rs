@@ -8645,3 +8645,40 @@ fn output_effects_call_chain_and_quiet_functions() {
         }
     }
 }
+
+#[test]
+fn multi_output_effects_witness_at_call_and_display_panic() {
+    use willow_compiler::semantic::effects::RuntimeEffects as E;
+    let fixture = Fixture::new();
+    for (declaration, call) in [
+        ("", "println()"),
+        ("", "std::io::println(1, true, 2.0)"),
+        ("import std::io::print as emit;", "emit(1, 2)"),
+        (
+            "class Record { pub fn to_string(self) -> String { panic(\"display\"); } }",
+            "println(1, new Record(), 2)",
+        ),
+    ] {
+        let source = format!("{declaration}\nfn show() {{ {call}; }} fn main() {{ show(); }}");
+        fs::write(fixture.0.join("src/main.wi"), &source).unwrap();
+        let value = fixture.json(&["effects", "main::show", "--explain"], 0);
+        let effects = value["result"]["effects"].as_array().unwrap();
+        let io = effects
+            .iter()
+            .find(|e| e["effect"] == E::MAY_IO.bits())
+            .unwrap();
+        assert_eq!(io["state"], "may", "{value}");
+        assert_eq!(
+            io["witness"]["location"]["start"],
+            source.find(call).unwrap(),
+            "{value}"
+        );
+        if declaration.contains("Record") {
+            let panic = effects
+                .iter()
+                .find(|e| e["effect"] == E::MAY_PANIC.bits())
+                .unwrap();
+            assert_eq!(panic["state"], "may", "{value}");
+        }
+    }
+}

@@ -958,6 +958,32 @@ impl TypeChecker {
         let Some(Some(target)) = self.analysis_calls.get(&call.id()) else {
             return true;
         };
+        if target.output().is_some() {
+            let args = match call {
+                Expr::Call(call) => &call.args,
+                Expr::StaticCall(call) => &call.args,
+                _ => return false,
+            };
+            // Output itself cannot recoverably panic, but implicit display can.
+            // Each conversion is looked up once, without cloning its receiver.
+            return args.iter().any(|arg| {
+                let Some(id) = self.output_conversions.get(&arg.expr.id()) else {
+                    return false;
+                };
+                let Some(Some(target)) = self.analysis_calls.get(id) else {
+                    return true;
+                };
+                if self.builtin_calls.checked(id).is_none()
+                    && !self.final_method_receiver(&arg.expr, target)
+                {
+                    return true;
+                }
+                facts.get(target).map_or_else(
+                    || external(target).intersects(crate::compiler_db::effects::ANY_PANIC),
+                    |summary| summary.intersects(crate::compiler_db::effects::ANY_PANIC),
+                )
+            });
+        }
         if let Expr::MethodCall(method) = call
             && !self.is_super_receiver(&method.object)
             && !self.final_method_receiver(&method.object, target)

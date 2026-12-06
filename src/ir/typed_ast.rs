@@ -469,7 +469,7 @@ impl HirExpr {
             HirExprKind::Call { args, .. }
             | HirExprKind::New { args, .. }
             | HirExprKind::StaticCall { args, .. } => args.iter().collect(),
-            HirExprKind::Print { value, .. } => vec![value],
+            HirExprKind::Print { values, .. } => values.iter().collect(),
             HirExprKind::Array { elements } => elements.iter().collect(),
             HirExprKind::Index { array, index } => vec![array, index],
             HirExprKind::Ternary {
@@ -736,7 +736,7 @@ pub enum HirExprKind {
     },
     /// `print(value)` / `println(value)`; always `Void`.
     Print {
-        value: Box<HirExpr>,
+        values: Vec<HirExpr>,
         newline: bool,
     },
     /// `[e0, e1, ...]` array literal; `ty` is `Array<element>`.

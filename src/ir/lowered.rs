@@ -2025,8 +2025,11 @@ impl<'r> Builder<'r> {
                 method: method.clone(),
                 args: capture_args(self, args, &mut inputs),
             },
-            HirExprKind::Print { value, newline } => HirExprKind::Print {
-                value: Box::new(capture(self, "print", (**value).clone(), &mut inputs)),
+            HirExprKind::Print { values, newline } => HirExprKind::Print {
+                values: values
+                    .iter()
+                    .map(|value| capture(self, "print", value.clone(), &mut inputs))
+                    .collect(),
                 newline: *newline,
             },
             ir_variants!(

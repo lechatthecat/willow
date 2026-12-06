@@ -1820,10 +1820,49 @@ impl TypeChecker {
 
     pub(super) fn check_print_expr(&mut self, arg: &Expr, newline: &bool) -> Type {
         let arg_ty = self.check_expr(arg);
-        // Printable: i64/f64/bool/String and Never (a panicking
-        // argument never reaches the print). Option values require
-        // explicit matching/unwrapping. Anything else used to compile
-        // and silently print NOTHING.
+        let display_type = if matches!(&arg_ty, Type::Named(name) if is_self_type_name(name)) {
+            self.local.self_interface.as_ref().unwrap_or(&arg_ty)
+        } else {
+            &arg_ty
+        };
+        // Scalars keep the allocation-free compiler path. Composite values
+        // reuse the ordinary checked display method, including its effect edge.
+        if matches!(
+            &arg_ty,
+            Type::Array(_) | Type::FixedArray(..) | Type::Named(_) | Type::Generic(..)
+        ) && !Self::contains_error_type(&arg_ty)
+            && (matches!(&arg_ty, Type::Array(_) | Type::FixedArray(..))
+                || MethodName::ToString.lookup(&arg_ty).identity().is_some()
+                || self.type_declares_method(display_type, "to_string"))
+        {
+            let id = *self
+                .output_conversions
+                .entry(arg.id())
+                .or_insert_with(ExprId::fresh);
+            let call = MethodCallExpr {
+                id,
+                // The receiver was already evaluated and checked. Its identity,
+                // type and source span are enough for zero-argument display;
+                // preserve self/name identity without cloning a nested subtree.
+                object: match arg {
+                    Expr::Var(..) => arg.clone(),
+                    _ => Expr::Var("$output_value".into(), arg.span(), arg.id()),
+                },
+                method: "to_string".into(),
+                args: vec![],
+                span: arg.span(),
+                spawn: None,
+                chain_start: None,
+            };
+            let previous = self.local.implicit_display_span.replace(arg.span());
+            let result = self.check_receiver_method_call(&arg_ty, &call);
+            self.local.implicit_display_span = previous;
+            self.expr_types.insert(id, result.clone());
+            self.record_resolved_call(&Expr::MethodCall(Box::new(call)));
+            if result == Type::String || Self::contains_error_type(&result) {
+                return Type::Void;
+            }
+        }
         if !matches!(
             &arg_ty,
             Type::I8
@@ -1853,7 +1892,7 @@ impl TypeChecker {
                 )
                 .with_label(Label::primary(
                     arg.span(),
-                    "printable types are i64, f64, bool, and String",
+                    "expected a scalar, String, or a value with a to_string() method returning String",
                 ))
                 .with_help(
                     "convert the value first, e.g. with `match`, `.to_string()`, or `format`",

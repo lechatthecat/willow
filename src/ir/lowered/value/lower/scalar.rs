@@ -185,7 +185,7 @@ enum Finish<'a> {
         end: &'a HirExpr,
     },
     Print {
-        value: &'a HirExpr,
+        values: &'a [HirExpr],
         newline: bool,
     },
     Method(MethodOperands<'a>, Option<BuiltinMethod>),
@@ -443,10 +443,13 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         LirOperand::Local(self.emit(value, node.ty.clone(), node.span))
     }
 
-    fn finish_print(&mut self, node: &HirExpr, value: &HirExpr, newline: bool) -> LirOperand {
+    fn finish_print(&mut self, node: &HirExpr, values: &[HirExpr], newline: bool) -> LirOperand {
         let value = LirRvalue::Print {
-            value: self.values[&std::ptr::from_ref(value)].clone(),
-            ty: value.ty.clone(),
+            values: values
+                .iter()
+                .map(|value| self.values[&std::ptr::from_ref(value)].clone())
+                .collect(),
+            types: values.iter().map(|value| value.ty.clone()).collect(),
             newline,
         };
         LirOperand::Local(self.emit(value, node.ty.clone(), node.span))
@@ -619,7 +622,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
             Finish::Index { array, index } => self.finish_index(node, array, index),
             Finish::Field { object, field } => self.finish_field_access(node, object, field),
             Finish::Range { start, end } => self.finish_range(node, start, end),
-            Finish::Print { value, newline } => self.finish_print(node, value, newline),
+            Finish::Print { values, newline } => self.finish_print(node, values, newline),
             Finish::Method(call, builtin) => self.finish_method_call(node, call, builtin),
             Finish::Invoke {
                 name,
@@ -1134,15 +1137,17 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 self.work.push(Work::Enter(operand));
             }
             HirExprKind::Binary { op, lhs, rhs } => self.enter_binary(node, op, lhs, rhs),
-            HirExprKind::Print { value, newline } => {
+            HirExprKind::Print { values, newline } => {
                 self.work.push(Work::Finish(
                     node,
                     Finish::Print {
-                        value,
+                        values,
                         newline: *newline,
                     },
                 ));
-                self.work.push(Work::Enter(value));
+                for value in values.iter().rev() {
+                    self.work.push(Work::Enter(value));
+                }
             }
             HirExprKind::Index { array, index } => {
                 self.work

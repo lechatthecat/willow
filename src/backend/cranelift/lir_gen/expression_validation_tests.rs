@@ -1368,9 +1368,9 @@ fn supported_expr_node<'n>(
                 )
                 && args.iter().all(child_supported)
         }
-        HirExprKind::Print { value, newline: _ } => {
-            (scalar(&value.ty) || value.ty == Type::String) && child_supported(value)
-        }
+        HirExprKind::Print { values, newline: _ } => values
+            .iter()
+            .all(|value| (scalar(&value.ty) || value.ty == Type::String) && child_supported(value)),
         // The element type is already vetted by `supported_type(&e.ty)` above.
         HirExprKind::Array { elements } => {
             let elem = array_element_type(&e.ty);

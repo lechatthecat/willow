@@ -265,7 +265,12 @@ variants, static factories, functions and callable values are called without
 
 `print` and `println` are ordinary functions from `std::io`, available without
 an import. They can be imported, aliased, shadowed or called as
-`std::io::println(value)`. Each takes one printable value. To pass one as a
+`std::io::println("x =", x)`. Both accept zero or more displayable values,
+separated by one ASCII space. `println` adds one newline (`println()` writes a
+blank line); `print()` writes nothing. Scalars keep their existing formatting;
+collections and records with a `to_string()` method returning `String` use that
+method. Each call writes its output as one unit across concurrent tasks.
+To pass an output function as a
 callback, give it a concrete type with a lambda such as
 `|value: i64| println(value)`. Printing scalars never panics, so it adds no
 panic path to the caller.

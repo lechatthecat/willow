@@ -1851,8 +1851,8 @@ mod printable_tests {
     //! print/println of a non-printable type is a compile error
     //! (it used to compile and silently print nothing). 20 perspectives:
     //! 1-8 positives (i64, f64, bool, String, expressions, opened Option payload,
-    //! panicking Never argument, print vs println), 9-20 negatives (Result,
-    //! Option, user class, user enum, Array, Map, fn value, Range, Task,
+    //! panicking Never argument, print vs println), 13-14 displayable Array/Map,
+    //! 9-12 and 15-20 negatives (Result, Option, class/enum without display, fn value, Range, Task,
     //! void call, nested println, interface value).
     use crate::diagnostics::Diagnostic;
 
@@ -1944,15 +1944,13 @@ mod printable_tests {
     }
 
     #[test]
-    fn pr13_array_rejected() {
-        print_err(
-            "import std::collections::Array; fn main() { let xs: Array<i64> = [1]; println(xs); }",
-        );
+    fn pr13_displayable_array_ok() {
+        ok("import std::collections::Array; fn main() { let xs: Array<i64> = [1]; println(xs); }");
     }
 
     #[test]
-    fn pr14_map_rejected() {
-        print_err(
+    fn pr14_displayable_map_ok() {
+        ok(
             "import std::collections::Map; fn main() { let m: Map<String, i64> = Map::new(); println(m); }",
         );
     }

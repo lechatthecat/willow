@@ -9,4 +9,8 @@ fn main() {
     println(true);
     print(false);
     println(true);
+    println("x =", 7, true, 2.0);
+    print("joined", "values");
+    println();
+    println();
 }

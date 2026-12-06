@@ -320,6 +320,8 @@ mod tests {
     #[test]
     fn every_stdout_export_is_blocking_without_gc_or_scheduler_effects() {
         for name in [
+            rt::willow_print_values,
+            rt::willow_print_scalar,
             rt::willow_print_i64,
             rt::willow_println_i64,
             rt::willow_print_bool,

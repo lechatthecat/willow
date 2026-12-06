@@ -106,6 +106,8 @@ pub(super) struct BodyState {
     /// The statically resolved targets of each call in this body, for the
     /// ownership walk's argument-retention facts. Empty when unknown.
     pub(super) call_targets: IdMap<ExprId, Vec<FunctionId>>,
+    /// A display conversion has no method token in the source.
+    pub(super) implicit_display_span: Option<Span>,
     /// Unique, synchronous calls back to the current callable.
     pub(super) recursive_calls: IdSet<ExprId>,
     /// Set while checking a `static fn` body — `self` is unavailable there
@@ -163,6 +165,7 @@ impl Default for BodyState {
             spawned_calls: Default::default(),
             checked_spawn_captures: Default::default(),
             call_targets: Default::default(),
+            implicit_display_span: None,
             recursive_calls: Default::default(),
             in_static_method: false,
             in_static_initializer: false,
@@ -217,6 +220,7 @@ pub(super) struct BodyOutputs {
     static_reads: HashMap<FunctionId, HashSet<FunctionId>>,
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
     analysis_calls: IdMap<ExprId, Option<FunctionId>>,
+    output_conversions: IdMap<ExprId, ExprId>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
     loan_retention: HashMap<FunctionId, crate::compiler_db::effects::LoanRetention>,
@@ -253,6 +257,7 @@ pub(crate) struct TypedBody {
     static_reads: HashMap<FunctionId, HashSet<FunctionId>>,
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
     analysis_calls: IdMap<ExprId, Option<FunctionId>>,
+    output_conversions: IdMap<ExprId, ExprId>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
     #[serde(with = "crate::compiler_db::map_entries")]
@@ -297,6 +302,7 @@ impl TypedBody {
             static_reads: outputs.static_reads,
             unsafe_static_accesses: outputs.unsafe_static_accesses,
             analysis_calls: outputs.analysis_calls,
+            output_conversions: outputs.output_conversions,
             analysis_symbols: outputs.analysis_symbols,
             task_method_calls: outputs.task_method_calls,
             loan_retention: outputs.loan_retention,
@@ -344,6 +350,7 @@ impl TypedBody {
             .extend(self.enum_variant_resolutions);
         unit.pattern_resolutions.extend(self.pattern_resolutions);
         unit.analysis_calls.extend(self.analysis_calls);
+        unit.output_conversions.extend(self.output_conversions);
         unit.arm_leaves.extend(self.arm_leaves);
         unit.static_call_classes.extend(self.static_call_classes);
         unit.builtin_calls.extend(self.builtin_calls);
@@ -536,6 +543,7 @@ impl TypeChecker {
         }
         self.expr_types.extend(body.expr_types);
         self.analysis_calls.extend(body.analysis_calls);
+        self.output_conversions.extend(body.output_conversions);
         self.analysis_symbols.extend(match queries {
             Some(queries) => queries.resolved_references(body.id, &body.analysis_symbols)?,
             None => body.analysis_symbols,
@@ -630,6 +638,10 @@ impl TypeChecker {
             &mut outputs.unsafe_static_accesses,
         );
         swap(&mut self.analysis_calls, &mut outputs.analysis_calls);
+        swap(
+            &mut self.output_conversions,
+            &mut outputs.output_conversions,
+        );
         swap(&mut self.analysis_symbols, &mut outputs.analysis_symbols);
         swap(&mut self.task_method_calls, &mut outputs.task_method_calls);
         swap(&mut self.loan_retention, &mut outputs.loan_retention);

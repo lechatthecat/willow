@@ -1160,3 +1160,15 @@ pub mod compiler_frame_descriptor {
     pub const SCC_WORD: usize = 1;
     pub const TRAILER_WORDS: usize = 2;
 }
+
+/// Stack descriptors consumed by one stdout call. Each part is two 64-bit words:
+/// a kind followed by integer/float bits or a managed String pointer. The runtime
+/// copies/formats all parts before entering a blocking region.
+pub mod output {
+    pub const I64: u64 = 0;
+    pub const U64: u64 = 1;
+    pub const CHAR: u64 = 2;
+    pub const BOOL: u64 = 3;
+    pub const F64: u64 = 4;
+    pub const STRING: u64 = 5;
+}

@@ -273,6 +273,8 @@ pub struct TypeChecker {
     static_sync: HashMap<(TypeId, Span), bool>,
     static_markers: send_sync::MarkerCache,
     pub(crate) analysis_calls: IdMap<ExprId, Option<FunctionId>>,
+    /// Implicit display calls keyed by the original output argument.
+    pub(crate) output_conversions: IdMap<ExprId, ExprId>,
     /// Constructor bodies whose call-agnostic flow reported a missing field;
     /// `finish_effect_analysis` decides their E0842 with panic facts.
     pending_constructor_flow: Vec<crate::parser::ast::BodyId>,
@@ -494,6 +496,7 @@ impl TypeChecker {
             static_sync: HashMap::new(),
             static_markers: Default::default(),
             analysis_calls: Default::default(),
+            output_conversions: Default::default(),
             pending_constructor_flow: Vec::new(),
             analysis_symbols: Default::default(),
             member_uses: HashMap::new(),

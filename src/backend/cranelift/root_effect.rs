@@ -50,7 +50,7 @@ pub(super) fn preserves_stack_helper(function: &LirFunction) -> bool {
                     LirRvalue::Use(_) | LirRvalue::StringLiteral(_) => true,
                     LirRvalue::Unary { ty, .. } => immediate(ty),
                     LirRvalue::Binary { operand_ty, .. } => immediate(operand_ty),
-                    LirRvalue::Print { ty, .. } => immediate(ty) || *ty == Type::String,
+                    LirRvalue::Print { types, .. } => types.iter().all(|ty| immediate(ty) || *ty == Type::String),
                     LirRvalue::ArrayAlloc { element, .. }
                     | LirRvalue::ArrayStore { element, .. }
                     | LirRvalue::Index { element, .. } => immediate(element),
@@ -117,7 +117,8 @@ pub(super) fn may_push_gc_roots(function: &LirFunction) -> bool {
                 LirInst::Compute { value, .. } => {
                     let operation_is_safe = match value {
                         LirRvalue::Use(_) => true,
-                        LirRvalue::Unary { ty, .. } | LirRvalue::Print { ty, .. } => immediate(ty),
+                        LirRvalue::Unary { ty, .. } => immediate(ty),
+                        LirRvalue::Print { types, .. } => types.iter().all(immediate),
                         LirRvalue::Binary { operand_ty, .. } => immediate(operand_ty),
                         LirRvalue::DirectCall { params, result, .. } => {
                             params.iter().all(immediate) && immediate(result)
@@ -400,8 +401,8 @@ mod tests {
             },
             LirRvalue::Recover,
             LirRvalue::Print {
-                value: LirOperand::Int(0),
-                ty: Type::Named(TypeId::local("Custom")),
+                values: vec![LirOperand::Int(0)],
+                types: vec![Type::Named(TypeId::local("Custom"))],
                 newline: true,
             },
             LirRvalue::ArrayAlloc {

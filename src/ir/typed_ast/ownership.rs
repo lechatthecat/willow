@@ -144,8 +144,8 @@ fn shallow_expr(source: &HirExpr) -> HirExpr {
             callee: *callee,
             args: expr_slots(args.len()),
         },
-        HirExprKind::Print { value: _, newline } => HirExprKind::Print {
-            value: Box::new(empty_expr()),
+        HirExprKind::Print { values, newline } => HirExprKind::Print {
+            values: expr_slots(values.len()),
             newline: *newline,
         },
         HirExprKind::Array { elements } => HirExprKind::Array {
@@ -522,8 +522,8 @@ pub(crate) fn visit_expr_children_mut<'a>(
         HirExprKind::Call { args, .. } => {
             out.siblings(Siblings::Exprs(args));
         }
-        HirExprKind::Print { value, .. } => {
-            out.expr(value);
+        HirExprKind::Print { values, .. } => {
+            out.siblings(Siblings::Exprs(values));
         }
         HirExprKind::Array { elements } => {
             out.siblings(Siblings::Exprs(elements));
@@ -607,8 +607,8 @@ fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
         HirExprKind::Call { args, .. } => {
             out.extend(args.iter().map(NodeRef::Expr));
         }
-        HirExprKind::Print { value, .. } => {
-            out.push(NodeRef::Expr(value));
+        HirExprKind::Print { values, .. } => {
+            out.extend(values.iter().map(NodeRef::Expr));
         }
         HirExprKind::Array { elements } => {
             out.extend(elements.iter().map(NodeRef::Expr));
@@ -928,7 +928,7 @@ mod tests {
                 args: vec![leaf(), child],
             },
             4 => HirExprKind::Print {
-                value: Box::new(child),
+                values: vec![child],
                 newline: true,
             },
             5 => HirExprKind::Array {

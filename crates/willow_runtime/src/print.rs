@@ -95,6 +95,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multi_output_one_native_allocation_for_all_scalar_counts() {
+        use crate::scheduler::scaling_measurements::counting_allocator as counter;
+        use willow_abi::output;
+        for count in [1, 8, 64, 1024] {
+            let parts: Vec<_> = (0..count)
+                .map(|index| match index % 5 {
+                    0 => [output::I64, i64::MIN as u64],
+                    1 => [output::U64, u64::MAX],
+                    2 => [output::F64, (-0.0_f64).to_bits()],
+                    3 => [output::CHAR, u64::from('界')],
+                    _ => [output::BOOL, 1],
+                })
+                .collect();
+            let before = counter::thread_allocations();
+            // SAFETY: All descriptors contain scalar values, with no pointers.
+            let text = unsafe { format_output_values(&parts, true) };
+            let allocations = counter::thread_allocations() - before;
+            assert_eq!(allocations, 1, "count={count}");
+            assert!(text.ends_with('\n'));
+            assert_eq!(text.bytes().filter(|b| *b == b' ').count(), count - 1);
+            eprintln!("arguments={count} native_format_allocations={allocations}");
+        }
+    }
+
+    #[test]
+    fn multi_output_float_display_matches_single_value() {
+        use willow_abi::output;
+        for value in [
+            0.0_f64,
+            -0.0,
+            2.0,
+            -2.0,
+            1.25,
+            1e-6,
+            1e-7,
+            1e20,
+            1e21,
+            f64::MIN,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            // SAFETY: This is one scalar float descriptor.
+            let actual = unsafe { format_output_values(&[[output::F64, value.to_bits()]], true) };
+            assert_eq!(actual, format!("{}\n", format_f64_shortest(value)));
+        }
+    }
+
+    #[test]
+    fn multi_output_zero_values() {
+        // SAFETY: Empty descriptor slices contain no pointers.
+        unsafe {
+            assert_eq!(format_output_values(&[], false), "");
+            assert_eq!(format_output_values(&[], true), "\n");
+        }
+    }
+
+    #[test]
     fn print_unit_01_bool_zero_is_false() {
         assert_eq!(bool_text(0), "false");
     }
@@ -142,4 +203,71 @@ pub extern "C" fn willow_print_scalar(value: i64, kind: i64, newline: u8) {
         text.push('\n');
     }
     write_stdout(text);
+}
+
+/// Print a sequence in a single stdout transaction, with one ASCII space between
+/// values. Native formatting finishes before blocking, so no managed pointer
+/// escapes into the stdout worker and no per-scalar String is allocated.
+///
+/// # Safety
+/// `parts` points to `count` initialized `[kind, bits]` descriptors as specified
+/// by `willow_abi::output`, or may be null when count is zero. String descriptors
+/// point to live, stable Willow strings. The descriptor storage and strings must
+/// remain valid until all formatting has finished (before the blocking region).
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_print_values(parts: *const [u64; 2], count: i64, newline: u8) {
+    let count = usize::try_from(count).expect("nonnegative output count");
+    let parts = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: The caller supplies count live, initialized descriptors.
+        unsafe { std::slice::from_raw_parts(parts, count) }
+    };
+    // SAFETY: All string descriptors are stable until formatting finishes.
+    let text = unsafe { format_output_values(parts, newline != 0) };
+    write_stdout(text);
+}
+
+unsafe fn format_output_values(parts: &[[u64; 2]], newline: bool) -> String {
+    use std::fmt::Write;
+    use willow_abi::output;
+    // 32 bytes bounds every scalar's display. Strings contribute their exact
+    // length. One reservation avoids growth and per-argument temporaries.
+    let capacity = parts
+        .iter()
+        .fold(usize::from(newline), |size, [kind, bits]| {
+            let len = if *kind == output::STRING {
+                // SAFETY: The caller guarantees a live stable String descriptor.
+                unsafe { willow_string_as_str(*bits as *const u8) }.len()
+            } else {
+                32
+            };
+            size.checked_add(len)
+                .and_then(|size| size.checked_add(1))
+                .expect("output size")
+        });
+    let mut text = String::with_capacity(capacity);
+    for (index, &[kind, bits]) in parts.iter().enumerate() {
+        if index != 0 {
+            text.push(' ');
+        }
+        match kind {
+            output::I64 => write!(&mut text, "{}", bits as i64).expect("String write"),
+            output::U64 => write!(&mut text, "{bits}").expect("String write"),
+            output::CHAR => text.push(char::from_u32(bits as u32).expect("Unicode scalar")),
+            output::BOOL => text.push_str(bool_text(bits as u8)),
+            output::F64 => crate::math::write_f64_shortest(&mut text, f64::from_bits(bits))
+                .expect("String write"),
+            output::STRING => {
+                // SAFETY: The caller guarantees a live stable String descriptor.
+                text.push_str(unsafe { willow_string_as_str(bits as *const u8) });
+            }
+            _ => unreachable!("validated output descriptor kind"),
+        }
+    }
+    if newline {
+        text.push('\n');
+    }
+    text
 }

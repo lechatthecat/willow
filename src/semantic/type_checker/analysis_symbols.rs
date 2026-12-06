@@ -296,7 +296,7 @@ impl TypeChecker {
         if let Some(arg) = args.first() {
             span.end = arg.span.start;
         }
-        if self.capture_call_sites {
+        if self.capture_call_sites && self.local.implicit_display_span != Some(span) {
             self.member_uses.insert(
                 (span.file_id, span.start),
                 self.analysis_symbols.references.len(),
@@ -320,6 +320,7 @@ impl TypeChecker {
     /// Re-role the member use just recorded as a call.
     pub(super) fn mark_last_member_use_call(&mut self) {
         if self.capture_call_sites
+            && self.local.implicit_display_span.is_none()
             && let Some(r) = self.analysis_symbols.references.last_mut()
         {
             r.role = "call".into();
@@ -676,5 +677,38 @@ mod buildgraph_tests {
                 3 * n
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn multi_output_implicit_display_has_no_source_method_reference() {
+        let source = "class Record { pub fn to_string(self) -> String { return \"record\"; } } fn main() { let to_string = new Record(); println(to_string, 1); }";
+        let tokens = crate::lexer::Lexer::new(source).tokenize().expect("lex");
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.capture_call_sites = true;
+        checker.check_program(&program);
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        assert!(
+            !checker
+                .analysis_symbols
+                .references
+                .iter()
+                .any(|reference| reference.target.name == "to_string"
+                    && reference.target.kind == "method")
+        );
+        assert!(
+            checker
+                .analysis_symbols
+                .references
+                .iter()
+                .any(|reference| reference.target.name == "to_string"
+                    && reference.target.kind == "binding")
+        );
     }
 }
