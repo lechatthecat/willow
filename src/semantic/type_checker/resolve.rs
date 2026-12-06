@@ -2,6 +2,7 @@
 //! conformance methods for the type checker (extracted from `mod.rs`). The
 //! `register_*` entry points stay `pub`; the rest are `pub(super)`.
 
+use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 mod registration;
 
@@ -440,7 +441,16 @@ impl TypeChecker {
     ) {
         if matches!(
             receiver,
-            Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            }
         ) {
             diagnostic.labels.push(Label::secondary(
                 receiver.span(),
@@ -476,7 +486,7 @@ impl TypeChecker {
     pub(super) fn resolve_method(
         &mut self,
         obj_ty: &Type,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         method_name: &str,
         builtin: Option<(MethodName, Option<ResolvedMethod>)>,
     ) -> Type {

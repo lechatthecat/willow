@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 
 fn parse(source: &str) -> Program {
     let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
@@ -481,7 +482,9 @@ fn verified_loop_annotations_reach_shared_walk() {
         panic!()
     };
     let events = AstWalk::new(AstEvent::Block(&f.body))
-        .filter(|e| matches!(e, AstEvent::Expr(Expr::Var(n, ..)) if n=="x"))
+        .filter(
+            |e| matches!(e, AstEvent::Expr(Expr { kind: ExprKind::Var { name: n }, .. }) if n=="x"),
+        )
         .count();
     assert_eq!(events, 4);
 }

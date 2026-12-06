@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 
 #[test]
 fn native_panic_projection_preserves_unit_facts_and_edge_masks_at_scale() {
@@ -359,7 +360,13 @@ fn deep_read_only_scans_use_a_one_megabyte_stack() {
                 );
                 let leaf_span = expr.span();
                 for _ in 0..50_000 {
-                    expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
+                    expr = Expr {
+                        kind: ExprKind::TryPropagate {
+                            expr: Box::new(expr),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    };
                 }
                 statement.expr = expr;
                 let types = IdMap::<ExprId, Type<TypeId>>::default();
@@ -2036,7 +2043,11 @@ fn nested_lambda_hazards_belong_to_the_lambda_and_constructors_union() {
     let Stmt::Let(binding) = &outer.body.stmts[0] else {
         panic!("binding");
     };
-    let Expr::Lambda(lambda) = &binding.init else {
+    let Expr {
+        kind: ExprKind::Lambda { data: lambda },
+        ..
+    } = &binding.init
+    else {
         panic!("lambda");
     };
     let lambda_id = FunctionId::free("lifted_lambda");

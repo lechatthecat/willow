@@ -1,5 +1,6 @@
 //! Join calls retain their spelling until ordinary name resolution.
 use super::ast::*;
+use crate::parser::ast::ExprKind;
 
 fn parse(source: &str) -> Program {
     let tokens = crate::lexer::Lexer::new(source).tokenize().expect("lex");
@@ -29,7 +30,11 @@ fn join_calls_never_synthesize_callable_declarations() {
                 for event in crate::parser::iter::AstWalk::new(
                     crate::parser::iter::AstEvent::Block(&function.body),
                 ) {
-                    if let crate::parser::iter::AstEvent::Expr(Expr::Call(call)) = event {
+                    if let crate::parser::iter::AstEvent::Expr(Expr {
+                        kind: ExprKind::Call { data: call },
+                        ..
+                    }) = event
+                    {
                         assert!(!call.callee.starts_with("$join"));
                     }
                 }

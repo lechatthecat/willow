@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 
 /// Count the real builder's work, including typed-array alias edge attempts,
 /// writeback, base-constructor arguments and collection summaries. The parser
@@ -27,12 +28,20 @@ fn function_flow_storage_constraint_construction_is_linear() {
         for event in AstWalk::new(AstEvent::Block(&function.body)) {
             match event {
                 AstEvent::Expr(e) => {
-                    if matches!(e, Expr::ArrayLiteral(..))
-                        || matches!(e, Expr::Var(name,..) if name == "a")
+                    if matches!(
+                        e,
+                        Expr {
+                            kind: ExprKind::ArrayLiteral { .. },
+                            ..
+                        }
+                    ) || matches!(e, Expr { kind: ExprKind::Var { name }, .. } if name == "a")
                     {
                         types.insert(e.id(), Type::Array(Box::new(callback.clone())));
                     }
-                    if let Expr::Var(name, ..) = e
+                    if let Expr {
+                        kind: ExprKind::Var { name },
+                        ..
+                    } = e
                         && let Some(id) = match name.as_str() {
                             "safe" => Some(safe),
                             "slow" => Some(slow),
@@ -42,7 +51,8 @@ fn function_flow_storage_constraint_construction_is_linear() {
                         origins.insert(e.span(), Some(id));
                         types.insert(e.id(), callback.clone());
                     }
-                    if matches!(e, Expr::Call(c) if c.callee == "replace") {
+                    if matches!(e, Expr { kind: ExprKind::Call { data: c },   .. } if c.callee == "replace")
+                    {
                         resolved.insert(e.id(), Some(replace));
                     }
                 }
@@ -119,7 +129,13 @@ fn function_flow_field_binding_construction_is_linear() {
         let callback = Type::Fn(vec![Type::I64], Box::new(Type::I64));
         let types = AstWalk::new(AstEvent::Block(&function.body))
             .filter_map(|event| {
-                if let AstEvent::Expr(e @ Expr::FieldAccess(..)) = event {
+                if let AstEvent::Expr(
+                    e @ Expr {
+                        kind: ExprKind::FieldAccess { .. },
+                        ..
+                    },
+                ) = event
+                {
                     Some((e.id(), callback.clone()))
                 } else {
                     None

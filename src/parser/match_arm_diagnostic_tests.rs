@@ -1,5 +1,6 @@
 use super::*;
 use crate::lexer::Lexer;
+use crate::parser::ast::ExprKind;
 
 fn errors(source: &str) -> Vec<Diagnostic> {
     Parser::new(Lexer::new(source).tokenize().unwrap())
@@ -345,14 +346,18 @@ fn block_arm_control_tail_metadata_and_clone() {
         for root in [&expr, &expr.clone()] {
             let marked: Vec<_> = AstWalk::new(AstEvent::Expr(root))
                 .filter_map(|event| match event {
-                    AstEvent::Expr(Expr::Match(m)) if m.block_arm_tail => Some(m),
+                    AstEvent::Expr(Expr {
+                        kind: ExprKind::Match { data: m },
+                        span: _m_span,
+                        ..
+                    }) if m.block_arm_tail => Some(*_m_span),
                     _ => None,
                 })
                 .collect();
             assert_eq!(marked.len(), expected, "{source}");
             for m in marked {
-                assert!(source[m.span.start..m.span.end].starts_with("match true"));
-                assert!(source[m.span.start..m.span.end].ends_with('}'));
+                assert!(source[m.start..m.end].starts_with("match true"));
+                assert!(source[m.start..m.end].ends_with('}'));
             }
         }
         assert_eq!(parser.match_arm_block_depth, None);

@@ -1,6 +1,7 @@
 //! One session-local helper/lock/panic fixpoint over typed callable identities.
 //! Imported facts use semantic names; linker spelling belongs to the backend.
 
+use crate::parser::ast::ExprKind;
 mod delta;
 mod hazards;
 use crate::id_collections::IdMap;
@@ -2374,14 +2375,20 @@ fn scan_direct_effects<N: std::fmt::Display>(
                 }
                 AstEvent::ExitStmt(Stmt::Defer(_)) => defer_depth -= 1,
                 AstEvent::Expr(expr) => {
-                    if matches!(expr, Expr::Call(c) if matches!(c.callee.as_str(), "forall" | "exists"))
+                    if matches!(expr, Expr { kind: ExprKind::Call { data: c },   .. } if matches!(c.callee.as_str(), "forall" | "exists"))
                     {
                         preemption_loop = true;
                         if defer_depth == 0 {
                             loop_span.get_or_insert(expr.span());
                         }
                     }
-                    may_io |= matches!(expr, Expr::Print(..));
+                    may_io |= matches!(
+                        expr,
+                        Expr {
+                            kind: ExprKind::Print { .. },
+                            ..
+                        }
+                    );
                     hazards.visit_expr(expr);
                 }
                 _ => {}
@@ -2787,10 +2794,14 @@ fn contract_runtime_effects(
         .chain(&f.ensures)
         .flat_map(|e| AstWalk::new(AstEvent::Expr(e)))
         .find_map(|event| {
-            if let AstEvent::Expr(Expr::Call(c)) = event
+            if let AstEvent::Expr(Expr {
+                kind: ExprKind::Call { data: c },
+                span: _c_span,
+                ..
+            }) = event
                 && matches!(c.callee.as_str(), "forall" | "exists")
             {
-                Some(c.span)
+                Some(_c_span.to_owned())
             } else {
                 None
             }

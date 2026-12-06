@@ -15,6 +15,7 @@
 //! here rather than at some later miscompile.
 
 use super::*;
+use crate::parser::ast::ExprKind;
 type Type = crate::parser::ast::Type<String>;
 use crate::parser::ast::{Block, Expr, Item, MethodCallExpr, Stmt};
 
@@ -22,36 +23,60 @@ use crate::parser::ast::{Block, Expr, Item, MethodCallExpr, Stmt};
 /// forms the snippets below actually use are descended into; a snippet that
 /// grows a new form collects fewer calls than its test asserts, which fails
 /// rather than passing vacuously.
-fn walk_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a MethodCallExpr>) {
+fn walk_expr<'a>(expr: &'a Expr, out: &mut Vec<Expr<&'a MethodCallExpr>>) {
     match expr {
-        Expr::MethodCall(m) => {
+        Expr {
+            kind: ExprKind::MethodCall { data: m },
+            ..
+        } => {
             walk_expr(&m.object, out);
             for arg in &m.args {
                 walk_expr(&arg.expr, out);
             }
-            out.push(m);
+            out.push(expr.with_kind(&**m));
         }
-        Expr::Print(inner, _, _, _) => walk_expr(inner, out),
-        Expr::Binary(b) => {
+        Expr {
+            kind: ExprKind::Print { expr: inner, .. },
+            ..
+        } => walk_expr(inner, out),
+        Expr {
+            kind: ExprKind::Binary { data: b },
+            ..
+        } => {
             walk_expr(&b.lhs, out);
             walk_expr(&b.rhs, out);
         }
-        Expr::Unary(u) => walk_expr(&u.expr, out),
-        Expr::Call(c) => {
+        Expr {
+            kind: ExprKind::Unary { data: u },
+            ..
+        } => walk_expr(&u.expr, out),
+        Expr {
+            kind: ExprKind::Call { data: c },
+            ..
+        } => {
             for arg in &c.args {
                 walk_expr(&arg.expr, out);
             }
         }
-        Expr::StaticCall(c) => {
+        Expr {
+            kind: ExprKind::StaticCall { data: c },
+            ..
+        } => {
             for arg in &c.args {
                 walk_expr(&arg.expr, out);
             }
         }
-        Expr::Index(base, index, _, _) => {
+        Expr {
+            kind: ExprKind::Index { array: base, index },
+            ..
+        } => {
             walk_expr(base, out);
             walk_expr(index, out);
         }
-        Expr::ArrayLiteral(items, _, _) => {
+        Expr {
+            kind: ExprKind::ArrayLiteral { elements: items },
+            ..
+        } => {
             for item in items {
                 walk_expr(item, out);
             }
@@ -60,7 +85,7 @@ fn walk_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a MethodCallExpr>) {
     }
 }
 
-fn walk_block<'a>(block: &'a Block, out: &mut Vec<&'a MethodCallExpr>) {
+fn walk_block<'a>(block: &'a Block, out: &mut Vec<Expr<&'a MethodCallExpr>>) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Let(s) => walk_expr(&s.init, out),

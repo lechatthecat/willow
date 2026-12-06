@@ -1,3 +1,4 @@
+use crate::parser::ast::ExprKind;
 use crate::semantic::builtin_constructors::{BuiltinConstructor, ConstructorParam};
 use crate::semantic::ids::is_self_type_name;
 mod contracts;
@@ -1226,7 +1227,10 @@ impl TypeChecker {
         checked: bool,
     ) -> Option<ReferencePlaceInfo> {
         match expr {
-            Expr::Var(name, _, _) => {
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => {
                 self.record_binding_use(name, expr.span(), "reference-argument");
                 let Some(var_info) = self.symbols.lookup_var(name).cloned() else {
                     if !checked {
@@ -1246,7 +1250,15 @@ impl TypeChecker {
                     immutable_reason: None,
                 })
             }
-            Expr::FieldAccess(obj, field_name, span, _) => {
+            Expr {
+                kind:
+                    ExprKind::FieldAccess {
+                        object: obj,
+                        field: field_name,
+                    },
+                span,
+                ..
+            } => {
                 let obj_ty = if checked && let Some(ty) = self.expr_types.get(&obj.id()) {
                     ty.clone()
                 } else {
@@ -1274,7 +1286,11 @@ impl TypeChecker {
                         .then_some("fields of `PanicInfo` are read-only"),
                 })
             }
-            Expr::Index(array, index, span, _) => {
+            Expr {
+                kind: ExprKind::Index { array, index },
+                span,
+                ..
+            } => {
                 let elem_ty = if checked {
                     self.expr_types[&expr.id()].clone()
                 } else {
@@ -1304,7 +1320,13 @@ impl TypeChecker {
                 )
                 .with_label(Label::primary(arg_span, "not an assignable place"));
 
-                if matches!(expr, Expr::Call(_)) {
+                if matches!(
+                    expr,
+                    Expr {
+                        kind: ExprKind::Call { .. },
+                        ..
+                    }
+                ) {
                     diagnostic = diagnostic.with_help("function call results are temporaries");
                 }
 
@@ -1844,7 +1866,10 @@ impl TypeChecker {
     ) -> Option<Diagnostic> {
         // A user enum's fieldless constructor supplies no evidence for its
         // parameters. Diagnose the unresolved binding before it reaches LIR.
-        if let Expr::StaticCall(call) = init
+        if let Expr {
+            kind: ExprKind::StaticCall { data: call },
+            ..
+        } = init
             && call.args.is_empty()
             && call.type_args.is_empty()
             && let Type::Generic(name, args) = ty
@@ -1869,15 +1894,20 @@ impl TypeChecker {
         // Only omitted parameters are holes. An explicitly written `void`, or
         // the inferred payload type of `Some(void_call())`, is a real type.
         let (name, variant) = match init {
-            Expr::StaticCall(call) if call.type_args.is_empty() => {
-                (call.class.as_str(), call.method.as_str())
-            }
-            Expr::Call(call)
-                if matches!(call.callee.as_str(), "Ok" | "Err")
-                    && self
-                        .enum_variant_resolutions
-                        .get(&call.id)
-                        .is_some_and(|name| B::from_name(name) == Some(B::Result)) =>
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } if call.type_args.is_empty() => (call.class.as_str(), call.method.as_str()),
+            Expr {
+                kind: ExprKind::Call { data: call },
+
+                id: _call_id,
+                ..
+            } if matches!(call.callee.as_str(), "Ok" | "Err")
+                && self
+                    .enum_variant_resolutions
+                    .get(&_call_id.to_owned())
+                    .is_some_and(|name| B::from_name(name) == Some(B::Result)) =>
             {
                 (B::Result.source_name(), call.callee.as_str())
             }
@@ -2680,25 +2710,45 @@ mod continuation_depth_tests {
                 let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
                 assert!(errors.is_empty());
                 let span = Span::dummy();
-                let mut expression = Expr::Integer(7, span, ExprId::fresh());
+                let mut expression = Expr {
+                    kind: ExprKind::Integer { value: 7 },
+                    span,
+                    id: ExprId::fresh(),
+                };
                 for index in 0..50_000 {
                     expression = if index % 2 == 0 {
-                        Expr::Call(Box::new(CallExpr {
-                            type_args: Vec::new(),
-                            id: ExprId::fresh(),
-                            callee: "id".into(),
-                            args: vec![CallArg::value(expression)],
-                            spawn: None,
+                        Expr {
+                            kind: ExprKind::Call {
+                                data: Box::new(CallExpr {
+                                    type_args: Vec::new(),
+                                    callee: "id".into(),
+                                    args: vec![CallArg::value(expression)],
+                                    spawn: None,
+                                }),
+                            },
                             span,
-                        }))
+                            id: ExprId::fresh(),
+                        }
                     } else {
-                        Expr::Ternary(Box::new(TernaryExpr {
-                            id: ExprId::fresh(),
-                            condition: Expr::Bool(true, span, ExprId::fresh()),
-                            then_expr: expression,
-                            else_expr: Expr::Integer(0, span, ExprId::fresh()),
+                        Expr {
+                            kind: ExprKind::Ternary {
+                                data: Box::new(TernaryExpr {
+                                    condition: Expr {
+                                        kind: ExprKind::Bool { value: true },
+                                        span,
+                                        id: ExprId::fresh(),
+                                    },
+                                    then_expr: expression,
+                                    else_expr: Expr {
+                                        kind: ExprKind::Integer { value: 0 },
+                                        span,
+                                        id: ExprId::fresh(),
+                                    },
+                                }),
+                            },
                             span,
-                        }))
+                            id: ExprId::fresh(),
+                        }
                     };
                 }
                 let Item::Function(function) = &mut program.items[1] else {

@@ -5,6 +5,7 @@
 //! Straight-line local assignments version the binding without merging old and
 //! new values. Conditional assignments and mutable captures still join identities.
 use crate::id_collections::{IdMap, IdSet};
+use crate::parser::ast::ExprKind;
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
@@ -439,18 +440,18 @@ pub(super) fn isolated_body(body: &Block) -> bool {
     ISOLATION_WALKS.with(|n| n.set(n.get() + 1));
     AstWalk::new(AstEvent::Block(body)).all(|event| match event {
         AstEvent::Stmt(Stmt::FieldAssign(assign)) => {
-            matches!(&assign.object, Expr::Var(name, ..) if name == "self")
+            matches!(&assign.object, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
         }
         AstEvent::Expr(
-            Expr::Call(_)
-            | Expr::MethodCall(_)
-            | Expr::StaticCall(_)
-            | Expr::StaticField(_)
-            | Expr::New(_)
-            | Expr::Lambda(_)
-            | Expr::Select(_)
+            Expr { kind: ExprKind::Call { .. }, .. }
+            | Expr { kind: ExprKind::MethodCall { .. }, .. }
+            | Expr { kind: ExprKind::StaticCall { .. }, .. }
+            | Expr { kind: ExprKind::StaticField { .. }, .. }
+            | Expr { kind: ExprKind::New { .. }, .. }
+            | Expr { kind: ExprKind::Lambda { .. }, .. }
+            | Expr { kind: ExprKind::Select { .. }, .. }
             // `?` can invoke Into::into on its implicit return path.
-            | Expr::TryPropagate(..),
+            | Expr { kind: ExprKind::TryPropagate { .. }, .. },
         ) | AstEvent::Stmt(Stmt::StaticFieldAssign(_) | Stmt::IndexAssign(_) | Stmt::SuperInit(_)) | AstEvent::Bind("self") => false,
         AstEvent::Stmt(Stmt::Assign(assign)) => assign.name != "self",
         _ => true,
@@ -505,11 +506,41 @@ impl TypeChecker {
             match event {
                 AstEvent::Stmt(Stmt::If(_) | Stmt::While(_) | Stmt::For(_))
                 | AstEvent::Expr(
-                    Expr::Match(_) | Expr::Select(_) | Expr::Ternary(_) | Expr::Binary(_),
+                    Expr {
+                        kind: ExprKind::Match { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Select { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Ternary { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Binary { .. },
+                        ..
+                    },
                 ) => state.conditional += 1,
                 AstEvent::ExitStmt(Stmt::If(_) | Stmt::While(_) | Stmt::For(_))
                 | AstEvent::ExitExpr(
-                    Expr::Match(_) | Expr::Select(_) | Expr::Ternary(_) | Expr::Binary(_),
+                    Expr {
+                        kind: ExprKind::Match { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Select { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Ternary { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Binary { .. },
+                        ..
+                    },
                 ) => state.conditional -= 1,
                 _ => {}
             }
@@ -998,7 +1029,7 @@ impl TypeChecker {
         &self,
         state: &mut OwnershipState,
         expr: &Expr,
-        call: &StaticCallExpr,
+        call: Expr<&StaticCallExpr>,
         result: Option<usize>,
     ) {
         // Classify the resolved callee, never its return type:
@@ -1063,7 +1094,7 @@ impl TypeChecker {
         &mut self,
         state: &mut OwnershipState,
         expr: &Expr,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         result: Option<usize>,
     ) {
         state.graph.use_value(&call.object);
@@ -1202,7 +1233,7 @@ impl TypeChecker {
         let callee = self.known_callee(state, expr);
         if !send && !receive {
             state.graph.alias(result, &call.object);
-            if !local_builtin && !self.isolated_method(call, &mut state.sync) {
+            if !local_builtin && !self.isolated_method(call.kind, &mut state.sync) {
                 state.graph.escape_via(&call.object, callee);
             }
         }
@@ -1233,7 +1264,10 @@ impl TypeChecker {
         let [callee] = self.local.call_targets.get(&expr.id())?.as_slice() else {
             return None;
         };
-        if let Expr::MethodCall(call) = expr
+        if let Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } = expr
             && let Some(Type::Named(class)) = self.expr_types.get(&call.object.id())
         {
             let open = *state
@@ -1251,7 +1285,11 @@ impl TypeChecker {
     }
 
     fn enter_transfer_expr(&self, state: &mut OwnershipState, expr: &Expr) -> bool {
-        if let Expr::Match(m) = expr {
+        if let Expr {
+            kind: ExprKind::Match { data: m },
+            ..
+        } = expr
+        {
             // Each name aliases the value its pattern destructures: the
             // arm pattern the scrutinee, a guard `let` step its own scrutinee.
             for arm in &m.arms {
@@ -1272,7 +1310,11 @@ impl TypeChecker {
                 }
             }
         }
-        if let Expr::Select(select) = expr {
+        if let Expr {
+            kind: ExprKind::Select { data: select },
+            ..
+        } = expr
+        {
             for case in &select.cases {
                 match &case.kind {
                     SelectCaseKind::Send { value, .. } => {
@@ -1290,12 +1332,22 @@ impl TypeChecker {
                 || builtin_types::resolve(ty).is_some_and(|resolved| resolved.id == B::TaskScope))
         {
             let borrowed = match expr {
-                Expr::StaticField(_) => true,
+                Expr {
+                    kind: ExprKind::StaticField { .. },
+                    ..
+                } => true,
                 // Prelude variant construction wraps its payload like
                 // `Result::Ok(..)`; a `@sending` result is owned.
-                Expr::Call(call) => {
-                    !self.enum_variant_resolutions.contains_key(&call.id)
-                        && !self.local.sending_results.contains(&call.id)
+                Expr {
+                    kind: ExprKind::Call { data: _call },
+
+                    id: _call_id,
+                    ..
+                } => {
+                    !self
+                        .enum_variant_resolutions
+                        .contains_key(&_call_id.to_owned())
+                        && !self.local.sending_results.contains(&_call_id.to_owned())
                 }
                 _ => false,
             };
@@ -1306,13 +1358,19 @@ impl TypeChecker {
             state.graph.loan_unsupported[id] = !state.graph.loan_payload[id];
             state.graph.values.insert(expr.id(), id);
         }
-        if let Expr::Lambda(lambda) = expr {
+        if let Expr {
+            kind: ExprKind::Lambda { data: _lambda },
+            span: _lambda_span,
+            id: _lambda_id,
+            ..
+        } = expr
+        {
             // Captures retain aliases even if the closure is never invoked.
             let result = state.graph.values.get(&expr.id()).copied();
-            let stored = self.lambda_captures.get(&lambda.id);
+            let stored = self.lambda_captures.get(&_lambda_id.to_owned());
             let projected = stored
                 .is_none()
-                .then(|| self.local.ownership_captures.get(&lambda.id))
+                .then(|| self.local.ownership_captures.get(&_lambda_id.to_owned()))
                 .flatten();
             let captures = stored
                 .into_iter()
@@ -1343,7 +1401,10 @@ impl TypeChecker {
                 state.graph.escaped[root] = true;
                 state.graph.unconditional_escaped[root] = true;
                 let tick = state.graph.ticks;
-                state.graph.escapes.push((id, tick, lambda.span, None));
+                state
+                    .graph
+                    .escapes
+                    .push((id, tick, _lambda_span.to_owned(), None));
             }
             return true;
         }
@@ -1428,7 +1489,10 @@ impl TypeChecker {
         let mut borrowed_input = false;
         let mut inputs = Vec::new();
         let receiver = match expr {
-            Expr::MethodCall(call) => Some(&call.object),
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } => Some(&call.object),
             _ => None,
         };
         for input in receiver.into_iter().chain(args.iter().map(|a| &a.expr)) {
@@ -1443,7 +1507,11 @@ impl TypeChecker {
         }
         let mut exposed_storage = false;
         for arg in references {
-            if let Expr::Var(name, ..) = &arg.expr {
+            if let Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } = &arg.expr
+            {
                 let old = state.graph.lookup(name);
                 let declaration = state.graph.declarations.get(&old).copied().unwrap_or(0);
                 let replacement = state.graph.node(true);
@@ -1493,13 +1561,29 @@ impl TypeChecker {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the exhaustive expression dispatch and its source-order behavior together; named AST fields expand the patterns"
+    )]
     fn exit_transfer_expr(&mut self, state: &mut OwnershipState, expr: &Expr) {
         let result = state.graph.values.get(&expr.id()).copied();
         let args = match expr {
-            Expr::Call(call) => Some(&call.args),
-            Expr::MethodCall(call) => Some(&call.args),
-            Expr::StaticCall(call) => Some(&call.args),
-            Expr::New(call) => Some(&call.args),
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => Some(&call.args),
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } => Some(&call.args),
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } => Some(&call.args),
+            Expr {
+                kind: ExprKind::New { data: call },
+                ..
+            } => Some(&call.args),
             _ => None,
         };
         for arg in args.into_iter().flatten() {
@@ -1517,7 +1601,10 @@ impl TypeChecker {
             .filter(|arg| self.local.task_loan_args.contains(&arg.expr.id()))
             .map(|arg| &arg.expr)
             .collect();
-        if let Expr::MethodCall(call) = expr
+        if let Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } = expr
             && self.local.task_loan_args.contains(&call.object.id())
             && state.graph.values.contains_key(&call.object.id())
         {
@@ -1576,7 +1663,11 @@ impl TypeChecker {
             return;
         }
         match expr {
-            Expr::Var(name, span, _) => {
+            Expr {
+                kind: ExprKind::Var { name },
+                span,
+                ..
+            } => {
                 if let Some(result) = result {
                     let binding = state.graph.lookup(name);
                     state.graph.loan_borrowed[result] |=
@@ -1590,20 +1681,32 @@ impl TypeChecker {
                     }
                 }
             }
-            Expr::ArrayLiteral(values, ..) => {
+            Expr {
+                kind: ExprKind::ArrayLiteral { elements: values },
+                ..
+            } => {
                 for value in values {
                     state.graph.alias(result, value);
                 }
             }
-            Expr::ObjectLiteral(object) => {
+            Expr {
+                kind: ExprKind::ObjectLiteral { data: object },
+                ..
+            } => {
                 for field in &object.fields {
                     state.graph.alias(result, &field.value);
                 }
             }
-            Expr::FieldAccess(object, ..) => {
+            Expr {
+                kind: ExprKind::FieldAccess { object, .. },
+                ..
+            } => {
                 state.graph.alias(result, object);
             }
-            Expr::TryPropagate(operand, ..) => {
+            Expr {
+                kind: ExprKind::TryPropagate { expr: operand },
+                ..
+            } => {
                 state.graph.alias(result, operand);
                 // The Err branch returns a payload even when Ok is
                 // Sync and therefore has no ownership graph node.
@@ -1619,20 +1722,63 @@ impl TypeChecker {
                     state.graph.escape(operand);
                 }
             }
-            Expr::Index(object, ..) => {
+            Expr {
+                kind: ExprKind::Index { array: object, .. },
+                ..
+            } => {
                 state.graph.use_value(object);
                 state.graph.alias(result, object);
             }
-            Expr::Ternary(ternary) => {
+            Expr {
+                kind: ExprKind::Ternary { data: ternary },
+                ..
+            } => {
                 state.graph.alias(result, &ternary.then_expr);
                 state.graph.alias(result, &ternary.else_expr);
             }
-            Expr::New(c) => self.transfer_constructor(state, expr, c, result),
-            Expr::StaticCall(call) => self.transfer_static_call(state, expr, call, result),
-            Expr::MethodCall(call) => self.transfer_method_call(state, expr, call, result),
-            Expr::Call(call)
-                if call.spawn.is_none()
-                    && self.builtin_calls.candidate(&call.id) == Some(&Intrinsic::TaskJoin) =>
+            Expr {
+                kind: ExprKind::New { data: c },
+                ..
+            } => self.transfer_constructor(state, expr, c, result),
+            Expr {
+                span: _call_span,
+                kind: ExprKind::StaticCall { data: call },
+
+                id: _call_id,
+                ..
+            } => self.transfer_static_call(
+                state,
+                expr,
+                Expr {
+                    span: _call_span.to_owned(),
+                    id: _call_id.to_owned(),
+                    kind: call,
+                },
+                result,
+            ),
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                span: _call_span,
+                id: _call_id,
+                ..
+            } => self.transfer_method_call(
+                state,
+                expr,
+                Expr {
+                    span: _call_span.to_owned(),
+                    id: _call_id.to_owned(),
+                    kind: call,
+                },
+                result,
+            ),
+            Expr {
+                kind: ExprKind::Call { data: call },
+
+                id: _call_id,
+                ..
+            } if call.spawn.is_none()
+                && self.builtin_calls.candidate(&_call_id.to_owned())
+                    == Some(&Intrinsic::TaskJoin) =>
             {
                 // All arguments were evaluated in the parent before this wait.
                 // A spawned join must instead retain its operands and cannot
@@ -1648,9 +1794,16 @@ impl TypeChecker {
                     state.graph.borrowed[root] = true;
                 }
             }
-            Expr::Call(call) => {
-                let variant = self.enum_variant_resolutions.contains_key(&call.id);
-                let sending = self.local.sending_results.contains(&call.id);
+            Expr {
+                kind: ExprKind::Call { data: call },
+
+                id: _call_id,
+                ..
+            } => {
+                let variant = self
+                    .enum_variant_resolutions
+                    .contains_key(&_call_id.to_owned());
+                let sending = self.local.sending_results.contains(&_call_id.to_owned());
                 let callee = self.known_callee(state, expr);
                 for arg in &call.args {
                     if self.local.sending_args.contains(&arg.expr.id()) {
@@ -1665,7 +1818,10 @@ impl TypeChecker {
                 }
             }
 
-            Expr::Match(m) => {
+            Expr {
+                kind: ExprKind::Match { data: m },
+                ..
+            } => {
                 // Destructured payloads are conservatively borrowed.
                 for arm in &m.arms {
                     if let MatchBody::Expr(value) = &arm.body {

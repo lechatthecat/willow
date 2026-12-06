@@ -1,6 +1,7 @@
 //! Execution-order provenance, independent of type checking and code generation.
 //! Values form a graph: loop headers are cyclic joins, not repeated AST checks.
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::parser::iter::{AstEvent, AstWalk};
 use std::rc::Rc;
 
@@ -151,16 +152,37 @@ struct Analysis<'a> {
 fn pattern_matches(pattern: &Pattern, value: &Expr) -> Option<bool> {
     match (pattern, value) {
         (Pattern::Wildcard(..) | Pattern::Binding { .. }, _) => Some(true),
-        (Pattern::LiteralBool(a, ..), Expr::Bool(b, ..)) => Some(a == b),
-        (Pattern::LiteralInt(a, ..), Expr::Integer(b, ..)) => Some(a == b),
-        (Pattern::LiteralChar(a, ..), Expr::Char(b, ..)) => Some(a == b),
+        (
+            Pattern::LiteralBool(a, ..),
+            Expr {
+                kind: ExprKind::Bool { value: b },
+                ..
+            },
+        ) => Some(a == b),
+        (
+            Pattern::LiteralInt(a, ..),
+            Expr {
+                kind: ExprKind::Integer { value: b },
+                ..
+            },
+        ) => Some(a == b),
+        (
+            Pattern::LiteralChar(a, ..),
+            Expr {
+                kind: ExprKind::Char { value: b },
+                ..
+            },
+        ) => Some(a == b),
         _ => None,
     }
 }
 
 fn guard_matches(guard: &Guard) -> Option<bool> {
     match guard {
-        Guard::If(Expr::Bool(value, ..)) => Some(*value),
+        Guard::If(Expr {
+            kind: ExprKind::Bool { value },
+            ..
+        }) => Some(*value),
         Guard::Let(link) => pattern_matches(&link.pattern, &link.scrutinee),
         _ => None,
     }
@@ -189,12 +211,28 @@ impl<'a> Analysis<'a> {
                     );
                     lambda_scopes.push((std::mem::take(&mut loops), std::mem::take(&mut owners)));
                 }
-                AstEvent::ExitExpr(Expr::Lambda(_)) => {
+                AstEvent::ExitExpr(Expr {
+                    kind: ExprKind::Lambda { .. },
+                    ..
+                }) => {
                     (loops, owners) = lambda_scopes
                         .pop()
                         .expect("lambda exit matches a saved outer capture state");
                 }
-                AstEvent::Expr(Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)) => {
+                AstEvent::Expr(
+                    Expr {
+                        kind: ExprKind::Call { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::MethodCall { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::StaticCall { .. },
+                        ..
+                    },
+                ) => {
                     for &id in loops.iter().rev() {
                         if !calling_loops.insert(id) {
                             break;
@@ -520,12 +558,24 @@ impl<'a> Analysis<'a> {
     call_operands
 )]
 impl Analysis<'_> {
-    fn summarize(&mut self, lambda: &LambdaExpr, outer: &Env) -> Rc<Summary> {
+    fn summarize(
+        &mut self,
+        _lambda_span: crate::diagnostics::Span,
+        _lambda_id: crate::parser::ast::ExprId,
+        lambda: &LambdaExpr,
+        outer: &Env,
+    ) -> Rc<Summary> {
         let start = self.graph.len();
         let mut env = Env::new();
         let mut keys = HashSet::new();
         let mut captured = Vec::new();
-        for &(key, mutable) in self.inputs.captures.get(&lambda.span).into_iter().flatten() {
+        for &(key, mutable) in self
+            .inputs
+            .captures
+            .get(&_lambda_span.to_owned())
+            .into_iter()
+            .flatten()
+        {
             let value = outer.get(&key).copied().unwrap_or(0);
             if mutable {
                 keys.insert(key);
@@ -636,7 +686,11 @@ impl Analysis<'_> {
                 }
                 let action;
                 match &s.body {
-                    DeferBody::Block(_) | DeferBody::Expr(Expr::Match(_)) => {
+                    DeferBody::Block(_)
+                    | DeferBody::Expr(Expr {
+                        kind: ExprKind::Match { .. },
+                        ..
+                    }) => {
                         action = Deferred::Body(&s.body);
                         normal = Some(env);
                     }
@@ -705,10 +759,22 @@ impl Analysis<'_> {
         let binding = self.inputs.calls.get(&expr.span());
         let callee = binding.and_then(|key| env.get(key)).copied().unwrap_or(0);
         let arguments = match expr {
-            Expr::Call(c) => c.args.as_slice(),
-            Expr::MethodCall(c) => c.args.as_slice(),
-            Expr::StaticCall(c) => c.args.as_slice(),
-            Expr::New(c) => c.args.as_slice(),
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } => c.args.as_slice(),
+            Expr {
+                kind: ExprKind::MethodCall { data: c },
+                ..
+            } => c.args.as_slice(),
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } => c.args.as_slice(),
+            Expr {
+                kind: ExprKind::New { data: c },
+                ..
+            } => c.args.as_slice(),
             _ => &[],
         };
         let references = arguments
@@ -778,10 +844,22 @@ impl Analysis<'_> {
             Stmt::If(s) => {
                 let (mut flow, _) = self.expression(&s.cond, env);
                 if let Some(env) = flow.take(NORMAL) {
-                    if !matches!(s.cond, Expr::Bool(false, ..)) {
+                    if !matches!(
+                        s.cond,
+                        Expr {
+                            kind: ExprKind::Bool { value: false },
+                            ..
+                        }
+                    ) {
                         flow.merge(self.block(&s.then_block, env.clone()), &mut self.graph);
                     }
-                    if !matches!(s.cond, Expr::Bool(true, ..)) {
+                    if !matches!(
+                        s.cond,
+                        Expr {
+                            kind: ExprKind::Bool { value: true },
+                            ..
+                        }
+                    ) {
                         let other = if let Some(block) = &s.else_block {
                             self.block(block, env)
                         } else {
@@ -853,7 +931,15 @@ impl Analysis<'_> {
         let Some(header) = flow.take(NORMAL) else {
             return flow;
         };
-        if condition.is_none_or(|c| !matches!(c, Expr::Bool(false, ..))) {
+        if condition.is_none_or(|c| {
+            !matches!(
+                c,
+                Expr {
+                    kind: ExprKind::Bool { value: false },
+                    ..
+                }
+            )
+        }) {
             let mut body_flow = self.block(body, header.clone());
             let mut back = Join::default();
             for destination in [NORMAL, CONTINUE] {
@@ -872,7 +958,15 @@ impl Analysis<'_> {
             }
             flow.merge(body_flow, &mut self.graph);
         }
-        if condition.is_none_or(|c| !matches!(c, Expr::Bool(true, ..))) {
+        if condition.is_none_or(|c| {
+            !matches!(
+                c,
+                Expr {
+                    kind: ExprKind::Bool { value: true },
+                    ..
+                }
+            )
+        }) {
             flow.0[NORMAL].add(header, &mut self.graph);
         }
         flow
@@ -907,7 +1001,10 @@ impl Analysis<'_> {
         #[cfg(test)]
         FLOW_STEPS.with(|n| n.set(n.get() + 1));
         let (flow, value) = match expr {
-            Expr::Var(..) => {
+            Expr {
+                kind: ExprKind::Var { .. },
+                ..
+            } => {
                 let value = if let Some(&key) = self.inputs.reads.get(&expr.span()) {
                     env.get(&key).copied().unwrap_or(0)
                 } else {
@@ -915,7 +1012,12 @@ impl Analysis<'_> {
                 };
                 (Flow::path(NORMAL, env), value)
             }
-            Expr::Lambda(lambda) => {
+            Expr {
+                kind: ExprKind::Lambda { data: lambda },
+                span: _lambda_span,
+                id: _lambda_id,
+                ..
+            } => {
                 let value = if let Some(origin) = self.inputs.origins.get(&expr.span()) {
                     if let Some(key) = origin.binding {
                         let source = env.get(&key).copied().unwrap_or(0);
@@ -926,11 +1028,15 @@ impl Analysis<'_> {
                 } else {
                     self.node(Vec::new(), None, None)
                 };
-                let summary = self.summarize(lambda, &env);
+                let summary =
+                    self.summarize(_lambda_span.to_owned(), _lambda_id.to_owned(), lambda, &env);
                 self.graph[value].callable = Some(summary);
                 (Flow::path(NORMAL, env), value)
             }
-            Expr::ArrayLiteral(elements, ..) => {
+            Expr {
+                kind: ExprKind::ArrayLiteral { elements },
+                ..
+            } => {
                 let mut flow = Flow::path(NORMAL, env);
                 for element in elements {
                     if let Some(env) = flow.take(NORMAL) {
@@ -942,11 +1048,26 @@ impl Analysis<'_> {
                 }
                 (flow, 0)
             }
-            Expr::Call(_)
-            | Expr::MethodCall(_)
-            | Expr::StaticCall(_)
-            | Expr::New(_)
-            | Expr::ObjectLiteral(_) => {
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::New { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::ObjectLiteral { .. },
+                ..
+            } => {
                 let (mut flow, call) = self.call_operands(expr, env);
                 let mut result = 0;
                 if let Some(mut env) = flow.take(NORMAL) {
@@ -955,11 +1076,18 @@ impl Analysis<'_> {
                 }
                 (flow, result)
             }
-            Expr::Binary(binary) if matches!(binary.op, BinOp::And | BinOp::Or) => {
+            Expr {
+                kind: ExprKind::Binary { data: binary },
+                ..
+            } if matches!(binary.op, BinOp::And | BinOp::Or) => {
                 let (mut flow, _) = self.expression(&binary.lhs, env);
                 if let Some(env) = flow.take(NORMAL) {
                     let short_value = binary.op == BinOp::Or;
-                    let known = if let Expr::Bool(value, ..) = binary.lhs {
+                    let known = if let Expr {
+                        kind: ExprKind::Bool { value },
+                        ..
+                    } = binary.lhs
+                    {
                         Some(value)
                     } else {
                         None
@@ -973,13 +1101,34 @@ impl Analysis<'_> {
                 }
                 (flow, 0)
             }
-            Expr::Ternary(t) => {
+            Expr {
+                kind: ExprKind::Ternary { data: t },
+                ..
+            } => {
                 let (mut flow, _) = self.expression(&t.condition, env);
                 let mut values = Vec::new();
                 if let Some(env) = flow.take(NORMAL) {
                     for (branch, allowed) in [
-                        (&t.then_expr, !matches!(t.condition, Expr::Bool(false, ..))),
-                        (&t.else_expr, !matches!(t.condition, Expr::Bool(true, ..))),
+                        (
+                            &t.then_expr,
+                            !matches!(
+                                t.condition,
+                                Expr {
+                                    kind: ExprKind::Bool { value: false },
+                                    ..
+                                }
+                            ),
+                        ),
+                        (
+                            &t.else_expr,
+                            !matches!(
+                                t.condition,
+                                Expr {
+                                    kind: ExprKind::Bool { value: true },
+                                    ..
+                                }
+                            ),
+                        ),
                     ] {
                         if allowed {
                             let (other, value) = self.expression(branch, env.clone());
@@ -990,7 +1139,10 @@ impl Analysis<'_> {
                 }
                 (flow, self.node(values, None, None))
             }
-            Expr::Match(m) => {
+            Expr {
+                kind: ExprKind::Match { data: m },
+                ..
+            } => {
                 let (mut flow, scrutinee) = self.expression(&m.scrutinee, env);
                 let mut pending = flow.take(NORMAL);
                 let mut values = Vec::new();
@@ -1046,7 +1198,10 @@ impl Analysis<'_> {
                 }
                 (flow, self.node(values, None, None))
             }
-            Expr::Select(s) => {
+            Expr {
+                kind: ExprKind::Select { data: s },
+                ..
+            } => {
                 // All select operands are evaluated before choosing a body.
                 let mut flow = Flow::path(NORMAL, env);
                 for case in &s.cases {

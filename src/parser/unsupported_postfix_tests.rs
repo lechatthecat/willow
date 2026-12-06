@@ -1,5 +1,6 @@
 use super::*;
 use crate::lexer::Lexer;
+use crate::parser::ast::ExprKind;
 
 fn errors(source: &str) -> Vec<Diagnostic> {
     let tokens = Lexer::new(source).tokenize().unwrap();
@@ -430,21 +431,36 @@ fn closure_field_postfix_linear_ast_counts() {
         let mut node = &root;
         let mut calls = 0;
         let mut arguments = 0;
-        while let Expr::Match(binding) = node {
+        while let Expr {
+            kind: ExprKind::Match { data: binding },
+            ..
+        } = node
+        {
             let MatchBody::Expr(body) = &binding.arms[0].body else {
                 panic!()
             };
-            let Expr::Call(call) = body.as_ref() else {
+            let Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } = body.as_ref()
+            else {
                 panic!()
             };
             calls += 1;
             arguments += call.args.len();
-            let Expr::FieldAccess(receiver, ..) = binding.scrutinee.as_ref() else {
+            let Expr {
+                kind:
+                    ExprKind::FieldAccess {
+                        object: receiver, ..
+                    },
+                ..
+            } = binding.scrutinee.as_ref()
+            else {
                 panic!()
             };
             node = receiver;
         }
-        assert!(matches!(node, Expr::Var(name, ..) if name == "obj"));
+        assert!(matches!(node, Expr { kind: ExprKind::Var { name }, .. } if name == "obj"));
         assert_eq!((calls, arguments), (size, size));
         println!(
             "closure-field suffixes={size} calls={calls} arguments={arguments} receiver_leaves=1"
@@ -464,7 +480,11 @@ fn spawn_computed_callable_keeps_parent_evaluation_and_marks_only_call() {
         let Stmt::Let(binding) = &function.body.stmts[0] else {
             panic!("expected let")
         };
-        let Expr::Match(capture) = &binding.init else {
+        let Expr {
+            kind: ExprKind::Match { data: capture },
+            ..
+        } = &binding.init
+        else {
             panic!("callee must be evaluated exactly once before spawning")
         };
         assert_eq!(capture.arms.len(), 1);
@@ -475,7 +495,11 @@ fn spawn_computed_callable_keeps_parent_evaluation_and_marks_only_call() {
         let MatchBody::Expr(body) = &capture.arms[0].body else {
             panic!("expected call body")
         };
-        let Expr::Call(call) = body.as_ref() else {
+        let Expr {
+            kind: ExprKind::Call { data: call },
+            ..
+        } = body.as_ref()
+        else {
             panic!("expected indirect call")
         };
         assert_eq!(&call.callee, name);
@@ -485,19 +509,31 @@ fn spawn_computed_callable_keeps_parent_evaluation_and_marks_only_call() {
         assert_eq!(&source[spawn.start..spawn.end], "spawn");
         assert_eq!(call.args.len(), 1);
         assert!(
-            matches!(&call.args[0].expr, Expr::Call(argument) if argument.callee == "argument" && argument.spawn.is_none())
+            matches!(&call.args[0].expr, Expr { kind: ExprKind::Call { data: argument },   .. } if argument.callee == "argument" && argument.spawn.is_none())
         );
         match capture.scrutinee.as_ref() {
-            Expr::FieldAccess(object, field, ..) => {
-                assert!(matches!(object.as_ref(), Expr::Var(name, ..) if name == "object"));
+            Expr {
+                kind: ExprKind::FieldAccess { object, field },
+                ..
+            } => {
+                assert!(
+                    matches!(object.as_ref(), Expr { kind: ExprKind::Var { name }, .. } if name == "object")
+                );
                 assert_eq!(field, "callback");
             }
-            Expr::Ternary(selection) => {
+            Expr {
+                kind: ExprKind::Ternary { data: selection },
+                ..
+            } => {
                 assert!(
-                    matches!(&selection.condition, Expr::Call(condition) if condition.callee == "choose" && condition.spawn.is_none())
+                    matches!(&selection.condition, Expr { kind: ExprKind::Call { data: condition },   .. } if condition.callee == "choose" && condition.spawn.is_none())
                 );
-                assert!(matches!(&selection.then_expr, Expr::Var(name, ..) if name == "first"));
-                assert!(matches!(&selection.else_expr, Expr::Var(name, ..) if name == "second"));
+                assert!(
+                    matches!(&selection.then_expr, Expr { kind: ExprKind::Var { name }, .. } if name == "first")
+                );
+                assert!(
+                    matches!(&selection.else_expr, Expr { kind: ExprKind::Var { name }, .. } if name == "second")
+                );
             }
             other => panic!("unexpected callee selection: {other:?}"),
         }

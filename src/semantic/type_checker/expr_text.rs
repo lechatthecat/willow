@@ -2,6 +2,7 @@
 //! concrete rewrite. Only short names, literals, member accesses and calls
 //! are rendered; anything else returns `None` so the caller falls back to a
 //! generic wording.
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::{CallArg, CallArgMode, Expr};
 
 /// Longest rendering a help message quotes.
@@ -44,9 +45,18 @@ fn write_expr(expr: &Expr, depth: usize, out: &mut String) -> bool {
         out.push_str("spawn ");
     }
     match expr {
-        Expr::Integer(n, ..) => out.push_str(&n.to_string()),
-        Expr::Bool(b, ..) => out.push_str(if *b { "true" } else { "false" }),
-        Expr::Float(f, ..) => {
+        Expr {
+            kind: ExprKind::Integer { value: n },
+            ..
+        } => out.push_str(&n.to_string()),
+        Expr {
+            kind: ExprKind::Bool { value: b },
+            ..
+        } => out.push_str(if *b { "true" } else { "false" }),
+        Expr {
+            kind: ExprKind::Float { value: f },
+            ..
+        } => {
             // `{:?}` keeps the `.0` of a whole number; exponent forms are
             // not quoted.
             let text = format!("{f:?}");
@@ -55,8 +65,14 @@ fn write_expr(expr: &Expr, depth: usize, out: &mut String) -> bool {
             }
             out.push_str(&text);
         }
-        Expr::Var(name, ..) => out.push_str(name),
-        Expr::String(s, ..) => {
+        Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } => out.push_str(name),
+        Expr {
+            kind: ExprKind::String { value: s },
+            ..
+        } => {
             if s.chars()
                 .any(|c| matches!(c, '"' | '\\' | '{' | '}') || c.is_control())
             {
@@ -66,14 +82,20 @@ fn write_expr(expr: &Expr, depth: usize, out: &mut String) -> bool {
             out.push_str(s);
             out.push('"');
         }
-        Expr::FieldAccess(object, field, ..) => {
+        Expr {
+            kind: ExprKind::FieldAccess { object, field },
+            ..
+        } => {
             if !write_expr(object, depth, out) {
                 return false;
             }
             out.push('.');
             out.push_str(field);
         }
-        Expr::Index(array, index, ..) => {
+        Expr {
+            kind: ExprKind::Index { array, index },
+            ..
+        } => {
             if !write_expr(array, depth, out) {
                 return false;
             }
@@ -83,22 +105,34 @@ fn write_expr(expr: &Expr, depth: usize, out: &mut String) -> bool {
             }
             out.push(']');
         }
-        Expr::StaticField(field) => {
+        Expr {
+            kind: ExprKind::StaticField { data: field },
+            ..
+        } => {
             out.push_str(&field.class);
             out.push_str("::");
             out.push_str(&field.field);
         }
-        Expr::Call(call) if call.type_args.is_empty() => {
+        Expr {
+            kind: ExprKind::Call { data: call },
+            ..
+        } if call.type_args.is_empty() => {
             out.push_str(&call.callee);
             return write_call_args(&call.args, depth, out);
         }
-        Expr::StaticCall(call) if call.type_args.is_empty() => {
+        Expr {
+            kind: ExprKind::StaticCall { data: call },
+            ..
+        } if call.type_args.is_empty() => {
             out.push_str(&call.class);
             out.push_str("::");
             out.push_str(&call.method);
             return write_call_args(&call.args, depth, out);
         }
-        Expr::MethodCall(call) => {
+        Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } => {
             if !write_expr(&call.object, depth, out) {
                 return false;
             }

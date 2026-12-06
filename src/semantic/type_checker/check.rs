@@ -2,6 +2,7 @@
 //! stays `pub` (the entry point); the rest are `pub(super)`. As a child module
 //! these reach `TypeChecker`'s private fields/methods.
 
+use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 mod effects;
 mod statements;
@@ -420,7 +421,7 @@ impl TypeChecker {
     /// `Mutex<Map<i64, i64>>` types its argument as `Map<i64, i64>`.
     pub(super) fn check_static_call(
         &mut self,
-        s: &StaticCallExpr,
+        s: Expr<&StaticCallExpr>,
         context: CallContext<'_>,
     ) -> Type {
         self.note_spawned_call(s.id, s.spawn);
@@ -665,16 +666,20 @@ impl TypeChecker {
         let mut pending = vec![expr];
         while let Some(expr) = pending.pop() {
             match expr {
-                Expr::Ternary(t) => {
+                Expr {
+                    kind: ExprKind::Ternary { data: t },
+                    ..
+                } => {
                     pending.push(&t.else_expr);
                     pending.push(&t.then_expr);
                 }
-                Expr::Match(m) => {
-                    pending.extend(m.arms.iter().rev().filter_map(|arm| match &arm.body {
-                        MatchBody::Expr(expr) => Some(expr.as_ref()),
-                        _ => None,
-                    }))
-                }
+                Expr {
+                    kind: ExprKind::Match { data: m },
+                    ..
+                } => pending.extend(m.arms.iter().rev().filter_map(|arm| match &arm.body {
+                    MatchBody::Expr(expr) => Some(expr.as_ref()),
+                    _ => None,
+                })),
                 _ => {
                     if let Some(diag) =
                         self.unresolved_generic_enum_diagnostic(expr, ty, expr.span(), "x")
@@ -710,8 +715,14 @@ impl TypeChecker {
         // with this, because the node's type already carries that identity and
         // the enum tables answer to nothing else.
         let written_class = match expr {
-            Expr::StaticCall(s) => Some(s.class.as_str()),
-            Expr::StaticField(s) => Some(s.class.as_str()),
+            Expr {
+                kind: ExprKind::StaticCall { data: s },
+                ..
+            } => Some(s.class.as_str()),
+            Expr {
+                kind: ExprKind::StaticField { data: s },
+                ..
+            } => Some(s.class.as_str()),
             _ => None,
         };
         if let Some(written) = written_class {
@@ -789,8 +800,8 @@ impl TypeChecker {
     /// The parser cannot distinguish uppercase class properties from enum variants.
     /// A known class makes a bare member a field; parentheses still mean a call.
     /// Classify by receiver only, so the field resolver walks inheritance once.
-    pub(super) fn is_static_field_call(&self, call: &StaticCallExpr) -> bool {
-        call.is_bare_member()
+    pub(super) fn is_static_field_call(&self, call: Expr<&StaticCallExpr>) -> bool {
+        call.is_bare_member(call.span)
             && (self
                 .symbols
                 .lookup_module_func(&call.class, &call.method)
@@ -819,7 +830,13 @@ impl TypeChecker {
             .flatten()
             .filter(|id| {
                 id.output().is_some()
-                    || matches!(expr, Expr::New(_))
+                    || matches!(
+                        expr,
+                        Expr {
+                            kind: ExprKind::New { .. },
+                            ..
+                        }
+                    )
                     || self
                         .symbols
                         .native_function(&id.to_string())
@@ -832,10 +849,13 @@ impl TypeChecker {
             // Constant reads inline their value. Keep a string constant's
             // resolved identity outside AI capture too, so allocation proofs
             // distinguish it from a shadowing local without resolving again.
-            Expr::Var(name, _, id)
-                if self.symbols.lookup_func(name).is_some_and(|info| {
-                    self.capture_call_sites || matches!(info.constant, Some(ConstValue::String(_)))
-                }) && self.symbols.lookup_var(name).is_none() =>
+            Expr {
+                kind: ExprKind::Var { name },
+                id,
+                ..
+            } if self.symbols.lookup_func(name).is_some_and(|info| {
+                self.capture_call_sites || matches!(info.constant, Some(ConstValue::String(_)))
+            }) && self.symbols.lookup_var(name).is_none() =>
             {
                 let target = self.builtin_calls.free(id).map_or_else(
                     || FunctionId::free_from_source_name(name),
@@ -845,26 +865,55 @@ impl TypeChecker {
                 return;
             }
             // Internally generated output nodes use the same trusted runtime edge.
-            Expr::Print(_, newline, _, _) => {
+            Expr {
+                kind: ExprKind::Print { newline, .. },
+                ..
+            } => {
                 vec![OutputBuiltin::from_newline(*newline).function_id()]
             }
             // A variant constructor (`Err(e)` inferred without context) is a
             // value, like the contextual form that never records a call.
-            Expr::Call(call) if self.enum_variant_resolutions.contains_key(&call.id) => return,
+            Expr {
+                kind: ExprKind::Call { data: call },
+
+                id: _call_id,
+                ..
+            } if self
+                .enum_variant_resolutions
+                .contains_key(&_call_id.to_owned()) =>
+            {
+                return;
+            }
             // Quantifiers bind a predicate in this callable; there is no call or closure.
-            Expr::Call(call) if matches!(call.callee.as_str(), "forall" | "exists") => return,
-            Expr::Call(call) if self.builtin_calls.get(&call.id) == Some(&Intrinsic::TaskJoin) => {
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } if matches!(call.callee.as_str(), "forall" | "exists") => return,
+            Expr {
+                kind: ExprKind::Call { data: call },
+
+                id: _call_id,
+                ..
+            } if self.builtin_calls.get(&_call_id.to_owned()) == Some(&Intrinsic::TaskJoin) => {
                 vec![Intrinsic::TaskJoin.function_id()]
             }
-            Expr::Call(call) if self.builtin_calls.free(&call.id).is_some() => {
+            Expr {
+                kind: ExprKind::Call { data: call },
+
+                id: _call_id,
+                ..
+            } if self.builtin_calls.free(&_call_id.to_owned()).is_some() => {
                 vec![
                     self.builtin_calls
-                        .free(&call.id)
+                        .free(&_call_id.to_owned())
                         .expect("the call was resolved as a builtin")
                         .function_id(),
                 ]
             }
-            Expr::Call(call) => {
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => {
                 if self.symbols.lookup_var(&call.callee).is_some() {
                     Vec::new()
                 } else {
@@ -873,22 +922,30 @@ impl TypeChecker {
             }
             // A builtin method has no Willow body but a known lowering, so it
             // resolves to its intrinsic target instead of an unknown site.
-            Expr::MethodCall(call) if self.is_super_receiver(&call.object) => {
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } if self.is_super_receiver(&call.object) => {
                 self.super_call_target(call).into_iter().collect()
             }
-            Expr::MethodCall(call) => self
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+
+                id: _call_id,
+                ..
+            } => self
                 .expr_types
                 .get(&call.object.id())
                 .map(|ty| {
                     let mut targets = if matches!(ty, Type::Array(_) | Type::FixedArray(..))
-                        && let Some(&owner) = self.static_call_classes.get(&call.id)
+                        && let Some(&owner) = self.static_call_classes.get(&_call_id.to_owned())
                     {
                         vec![FunctionId::method(owner, &call.method)]
                     } else {
                         self.method_effect_ids(ty, &call.method)
                     };
                     if targets.is_empty() {
-                        match self.builtin_calls.effect_method(&call.id) {
+                        match self.builtin_calls.effect_method(&_call_id.to_owned()) {
                             Some(BuiltinMethod::Intrinsic(id)) => targets.push(id.function_id()),
                             Some(BuiltinMethod::Adt(method)) => {
                                 targets.extend(method.target());
@@ -904,11 +961,16 @@ impl TypeChecker {
             // supplies allocation evidence; it has no missing callable body, so
             // it never enters the call graph. AI capture still needs the
             // resolved variant identity to attach its allocation witness.
-            Expr::StaticCall(call) if self.is_static_enum_variant(&call.class, &call.method) => {
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+
+                id: _call_id,
+                ..
+            } if self.is_static_enum_variant(&call.class, &call.method) => {
                 if self.capture_call_sites || self.local.in_constructor {
                     let owner = self
                         .static_call_classes
-                        .get(&call.id)
+                        .get(&_call_id.to_owned())
                         .copied()
                         .unwrap_or_else(|| TypeId::from_source_name(&call.class));
                     self.analysis_calls
@@ -918,20 +980,40 @@ impl TypeChecker {
             }
             // Bare class properties/module constants do not invoke a method.
             // Their initializer dependencies are recorded by the field resolver.
-            Expr::StaticCall(call) if self.is_static_field_call(call) => return,
-            Expr::StaticCall(call) => vec![
+            Expr {
+                id: _call_id,
+                kind: ExprKind::StaticCall { data: call },
+                span: _call_span,
+                ..
+            } if self.is_static_field_call(Expr {
+                span: _call_span.to_owned(),
+                id: _call_id.to_owned(),
+                kind: call,
+            }) =>
+            {
+                return;
+            }
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+
+                id: _call_id,
+                ..
+            } => vec![
                 self.static_method_effect_id(&call.class, &call.method)
                     .unwrap_or_else(|| {
                         FunctionId::method(
                             self.static_call_classes
-                                .get(&call.id)
+                                .get(&_call_id.to_owned())
                                 .copied()
                                 .unwrap_or_else(|| TypeId::from_source_name(&call.class)),
                             &call.method,
                         )
                     }),
             ],
-            Expr::New(call) => vec![FunctionId::method(
+            Expr {
+                kind: ExprKind::New { data: call },
+                ..
+            } => vec![FunctionId::method(
                 TypeId::from_source_name(
                     &self
                         .resolve_static_call_class_quiet(&call.class_name)
@@ -946,7 +1028,19 @@ impl TypeChecker {
         if self.enforce_send_sync
             && matches!(
                 expr,
-                Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_) | Expr::New(_)
+                Expr {
+                    kind: ExprKind::Call { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::MethodCall { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::StaticCall { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::New { .. },
+                    ..
+                }
             )
         {
             self.local.call_targets.insert(expr.id(), targets.clone());
@@ -970,7 +1064,10 @@ impl TypeChecker {
         };
         // Preserve the typed receiver for build-wide dispatch. Direct static
         // calls and constructors deliberately do not enter this set.
-        let virtual_call = if let Expr::MethodCall(call) = expr
+        let virtual_call = if let Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } = expr
             && !self.is_super_receiver(&call.object)
         {
             self.expr_types.get(&call.object.id()).and_then(|ty| {
@@ -1049,10 +1146,16 @@ impl TypeChecker {
         virtual_call: bool,
     ) -> Option<crate::semantic::call_graph::UnsupportedInitialization> {
         use crate::semantic::call_graph::UnsupportedInitialization;
-        if let Expr::StaticCall(call) = expr {
+        if let Expr {
+            kind: ExprKind::StaticCall { data: call },
+
+            id: _call_id,
+            ..
+        } = expr
+        {
             let class = self
                 .static_call_classes
-                .get(&call.id)
+                .get(&_call_id.to_owned())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| call.class.clone());
             self.imported_std_modules
@@ -1068,7 +1171,13 @@ impl TypeChecker {
         } else if empty_targets {
             Some(if inline_callback {
                 UnsupportedInitialization::InlineCallback
-            } else if matches!(expr, Expr::Call(_)) {
+            } else if matches!(
+                expr,
+                Expr {
+                    kind: ExprKind::Call { .. },
+                    ..
+                }
+            ) {
                 UnsupportedInitialization::IndirectCall
             } else if virtual_call {
                 UnsupportedInitialization::UnresolvedVirtualCall
@@ -1117,12 +1226,16 @@ impl TypeChecker {
         expr: &'e Expr,
     ) -> Option<(&'e String, &'e Vec<Type>)> {
         match expr {
-            Expr::StaticCall(c)
-                if c.type_args.is_empty() && self.enclosing_static_receiver(&c.class).is_some() =>
-            {
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } if c.type_args.is_empty() && self.enclosing_static_receiver(&c.class).is_some() => {
                 None
             }
-            Expr::StaticCall(c) => Some((&c.class, &c.type_args)),
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } => Some((&c.class, &c.type_args)),
             _ => None,
         }
     }
@@ -1159,7 +1272,11 @@ impl TypeChecker {
         if let Some(output) = self.output_function(expr) {
             return self.check_output_call(expr, output);
         }
-        if let Expr::Var(name, span, _) = expr
+        if let Expr {
+            kind: ExprKind::Var { name },
+            span,
+            ..
+        } = expr
             && self.symbols.lookup_var(name).is_none()
             && (self.generics.functions.contains_key(name)
                 || self.generics.classes.contains_key(name))
@@ -1175,8 +1292,18 @@ impl TypeChecker {
 
         // Reject obsolete syntax before specialization can replace the source
         // class name with a monomorphized name or a recovery-only error marker.
-        if let Expr::ObjectLiteral(literal) = expr {
-            return self.check_object_literal(literal);
+        if let Expr {
+            id: _literal_id,
+            kind: ExprKind::ObjectLiteral { data: literal },
+            span: _literal_span,
+            ..
+        } = expr
+        {
+            return self.check_object_literal(Expr {
+                span: _literal_span.to_owned(),
+                id: _literal_id.to_owned(),
+                kind: literal,
+            });
         }
 
         if let Some(construction) = Self::construction(expr) {
@@ -1196,7 +1323,10 @@ impl TypeChecker {
 
             let mut concrete = expr.clone();
             match &mut concrete {
-                Expr::StaticCall(c) => {
+                Expr {
+                    kind: ExprKind::StaticCall { data: c },
+                    ..
+                } => {
                     c.class = name.clone();
                     c.type_args.clear();
                 }
@@ -1206,42 +1336,216 @@ impl TypeChecker {
         }
 
         match expr {
-            Expr::Integer(_, _, _) => self.check_expr_expecting(expr, &Type::I64),
-            Expr::Char(_, _, _) => Type::Char,
-            Expr::Float(_, _, _) => Type::F64,
-            Expr::Bool(_, _, _) => Type::Bool,
-            Expr::String(_, _, _) => Type::String,
-            Expr::Var(name, span, _) => self.check_variable_value(expr, name, span),
-            Expr::Binary(_) | Expr::Unary(_) => self.check_operator_tree(expr),
-            Expr::Call(c) if matches!(c.callee.as_str(), "forall" | "exists") => {
-                self.check_quantifier(c)
+            Expr {
+                kind: ExprKind::Integer { .. },
+                ..
+            } => self.check_expr_expecting(expr, &Type::I64),
+            Expr {
+                kind: ExprKind::Char { .. },
+                ..
+            } => Type::Char,
+            Expr {
+                kind: ExprKind::Float { .. },
+                ..
+            } => Type::F64,
+            Expr {
+                kind: ExprKind::Bool { .. },
+                ..
+            } => Type::Bool,
+            Expr {
+                kind: ExprKind::String { .. },
+                ..
+            } => Type::String,
+            Expr {
+                kind: ExprKind::Var { name },
+                span,
+                ..
+            } => self.check_variable_value(expr, name, span),
+            Expr {
+                kind: ExprKind::Binary { .. },
+                ..
             }
-            Expr::Call(c) => self.check_named_call(c),
-            Expr::FieldAccess(obj, field_name, span, _) => {
+            | Expr {
+                kind: ExprKind::Unary { .. },
+                ..
+            } => self.check_operator_tree(expr),
+            Expr {
+                id: _c_id,
+                kind: ExprKind::Call { data: c },
+                span: _c_span,
+                ..
+            } if matches!(c.callee.as_str(), "forall" | "exists") => self.check_quantifier(Expr {
+                span: _c_span.to_owned(),
+                id: _c_id.to_owned(),
+                kind: c,
+            }),
+            Expr {
+                kind: ExprKind::Call { data: c },
+                span: _c_span,
+                id: _c_id,
+                ..
+            } => self.check_named_call(Expr {
+                span: _c_span.to_owned(),
+                id: _c_id.to_owned(),
+                kind: c,
+            }),
+            Expr {
+                kind:
+                    ExprKind::FieldAccess {
+                        object: obj,
+                        field: field_name,
+                    },
+                span,
+                ..
+            } => {
                 let obj_ty = self.check_expr(obj);
                 self.resolve_field(&obj_ty, field_name, *span, true, "read")
             }
-            Expr::MethodCall(m) => self.check_method_call_expecting(m, None, false),
-            Expr::StaticCall(s) if self.is_static_field_call(s) => {
-                self.resolve_static_field_read(&s.class, &s.method, s.span)
+            Expr {
+                kind: ExprKind::MethodCall { data: m },
+                span: _m_span,
+                id: _m_id,
+                ..
+            } => self.check_method_call_expecting(
+                Expr {
+                    span: _m_span.to_owned(),
+                    id: _m_id.to_owned(),
+                    kind: m,
+                },
+                None,
+                false,
+            ),
+            Expr {
+                id: _s_id,
+                kind: ExprKind::StaticCall { data: s },
+                span: _s_span,
+                ..
+            } if self.is_static_field_call(Expr {
+                span: _s_span.to_owned(),
+                id: _s_id.to_owned(),
+                kind: s,
+            }) =>
+            {
+                self.resolve_static_field_read(&s.class, &s.method, _s_span.to_owned())
             }
-            Expr::StaticCall(s) => self.check_static_call(s, CallContext::default()),
-            Expr::StaticField(s) => self.resolve_static_field_read(&s.class, &s.field, s.span),
-            Expr::New(_) => unreachable!("construction handled above"),
-            Expr::ObjectLiteral(o) => self.check_object_literal(o),
-            Expr::Select(s) => {
-                self.record_direct_lock_effect(s.span, "select", LockEffectKind::Suspend);
-                self.check_select(s);
+            Expr {
+                kind: ExprKind::StaticCall { data: s },
+                span: _s_span,
+                id: _s_id,
+                ..
+            } => self.check_static_call(
+                Expr {
+                    span: _s_span.to_owned(),
+                    id: _s_id.to_owned(),
+                    kind: s,
+                },
+                CallContext::default(),
+            ),
+            Expr {
+                kind: ExprKind::StaticField { data: s },
+                span: _s_span,
+                ..
+            } => self.resolve_static_field_read(&s.class, &s.field, _s_span.to_owned()),
+            Expr {
+                kind: ExprKind::New { .. },
+                ..
+            } => unreachable!("construction handled above"),
+            Expr {
+                id: _o_id,
+                kind: ExprKind::ObjectLiteral { data: o },
+                span: _o_span,
+                ..
+            } => self.check_object_literal(Expr {
+                span: _o_span.to_owned(),
+                id: _o_id.to_owned(),
+                kind: o,
+            }),
+            Expr {
+                id: _s_id,
+                kind: ExprKind::Select { data: s },
+                span: _s_span,
+                ..
+            } => {
+                self.record_direct_lock_effect(
+                    _s_span.to_owned(),
+                    "select",
+                    LockEffectKind::Suspend,
+                );
+                self.check_select(Expr {
+                    span: _s_span.to_owned(),
+                    id: _s_id.to_owned(),
+                    kind: s,
+                });
                 Type::Void
             }
-            Expr::Print(arg, newline, _, _) => self.check_print_expr(arg, newline),
-            Expr::Ternary(t) => self.check_ternary_expr(t, None, false),
-            Expr::Range(r) => self.check_range(r),
-            Expr::Lambda(l) => self.check_lambda(l),
-            Expr::Match(m) => self.check_match_expr(m, None, false),
-            Expr::TryPropagate(inner, span, _) => self.check_try_propagate(inner, *span),
-            Expr::ArrayLiteral(elements, _span, id) => self.check_array_literal(elements, *id),
-            Expr::Index(arr, index, span, _) => self.check_index(arr, index, *span),
+            Expr {
+                kind: ExprKind::Print { expr: arg, newline },
+                ..
+            } => self.check_print_expr(arg, newline),
+            Expr {
+                id: _t_id,
+                kind: ExprKind::Ternary { data: t },
+                span: _t_span,
+                ..
+            } => self.check_ternary_expr(
+                Expr {
+                    span: _t_span.to_owned(),
+                    id: _t_id.to_owned(),
+                    kind: t,
+                },
+                None,
+                false,
+            ),
+            Expr {
+                id: _r_id,
+                kind: ExprKind::Range { data: r },
+                span: _r_span,
+                ..
+            } => self.check_range(Expr {
+                span: _r_span.to_owned(),
+                id: _r_id.to_owned(),
+                kind: r,
+            }),
+            Expr {
+                kind: ExprKind::Lambda { data: l },
+                span: _l_span,
+                id: _l_id,
+                ..
+            } => self.check_lambda(Expr {
+                span: _l_span.to_owned(),
+                id: _l_id.to_owned(),
+                kind: l,
+            }),
+            Expr {
+                kind: ExprKind::Match { data: m },
+                span: _m_span,
+                id: _m_id,
+                ..
+            } => self.check_match_expr(
+                Expr {
+                    span: _m_span.to_owned(),
+                    id: _m_id.to_owned(),
+                    kind: m,
+                },
+                None,
+                false,
+            ),
+            Expr {
+                kind: ExprKind::TryPropagate { expr: inner },
+                span,
+                ..
+            } => self.check_try_propagate(inner, *span),
+            Expr {
+                kind: ExprKind::ArrayLiteral { elements },
+                span: _span,
+                id,
+                ..
+            } => self.check_array_literal(elements, *id),
+            Expr {
+                kind: ExprKind::Index { array: arr, index },
+                span,
+                ..
+            } => self.check_index(arr, index, *span),
         }
     }
 
@@ -1451,7 +1755,7 @@ impl TypeChecker {
         Self::error_type()
     }
 
-    fn check_quantifier(&mut self, c: &CallExpr) -> Type {
+    fn check_quantifier(&mut self, c: Expr<&CallExpr>) -> Type {
         if c.args.len() != 3 || !c.type_args.is_empty() {
             self.push(
                 Diagnostic::new(
@@ -1476,7 +1780,12 @@ impl TypeChecker {
                 );
             }
         }
-        let Expr::Lambda(predicate) = &c.args[2].expr else {
+        let Expr {
+            kind: ExprKind::Lambda { data: predicate },
+            span: _predicate_span,
+            ..
+        } = &c.args[2].expr
+        else {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
@@ -1504,7 +1813,7 @@ impl TypeChecker {
                     "quantifier predicate requires one i64 binder and a bool result",
                 )
                 .with_label(Label::primary(
-                    predicate.span,
+                    _predicate_span.to_owned(),
                     "invalid predicate signature",
                 )),
             );
@@ -1517,7 +1826,10 @@ impl TypeChecker {
                     ErrorCode::E2631,
                     "quantifier predicates must be expression-bodied",
                 )
-                .with_label(Label::primary(predicate.span, "unsupported predicate body")),
+                .with_label(Label::primary(
+                    _predicate_span.to_owned(),
+                    "unsupported predicate body",
+                )),
             );
             return Self::error_type();
         };
@@ -1546,7 +1858,7 @@ impl TypeChecker {
         Type::Bool
     }
 
-    fn check_named_call(&mut self, c: &CallExpr) -> Type {
+    fn check_named_call(&mut self, c: Expr<&CallExpr>) -> Type {
         // Lexical value bindings win over module/free-function names.
         // Looking up the free function first silently compiled
         // `let f = |...| ...; f(...)` as a direct call when a top-level
@@ -1840,25 +2152,45 @@ impl TypeChecker {
                 .entry(arg.id())
                 .or_insert_with(ExprId::fresh);
             let call = MethodCallExpr {
-                id,
                 // The receiver was already evaluated and checked. Its identity,
                 // type and source span are enough for zero-argument display;
                 // preserve self/name identity without cloning a nested subtree.
                 object: match arg {
-                    Expr::Var(..) => arg.clone(),
-                    _ => Expr::Var("$output_value".into(), arg.span(), arg.id()),
+                    Expr {
+                        kind: ExprKind::Var { .. },
+                        ..
+                    } => arg.clone(),
+                    _ => Expr {
+                        kind: ExprKind::Var {
+                            name: "$output_value".into(),
+                        },
+                        span: arg.span(),
+                        id: arg.id(),
+                    },
                 },
                 method: "to_string".into(),
                 args: vec![],
-                span: arg.span(),
                 spawn: None,
                 chain_start: None,
             };
             let previous = self.local.implicit_display_span.replace(arg.span());
-            let result = self.check_receiver_method_call(&arg_ty, &call);
+            let result = self.check_receiver_method_call(
+                &arg_ty,
+                Expr {
+                    span: arg.span(),
+                    id,
+                    kind: &call,
+                },
+            );
             self.local.implicit_display_span = previous;
             self.expr_types.insert(id, result.clone());
-            self.record_resolved_call(&Expr::MethodCall(Box::new(call)));
+            self.record_resolved_call(&Expr {
+                span: arg.span(),
+                id,
+                kind: ExprKind::MethodCall {
+                    data: Box::new(call),
+                },
+            });
             if result == Type::String || Self::contains_error_type(&result) {
                 return Type::Void;
             }
@@ -1939,7 +2271,7 @@ impl TypeChecker {
 
     pub(super) fn check_ternary_expr(
         &mut self,
-        t: &TernaryExpr,
+        t: Expr<&TernaryExpr>,
         expected: Option<&Type>,
         checked: bool,
     ) -> Type {
@@ -2008,7 +2340,11 @@ impl TypeChecker {
     /// Record direct built-in waits using the receiver's checked type. This is
     /// shared by the transitive helper summary and the direct lock-body scan:
     /// a user class that happens to name a method `send` must stay effect-free.
-    fn record_builtin_lock_effect(&mut self, intrinsic: Option<Intrinsic>, call: &MethodCallExpr) {
+    fn record_builtin_lock_effect(
+        &mut self,
+        intrinsic: Option<Intrinsic>,
+        call: Expr<&MethodCallExpr>,
+    ) {
         let effect = intrinsic.and_then(|id| match id {
             Intrinsic::CellGet => Some(("BlockingCell.get", LockEffectKind::Block)),
             Intrinsic::CellSet => Some(("BlockingCell.set", LockEffectKind::Block)),
@@ -2026,7 +2362,7 @@ impl TypeChecker {
     /// Synchronous compatibility file APIs execute on the current native
     /// worker. Their `_async` counterparts only create a Task here and suspend
     /// later when joined, so they are intentionally absent.
-    fn record_static_builtin_lock_effect(&mut self, call: &StaticCallExpr) {
+    fn record_static_builtin_lock_effect(&mut self, call: Expr<&StaticCallExpr>) {
         let module = self
             .imported_std_modules
             .get(&call.class)
@@ -2039,7 +2375,7 @@ impl TypeChecker {
         }
     }
 
-    pub(super) fn check_range(&mut self, range: &RangeExpr) -> Type {
+    pub(super) fn check_range(&mut self, range: Expr<&RangeExpr>) -> Type {
         // A range is a first-class `Range<i64>` value. Its bounds are checked
         // normally; a nested range bound surfaces as a non-`i64` bound below.
         let start_ty = self.check_expr(&range.start);
@@ -2069,14 +2405,17 @@ impl TypeChecker {
 
     pub(super) fn check_method_call_expecting(
         &mut self,
-        m: &MethodCallExpr,
+        m: Expr<&MethodCallExpr>,
         expected_receiver: Option<&Type>,
         checked: bool,
     ) -> Type {
         self.note_spawned_call(m.id, m.spawn);
         // `.` is instance member access; module items use `::`. Using
         // `math.add(..)` on a module is an error that points at `::`.
-        if let Expr::Var(name, _, _) = &m.object
+        if let Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } = &m.object
             && self.symbols.lookup_var(name).is_none()
             && self.symbols.lookup_module(name).is_some()
         {
@@ -2094,7 +2433,11 @@ impl TypeChecker {
             );
             return Type::Void;
         }
-        if let Expr::Var(_, super_span, _) = &m.object
+        if let Expr {
+            kind: ExprKind::Var { .. },
+            span: super_span,
+            ..
+        } = &m.object
             && self.is_super_receiver(&m.object)
         {
             return self.check_super_method_call(m, *super_span);
@@ -2168,7 +2511,11 @@ impl TypeChecker {
     }
 
     /// Member calls on an already-checked, non-error receiver.
-    pub(super) fn check_receiver_method_call(&mut self, obj_ty: &Type, m: &MethodCallExpr) -> Type {
+    pub(super) fn check_receiver_method_call(
+        &mut self,
+        obj_ty: &Type,
+        m: Expr<&MethodCallExpr>,
+    ) -> Type {
         if let Type::Named(owner) = obj_ty
             && let Some((name, info)) = self.native_member(owner, &m.method, true)
         {
@@ -2306,7 +2653,7 @@ impl TypeChecker {
         }
         match family {
             Some((B::FrozenArray, [elem])) => {
-                return self.check_frozen_array_method_call(elem, m, spelling, lookup);
+                return self.check_frozen_array_method_call(elem, m.span, m.kind, spelling, lookup);
             }
             Some((B::Map, [key, value])) => {
                 return self.check_map_method_call(obj_ty, (key, value), m, spelling, lookup);
@@ -2323,7 +2670,7 @@ impl TypeChecker {
         self.resolve_method(obj_ty, m, spelling, Some((name, lookup.into_signature())))
     }
 
-    fn report_renamed_method(&mut self, obj_ty: &Type, m: &MethodCallExpr, current: &str) {
+    fn report_renamed_method(&mut self, obj_ty: &Type, m: Expr<&MethodCallExpr>, current: &str) {
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
             ErrorCode::E0201,
@@ -2382,7 +2729,13 @@ fn walk_defer_body(
             }
             AstEvent::Expr(expr) => {
                 on_expr(expr);
-                if matches!(expr, Expr::Lambda(_)) {
+                if matches!(
+                    expr,
+                    Expr {
+                        kind: ExprKind::Lambda { .. },
+                        ..
+                    }
+                ) {
                     walk.skip_children();
                 }
             }
@@ -2403,7 +2756,12 @@ fn defer_control_flow_violations(body: &DeferBody) -> Vec<(Span, &'static str)> 
             _ => {}
         },
         &mut |expr| {
-            if let Expr::TryPropagate(_, span, _) = expr {
+            if let Expr {
+                kind: ExprKind::TryPropagate { .. },
+                span,
+                ..
+            } = expr
+            {
                 expr_violations.push((*span, "?"));
             }
         },

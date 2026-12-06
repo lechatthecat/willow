@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 
 #[test]
 fn diagnostic_recovery_method_uses() {
@@ -482,7 +483,13 @@ fn sentinel_diagnostics_try_known_shapes() {
             },
         );
         checker.check_try_propagate(
-            &Expr::Var("operand".into(), Span::dummy(), ExprId::fresh()),
+            &Expr {
+                kind: ExprKind::Var {
+                    name: "operand".into(),
+                },
+                span: Span::dummy(),
+                id: ExprId::fresh(),
+            },
             Span::dummy(),
         );
         assert_eq!(
@@ -519,7 +526,13 @@ fn sentinel_diagnostics_static_call_argument_work() {
     };
     for count in [0, 1, 16, 64, 256] {
         let args: Vec<_> = (0..count)
-            .map(|i| CallArg::value(Expr::Integer(i, Span::dummy(), ExprId::fresh())))
+            .map(|i| {
+                CallArg::value(Expr {
+                    kind: ExprKind::Integer { value: i },
+                    span: Span::dummy(),
+                    id: ExprId::fresh(),
+                })
+            })
             .collect();
         let mut checker = TypeChecker::new();
         let result = checker.resolve_static_call(

@@ -1,6 +1,7 @@
 //! E2604 for waits reached through function values; see
 //! [`crate::semantic::indirect_lock`] for the address-taken model.
 
+use crate::parser::ast::ExprKind;
 use std::collections::HashMap;
 
 use crate::compiler_db::effects::EffectWitness;
@@ -133,34 +134,52 @@ impl TypeChecker {
         {
             return;
         }
-        if matches!(expr, Expr::New(_))
-            && self
-                .expr_types
-                .get(&expr.id())
-                .and_then(|ty| match ty {
-                    Type::Named(name) => self.symbols.lookup_class(name),
-                    _ => None,
-                })
-                .is_some_and(|class| class.constructor.is_none())
+        if matches!(
+            expr,
+            Expr {
+                kind: ExprKind::New { .. },
+                ..
+            }
+        ) && self
+            .expr_types
+            .get(&expr.id())
+            .and_then(|ty| match ty {
+                Type::Named(name) => self.symbols.lookup_class(name),
+                _ => None,
+            })
+            .is_some_and(|class| class.constructor.is_none())
         {
             return;
         }
         let args: &[CallArg] = match expr {
-            Expr::Call(call) => {
+            Expr {
+                kind: ExprKind::Call { data: call },
+                span: _call_span,
+                ..
+            } => {
                 if let Some(var) = self.symbols.lookup_var(&call.callee) {
                     let ty = var.ty.clone();
                     self.record_indirect_call(
                         call.args.len(),
-                        call.span,
+                        _call_span.to_owned(),
                         Some(&ty),
                         call.spawn.is_some(),
                     );
                 }
                 &call.args
             }
-            Expr::MethodCall(call) => &call.args,
-            Expr::StaticCall(call) => &call.args,
-            Expr::New(call) => &call.args,
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } => &call.args,
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } => &call.args,
+            Expr {
+                kind: ExprKind::New { data: call },
+                ..
+            } => &call.args,
             _ => return,
         };
         let opaque = targets.iter().all(|target| !self.lock_callee_known(target));

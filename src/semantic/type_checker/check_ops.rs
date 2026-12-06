@@ -1,4 +1,5 @@
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
@@ -43,7 +44,7 @@ impl TypeChecker {
         }
     }
 
-    pub(super) fn check_object_literal(&mut self, literal: &ObjectLiteralExpr) -> Type {
+    pub(super) fn check_object_literal(&mut self, literal: Expr<&ObjectLiteralExpr>) -> Type {
         for field in &literal.fields {
             self.check_expr(&field.value);
         }
@@ -83,23 +84,35 @@ impl TypeChecker {
         checked: bool,
     ) -> Type {
         let is_integer_literal = |expr: &Expr| {
-            matches!(expr, Expr::Integer(..))
-                || matches!(expr, Expr::Unary(unary) if unary.op == UnaryOp::Neg
-                    && matches!(unary.expr, Expr::Integer(..)))
+            matches!(
+                expr,
+                Expr {
+                    kind: ExprKind::Integer { .. },
+                    ..
+                }
+            ) || matches!(expr, Expr { kind: ExprKind::Unary { data: unary },   .. } if unary.op == UnaryOp::Neg
+                    && matches!(unary.expr, Expr { kind: ExprKind::Integer { .. }, .. }))
         };
         enum Work<'a> {
             Enter(&'a Expr, Option<Type>),
-            AfterRightForLiteral(&'a BinaryExpr),
-            AfterLeft(&'a BinaryExpr),
-            FinishBinary(&'a BinaryExpr, Type),
-            AfterRightForBareNoneLhs(&'a BinaryExpr),
-            FinishUnary(&'a UnaryExpr),
+            AfterRightForLiteral(Expr<&'a BinaryExpr>),
+            AfterLeft(Expr<&'a BinaryExpr>),
+            FinishBinary(Expr<&'a BinaryExpr>, Type),
+            AfterRightForBareNoneLhs(Expr<&'a BinaryExpr>),
+            FinishUnary(Expr<&'a UnaryExpr>),
         }
         let mut work = vec![Work::Enter(expr, expected.cloned())];
         let mut value = Type::Void;
         while let Some(next) = work.pop() {
             match next {
-                Work::Enter(Expr::Binary(binary), context) => {
+                Work::Enter(
+                    node @ Expr {
+                        kind: ExprKind::Binary { data: binary },
+                        ..
+                    },
+                    context,
+                ) => {
+                    let binary = node.with_kind(&**binary);
                     if context.is_none()
                         && is_integer_literal(&binary.lhs)
                         && !is_integer_literal(&binary.rhs)
@@ -120,9 +133,21 @@ impl TypeChecker {
                         work.push(Work::Enter(&binary.lhs, context));
                     }
                 }
-                Work::Enter(Expr::Unary(unary), context) => {
+                Work::Enter(
+                    node @ Expr {
+                        kind: ExprKind::Unary { data: unary },
+                        span: _unary_span,
+                        id: _unary_id,
+                        ..
+                    },
+                    context,
+                ) => {
+                    let unary = node.with_kind(&**unary);
                     if unary.op == UnaryOp::Neg
-                        && let Expr::Integer(n, _, _) = &unary.expr
+                        && let Expr {
+                            kind: ExprKind::Integer { value: n },
+                            ..
+                        } = &unary.expr
                     {
                         let ty = context.unwrap_or(Type::I64);
                         if let Some(layout) = ty.integer_layout() {
@@ -131,12 +156,12 @@ impl TypeChecker {
                                 self.push_error(
                                     ErrorCode::E0201,
                                     message,
-                                    unary.span,
+                                    _unary_span.to_owned(),
                                     "integer literal out of range",
                                 );
                             }
                             self.expr_types.insert(unary.expr.id(), ty.clone());
-                            self.expr_types.insert(unary.id, ty.clone());
+                            self.expr_types.insert(_unary_id.to_owned(), ty.clone());
                             value = ty;
                             continue;
                         }
@@ -159,7 +184,7 @@ impl TypeChecker {
                 Work::AfterRightForLiteral(binary) => {
                     let right = value;
                     let left = self.check_argument_expecting(&binary.lhs, &right, checked);
-                    value = self.finish_binary(binary, left, right);
+                    value = self.finish_binary(binary.span, binary.id, binary.kind, left, right);
                     self.expr_types.insert(binary.id, value.clone());
                 }
                 Work::AfterLeft(binary) => {
@@ -169,7 +194,8 @@ impl TypeChecker {
                         && is_option_none_expr(self, &binary.rhs)
                     {
                         let right = self.check_argument_expecting(&binary.rhs, &left, checked);
-                        value = self.finish_binary(binary, left, right);
+                        value =
+                            self.finish_binary(binary.span, binary.id, binary.kind, left, right);
                         self.expr_types.insert(binary.id, value.clone());
                     } else {
                         let context = left.integer_layout().map(|_| left.clone());
@@ -179,7 +205,7 @@ impl TypeChecker {
                     }
                 }
                 Work::FinishBinary(binary, left) => {
-                    value = self.finish_binary(binary, left, value);
+                    value = self.finish_binary(binary.span, binary.id, binary.kind, left, value);
                     self.expr_types.insert(binary.id, value.clone());
                 }
                 Work::AfterRightForBareNoneLhs(binary) => {
@@ -191,11 +217,11 @@ impl TypeChecker {
                     } else {
                         self.check_expr(&binary.lhs)
                     };
-                    value = self.finish_binary(binary, left, right);
+                    value = self.finish_binary(binary.span, binary.id, binary.kind, left, right);
                     self.expr_types.insert(binary.id, value.clone());
                 }
                 Work::FinishUnary(unary) => {
-                    value = self.finish_unary(unary, value);
+                    value = self.finish_unary(unary.span, unary.id, unary.kind, value);
                     self.expr_types.insert(unary.id, value.clone());
                 }
             }
@@ -208,7 +234,14 @@ impl TypeChecker {
         clippy::too_many_lines,
         reason = "the binary-operator rule table keeps operand admissibility, result types and operator-specific recovery diagnostics together for each operator family"
     )]
-    fn finish_binary(&mut self, b: &BinaryExpr, lty: Type, rty: Type) -> Type {
+    fn finish_binary(
+        &mut self,
+        _b_span: crate::diagnostics::Span,
+        _b_id: crate::parser::ast::ExprId,
+        b: &BinaryExpr,
+        lty: Type,
+        rty: Type,
+    ) -> Type {
         if Self::contains_error_type(&lty) || Self::contains_error_type(&rty) {
             return Self::error_type();
         }
@@ -242,7 +275,7 @@ impl TypeChecker {
                     ),
                 )
                 .with_label(Label::primary(
-                    b.span,
+                    _b_span.to_owned(),
                     format!(
                         "`**` is defined for `i64 ** i64` and `f64 ** f64`, not `{} ** {}`",
                         self.diagnostic_type_name(&lty),
@@ -282,7 +315,7 @@ impl TypeChecker {
                         ),
                     )
                     .with_label(Label::primary(
-                        b.span,
+                        _b_span.to_owned(),
                         format!(
                             "the {side} operand is `{}`, not `String`",
                             self.diagnostic_type_name(non_str)
@@ -310,7 +343,7 @@ impl TypeChecker {
                         ),
                     )
                     .with_label(Label::primary(
-                        b.span,
+                        _b_span.to_owned(),
                         format!(
                             "`{}` not defined for `{}` and `{}`",
                             b.op.symbol(),
@@ -346,7 +379,7 @@ impl TypeChecker {
                         ),
                     )
                     .with_label(Label::primary(
-                        b.span,
+                        _b_span.to_owned(),
                         format!("`{}` is defined only for `i64` operands", b.op.symbol()),
                     ));
                     if lty == Type::Bool && rty == Type::Bool {
@@ -393,7 +426,7 @@ impl TypeChecker {
                             ),
                         )
                         .with_label(Label::primary(
-                            b.span,
+                            _b_span.to_owned(),
                             format!(
                                 "comparison not defined for `{}` and `{}`",
                                 self.diagnostic_type_name(&lty),
@@ -413,7 +446,7 @@ impl TypeChecker {
                         format!("`Option<T>` does not support `{operator}`"),
                     )
                     .with_label(Label::primary(
-                        b.span,
+                        _b_span.to_owned(),
                         "Option values do not have structural equality",
                     ));
                     if let Some(receiver) = self.option_none_comparison_receiver(b, &lty, &rty) {
@@ -445,7 +478,7 @@ impl TypeChecker {
                             ),
                         )
                         .with_label(Label::primary(
-                            b.span,
+                            _b_span.to_owned(),
                             format!(
                                 "cannot compare `{}` and `{}`",
                                 self.diagnostic_type_name(&lty),
@@ -468,7 +501,7 @@ impl TypeChecker {
                             ),
                         )
                         .with_label(Label::primary(
-                            b.span,
+                            _b_span.to_owned(),
                             format!(
                                 "`{}` values have no defined equality",
                                 self.diagnostic_type_name(ty)
@@ -494,7 +527,10 @@ impl TypeChecker {
                                 self.diagnostic_type_name(&rty)
                             ),
                         )
-                        .with_label(Label::primary(b.span, "operands must be `bool`")),
+                        .with_label(Label::primary(
+                            _b_span.to_owned(),
+                            "operands must be `bool`",
+                        )),
                     );
                 }
                 Type::Bool
@@ -503,7 +539,7 @@ impl TypeChecker {
     }
 
     fn is_unshadowed_bare_none(&self, expr: &Expr) -> bool {
-        matches!(expr, Expr::Var(name, _, _) if name == "None" && self.prelude_variant_name_is_unshadowed(name))
+        matches!(expr, Expr { kind: ExprKind::Var { name }, .. } if name == "None" && self.prelude_variant_name_is_unshadowed(name))
     }
 
     fn option_none_comparison_receiver<'a>(
@@ -514,13 +550,19 @@ impl TypeChecker {
     ) -> Option<&'a str> {
         if is_option_none_expr(self, &binary.rhs)
             && is_option_type(left_ty)
-            && let Expr::Var(name, _, _) = &binary.lhs
+            && let Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } = &binary.lhs
         {
             return Some(name);
         }
         if is_option_none_expr(self, &binary.lhs)
             && is_option_type(right_ty)
-            && let Expr::Var(name, _, _) = &binary.rhs
+            && let Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } = &binary.rhs
         {
             return Some(name);
         }
@@ -536,21 +578,30 @@ impl TypeChecker {
         )
     }
 
-    fn finish_unary(&mut self, u: &UnaryExpr, ty: Type) -> Type {
+    fn finish_unary(
+        &mut self,
+        _u_span: crate::diagnostics::Span,
+        _u_id: crate::parser::ast::ExprId,
+        u: &UnaryExpr,
+        ty: Type,
+    ) -> Type {
         if Self::contains_error_type(&ty) {
             return Self::error_type();
         }
         match &u.op {
             UnaryOp::Neg => {
                 if let Some(layout) = ty.integer_layout()
-                    && let Expr::Integer(value, _, _) = u.expr
+                    && let Expr {
+                        kind: ExprKind::Integer { value },
+                        ..
+                    } = u.expr
                     && !layout.contains(-value)
                 {
                     let message = self.negative_literal_message(value, &ty, layout);
                     self.push_error(
                         ErrorCode::E0201,
                         message,
-                        u.span,
+                        _u_span.to_owned(),
                         "integer literal out of range",
                     );
                 }
@@ -565,7 +616,7 @@ impl TypeChecker {
                             ),
                         )
                         .with_label(Label::primary(
-                            u.span,
+                            _u_span.to_owned(),
                             format!(
                                 "requires `i64` or `f64`, found `{}`",
                                 self.diagnostic_type_name(&ty)
@@ -590,7 +641,7 @@ impl TypeChecker {
                             ),
                         )
                         .with_label(Label::primary(
-                            u.span,
+                            _u_span.to_owned(),
                             format!(
                                 "requires `bool` or `i64`, found `{}`",
                                 self.diagnostic_type_name(&ty)
@@ -734,14 +785,19 @@ fn is_option_type(ty: &Type) -> bool {
 fn is_option_none_expr(checker: &TypeChecker, expr: &Expr) -> bool {
     checker.is_unshadowed_bare_none(expr)
         || matches!(expr,
-            Expr::StaticCall(call)
+            Expr { kind: ExprKind::StaticCall { data: call },   .. }
                 if Builtin::from_name(&call.class) == Some(Builtin::Option) && call.method == "None" && call.args.is_empty())
 }
 
 /// The span of a syntactically negative exponent literal (`x ** -3`), if that
 /// is what `exponent` is.
 fn negative_exponent_literal_span(exponent: &Expr) -> Option<Span> {
-    let Expr::Unary(unary) = exponent else {
+    let Expr {
+        kind: ExprKind::Unary { data: unary },
+        span: _unary_span,
+        ..
+    } = exponent
+    else {
         return None;
     };
     if unary.op != UnaryOp::Neg {
@@ -750,8 +806,14 @@ fn negative_exponent_literal_span(exponent: &Expr) -> Option<Span> {
     // `- 0` is still zero, and `x ** 0` is 1, so only a non-zero magnitude is
     // an error.
     match unary.expr {
-        Expr::Integer(0, _, _) => None,
-        Expr::Integer(_, _, _) => Some(unary.span),
+        Expr {
+            kind: ExprKind::Integer { value: 0 },
+            ..
+        } => None,
+        Expr {
+            kind: ExprKind::Integer { .. },
+            ..
+        } => Some(_unary_span.to_owned()),
         _ => None,
     }
 }
@@ -845,23 +907,39 @@ mod operator_tree_tests {
             .spawn(|| {
                 let mut checker = TypeChecker::new();
                 let span = Span::new(0, 0, 1, 1);
-                let mut expr = Expr::Integer(1, span, ExprId::fresh());
+                let mut expr = Expr {
+                    kind: ExprKind::Integer { value: 1 },
+                    span,
+                    id: ExprId::fresh(),
+                };
                 for index in 0..50_000 {
                     expr = if index % 2 == 0 {
-                        Expr::Unary(Box::new(UnaryExpr {
-                            id: ExprId::fresh(),
-                            op: UnaryOp::Neg,
-                            expr,
+                        Expr {
+                            kind: ExprKind::Unary {
+                                data: Box::new(UnaryExpr {
+                                    op: UnaryOp::Neg,
+                                    expr,
+                                }),
+                            },
                             span,
-                        }))
+                            id: ExprId::fresh(),
+                        }
                     } else {
-                        Expr::Binary(Box::new(BinaryExpr {
-                            id: ExprId::fresh(),
-                            op: BinOp::Add,
-                            lhs: expr,
-                            rhs: Expr::Integer(1, span, ExprId::fresh()),
+                        Expr {
+                            kind: ExprKind::Binary {
+                                data: Box::new(BinaryExpr {
+                                    op: BinOp::Add,
+                                    lhs: expr,
+                                    rhs: Expr {
+                                        kind: ExprKind::Integer { value: 1 },
+                                        span,
+                                        id: ExprId::fresh(),
+                                    },
+                                }),
+                            },
                             span,
-                        }))
+                            id: ExprId::fresh(),
+                        }
                     };
                 }
                 let result = checker.check_expr(&expr);

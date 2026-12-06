@@ -1,4 +1,5 @@
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
@@ -813,7 +814,7 @@ impl TypeChecker {
     /// Whether `object` is the `super` receiver of `super.method(...)`: the
     /// bare name, unless a local binding of that name shadows it.
     pub(super) fn is_super_receiver(&self, object: &Expr) -> bool {
-        matches!(object, Expr::Var(name, ..) if name == "super")
+        matches!(object, Expr { kind: ExprKind::Var { name }, .. } if name == "super")
             && self.symbols.lookup_var("super").is_none()
     }
 
@@ -822,7 +823,11 @@ impl TypeChecker {
     /// `method` called on a base-typed receiver; the `super` receiver itself is
     /// recorded as the base class so lowering and the call graph can name the
     /// statically selected body.
-    pub(super) fn check_super_method_call(&mut self, m: &MethodCallExpr, super_span: Span) -> Type {
+    pub(super) fn check_super_method_call(
+        &mut self,
+        m: Expr<&MethodCallExpr>,
+        super_span: Span,
+    ) -> Type {
         let base = if self.symbols.lookup_var("self").is_none() {
             Err((
                 "`super` can only be used inside an instance method".to_string(),

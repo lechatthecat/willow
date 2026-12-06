@@ -52,7 +52,7 @@ pub(super) fn analyze_program(
     naming: UnitNaming<'_>,
     known: &FunctionMap<bool>,
     known_modules: &ModuleSymbols,
-    lambdas: &[(String, LambdaExpr)],
+    lambdas: &[(String, Expr<&LambdaExpr>)],
     expr_types: &IdMap<ExprId, Type<crate::semantic::ids::TypeId>>,
 ) -> HashMap<String, bool> {
     analyze_program_with_queries(
@@ -85,7 +85,7 @@ fn analyze_program_with_queries(
     naming: UnitNaming<'_>,
     known: &FunctionMap<bool>,
     known_modules: &ModuleSymbols,
-    lambdas: &[(String, LambdaExpr)],
+    lambdas: &[(String, Expr<&LambdaExpr>)],
     expr_types: &IdMap<ExprId, Type<crate::semantic::ids::TypeId>>,
     session: Option<Session<'_>>,
 ) -> anyhow::Result<HashMap<String, bool>> {
@@ -152,7 +152,7 @@ fn analyze_program_with_queries(
                 Some(bodies) => FunctionId::lambda(bodies[index]),
                 None => FunctionId::free(name.as_str()),
             };
-            lambda_ids.push((id, lambda));
+            lambda_ids.push((id, lambda.kind));
             candidates.push(Candidate {
                 key: name.clone(),
                 id,
@@ -227,7 +227,7 @@ impl UnitCodegenContext<'_> {
         &mut self,
         program: &Program,
         naming: UnitNaming<'_>,
-        lambdas: &[(String, LambdaExpr)],
+        lambdas: &[(String, Expr<&LambdaExpr>)],
         lambda_declarations: &[crate::parser::ast::BodyId],
         expr_types: &IdMap<ExprId, Type<crate::semantic::ids::TypeId>>,
     ) -> anyhow::Result<()> {

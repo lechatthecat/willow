@@ -7,7 +7,7 @@ use super::*;
 
 #[willow_continuations::checker]
 impl TypeChecker {
-    pub(super) fn check_select(&mut self, s: &SelectExpr) {
+    pub(super) fn check_select(&mut self, s: Expr<&SelectExpr>) {
         let mut default_count = 0;
         for case in &s.cases {
             self.symbols.push_scope();
@@ -167,7 +167,7 @@ impl TypeChecker {
     pub(super) fn check_option_result_method_call(
         &mut self,
         obj_ty: &Type,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         spelling: &str,
         method: AdtMethod,
     ) -> Type {
@@ -366,7 +366,7 @@ impl TypeChecker {
         &mut self,
         lock: &str,
         elem: &Type,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         spelling: &str,
         signature: Option<ResolvedMethod>,
     ) -> Type {
@@ -428,7 +428,7 @@ impl TypeChecker {
     pub(super) fn check_atomic_method_call(
         &mut self,
         atomic: &str,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         spelling: &str,
         signature: Option<ResolvedMethod>,
     ) -> Type {
@@ -478,7 +478,7 @@ impl TypeChecker {
     pub(super) fn check_task_control_method_call(
         &mut self,
         kind: &str,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         spelling: &str,
         lookup: MethodLookup<String>,
     ) -> Type {
@@ -597,7 +597,7 @@ impl TypeChecker {
     pub(super) fn check_invalid_channel_receiver(
         &mut self,
         obj_ty: &Type,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         spelling: &str,
         attempted: Intrinsic,
     ) -> Type {
@@ -629,7 +629,7 @@ impl TypeChecker {
     pub(super) fn check_channel_send(
         &mut self,
         obj_ty: &Type,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         spelling: &str,
         arity: usize,
     ) -> Type {

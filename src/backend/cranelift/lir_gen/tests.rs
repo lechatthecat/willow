@@ -5,6 +5,7 @@ use crate::id_collections::IdMap;
 use crate::ir::typed_ast::HirCallBinding;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
+use crate::parser::ast::ExprKind;
 use willow_abi::runtime_symbols::names as rt;
 
 /// The registration tables [`LirTypeCtx`] borrows, derived from a parsed
@@ -1405,27 +1406,52 @@ fn reference_names_match_ast_and_hir_for_twenty_shapes() {
         for suffix in 0..5 {
             let (ast, hir, expected) = match root {
                 0 => (
-                    Expr::Var("root".into(), span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Var {
+                            name: "root".into(),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Var("root".into()),
                     "root",
                 ),
                 1 => (
-                    Expr::Var("名".into(), span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Var { name: "名".into() },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Var("名".into()),
                     "名",
                 ),
                 2 => (
-                    Expr::Integer(7, span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Integer { value: 7 },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Int(7),
                     "<expression>",
                 ),
                 _ => (
-                    Expr::Bool(true, span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Bool { value: true },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Bool(true),
                     "<expression>",
                 ),
             };
-            let mut ast = Expr::FieldAccess(Box::new(ast), "field".into(), span, ExprId::fresh());
+            let mut ast = Expr {
+                kind: ExprKind::FieldAccess {
+                    object: Box::new(ast),
+                    field: "field".into(),
+                },
+                span,
+                id: ExprId::fresh(),
+            };
             let mut hir = eligibility_node(
                 HirExprKind::FieldAccess {
                     object: Box::new(eligibility_node(hir, Type::I64)),
@@ -1435,32 +1461,61 @@ fn reference_names_match_ast_and_hir_for_twenty_shapes() {
             );
             let (ast_index, hir_index, index_name) = match suffix {
                 0 => (
-                    Expr::Integer(0, span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Integer { value: 0 },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Int(0),
                     "0",
                 ),
                 1 => (
-                    Expr::Integer(-7, span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Integer { value: -7 },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Int(-7),
                     "-7",
                 ),
                 2 => (
-                    Expr::Var("i".into(), span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Var { name: "i".into() },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Var("i".into()),
                     "i",
                 ),
                 3 => (
-                    Expr::Bool(true, span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Bool { value: true },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Bool(true),
                     "<expr>",
                 ),
                 _ => (
-                    Expr::Var("添字".into(), span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Var {
+                            name: "添字".into(),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     HirExprKind::Var("添字".into()),
                     "添字",
                 ),
             };
-            ast = Expr::Index(Box::new(ast), Box::new(ast_index), span, ExprId::fresh());
+            ast = Expr {
+                kind: ExprKind::Index {
+                    array: Box::new(ast),
+                    index: Box::new(ast_index),
+                },
+                span,
+                id: ExprId::fresh(),
+            };
             hir = eligibility_node(
                 HirExprKind::Index {
                     array: Box::new(hir),
@@ -1482,12 +1537,25 @@ fn reference_names_use_a_one_megabyte_stack() {
         .spawn(|| {
             use crate::parser::ast::{Expr, ExprId};
             let span = Span::dummy();
-            let mut ast = Expr::Var("root".into(), span, ExprId::fresh());
+            let mut ast = Expr {
+                kind: ExprKind::Var {
+                    name: "root".into(),
+                },
+                span,
+                id: ExprId::fresh(),
+            };
             let mut hir = eligibility_node(HirExprKind::Var("root".into()), Type::I64);
             let mut expected = String::from("root");
             for depth in 0..50_000 {
                 if depth % 2 == 0 {
-                    ast = Expr::FieldAccess(Box::new(ast), "x".into(), span, ExprId::fresh());
+                    ast = Expr {
+                        kind: ExprKind::FieldAccess {
+                            object: Box::new(ast),
+                            field: "x".into(),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    };
                     hir = eligibility_node(
                         HirExprKind::FieldAccess {
                             object: Box::new(hir),
@@ -1497,12 +1565,18 @@ fn reference_names_use_a_one_megabyte_stack() {
                     );
                     expected.push_str(".x");
                 } else {
-                    ast = Expr::Index(
-                        Box::new(ast),
-                        Box::new(Expr::Integer(0, span, ExprId::fresh())),
+                    ast = Expr {
+                        kind: ExprKind::Index {
+                            array: Box::new(ast),
+                            index: Box::new(Expr {
+                                kind: ExprKind::Integer { value: 0 },
+                                span,
+                                id: ExprId::fresh(),
+                            }),
+                        },
                         span,
-                        ExprId::fresh(),
-                    );
+                        id: ExprId::fresh(),
+                    };
                     hir = eligibility_node(
                         HirExprKind::Index {
                             array: Box::new(hir),

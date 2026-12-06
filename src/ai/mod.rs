@@ -1,4 +1,5 @@
 //! Opt-in, compiler-owned impact facts. No backend or runtime dependency.
+use crate::parser::ast::ExprKind;
 pub(crate) mod assumptions;
 mod diff;
 pub mod direct;
@@ -361,30 +362,42 @@ pub(crate) fn capture(
                     }
                     if let Some(Some(target)) = calls.get(&e.id()) {
                         let receiver = match e {
-                            Expr::MethodCall(call) => types.get(&call.object.id()),
+                            Expr {
+                                kind: ExprKind::MethodCall { data: call },
+                                ..
+                            } => types.get(&call.object.id()),
                             _ => None,
                         };
                         result
                             .interfaces
                             .site(symbols, id, *target, receiver, e.span());
                     }
-                    if let Expr::MethodCall(call) = e
-                        && super_calls.contains(&call.span)
+                    if let Expr {
+                        kind: ExprKind::MethodCall { data: _call },
+                        span: _call_span,
+                        id: _call_id,
+                        ..
+                    } = e
+                        && super_calls.contains(&_call_span.to_owned())
                     {
                         // The graph already has the selected ancestor body. Adding a
                         // receiver dispatch query here would also reach its overrides.
-                        if let Some(Some(target)) = calls.get(&call.id) {
-                            result.rename_calls.push((call.span, *target));
+                        if let Some(Some(target)) = calls.get(&_call_id.to_owned()) {
+                            result.rename_calls.push((_call_span.to_owned(), *target));
                         }
-                    } else if let Expr::MethodCall(call) = e
+                    } else if let Expr {
+                        kind: ExprKind::MethodCall { data: call },
+                        span: _call_span,
+                        ..
+                    } = e
                         && let Some(Type::Named(name) | Type::Generic(name, _)) =
                             types.get(&call.object.id())
                         && let Some(class) = symbols.lookup_class(name)
                     {
                         let target =
                             FunctionId::method(TypeId::from_source_name(&class.name), &call.method);
-                        result.rename_calls.push((call.span, target));
-                        result.dispatch_sites.insert(call.span, target);
+                        result.rename_calls.push((_call_span.to_owned(), target));
+                        result.dispatch_sites.insert(_call_span.to_owned(), target);
                         result.dispatches.entry(id).or_default().insert(target);
                     }
                 }
@@ -620,46 +633,77 @@ impl CaptureExpressionContext<'_> {
             builtin_aliases,
         } = *self;
         match e {
-            Expr::String(..) | Expr::New(_) | Expr::ArrayLiteral(..) | Expr::ObjectLiteral(_) => {
-                RuntimeEffects::MAY_ALLOCATE.bits()
+            Expr {
+                kind: ExprKind::String { .. },
+                ..
             }
+            | Expr {
+                kind: ExprKind::New { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::ArrayLiteral { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::ObjectLiteral { .. },
+                ..
+            } => RuntimeEffects::MAY_ALLOCATE.bits(),
             // Select parks the task. Its case expressions/bodies are
             // visited independently below.
-            Expr::Select(_) => RuntimeEffects::MAY_ALLOCATE
+            Expr {
+                kind: ExprKind::Select { .. },
+                ..
+            } => RuntimeEffects::MAY_ALLOCATE
                 .union(RuntimeEffects::MAY_SUSPEND)
                 .union(RuntimeEffects::MAY_PREEMPT)
                 .union(RuntimeEffects::MAY_PANIC)
                 .bits(),
-            Expr::Binary(b)
-                if b.op == BinOp::Add && matches!(types.get(&b.id), Some(Type::String)) =>
+            Expr {
+                kind: ExprKind::Binary { data: b },
+
+                id: _b_id,
+                ..
+            } if b.op == BinOp::Add
+                && matches!(types.get(&_b_id.to_owned()), Some(Type::String)) =>
             {
                 willow_abi::runtime_symbol("willow_string_concat")
                     .expect("string concat ABI")
                     .effects()
                     .bits()
             }
-            Expr::Print(..) => RuntimeEffects::ALL.bits(),
-            Expr::Binary(b)
-                if b.op == BinOp::Add
-                    && !matches!(
-                        types.get(&b.id),
-                        Some(
-                            Type::I8
-                                | Type::I16
-                                | Type::I32
-                                | Type::U16
-                                | Type::U32
-                                | Type::U64
-                                | Type::Char
-                                | Type::U8
-                                | Type::I64
-                                | Type::F64
-                        )
-                    ) =>
+            Expr {
+                kind: ExprKind::Print { .. },
+                ..
+            } => RuntimeEffects::ALL.bits(),
+            Expr {
+                kind: ExprKind::Binary { data: b },
+
+                id: _b_id,
+                ..
+            } if b.op == BinOp::Add
+                && !matches!(
+                    types.get(&_b_id.to_owned()),
+                    Some(
+                        Type::I8
+                            | Type::I16
+                            | Type::I32
+                            | Type::U16
+                            | Type::U32
+                            | Type::U64
+                            | Type::Char
+                            | Type::U8
+                            | Type::I64
+                            | Type::F64
+                    )
+                ) =>
             {
                 RuntimeEffects::ALL.bits()
             }
-            Expr::MethodCall(_) => calls
+            Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            } => calls
                 .get(&e.id())
                 .and_then(|target| target.as_ref())
                 .and_then(crate::semantic::intrinsics::builtin_target_effects)
@@ -667,14 +711,24 @@ impl CaptureExpressionContext<'_> {
             // Both bare/imported calls and qualified static-call syntax resolve
             // to the same output identity. Capture before namespace handling,
             // which cannot classify the synthetic output owner.
-            Expr::Call(_) | Expr::StaticCall(_) if is_output_call(calls, e.id()) => calls
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            } if is_output_call(calls, e.id()) => calls
                 .get(&e.id())
                 .and_then(Option::as_ref)
                 .and_then(crate::semantic::intrinsics::builtin_target_effects)
                 .map_or(0, |effects| {
                     effects.intersection(RuntimeEffects::ALL).bits()
                 }),
-            Expr::StaticCall(_) => calls
+            Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            } => calls
                 .get(&e.id())
                 .and_then(|target| target.as_ref())
                 .filter(|target| {
@@ -686,17 +740,21 @@ impl CaptureExpressionContext<'_> {
                     crate::semantic::intrinsics::builtin_static_effects(target, builtin_aliases)
                 })
                 .map_or(0, |effects| effects.bits()),
-            Expr::Call(c)
-                if symbols
-                    .lookup_func(&c.callee)
-                    .is_none_or(|f| f.declaration_span.end == 0) =>
+            Expr {
+                kind: ExprKind::Call { data: c },
+
+                id: _c_id,
+                ..
+            } if symbols
+                .lookup_func(&c.callee)
+                .is_none_or(|f| f.declaration_span.end == 0) =>
             {
                 // Source panic lowers to the recoverable raising helper, not
                 // the fatal legacy entry point. Include its payload allocation.
                 // The language wait operations lower to poll states, not the
                 // foreign/native adapters whose ABI also permits blocking.
                 let builtin = calls
-                    .get(&c.id)
+                    .get(&_c_id.to_owned())
                     .and_then(Option::as_ref)
                     .and_then(|id| id.builtin());
                 if builtin.is_some_and(crate::semantic::intrinsics::FreeBuiltin::suspends) {
@@ -715,6 +773,10 @@ impl CaptureExpressionContext<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the exhaustive expression dispatch and its source-order behavior together; named AST fields expand the patterns"
+    )]
     fn capture(
         &self,
         e: &Expr,
@@ -728,8 +790,14 @@ impl CaptureExpressionContext<'_> {
             symbols,
             builtin_aliases,
         } = *self;
-        if let Expr::Match(m) = e
-            && let Expr::FieldAccess(_, name, ..) = m.scrutinee.as_ref()
+        if let Expr {
+            kind: ExprKind::Match { data: m },
+            ..
+        } = e
+            && let Expr {
+                kind: ExprKind::FieldAccess { field: name, .. },
+                ..
+            } = m.scrutinee.as_ref()
         {
             let label = crate::semantic::type_checker::expr_text::simple_expr_text(&m.scrutinee)
                 .unwrap_or_else(|| format!("(...).{name}"));
@@ -740,24 +808,24 @@ impl CaptureExpressionContext<'_> {
         }
         if let Some(target) = calls.get(&e.id()) {
             let operation = match e {
-                Expr::Call(c) => Some(if c.callee == "$field_callable" {
+                Expr { kind: ExprKind::Call { data: c }, span: _c_span,  .. } => Some(if c.callee == "$field_callable" {
                     result
                         .semantic
                         .field_call_names
-                        .get(&c.span)
+                        .get(&_c_span.to_owned())
                         .cloned()
                         .unwrap_or_else(|| c.callee.clone())
                 } else {
                     c.callee.clone()
                 }),
-                Expr::MethodCall(c) => Some(c.method.as_str().to_owned()),
-                Expr::StaticCall(c) => Some(QualifiedName::join(&c.class, &c.method)),
-                Expr::New(c) if types.get(&c.id).is_some_and(|ty| {
+                Expr { kind: ExprKind::MethodCall { data: c },   .. } => Some(c.method.as_str().to_owned()),
+                Expr { kind: ExprKind::StaticCall { data: c },   .. } => Some(QualifiedName::join(&c.class, &c.method)),
+                Expr { kind: ExprKind::New { data: c },  id: _c_id, .. } if types.get(&_c_id.to_owned()).is_some_and(|ty| {
                     matches!(ty, Type::Named(name) if symbols.lookup_class(name).is_some_and(|class| class.constructor.is_some()))
                 }) => Some(QualifiedName::join(&c.class_name, "init")),
                 _ => None,
             };
-            let source_function = matches!(e, Expr::Call(call)
+            let source_function = matches!(e, Expr { kind: ExprKind::Call { data: call },   .. }
                 if symbols.lookup_func(&call.callee).is_some_and(|f| f.declaration_span.end != 0));
             let builtin = !source_function
                 && target.as_ref().is_some_and(|target| {
@@ -783,7 +851,10 @@ impl CaptureExpressionContext<'_> {
                     .push((id, e.span(), *target, operation));
             }
         }
-        if let Expr::MethodCall(call) = e
+        if let Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } = e
             && let Some(intrinsic) = calls
                 .get(&e.id())
                 .and_then(|t| t.as_ref())
@@ -809,12 +880,17 @@ impl CaptureExpressionContext<'_> {
         // A resolved enum variant has no callable body. Keep its
         // allocation bound tied to the construction site rather
         // than exposing a propagated bit without any witness.
-        if matches!(e, Expr::StaticCall(_))
-            && calls
-                .get(&e.id())
-                .and_then(|target| *target)
-                .and_then(|target| target.owner_type())
-                .is_some_and(|owner| symbols.lookup_enum(&owner.to_string()).is_some())
+        if matches!(
+            e,
+            Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            }
+        ) && calls
+            .get(&e.id())
+            .and_then(|target| *target)
+            .and_then(|target| target.owner_type())
+            .is_some_and(|owner| symbols.lookup_enum(&owner.to_string()).is_some())
         {
             *bits |= RuntimeEffects::MAY_ALLOCATE.bits();
             result.semantic.capability(
@@ -849,30 +925,75 @@ impl CaptureExpressionContext<'_> {
             }
         }
         let operation = match e {
-            Expr::String(..) => "string-literal-allocation",
-            Expr::New(_) => "object-allocation",
-            Expr::ArrayLiteral(..) => "array-allocation",
-            Expr::ObjectLiteral(_) => "object-literal-allocation",
-            Expr::Select(_) => "select",
-            Expr::Print(..) => "print",
-            Expr::Call(_) | Expr::StaticCall(_) if is_output_call(calls, e.id()) => "print",
-            Expr::Binary(b) if matches!(types.get(&b.id), Some(Type::String)) => {
+            Expr {
+                kind: ExprKind::String { .. },
+                ..
+            } => "string-literal-allocation",
+            Expr {
+                kind: ExprKind::New { .. },
+                ..
+            } => "object-allocation",
+            Expr {
+                kind: ExprKind::ArrayLiteral { .. },
+                ..
+            } => "array-allocation",
+            Expr {
+                kind: ExprKind::ObjectLiteral { .. },
+                ..
+            } => "object-literal-allocation",
+            Expr {
+                kind: ExprKind::Select { .. },
+                ..
+            } => "select",
+            Expr {
+                kind: ExprKind::Print { .. },
+                ..
+            } => "print",
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            } if is_output_call(calls, e.id()) => "print",
+            Expr {
+                kind: ExprKind::Binary { data: b },
+
+                id: _b_id,
+                ..
+            } if matches!(types.get(&_b_id.to_owned()), Some(Type::String)) => {
                 "string-concatenation"
             }
-            Expr::Binary(_) => "non-scalar-addition",
-            Expr::MethodCall(_)
-                if calls
-                    .get(&e.id())
-                    .and_then(|target| target.as_ref())
-                    .and_then(Intrinsic::from_function_id)
-                    .is_some_and(|intrinsic| {
-                        matches!(intrinsic, Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen)
-                    }) =>
+            Expr {
+                kind: ExprKind::Binary { .. },
+                ..
+            } => "non-scalar-addition",
+            Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            } if calls
+                .get(&e.id())
+                .and_then(|target| target.as_ref())
+                .and_then(Intrinsic::from_function_id)
+                .is_some_and(|intrinsic| {
+                    matches!(intrinsic, Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen)
+                }) =>
             {
                 "array-length-null-panic"
             }
-            Expr::MethodCall(_) => "builtin-method-call",
-            Expr::Call(_) | Expr::StaticCall(_) => "builtin-call",
+            Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            } => "builtin-method-call",
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            } => "builtin-call",
             _ => "expression",
         };
         if effects != 0 {
@@ -883,7 +1004,13 @@ impl CaptureExpressionContext<'_> {
         // describes the join receiver; it does not enable removed syntax.
         if let Some(target) = calls.get(&e.id()).and_then(Option::as_ref) {
             match (e, Intrinsic::from_function_id(target)) {
-                (Expr::MethodCall(call), Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult)) => {
+                (
+                    Expr {
+                        kind: ExprKind::MethodCall { data: call },
+                        ..
+                    },
+                    Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult),
+                ) => {
                     result.semantic.await_type(
                         id,
                         e.span(),
@@ -892,14 +1019,19 @@ impl CaptureExpressionContext<'_> {
                         spawned,
                     );
                 }
-                (Expr::Call(_), _)
-                    if matches!(
-                        target.builtin(),
-                        Some(
-                            crate::semantic::intrinsics::FreeBuiltin::Sleep
-                                | crate::semantic::intrinsics::FreeBuiltin::Yield
-                        )
-                    ) =>
+                (
+                    Expr {
+                        kind: ExprKind::Call { .. },
+                        ..
+                    },
+                    _,
+                ) if matches!(
+                    target.builtin(),
+                    Some(
+                        crate::semantic::intrinsics::FreeBuiltin::Sleep
+                            | crate::semantic::intrinsics::FreeBuiltin::Yield
+                    )
+                ) =>
                 {
                     result
                         .semantic

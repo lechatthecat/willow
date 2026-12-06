@@ -1,3 +1,4 @@
+use crate::parser::ast::ExprKind;
 #[test]
 fn cancellation_defer_snapshots_do_not_alias_divergent_mutations() {
     let mut original = DeferStack::default();
@@ -844,7 +845,12 @@ fn ordinary_waiting_calls_and_explicit_spawn_have_distinct_return_types() {
     for event in crate::parser::iter::AstWalk::new(crate::parser::iter::AstEvent::Block(&main.body))
     {
         match event {
-            crate::parser::iter::AstEvent::Expr(Expr::Call(call)) if call.callee == "work" => {
+            crate::parser::iter::AstEvent::Expr(Expr {
+                kind: ExprKind::Call { data: call },
+
+                id: _call_id,
+                ..
+            }) if call.callee == "work" => {
                 let expected = if call.spawn.is_some() {
                     observed[1] += 1;
                     AstType::Generic("Task".into(), vec![AstType::I64])
@@ -852,13 +858,16 @@ fn ordinary_waiting_calls_and_explicit_spawn_have_distinct_return_types() {
                     observed[0] += 1;
                     AstType::I64
                 };
-                assert_eq!(checker.expr_types[&call.id], expected);
+                assert_eq!(checker.expr_types[&_call_id.to_owned()], expected);
             }
-            crate::parser::iter::AstEvent::Expr(Expr::MethodCall(call))
-                if call.method.as_str() == "join" =>
-            {
+            crate::parser::iter::AstEvent::Expr(Expr {
+                kind: ExprKind::MethodCall { data: call },
+
+                id: _call_id,
+                ..
+            }) if call.method.as_str() == "join" => {
                 observed[2] += 1;
-                assert_eq!(checker.expr_types[&call.id], AstType::I64);
+                assert_eq!(checker.expr_types[&_call_id.to_owned()], AstType::I64);
             }
             _ => {}
         }

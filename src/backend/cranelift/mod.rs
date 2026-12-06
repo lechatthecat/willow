@@ -1,5 +1,6 @@
 use crate::id_collections::{IdMap, IdSet};
 use crate::ir::ir_variants;
+use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::ids::is_self_type_name;
 use anyhow::Result;
@@ -813,7 +814,7 @@ impl UnitCodegenContext<'_> {
     fn unit_lambda_bodies(
         &self,
         program: &Program,
-        lambdas: &[(String, LambdaExpr)],
+        lambdas: &[(String, Expr<&LambdaExpr>)],
     ) -> Result<Vec<crate::parser::ast::BodyId>> {
         let Some(queries) = &self.body_queries else {
             return Ok(Vec::new());
@@ -829,7 +830,7 @@ impl UnitCodegenContext<'_> {
     fn bind_lambda_body_names(
         &mut self,
         bodies: &[crate::parser::ast::BodyId],
-        lambdas: &[(String, LambdaExpr)],
+        lambdas: &[(String, Expr<&LambdaExpr>)],
     ) {
         for (body, (name, _)) in bodies.iter().zip(lambdas) {
             self.lambda_body_names
@@ -2423,50 +2424,23 @@ fn reference_mode_name(mode: &ParamMode) -> &'static str {
 
 fn reference_place_kind(expr: &Expr) -> &'static str {
     match expr {
-        Expr::Var(_, _, _) => "local",
-        Expr::FieldAccess(_, _, _, _) => "field",
-        Expr::Index(_, _, _, _) => "array_element",
+        Expr {
+            kind: ExprKind::Var { .. },
+            ..
+        } => "local",
+        Expr {
+            kind: ExprKind::FieldAccess { .. },
+            ..
+        } => "field",
+        Expr {
+            kind: ExprKind::Index { .. },
+            ..
+        } => "array_element",
         _ => "expression",
     }
 }
 
-fn reference_place_name(expr: &Expr) -> String {
-    let mut current = expr;
-    let mut suffixes = Vec::new();
-    let mut out = loop {
-        match current {
-            Expr::Var(name, _, _) => break name.clone(),
-            Expr::FieldAccess(object, field, _, _) => {
-                suffixes.push((Some(field.as_str()), None));
-                current = object;
-            }
-            Expr::Index(array, index, _, _) => {
-                suffixes.push((None, Some(index.as_ref())));
-                current = array;
-            }
-            _ => break "<expression>".to_string(),
-        }
-    };
-    for (field, index) in suffixes.into_iter().rev() {
-        if let Some(field) = field {
-            out.push('.');
-            out.push_str(field);
-        } else if let Some(index) = index {
-            out.push('[');
-            out.push_str(&reference_index_name(index));
-            out.push(']');
-        }
-    }
-    out
-}
-
-fn reference_index_name(expr: &Expr) -> String {
-    match expr {
-        Expr::Integer(value, _, _) => value.to_string(),
-        Expr::Var(name, _, _) => name.clone(),
-        _ => "<expr>".to_string(),
-    }
-}
+use crate::diagnostics::source_map::reference_place_name;
 
 fn channel_runtime_symbol(ty: &Type, symbols: [&'static str; 4]) -> &'static str {
     symbols[match ty {

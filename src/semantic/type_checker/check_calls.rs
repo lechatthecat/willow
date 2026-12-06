@@ -1,4 +1,5 @@
 use crate::diagnostics::{Diagnostic, ErrorCode, FixSuggestion, Label, Severity, Span};
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 use crate::semantic::symbols::*;
 
@@ -218,7 +219,11 @@ impl TypeChecker {
         ))
         .with_help("pass the mutable place by reference");
 
-        if let Expr::Var(name, _, _) = &arg.expr {
+        if let Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } = &arg.expr
+        {
             diagnostic = diagnostic.with_help(format!("write `&{}`", name));
             diagnostic = diagnostic.with_fix(FixSuggestion::insertion(
                 Span::in_file(
@@ -316,9 +321,20 @@ impl TypeChecker {
         expected_closure: bool,
     ) -> Type {
         match expr {
-            Expr::Lambda(lambda) => {
-                self.check_lambda_with_param_context(lambda, expected_params, expected_closure)
-            }
+            Expr {
+                kind: ExprKind::Lambda { data: lambda },
+                span: _lambda_span,
+                id: _lambda_id,
+                ..
+            } => self.check_lambda_with_param_context(
+                Expr {
+                    span: _lambda_span.to_owned(),
+                    id: _lambda_id.to_owned(),
+                    kind: lambda,
+                },
+                expected_params,
+                expected_closure,
+            ),
             _ => self.check_expr(expr),
         }
     }
@@ -362,7 +378,10 @@ impl TypeChecker {
 
     fn check_expr_expecting_inner(&mut self, expr: &Expr, expected: &Type, checked: bool) -> Type {
         self.resolve_empty_array_value(expr.id(), expected);
-        if let Expr::Var(name, ..) = expr
+        if let Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } = expr
             && self.resolve_empty_array_binding(name, expected)
         {
             // Reference-place checking can cache this use without going
@@ -370,7 +389,12 @@ impl TypeChecker {
             self.expr_types.insert(expr.id(), expected.clone());
         }
         if let Some(layout) = expected.integer_layout() {
-            if let Expr::Integer(value, span, _) = expr {
+            if let Expr {
+                kind: ExprKind::Integer { value },
+                span,
+                ..
+            } = expr
+            {
                 if !layout.contains(*value) {
                     self.push_error(
                         ErrorCode::E0201,
@@ -386,7 +410,16 @@ impl TypeChecker {
                 }
                 return expected.clone();
             }
-            if matches!(expr, Expr::Binary(_) | Expr::Unary(_)) {
+            if matches!(
+                expr,
+                Expr {
+                    kind: ExprKind::Binary { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::Unary { .. },
+                    ..
+                }
+            ) {
                 return self.check_operator_tree_expecting(expr, Some(expected), checked);
             }
         }
@@ -417,10 +450,24 @@ impl TypeChecker {
         }
         // Every array element receives the contextual element type, including
         // nested literals and class values stored through an interface.
-        if let (Expr::ArrayLiteral(elements, _, _), Type::Array(elem)) = (expr, expected) {
+        if let (
+            Expr {
+                kind: ExprKind::ArrayLiteral { elements },
+                ..
+            },
+            Type::Array(elem),
+        ) = (expr, expected)
+        {
             return self.check_array_literal_expecting(elements, Some(elem), checked, false);
         }
-        if let (Expr::ArrayLiteral(elements, _, _), Type::FixedArray(elem, n)) = (expr, expected) {
+        if let (
+            Expr {
+                kind: ExprKind::ArrayLiteral { elements },
+                ..
+            },
+            Type::FixedArray(elem, n),
+        ) = (expr, expected)
+        {
             self.check_array_literal_expecting(elements, Some(elem), checked, false);
             if elements.len() as u64 != *n {
                 self.push(
@@ -437,11 +484,16 @@ impl TypeChecker {
         // Freeze preserves type arguments while changing collection mutability.
         // Check the receiver once with that context; ordinary values and explicit
         // constructor arguments retain their actual types in the normal checker.
-        if let Expr::MethodCall(call) = expr
+        if let Expr {
+            kind: ExprKind::MethodCall { data: call },
+            span: _call_span,
+            id: _call_id,
+            ..
+        } = expr
             && call.method.kind() == MethodName::Freeze
         {
             use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
-            if checked && self.expr_types.get(&call.id) == Some(expected) {
+            if checked && self.expr_types.get(&_call_id.to_owned()) == Some(expected) {
                 return self.reuse_checked_type(expr.id());
             }
             let receiver = if let Some(element) = builtin_types::unary_arg(expected, B::FrozenArray)
@@ -453,38 +505,90 @@ impl TypeChecker {
             };
             if let Some(receiver) = receiver {
                 let generation = self.error_generation;
-                let ty = self.check_method_call_expecting(call, Some(&receiver), checked);
+                let ty = self.check_method_call_expecting(
+                    Expr {
+                        span: _call_span.to_owned(),
+                        id: _call_id.to_owned(),
+                        kind: call,
+                    },
+                    Some(&receiver),
+                    checked,
+                );
                 return self.record_checked_expr(expr, ty, generation);
             }
         }
         // Contextually-typed lambda.
-        if let (Expr::Lambda(lambda), Type::Fn(..) | Type::Closure(..)) = (expr, expected) {
+        if let (
+            Expr {
+                kind: ExprKind::Lambda { data: lambda },
+                span: _lambda_span,
+                id: _lambda_id,
+                ..
+            },
+            Type::Fn(..) | Type::Closure(..),
+        ) = (expr, expected)
+        {
             // A successfully checked callable with this signature already owns
             // its body facts. A different parameter or return type needs inference.
             if checked
-                && let Some(actual) = self.expr_types.get(&lambda.id)
+                && let Some(actual) = self.expr_types.get(&_lambda_id.to_owned())
                 && (actual == expected
                     || matches!((actual, expected),
                     (Type::Fn(args, ret), Type::Closure(params, result)) if args == params && ret == result))
                 && !self
                     .local
                     .failed_checks
-                    .contains(&super::body::FailedCheck::Value(lambda.id))
+                    .contains(&super::body::FailedCheck::Value(_lambda_id.to_owned()))
             {
                 return actual.clone();
             }
-            return self.check_lambda_expecting(lambda, expected);
+            return self.check_lambda_expecting(
+                Expr {
+                    span: _lambda_span.to_owned(),
+                    id: _lambda_id.to_owned(),
+                    kind: lambda,
+                },
+                expected,
+            );
         }
         // A ternary propagates the expected type into BOTH branches, so
         // `ok ? Ok(10) : Err("bad")` resolves its unqualified variants against
         // the expected enum exactly like a direct `return` does.
-        if let Expr::Ternary(t) = expr {
-            return self.check_ternary_expr(t, Some(expected), checked);
+        if let Expr {
+            id: _t_id,
+            kind: ExprKind::Ternary { data: t },
+            span: _t_span,
+            ..
+        } = expr
+        {
+            return self.check_ternary_expr(
+                Expr {
+                    span: _t_span.to_owned(),
+                    id: _t_id.to_owned(),
+                    kind: t,
+                },
+                Some(expected),
+                checked,
+            );
         }
         // A `match` in value position is the same story one arm wider: the
         // expected type reaches every arm VALUE.
-        if let Expr::Match(m) = expr {
-            return self.check_match_expr(m, Some(expected), checked);
+        if let Expr {
+            kind: ExprKind::Match { data: m },
+            span: _m_span,
+            id: _m_id,
+            ..
+        } = expr
+        {
+            return self.check_match_expr(
+                Expr {
+                    span: _m_span.to_owned(),
+                    id: _m_id.to_owned(),
+                    kind: m,
+                },
+                Some(expected),
+                checked,
+            );
         }
         // Unqualified enum-variant construction resolved by the expected type: `Ok(42)`
         // (payload) and `Closed`/`None` (fieldless), for
@@ -494,14 +598,29 @@ impl TypeChecker {
         } else {
             expected
         };
-        if let Expr::Call(c) = expr
+        if let Expr {
+            kind: ExprKind::Call { data: c },
+            span: _c_span,
+            id: _c_id,
+            ..
+        } = expr
             && self.prelude_variant_name_is_unshadowed(&c.callee)
             && let Some((enum_name, payloads, result)) =
                 self.expected_variant(&c.callee, enum_context)
         {
             let generation = self.error_generation;
-            self.note_spawned_call(c.id, c.spawn);
-            let ty = self.construct_variant_call(c, &enum_name, &payloads, result, checked);
+            self.note_spawned_call(_c_id.to_owned(), c.spawn);
+            let ty = self.construct_variant_call(
+                Expr {
+                    span: _c_span.to_owned(),
+                    id: _c_id.to_owned(),
+                    kind: c,
+                },
+                &enum_name,
+                &payloads,
+                result,
+                checked,
+            );
             return if c.spawn.is_some() {
                 self.finish_checked_expr(expr, ty, generation)
             } else {
@@ -512,22 +631,41 @@ impl TypeChecker {
         // `Option::Some(Option::None)` expected as
         // `Option<Option<i64>>`, the inner fieldless variant must see
         // `Option<i64>` instead of independently inferring `Option<Void>`.
-        if let Expr::StaticCall(call) = expr
+        if let Expr {
+            kind: ExprKind::StaticCall { data: call },
+            span: _call_span,
+            id: _call_id,
+            ..
+        } = expr
             && let Some((enum_name, payloads, result)) =
                 self.expected_qualified_variant(&call.method, enum_context)
             && self.static_variant_matches_expected_enum(call, &enum_name, enum_context)
         {
             let generation = self.error_generation;
-            self.note_spawned_call(call.id, call.spawn);
-            let ty =
-                self.construct_static_variant_call(call, &enum_name, &payloads, result, checked);
+            self.note_spawned_call(_call_id.to_owned(), call.spawn);
+            let ty = self.construct_static_variant_call(
+                Expr {
+                    span: _call_span.to_owned(),
+                    id: _call_id.to_owned(),
+                    kind: call,
+                },
+                &enum_name,
+                &payloads,
+                result,
+                checked,
+            );
             return if call.spawn.is_some() {
                 self.finish_checked_expr(expr, ty, generation)
             } else {
                 ty
             };
         }
-        if let Expr::Var(name, _span, _) = expr {
+        if let Expr {
+            kind: ExprKind::Var { name },
+            span: _span,
+            ..
+        } = expr
+        {
             // A bare identifier resolves to a fieldless variant only when no
             // ordinary declaration shadows the prelude shorthand.
             if self.prelude_variant_name_is_unshadowed(name)
@@ -545,13 +683,24 @@ impl TypeChecker {
         // a static call on a generic class template keeps `check_expr`, which
         // instantiates the class and checks the call against the instance.
         let contextual_call = match expr {
-            Expr::StaticCall(call) => {
-                !self.is_static_field_call(call)
-                    && !self
-                        .generic_class_site(expr)
-                        .is_some_and(|(name, _)| self.generics.classes.contains_key(name))
+            Expr {
+                id: _call_id,
+                kind: ExprKind::StaticCall { data: call },
+                span: _call_span,
+                ..
+            } => {
+                !self.is_static_field_call(Expr {
+                    span: _call_span.to_owned(),
+                    id: _call_id.to_owned(),
+                    kind: call,
+                }) && !self
+                    .generic_class_site(expr)
+                    .is_some_and(|(name, _)| self.generics.classes.contains_key(name))
             }
-            Expr::Call(call) => {
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => {
                 self.symbols.lookup_var(&call.callee).is_none()
                     && self.generics.functions.contains_key(&call.callee)
             }
@@ -564,9 +713,33 @@ impl TypeChecker {
                 checked,
             };
             let ty = match expr {
-                Expr::StaticCall(call) => self.check_static_call(call, context),
-                Expr::Call(call) => self
-                    .check_generic_call(call, context)
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    span: _call_span,
+                    id: _call_id,
+                    ..
+                } => self.check_static_call(
+                    Expr {
+                        span: _call_span.to_owned(),
+                        id: _call_id.to_owned(),
+                        kind: call,
+                    },
+                    context,
+                ),
+                Expr {
+                    kind: ExprKind::Call { data: call },
+                    span: _call_span,
+                    id: _call_id,
+                    ..
+                } => self
+                    .check_generic_call(
+                        Expr {
+                            span: _call_span.to_owned(),
+                            id: _call_id.to_owned(),
+                            kind: call,
+                        },
+                        context,
+                    )
                     .expect("a registered generic function is checked"),
                 _ => unreachable!("contextual calls are calls"),
             };
@@ -585,7 +758,10 @@ impl TypeChecker {
         // Builtin combinators lower their selected and bypassed arms into the
         // result's contextual representation. Fill only uninhabited/inferred
         // payloads here; ordinary method results keep their declared ABI.
-        if let Expr::MethodCall(call) = expr
+        if let Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } = expr
             && matches!(
                 call.method.as_str(),
                 "map" | "map_err" | "and_then" | "or_else"
@@ -615,7 +791,10 @@ impl TypeChecker {
         }
         // Resolve only constructors whose omitted arguments are placeholders.
         // Ordinary values and explicitly typed calls must keep their own type.
-        if let Expr::StaticCall(call) = expr
+        if let Expr {
+            kind: ExprKind::StaticCall { data: call },
+            ..
+        } = expr
             && call.type_args.is_empty()
             && let Type::Generic(name, args) = &actual
             && let Type::Generic(expected_name, expected_args) = expected
@@ -738,7 +917,7 @@ impl TypeChecker {
     /// backend, and yield `result` (the enum type).
     pub(super) fn construct_variant_call(
         &mut self,
-        c: &CallExpr,
+        c: Expr<&CallExpr>,
         enum_name: &str,
         payload_types: &[Type],
         result: Type,
@@ -859,7 +1038,7 @@ impl TypeChecker {
     /// checking differ from the ordinary static-call path.
     fn construct_static_variant_call(
         &mut self,
-        call: &StaticCallExpr,
+        call: Expr<&StaticCallExpr>,
         enum_name: &str,
         payload_types: &[Type],
         result: Type,
@@ -992,13 +1171,13 @@ impl TypeChecker {
     pub(super) fn check_task_method_call(
         &mut self,
         obj_ty: &Type,
-        m: &MethodCallExpr,
+        m: Expr<&MethodCallExpr>,
         spelling: &str,
     ) {
         if self.task_sync_preemption || m.spawn.is_none() {
             return;
         }
-        if matches!(&m.object, Expr::Var(name, _, _) if name == "self") {
+        if matches!(&m.object, Expr { kind: ExprKind::Var { name }, .. } if name == "self") {
             return;
         }
         let Type::Named(class) = obj_ty else {
@@ -1283,14 +1462,24 @@ impl TypeChecker {
         place: ReferencePlaceInfo,
     ) {
         let mut place = place;
-        if let Expr::Var(name, ..) = &arg.expr {
+        if let Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } = &arg.expr
+        {
             self.resolve_empty_array_binding(name, &param.ty);
             if let Some(info) = self.symbols.lookup_var(name) {
                 place.ty = info.ty.clone();
                 self.expr_types.insert(arg.expr.id(), place.ty.clone());
             }
         }
-        if matches!(arg.expr, Expr::Var(..)) && matches!(place.ty, Type::Fn(..) | Type::Closure(..))
+        if matches!(
+            arg.expr,
+            Expr {
+                kind: ExprKind::Var { .. },
+                ..
+            }
+        ) && matches!(place.ty, Type::Fn(..) | Type::Closure(..))
         {
             self.local
                 .capture_flow
@@ -1311,7 +1500,13 @@ impl TypeChecker {
             },
         );
         if require_mutable
-            && matches!(arg.expr, Expr::Var(..))
+            && matches!(
+                arg.expr,
+                Expr {
+                    kind: ExprKind::Var { .. },
+                    ..
+                }
+            )
             && self
                 .local
                 .current_capture_declarations
@@ -1474,7 +1669,7 @@ impl TypeChecker {
     /// Type-check `format(spec, args...)`: a string-literal
     /// spec whose placeholders consume exactly the extra arguments. Returns
     /// `String`.
-    pub(super) fn check_format_call(&mut self, c: &CallExpr) -> Type {
+    pub(super) fn check_format_call(&mut self, c: Expr<&CallExpr>) -> Type {
         self.check_interpolation(c, "format");
         Type::String
     }
@@ -1482,7 +1677,7 @@ impl TypeChecker {
     /// Type-check a variadic `panic(spec, args...)` call. The
     /// one-argument `panic(message)` form keeps its plain-String semantics and
     /// never goes through interpolation.
-    pub(super) fn check_panic_interpolation(&mut self, c: &CallExpr) -> Type {
+    pub(super) fn check_panic_interpolation(&mut self, c: Expr<&CallExpr>) -> Type {
         self.check_interpolation(c, "panic");
         Type::Never
     }
@@ -1490,7 +1685,7 @@ impl TypeChecker {
     /// Shared spec validation for `format`/`panic`: the spec must
     /// be a string literal; each `{}` consumes one printable argument
     /// (i64/f64/bool/String); the f64 precision placeholders require `f64`.
-    fn check_interpolation(&mut self, c: &CallExpr, fn_name: &str) {
+    fn check_interpolation(&mut self, c: Expr<&CallExpr>, fn_name: &str) {
         let Some(first) = c.args.first() else {
             self.push(
                 Diagnostic::new(
@@ -1502,7 +1697,12 @@ impl TypeChecker {
             );
             return;
         };
-        let Expr::String(spec, spec_span, _) = &first.expr else {
+        let Expr {
+            kind: ExprKind::String { value: spec },
+            span: spec_span,
+            ..
+        } = &first.expr
+        else {
             self.check_expr(&first.expr);
             for arg in &c.args[1..] {
                 self.check_expr(&arg.expr);
@@ -1999,17 +2199,36 @@ mod reference_alias_index_tests {
         let mut args = Vec::new();
         for (i, (&key, &mode)) in keys.iter().zip(modes).enumerate() {
             let span = Span::new(i, i + 1, 1, i + 1);
-            let mut expr = Expr::Var(format!("x{key}"), span, ExprId::fresh());
+            let mut expr = Expr {
+                kind: ExprKind::Var {
+                    name: format!("x{key}"),
+                },
+                span,
+                id: ExprId::fresh(),
+            };
             if shape >= 1 {
-                expr = Expr::FieldAccess(Box::new(expr), "field".into(), span, ExprId::fresh());
+                expr = Expr {
+                    kind: ExprKind::FieldAccess {
+                        object: Box::new(expr),
+                        field: "field".into(),
+                    },
+                    span,
+                    id: ExprId::fresh(),
+                };
             }
             if shape >= 2 {
-                expr = Expr::Index(
-                    Box::new(expr),
-                    Box::new(Expr::Integer(0, span, ExprId::fresh())),
+                expr = Expr {
+                    kind: ExprKind::Index {
+                        array: Box::new(expr),
+                        index: Box::new(Expr {
+                            kind: ExprKind::Integer { value: 0 },
+                            span,
+                            id: ExprId::fresh(),
+                        }),
+                    },
                     span,
-                    ExprId::fresh(),
-                );
+                    id: ExprId::fresh(),
+                };
             }
             params.push(ParamInfo {
                 ty: Type::I64,
@@ -2139,9 +2358,24 @@ impl TypeChecker {
     /// an argument. Constant work per call node.
     pub(super) fn finish_spawn_site(&mut self, expr: &Expr, ty: Type, generation: usize) -> Type {
         let id = match expr {
-            Expr::Call(c) => c.id,
-            Expr::MethodCall(m) => m.id,
-            Expr::StaticCall(s) => s.id,
+            Expr {
+                kind: ExprKind::Call { data: _c },
+
+                id: _c_id,
+                ..
+            } => _c_id.to_owned(),
+            Expr {
+                kind: ExprKind::MethodCall { data: _m },
+
+                id: _m_id,
+                ..
+            } => _m_id.to_owned(),
+            Expr {
+                kind: ExprKind::StaticCall { data: _s },
+
+                id: _s_id,
+                ..
+            } => _s_id.to_owned(),
             _ => return ty,
         };
         if !self.local.spawned_calls.contains(&id) {
@@ -2154,15 +2388,26 @@ impl TypeChecker {
         if !self.local.checked_spawn_captures.contains(&id) {
             use crate::semantic::builtin_types::BuiltinTypeId as B;
             let (args, transfers) = match expr {
-                Expr::Call(c) => (c.args.as_slice(), false),
-                Expr::MethodCall(m) => (
+                Expr {
+                    kind: ExprKind::Call { data: c },
+                    ..
+                } => (c.args.as_slice(), false),
+                Expr {
+                    kind: ExprKind::MethodCall { data: m },
+
+                    id: _m_id,
+                    ..
+                } => (
                     m.args.as_slice(),
                     matches!(
-                        self.builtin_calls.candidate(&m.id),
+                        self.builtin_calls.candidate(&_m_id.to_owned()),
                         Some(Intrinsic::ChannelSend | Intrinsic::CellSet | Intrinsic::RwCellWrite)
                     ),
                 ),
-                Expr::StaticCall(s) => (
+                Expr {
+                    kind: ExprKind::StaticCall { data: s },
+                    ..
+                } => (
                     s.args.as_slice(),
                     self.resolve_static_call_class_quiet(&s.class)
                         .as_deref()
@@ -2179,7 +2424,10 @@ impl TypeChecker {
             self.check_spawn_special_args(args, transfers);
         }
         match expr {
-            Expr::MethodCall(m) => {
+            Expr {
+                kind: ExprKind::MethodCall { data: m },
+                ..
+            } => {
                 if let Some(receiver) = self.expr_types.get(&m.object.id()).cloned() {
                     // Only a statically known method body is checked not to
                     // retain a lent receiver.
@@ -2190,10 +2438,21 @@ impl TypeChecker {
                     self.check_spawn_operand(&receiver, &m.object, loanable);
                 }
             }
-            Expr::Call(c) => {
+            Expr {
+                kind: ExprKind::Call { data: c },
+                span: _c_span,
+                id: _c_id,
+                ..
+            } => {
                 if let Some(info) = self.symbols.lookup_var(&c.callee) {
                     let callee = info.ty.clone();
-                    let value = Expr::Var(c.callee.clone(), c.span, c.id);
+                    let value = Expr {
+                        kind: ExprKind::Var {
+                            name: c.callee.clone(),
+                        },
+                        span: _c_span.to_owned(),
+                        id: _c_id.to_owned(),
+                    };
                     self.check_spawn_operand(&callee, &value, false);
                 }
             }
@@ -2271,7 +2530,10 @@ impl TypeChecker {
                         used: false,
                     });
                 }
-                AstEvent::Expr(Expr::Var(name, _, _)) => {
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                }) => {
                     if let Some(&index) = visible.get(name.as_str()).and_then(|v| v.last()) {
                         bindings[index].used = true;
                     }

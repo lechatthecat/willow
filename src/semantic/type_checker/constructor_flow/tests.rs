@@ -1,6 +1,7 @@
 use super::*;
 use crate::diagnostics::ErrorCode;
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 
 fn check(body: &str, expected_missing: &[&str]) {
     check_items("", body, expected_missing);
@@ -247,10 +248,18 @@ fn measure_with(
         .collect();
     let mut builtins = crate::semantic::intrinsics::BuiltinCalls::default();
     for event in crate::parser::iter::AstWalk::new(crate::parser::iter::AstEvent::Block(&body)) {
-        if let crate::parser::iter::AstEvent::Expr(Expr::Call(call)) = event
+        if let crate::parser::iter::AstEvent::Expr(Expr {
+            kind: ExprKind::Call { data: call },
+
+            id: _call_id,
+            ..
+        }) = event
             && call.callee == "recover"
         {
-            builtins.record_free(call.id, crate::semantic::intrinsics::FreeBuiltin::Recover);
+            builtins.record_free(
+                _call_id.to_owned(),
+                crate::semantic::intrinsics::FreeBuiltin::Recover,
+            );
         }
     }
     let mut graph = Graph::new(&fields, None, types, call_may_panic, &builtins);
@@ -370,7 +379,13 @@ fn constructor_flow_deep_branches_use_small_native_stack() {
                 body = Block {
                     id: crate::parser::ast::BodyId::fresh(),
                     stmts: vec![Stmt::If(IfStmt {
-                        cond: Expr::Var("flag".into(), span, ExprId::fresh()),
+                        cond: Expr {
+                            kind: ExprKind::Var {
+                                name: "flag".into(),
+                            },
+                            span,
+                            id: ExprId::fresh(),
+                        },
                         then_block: body,
                         else_block: None,
                         span,

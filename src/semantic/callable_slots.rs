@@ -28,6 +28,7 @@
 //! worklist pass — linear in declarations + stores.
 
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::{FileId, Span};
@@ -257,21 +258,42 @@ impl<'a> Collector<'a> {
 
     fn receiver(&self, expr: &Expr) -> Option<String> {
         match expr {
-            Expr::Var(name, ..) if name == "self" => self.context.class.map(str::to_owned),
-            Expr::New(call) if !self.type_params.contains(call.class_name.as_str()) => {
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } if name == "self" => self.context.class.map(str::to_owned),
+            Expr {
+                kind: ExprKind::New { data: call },
+                ..
+            } if !self.type_params.contains(call.class_name.as_str()) => {
                 Some(call.class_name.clone())
             }
-            Expr::Var(name, ..) => self.bindings.get(name).and_then(|b| b.class.clone()),
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => self.bindings.get(name).and_then(|b| b.class.clone()),
             _ => None,
         }
     }
 
     fn task_value(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::Call(call) => call.spawn.is_some(),
-            Expr::MethodCall(call) => call.spawn.is_some(),
-            Expr::StaticCall(call) => call.spawn.is_some(),
-            Expr::Var(name, ..) => self.bindings.get(name).is_some_and(|b| b.task),
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => call.spawn.is_some(),
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } => call.spawn.is_some(),
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } => call.spawn.is_some(),
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => self.bindings.get(name).is_some_and(|b| b.task),
             _ => false,
         }
     }
@@ -283,40 +305,60 @@ impl<'a> Collector<'a> {
         let mut work = vec![expr];
         while let Some(expr) = work.pop() {
             match expr {
-                Expr::Lambda(lambda) => {
-                    if self.lambda_task_local.get(&lambda.id) != Some(&false) {
+                Expr {
+                    kind: ExprKind::Lambda { data: _lambda },
+
+                    id: _lambda_id,
+                    ..
+                } => {
+                    if self.lambda_task_local.get(&_lambda_id.to_owned()) != Some(&false) {
                         out.push(StoredValue::TaskLocal);
                     }
                 }
-                Expr::Var(name, ..) => match self.bindings.get(name) {
+                Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                } => match self.bindings.get(name) {
                     Some(binding) => out.extend(binding.values.iter().cloned()),
                     None if name == "self" || name == "super" => out.push(StoredValue::TaskLocal),
                     None => out.push(StoredValue::Function(name.clone())),
                 },
-                Expr::FieldAccess(object, field, ..) => out.push(StoredValue::Field {
+                Expr {
+                    kind: ExprKind::FieldAccess { object, field },
+                    ..
+                } => out.push(StoredValue::Field {
                     class: self.receiver(object),
                     field: field.clone(),
                 }),
-                Expr::MethodCall(call)
-                    if call.spawn.is_none()
-                        && call.method.kind() == crate::semantic::intrinsics::MethodName::Join
-                        && call.args.is_empty()
-                        && self.task_value(&call.object) => {}
-                Expr::Call(call)
-                    if call.spawn.is_none() && self.bindings.get(&call.callee).is_none() =>
-                {
+                Expr {
+                    kind: ExprKind::MethodCall { data: call },
+                    ..
+                } if call.spawn.is_none()
+                    && call.method.kind() == crate::semantic::intrinsics::MethodName::Join
+                    && call.args.is_empty()
+                    && self.task_value(&call.object) => {}
+                Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                } if call.spawn.is_none() && self.bindings.get(&call.callee).is_none() => {
                     out.push(StoredValue::CallResult {
                         class: None,
                         name: call.callee.clone(),
                     });
                 }
-                Expr::StaticCall(call) if call.spawn.is_none() => {
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                } if call.spawn.is_none() => {
                     out.push(StoredValue::CallResult {
                         class: None,
                         name: QualifiedName::join(&call.class, &call.method),
                     });
                 }
-                Expr::MethodCall(call) if call.spawn.is_none() => {
+                Expr {
+                    kind: ExprKind::MethodCall { data: call },
+                    ..
+                } if call.spawn.is_none() => {
                     if let Some(class) = self.receiver(&call.object) {
                         out.push(StoredValue::CallResult {
                             class: Some(class),
@@ -326,22 +368,61 @@ impl<'a> Collector<'a> {
                         out.push(StoredValue::TaskLocal);
                     }
                 }
-                Expr::Ternary(ternary) => {
+                Expr {
+                    kind: ExprKind::Ternary { data: ternary },
+                    ..
+                } => {
                     work.push(&ternary.then_expr);
                     work.push(&ternary.else_expr);
                 }
-                Expr::Integer(..)
-                | Expr::Char(..)
-                | Expr::Float(..)
-                | Expr::Bool(..)
-                | Expr::String(..)
-                | Expr::Binary(_)
-                | Expr::Unary(_)
-                | Expr::New(_)
-                | Expr::ObjectLiteral(_)
-                | Expr::ArrayLiteral(..)
-                | Expr::Range(_)
-                | Expr::Print(..) => {}
+                Expr {
+                    kind: ExprKind::Integer { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Char { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Float { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Bool { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::String { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Binary { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Unary { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::New { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::ObjectLiteral { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::ArrayLiteral { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Range { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Print { .. },
+                    ..
+                } => {}
                 _ => out.push(StoredValue::TaskLocal),
             }
             if out.len() > VALUE_CAP {
@@ -407,10 +488,16 @@ impl<'a> Collector<'a> {
                     let binding = Binding::opaque(self.lambdas.len());
                     self.bindings.insert(name.to_owned(), binding);
                 }
-                AstEvent::Expr(Expr::Var(name, ..)) => self.reference(name),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                }) => self.reference(name),
                 // A named local invocation stores its callee outside Expr::Var.
                 // It captures the binding just like an explicit value read.
-                AstEvent::Expr(Expr::Call(call)) => self.reference(&call.callee),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                }) => self.reference(&call.callee),
                 AstEvent::Stmt(Stmt::Assign(assign)) => self.reference(&assign.name),
                 AstEvent::Stmt(Stmt::Let(binding)) => {
                     // Bindings visible to the initializer are the same before
@@ -424,11 +511,22 @@ impl<'a> Collector<'a> {
                         Some(ty) => is_scalar(ty),
                         None => matches!(
                             binding.init,
-                            Expr::Integer(..)
-                                | Expr::Char(..)
-                                | Expr::Float(..)
-                                | Expr::Bool(..)
-                                | Expr::String(..)
+                            Expr {
+                                kind: ExprKind::Integer { .. },
+                                ..
+                            } | Expr {
+                                kind: ExprKind::Char { .. },
+                                ..
+                            } | Expr {
+                                kind: ExprKind::Float { .. },
+                                ..
+                            } | Expr {
+                                kind: ExprKind::Bool { .. },
+                                ..
+                            } | Expr {
+                                kind: ExprKind::String { .. },
+                                ..
+                            }
                         ),
                     };
                     self.lets.push(PendingLet {
@@ -451,12 +549,16 @@ impl<'a> Collector<'a> {
                         // A shareable lambda or an alias of a capturable
                         // immutable binding is itself capturable.
                         pending.literal_ok |= match expr {
-                            Expr::Lambda(lambda) => {
-                                self.lambda_task_local.get(&lambda.id) == Some(&false)
-                            }
-                            Expr::Var(name, ..) => {
-                                self.bindings.get(name).is_some_and(|b| b.capture_ok)
-                            }
+                            Expr {
+                                kind: ExprKind::Lambda { data: _lambda },
+
+                                id: _lambda_id,
+                                ..
+                            } => self.lambda_task_local.get(&_lambda_id.to_owned()) == Some(&false),
+                            Expr {
+                                kind: ExprKind::Var { name },
+                                ..
+                            } => self.bindings.get(name).is_some_and(|b| b.capture_ok),
                             _ => false,
                         };
                     }
@@ -536,7 +638,10 @@ impl<'a> Collector<'a> {
 
     fn exit_expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::New(new) if !self.type_params.contains(new.class_name.as_str()) => {
+            Expr {
+                kind: ExprKind::New { data: new },
+                ..
+            } if !self.type_params.contains(new.class_name.as_str()) => {
                 let arity = new.args.len();
                 let class = new.class_name.clone();
                 self.record_args(&new.args, |index| StoreTarget::New {
@@ -545,7 +650,10 @@ impl<'a> Collector<'a> {
                     index,
                 });
             }
-            Expr::ObjectLiteral(literal) if !self.type_params.contains(literal.class.as_str()) => {
+            Expr {
+                kind: ExprKind::ObjectLiteral { data: literal },
+                ..
+            } if !self.type_params.contains(literal.class.as_str()) => {
                 for field in &literal.fields {
                     let target = StoreTarget::Field {
                         class: Some(literal.class.clone()),
@@ -554,16 +662,22 @@ impl<'a> Collector<'a> {
                     self.record(target, &field.value);
                 }
             }
-            Expr::Call(call)
-                if self.bindings.get(&call.callee).is_none()
-                    && !self.type_params.contains(call.callee.as_str()) =>
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } if self.bindings.get(&call.callee).is_none()
+                && !self.type_params.contains(call.callee.as_str()) =>
             {
                 self.record_args(&call.args, |index| StoreTarget::Variant {
                     name: call.callee.clone(),
                     index,
                 });
             }
-            Expr::StaticCall(call) if !call.is_bare_member() => {
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                span: _call_span,
+                ..
+            } if !call.is_bare_member(_call_span.to_owned()) => {
                 let name = QualifiedName::join(&call.class, &call.method);
                 self.record_args(&call.args, |index| StoreTarget::Variant {
                     name: name.clone(),

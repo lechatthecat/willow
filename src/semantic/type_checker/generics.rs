@@ -1,5 +1,6 @@
 //! Concrete instantiations discovered by semantic checking, before persistent
 //! body queries are registered. The final pipeline checks the expanded program.
+use crate::parser::ast::ExprKind;
 mod calls;
 mod classes;
 
@@ -2110,23 +2111,36 @@ impl TypeChecker {
                 },
                 &mut |expr| {
                     if let Some(name) = self.generics.calls.get(&expr.id()) {
-                        if let Expr::Call(c) = expr {
+                        if let Expr {
+                            kind: ExprKind::Call { data: c },
+                            span: _c_span,
+                            id: _c_id,
+                            ..
+                        } = expr
+                        {
                             if let Some((class, method)) = QualifiedName::new(&name).split_last() {
-                                *expr = Expr::StaticCall(Box::new(StaticCallExpr {
-                                    spawn: c.spawn,
-                                    id: c.id,
-                                    class: class.into(),
-                                    method: method.into(),
-                                    type_args: Vec::new(),
-                                    args: std::mem::take(&mut c.args),
-                                    span: c.span,
-                                    method_span: c.span,
-                                }));
+                                *expr = Expr {
+                                    kind: ExprKind::StaticCall {
+                                        data: Box::new(StaticCallExpr {
+                                            spawn: c.spawn,
+                                            class: class.into(),
+                                            method: method.into(),
+                                            type_args: Vec::new(),
+                                            args: std::mem::take(&mut c.args),
+                                            method_span: _c_span.to_owned(),
+                                        }),
+                                    },
+                                    span: _c_span.to_owned(),
+                                    id: _c_id.to_owned(),
+                                };
                             } else {
                                 c.callee = name.clone();
                                 c.type_args.clear();
                             }
-                        } else if let Expr::StaticCall(c) = expr
+                        } else if let Expr {
+                            kind: ExprKind::StaticCall { data: c },
+                            ..
+                        } = expr
                             && let Some((class, method)) = QualifiedName::new(&name).split_last()
                         {
                             c.class = class.into();
@@ -2136,15 +2150,24 @@ impl TypeChecker {
                     }
                     if let Some(name) = self.generics.objects.get(&expr.id()) {
                         match expr {
-                            Expr::ObjectLiteral(c) => {
+                            Expr {
+                                kind: ExprKind::ObjectLiteral { data: c },
+                                ..
+                            } => {
                                 c.class = name.clone();
                                 c.type_args.clear();
                             }
-                            Expr::New(c) => {
+                            Expr {
+                                kind: ExprKind::New { data: c },
+                                ..
+                            } => {
                                 c.class_name = name.clone();
                                 c.type_args.clear();
                             }
-                            Expr::StaticCall(c) => {
+                            Expr {
+                                kind: ExprKind::StaticCall { data: c },
+                                ..
+                            } => {
                                 c.class = name.clone();
                                 c.type_args.clear();
                             }
@@ -2260,12 +2283,18 @@ fn visit_item(
             NodeMut::Expr(e) => {
                 expr(e);
                 match e {
-                    Expr::Call(c) => {
+                    Expr {
+                        kind: ExprKind::Call { data: c },
+                        ..
+                    } => {
                         for t in &mut c.type_args {
                             *t = ty(t);
                         }
                     }
-                    Expr::StaticCall(c) => {
+                    Expr {
+                        kind: ExprKind::StaticCall { data: c },
+                        ..
+                    } => {
                         if c.type_args.is_empty()
                             && let Some((template, receiver)) = static_receiver
                             && c.class == template
@@ -2276,24 +2305,36 @@ fn visit_item(
                             *t = ty(t);
                         }
                     }
-                    Expr::StaticField(c) => {
+                    Expr {
+                        kind: ExprKind::StaticField { data: c },
+                        ..
+                    } => {
                         if let Some((template, receiver)) = static_receiver
                             && c.class == template
                         {
                             c.class = receiver.to_string();
                         }
                     }
-                    Expr::New(c) => {
+                    Expr {
+                        kind: ExprKind::New { data: c },
+                        ..
+                    } => {
                         for t in &mut c.type_args {
                             *t = ty(t);
                         }
                     }
-                    Expr::ObjectLiteral(c) => {
+                    Expr {
+                        kind: ExprKind::ObjectLiteral { data: c },
+                        ..
+                    } => {
                         for t in &mut c.type_args {
                             *t = ty(t);
                         }
                     }
-                    Expr::Lambda(l) => {
+                    Expr {
+                        kind: ExprKind::Lambda { data: l },
+                        ..
+                    } => {
                         for p in &mut l.params {
                             if let Some(t) = &mut p.ty {
                                 *t = ty(t);
@@ -2350,36 +2391,13 @@ fn visit_item(
     }
 }
 fn fresh_expr(e: &mut Expr, ids: &mut FreshIds) {
-    let slot = match e {
-        Expr::Char(_, _, id)
-        | Expr::Integer(_, _, id)
-        | Expr::Float(_, _, id)
-        | Expr::Bool(_, _, id)
-        | Expr::String(_, _, id)
-        | Expr::Var(_, _, id)
-        | Expr::FieldAccess(_, _, _, id)
-        | Expr::Print(_, _, _, id)
-        | Expr::TryPropagate(_, _, id)
-        | Expr::ArrayLiteral(_, _, id)
-        | Expr::Index(_, _, _, id) => id,
-        Expr::Binary(v) => &mut v.id,
-        Expr::Unary(v) => &mut v.id,
-        Expr::Call(v) => &mut v.id,
-        Expr::MethodCall(v) => &mut v.id,
-        Expr::StaticCall(v) => &mut v.id,
-        Expr::StaticField(v) => &mut v.id,
-        Expr::New(v) => &mut v.id,
-        Expr::ObjectLiteral(v) => &mut v.id,
-        Expr::Ternary(v) => &mut v.id,
-        Expr::Range(v) => &mut v.id,
-        Expr::Lambda(v) => &mut v.id,
-        Expr::Select(v) => {
+    match &mut e.kind {
+        ExprKind::Select { data: v } => {
             for c in &mut v.cases {
                 c.body.id = ids.body(c.body.id);
             }
-            &mut v.id
         }
-        Expr::Match(v) => {
+        ExprKind::Match { data: v } => {
             for a in &mut v.arms {
                 let id = match &mut a.pattern {
                     Pattern::Wildcard(_, id)
@@ -2397,10 +2415,10 @@ fn fresh_expr(e: &mut Expr, ids: &mut FreshIds) {
                     b.id = ids.body(b.id);
                 }
             }
-            &mut v.id
         }
-    };
-    *slot = ids.expr(*slot);
+        _ => {}
+    }
+    e.id = ids.expr(e.id);
 }
 
 #[cfg(test)]
@@ -2413,6 +2431,54 @@ mod semantic_fact_identity_tests {
             iter::{AstEvent, AstWalk},
         },
     };
+
+    #[test]
+    fn specialization_updates_the_header_of_every_expression_kind() {
+        use crate::parser::ownership::NodeMut;
+        let fixtures: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../tests/fixtures/expression_wire.json"))
+                .unwrap();
+        let mut kinds = HashSet::new();
+        let mut ids = FreshIds::default();
+        for fixture in fixtures {
+            let source = fixture["source"].as_str().unwrap();
+            let (mut program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+            assert!(errors.is_empty(), "{source}: {errors:?}");
+            let Item::Function(function) = &mut program.items[0] else {
+                panic!("fixture function");
+            };
+            let mut pending: Vec<_> = function.body.stmts.iter_mut().map(NodeMut::Stmt).collect();
+            while let Some(mut node) = pending.pop() {
+                if let NodeMut::Expr(expr) = &mut node {
+                    kinds.insert(std::mem::discriminant(&expr.kind));
+                    let old_id = expr.id;
+                    let old_span = expr.span;
+                    fresh_expr(expr, &mut ids);
+                    assert_ne!(expr.id, old_id, "{source}");
+                    assert_eq!(expr.span, old_span);
+                    assert_eq!(ids.expr(old_id), expr.id);
+                }
+                node.for_each_child(|child| pending.push(child));
+            }
+        }
+        let mut print = Expr {
+            kind: ExprKind::Print {
+                expr: Box::new(Expr {
+                    kind: ExprKind::Integer { value: 1 },
+                    span: Span::dummy(),
+                    id: ExprId::fresh(),
+                }),
+                newline: true,
+            },
+            span: Span::dummy(),
+            id: ExprId::fresh(),
+        };
+        let old_id = print.id;
+        fresh_expr(&mut print, &mut ids);
+        assert_ne!(print.id, old_id);
+        kinds.insert(std::mem::discriminant(&print.kind));
+        assert_eq!(kinds.len(), 24);
+    }
 
     #[test]
     fn semantic_facts_specialization_never_reuses_template_node_ids() {

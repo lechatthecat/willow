@@ -4,6 +4,7 @@
 use super::{CHECKED_PANIC, PANIC};
 use crate::driver::OverflowChecks;
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 #[cfg(test)]
 use crate::parser::iter::{AstEvent, AstWalk};
@@ -54,7 +55,10 @@ fn earliest(slot: &mut Option<crate::diagnostics::Span>, span: crate::diagnostic
 /// Callers visit children independently; missing types remain conservative.
 pub(crate) fn operator_panic_effect<N>(expression: &Expr, ty: Option<&Type<N>>) -> RuntimeEffects {
     match expression {
-        Expr::Binary(expr) => {
+        Expr {
+            kind: ExprKind::Binary { data: expr },
+            ..
+        } => {
             // Reuse checked expression types; unknown additions remain
             // conservative for direct backend users without artifacts.
             let concat = expr.op == BinOp::Add
@@ -77,14 +81,17 @@ pub(crate) fn operator_panic_effect<N>(expression: &Expr, ty: Option<&Type<N>>) 
             // literal divisor other than 0 and -1 can trip neither.
             let guarded_division = matches!(expr.op, BinOp::Div | BinOp::Rem)
                 && !matches!(ty, Some(Type::F64))
-                && !matches!(expr.rhs, Expr::Integer(divisor, ..) if divisor != 0 && divisor != -1);
+                && !matches!(expr.rhs, Expr { kind: ExprKind::Integer { value: divisor }, .. } if divisor != 0 && divisor != -1);
             // `f64 **` lowers to a plain float power with no guard. Integer
             // `**` guards a runtime exponent's sign; a literal exponent
             // unrolls into a multiplication chain, which only debug builds
             // check, and `0`/`1` multiply nothing (see `emit_pow`).
             let float_pow = matches!(ty, Some(Type::F64));
             let pow_literal = match expr.rhs {
-                Expr::Integer(exponent, ..) if exponent >= 0 => Some(exponent),
+                Expr {
+                    kind: ExprKind::Integer { value: exponent },
+                    ..
+                } if exponent >= 0 => Some(exponent),
                 _ => None,
             };
             let integer = ty.and_then(Type::integer_layout);
@@ -97,7 +104,7 @@ pub(crate) fn operator_panic_effect<N>(expression: &Expr, ty: Option<&Type<N>>) 
             let checked = matches!(expr.op, BinOp::Add | BinOp::Sub | BinOp::Mul)
                 && !matches!(ty, Some(Type::F64))
                 || matches!(expr.op, BinOp::Shl | BinOp::Shr)
-                    && !matches!(expr.rhs, Expr::Integer(amount, ..) if (0..i128::from(integer.map_or(64, |layout| layout.bits))).contains(&amount))
+                    && !matches!(expr.rhs, Expr { kind: ExprKind::Integer { value: amount }, .. } if (0..i128::from(integer.map_or(64, |layout| layout.bits))).contains(&amount))
                 || expr.op == BinOp::Pow
                     && !float_pow
                     && (pow_literal.is_some_and(|exponent| exponent >= 2)
@@ -110,10 +117,18 @@ pub(crate) fn operator_panic_effect<N>(expression: &Expr, ty: Option<&Type<N>>) 
                 RuntimeEffects::NONE
             }
         }
-        Expr::Unary(unary)
-            if unary.op == UnaryOp::Neg
-                && !matches!(unary.expr, Expr::Integer(..))
-                && !matches!(ty, Some(Type::F64)) =>
+        Expr {
+            kind: ExprKind::Unary { data: unary },
+            ..
+        } if unary.op == UnaryOp::Neg
+            && !matches!(
+                unary.expr,
+                Expr {
+                    kind: ExprKind::Integer { .. },
+                    ..
+                }
+            )
+            && !matches!(ty, Some(Type::F64)) =>
         {
             CHECKED_PANIC
         }
@@ -162,13 +177,20 @@ impl<N> HazardVisitor<'_, N> {
 
     pub(super) fn visit_expr(&mut self, expression: &Expr) {
         match expression {
-            Expr::Binary(_) | Expr::Unary(_) => {
+            Expr {
+                kind: ExprKind::Binary { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Unary { .. },
+                ..
+            } => {
                 let ty = self.expr_types.get(&expression.id());
                 let effect = operator_panic_effect(expression, ty);
                 if effect.intersects(PANIC) {
                     self.mark_direct(expression.span());
                 } else if effect.intersects(CHECKED_PANIC) {
-                    let enabled = if matches!(expression, Expr::Binary(b) if matches!(b.op, BinOp::Shl | BinOp::Shr))
+                    let enabled = if matches!(expression, Expr { kind: ExprKind::Binary { data: b },   .. } if matches!(b.op, BinOp::Shl | BinOp::Shr))
                     {
                         self.overflow_checks.other
                     } else {
@@ -180,34 +202,100 @@ impl<N> HazardVisitor<'_, N> {
                     self.mark_checked(expression.span(), enabled);
                 }
             }
-            Expr::Select(_) | Expr::Print(..) | Expr::Index(..) => {
-                self.mark_direct(expression.span())
+            Expr {
+                kind: ExprKind::Select { .. },
+                ..
             }
+            | Expr {
+                kind: ExprKind::Print { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Index { .. },
+                ..
+            } => self.mark_direct(expression.span()),
             // Object/interface display may invoke user `to_string` code.
             // Bounds guard.
             // Every call form is an edge in the shared graph, classified by
             // `classify_edge` rather than here. A field access lowers to a
             // plain load of a checked layout offset with no language-level
             // guard; its receiver is visited on its own.
-            Expr::FieldAccess(..)
-            | Expr::Call(_)
-            | Expr::MethodCall(_)
-            | Expr::StaticCall(_)
-            | Expr::New(_)
-            | Expr::Integer(..)
-            | Expr::Char(..)
-            | Expr::Float(..)
-            | Expr::Bool(..)
-            | Expr::String(..)
-            | Expr::Var(..)
-            | Expr::StaticField(_)
-            | Expr::ObjectLiteral(_)
-            | Expr::Ternary(_)
-            | Expr::Range(_)
-            | Expr::Lambda(_)
-            | Expr::Match(_)
-            | Expr::TryPropagate(..)
-            | Expr::ArrayLiteral(..) => {}
+            Expr {
+                kind: ExprKind::FieldAccess { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::New { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Integer { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Char { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Float { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Bool { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::String { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Var { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticField { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::ObjectLiteral { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Ternary { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Range { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Lambda { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Match { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::TryPropagate { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::ArrayLiteral { .. },
+                ..
+            } => {}
         }
     }
 }

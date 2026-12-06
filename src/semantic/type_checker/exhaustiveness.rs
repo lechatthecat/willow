@@ -493,7 +493,7 @@ impl<'p> StringCoverage<'p> {
     }
 }
 
-fn string_coverage(m: &MatchExpr) -> Coverage {
+fn string_coverage(m: Expr<&MatchExpr>) -> Coverage {
     let mut coverage = StringCoverage::default();
     let mut first_unreachable = None;
     for (index, arm) in m.arms.iter().enumerate() {
@@ -513,7 +513,7 @@ fn string_coverage(m: &MatchExpr) -> Coverage {
 }
 
 impl TypeChecker {
-    fn match_coverage(&self, m: &MatchExpr, scrutinee_ty: &Type) -> Coverage {
+    fn match_coverage(&self, m: Expr<&MatchExpr>, scrutinee_ty: &Type) -> Coverage {
         if *scrutinee_ty == Type::String {
             return string_coverage(m);
         }
@@ -588,10 +588,14 @@ impl TypeChecker {
 
     /// Warn on the first unreachable arm and reject a `match` some value
     /// escapes. Returns whether every value reaches an arm.
-    pub(super) fn check_match_coverage(&mut self, m: &MatchExpr, scrutinee_ty: &Type) -> bool {
+    pub(super) fn check_match_coverage(
+        &mut self,
+        m: Expr<&MatchExpr>,
+        scrutinee_ty: &Type,
+    ) -> bool {
         let coverage = self.match_coverage(m, scrutinee_ty);
         if let Some(arm) = coverage.first_unreachable {
-            self.push(Self::unreachable_arm_diagnostic(m, &m.arms[arm]));
+            self.push(Self::unreachable_arm_diagnostic(m.kind, &m.arms[arm]));
         }
         let Some((first, _)) = coverage.missing.first() else {
             return true;

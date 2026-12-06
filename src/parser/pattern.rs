@@ -278,6 +278,7 @@ fn literal_guard(alternatives: &[Pattern]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::parser::ast::ExprKind;
     use crate::{lexer::Lexer, parser::Parser};
 
     /// Operators weaker than `&&` regroup silently next to a let chain, so
@@ -395,7 +396,11 @@ mod tests {
             Some(Stmt::Return(ret)) => ret.value.as_ref().expect("tail match"),
             _ => panic!("f starts with a match statement"),
         };
-        let Expr::Match(m) = expr else {
+        let Expr {
+            kind: ExprKind::Match { data: m },
+            ..
+        } = expr
+        else {
             panic!("f starts with a match");
         };
         &m.arms[0].pattern

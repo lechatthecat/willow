@@ -1,8 +1,13 @@
 //! Shared heap-backed ownership traversal for syntax trees.
 use super::ast::*;
 use crate::diagnostics::Span;
+use crate::parser::ast::ExprKind;
 pub(crate) fn placeholder_expr() -> Expr {
-    Expr::Integer(0, Span::dummy(), ExprId::placeholder())
+    Expr {
+        kind: ExprKind::Integer { value: 0 },
+        span: Span::dummy(),
+        id: ExprId::placeholder(),
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) enum NodeRef<'a> {
@@ -20,41 +25,74 @@ pub(crate) enum NodeOwned {
 }
 fn expr_children<'a>(node: &'a Expr, visit: &mut impl FnMut(NodeRef<'a>)) {
     match node {
-        Expr::Binary(v) => {
+        Expr {
+            kind: ExprKind::Binary { data: v },
+            ..
+        } => {
             visit(NodeRef::Expr(&v.lhs));
             visit(NodeRef::Expr(&v.rhs));
         }
-        Expr::Unary(v) => visit(NodeRef::Expr(&v.expr)),
-        Expr::Call(v) => {
+        Expr {
+            kind: ExprKind::Unary { data: v },
+            ..
+        } => visit(NodeRef::Expr(&v.expr)),
+        Expr {
+            kind: ExprKind::Call { data: v },
+            ..
+        } => {
             for a in &v.args {
                 visit(NodeRef::Expr(&a.expr));
             }
         }
-        Expr::FieldAccess(v, ..) | Expr::Print(v, ..) | Expr::TryPropagate(v, ..) => {
-            visit(NodeRef::Expr(v))
+        Expr {
+            kind: ExprKind::FieldAccess { object: v, .. },
+            ..
         }
-        Expr::MethodCall(v) => {
+        | Expr {
+            kind: ExprKind::Print { expr: v, .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::TryPropagate { expr: v },
+            ..
+        } => visit(NodeRef::Expr(v)),
+        Expr {
+            kind: ExprKind::MethodCall { data: v },
+            ..
+        } => {
             visit(NodeRef::Expr(&v.object));
             for a in &v.args {
                 visit(NodeRef::Expr(&a.expr));
             }
         }
-        Expr::StaticCall(v) => {
+        Expr {
+            kind: ExprKind::StaticCall { data: v },
+            ..
+        } => {
             for a in &v.args {
                 visit(NodeRef::Expr(&a.expr));
             }
         }
-        Expr::New(v) => {
+        Expr {
+            kind: ExprKind::New { data: v },
+            ..
+        } => {
             for a in &v.args {
                 visit(NodeRef::Expr(&a.expr));
             }
         }
-        Expr::ObjectLiteral(v) => {
+        Expr {
+            kind: ExprKind::ObjectLiteral { data: v },
+            ..
+        } => {
             for f in &v.fields {
                 visit(NodeRef::Expr(&f.value));
             }
         }
-        Expr::Select(v) => {
+        Expr {
+            kind: ExprKind::Select { data: v },
+            ..
+        } => {
             for c in &v.cases {
                 match &c.kind {
                     SelectCaseKind::Recv { channel, .. } => visit(NodeRef::Expr(channel)),
@@ -71,16 +109,25 @@ fn expr_children<'a>(node: &'a Expr, visit: &mut impl FnMut(NodeRef<'a>)) {
                 }
             }
         }
-        Expr::Ternary(v) => {
+        Expr {
+            kind: ExprKind::Ternary { data: v },
+            ..
+        } => {
             visit(NodeRef::Expr(&v.condition));
             visit(NodeRef::Expr(&v.then_expr));
             visit(NodeRef::Expr(&v.else_expr));
         }
-        Expr::Range(v) => {
+        Expr {
+            kind: ExprKind::Range { data: v },
+            ..
+        } => {
             visit(NodeRef::Expr(&v.start));
             visit(NodeRef::Expr(&v.end));
         }
-        Expr::Lambda(v) => match &v.body {
+        Expr {
+            kind: ExprKind::Lambda { data: v },
+            ..
+        } => match &v.body {
             LambdaBody::Expr(v) => visit(NodeRef::Expr(v)),
             LambdaBody::Block(b) => {
                 for st in &b.stmts {
@@ -88,7 +135,10 @@ fn expr_children<'a>(node: &'a Expr, visit: &mut impl FnMut(NodeRef<'a>)) {
                 }
             }
         },
-        Expr::Match(v) => {
+        Expr {
+            kind: ExprKind::Match { data: v },
+            ..
+        } => {
             visit(NodeRef::Expr(&v.scrutinee));
             for arm in &v.arms {
                 for guard in &arm.guard {
@@ -104,22 +154,49 @@ fn expr_children<'a>(node: &'a Expr, visit: &mut impl FnMut(NodeRef<'a>)) {
                 }
             }
         }
-        Expr::ArrayLiteral(v, ..) => {
+        Expr {
+            kind: ExprKind::ArrayLiteral { elements: v },
+            ..
+        } => {
             for v in v {
                 visit(NodeRef::Expr(v));
             }
         }
-        Expr::Index(a, b, ..) => {
+        Expr {
+            kind: ExprKind::Index { array: a, index: b },
+            ..
+        } => {
             visit(NodeRef::Expr(a));
             visit(NodeRef::Expr(b));
         }
-        Expr::Integer(..)
-        | Expr::Char(..)
-        | Expr::Float(..)
-        | Expr::Bool(..)
-        | Expr::String(..)
-        | Expr::Var(..)
-        | Expr::StaticField(..) => {}
+        Expr {
+            kind: ExprKind::Integer { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Char { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Float { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Bool { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::String { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Var { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::StaticField { .. },
+            ..
+        } => {}
     }
 }
 fn stmt_children<'a>(node: &'a Stmt, visit: &mut impl FnMut(NodeRef<'a>)) {
@@ -211,42 +288,45 @@ impl<'a> NodeRef<'a> {
     }
 }
 fn expr_children_mut<'a>(node: &'a mut Expr, visit: &mut impl FnMut(NodeMut<'a>)) {
+    expr_kind_children_mut(&mut node.kind, visit);
+}
+fn expr_kind_children_mut<'a>(node: &'a mut ExprKind, visit: &mut impl FnMut(NodeMut<'a>)) {
     match node {
-        Expr::Binary(v) => {
+        ExprKind::Binary { data: v } => {
             visit(NodeMut::Expr(&mut v.lhs));
             visit(NodeMut::Expr(&mut v.rhs));
         }
-        Expr::Unary(v) => visit(NodeMut::Expr(&mut v.expr)),
-        Expr::Call(v) => {
+        ExprKind::Unary { data: v } => visit(NodeMut::Expr(&mut v.expr)),
+        ExprKind::Call { data: v } => {
             for a in &mut v.args {
                 visit(NodeMut::Expr(&mut a.expr));
             }
         }
-        Expr::FieldAccess(v, ..) | Expr::Print(v, ..) | Expr::TryPropagate(v, ..) => {
-            visit(NodeMut::Expr(v))
-        }
-        Expr::MethodCall(v) => {
+        ExprKind::FieldAccess { object: v, .. }
+        | ExprKind::Print { expr: v, .. }
+        | ExprKind::TryPropagate { expr: v } => visit(NodeMut::Expr(v)),
+        ExprKind::MethodCall { data: v } => {
             visit(NodeMut::Expr(&mut v.object));
             for a in &mut v.args {
                 visit(NodeMut::Expr(&mut a.expr));
             }
         }
-        Expr::StaticCall(v) => {
+        ExprKind::StaticCall { data: v } => {
             for a in &mut v.args {
                 visit(NodeMut::Expr(&mut a.expr));
             }
         }
-        Expr::New(v) => {
+        ExprKind::New { data: v } => {
             for a in &mut v.args {
                 visit(NodeMut::Expr(&mut a.expr));
             }
         }
-        Expr::ObjectLiteral(v) => {
+        ExprKind::ObjectLiteral { data: v } => {
             for f in &mut v.fields {
                 visit(NodeMut::Expr(&mut f.value));
             }
         }
-        Expr::Select(v) => {
+        ExprKind::Select { data: v } => {
             for c in &mut v.cases {
                 match &mut c.kind {
                     SelectCaseKind::Recv { channel, .. } => visit(NodeMut::Expr(channel)),
@@ -263,16 +343,16 @@ fn expr_children_mut<'a>(node: &'a mut Expr, visit: &mut impl FnMut(NodeMut<'a>)
                 }
             }
         }
-        Expr::Ternary(v) => {
+        ExprKind::Ternary { data: v } => {
             visit(NodeMut::Expr(&mut v.condition));
             visit(NodeMut::Expr(&mut v.then_expr));
             visit(NodeMut::Expr(&mut v.else_expr));
         }
-        Expr::Range(v) => {
+        ExprKind::Range { data: v } => {
             visit(NodeMut::Expr(&mut v.start));
             visit(NodeMut::Expr(&mut v.end));
         }
-        Expr::Lambda(v) => match &mut v.body {
+        ExprKind::Lambda { data: v } => match &mut v.body {
             LambdaBody::Expr(v) => visit(NodeMut::Expr(v)),
             LambdaBody::Block(b) => {
                 for st in &mut b.stmts {
@@ -280,7 +360,7 @@ fn expr_children_mut<'a>(node: &'a mut Expr, visit: &mut impl FnMut(NodeMut<'a>)
                 }
             }
         },
-        Expr::Match(v) => {
+        ExprKind::Match { data: v } => {
             visit(NodeMut::Expr(&mut v.scrutinee));
             for arm in &mut v.arms {
                 for guard in &mut arm.guard {
@@ -296,22 +376,22 @@ fn expr_children_mut<'a>(node: &'a mut Expr, visit: &mut impl FnMut(NodeMut<'a>)
                 }
             }
         }
-        Expr::ArrayLiteral(v, ..) => {
+        ExprKind::ArrayLiteral { elements: v } => {
             for v in v {
                 visit(NodeMut::Expr(v));
             }
         }
-        Expr::Index(a, b, ..) => {
+        ExprKind::Index { array: a, index: b } => {
             visit(NodeMut::Expr(a));
             visit(NodeMut::Expr(b));
         }
-        Expr::Integer(..)
-        | Expr::Char(..)
-        | Expr::Float(..)
-        | Expr::Bool(..)
-        | Expr::String(..)
-        | Expr::Var(..)
-        | Expr::StaticField(..) => {}
+        ExprKind::Integer { .. }
+        | ExprKind::Char { .. }
+        | ExprKind::Float { .. }
+        | ExprKind::Bool { .. }
+        | ExprKind::String { .. }
+        | ExprKind::Var { .. }
+        | ExprKind::StaticField { .. } => {}
     }
 }
 fn stmt_children_mut<'a>(node: &'a mut Stmt, visit: &mut impl FnMut(NodeMut<'a>)) {
@@ -457,31 +537,31 @@ clone_shell_struct!(Block {
     syntax: [stmts]
 });
 clone_shell_struct!(BinaryExpr {
-    metadata: [id, op, span],
+    metadata: [op],
     syntax: [lhs, rhs]
 });
 clone_shell_struct!(UnaryExpr {
-    metadata: [id, op, span],
+    metadata: [op],
     syntax: [expr]
 });
 clone_shell_struct!(CallExpr {
-    metadata: [id, callee, type_args, span, spawn],
+    metadata: [callee, type_args, spawn],
     syntax: [args]
 });
 clone_shell_struct!(MethodCallExpr {
-    metadata: [id, method, span, spawn, chain_start],
+    metadata: [method, spawn, chain_start],
     syntax: [object, args]
 });
 clone_shell_struct!(StaticCallExpr {
-    metadata: [id, class, type_args, method, span, method_span, spawn],
+    metadata: [class, type_args, method, method_span, spawn],
     syntax: [args]
 });
 clone_shell_struct!(NewExpr {
-    metadata: [id, class_name, type_args, span],
+    metadata: [class_name, type_args],
     syntax: [args]
 });
 clone_shell_struct!(ObjectLiteralExpr {
-    metadata: [id, class, type_args, span],
+    metadata: [class, type_args],
     syntax: [fields]
 });
 clone_shell_struct!(ObjectLiteralField {
@@ -489,7 +569,7 @@ clone_shell_struct!(ObjectLiteralField {
     syntax: [value]
 });
 clone_shell_struct!(SelectExpr {
-    metadata: [id, span],
+    metadata: [],
     syntax: [cases]
 });
 clone_shell_struct!(SelectCase {
@@ -497,19 +577,19 @@ clone_shell_struct!(SelectCase {
     syntax: [kind, body]
 });
 clone_shell_struct!(TernaryExpr {
-    metadata: [id, span],
+    metadata: [],
     syntax: [condition, then_expr, else_expr]
 });
 clone_shell_struct!(RangeExpr {
-    metadata: [id, span],
+    metadata: [],
     syntax: [start, end]
 });
 clone_shell_struct!(LambdaExpr {
-    metadata: [id, params, return_type, span],
+    metadata: [params, return_type],
     syntax: [body]
 });
 clone_shell_struct!(MatchExpr {
-    metadata: [id, span, source, block_arm_tail],
+    metadata: [source, block_arm_tail],
     syntax: [scrutinee, arms]
 });
 impl CloneShell for Guard {
@@ -647,33 +727,75 @@ impl Expr {
     pub(super) fn shallow_clone(&self) -> Self {
         #[cfg(test)]
         CLONED_EXPR_NODES.with(|count| count.set(count.get() + 1));
-        match self {
-            Self::Binary(v) => Self::Binary(v.clone_shell()),
-            Self::Unary(v) => Self::Unary(v.clone_shell()),
-            Self::Call(v) => Self::Call(v.clone_shell()),
-            Self::MethodCall(v) => Self::MethodCall(v.clone_shell()),
-            Self::StaticCall(v) => Self::StaticCall(v.clone_shell()),
-            Self::StaticField(v) => Self::StaticField(v.clone()),
-            Self::New(v) => Self::New(v.clone_shell()),
-            Self::ObjectLiteral(v) => Self::ObjectLiteral(v.clone_shell()),
-            Self::Select(v) => Self::Select(v.clone_shell()),
-            Self::Ternary(v) => Self::Ternary(v.clone_shell()),
-            Self::Range(v) => Self::Range(v.clone_shell()),
-            Self::Lambda(v) => Self::Lambda(v.clone_shell()),
-            Self::Match(v) => Self::Match(v.clone_shell()),
-            Self::Integer(v, s, id) => Self::Integer(*v, *s, *id),
-            Self::Char(v, s, id) => Self::Char(*v, *s, *id),
-            Self::Float(v, s, id) => Self::Float(*v, *s, *id),
-            Self::Bool(v, s, id) => Self::Bool(*v, *s, *id),
-            Self::String(v, s, id) => Self::String(v.clone(), *s, *id),
-            Self::Var(v, s, id) => Self::Var(v.clone(), *s, *id),
-            Self::FieldAccess(v, n, s, id) => {
-                Self::FieldAccess(v.clone_shell(), n.clone(), *s, *id)
-            }
-            Self::Print(v, n, s, id) => Self::Print(v.clone_shell(), *n, *s, *id),
-            Self::TryPropagate(v, s, id) => Self::TryPropagate(v.clone_shell(), *s, *id),
-            Self::ArrayLiteral(v, s, id) => Self::ArrayLiteral(v.clone_shell(), *s, *id),
-            Self::Index(a, b, s, id) => Self::Index(a.clone_shell(), b.clone_shell(), *s, *id),
+        let kind = match &self.kind {
+            ExprKind::Binary { data } => ExprKind::Binary {
+                data: data.clone_shell(),
+            },
+            ExprKind::Unary { data } => ExprKind::Unary {
+                data: data.clone_shell(),
+            },
+            ExprKind::Call { data } => ExprKind::Call {
+                data: data.clone_shell(),
+            },
+            ExprKind::MethodCall { data } => ExprKind::MethodCall {
+                data: data.clone_shell(),
+            },
+            ExprKind::StaticCall { data } => ExprKind::StaticCall {
+                data: data.clone_shell(),
+            },
+            ExprKind::New { data } => ExprKind::New {
+                data: data.clone_shell(),
+            },
+            ExprKind::ObjectLiteral { data } => ExprKind::ObjectLiteral {
+                data: data.clone_shell(),
+            },
+            ExprKind::Ternary { data } => ExprKind::Ternary {
+                data: data.clone_shell(),
+            },
+            ExprKind::Range { data } => ExprKind::Range {
+                data: data.clone_shell(),
+            },
+            ExprKind::Lambda { data } => ExprKind::Lambda {
+                data: data.clone_shell(),
+            },
+            ExprKind::Match { data } => ExprKind::Match {
+                data: data.clone_shell(),
+            },
+            ExprKind::StaticField { data } => ExprKind::StaticField { data: data.clone() },
+            ExprKind::Select { data } => ExprKind::Select {
+                data: data.clone_shell(),
+            },
+            ExprKind::Integer { value } => ExprKind::Integer { value: *value },
+            ExprKind::Char { value } => ExprKind::Char { value: *value },
+            ExprKind::Float { value } => ExprKind::Float { value: *value },
+            ExprKind::Bool { value } => ExprKind::Bool { value: *value },
+            ExprKind::String { value } => ExprKind::String {
+                value: value.clone(),
+            },
+            ExprKind::Var { name } => ExprKind::Var { name: name.clone() },
+            ExprKind::FieldAccess { object, field } => ExprKind::FieldAccess {
+                object: object.clone_shell(),
+                field: field.clone(),
+            },
+            ExprKind::Print { expr, newline } => ExprKind::Print {
+                expr: expr.clone_shell(),
+                newline: *newline,
+            },
+            ExprKind::TryPropagate { expr } => ExprKind::TryPropagate {
+                expr: expr.clone_shell(),
+            },
+            ExprKind::ArrayLiteral { elements } => ExprKind::ArrayLiteral {
+                elements: elements.clone_shell(),
+            },
+            ExprKind::Index { array, index } => ExprKind::Index {
+                array: array.clone_shell(),
+                index: index.clone_shell(),
+            },
+        };
+        Self {
+            kind,
+            span: self.span,
+            id: self.id,
         }
     }
 }
@@ -758,13 +880,34 @@ fn drain_child(child: NodeMut<'_>, work: &mut Vec<NodeOwned>) {
     // left in detached shells: their normal Drop visits those leaves again.
     match child {
         NodeMut::Expr(
-            Expr::Integer(..)
-            | Expr::Char(..)
-            | Expr::Float(..)
-            | Expr::Bool(..)
-            | Expr::String(..)
-            | Expr::Var(..)
-            | Expr::StaticField(..),
+            Expr {
+                kind: ExprKind::Integer { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Char { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Float { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Bool { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::String { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Var { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticField { .. },
+                ..
+            },
         )
         | NodeMut::Stmt(Stmt::Break(..) | Stmt::Continue(..)) => {}
         child => work.push(child.take()),
@@ -778,9 +921,14 @@ fn drain(root: NodeMut<'_>) {
             .for_each_child(|child| drain_child(child, &mut work));
     }
 }
-impl Drop for Expr {
+impl Drop for ExprKind {
     fn drop(&mut self) {
-        drain(NodeMut::Expr(self));
+        let mut work = Vec::new();
+        expr_kind_children_mut(self, &mut |child| drain_child(child, &mut work));
+        while let Some(mut node) = work.pop() {
+            node.as_mut()
+                .for_each_child(|child| drain_child(child, &mut work));
+        }
     }
 }
 impl Drop for Stmt {
@@ -803,30 +951,102 @@ mod tests {
     // Exhaustive matches make adding variants a compile-time coverage decision.
     fn expr_kind(expr: &Expr) -> &'static str {
         match expr {
-            Expr::Integer(..) => "Integer",
-            Expr::Char(..) => "Char",
-            Expr::Float(..) => "Float",
-            Expr::Bool(..) => "Bool",
-            Expr::String(..) => "String",
-            Expr::Var(..) => "Var",
-            Expr::Binary(..) => "Binary",
-            Expr::Unary(..) => "Unary",
-            Expr::Call(..) => "Call",
-            Expr::FieldAccess(..) => "FieldAccess",
-            Expr::MethodCall(..) => "MethodCall",
-            Expr::StaticCall(..) => "StaticCall",
-            Expr::StaticField(..) => "StaticField",
-            Expr::New(..) => "New",
-            Expr::ObjectLiteral(..) => "ObjectLiteral",
-            Expr::Select(..) => "Select",
-            Expr::Print(..) => "Print",
-            Expr::Ternary(..) => "Ternary",
-            Expr::Range(..) => "Range",
-            Expr::Lambda(..) => "Lambda",
-            Expr::Match(..) => "Match",
-            Expr::TryPropagate(..) => "TryPropagate",
-            Expr::ArrayLiteral(..) => "ArrayLiteral",
-            Expr::Index(..) => "Index",
+            Expr {
+                kind: ExprKind::Integer { .. },
+                ..
+            } => "Integer",
+            Expr {
+                kind: ExprKind::Char { .. },
+                ..
+            } => "Char",
+            Expr {
+                kind: ExprKind::Float { .. },
+                ..
+            } => "Float",
+            Expr {
+                kind: ExprKind::Bool { .. },
+                ..
+            } => "Bool",
+            Expr {
+                kind: ExprKind::String { .. },
+                ..
+            } => "String",
+            Expr {
+                kind: ExprKind::Var { .. },
+                ..
+            } => "Var",
+            Expr {
+                kind: ExprKind::Binary { .. },
+                ..
+            } => "Binary",
+            Expr {
+                kind: ExprKind::Unary { .. },
+                ..
+            } => "Unary",
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            } => "Call",
+            Expr {
+                kind: ExprKind::FieldAccess { .. },
+                ..
+            } => "FieldAccess",
+            Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            } => "MethodCall",
+            Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            } => "StaticCall",
+            Expr {
+                kind: ExprKind::StaticField { .. },
+                ..
+            } => "StaticField",
+            Expr {
+                kind: ExprKind::New { .. },
+                ..
+            } => "New",
+            Expr {
+                kind: ExprKind::ObjectLiteral { .. },
+                ..
+            } => "ObjectLiteral",
+            Expr {
+                kind: ExprKind::Select { .. },
+                ..
+            } => "Select",
+            Expr {
+                kind: ExprKind::Print { .. },
+                ..
+            } => "Print",
+            Expr {
+                kind: ExprKind::Ternary { .. },
+                ..
+            } => "Ternary",
+            Expr {
+                kind: ExprKind::Range { .. },
+                ..
+            } => "Range",
+            Expr {
+                kind: ExprKind::Lambda { .. },
+                ..
+            } => "Lambda",
+            Expr {
+                kind: ExprKind::Match { .. },
+                ..
+            } => "Match",
+            Expr {
+                kind: ExprKind::TryPropagate { .. },
+                ..
+            } => "TryPropagate",
+            Expr {
+                kind: ExprKind::ArrayLiteral { .. },
+                ..
+            } => "ArrayLiteral",
+            Expr {
+                kind: ExprKind::Index { .. },
+                ..
+            } => "Index",
         }
     }
     fn stmt_kind(stmt: &Stmt) -> &'static str {
@@ -886,7 +1106,11 @@ mod tests {
             match &node {
                 NodeRef::Expr(expr) => {
                     exprs.insert(expr_kind(expr));
-                    if let Expr::Match(expr) = expr {
+                    if let Expr {
+                        kind: ExprKind::Match { data: expr },
+                        ..
+                    } = expr
+                    {
                         for arm in &expr.arms {
                             patterns.insert(pattern_kind(&arm.pattern));
                         }
@@ -1030,16 +1254,29 @@ mod tests {
         while let Some(node) = pending.pop() {
             if let NodeRef::Expr(expr) = &node {
                 let spawn = match expr {
-                    Expr::Call(call) => call.spawn,
-                    Expr::MethodCall(call) => call.spawn,
-                    Expr::StaticCall(call) => call.spawn,
+                    Expr {
+                        kind: ExprKind::Call { data: call },
+                        ..
+                    } => call.spawn,
+                    Expr {
+                        kind: ExprKind::MethodCall { data: call },
+                        ..
+                    } => call.spawn,
+                    Expr {
+                        kind: ExprKind::StaticCall { data: call },
+                        ..
+                    } => call.spawn,
                     _ => None,
                 };
                 if let Some(span) = spawn {
                     assert_eq!(&source[span.start..span.end], "spawn");
                     starts.push(span.start);
                 }
-                if let Expr::Select(select) = expr {
+                if let Expr {
+                    kind: ExprKind::Select { data: select },
+                    ..
+                } = expr
+                {
                     for case in &select.cases {
                         if let SelectCaseKind::Join { cancel_aware, .. } = &case.kind {
                             completion_modes.push(*cancel_aware);
@@ -1073,28 +1310,47 @@ mod tests {
                 let mut expr = placeholder_expr();
                 for index in 0..50_000 {
                     expr = match index % 4 {
-                        0 => Expr::Print(Box::new(expr), false, span, ExprId::fresh()),
-                        1 => Expr::ArrayLiteral(vec![expr], span, ExprId::fresh()),
-                        2 => Expr::Lambda(Box::new(LambdaExpr {
+                        0 => Expr {
+                            kind: ExprKind::Print {
+                                expr: Box::new(expr),
+                                newline: false,
+                            },
+                            span,
                             id: ExprId::fresh(),
-                            params: vec![],
-                            return_type: None,
-                            body: LambdaBody::Block(Block {
-                                id: crate::parser::ast::BodyId::fresh(),
-                                stmts: vec![Stmt::Return(ReturnStmt {
-                                    value: Some(expr),
-                                    span,
-                                })],
-                                span,
-                            }),
+                        },
+                        1 => Expr {
+                            kind: ExprKind::ArrayLiteral {
+                                elements: vec![expr],
+                            },
                             span,
-                        })),
-                        _ => Expr::Index(
-                            Box::new(expr),
-                            Box::new(placeholder_expr()),
+                            id: ExprId::fresh(),
+                        },
+                        2 => Expr {
+                            kind: ExprKind::Lambda {
+                                data: Box::new(LambdaExpr {
+                                    params: vec![],
+                                    return_type: None,
+                                    body: LambdaBody::Block(Block {
+                                        id: crate::parser::ast::BodyId::fresh(),
+                                        stmts: vec![Stmt::Return(ReturnStmt {
+                                            value: Some(expr),
+                                            span,
+                                        })],
+                                        span,
+                                    }),
+                                }),
+                            },
                             span,
-                            ExprId::fresh(),
-                        ),
+                            id: ExprId::fresh(),
+                        },
+                        _ => Expr {
+                            kind: ExprKind::Index {
+                                array: Box::new(expr),
+                                index: Box::new(placeholder_expr()),
+                            },
+                            span,
+                            id: ExprId::fresh(),
+                        },
                     };
                 }
                 let clone = expr.clone();
@@ -1128,14 +1384,23 @@ mod tests {
             for fanout in [false, true] {
                 let mut root = placeholder_expr();
                 if fanout {
-                    root = Expr::ArrayLiteral(
-                        (0..size).map(|_| placeholder_expr()).collect(),
-                        Span::dummy(),
-                        ExprId::fresh(),
-                    );
+                    root = Expr {
+                        kind: ExprKind::ArrayLiteral {
+                            elements: (0..size).map(|_| placeholder_expr()).collect(),
+                        },
+                        span: Span::dummy(),
+                        id: ExprId::fresh(),
+                    };
                 } else {
                     for _ in 0..size {
-                        root = Expr::Print(Box::new(root), false, Span::dummy(), ExprId::fresh());
+                        root = Expr {
+                            kind: ExprKind::Print {
+                                expr: Box::new(root),
+                                newline: false,
+                            },
+                            span: Span::dummy(),
+                            id: ExprId::fresh(),
+                        };
                     }
                 }
                 for repetition in 0..3 {

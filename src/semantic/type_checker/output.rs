@@ -1,11 +1,15 @@
 //! Console output uses ordinary names and the existing typed output intrinsic.
 use super::*;
+use crate::parser::ast::ExprKind;
 
 #[willow_continuations::checker]
 impl TypeChecker {
     pub(super) fn output_function(&self, expr: &Expr) -> Option<OutputBuiltin> {
         match expr {
-            Expr::Call(call) => {
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => {
                 if self.symbols.lookup_var(&call.callee).is_some()
                     || self.symbols.lookup_func(&call.callee).is_some()
                     || self.generics.functions.contains_key(&call.callee)
@@ -17,12 +21,14 @@ impl TypeChecker {
                     .copied()
                     .or_else(|| OutputBuiltin::from_name(&call.callee))
             }
-            Expr::StaticCall(call)
-                if call.class == "std::io"
-                    || self
-                        .imported_std_modules
-                        .get(&call.class)
-                        .is_some_and(|m| m.module == "io") =>
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } if call.class == "std::io"
+                || self
+                    .imported_std_modules
+                    .get(&call.class)
+                    .is_some_and(|m| m.module == "io") =>
             {
                 OutputBuiltin::from_name(&call.method)
             }
@@ -33,8 +39,14 @@ impl TypeChecker {
     pub(super) fn check_output_call(&mut self, expr: &Expr, output: OutputBuiltin) -> Type {
         self.note_spawned_call(expr.id(), expr.spawn_keyword());
         let (args, types) = match expr {
-            Expr::Call(call) => (&call.args, &call.type_args),
-            Expr::StaticCall(call) => (&call.args, &call.type_args),
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => (&call.args, &call.type_args),
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } => (&call.args, &call.type_args),
             _ => unreachable!(),
         };
         if !types.is_empty() {

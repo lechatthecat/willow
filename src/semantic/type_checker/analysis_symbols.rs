@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::analysis_symbols::Declaration;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
@@ -244,12 +245,25 @@ impl TypeChecker {
             return;
         }
         let mut target = expression;
-        while let Expr::Index(array, ..) = target {
+        while let Expr {
+            kind: ExprKind::Index { array, .. },
+            ..
+        } = target
+        {
             target = array;
         }
         if !matches!(
             target,
-            Expr::Var(..) | Expr::FieldAccess(..) | Expr::StaticField(..)
+            Expr {
+                kind: ExprKind::Var { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::FieldAccess { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::StaticField { .. },
+                ..
+            }
         ) {
             return;
         }
@@ -333,7 +347,7 @@ impl TypeChecker {
     /// `start` (receiver chains such as `a.m().len()` share this start).
     pub(super) fn record_builtin_method_use(
         &mut self,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         start: usize,
         errors: usize,
         result: &Type,
@@ -415,8 +429,14 @@ impl TypeChecker {
         if !self.capture_call_sites {
             return;
         }
-        if let Expr::StaticCall(call) = expr
-            && let Some(&index) = self.member_uses.get(&(call.span.file_id, call.span.start))
+        if let Expr {
+            kind: ExprKind::StaticCall { data: call },
+            span: _call_span,
+            ..
+        } = expr
+            && let Some(&index) = self
+                .member_uses
+                .get(&(_call_span.to_owned().file_id, _call_span.to_owned().start))
             && let Some(reference) = self.analysis_symbols.references.get_mut(index)
             && reference.span == call.method_span
             && reference.target.kind == "builtin-function"
@@ -476,15 +496,33 @@ impl TypeChecker {
     }
     pub(super) fn record_symbol_use(&mut self, expr: &Expr) {
         match expr {
-            Expr::Var(name, span, _) if self.symbols.lookup_var(name).is_none() => {
-                self.mark_import_used(name, *span)
+            Expr {
+                kind: ExprKind::Var { name },
+                span,
+                ..
+            } if self.symbols.lookup_var(name).is_none() => self.mark_import_used(name, *span),
+            Expr {
+                kind: ExprKind::Call { data: call },
+                span: _call_span,
+                ..
+            } if self.symbols.lookup_var(&call.callee).is_none() => {
+                self.mark_import_used(&call.callee, _call_span.to_owned())
             }
-            Expr::Call(call) if self.symbols.lookup_var(&call.callee).is_none() => {
-                self.mark_import_used(&call.callee, call.span)
-            }
-            Expr::New(call) => self.mark_import_used(&call.class_name, call.span),
-            Expr::StaticCall(call) => self.mark_import_used(&call.class, call.span),
-            Expr::StaticField(field) => self.mark_import_used(&field.class, field.span),
+            Expr {
+                kind: ExprKind::New { data: call },
+                span: _call_span,
+                ..
+            } => self.mark_import_used(&call.class_name, _call_span.to_owned()),
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                span: _call_span,
+                ..
+            } => self.mark_import_used(&call.class, _call_span.to_owned()),
+            Expr {
+                kind: ExprKind::StaticField { data: field },
+                span: _field_span,
+                ..
+            } => self.mark_import_used(&field.class, _field_span.to_owned()),
             _ => {}
         }
         if !self.capture_call_sites {
@@ -492,8 +530,14 @@ impl TypeChecker {
         }
         if let Some(output) = self.output_function(expr) {
             let (local, written, args) = match expr {
-                Expr::Call(c) => (c.callee.as_str(), c.callee.as_str(), c.args.as_slice()),
-                Expr::StaticCall(c) => (c.class.as_str(), c.method.as_str(), c.args.as_slice()),
+                Expr {
+                    kind: ExprKind::Call { data: c },
+                    ..
+                } => (c.callee.as_str(), c.callee.as_str(), c.args.as_slice()),
+                Expr {
+                    kind: ExprKind::StaticCall { data: c },
+                    ..
+                } => (c.class.as_str(), c.method.as_str(), c.args.as_slice()),
                 _ => unreachable!(),
             };
             self.record_import_use(local, expr.span());
@@ -518,7 +562,11 @@ impl TypeChecker {
             return;
         }
         match expr {
-            Expr::Var(name, span, _) => {
+            Expr {
+                kind: ExprKind::Var { name },
+                span,
+                ..
+            } => {
                 self.record_binding_use(name, *span, "read");
                 if self.symbols.lookup_var(name).is_none() {
                     self.record_import_use(name, *span);
@@ -538,14 +586,18 @@ impl TypeChecker {
                     }
                 }
             }
-            Expr::Call(call) => {
-                self.record_binding_use(&call.callee, call.span, "call");
+            Expr {
+                kind: ExprKind::Call { data: call },
+                span: _call_span,
+                ..
+            } => {
+                self.record_binding_use(&call.callee, _call_span.to_owned(), "call");
                 if self.symbols.lookup_var(&call.callee).is_none() {
-                    self.record_import_use(&call.callee, call.span);
+                    self.record_import_use(&call.callee, _call_span.to_owned());
                     if let Some(info) = self.symbols.lookup_func(&call.callee) {
                         let name = QualifiedName::new(&call.callee).last_segment();
                         self.analysis_symbols.reference(
-                            call.span,
+                            _call_span.to_owned(),
                             name,
                             Declaration::new(name, "function", info.declaration_span, None),
                             "call",
@@ -568,20 +620,38 @@ impl TypeChecker {
                     }
                 }
             }
-            Expr::New(call) => {
-                if let Some(ty) = self.expr_types.get(&call.id).cloned() {
-                    self.record_type_use(&call.class_name, &ty, call.span);
+            Expr {
+                kind: ExprKind::New { data: call },
+                span: _call_span,
+                id: _call_id,
+                ..
+            } => {
+                if let Some(ty) = self.expr_types.get(&_call_id.to_owned()).cloned() {
+                    self.record_type_use(&call.class_name, &ty, _call_span.to_owned());
                 }
             }
-            Expr::StaticCall(call) => {
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                span: _call_span,
+                id: _call_id,
+                ..
+            } => {
                 let name = self
                     .static_call_classes
-                    .get(&call.id)
+                    .get(&_call_id.to_owned())
                     .map(ToString::to_string)
                     .unwrap_or_else(|| call.class.clone());
-                self.record_type_use(&call.class, &Type::Named(name), call.span);
+                self.record_type_use(&call.class, &Type::Named(name), _call_span.to_owned());
             }
-            Expr::Print(value, newline, span, _) => {
+            Expr {
+                kind:
+                    ExprKind::Print {
+                        expr: value,
+                        newline,
+                    },
+                span,
+                ..
+            } => {
                 let name = if *newline { "println" } else { "print" };
                 self.analysis_symbols.reference(
                     *span,
@@ -598,13 +668,18 @@ impl TypeChecker {
                         .ty = Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void)));
                 }
             }
-            Expr::StaticField(field) => {
+            Expr {
+                kind: ExprKind::StaticField { data: field },
+                span: _field_span,
+                id: _field_id,
+                ..
+            } => {
                 let name = self
                     .static_call_classes
-                    .get(&field.id)
+                    .get(&_field_id.to_owned())
                     .map(ToString::to_string)
                     .unwrap_or_else(|| field.class.clone());
-                self.record_type_use(&field.class, &Type::Named(name), field.span);
+                self.record_type_use(&field.class, &Type::Named(name), _field_span.to_owned());
             }
             _ => {}
         }

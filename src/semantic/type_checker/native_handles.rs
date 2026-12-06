@@ -1,5 +1,6 @@
 //! Native method resolution and conservative local ownership diagnostics.
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::symbols::FuncInfo;
 
@@ -71,8 +72,14 @@ impl TypeChecker {
         let name = match self.analysis_calls.get(&expr.id()) {
             Some(target) => target.as_ref()?.to_string(),
             None => match expr {
-                Expr::Call(c) => c.callee.clone(),
-                Expr::StaticCall(c) => format!("{}::{}", c.class, c.method),
+                Expr {
+                    kind: ExprKind::Call { data: c },
+                    ..
+                } => c.callee.clone(),
+                Expr {
+                    kind: ExprKind::StaticCall { data: c },
+                    ..
+                } => format!("{}::{}", c.class, c.method),
                 _ => return None,
             },
         };
@@ -83,7 +90,10 @@ impl TypeChecker {
         let mut expr = expr;
         loop {
             expr = match expr {
-                Expr::TryPropagate(inner, ..) => inner,
+                Expr {
+                    kind: ExprKind::TryPropagate { expr: inner },
+                    ..
+                } => inner,
                 _ => break,
             };
         }
@@ -174,12 +184,21 @@ impl TypeChecker {
                     if control_expression(expr) {
                         control += 1;
                     }
-                    if let Expr::MethodCall(call) = expr
+                    if let Expr {
+                        kind: ExprKind::MethodCall { data: call },
+
+                        id: _call_id,
+                        ..
+                    } = expr
                         && let Some(native) = self
                             .native_call_info(expr)
                             .and_then(|info| info.native.as_ref())
                         && native.receiver
-                        && let Expr::Var(name, _, id) = &call.object
+                        && let Expr {
+                            kind: ExprKind::Var { name },
+                            id,
+                            ..
+                        } = &call.object
                     {
                         let usage = ReceiverUse {
                             consumes: native.closes || native.consumes.contains(&0),
@@ -187,10 +206,15 @@ impl TypeChecker {
                         };
                         receivers.insert(*id, usage);
                         if let Some(local) = locals.get(name) {
-                            calls.insert(call.id, (local, usage));
+                            calls.insert(_call_id.to_owned(), (local, usage));
                         }
                     }
-                    if let Expr::Var(name, span, id) = expr
+                    if let Expr {
+                        kind: ExprKind::Var { name },
+                        span,
+                        id,
+                        ..
+                    } = expr
                         && let Some(index) = locals.get(name)
                     {
                         let local = &mut locals.values[index];
@@ -259,8 +283,19 @@ fn control_statement(stmt: &Stmt) -> bool {
     )
 }
 fn control_expression(expr: &Expr) -> bool {
-    matches!(expr, Expr::Ternary(_) | Expr::Match(_) | Expr::Select(_))
-        || matches!(expr, Expr::Binary(binary) if matches!(binary.op, BinOp::And | BinOp::Or))
+    matches!(
+        expr,
+        Expr {
+            kind: ExprKind::Ternary { .. },
+            ..
+        } | Expr {
+            kind: ExprKind::Match { .. },
+            ..
+        } | Expr {
+            kind: ExprKind::Select { .. },
+            ..
+        }
+    ) || matches!(expr, Expr { kind: ExprKind::Binary { data: binary },   .. } if matches!(binary.op, BinOp::And | BinOp::Or))
 }
 
 #[cfg(test)]

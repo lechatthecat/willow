@@ -1,3 +1,4 @@
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::{
     Block, CallArg, CallArgMode, ClassDecl, Expr, FunctionDecl, Item, MethodDecl, Param, ParamMode,
     Program, StaticCallExpr, Stmt, Type,
@@ -465,7 +466,11 @@ impl ReferenceCallCollector<'_> {
         let mut walk = AstWalk::new(AstEvent::Block(block));
         while let Some(event) = walk.next() {
             match event {
-                AstEvent::Stmt(Stmt::Defer(_)) | AstEvent::Expr(Expr::Select(_)) => {
+                AstEvent::Stmt(Stmt::Defer(_))
+                | AstEvent::Expr(Expr {
+                    kind: ExprKind::Select { .. },
+                    ..
+                }) => {
                     walk.skip_children();
                 }
                 AstEvent::Expr(expr) => self.visit_expr(expr),
@@ -476,19 +481,28 @@ impl ReferenceCallCollector<'_> {
 
     fn visit_expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Call(call) => collect_reference_call_args(
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => collect_reference_call_args(
                 &call.callee,
                 &call.args,
                 self.signatures,
                 &mut self.reference_calls,
             ),
-            Expr::MethodCall(call) => collect_reference_call_args(
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } => collect_reference_call_args(
                 &call.method,
                 &call.args,
                 self.signatures,
                 &mut self.reference_calls,
             ),
-            Expr::StaticCall(call) => {
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } => {
                 collect_static_reference_call_args(call, self.signatures, &mut self.reference_calls)
             }
             _ => {}
@@ -662,36 +676,66 @@ fn type_name(ty: &Type) -> String {
 
 fn reference_place_kind(expr: &Expr) -> &'static str {
     match expr {
-        Expr::Var(_, _, _) => "local",
-        Expr::FieldAccess(_, _, _, _) => "field",
-        Expr::Index(_, _, _, _) => "array_element",
+        Expr {
+            kind: ExprKind::Var { .. },
+            ..
+        } => "local",
+        Expr {
+            kind: ExprKind::FieldAccess { .. },
+            ..
+        } => "field",
+        Expr {
+            kind: ExprKind::Index { .. },
+            ..
+        } => "array_element",
         _ => "expression",
     }
 }
 
-fn reference_place_name(expr: &Expr) -> String {
-    match expr {
-        Expr::Var(name, _, _) => name.clone(),
-        Expr::FieldAccess(object, field, _, _) => {
-            format!("{}.{}", reference_place_name(object), field)
+pub(crate) fn reference_place_name(expr: &Expr) -> String {
+    let mut current = expr;
+    let mut suffixes = Vec::new();
+    let mut out = loop {
+        match current {
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => break name.clone(),
+            Expr {
+                kind: ExprKind::FieldAccess { object, field },
+                ..
+            } => {
+                suffixes.push((Some(field.as_str()), None));
+                current = object;
+            }
+            Expr {
+                kind: ExprKind::Index { array, index },
+                ..
+            } => {
+                suffixes.push((None, Some(index.as_ref())));
+                current = array;
+            }
+            _ => break "<expression>".to_string(),
         }
-        Expr::Index(array, index, _, _) => {
-            format!(
-                "{}[{}]",
-                reference_place_name(array),
-                reference_index_name(index)
-            )
+    };
+    for (field, index) in suffixes.into_iter().rev() {
+        if let Some(field) = field {
+            out.push('.');
+            out.push_str(field);
+        } else if let Some(index) = index {
+            out.push('[');
+            match &index.kind {
+                ExprKind::Integer { value } => {
+                    use std::fmt::Write;
+                    write!(&mut out, "{value}").expect("writing to a String cannot fail");
+                }
+                ExprKind::Var { name } => out.push_str(name),
+                _ => out.push_str("<expr>"),
+            }
+            out.push(']');
         }
-        _ => "<expression>".to_string(),
     }
-}
-
-fn reference_index_name(expr: &Expr) -> String {
-    match expr {
-        Expr::Integer(value, _, _) => value.to_string(),
-        Expr::Var(name, _, _) => name.clone(),
-        _ => "<expr>".to_string(),
-    }
+    out
 }
 
 #[cfg(test)]
@@ -717,11 +761,13 @@ mod tests {
                 let span = crate::diagnostics::Span::new(0, 0, 1, 1);
                 let mut expr = expr.expr.take();
                 for _ in 0..50_000 {
-                    expr = Expr::TryPropagate(
-                        Box::new(expr),
+                    expr = Expr {
+                        kind: ExprKind::TryPropagate {
+                            expr: Box::new(expr),
+                        },
                         span,
-                        crate::parser::ast::ExprId::fresh(),
-                    );
+                        id: crate::parser::ast::ExprId::fresh(),
+                    };
                 }
                 function
                     .body

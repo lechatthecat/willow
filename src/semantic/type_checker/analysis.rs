@@ -3,6 +3,7 @@
 //! constructor super-init collection. Re-exported from `mod.rs`.
 
 use crate::diagnostics::Span;
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
 
@@ -84,19 +85,36 @@ pub(crate) fn reference_place_key(mut expr: &Expr) -> Option<String> {
     let mut suffixes: Vec<String> = Vec::new();
     loop {
         match expr {
-            Expr::Var(name, ..) => {
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => {
                 let mut result = name.clone();
                 for suffix in suffixes.into_iter().rev() {
                     result.push_str(&suffix);
                 }
                 return Some(result);
             }
-            Expr::FieldAccess(object, name, ..) => {
+            Expr {
+                kind:
+                    ExprKind::FieldAccess {
+                        object,
+                        field: name,
+                    },
+                ..
+            } => {
                 suffixes.push(format!(".{name}"));
                 expr = object;
             }
-            Expr::Index(array, index, ..) => {
-                let Expr::Integer(value, ..) = &**index else {
+            Expr {
+                kind: ExprKind::Index { array, index },
+                ..
+            } => {
+                let Expr {
+                    kind: ExprKind::Integer { value },
+                    ..
+                } = &**index
+                else {
                     return None;
                 };
                 suffixes.push(format!("[{value}]"));
@@ -184,7 +202,11 @@ fn always_leaves(
                     continue;
                 }
                 Stmt::Expr(expr) => {
-                    if let Expr::Match(matched) = &expr.expr {
+                    if let Expr {
+                        kind: ExprKind::Match { data: matched },
+                        ..
+                    } = &expr.expr
+                    {
                         let mut arms = matched.arms.iter();
                         if let Some(MatchArm {
                             body: MatchBody::Block(block),
@@ -356,7 +378,11 @@ mod tests {
                     body = Block {
                         id: crate::parser::ast::BodyId::fresh(),
                         stmts: vec![Stmt::If(IfStmt {
-                            cond: Expr::Bool(true, span, ExprId::fresh()),
+                            cond: Expr {
+                                kind: ExprKind::Bool { value: true },
+                                span,
+                                id: ExprId::fresh(),
+                            },
                             then_block: body,
                             else_block: Some(returning()),
                             span,
@@ -391,7 +417,11 @@ mod tests {
                     body = Block {
                         id: crate::parser::ast::BodyId::fresh(),
                         stmts: vec![Stmt::If(IfStmt {
-                            cond: Expr::Bool(true, span, ExprId::fresh()),
+                            cond: Expr {
+                                kind: ExprKind::Bool { value: true },
+                                span,
+                                id: ExprId::fresh(),
+                            },
                             then_block: body,
                             else_block: None,
                             span,
@@ -443,7 +473,7 @@ mod tests {
     fn collect_test_assignments(block: &Block, out: &mut HashSet<String>) {
         walk_constructor_statements(block, |stmt, _| {
             if let Stmt::FieldAssign(assign) = stmt
-                && matches!(&assign.object, Expr::Var(name, ..) if name == "self")
+                && matches!(&assign.object, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
             {
                 out.insert(assign.field.clone());
             }

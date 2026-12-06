@@ -1,5 +1,6 @@
 use super::*;
 use crate::lexer::Lexer;
+use crate::parser::ast::ExprKind;
 
 fn parse_ok(source: &str) -> Program {
     let tokens = Lexer::new(source).tokenize().expect("lexing failed");
@@ -145,7 +146,9 @@ fn for_loop_01_parses_name_iterable_and_body() {
         panic!("expected a for statement");
     };
     assert_eq!(for_stmt.name, "value");
-    assert!(matches!(for_stmt.iterable, Expr::Var(ref name, _, _) if name == "values"));
+    assert!(
+        matches!(for_stmt.iterable, Expr { kind: ExprKind::Var { ref name }, .. } if name == "values")
+    );
     assert_eq!(for_stmt.body.stmts.len(), 1);
 }
 
@@ -157,7 +160,9 @@ fn for_loop_02_parses_underscore_binding() {
         panic!("expected a for statement");
     };
     assert_eq!(for_stmt.name, "_");
-    assert!(matches!(for_stmt.iterable, Expr::Var(ref name, _, _) if name == "values"));
+    assert!(
+        matches!(for_stmt.iterable, Expr { kind: ExprKind::Var { ref name }, .. } if name == "values")
+    );
 }
 
 #[test]
@@ -168,11 +173,27 @@ fn for_loop_03_parses_i64_range_iterable() {
         panic!("expected a for statement");
     };
     assert_eq!(for_stmt.name, "n");
-    let Expr::Range(range) = &for_stmt.iterable else {
+    let Expr {
+        kind: ExprKind::Range { data: range },
+        ..
+    } = &for_stmt.iterable
+    else {
         panic!("expected a range iterable");
     };
-    assert!(matches!(range.start, Expr::Integer(1, _, _)));
-    assert!(matches!(range.end, Expr::Integer(101, _, _)));
+    assert!(matches!(
+        range.start,
+        Expr {
+            kind: ExprKind::Integer { value: 1 },
+            ..
+        }
+    ));
+    assert!(matches!(
+        range.end,
+        Expr {
+            kind: ExprKind::Integer { value: 101 },
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -724,7 +745,11 @@ fn parses_ampersand_only_as_call_argument_marker() {
     let function = first_function(&program);
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::Call(call),
+            expr:
+                Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected call expression, got {other:#?}"),
@@ -739,9 +764,9 @@ fn parses_ampersand_only_as_call_argument_marker() {
         &call.args[0].mode,
         CallArgMode::Reference { ampersand_span } if &source[ampersand_span.start..ampersand_span.end] == "&"
     ));
-    assert!(matches!(&call.args[0].expr, Expr::Var(name, _, _) if name == "x"));
+    assert!(matches!(&call.args[0].expr, Expr { kind: ExprKind::Var { name }, .. } if name == "x"));
     assert!(matches!(&call.args[1].mode, CallArgMode::Value));
-    assert!(matches!(&call.args[1].expr, Expr::Var(name, _, _) if name == "y"));
+    assert!(matches!(&call.args[1].expr, Expr { kind: ExprKind::Var { name }, .. } if name == "y"));
 }
 
 #[test]
@@ -751,7 +776,11 @@ fn parses_reference_argument_in_method_call() {
     let function = function_named(&program, "main");
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::MethodCall(call),
+            expr:
+                Expr {
+                    kind: ExprKind::MethodCall { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected method call expression, got {other:#?}"),
@@ -766,7 +795,11 @@ fn parses_reference_argument_in_static_call() {
     let function = first_function(&program);
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::StaticCall(call),
+            expr:
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected static call expression, got {other:#?}"),
@@ -781,7 +814,11 @@ fn parses_generic_static_call_type_arguments() {
     let function = first_function(&program);
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::StaticCall(call),
+            expr:
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected static call expression, got {other:#?}"),
@@ -817,7 +854,11 @@ fn parses_module_qualified_static_call() {
     let function = first_function(&program);
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::StaticCall(call),
+            expr:
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected static call expression, got {other:#?}"),
@@ -834,7 +875,11 @@ fn parses_upper_self_static_call() {
     let function = first_function(&program);
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::StaticCall(call),
+            expr:
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected static call expression, got {other:#?}"),
@@ -858,7 +903,11 @@ fn parses_lower_self_static_call() {
         .expect("expected class");
     let call = match &class.methods[0].body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::StaticCall(call),
+            expr:
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected static call expression, got {other:#?}"),
@@ -875,7 +924,11 @@ fn parses_module_qualified_no_arg_variant_value() {
     let function = first_function(&program);
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::StaticCall(call),
+            expr:
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected static call expression, got {other:#?}"),
@@ -892,13 +945,20 @@ fn parses_reference_argument_inside_nested_call() {
     let function = first_function(&program);
     let outer = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
-            expr: Expr::Call(call),
+            expr:
+                Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                },
             ..
         }) => call,
         other => panic!("expected outer call expression, got {other:#?}"),
     };
     let inner = match &outer.args[0].expr {
-        Expr::Call(call) => call,
+        Expr {
+            kind: ExprKind::Call { data: call },
+            ..
+        } => call,
         other => panic!("expected inner call expression, got {other:#?}"),
     };
 
@@ -1219,7 +1279,7 @@ fn ternary_q1_string_literal_branches() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Let(ref l) if matches!(l.init, Expr::Ternary(_))
+        Stmt::Let(ref l) if matches!(l.init, Expr { kind: ExprKind::Ternary { .. }, .. })
     ));
 }
 
@@ -1229,7 +1289,7 @@ fn ternary_q2_array_literal_branches() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Let(ref l) if matches!(l.init, Expr::Ternary(_))
+        Stmt::Let(ref l) if matches!(l.init, Expr { kind: ExprKind::Ternary { .. }, .. })
     ));
 }
 
@@ -1239,7 +1299,7 @@ fn ternary_q3_new_branches() {
     let f = function_named(&p, "f");
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Let(ref l) if matches!(l.init, Expr::Ternary(_))
+        Stmt::Let(ref l) if matches!(l.init, Expr { kind: ExprKind::Ternary { .. }, .. })
     ));
 }
 
@@ -1269,7 +1329,7 @@ fn ternary_q6_try_propagate_still_parses_before_semicolon() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Let(ref l) if matches!(l.init, Expr::TryPropagate(_, _, _))
+        Stmt::Let(ref l) if matches!(l.init, Expr { kind: ExprKind::TryPropagate { .. }, .. })
     ));
 }
 
@@ -1291,7 +1351,7 @@ fn ternary_q8_nested_ternary_with_strings() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Let(ref l) if matches!(l.init, Expr::Ternary(_))
+        Stmt::Let(ref l) if matches!(l.init, Expr { kind: ExprKind::Ternary { .. }, .. })
     ));
 }
 
@@ -1567,11 +1627,19 @@ fn ternary_q10_spawn_branches_parse_and_await_branches_migrate() {
     let Stmt::Let(binding) = &f.body.stmts[0] else {
         panic!("expected let")
     };
-    let Expr::Ternary(branches) = &binding.init else {
+    let Expr {
+        kind: ExprKind::Ternary { data: branches },
+        ..
+    } = &binding.init
+    else {
         panic!("expected ternary")
     };
-    assert!(matches!(&branches.then_expr, Expr::Call(call) if call.spawn.is_some()));
-    assert!(matches!(&branches.else_expr, Expr::Call(call) if call.spawn.is_some()));
+    assert!(
+        matches!(&branches.then_expr, Expr { kind: ExprKind::Call { data: call }, span: _call_span, id: _call_id, .. } if call.spawn.is_some())
+    );
+    assert!(
+        matches!(&branches.else_expr, Expr { kind: ExprKind::Call { data: call }, span: _call_span, id: _call_id, .. } if call.spawn.is_some())
+    );
     let source = "fn f(c: bool) -> i64 { return c ? await g() : await g(); }";
     let errors = parse_errors(source);
     assert_eq!(errors.len(), 2, "{errors:?}");
@@ -1589,7 +1657,7 @@ fn ternary_q11_lambda_branch_parses() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Let(ref l) if matches!(l.init, Expr::Ternary(_))
+        Stmt::Let(ref l) if matches!(l.init, Expr { kind: ExprKind::Ternary { .. }, .. })
     ));
 }
 
@@ -1612,7 +1680,7 @@ fn ternary_q13_try_minus_binary_no_parens() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Let(ref l) if matches!(l.init, Expr::Binary(_))
+        Stmt::Let(ref l) if matches!(l.init, Expr { kind: ExprKind::Binary { .. }, .. })
     ));
 }
 
@@ -1622,7 +1690,7 @@ fn ternary_q14_negative_then_branch_still_ternary() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Return(ref r) if matches!(r.value, Some(Expr::Ternary(_)))
+        Stmt::Return(ref r) if matches!(r.value, Some(Expr { kind: ExprKind::Ternary { .. }, .. }))
     ));
 }
 
@@ -1634,7 +1702,7 @@ fn ternary_q15_empty_param_lambda_branches_no_parens() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Let(ref l) if matches!(l.init, Expr::Ternary(_))
+        Stmt::Let(ref l) if matches!(l.init, Expr { kind: ExprKind::Ternary { .. }, .. })
     ));
 }
 
@@ -1656,7 +1724,7 @@ fn ternary_q17_nested_ternary_colon_not_confused_by_parens() {
     let f = first_function(&p);
     assert!(matches!(
         f.body.stmts[0],
-        Stmt::Return(ref r) if matches!(r.value, Some(Expr::Ternary(_)))
+        Stmt::Return(ref r) if matches!(r.value, Some(Expr { kind: ExprKind::Ternary { .. }, .. }))
     ));
 }
 
@@ -1909,7 +1977,11 @@ fn select_binding_spans_scale_with_case_count() {
         let Stmt::Expr(stmt) = &first_function(&program).body.stmts[0] else {
             panic!("expected select statement");
         };
-        let Expr::Select(select) = &stmt.expr else {
+        let Expr {
+            kind: ExprKind::Select { data: select },
+            ..
+        } = &stmt.expr
+        else {
             panic!("expected select");
         };
         assert_eq!(select.cases.len(), count);
@@ -1934,7 +2006,11 @@ fn select_ref_03_value_arguments_still_parse() {
     let Stmt::Expr(stmt) = &f.body.stmts[3] else {
         panic!("expected an expression statement");
     };
-    let Expr::Select(select) = &stmt.expr else {
+    let Expr {
+        kind: ExprKind::Select { data: select },
+        ..
+    } = &stmt.expr
+    else {
         panic!("expected a select expression");
     };
     assert!(matches!(select.cases[0].kind, SelectCaseKind::Send { .. }));
@@ -1973,21 +2049,42 @@ fn select_ref_04_reference_argument_error_points_at_the_ampersand() {
 /// is a bug in the test, not in the parser, so it panics loudly.
 fn shape(e: &Expr) -> String {
     match e {
-        Expr::Integer(v, _, _) => v.to_string(),
-        Expr::Float(v, _, _) => format!("{v}"),
-        Expr::Bool(v, _, _) => v.to_string(),
-        Expr::Var(name, _, _) => name.clone(),
-        Expr::Binary(b) => {
+        Expr {
+            kind: ExprKind::Integer { value: v },
+            ..
+        } => v.to_string(),
+        Expr {
+            kind: ExprKind::Float { value: v },
+            ..
+        } => format!("{v}"),
+        Expr {
+            kind: ExprKind::Bool { value: v },
+            ..
+        } => v.to_string(),
+        Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } => name.clone(),
+        Expr {
+            kind: ExprKind::Binary { data: b },
+            ..
+        } => {
             format!("({} {} {})", shape(&b.lhs), b.op.symbol(), shape(&b.rhs))
         }
-        Expr::Unary(u) => {
+        Expr {
+            kind: ExprKind::Unary { data: u },
+            ..
+        } => {
             let op = match u.op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "!",
             };
             format!("({op}{})", shape(&u.expr))
         }
-        Expr::Call(c) => {
+        Expr {
+            kind: ExprKind::Call { data: c },
+            ..
+        } => {
             let args: Vec<String> = c.args.iter().map(|a| shape(&a.expr)).collect();
             let call = format!("{}({})", c.callee, args.join(", "));
             if c.spawn.is_some() {
@@ -1996,12 +2093,25 @@ fn shape(e: &Expr) -> String {
                 call
             }
         }
-        Expr::MethodCall(m) => {
+        Expr {
+            kind: ExprKind::MethodCall { data: m },
+            ..
+        } => {
             let args: Vec<String> = m.args.iter().map(|a| shape(&a.expr)).collect();
             format!("{}.{}({})", shape(&m.object), m.method, args.join(", "))
         }
-        Expr::FieldAccess(object, name, _, _) => format!("{}.{name}", shape(object)),
-        Expr::Index(array, index, _, _) => format!("{}[{}]", shape(array), shape(index)),
+        Expr {
+            kind:
+                ExprKind::FieldAccess {
+                    object,
+                    field: name,
+                },
+            ..
+        } => format!("{}.{name}", shape(object)),
+        Expr {
+            kind: ExprKind::Index { array, index },
+            ..
+        } => format!("{}[{}]", shape(array), shape(index)),
         other => panic!("shape() does not render {other:?}"),
     }
 }
@@ -2075,11 +2185,16 @@ fn shift_needs_touching_angle_brackets() {
     let Stmt::Let(let_stmt) = &first_function(&program).body.stmts[0] else {
         panic!("expected a let statement");
     };
-    let Expr::Binary(b) = &let_stmt.init else {
+    let Expr {
+        kind: ExprKind::Binary { data: _b },
+        span: _b_span,
+        ..
+    } = &let_stmt.init
+    else {
         panic!("expected a binary expression");
     };
     // The operator span covers both characters.
-    assert_eq!(b.span.end - b.span.start, 2);
+    assert_eq!(_b_span.to_owned().end - _b_span.to_owned().start, 2);
     assert!(!parse_errors("fn main() { let x = 1 < < 2; }").is_empty());
     assert!(!parse_errors("fn main() { let mut x = 1; x < <= 2; }").is_empty());
 }
@@ -2146,7 +2261,11 @@ fn long_try_or_chain_parses_as_bitwise_or() {
         "fn f(o0: Option<i64>) -> Option<i64> {{ return Some({chain}); }}"
     ));
     let Stmt::Return(ReturnStmt {
-        value: Some(Expr::Call(call)),
+        value:
+            Some(Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            }),
         ..
     }) = &first_function(&program).body.stmts[0]
     else {
@@ -2154,7 +2273,11 @@ fn long_try_or_chain_parses_as_bitwise_or() {
     };
     let mut ors = 0;
     let mut expr = &call.args[0].expr;
-    while let Expr::Binary(b) = expr {
+    while let Expr {
+        kind: ExprKind::Binary { data: b },
+        ..
+    } = expr
+    {
         assert_eq!(b.op, BinOp::BitOr);
         ors += 1;
         expr = &b.lhs;
@@ -2175,7 +2298,11 @@ fn compound_bitwise_assignments_desugar_to_binary_ops() {
         let Stmt::Assign(assign) = &first_function(&program).body.stmts[1] else {
             panic!("{op}: expected an assignment");
         };
-        let Expr::Binary(b) = &assign.value else {
+        let Expr {
+            kind: ExprKind::Binary { data: b },
+            ..
+        } = &assign.value
+        else {
             panic!("{op}: expected a binary value");
         };
         assert_eq!(b.op, expected, "{op}");
@@ -2190,12 +2317,28 @@ fn pow_01_parses_as_a_binary_pow_node() {
     let Stmt::Let(let_stmt) = &function.body.stmts[0] else {
         panic!("expected a let statement");
     };
-    let Expr::Binary(b) = &let_stmt.init else {
+    let Expr {
+        kind: ExprKind::Binary { data: b },
+        ..
+    } = &let_stmt.init
+    else {
         panic!("expected a binary expression");
     };
     assert_eq!(b.op, BinOp::Pow);
-    assert!(matches!(b.lhs, Expr::Integer(2, _, _)));
-    assert!(matches!(b.rhs, Expr::Integer(3, _, _)));
+    assert!(matches!(
+        b.lhs,
+        Expr {
+            kind: ExprKind::Integer { value: 2 },
+            ..
+        }
+    ));
+    assert!(matches!(
+        b.rhs,
+        Expr {
+            kind: ExprKind::Integer { value: 3 },
+            ..
+        }
+    ));
 }
 
 // Perspective 2: `**` is right associative, unlike every other binary
@@ -2364,7 +2507,11 @@ fn pow_25_inside_a_ternary_branch() {
     let Stmt::Let(let_stmt) = &function.body.stmts[0] else {
         panic!("expected a let statement");
     };
-    let Expr::Ternary(t) = &let_stmt.init else {
+    let Expr {
+        kind: ExprKind::Ternary { data: t },
+        ..
+    } = &let_stmt.init
+    else {
         panic!("expected a ternary expression");
     };
     assert_eq!(shape(&t.then_expr), "(2 ** 3)");
@@ -2405,7 +2552,7 @@ fn first_stmt_lock(source: &str) -> LockStmt {
 fn lock_parse_01_mutex_form() {
     let lock = first_stmt_lock("fn main() { lock m as value { println(value); } }");
     assert_eq!(lock.mode, LockMode::Mutex);
-    assert!(matches!(&lock.target, Expr::Var(name, _, _) if name == "m"));
+    assert!(matches!(&lock.target, Expr { kind: ExprKind::Var { name }, .. } if name == "m"));
     assert_eq!(lock.binding, "value");
     assert!(!lock.mutable);
     assert_eq!(lock.body.stmts.len(), 1);
@@ -2424,7 +2571,7 @@ fn lock_parse_02_mutex_mut_binding() {
 fn lock_parse_03_read_form() {
     let lock = first_stmt_lock("fn main() { lock read r as value { println(value); } }");
     assert_eq!(lock.mode, LockMode::Read);
-    assert!(matches!(&lock.target, Expr::Var(name, _, _) if name == "r"));
+    assert!(matches!(&lock.target, Expr { kind: ExprKind::Var { name }, .. } if name == "r"));
     assert!(!lock.mutable);
 }
 
@@ -2499,7 +2646,9 @@ fn lock_parse_11_method_named_lock() {
     let Stmt::Let(let_stmt) = &function.body.stmts[0] else {
         panic!("expected a let statement");
     };
-    assert!(matches!(&let_stmt.init, Expr::MethodCall(m) if m.method.as_str() == "lock"));
+    assert!(
+        matches!(&let_stmt.init, Expr { kind: ExprKind::MethodCall { data: m },   .. } if m.method.as_str() == "lock")
+    );
 }
 
 // Perspective 12: `read` and `write` remain ordinary identifiers.
@@ -2517,7 +2666,7 @@ fn lock_parse_12_read_and_write_are_identifiers() {
 fn lock_parse_13_target_named_read() {
     let lock = first_stmt_lock("fn main() { lock read as value { println(value); } }");
     assert_eq!(lock.mode, LockMode::Mutex);
-    assert!(matches!(&lock.target, Expr::Var(name, _, _) if name == "read"));
+    assert!(matches!(&lock.target, Expr { kind: ExprKind::Var { name }, .. } if name == "read"));
 }
 
 // Perspective 14: same for a target named `write`, with a `mut` binding
@@ -2527,7 +2676,7 @@ fn lock_parse_13_target_named_read() {
 fn lock_parse_14_target_named_write() {
     let lock = first_stmt_lock("fn main() { lock write as mut value { value = 1; } }");
     assert_eq!(lock.mode, LockMode::Mutex);
-    assert!(matches!(&lock.target, Expr::Var(name, _, _) if name == "write"));
+    assert!(matches!(&lock.target, Expr { kind: ExprKind::Var { name }, .. } if name == "write"));
     assert!(lock.mutable);
 }
 
@@ -2536,13 +2685,27 @@ fn lock_parse_14_target_named_write() {
 #[test]
 fn lock_parse_15_complex_targets() {
     let field = first_stmt_lock("fn main() { lock registry.mutex as value { } }");
-    assert!(matches!(&field.target, Expr::FieldAccess(_, name, _, _) if name == "mutex"));
+    assert!(
+        matches!(&field.target, Expr { kind: ExprKind::FieldAccess { field: name, .. }, .. } if name == "mutex")
+    );
 
     let indexed = first_stmt_lock("fn main() { lock registry.locks[0] as value { } }");
-    assert!(matches!(&indexed.target, Expr::Index(..)));
+    assert!(matches!(
+        &indexed.target,
+        Expr {
+            kind: ExprKind::Index { .. },
+            ..
+        }
+    ));
 
     let call = first_stmt_lock("fn main() { lock mutex_for(1) as value { } }");
-    assert!(matches!(&call.target, Expr::Call(_)));
+    assert!(matches!(
+        &call.target,
+        Expr {
+            kind: ExprKind::Call { .. },
+            ..
+        }
+    ));
 }
 
 // Perspective 16: `lock self.field as value` — `self` is a keyword token,
@@ -2623,11 +2786,15 @@ fn lock_parse_23_read_and_write_as_method_names() {
     let Stmt::Let(let_stmt) = &function.body.stmts[0] else {
         panic!("expected a let statement");
     };
-    assert!(matches!(&let_stmt.init, Expr::MethodCall(m) if m.method.as_str() == "read"));
+    assert!(
+        matches!(&let_stmt.init, Expr { kind: ExprKind::MethodCall { data: m }, span: _m_span, id: _m_id, .. } if m.method.as_str() == "read")
+    );
     let Stmt::Expr(expr_stmt) = &function.body.stmts[1] else {
         panic!("expected an expression statement");
     };
-    assert!(matches!(&expr_stmt.expr, Expr::MethodCall(m) if m.method.as_str() == "write"));
+    assert!(
+        matches!(&expr_stmt.expr, Expr { kind: ExprKind::MethodCall { data: m }, span: _m_span, id: _m_id, .. } if m.method.as_str() == "write")
+    );
 }
 
 // Perspective 24: `read` and `write` still work as FIELD names, including
@@ -2639,7 +2806,9 @@ fn lock_parse_24_read_and_write_as_field_names() {
     assert!(matches!(&function.body.stmts[0], Stmt::FieldAssign(f) if f.field == "write"));
 
     let lock = first_stmt_lock("fn main() { lock config.read as value { } }");
-    assert!(matches!(&lock.target, Expr::FieldAccess(_, name, _, _) if name == "read"));
+    assert!(
+        matches!(&lock.target, Expr { kind: ExprKind::FieldAccess { field: name, .. }, .. } if name == "read")
+    );
 }
 
 // Perspective 25: the target expression is stored ONCE in the AST, so no
@@ -2647,7 +2816,11 @@ fn lock_parse_24_read_and_write_as_field_names() {
 #[test]
 fn lock_parse_25_target_is_stored_once() {
     let lock = first_stmt_lock("fn main() { lock next_mutex() as value { } }");
-    let Expr::Call(call) = &lock.target else {
+    let Expr {
+        kind: ExprKind::Call { data: call },
+        ..
+    } = &lock.target
+    else {
         panic!("expected a call target");
     };
     assert_eq!(call.args.len(), 0);
@@ -2785,7 +2958,11 @@ fn node_id_05_cloning_a_pattern_preserves_its_id() {
     let Stmt::Let(let_stmt) = &f.body.stmts[0] else {
         panic!("expected a let statement");
     };
-    let Expr::Match(match_expr) = &let_stmt.init else {
+    let Expr {
+        kind: ExprKind::Match { data: match_expr },
+        ..
+    } = &let_stmt.init
+    else {
         panic!("expected a match expression");
     };
     let pattern = &match_expr.arms[0].pattern;
@@ -2799,13 +2976,19 @@ fn node_id_06_a_parent_and_its_operands_have_distinct_ids() {
     let Stmt::Let(let_stmt) = &f.body.stmts[0] else {
         panic!("expected a let statement");
     };
-    let Expr::Binary(binary) = &let_stmt.init else {
+    let Expr {
+        kind: ExprKind::Binary { data: binary },
+
+        id: _binary_id,
+        ..
+    } = &let_stmt.init
+    else {
         panic!("expected a binary expression");
     };
-    assert_ne!(binary.id, binary.lhs.id());
-    assert_ne!(binary.id, binary.rhs.id());
+    assert_ne!(_binary_id.to_owned(), binary.lhs.id());
+    assert_ne!(_binary_id.to_owned(), binary.rhs.id());
     assert_ne!(binary.lhs.id(), binary.rhs.id());
-    assert_eq!(let_stmt.init.id(), binary.id);
+    assert_eq!(let_stmt.init.id(), _binary_id.to_owned());
 }
 
 #[test]
@@ -2843,8 +3026,14 @@ fn if_shape(stmt: &Stmt) -> String {
         return "stmt".to_string();
     };
     let cond = match &if_stmt.cond {
-        Expr::Var(name, _, _) => name.clone(),
-        Expr::Bool(value, _, _) => value.to_string(),
+        Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } => name.clone(),
+        Expr {
+            kind: ExprKind::Bool { value },
+            ..
+        } => value.to_string(),
         _ => "expr".to_string(),
     };
     let mut out = format!("if({cond}){{{}}}", if_stmt.then_block.stmts.len());
@@ -2874,7 +3063,7 @@ fn else_if_01_desugars_to_single_statement_else_block() {
     let else_block = outer.else_block.as_ref().expect("else block");
     assert_eq!(else_block.stmts.len(), 1);
     let inner = if_parts(&else_block.stmts[0]);
-    assert!(matches!(&inner.cond, Expr::Var(name, _, _) if name == "b"));
+    assert!(matches!(&inner.cond, Expr { kind: ExprKind::Var { name }, .. } if name == "b"));
     assert!(inner.else_block.is_none());
 }
 

@@ -36,6 +36,7 @@
 
 use super::TypeChecker;
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 
 /// What a body belongs to, for the diagnostic's wording.
@@ -168,7 +169,13 @@ impl TypeChecker {
             // `while true` with no way out is the idiomatic never-returning
             // loop. Any other condition may be false on the first test.
             Stmt::While(s) => {
-                matches!(s.cond, Expr::Bool(true, _, _)) && !block_breaks_enclosing_loop(&s.body)
+                matches!(
+                    s.cond,
+                    Expr {
+                        kind: ExprKind::Bool { value: true },
+                        ..
+                    }
+                ) && !block_breaks_enclosing_loop(&s.body)
             }
             Stmt::Let(s) => self.expr_diverges(&s.init),
             Stmt::Assign(s) => self.expr_diverges(&s.value),
@@ -197,13 +204,19 @@ impl TypeChecker {
             // can hold it, and a diverging method cannot exist to be missed.
             // Whatever makes `Never` reachable elsewhere must add the arm with
             // it; see this module's rule list.
-            Expr::Call(call) => self
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => self
                 .symbols
                 .lookup_func(&call.callee)
                 .is_some_and(|info| info.return_type == Type::Never),
             // A non-exhaustive `match` is E1206, so the arms listed here are
             // the only ways through it.
-            Expr::Match(m) => {
+            Expr {
+                kind: ExprKind::Match { data: m },
+                ..
+            } => {
                 if m.arms.is_empty() {
                     return false;
                 }
@@ -221,7 +234,10 @@ impl TypeChecker {
                 }
                 true
             }
-            Expr::Select(sel) => {
+            Expr {
+                kind: ExprKind::Select { data: sel },
+                ..
+            } => {
                 if sel.cases.is_empty() {
                     return false;
                 }
@@ -283,7 +299,10 @@ fn block_breaks_enclosing_loop(block: &Block) -> bool {
                 | Stmt::IndexAssign(_) => {}
             },
             Node::Expr(expr) => match expr {
-                Expr::Match(expr) => {
+                Expr {
+                    kind: ExprKind::Match { data: expr },
+                    ..
+                } => {
                     for arm in &expr.arms {
                         match &arm.body {
                             MatchBody::Block(block) => {
@@ -293,7 +312,10 @@ fn block_breaks_enclosing_loop(block: &Block) -> bool {
                         }
                     }
                 }
-                Expr::Select(expr) => {
+                Expr {
+                    kind: ExprKind::Select { data: expr },
+                    ..
+                } => {
                     for case in &expr.cases {
                         work.extend(case.body.stmts.iter().map(Node::Stmt));
                     }

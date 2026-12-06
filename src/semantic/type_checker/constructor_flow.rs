@@ -36,6 +36,7 @@
 //! Every node is visited once, so a body's uses cost O(log F) each.
 
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -185,10 +186,18 @@ pub(super) fn uninitialized_fields<'a>(
 ) -> Vec<bool> {
     let mut builtins = crate::semantic::intrinsics::BuiltinCalls::default();
     for event in crate::parser::iter::AstWalk::new(crate::parser::iter::AstEvent::Block(body)) {
-        if let crate::parser::iter::AstEvent::Expr(Expr::Call(call)) = event
+        if let crate::parser::iter::AstEvent::Expr(Expr {
+            kind: ExprKind::Call { data: call },
+
+            id: _call_id,
+            ..
+        }) = event
             && call.callee == "recover"
         {
-            builtins.record_free(call.id, crate::semantic::intrinsics::FreeBuiltin::Recover);
+            builtins.record_free(
+                _call_id.to_owned(),
+                crate::semantic::intrinsics::FreeBuiltin::Recover,
+            );
         }
     }
     analyze(body, fields, types, call_may_panic, &builtins).missing
@@ -227,11 +236,11 @@ struct Solution<'a> {
 }
 
 fn is_self(expr: &Expr) -> bool {
-    matches!(expr, Expr::Var(name, ..) if name == "self")
+    matches!(expr, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
 }
 
 fn is_self_or_super(expr: &Expr) -> bool {
-    matches!(expr, Expr::Var(name, ..) if name == "self" || name == "super")
+    matches!(expr, Expr { kind: ExprKind::Var { name }, .. } if name == "self" || name == "super")
 }
 
 #[derive(Clone, Copy)]
@@ -301,7 +310,15 @@ impl<'a, 'f> Graph<'a, 'f> {
                     walk.skip_children();
                     walk.push(AstEvent::Expr(&assign.value));
                 }
-                AstEvent::Expr(Expr::FieldAccess(object, name, span, _)) if is_self(object) => {
+                AstEvent::Expr(Expr {
+                    kind:
+                        ExprKind::FieldAccess {
+                            object,
+                            field: name,
+                        },
+                    span,
+                    ..
+                }) if is_self(object) => {
                     walk.skip_children();
                     next = self.event(Event::Read(name, *span), next);
                 }
@@ -353,8 +370,14 @@ impl<'a, 'f> Graph<'a, 'f> {
 
     fn condition(&mut self, cond: &'a Expr, yes: usize, no: usize, flow: Flow) -> usize {
         let target = match cond {
-            Expr::Bool(true, ..) => yes,
-            Expr::Bool(false, ..) => no,
+            Expr {
+                kind: ExprKind::Bool { value: true },
+                ..
+            } => yes,
+            Expr {
+                kind: ExprKind::Bool { value: false },
+                ..
+            } => no,
             _ => self.fork(vec![yes, no]),
         };
         self.expr(cond, target, flow)
@@ -522,13 +545,25 @@ impl<'a, 'f> Graph<'a, 'f> {
                         // Deferred matches/blocks and the call itself run later;
                         // their uses of `self` are checked at registration.
                         match &s.body {
-                            DeferBody::Expr(Expr::Call(c)) => self.args(&c.args, next, flow),
-                            DeferBody::Expr(Expr::StaticCall(c)) => self.args(&c.args, next, flow),
-                            DeferBody::Expr(Expr::MethodCall(c)) => {
+                            DeferBody::Expr(Expr {
+                                kind: ExprKind::Call { data: c },
+                                ..
+                            }) => self.args(&c.args, next, flow),
+                            DeferBody::Expr(Expr {
+                                kind: ExprKind::StaticCall { data: c },
+                                ..
+                            }) => self.args(&c.args, next, flow),
+                            DeferBody::Expr(Expr {
+                                kind: ExprKind::MethodCall { data: c },
+                                ..
+                            }) => {
                                 let args = self.args(&c.args, next, flow);
                                 self.expr(&c.object, args, flow)
                             }
-                            DeferBody::Expr(Expr::Print(e, ..)) => self.expr(e, next, flow),
+                            DeferBody::Expr(Expr {
+                                kind: ExprKind::Print { expr: e, .. },
+                                ..
+                            }) => self.expr(e, next, flow),
                             DeferBody::Expr(expr) => self.later_uses(AstEvent::Expr(expr), next),
                             DeferBody::Block(block) => {
                                 self.later_uses(AstEvent::Block(block), next)
@@ -547,27 +582,72 @@ impl<'a, 'f> Graph<'a, 'f> {
                         next
                     };
                     match expr {
-                        Expr::FieldAccess(object, name, span, _) if is_self(object) => {
-                            self.event(Event::Read(name, *span), next)
-                        }
+                        Expr {
+                            kind:
+                                ExprKind::FieldAccess {
+                                    object,
+                                    field: name,
+                                },
+                            span,
+                            ..
+                        } if is_self(object) => self.event(Event::Read(name, *span), next),
                         _ if is_self_or_super(expr) => self.event(Event::Escape(expr.span()), next),
                         // A lambda's body runs later; it is checked here.
-                        Expr::Lambda(_) => self.later_uses(AstEvent::Expr(expr), next),
-                        Expr::Integer(..)
-                        | Expr::Char(..)
-                        | Expr::Float(..)
-                        | Expr::Bool(..)
-                        | Expr::String(..)
-                        | Expr::Var(..)
-                        | Expr::StaticField(_) => next,
-                        Expr::Call(c) => self.args(&c.args, next, flow),
-                        Expr::StaticCall(c) => self.args(&c.args, next, flow),
-                        Expr::New(c) => self.args(&c.args, next, flow),
-                        Expr::MethodCall(c) => {
+                        Expr {
+                            kind: ExprKind::Lambda { .. },
+                            ..
+                        } => self.later_uses(AstEvent::Expr(expr), next),
+                        Expr {
+                            kind: ExprKind::Integer { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Char { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Float { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Bool { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::String { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Var { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::StaticField { .. },
+                            ..
+                        } => next,
+                        Expr {
+                            kind: ExprKind::Call { data: c },
+                            ..
+                        } => self.args(&c.args, next, flow),
+                        Expr {
+                            kind: ExprKind::StaticCall { data: c },
+                            ..
+                        } => self.args(&c.args, next, flow),
+                        Expr {
+                            kind: ExprKind::New { data: c },
+                            ..
+                        } => self.args(&c.args, next, flow),
+                        Expr {
+                            kind: ExprKind::MethodCall { data: c },
+                            ..
+                        } => {
                             let args = self.args(&c.args, next, flow);
                             self.expr(&c.object, args, flow)
                         }
-                        Expr::Binary(b) if matches!(b.op, BinOp::And | BinOp::Or) => {
+                        Expr {
+                            kind: ExprKind::Binary { data: b },
+                            ..
+                        } if matches!(b.op, BinOp::And | BinOp::Or) => {
                             let rhs = self.expr(&b.rhs, next, flow);
                             let (yes, no) = if b.op == BinOp::And {
                                 (rhs, next)
@@ -576,45 +656,78 @@ impl<'a, 'f> Graph<'a, 'f> {
                             };
                             self.condition(&b.lhs, yes, no, flow)
                         }
-                        Expr::Binary(b) => {
+                        Expr {
+                            kind: ExprKind::Binary { data: b },
+                            ..
+                        } => {
                             let rhs = self.expr(&b.rhs, next, flow);
                             self.expr(&b.lhs, rhs, flow)
                         }
-                        Expr::Unary(u) => self.expr(&u.expr, next, flow),
-                        Expr::FieldAccess(e, ..)
-                        | Expr::Print(e, ..)
-                        | Expr::TryPropagate(e, ..) => self.expr(e, next, flow),
+                        Expr {
+                            kind: ExprKind::Unary { data: u },
+                            ..
+                        } => self.expr(&u.expr, next, flow),
+                        Expr {
+                            kind: ExprKind::FieldAccess { object: e, .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Print { expr: e, .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::TryPropagate { expr: e },
+                            ..
+                        } => self.expr(e, next, flow),
                         // Constructors return void, so ? is already rejected by
                         // E1807. Retain its success path for useful E0842s;
                         // a failed propagation never constructs an object.
-                        Expr::Ternary(t) => {
+                        Expr {
+                            kind: ExprKind::Ternary { data: t },
+                            ..
+                        } => {
                             let yes = self.expr(&t.then_expr, next, flow);
                             let no = self.expr(&t.else_expr, next, flow);
                             self.condition(&t.condition, yes, no, flow)
                         }
-                        Expr::Range(r) => {
+                        Expr {
+                            kind: ExprKind::Range { data: r },
+                            ..
+                        } => {
                             let end = self.expr(&r.end, next, flow);
                             self.expr(&r.start, end, flow)
                         }
-                        Expr::Index(a, i, ..) => {
+                        Expr {
+                            kind: ExprKind::Index { array: a, index: i },
+                            ..
+                        } => {
                             let index = self.expr(i, next, flow);
                             self.expr(a, index, flow)
                         }
-                        Expr::ArrayLiteral(items, ..) => {
+                        Expr {
+                            kind: ExprKind::ArrayLiteral { elements: items },
+                            ..
+                        } => {
                             let mut target = next;
                             for item in items.iter().rev() {
                                 target = self.expr(item, target, flow);
                             }
                             target
                         }
-                        Expr::ObjectLiteral(o) => {
+                        Expr {
+                            kind: ExprKind::ObjectLiteral { data: o },
+                            ..
+                        } => {
                             let mut target = next;
                             for field in o.fields.iter().rev() {
                                 target = self.expr(&field.value, target, flow);
                             }
                             target
                         }
-                        Expr::Match(m) => {
+                        Expr {
+                            kind: ExprKind::Match { data: m },
+                            ..
+                        } => {
                             let mut arms = Vec::with_capacity(m.arms.len());
                             for arm in &m.arms {
                                 let body = match &arm.body {
@@ -635,7 +748,10 @@ impl<'a, 'f> Graph<'a, 'f> {
                         }
                         // Constructor waiting and select arms participate in the same
                         // initialization flow as ordinary calls and branches.
-                        Expr::Select(s) => {
+                        Expr {
+                            kind: ExprKind::Select { data: s },
+                            ..
+                        } => {
                             let mut arms = Vec::with_capacity(s.cases.len());
                             for case in &s.cases {
                                 arms.push(self.block(&case.body, next, flow));
@@ -803,12 +919,28 @@ impl Graph<'_, '_> {
     /// recovery edges.
     fn may_panic(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_) | Expr::New(_) => {
-                (self.call_may_panic)(expr)
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
             }
+            | Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::New { .. },
+                ..
+            } => (self.call_may_panic)(expr),
             // Scalar display uses the runtime print rows directly; only
             // object/interface display can run user `to_string` code.
-            Expr::Print(value, ..) => !matches!(
+            Expr {
+                kind: ExprKind::Print { expr: value, .. },
+                ..
+            } => !matches!(
                 self.types.get(&value.id()),
                 Some(
                     Type::I8
@@ -825,13 +957,34 @@ impl Graph<'_, '_> {
                         | Type::String
                 )
             ),
-            Expr::Index(..)
-            | Expr::Binary(_)
-            | Expr::Unary(_)
-            | Expr::FieldAccess(..)
-            | Expr::ArrayLiteral(..)
-            | Expr::ObjectLiteral(_)
-            | Expr::Select(_) => true,
+            Expr {
+                kind: ExprKind::Index { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Binary { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Unary { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::FieldAccess { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::ArrayLiteral { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::ObjectLiteral { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Select { .. },
+                ..
+            } => true,
             _ => false,
         }
     }
@@ -855,13 +1008,19 @@ impl Graph<'_, '_> {
                     cleanup.may_panic |= match stmt {
                         Stmt::IndexAssign(_) | Stmt::Lock(_) | Stmt::SuperInit(_) => true,
                         Stmt::FieldAssign(s) => {
-                            !matches!(&s.object, Expr::Var(name, ..) if name == "self")
+                            !matches!(&s.object, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
                         }
                         _ => false,
                     };
                 }
                 AstEvent::Expr(expr) => {
-                    if matches!(expr, Expr::Lambda(_)) {
+                    if matches!(
+                        expr,
+                        Expr {
+                            kind: ExprKind::Lambda { .. },
+                            ..
+                        }
+                    ) {
                         walk.skip_children();
                         continue;
                     }

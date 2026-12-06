@@ -1,4 +1,5 @@
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
 
@@ -226,7 +227,7 @@ impl TypeChecker {
         &mut self,
         obj_ty: &Type,
         elem: &Type,
-        m: &MethodCallExpr,
+        m: Expr<&MethodCallExpr>,
         spelling: &str,
         lookup: MethodLookup<String>,
     ) -> Type {
@@ -400,7 +401,12 @@ impl TypeChecker {
         sig.return_type(|_| None)
     }
 
-    fn record_array_method_owner(&mut self, call: &MethodCallExpr, spelling: &str, owner: &str) {
+    fn record_array_method_owner(
+        &mut self,
+        call: Expr<&MethodCallExpr>,
+        spelling: &str,
+        owner: &str,
+    ) {
         let owner = TypeId::from_source_name(owner);
         self.builtin_calls
             .record_array_storage(call.id, spelling, call.args.len(), false);
@@ -415,7 +421,8 @@ impl TypeChecker {
     pub(super) fn check_frozen_array_method_call(
         &mut self,
         elem_ty: &Type,
-        m: &MethodCallExpr,
+        _m_span: crate::diagnostics::Span,
+        _m: &MethodCallExpr,
         spelling: &str,
         lookup: MethodLookup<String>,
     ) -> Type {
@@ -430,7 +437,10 @@ impl TypeChecker {
                         ErrorCode::E0201,
                         format!("`FrozenArray` is immutable; `{}` is not allowed", spelling),
                     )
-                    .with_label(Label::primary(m.span, "frozen arrays cannot be mutated"))
+                    .with_label(Label::primary(
+                        _m_span.to_owned(),
+                        "frozen arrays cannot be mutated",
+                    ))
                     .with_help(
                         "freeze a copy of a mutable `Array<T>`; read it with `[i]` / `.len()`",
                     ),
@@ -448,7 +458,7 @@ impl TypeChecker {
                         ),
                     )
                     .with_missing_method(spelling)
-                    .with_label(Label::primary(m.span, "unknown method"))
+                    .with_label(Label::primary(_m_span.to_owned(), "unknown method"))
                     .with_help("`FrozenArray` supports `.len()` and indexing `fa[i]`"),
                 );
                 Type::Void
@@ -462,7 +472,7 @@ impl TypeChecker {
         &mut self,
         obj_ty: &Type,
         payloads: (&Type, &Type),
-        m: &MethodCallExpr,
+        m: Expr<&MethodCallExpr>,
         spelling: &str,
         lookup: MethodLookup<String>,
     ) -> Type {
@@ -476,7 +486,10 @@ impl TypeChecker {
             && matches!(val_ty, Type::Void)
             && intrinsic == Some(Intrinsic::MapInsert)
             && m.args.len() == 2
-            && let Expr::Var(name, _, _) = &m.object
+            && let Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } = &m.object
             && let Some(declaration) = self.symbols.lookup_var(name).map(|v| v.declaration_span)
             && self.local.inferred_maps.contains_key(&declaration)
         {
@@ -657,7 +670,7 @@ impl TypeChecker {
     pub(super) fn check_frozen_map_method_call(
         &mut self,
         payloads: (&Type, &Type),
-        m: &MethodCallExpr,
+        m: Expr<&MethodCallExpr>,
         spelling: &str,
         lookup: MethodLookup<String>,
     ) -> Type {

@@ -1,6 +1,7 @@
 //! Owned frames reuse checked transfer contracts. Object identities are lexical
 //! allocation/parameter identities, never ownership graph alias components.
 use super::*;
+use crate::parser::ast::ExprKind;
 
 pub(super) struct HeapObject {
     pub display_name: String,
@@ -82,6 +83,8 @@ impl Encoder<'_> {
 
     pub(super) fn record_new(
         &mut self,
+        _c_span: crate::diagnostics::Span,
+        _c_id: crate::parser::ast::ExprId,
         c: &NewExpr,
         state: &State,
         gate: &Value,
@@ -127,7 +130,10 @@ impl Encoder<'_> {
         if !self.heap_mode {
             return Ok(false);
         }
-        if let Expr::Var(name, ..) = &s.init
+        if let Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } = &s.init
             && let Some(root) = state.refs.get(name).cloned()
         {
             if !self.jumps.is_empty() {
@@ -142,11 +148,10 @@ impl Encoder<'_> {
             return Ok(true);
         }
         let lock = match &s.init {
-            Expr::StaticCall(c)
-                if matches!(c.class.as_str(), "Mutex" | "RwLock") && c.method == "new" =>
-            {
-                Some(c)
-            }
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } if matches!(c.class.as_str(), "Mutex" | "RwLock") && c.method == "new" => Some(c),
             _ => None,
         };
         if let Some(c) = lock {
@@ -193,13 +198,24 @@ impl Encoder<'_> {
                 .insert(format!("local {} {}", c.class, s.name));
             return Ok(true);
         }
-        if let Expr::New(c) = &s.init
+        if let Expr {
+            kind: ExprKind::New { data: c },
+            span: _c_span,
+            id: _c_id,
+            ..
+        } = &s.init
             && self
                 .data
                 .mutable_records
                 .contains(&Type::Named(c.class_name.clone()))
         {
-            let value = self.record_new(c, state, &state.alive.clone())?;
+            let value = self.record_new(
+                _c_span.to_owned(),
+                _c_id.to_owned(),
+                c,
+                state,
+                &state.alive.clone(),
+            )?;
             let root = format!("$allocation_{}", s.init.id());
             state.env.insert(root.clone(), value);
             state.refs.insert(s.name.clone(), root.clone());
@@ -223,7 +239,11 @@ impl Encoder<'_> {
         s: &FieldAssignStmt,
         state: &mut State,
     ) -> VerificationResult<()> {
-        let Expr::Var(name, ..) = &s.object else {
+        let Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } = &s.object
+        else {
             return Err(Unsupported.error("field write requires a known owned frame root"));
         };
         let root = state
@@ -283,7 +303,10 @@ impl Encoder<'_> {
         // mutable captures and relations between independently released locks.
         for clause in clauses {
             for event in AstWalk::new(AstEvent::Expr(clause)) {
-                if let AstEvent::Expr(Expr::Var(name, ..)) = event
+                if let AstEvent::Expr(Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                }) = event
                     && name != binding
                 {
                     return Err(Unsupported
@@ -367,7 +390,10 @@ impl Encoder<'_> {
         for clause in &s.invariants {
             let names: BTreeSet<_> = AstWalk::new(AstEvent::Expr(clause))
                 .filter_map(|e| match e {
-                    AstEvent::Expr(Expr::Var(n, ..)) => Some(n.as_str()),
+                    AstEvent::Expr(Expr {
+                        kind: ExprKind::Var { name: n },
+                        ..
+                    }) => Some(n.as_str()),
                     _ => None,
                 })
                 .collect();
@@ -390,7 +416,11 @@ impl Encoder<'_> {
         let mut saved = Vec::new();
         let incoming = state.alive.clone();
         for ((target, binding, mode, span), clauses) in targets.into_iter().zip(assigned) {
-            let Expr::Var(name, ..) = target else {
+            let Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } = target
+            else {
                 return Err(Unsupported.error("lock target requires a fresh local handle"));
             };
             let root =

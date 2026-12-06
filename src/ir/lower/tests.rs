@@ -1,6 +1,7 @@
 use super::*;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
+use crate::parser::ast::ExprKind;
 
 #[test]
 fn normalization_matches_exact_subtrees_before_and_after_rebuilding() {
@@ -250,34 +251,59 @@ fn operator_lowering_uses_heap_frames_on_success_and_error() {
         .spawn(|| {
             for fail_after_left in [false, true] {
                 let span = Span::new(0, 1, 1, 1);
-                let mut expr = Expr::Integer(1, span, ExprId::fresh());
+                let mut expr = Expr {
+                    kind: ExprKind::Integer { value: 1 },
+                    span,
+                    id: ExprId::fresh(),
+                };
                 for depth in 0..50_000 {
                     expr = if depth % 2 == 0 {
-                        Expr::Unary(Box::new(UnaryExpr {
-                            id: ExprId::fresh(),
-                            // Keep every frame in the HIR, including the first literal operand.
-                            op: UnaryOp::Not,
-                            expr,
+                        Expr {
+                            kind: ExprKind::Unary {
+                                data: Box::new(UnaryExpr {
+                                    op: UnaryOp::Not,
+                                    expr,
+                                }),
+                            },
                             span,
-                        }))
+                            id: ExprId::fresh(),
+                        }
                     } else {
-                        Expr::Binary(Box::new(BinaryExpr {
-                            id: ExprId::fresh(),
-                            op: BinOp::Add,
-                            lhs: expr,
-                            rhs: Expr::Integer(1, span, ExprId::fresh()),
+                        Expr {
+                            kind: ExprKind::Binary {
+                                data: Box::new(BinaryExpr {
+                                    op: BinOp::Add,
+                                    lhs: expr,
+                                    rhs: Expr {
+                                        kind: ExprKind::Integer { value: 1 },
+                                        span,
+                                        id: ExprId::fresh(),
+                                    },
+                                }),
+                            },
                             span,
-                        }))
+                            id: ExprId::fresh(),
+                        }
                     };
                 }
                 if fail_after_left {
-                    expr = Expr::Binary(Box::new(BinaryExpr {
-                        id: ExprId::fresh(),
-                        op: BinOp::Add,
-                        lhs: expr,
-                        rhs: Expr::Var("missing".into(), span, ExprId::fresh()),
+                    expr = Expr {
+                        kind: ExprKind::Binary {
+                            data: Box::new(BinaryExpr {
+                                op: BinOp::Add,
+                                lhs: expr,
+                                rhs: Expr {
+                                    kind: ExprKind::Var {
+                                        name: "missing".into(),
+                                    },
+                                    span,
+                                    id: ExprId::fresh(),
+                                },
+                            }),
+                        },
                         span,
-                    }));
+                        id: ExprId::fresh(),
+                    };
                 }
                 let program = Program {
                     instantiation_types: Vec::new(),

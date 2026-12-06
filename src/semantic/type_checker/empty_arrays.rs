@@ -2,6 +2,7 @@
 //! declaration identities and value expressions. Each node is resolved once.
 use super::check_lambda_match::{array_placeholder_matches, has_array_placeholder};
 use super::*;
+use crate::parser::ast::ExprKind;
 
 pub(super) struct PendingArray {
     pub(super) uses: Vec<ExprId>,
@@ -18,7 +19,7 @@ pub(super) struct PendingArrayValue {
     values: Vec<ExprId>,
     bindings: Vec<Span>,
     depends_on_binding: bool,
-    methods: Vec<MethodCallExpr>,
+    methods: Vec<Expr<MethodCallExpr>>,
     owns_literal: bool,
 }
 
@@ -48,7 +49,16 @@ impl TypeChecker {
         while let Some(expr) = pending.pop() {
             if !matches!(
                 expr,
-                Expr::ArrayLiteral(..) | Expr::Match(..) | Expr::Ternary(..)
+                Expr {
+                    kind: ExprKind::ArrayLiteral { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::Ternary { .. },
+                    ..
+                }
             ) {
                 continue;
             }
@@ -58,12 +68,21 @@ impl TypeChecker {
             #[cfg(test)]
             super::empty_arrays::CONTEXTUAL_ARRAY_VISITS.with(|count| count.set(count.get() + 1));
             match expr {
-                Expr::ArrayLiteral(elements, ..) => pending.extend(elements),
-                Expr::Match(m) => pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
+                Expr {
+                    kind: ExprKind::ArrayLiteral { elements },
+                    ..
+                } => pending.extend(elements),
+                Expr {
+                    kind: ExprKind::Match { data: m },
+                    ..
+                } => pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
                     MatchBody::Expr(expr) => Some(expr.as_ref()),
                     _ => None,
                 })),
-                Expr::Ternary(t) => pending.extend([&t.then_expr, &t.else_expr]),
+                Expr {
+                    kind: ExprKind::Ternary { data: t },
+                    ..
+                } => pending.extend([&t.then_expr, &t.else_expr]),
                 _ => {}
             }
         }
@@ -107,22 +126,34 @@ impl TypeChecker {
                 continue;
             }
             match expr {
-                Expr::Var(name, ..) if self.pending_empty_array(expr) => {
+                Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                } if self.pending_empty_array(expr) => {
                     self.resolve_empty_array_binding(name, expected);
                 }
-                Expr::ArrayLiteral(elements, _, _) => {
+                Expr {
+                    kind: ExprKind::ArrayLiteral { elements },
+                    ..
+                } => {
                     let Type::Array(element) = expected else {
                         continue;
                     };
                     pending.extend(elements.iter().map(|e| (e, element.as_ref())));
                 }
-                Expr::Match(m) => {
+                Expr {
+                    kind: ExprKind::Match { data: m },
+                    ..
+                } => {
                     pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
                         MatchBody::Expr(e) => Some((e.as_ref(), expected)),
                         _ => None,
                     }));
                 }
-                Expr::Ternary(t) => {
+                Expr {
+                    kind: ExprKind::Ternary { data: t },
+                    ..
+                } => {
                     pending.push((&t.then_expr, expected));
                     pending.push((&t.else_expr, expected));
                 }
@@ -140,7 +171,10 @@ impl TypeChecker {
     pub(super) fn refreshed_array_type(&self, value: &Expr, ty: Type) -> Type {
         if super::check_lambda_match::has_array_placeholder(&ty) {
             let current = match value {
-                Expr::Var(name, ..) => self.symbols.lookup_var(name).map(|info| &info.ty),
+                Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                } => self.symbols.lookup_var(name).map(|info| &info.ty),
                 _ => self.expr_types.get(&value.id()),
             };
             current.cloned().unwrap_or(ty)
@@ -152,7 +186,7 @@ impl TypeChecker {
     pub(super) fn pending_empty_array(&self, expr: &Expr) -> bool {
         self.local.inferred_array_values.contains_key(&expr.id())
             || (!self.local.inferred_arrays.is_empty()
-                && matches!(expr, Expr::Var(name, ..) if self.symbols.lookup_var(name)
+                && matches!(expr, Expr { kind: ExprKind::Var { name }, .. } if self.symbols.lookup_var(name)
             .is_some_and(|info| self.local.inferred_arrays.contains_key(&info.declaration_span))))
     }
 
@@ -164,7 +198,10 @@ impl TypeChecker {
         {
             return true;
         }
-        if let Expr::Var(name, ..) = value
+        if let Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } = value
             && let Some(info) = self.symbols.lookup_var(name)
             && let Some(pending) = self.local.inferred_arrays.get_mut(&info.declaration_span)
         {
@@ -202,8 +239,17 @@ impl TypeChecker {
     pub(super) fn reject_noninferable_array_value(&mut self, value: &Expr, ty: Type) -> Type {
         if !matches!(&ty, Type::Array(element) if **element == Type::Void)
             || self.pending_empty_array(value)
-            || matches!(value, Expr::ArrayLiteral(elements, ..) if elements.is_empty())
-            || matches!(value, Expr::Ternary(_) | Expr::Match(_))
+            || matches!(value, Expr { kind: ExprKind::ArrayLiteral { elements }, .. } if elements.is_empty())
+            || matches!(
+                value,
+                Expr {
+                    kind: ExprKind::Ternary { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                }
+            )
             || self.is_contextual_empty_array_constructor(value)
         {
             return ty;
@@ -223,7 +269,11 @@ impl TypeChecker {
     /// The bundled constructor can acquire a type from its immediate context;
     /// unrelated methods named `new` must retain their declared return type.
     pub(super) fn is_contextual_empty_array_constructor(&self, value: &Expr) -> bool {
-        let Expr::StaticCall(call) = value else {
+        let Expr {
+            kind: ExprKind::StaticCall { data: call },
+            ..
+        } = value
+        else {
             return false;
         };
         crate::stdlib_schema::is_empty_array_constructor(&call.method)
@@ -294,10 +344,13 @@ impl TypeChecker {
             bindings: Vec::new(),
             depends_on_binding: false,
             methods: Vec::new(),
-            owns_literal: matches!(value, Expr::ArrayLiteral(elements, ..) if elements.is_empty()),
+            owns_literal: matches!(value, Expr { kind: ExprKind::ArrayLiteral { elements }, .. } if elements.is_empty()),
         };
         match value {
-            Expr::Var(name, ..) => {
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => {
                 if let Some(info) = self.symbols.lookup_var(name)
                     && let Some(binding) =
                         self.local.inferred_arrays.get_mut(&info.declaration_span)
@@ -309,14 +362,23 @@ impl TypeChecker {
                     return;
                 }
             }
-            Expr::Ternary(t) => node.values.extend([t.then_expr.id(), t.else_expr.id()]),
-            Expr::Match(m) => node
+            Expr {
+                kind: ExprKind::Ternary { data: t },
+                ..
+            } => node.values.extend([t.then_expr.id(), t.else_expr.id()]),
+            Expr {
+                kind: ExprKind::Match { data: m },
+                ..
+            } => node
                 .values
                 .extend(m.arms.iter().filter_map(|arm| match &arm.body {
                     MatchBody::Expr(expr) => Some(expr.id()),
                     _ => None,
                 })),
-            Expr::ArrayLiteral(elements, ..) if elements.is_empty() => {}
+            Expr {
+                kind: ExprKind::ArrayLiteral { elements },
+                ..
+            } if elements.is_empty() => {}
             _ => return,
         }
         node.values.retain(|id| {
@@ -475,14 +537,27 @@ impl TypeChecker {
         // Delay their effect edge as well as specialization until T is known.
         for call in methods {
             self.local.pending_array_methods.remove(&call.id);
-            self.check_receiver_method_call(ty, &call);
-            self.record_resolved_call(&Expr::MethodCall(Box::new(call)));
+            self.check_receiver_method_call(
+                ty,
+                Expr {
+                    span: call.span,
+                    id: call.id,
+                    kind: &call.kind,
+                },
+            );
+            self.record_resolved_call(&Expr {
+                span: call.span,
+                id: call.id,
+                kind: ExprKind::MethodCall {
+                    data: Box::new(call.kind),
+                },
+            });
         }
     }
 
     pub(super) fn infer_empty_array_method(
         &mut self,
-        call: &MethodCallExpr,
+        call: Expr<&MethodCallExpr>,
         receiver: &mut Type,
     ) -> Option<Type> {
         if !self
@@ -537,14 +612,22 @@ impl TypeChecker {
                 // Specialization/effect recording only needs the already
                 // checked receiver's identity and span. Do not clone its AST:
                 // nested deferred calls could otherwise duplicate subtrees.
-                .push(MethodCallExpr {
+                .push(Expr {
                     id: call.id,
-                    object: Expr::ArrayLiteral(Vec::new(), call.object.span(), call.object.id()),
-                    method: call.method.clone(),
-                    args: Vec::new(),
                     span: call.span,
-                    spawn: None,
-                    chain_start: call.chain_start,
+                    kind: MethodCallExpr {
+                        object: Expr {
+                            kind: ExprKind::ArrayLiteral {
+                                elements: Vec::new(),
+                            },
+                            span: call.object.span(),
+                            id: call.object.id(),
+                        },
+                        method: call.method.clone(),
+                        args: Vec::new(),
+                        spawn: None,
+                        chain_start: call.chain_start,
+                    },
                 });
             #[cfg(test)]
             DELAYED_ARRAY_METHODS.with(|count| count.set(count.get() + 1));

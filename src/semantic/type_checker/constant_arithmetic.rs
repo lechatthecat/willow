@@ -1,5 +1,6 @@
 //! Diagnose guaranteed integer division faults without changing runtime folding.
 use super::*;
+use crate::parser::ast::ExprKind;
 
 impl TypeChecker {
     /// Each contiguous operator tree is visited once after its types are known.
@@ -8,9 +9,9 @@ impl TypeChecker {
     pub(super) fn check_constant_arithmetic(&mut self, root: &Expr) {
         enum Work<'a> {
             Enter(&'a Expr),
-            Unary(&'a UnaryExpr),
-            Left(&'a BinaryExpr),
-            Binary(&'a BinaryExpr, Option<i128>),
+            Unary(Expr<&'a UnaryExpr>),
+            Left(Expr<&'a BinaryExpr>),
+            Binary(Expr<&'a BinaryExpr>, Option<i128>),
         }
         let mut work = vec![Work::Enter(root)];
         let mut value = None;
@@ -18,11 +19,23 @@ impl TypeChecker {
             #[cfg(test)]
             VISITS.with(|visits| visits.set(visits.get() + 1));
             match next {
-                Work::Enter(Expr::Binary(binary)) => {
+                Work::Enter(
+                    node @ Expr {
+                        kind: ExprKind::Binary { data: binary },
+                        ..
+                    },
+                ) => {
+                    let binary = node.with_kind(&**binary);
                     work.push(Work::Left(binary));
                     work.push(Work::Enter(&binary.lhs));
                 }
-                Work::Enter(Expr::Unary(unary)) => {
+                Work::Enter(
+                    node @ Expr {
+                        kind: ExprKind::Unary { data: unary },
+                        ..
+                    },
+                ) => {
+                    let unary = node.with_kind(&**unary);
                     work.push(Work::Unary(unary));
                     work.push(Work::Enter(&unary.expr));
                 }
@@ -98,14 +111,24 @@ impl TypeChecker {
         match expr {
             // The positive magnitude of a negative minimum literal can exceed
             // the type's maximum. The enclosing unary node validates the result.
-            Expr::Integer(value, ..) => Some(*value),
-            Expr::Var(name, ..) if self.symbols.lookup_var(name).is_none() => {
+            Expr {
+                kind: ExprKind::Integer { value },
+                ..
+            } => Some(*value),
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } if self.symbols.lookup_var(name).is_none() => {
                 match self.symbols.lookup_func(name)?.constant.as_ref()? {
                     ConstValue::Integer(value) => Some(*value),
                     _ => None,
                 }
             }
-            Expr::StaticCall(call) if call.is_bare_member() => {
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                span: _call_span,
+                ..
+            } if call.is_bare_member(_call_span.to_owned()) => {
                 match self
                     .symbols
                     .lookup_module_func(&call.class, &call.method)?

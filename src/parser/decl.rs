@@ -2,6 +2,7 @@ use super::ast::*;
 use super::{Parser, modifiers::MemberHead};
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::lexer::token::TokenKind;
+use crate::parser::ast::ExprKind;
 
 const EFFECT_CONTRACT_NAMES: [&str; 7] = [
     "no_wait",
@@ -1215,12 +1216,17 @@ fn const_value(
 
 /// A rejected `const` meant to hold an array: an array type or an array literal.
 fn is_array_const(declared: &Type, value: &Expr) -> bool {
-    matches!(value, Expr::ArrayLiteral(..))
-        || match declared {
-            Type::Array(_) | Type::FixedArray(..) => true,
-            Type::Named(name) | Type::Generic(name, _) => name == "Array" || name == "FrozenArray",
-            _ => false,
+    matches!(
+        value,
+        Expr {
+            kind: ExprKind::ArrayLiteral { .. },
+            ..
         }
+    ) || match declared {
+        Type::Array(_) | Type::FixedArray(..) => true,
+        Type::Named(name) | Type::Generic(name, _) => name == "Array" || name == "FrozenArray",
+        _ => false,
+    }
 }
 
 /// The replacement for a constant array: a frozen array built once in a class
@@ -1247,14 +1253,38 @@ fn frozen_array_static_help(declared: &Type) -> String {
 /// The value of a `const` initializer: a literal, or a negated numeric literal.
 fn const_literal(expr: &Expr) -> Option<ConstValue> {
     match expr {
-        Expr::Integer(value, ..) => Some(ConstValue::Integer(*value)),
-        Expr::Char(value, ..) => Some(ConstValue::Char(*value)),
-        Expr::Float(value, ..) => Some(ConstValue::Float(*value)),
-        Expr::Bool(value, ..) => Some(ConstValue::Bool(*value)),
-        Expr::String(value, ..) => Some(ConstValue::String(value.clone())),
-        Expr::Unary(unary) if matches!(unary.op, UnaryOp::Neg) => match &unary.expr {
-            Expr::Integer(value, ..) => value.checked_neg().map(ConstValue::Integer),
-            Expr::Float(value, ..) => Some(ConstValue::Float(-*value)),
+        Expr {
+            kind: ExprKind::Integer { value },
+            ..
+        } => Some(ConstValue::Integer(*value)),
+        Expr {
+            kind: ExprKind::Char { value },
+            ..
+        } => Some(ConstValue::Char(*value)),
+        Expr {
+            kind: ExprKind::Float { value },
+            ..
+        } => Some(ConstValue::Float(*value)),
+        Expr {
+            kind: ExprKind::Bool { value },
+            ..
+        } => Some(ConstValue::Bool(*value)),
+        Expr {
+            kind: ExprKind::String { value },
+            ..
+        } => Some(ConstValue::String(value.clone())),
+        Expr {
+            kind: ExprKind::Unary { data: unary },
+            ..
+        } if matches!(unary.op, UnaryOp::Neg) => match &unary.expr {
+            Expr {
+                kind: ExprKind::Integer { value },
+                ..
+            } => value.checked_neg().map(ConstValue::Integer),
+            Expr {
+                kind: ExprKind::Float { value },
+                ..
+            } => Some(ConstValue::Float(-*value)),
             _ => None,
         },
         _ => None,

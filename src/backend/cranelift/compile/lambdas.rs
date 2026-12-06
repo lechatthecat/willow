@@ -7,7 +7,7 @@ impl UnitCodegenContext<'_> {
     pub(in super::super) fn declare_lambda(
         &mut self,
         name: &str,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         expr_types: &IdMap<ExprId, Type>,
         effect_body: Option<BodyId>,
     ) -> Result<()> {
@@ -26,7 +26,7 @@ impl UnitCodegenContext<'_> {
         });
         let lambda_type = checked_type
             .as_ref()
-            .or_else(|| Self::lambda_value_type(l, expr_types))
+            .or_else(|| Self::lambda_value_type(l.id, l.kind, expr_types))
             .map(|ty| self.canonical_declared_type(ty));
         self.declare_typed_lambda(name, l, lambda_type, effect_body)
     }
@@ -34,7 +34,7 @@ impl UnitCodegenContext<'_> {
     pub(super) fn declare_typed_lambda(
         &mut self,
         name: &str,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         lambda_type: Option<Type>,
         effect_body: Option<BodyId>,
     ) -> Result<()> {
@@ -152,10 +152,11 @@ impl UnitCodegenContext<'_> {
 
     /// The checker's callable type for a lambda expression, if it recorded one.
     fn lambda_value_type<'a>(
-        l: &LambdaExpr,
+        _l_id: crate::parser::ast::ExprId,
+        _l: &LambdaExpr,
         expr_types: &'a IdMap<ExprId, Type>,
     ) -> Option<&'a Type> {
-        match expr_types.get(&l.id) {
+        match expr_types.get(&_l_id.to_owned()) {
             Some(ty @ (Type::Fn(..) | Type::Closure(..))) => Some(ty),
             _ => None,
         }
@@ -165,7 +166,7 @@ impl UnitCodegenContext<'_> {
     pub(in super::super) fn compile_lambda(
         &mut self,
         name: &str,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         semantic_body: Option<crate::parser::ast::BodyId>,
     ) -> Result<()> {
         let lambda_type = self.fn_types.get(name).cloned();
@@ -199,25 +200,18 @@ impl UnitCodegenContext<'_> {
             })
             .chain(std::iter::once(env_param))
             .collect();
+        // Emission reads the independently lowered LIR body. Only the callable
+        // signature and source coordinates are needed here; copying syntax would
+        // revisit every descendant for every enclosing lambda.
         let body = match &l.body {
-            LambdaBody::Block(b) => b.clone(),
-            // A `void` body is a STATEMENT, not a returned value: synthesising
-            // `return println(x);` would emit a `return` with an operand
-            // against a signature that has no result slot.
-            LambdaBody::Expr(e) if return_type == Type::Void => Block {
-                id: crate::parser::ast::BodyId::fresh(),
-                stmts: vec![Stmt::Expr(ExprStmt {
-                    expr: *e.clone(),
-                    span: e.span(),
-                })],
-                span: l.span,
+            LambdaBody::Block(b) => Block {
+                id: b.id,
+                stmts: Vec::new(),
+                span: b.span,
             },
-            LambdaBody::Expr(e) => Block {
-                id: crate::parser::ast::BodyId::fresh(),
-                stmts: vec![Stmt::Return(ReturnStmt {
-                    value: Some(*e.clone()),
-                    span: e.span(),
-                })],
+            LambdaBody::Expr(_) => Block {
+                id: BodyId::fresh(),
+                stmts: Vec::new(),
                 span: l.span,
             },
         };

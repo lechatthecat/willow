@@ -3,6 +3,7 @@
 //! Shared and mutable scalar declarations are supported; this pass still rejects task
 //! escape independently of the declaration restrictions for other references.
 use crate::id_collections::{IdMap, IdSet};
+use crate::parser::ast::ExprKind;
 use crate::semantic::builtin_constructors::BuiltinConstructor;
 use std::collections::{HashMap, HashSet};
 
@@ -174,19 +175,28 @@ impl Checker<'_> {
     /// for `t`.
     fn joined_tasks<'e>(&self, expr: &'e Expr) -> Vec<&'e Expr> {
         match expr {
-            Expr::MethodCall(c)
-                if matches!(
-                    self.calls.get(&c.id),
-                    Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult)
-                ) && c.spawn.is_none()
-                    && self.types.get(&c.object.id()).is_some_and(|ty| {
-                        builtin_types::unary_arg(ty, BuiltinTypeId::Task).is_some()
-                    }) =>
+            Expr {
+                kind: ExprKind::MethodCall { data: c },
+
+                id: _c_id,
+                ..
+            } if matches!(
+                self.calls.get(&_c_id.to_owned()),
+                Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult)
+            ) && c.spawn.is_none()
+                && self.types.get(&c.object.id()).is_some_and(|ty| {
+                    builtin_types::unary_arg(ty, BuiltinTypeId::Task).is_some()
+                }) =>
             {
                 vec![&c.object]
             }
-            Expr::Call(c)
-                if c.spawn.is_none() && self.calls.get(&c.id) == Some(&Intrinsic::TaskJoin) =>
+            Expr {
+                kind: ExprKind::Call { data: c },
+
+                id: _c_id,
+                ..
+            } if c.spawn.is_none()
+                && self.calls.get(&_c_id.to_owned()) == Some(&Intrinsic::TaskJoin) =>
             {
                 c.args.iter().map(|argument| &argument.expr).collect()
             }
@@ -453,14 +463,29 @@ impl Checker<'_> {
                     }
                     let joined_operand = awaited.remove(&expr.id());
                     match expr {
-                        Expr::Lambda(_) => callable += 1,
+                        Expr {
+                            kind: ExprKind::Lambda { .. },
+                            ..
+                        } => callable += 1,
                         // A joined task finishes before the enclosing
                         // expression continues, so its borrows end with it
                         // wherever the join is nested.
-                        Expr::MethodCall(_) | Expr::Call(_) => {
+                        Expr {
+                            kind: ExprKind::MethodCall { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Call { .. },
+                            ..
+                        } => {
                             awaited.extend(self.joined_tasks(expr).into_iter().map(Expr::id));
                         }
-                        Expr::Var(name, span, id) => {
+                        Expr {
+                            kind: ExprKind::Var { name },
+                            span,
+                            id,
+                            ..
+                        } => {
                             let statement = statements.last();
                             if statement.and_then(|s| s.scope_receiver) != Some(*id) {
                                 state.invalidate_scope(self, name, *span);
@@ -477,13 +502,22 @@ impl Checker<'_> {
                                 state.use_name(self, name, *span);
                             }
                         }
-                        Expr::Binary(binary) if matches!(binary.op, BinOp::And | BinOp::Or) => {
+                        Expr {
+                            kind: ExprKind::Binary { data: binary },
+                            ..
+                        } if matches!(binary.op, BinOp::And | BinOp::Or) => {
                             conditional.insert(binary.rhs.id());
                         }
-                        Expr::Ternary(ternary) => {
+                        Expr {
+                            kind: ExprKind::Ternary { data: ternary },
+                            ..
+                        } => {
                             conditional.extend([ternary.then_expr.id(), ternary.else_expr.id()]);
                         }
-                        Expr::Match(matched) => {
+                        Expr {
+                            kind: ExprKind::Match { data: matched },
+                            ..
+                        } => {
                             for arm in &matched.arms {
                                 conditional.extend(arm.guard.iter().map(|guard| guard.expr().id()));
                                 if let MatchBody::Expr(body) = &arm.body {
@@ -533,7 +567,11 @@ impl Checker<'_> {
                     // expression does not establish discharge on the other
                     // path, and a nested callable cannot discharge its parent.
                     for operand in self.joined_tasks(expr) {
-                        if let Expr::Var(name, _, _) = operand {
+                        if let Expr {
+                            kind: ExprKind::Var { name },
+                            ..
+                        } = operand
+                        {
                             if state.join_in_callable(name, callable)
                                 && let Some(block) = state.blocks.last_mut()
                                 && block.conditional_depth == conditional_depth
@@ -547,8 +585,15 @@ impl Checker<'_> {
                         }
                     }
                     match expr {
-                        Expr::Lambda(_) => callable -= 1,
-                        Expr::TryPropagate(_, span, _) => state.exit(self, callable, None, *span),
+                        Expr {
+                            kind: ExprKind::Lambda { .. },
+                            ..
+                        } => callable -= 1,
+                        Expr {
+                            kind: ExprKind::TryPropagate { .. },
+                            span,
+                            ..
+                        } => state.exit(self, callable, None, *span),
                         _ => {}
                     }
                     if conditional.remove(&expr.id()) {
@@ -563,10 +608,22 @@ impl Checker<'_> {
 
 fn reference_call_args(expr: &Expr) -> Option<&[CallArg]> {
     match expr {
-        Expr::Call(call) => Some(&call.args),
-        Expr::MethodCall(call) => Some(&call.args),
-        Expr::StaticCall(call) => Some(&call.args),
-        Expr::New(call) => Some(&call.args),
+        Expr {
+            kind: ExprKind::Call { data: call },
+            ..
+        } => Some(&call.args),
+        Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } => Some(&call.args),
+        Expr {
+            kind: ExprKind::StaticCall { data: call },
+            ..
+        } => Some(&call.args),
+        Expr {
+            kind: ExprKind::New { data: call },
+            ..
+        } => Some(&call.args),
         _ => None,
     }
 }
@@ -687,7 +744,11 @@ impl<'a> WalkState<'a> {
         callable: usize,
         loops: usize,
     ) -> Option<usize> {
-        let Expr::Var(name, _, _) = expr else {
+        let Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } = expr
+        else {
             return None;
         };
         if builtin_types::resolve(checker.types.get(&expr.id())?)?.id != BuiltinTypeId::TaskScope {
@@ -757,7 +818,7 @@ impl<'a> WalkState<'a> {
             return;
         };
         if let Some(name) = binding
-            && matches!(root, Expr::StaticCall(c) if c.spawn.is_none() && BuiltinConstructor::resolve(&c.class, &c.method) == Some(BuiltinConstructor::TaskScope) && c.args.is_empty())
+            && matches!(root, Expr { kind: ExprKind::StaticCall { data: c },   .. } if c.spawn.is_none() && BuiltinConstructor::resolve(&c.class, &c.method) == Some(BuiltinConstructor::TaskScope) && c.args.is_empty())
         {
             let scope = self.task_scopes.len();
             self.task_scopes.push(TaskScopeState {
@@ -771,22 +832,38 @@ impl<'a> WalkState<'a> {
             return;
         }
         let finished = match root {
-            Expr::Match(m) => &*m.scrutinee,
+            Expr {
+                kind: ExprKind::Match { data: m },
+                ..
+            } => &*m.scrutinee,
             root => root,
         };
         // Creating the finish task does not discharge scope loans. Only its
         // resolved join proves that every child and cleanup has completed.
         let joined = checker.joined_tasks(finished);
-        if let [Expr::MethodCall(call)] = joined.as_slice()
+        if let [
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                span: _call_span,
+                id: _call_id,
+                ..
+            },
+        ] = joined.as_slice()
             && call.spawn.is_none()
-            && checker.calls.get(&call.id) == Some(&Intrinsic::ScopeFinish)
+            && checker.calls.get(&_call_id.to_owned()) == Some(&Intrinsic::ScopeFinish)
             && let Some(scope) = self.scope_receiver(checker, &call.object, callable, loops)
         {
             statement.scope_receiver = Some(call.object.id());
-            self.drain_scope(checker, scope, Some(block), call.span);
+            self.drain_scope(checker, scope, Some(block), _call_span.to_owned());
             return;
         }
-        let Expr::MethodCall(call) = root else {
+        let Expr {
+            kind: ExprKind::MethodCall { data: call },
+            span: _call_span,
+            id: _call_id,
+            ..
+        } = root
+        else {
             return;
         };
         // Only operations executed here can register or complete this scope's
@@ -797,7 +874,7 @@ impl<'a> WalkState<'a> {
         let Some(scope) = self.scope_receiver(checker, &call.object, callable, loops) else {
             return;
         };
-        let intrinsic = checker.calls.get(&call.id).copied();
+        let intrinsic = checker.calls.get(&_call_id.to_owned()).copied();
         if intrinsic == Some(Intrinsic::ScopeCancel) {
             // Requesting cancellation preserves membership and every loan.
             // Only joining finish proves that all observing defers have run.
@@ -831,7 +908,10 @@ impl<'a> WalkState<'a> {
                     task,
                     keys,
                 });
-            } else if let Expr::Var(name, _, _) = arg
+            } else if let Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } = arg
                 && let Some(call) = self
                     .blocks
                     .last()

@@ -3,6 +3,7 @@ use super::ast::*;
 use super::import_usage::ReferenceKind;
 use crate::diagnostics::{Diagnostic, ErrorCode, FixSuggestion, Label, Severity, Span};
 use crate::lexer::token::TokenKind;
+use crate::parser::ast::ExprKind;
 use crate::semantic::intrinsics::MethodName;
 
 #[derive(Clone, Copy)]
@@ -102,12 +103,16 @@ impl Parser {
         let start = lhs.span();
         let end = rhs.span();
         let span = start.to(end);
-        Ok(Expr::Range(Box::new(RangeExpr {
-            start: lhs,
-            end: rhs,
+        Ok(Expr {
+            kind: ExprKind::Range {
+                data: Box::new(RangeExpr {
+                    start: lhs,
+                    end: rhs,
+                }),
+            },
             span,
             id: ExprId::fresh(),
-        })))
+        })
     }
 
     // condition ? then_expr : else_expr  (right-associative, lower than ||)
@@ -166,13 +171,17 @@ impl Parser {
                         span,
                     }) => {
                         let span = span.to(value.span());
-                        value = Expr::Ternary(Box::new(TernaryExpr {
-                            condition,
-                            then_expr,
-                            else_expr: value,
+                        value = Expr {
+                            kind: ExprKind::Ternary {
+                                data: Box::new(TernaryExpr {
+                                    condition,
+                                    then_expr,
+                                    else_expr: value,
+                                }),
+                            },
                             span,
                             id: ExprId::fresh(),
-                        }));
+                        };
                     }
                 }
             }
@@ -205,13 +214,17 @@ impl Parser {
         };
         let end = self.previous_span();
         while let Some((start, condition, then_expr)) = rungs.pop() {
-            value = Expr::Ternary(Box::new(TernaryExpr {
-                condition,
-                then_expr,
-                else_expr: value,
+            value = Expr {
+                kind: ExprKind::Ternary {
+                    data: Box::new(TernaryExpr {
+                        condition,
+                        then_expr,
+                        else_expr: value,
+                    }),
+                },
                 span: start.to(end),
                 id: ExprId::fresh(),
-            }));
+            };
         }
         Ok(value)
     }
@@ -263,13 +276,17 @@ impl Parser {
             self.advance();
             let rhs = self.parse_and()?;
             formed = true;
-            lhs = Expr::Binary(Box::new(BinaryExpr {
-                op: BinOp::Or,
-                lhs,
-                rhs,
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    data: Box::new(BinaryExpr {
+                        op: BinOp::Or,
+                        lhs,
+                        rhs,
+                    }),
+                },
                 span,
                 id: ExprId::fresh(),
-            }));
+            };
         }
         if formed {
             self.reject_unparenthesized_in_chain("||")?;
@@ -285,13 +302,17 @@ impl Parser {
             let span = self.current_span();
             self.advance();
             let rhs = self.parse_cmp()?;
-            lhs = Expr::Binary(Box::new(BinaryExpr {
-                op: BinOp::And,
-                lhs,
-                rhs,
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    data: Box::new(BinaryExpr {
+                        op: BinOp::And,
+                        lhs,
+                        rhs,
+                    }),
+                },
                 span,
                 id: ExprId::fresh(),
-            }));
+            };
         }
         Ok(lhs)
     }
@@ -316,13 +337,13 @@ impl Parser {
             let span = self.current_span();
             self.advance();
             let rhs = self.parse_bitwise()?;
-            lhs = Expr::Binary(Box::new(BinaryExpr {
-                op,
-                lhs,
-                rhs,
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    data: Box::new(BinaryExpr { op, lhs, rhs }),
+                },
                 span,
                 id: ExprId::fresh(),
-            }));
+            };
         }
         Ok(lhs)
     }
@@ -338,13 +359,13 @@ impl Parser {
         fn reduce(operands: &mut Vec<Expr>, (op, span, _): (BinOp, Span, u8)) {
             let rhs = operands.pop().expect("bitwise right operand");
             let lhs = operands.pop().expect("bitwise left operand");
-            operands.push(Expr::Binary(Box::new(BinaryExpr {
-                op,
-                lhs,
-                rhs,
+            operands.push(Expr {
+                kind: ExprKind::Binary {
+                    data: Box::new(BinaryExpr { op, lhs, rhs }),
+                },
                 span,
                 id: ExprId::fresh(),
-            })));
+            });
         }
         let mut operands = vec![self.parse_add()?];
         let mut operators: Vec<(BinOp, Span, u8)> = Vec::new();
@@ -389,13 +410,13 @@ impl Parser {
             let span = self.current_span();
             self.advance();
             let rhs = self.parse_mul()?;
-            lhs = Expr::Binary(Box::new(BinaryExpr {
-                op,
-                lhs,
-                rhs,
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    data: Box::new(BinaryExpr { op, lhs, rhs }),
+                },
                 span,
                 id: ExprId::fresh(),
-            }));
+            };
         }
         Ok(lhs)
     }
@@ -412,13 +433,13 @@ impl Parser {
             let span = self.current_span();
             self.advance();
             let rhs = self.parse_unary()?;
-            lhs = Expr::Binary(Box::new(BinaryExpr {
-                op,
-                lhs,
-                rhs,
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    data: Box::new(BinaryExpr { op, lhs, rhs }),
+                },
                 span,
                 id: ExprId::fresh(),
-            }));
+            };
         }
         Ok(lhs)
     }
@@ -436,23 +457,31 @@ impl Parser {
                 let span = self.current_span();
                 self.advance();
                 let expr = self.parse_pow()?;
-                Ok(Expr::Unary(Box::new(UnaryExpr {
-                    op: UnaryOp::Neg,
-                    expr,
+                Ok(Expr {
+                    kind: ExprKind::Unary {
+                        data: Box::new(UnaryExpr {
+                            op: UnaryOp::Neg,
+                            expr,
+                        }),
+                    },
                     span,
                     id: ExprId::fresh(),
-                })))
+                })
             }
             TokenKind::Bang => {
                 let span = self.current_span();
                 self.advance();
                 let expr = self.parse_pow()?;
-                Ok(Expr::Unary(Box::new(UnaryExpr {
-                    op: UnaryOp::Not,
-                    expr,
+                Ok(Expr {
+                    kind: ExprKind::Unary {
+                        data: Box::new(UnaryExpr {
+                            op: UnaryOp::Not,
+                            expr,
+                        }),
+                    },
                     span,
                     id: ExprId::fresh(),
-                })))
+                })
             }
             _ => self.parse_pow(),
         }
@@ -486,20 +515,25 @@ impl Parser {
         }
         while let Some((base, span, prefix, prefix_span)) = operands.pop() {
             if let Some(op) = prefix {
-                lhs = Expr::Unary(Box::new(UnaryExpr {
-                    op,
-                    expr: lhs,
+                lhs = Expr {
+                    kind: ExprKind::Unary {
+                        data: Box::new(UnaryExpr { op, expr: lhs }),
+                    },
                     span: prefix_span,
                     id: ExprId::fresh(),
-                }));
+                };
             }
-            lhs = Expr::Binary(Box::new(BinaryExpr {
-                op: BinOp::Pow,
-                lhs: base,
-                rhs: lhs,
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    data: Box::new(BinaryExpr {
+                        op: BinOp::Pow,
+                        lhs: base,
+                        rhs: lhs,
+                    }),
+                },
                 span,
                 id: ExprId::fresh(),
-            }));
+            };
         }
         Ok(lhs)
     }
@@ -552,13 +586,23 @@ impl Parser {
         )
         .with_label(Label::primary(keyword, "removed keyword"));
         let call_spawn = match operand {
-            Expr::Call(call) => Some(call.spawn),
-            Expr::MethodCall(call) => Some(call.spawn),
-            Expr::StaticCall(call) if !call.is_bare_member() => Some(call.spawn),
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => Some(call.spawn),
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } => Some(call.spawn),
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                span: _call_span,
+                ..
+            } if !call.is_bare_member(_call_span.to_owned()) => Some(call.spawn),
             _ => None,
         };
         diagnostic = match (operand, call_spawn) {
-            (Expr::MethodCall(call), Some(None))
+            (Expr { kind: ExprKind::MethodCall { data: call }, span: _call_span,  .. }, Some(None))
                 if call.method.kind() == MethodName::Result && call.args.is_empty() =>
             {
                 diagnostic
@@ -569,7 +613,7 @@ impl Parser {
                         "remove `await`",
                     ))
                     .with_fix(FixSuggestion::new(
-                        call.span,
+                        _call_span.to_owned(),
                         "join_result",
                         "use `join_result()`",
                     ))
@@ -630,9 +674,11 @@ impl Parser {
     /// Attach a `spawn` keyword to the call it prefixes.
     fn mark_spawn(&mut self, expr: &mut Expr, keyword: Span) {
         let slot = match expr {
-            Expr::Match(capture)
-                if capture.arms.len() == 1
-                    && matches!(&capture.arms[0].pattern, Pattern::Binding { name, .. } if name == "$field_callable") =>
+            Expr {
+                kind: ExprKind::Match { data: capture },
+                ..
+            } if capture.arms.len() == 1
+                && matches!(&capture.arms[0].pattern, Pattern::Binding { name, .. } if name == "$field_callable") =>
             {
                 if let MatchBody::Expr(body) = &mut capture.arms[0].body {
                     self.mark_spawn(body, keyword);
@@ -640,9 +686,19 @@ impl Parser {
                 }
                 unreachable!("computed callable binding has an expression body")
             }
-            Expr::Call(call) => &mut call.spawn,
-            Expr::MethodCall(call) => &mut call.spawn,
-            Expr::StaticCall(call) if !call.is_bare_member() => &mut call.spawn,
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => &mut call.spawn,
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } => &mut call.spawn,
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                span: _call_span,
+                ..
+            } if !call.is_bare_member(_call_span.to_owned()) => &mut call.spawn,
             _ => {
                 let operand = expr.span();
                 self.recovered_errors.push(
@@ -696,39 +752,76 @@ impl Parser {
                     if member.kind() == crate::semantic::intrinsics::MethodName::Entries {
                         self.tuple_arities.insert(2);
                     }
-                    lhs = Expr::MethodCall(Box::new(MethodCallExpr {
-                        spawn: None,
-                        chain_start: Some(chain_start),
-                        object: lhs,
-                        method: member,
-                        args,
+                    lhs = Expr {
+                        kind: ExprKind::MethodCall {
+                            data: Box::new(MethodCallExpr {
+                                spawn: None,
+                                chain_start: Some(chain_start),
+                                object: lhs,
+                                method: member,
+                                args,
+                            }),
+                        },
                         span,
                         id: ExprId::fresh(),
-                    }));
+                    };
                 } else {
-                    lhs = Expr::FieldAccess(Box::new(lhs), member, span, ExprId::fresh());
+                    lhs = Expr {
+                        kind: ExprKind::FieldAccess {
+                            object: Box::new(lhs),
+                            field: member,
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    };
                 }
             } else if matches!(self.peek_kind(), TokenKind::Question)
                 && self.is_try_propagate_question()
             {
                 let span = self.current_span();
                 self.advance();
-                lhs = Expr::TryPropagate(Box::new(lhs), span, ExprId::fresh());
+                lhs = Expr {
+                    kind: ExprKind::TryPropagate {
+                        expr: Box::new(lhs),
+                    },
+                    span,
+                    id: ExprId::fresh(),
+                };
             } else if matches!(self.peek_kind(), TokenKind::LBracket) {
                 let span = self.current_span(); // the `[`
                 self.advance();
                 let index = self.parse_expr()?;
                 self.expect(TokenKind::RBracket)?;
-                lhs = Expr::Index(Box::new(lhs), Box::new(index), span, ExprId::fresh());
+                lhs = Expr {
+                    kind: ExprKind::Index {
+                        array: Box::new(lhs),
+                        index: Box::new(index),
+                    },
+                    span,
+                    id: ExprId::fresh(),
+                };
             } else if matches!(self.peek_kind(), TokenKind::LParen)
                 && matches!(
                     lhs,
-                    Expr::Var(..)
-                        | Expr::FieldAccess(..)
-                        | Expr::Ternary(..)
-                        | Expr::Index(..)
-                        | Expr::Lambda(..)
-                        | Expr::Match(..)
+                    Expr {
+                        kind: ExprKind::Var { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::FieldAccess { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Ternary { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Index { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Lambda { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Match { .. },
+                        ..
+                    }
                 )
             {
                 // A field reaching this branch was separated from its arguments
@@ -736,14 +829,22 @@ impl Parser {
                 self.advance();
                 let args = self.parse_call_args_after_lparen()?;
                 lhs = match &mut lhs {
-                    Expr::Var(callee, span, _) => Expr::Call(Box::new(CallExpr {
-                        spawn: None,
-                        type_args: vec![],
-                        callee: self.call_callee(std::mem::take(callee), args.len()),
-                        args,
+                    Expr {
+                        kind: ExprKind::Var { name: callee },
+                        span,
+                        ..
+                    } => Expr {
+                        kind: ExprKind::Call {
+                            data: Box::new(CallExpr {
+                                spawn: None,
+                                type_args: vec![],
+                                callee: self.call_callee(std::mem::take(callee), args.len()),
+                                args,
+                            }),
+                        },
                         span: *span,
                         id: ExprId::fresh(),
-                    })),
+                    },
                     _ => {
                         // Reuse the existing scoped binding/call lowering. The
                         // receiver is moved once, and `$` cannot occur in a
@@ -751,42 +852,68 @@ impl Parser {
                         // compiler-owned binding.
                         let span = lhs.span();
                         let name = "$field_callable".to_owned();
-                        Expr::Match(Box::new(MatchExpr {
-                            block_arm_tail: false,
-                            id: ExprId::fresh(),
-                            scrutinee: Box::new(lhs.take()),
-                            arms: vec![MatchArm {
-                                pattern: Pattern::Binding {
-                                    name: name.clone(),
-                                    span,
-                                    id: PatternId::fresh(),
-                                },
-                                guard: Vec::new(),
-                                body: MatchBody::Expr(Box::new(Expr::Call(Box::new(CallExpr {
-                                    spawn: None,
-                                    type_args: vec![],
-                                    callee: name,
-                                    args,
-                                    span,
-                                    id: ExprId::fresh(),
-                                })))),
-                                span,
-                            }],
+                        Expr {
+                            kind: ExprKind::Match {
+                                data: Box::new(MatchExpr {
+                                    block_arm_tail: false,
+                                    scrutinee: Box::new(lhs.take()),
+                                    arms: vec![MatchArm {
+                                        pattern: Pattern::Binding {
+                                            name: name.clone(),
+                                            span,
+                                            id: PatternId::fresh(),
+                                        },
+                                        guard: Vec::new(),
+                                        body: MatchBody::Expr(Box::new(Expr {
+                                            kind: ExprKind::Call {
+                                                data: Box::new(CallExpr {
+                                                    spawn: None,
+                                                    type_args: vec![],
+                                                    callee: name,
+                                                    args,
+                                                }),
+                                            },
+                                            span,
+                                            id: ExprId::fresh(),
+                                        })),
+                                        span,
+                                    }],
+                                    source: MatchSource::Match,
+                                }),
+                            },
                             span,
-                            source: MatchSource::Match,
-                        }))
+                            id: ExprId::fresh(),
+                        }
                     }
                 };
             } else if matches!(self.peek_kind(), TokenKind::LParen)
                 && matches!(
                     lhs,
-                    Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)
+                    Expr {
+                        kind: ExprKind::Call { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::MethodCall { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::StaticCall { .. },
+                        ..
+                    }
                 )
             {
                 let callee = match &lhs {
-                    Expr::Call(call) => call.callee.as_str(),
-                    Expr::MethodCall(call) => call.method.as_str(),
-                    Expr::StaticCall(call) => call.method.as_str(),
+                    Expr {
+                        kind: ExprKind::Call { data: call },
+                        ..
+                    } => call.callee.as_str(),
+                    Expr {
+                        kind: ExprKind::MethodCall { data: call },
+                        ..
+                    } => call.method.as_str(),
+                    Expr {
+                        kind: ExprKind::StaticCall { data: call },
+                        ..
+                    } => call.method.as_str(),
                     _ => unreachable!(),
                 };
                 return Err(self
@@ -804,27 +931,47 @@ impl Parser {
             TokenKind::Integer(n) => {
                 let span = self.current_span();
                 self.advance();
-                Ok(Expr::Integer(n, span, ExprId::fresh()))
+                Ok(Expr {
+                    kind: ExprKind::Integer { value: n },
+                    span,
+                    id: ExprId::fresh(),
+                })
             }
             TokenKind::CharLiteral(n) => {
                 let span = self.current_span();
                 self.advance();
-                Ok(Expr::Char(n, span, ExprId::fresh()))
+                Ok(Expr {
+                    kind: ExprKind::Char { value: n },
+                    span,
+                    id: ExprId::fresh(),
+                })
             }
             TokenKind::Float(f) => {
                 let span = self.current_span();
                 self.advance();
-                Ok(Expr::Float(f, span, ExprId::fresh()))
+                Ok(Expr {
+                    kind: ExprKind::Float { value: f },
+                    span,
+                    id: ExprId::fresh(),
+                })
             }
             TokenKind::True => {
                 let span = self.current_span();
                 self.advance();
-                Ok(Expr::Bool(true, span, ExprId::fresh()))
+                Ok(Expr {
+                    kind: ExprKind::Bool { value: true },
+                    span,
+                    id: ExprId::fresh(),
+                })
             }
             TokenKind::False => {
                 let span = self.current_span();
                 self.advance();
-                Ok(Expr::Bool(false, span, ExprId::fresh()))
+                Ok(Expr {
+                    kind: ExprKind::Bool { value: false },
+                    span,
+                    id: ExprId::fresh(),
+                })
             }
             TokenKind::Nil => {
                 let span = self.current_span();
@@ -838,12 +985,22 @@ impl Parser {
                 // removal error. The recovery expression is the replacement
                 // spelling, not a hidden nil value or type; the accumulated
                 // parser diagnostic still makes compilation fail.
-                Ok(Expr::Var("None".to_string(), span, ExprId::fresh()))
+                Ok(Expr {
+                    kind: ExprKind::Var {
+                        name: "None".to_string(),
+                    },
+                    span,
+                    id: ExprId::fresh(),
+                })
             }
             TokenKind::StringLiteral(value) => {
                 let span = self.current_span();
                 self.advance();
-                Ok(Expr::String(value, span, ExprId::fresh()))
+                Ok(Expr {
+                    kind: ExprKind::String { value },
+                    span,
+                    id: ExprId::fresh(),
+                })
             }
             TokenKind::SelfKw => {
                 let span = self.current_span();
@@ -851,7 +1008,13 @@ impl Parser {
                 if self.eat(TokenKind::ColonColon) {
                     self.parse_static_call("Self".to_string(), span)
                 } else {
-                    Ok(Expr::Var("self".to_string(), span, ExprId::fresh()))
+                    Ok(Expr {
+                        kind: ExprKind::Var {
+                            name: "self".to_string(),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    })
                 }
             }
             TokenKind::LBracket => {
@@ -865,7 +1028,11 @@ impl Parser {
                     }
                 }
                 self.expect(TokenKind::RBracket)?;
-                Ok(Expr::ArrayLiteral(elements, span, ExprId::fresh()))
+                Ok(Expr {
+                    kind: ExprKind::ArrayLiteral { elements },
+                    span,
+                    id: ExprId::fresh(),
+                })
             }
             TokenKind::New => self.parse_new(),
             TokenKind::Select => self.parse_select(),
@@ -932,37 +1099,49 @@ impl Parser {
                         {
                             // Module-qualified enum variant used as a value:
                             // e.g. `geom::Color::Red`.
-                            Ok(Expr::StaticCall(Box::new(StaticCallExpr {
-                                spawn: None,
-                                class,
-                                type_args: vec![],
-                                method,
-                                args: vec![],
+                            Ok(Expr {
+                                kind: ExprKind::StaticCall {
+                                    data: Box::new(StaticCallExpr {
+                                        spawn: None,
+                                        class,
+                                        type_args: vec![],
+                                        method,
+                                        args: vec![],
+                                        method_span,
+                                    }),
+                                },
                                 span: span.to(self.previous_span()),
                                 id: ExprId::fresh(),
-                                method_span,
-                            })))
+                            })
                         } else if !matches!(self.peek_kind(), TokenKind::LParen) {
                             // `mod::Class::property` — static property read.
-                            Ok(Expr::StaticField(StaticFieldExpr {
-                                class,
-                                field: method,
+                            Ok(Expr {
+                                kind: ExprKind::StaticField {
+                                    data: StaticFieldExpr {
+                                        class,
+                                        field: method,
+                                    },
+                                },
                                 span: span.to(self.previous_span()),
                                 id: ExprId::fresh(),
-                            }))
+                            })
                         } else {
                             self.expect(TokenKind::LParen)?;
                             let args = self.parse_call_args_after_lparen()?;
-                            Ok(Expr::StaticCall(Box::new(StaticCallExpr {
-                                spawn: None,
-                                class,
-                                type_args: vec![],
-                                method,
-                                args,
+                            Ok(Expr {
+                                kind: ExprKind::StaticCall {
+                                    data: Box::new(StaticCallExpr {
+                                        spawn: None,
+                                        class,
+                                        type_args: vec![],
+                                        method,
+                                        args,
+                                        method_span,
+                                    }),
+                                },
                                 span: span.to(self.previous_span()),
                                 id: ExprId::fresh(),
-                                method_span,
-                            })))
+                            })
                         }
                     } else if self.allow_object_literals
                         && super::is_type_constructor_name(&member)
@@ -973,50 +1152,66 @@ impl Parser {
                         && !matches!(self.peek_kind(), TokenKind::LParen)
                     {
                         // Enum variant used as a value (no args): e.g. `Color::Red`
-                        Ok(Expr::StaticCall(Box::new(StaticCallExpr {
-                            spawn: None,
-                            class: name,
-                            type_args: vec![],
-                            method: member,
-                            args: vec![],
+                        Ok(Expr {
+                            kind: ExprKind::StaticCall {
+                                data: Box::new(StaticCallExpr {
+                                    spawn: None,
+                                    class: name,
+                                    type_args: vec![],
+                                    method: member,
+                                    args: vec![],
+                                    method_span: member_span,
+                                }),
+                            },
                             span: span.to(self.previous_span()),
                             id: ExprId::fresh(),
-                            method_span: member_span,
-                        })))
+                        })
                     } else if !matches!(self.peek_kind(), TokenKind::LParen) {
                         // `Class::property` — static property read (no parens).
-                        Ok(Expr::StaticField(StaticFieldExpr {
-                            class: name,
-                            field: member,
+                        Ok(Expr {
+                            kind: ExprKind::StaticField {
+                                data: StaticFieldExpr {
+                                    class: name,
+                                    field: member,
+                                },
+                            },
                             span: span.to(self.previous_span()),
                             id: ExprId::fresh(),
-                        }))
+                        })
                     } else {
                         self.expect(TokenKind::LParen)?;
                         let args = self.parse_call_args_after_lparen()?;
-                        Ok(Expr::StaticCall(Box::new(StaticCallExpr {
-                            spawn: None,
-                            class: name,
-                            type_args: vec![],
-                            method: member,
-                            args,
+                        Ok(Expr {
+                            kind: ExprKind::StaticCall {
+                                data: Box::new(StaticCallExpr {
+                                    spawn: None,
+                                    class: name,
+                                    type_args: vec![],
+                                    method: member,
+                                    args,
+                                    method_span: member_span,
+                                }),
+                            },
                             span: span.to(self.previous_span()),
                             id: ExprId::fresh(),
-                            method_span: member_span,
-                        })))
+                        })
                     }
                 } else if self.eat(TokenKind::LParen) {
                     self.default_import_usage
                         .reference(&name, ReferenceKind::Value);
                     let args = self.parse_call_args_after_lparen()?;
-                    Ok(Expr::Call(Box::new(CallExpr {
-                        spawn: None,
-                        type_args: Vec::new(),
-                        callee: self.call_callee(name, args.len()),
-                        args,
+                    Ok(Expr {
+                        kind: ExprKind::Call {
+                            data: Box::new(CallExpr {
+                                spawn: None,
+                                type_args: Vec::new(),
+                                callee: self.call_callee(name, args.len()),
+                                args,
+                            }),
+                        },
                         span,
                         id: ExprId::fresh(),
-                    })))
+                    })
                 } else if self.allow_object_literals
                     && super::is_type_constructor_name(&name)
                     && self.eat(TokenKind::LBrace)
@@ -1025,7 +1220,11 @@ impl Parser {
                 } else {
                     self.default_import_usage
                         .reference(&name, ReferenceKind::Value);
-                    Ok(Expr::Var(name, span, ExprId::fresh()))
+                    Ok(Expr {
+                        kind: ExprKind::Var { name },
+                        span,
+                        id: ExprId::fresh(),
+                    })
                 }
             }
             TokenKind::LParen => {
@@ -1051,16 +1250,20 @@ impl Parser {
                 }
                 self.expect(TokenKind::RParen)?;
                 self.tuple_arities.insert(args.len());
-                Ok(Expr::StaticCall(Box::new(StaticCallExpr {
-                    spawn: None,
-                    class: super::tuples::name(args.len()),
-                    type_args: vec![],
-                    method: super::tuples::VARIANT.into(),
-                    args,
+                Ok(Expr {
+                    kind: ExprKind::StaticCall {
+                        data: Box::new(StaticCallExpr {
+                            spawn: None,
+                            class: super::tuples::name(args.len()),
+                            type_args: vec![],
+                            method: super::tuples::VARIANT.into(),
+                            args,
+                            method_span: span,
+                        }),
+                    },
                     span: span.to(self.previous_span()),
-                    method_span: span,
                     id: ExprId::fresh(),
-                })))
+                })
             }
             // Lambda: `|params| expr` or `|params| { block }`
             TokenKind::Pipe => self.parse_lambda(),
@@ -1082,16 +1285,20 @@ impl Parser {
         let method = self.expect_ident()?;
         self.expect(TokenKind::LParen)?;
         let args = self.parse_call_args_after_lparen()?;
-        Ok(Expr::StaticCall(Box::new(StaticCallExpr {
-            spawn: None,
-            class,
-            type_args: vec![],
-            method,
-            args,
+        Ok(Expr {
+            kind: ExprKind::StaticCall {
+                data: Box::new(StaticCallExpr {
+                    spawn: None,
+                    class,
+                    type_args: vec![],
+                    method,
+                    args,
+                    method_span,
+                }),
+            },
             span: span.to(self.previous_span()),
             id: ExprId::fresh(),
-            method_span,
-        })))
+        })
     }
 
     pub(super) fn parse_std_qualified_expr(&mut self) -> Result<Expr, Diagnostic> {
@@ -1111,32 +1318,40 @@ impl Parser {
             if parts.is_empty() {
                 return Err(self.err(ErrorCode::E0102, "expected std item path"));
             }
-            return Ok(Expr::StaticCall(Box::new(StaticCallExpr {
-                spawn: None,
-                class: parts.join("::"),
-                type_args: vec![],
-                method,
-                args,
+            return Ok(Expr {
+                kind: ExprKind::StaticCall {
+                    data: Box::new(StaticCallExpr {
+                        spawn: None,
+                        class: parts.join("::"),
+                        type_args: vec![],
+                        method,
+                        args,
+                        method_span,
+                    }),
+                },
                 span: span.to(self.previous_span()),
                 id: ExprId::fresh(),
-                method_span,
-            })));
+            });
         }
 
         if parts.len() >= 4 {
             let method = parts
                 .pop()
                 .expect("a qualified static call has at least four name parts");
-            return Ok(Expr::StaticCall(Box::new(StaticCallExpr {
-                spawn: None,
-                class: parts.join("::"),
-                type_args: vec![],
-                method,
-                args: vec![],
+            return Ok(Expr {
+                kind: ExprKind::StaticCall {
+                    data: Box::new(StaticCallExpr {
+                        spawn: None,
+                        class: parts.join("::"),
+                        type_args: vec![],
+                        method,
+                        args: vec![],
+                        method_span,
+                    }),
+                },
                 span: span.to(self.previous_span()),
                 id: ExprId::fresh(),
-                method_span,
-            })));
+            });
         }
 
         Err(self.err(ErrorCode::E0102, "expected fully qualified std item call"))
@@ -1183,18 +1398,26 @@ impl Parser {
             self.default_import_usage
                 .reference(&class, ReferenceKind::Value);
             let args = self.parse_call_args_after_lparen()?;
-            return Ok(Some(Expr::Call(Box::new(CallExpr {
-                spawn: None,
-                callee: class,
-                type_args,
-                args,
+            return Ok(Some(Expr {
+                kind: ExprKind::Call {
+                    data: Box::new(CallExpr {
+                        spawn: None,
+                        callee: class,
+                        type_args,
+                        args,
+                    }),
+                },
                 span: span.to(self.previous_span()),
                 id: ExprId::fresh(),
-            }))));
+            }));
         }
         if closed && self.allow_object_literals && self.eat(TokenKind::LBrace) {
             let mut expr = self.parse_object_literal_fields(class, span)?;
-            if let Expr::ObjectLiteral(object) = &mut expr {
+            if let Expr {
+                kind: ExprKind::ObjectLiteral { data: object },
+                ..
+            } = &mut expr
+            {
                 object.type_args = type_args;
             }
             return Ok(Some(expr));
@@ -1214,16 +1437,20 @@ impl Parser {
         let method = self.expect_ident()?;
         self.expect(TokenKind::LParen)?;
         let args = self.parse_call_args_after_lparen()?;
-        Ok(Some(Expr::StaticCall(Box::new(StaticCallExpr {
-            spawn: None,
-            class,
-            type_args,
-            method,
-            args,
+        Ok(Some(Expr {
+            kind: ExprKind::StaticCall {
+                data: Box::new(StaticCallExpr {
+                    spawn: None,
+                    class,
+                    type_args,
+                    method,
+                    args,
+                    method_span,
+                }),
+            },
             span: span.to(self.previous_span()),
             id: ExprId::fresh(),
-            method_span,
-        }))))
+        }))
     }
 
     pub(super) fn parse_call_args_after_lparen(&mut self) -> Result<Vec<CallArg>, Diagnostic> {
@@ -1280,13 +1507,17 @@ impl Parser {
             }
         }
         self.expect(TokenKind::RBrace)?;
-        Ok(Expr::ObjectLiteral(Box::new(ObjectLiteralExpr {
-            type_args: Vec::new(),
-            class,
-            fields,
+        Ok(Expr {
+            kind: ExprKind::ObjectLiteral {
+                data: Box::new(ObjectLiteralExpr {
+                    type_args: Vec::new(),
+                    class,
+                    fields,
+                }),
+            },
             span,
             id: ExprId::fresh(),
-        })))
+        })
     }
 
     pub(super) fn parse_new(&mut self) -> Result<Expr, Diagnostic> {
@@ -1313,13 +1544,17 @@ impl Parser {
         }
         self.expect(TokenKind::LParen)?;
         let args = self.parse_call_args_after_lparen()?;
-        Ok(Expr::New(Box::new(NewExpr {
-            class_name,
-            type_args,
-            args,
+        Ok(Expr {
+            kind: ExprKind::New {
+                data: Box::new(NewExpr {
+                    class_name,
+                    type_args,
+                    args,
+                }),
+            },
             span: span.to(self.previous_span()),
             id: ExprId::fresh(),
-        })))
+        })
     }
 
     pub(super) fn parse_select(&mut self) -> Result<Expr, Diagnostic> {
@@ -1342,9 +1577,11 @@ impl Parser {
                     // `recv` takes no arguments. Matching on the method name
                     // alone would silently discard `ch.recv(f())` — both the
                     // arity error and the argument's side effects.
-                    Expr::MethodCall(m)
-                        if matches!(m.method.kind(), MethodName::Recv | MethodName::RecvOpt)
-                            && m.args.is_empty() =>
+                    Expr {
+                        kind: ExprKind::MethodCall { data: m },
+                        ..
+                    } if matches!(m.method.kind(), MethodName::Recv | MethodName::RecvOpt)
+                        && m.args.is_empty() =>
                     {
                         SelectCaseKind::Recv {
                             binding,
@@ -1352,9 +1589,10 @@ impl Parser {
                             closed_aware: m.method.kind() == MethodName::RecvOpt,
                         }
                     }
-                    Expr::MethodCall(m) if Self::is_select_join(m) => {
-                        Self::select_join_case(binding, m)
-                    }
+                    Expr {
+                        kind: ExprKind::MethodCall { data: m },
+                        ..
+                    } if Self::is_select_join(m) => Self::select_join_case(binding, m),
                     other => return Err(self.select_let_case_error(other)),
                 }
             } else if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "default") {
@@ -1363,9 +1601,11 @@ impl Parser {
             } else {
                 // `ch.recv() => ...` (discarded value) or `ch.send(x) => ...`
                 match &mut self.parse_expr()? {
-                    Expr::MethodCall(m)
-                        if matches!(m.method.kind(), MethodName::Recv | MethodName::RecvOpt)
-                            && m.args.is_empty() =>
+                    Expr {
+                        kind: ExprKind::MethodCall { data: m },
+                        ..
+                    } if matches!(m.method.kind(), MethodName::Recv | MethodName::RecvOpt)
+                        && m.args.is_empty() =>
                     {
                         SelectCaseKind::Recv {
                             binding: "_".to_string(),
@@ -1373,16 +1613,18 @@ impl Parser {
                             closed_aware: m.method.kind() == MethodName::RecvOpt,
                         }
                     }
-                    Expr::MethodCall(m) if Self::is_select_join(m) => {
-                        Self::select_join_case("_".to_string(), m)
-                    }
+                    Expr {
+                        kind: ExprKind::MethodCall { data: m },
+                        ..
+                    } if Self::is_select_join(m) => Self::select_join_case("_".to_string(), m),
                     // The select case forms drop the `CallArgMode`, so a
                     // reference argument would be silently downgraded to a value
                     // one — rejected here with the same code a plain
                     // `ch.send(&v)` / `sleep(&ms)` gets from the checker.
-                    Expr::MethodCall(m)
-                        if m.method.kind() == MethodName::Send && m.args.len() == 1 =>
-                    {
+                    Expr {
+                        kind: ExprKind::MethodCall { data: m },
+                        ..
+                    } if m.method.kind() == MethodName::Send && m.args.len() == 1 => {
                         let arg = m.args.remove(0);
                         if let CallArgMode::Reference { ampersand_span } = arg.mode {
                             return Err(Self::err_at(
@@ -1396,9 +1638,10 @@ impl Parser {
                             value: arg.expr,
                         }
                     }
-                    Expr::Call(c)
-                        if c.spawn.is_none() && c.callee == "sleep" && c.args.len() == 1 =>
-                    {
+                    Expr {
+                        kind: ExprKind::Call { data: c },
+                        ..
+                    } if c.spawn.is_none() && c.callee == "sleep" && c.args.len() == 1 => {
                         let arg = c.args.remove(0);
                         if let CallArgMode::Reference { ampersand_span } = arg.mode {
                             return Err(Self::err_at(
@@ -1439,11 +1682,13 @@ impl Parser {
         }
 
         self.expect(TokenKind::RBrace)?;
-        Ok(Expr::Select(SelectExpr {
-            cases,
+        Ok(Expr {
+            kind: ExprKind::Select {
+                data: SelectExpr { cases },
+            },
             span: start,
             id: ExprId::fresh(),
-        }))
+        })
     }
 
     /// `t.join()` / `t.join_result()` written as a select case. The parser
@@ -1541,13 +1786,17 @@ impl Parser {
             LambdaBody::Expr(Box::new(self.parse_expr()?))
         };
 
-        Ok(Expr::Lambda(Box::new(LambdaExpr {
-            params,
-            return_type,
-            body,
+        Ok(Expr {
+            kind: ExprKind::Lambda {
+                data: Box::new(LambdaExpr {
+                    params,
+                    return_type,
+                    body,
+                }),
+            },
             span: span.to(self.previous_span()),
             id: ExprId::fresh(),
-        })))
+        })
     }
 
     pub(super) fn parse_match_expr(&mut self) -> Result<Expr, Diagnostic> {
@@ -1669,14 +1918,18 @@ impl Parser {
         let end_span = self.current_span();
         self.expect(TokenKind::RBrace)?;
         let span = start.to(end_span);
-        Ok(Expr::Match(Box::new(MatchExpr {
-            block_arm_tail: false,
-            scrutinee: Box::new(scrutinee),
-            arms,
+        Ok(Expr {
+            kind: ExprKind::Match {
+                data: Box::new(MatchExpr {
+                    block_arm_tail: false,
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                    source: MatchSource::Match,
+                }),
+            },
             span,
             id: ExprId::fresh(),
-            source: MatchSource::Match,
-        })))
+        })
     }
 }
 

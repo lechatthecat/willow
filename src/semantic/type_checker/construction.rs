@@ -1,6 +1,7 @@
 //! Objects are constructed only with `new`; the call form `Class(args)` is
 //! rejected with a fix that keeps the written qualifier and type arguments.
 use super::*;
+use crate::parser::ast::ExprKind;
 
 pub(super) struct Construction<'a> {
     pub class_name: String,
@@ -13,15 +14,21 @@ pub(super) struct Construction<'a> {
 #[willow_continuations::checker]
 impl TypeChecker {
     pub(super) fn construction<'a>(expr: &'a Expr) -> Option<Construction<'a>> {
-        let Expr::New(n) = expr else {
+        let Expr {
+            kind: ExprKind::New { data: n },
+            span: _n_span,
+            id: _n_id,
+            ..
+        } = expr
+        else {
             return None;
         };
         Some(Construction {
             class_name: n.class_name.clone(),
             type_args: &n.type_args,
             args: &n.args,
-            id: n.id,
-            span: n.span,
+            id: _n_id.to_owned(),
+            span: _n_span.to_owned(),
         })
     }
 
@@ -34,14 +41,20 @@ impl TypeChecker {
         expr: &'a Expr,
     ) -> Option<(String, &'a [Type], &'a [CallArg])> {
         let (name, type_args, args) = match expr {
-            Expr::Call(c)
-                if self.symbols.lookup_var(&c.callee).is_none()
-                    && self.symbols.lookup_func(&c.callee).is_none()
-                    && !self.generics.functions.contains_key(&c.callee) =>
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } if self.symbols.lookup_var(&c.callee).is_none()
+                && self.symbols.lookup_func(&c.callee).is_none()
+                && !self.generics.functions.contains_key(&c.callee) =>
             {
                 (c.callee.clone(), c.type_args.as_slice(), c.args.as_slice())
             }
-            Expr::StaticCall(c) if !c.is_bare_member() => {
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                span: _c_span,
+                ..
+            } if !c.is_bare_member(_c_span.to_owned()) => {
                 let name = QualifiedName::join(&c.class, &c.method);
                 if self
                     .symbols

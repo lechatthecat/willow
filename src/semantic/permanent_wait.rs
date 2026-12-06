@@ -2,6 +2,7 @@
 //! region, never establishes safety. Summaries are built once; leaf task bodies
 //! are instantiated without recursive call expansion or repeated AST walks.
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::semantic::builtin_constructors::BuiltinConstructor;
 use std::collections::HashMap;
 
@@ -89,6 +90,10 @@ fn tracked(e: &Expr, types: &IdMap<ExprId, Type>) -> bool {
         .is_some_and(|t| matches!(t.id, B::Channel | B::Task | B::TaskResult))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the exhaustive expression dispatch and its source-order behavior together; named AST fields expand the patterns"
+)]
 fn summarize(
     f: &FunctionDecl,
     functions: &HashMap<&str, usize>,
@@ -147,16 +152,37 @@ fn summarize(
             AstEvent::Expr(e) => {
                 if !matches!(
                     e,
-                    Expr::Integer(..)
-                        | Expr::Char(..)
-                        | Expr::Float(..)
-                        | Expr::Bool(..)
-                        | Expr::String(..)
-                        | Expr::Var(..)
-                        | Expr::StaticCall(_)
-                        | Expr::MethodCall(_)
-                        | Expr::Call(_)
-                        | Expr::Print(..)
+                    Expr {
+                        kind: ExprKind::Integer { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Char { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Float { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Bool { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::String { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Var { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::StaticCall { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::MethodCall { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Call { .. },
+                        ..
+                    } | Expr {
+                        kind: ExprKind::Print { .. },
+                        ..
+                    }
                 ) {
                     return None;
                 }
@@ -171,57 +197,82 @@ fn summarize(
                         .is_some_and(|t| t.id == id)
                 };
                 match e {
-                    Expr::Var(name, ..) => out = *names.get(name.as_str())?,
-                    Expr::Call(_) | Expr::StaticCall(_)
-                        if resolved_calls
-                            .get(&e.id())
-                            .copied()
-                            .flatten()
-                            .is_some_and(|target| target.output().is_some()) =>
+                    Expr {
+                        kind: ExprKind::Var { name },
+                        ..
+                    } => out = *names.get(name.as_str())?,
+                    Expr {
+                        kind: ExprKind::Call { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::StaticCall { .. },
+                        ..
+                    } if resolved_calls
+                        .get(&e.id())
+                        .copied()
+                        .flatten()
+                        .is_some_and(|target| target.output().is_some()) =>
                     {
                         // The postorder walk already summarized the argument,
                         // including any receive/call. Output itself neither
                         // invalidates the region nor makes this a non-leaf body.
                         let value = match e {
-                            Expr::Call(c) => &c.args.first()?.expr,
-                            Expr::StaticCall(c) => &c.args.first()?.expr,
+                            Expr {
+                                kind: ExprKind::Call { data: c },
+                                ..
+                            } => &c.args.first()?.expr,
+                            Expr {
+                                kind: ExprKind::StaticCall { data: c },
+                                ..
+                            } => &c.args.first()?.expr,
                             _ => unreachable!(),
                         };
                         if tracked(value, types) {
                             summary.ops.push(Op::Escape(*values.get(&value.id())?));
                         }
                     }
-                    Expr::StaticCall(c)
-                        if builtin(e, B::Channel)
-                            && owners.get(&c.id).is_some_and(|owner| {
-                                matches!(
-                                    BuiltinConstructor::resolve(owner, &c.method),
-                                    Some(
-                                        BuiltinConstructor::Channel
-                                            | BuiltinConstructor::BoundedChannel
-                                    )
+                    Expr {
+                        kind: ExprKind::StaticCall { data: c },
+                        span: _c_span,
+                        id: _c_id,
+                        ..
+                    } if builtin(e, B::Channel)
+                        && owners.get(&_c_id.to_owned()).is_some_and(|owner| {
+                            matches!(
+                                BuiltinConstructor::resolve(owner, &c.method),
+                                Some(
+                                    BuiltinConstructor::Channel
+                                        | BuiltinConstructor::BoundedChannel
                                 )
-                            }) =>
+                            )
+                        }) =>
                     {
-                        let bounded = BuiltinConstructor::resolve(&owners[&c.id], &c.method)
-                            == Some(BuiltinConstructor::BoundedChannel);
+                        let bounded =
+                            BuiltinConstructor::resolve(&owners[&_c_id.to_owned()], &c.method)
+                                == Some(BuiltinConstructor::BoundedChannel);
                         summary.ops.push(Op::Channel {
                             out: slot,
-                            span: c.span,
+                            span: _c_span.to_owned(),
                             bounded,
                             safe_capacity: !bounded
-                                || matches!(c.args.first().map(|a| &a.expr), Some(Expr::Integer(n, ..)) if *n > 0),
+                                || matches!(c.args.first().map(|a| &a.expr), Some(Expr { kind: ExprKind::Integer { value: n }, .. }) if *n > 0),
                         });
                         out = slot;
                     }
-                    Expr::MethodCall(c) => {
+                    Expr {
+                        kind: ExprKind::MethodCall { data: c },
+                        span: _c_span,
+                        id: _c_id,
+                        ..
+                    } => {
                         let channel = *values.get(&c.object.id())?;
-                        match builtin_calls.get(&c.id)? {
+                        match builtin_calls.get(&_c_id.to_owned())? {
                             Intrinsic::ChannelRecv | Intrinsic::ChannelRecvOpt => {
                                 summary.ops.push(Op::Receive {
                                     out: slot,
                                     channel,
-                                    span: c.span,
+                                    span: _c_span.to_owned(),
                                 });
                                 // recv_opt carries an Option, not a Task handle.
                                 out = slot;
@@ -241,14 +292,18 @@ fn summarize(
                             {
                                 summary.ops.push(Op::Await {
                                     value: channel,
-                                    span: c.span,
+                                    span: _c_span.to_owned(),
                                 });
                             }
                             Intrinsic::ChannelClose => summary.ops.push(Op::Close(channel)),
                             _ => return None,
                         }
                     }
-                    Expr::Call(c) if !names.contains_key(c.callee.as_str()) => {
+                    Expr {
+                        kind: ExprKind::Call { data: c },
+                        span: _c_span,
+                        ..
+                    } if !names.contains_key(c.callee.as_str()) => {
                         let function = *functions.get(c.callee.as_str())?;
                         let args = c
                             .args
@@ -265,7 +320,7 @@ fn summarize(
                                 out: slot,
                                 function,
                                 args,
-                                span: c.span,
+                                span: _c_span.to_owned(),
                             });
                             out = slot;
                         } else {
@@ -273,16 +328,34 @@ fn summarize(
                         }
                         summary.leaf = false;
                     }
-                    Expr::Print(value, ..) => {
+                    Expr {
+                        kind: ExprKind::Print { expr: value, .. },
+                        ..
+                    } => {
                         if tracked(value, types) {
                             summary.ops.push(Op::Escape(*values.get(&value.id())?));
                         }
                     }
-                    Expr::Integer(..)
-                    | Expr::Char(..)
-                    | Expr::Float(..)
-                    | Expr::Bool(..)
-                    | Expr::String(..) => {}
+                    Expr {
+                        kind: ExprKind::Integer { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Char { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Float { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Bool { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::String { .. },
+                        ..
+                    } => {}
                     _ => return None,
                 }
                 if out == slot {

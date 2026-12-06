@@ -28,6 +28,7 @@
 //! may be `&mut`. The analysis over-approximates writes (never misses one), so
 //! it can only make fewer classes `Sync`.
 
+use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
 use std::collections::{HashMap, HashSet};
 
@@ -522,11 +523,11 @@ struct Collector<'a> {
 }
 
 fn is_self(expr: &Expr) -> bool {
-    matches!(expr, Expr::Var(name, ..) if name == "self")
+    matches!(expr, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
 }
 
 fn is_super(expr: &Expr) -> bool {
-    matches!(expr, Expr::Var(name, ..) if name == "super")
+    matches!(expr, Expr { kind: ExprKind::Var { name }, .. } if name == "super")
 }
 
 impl Collector<'_> {
@@ -543,10 +544,16 @@ impl Collector<'_> {
 
     fn receiver(&self, expr: &Expr) -> Option<String> {
         match expr {
-            Expr::New(call) if !self.type_params.contains(call.class_name.as_str()) => {
+            Expr {
+                kind: ExprKind::New { data: call },
+                ..
+            } if !self.type_params.contains(call.class_name.as_str()) => {
                 Some(call.class_name.clone())
             }
-            Expr::Var(name, ..) => self.bindings.get(name).cloned().flatten(),
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => self.bindings.get(name).cloned().flatten(),
             _ => None,
         }
     }
@@ -610,7 +617,10 @@ impl Collector<'_> {
     fn record_reference_args(&mut self, args: &[CallArg]) {
         for arg in args {
             if matches!(arg.mode, CallArgMode::Reference { .. })
-                && let Expr::FieldAccess(object, field, ..) = &arg.expr
+                && let Expr {
+                    kind: ExprKind::FieldAccess { object, field },
+                    ..
+                } = &arg.expr
             {
                 self.record(object, field);
             }
@@ -638,9 +648,10 @@ impl EscapeScan {
                     walk.push(AstEvent::Expr(&assign.value));
                 }
                 AstEvent::Stmt(Stmt::SuperInit(_)) => scan.super_init = true,
-                AstEvent::Expr(Expr::FieldAccess(object, ..)) if is_self(object) => {
-                    walk.skip_children()
-                }
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::FieldAccess { object, .. },
+                    ..
+                }) if is_self(object) => walk.skip_children(),
                 // `super.m(…)` runs a base method on `self`.
                 AstEvent::Expr(expr) if is_self(expr) || is_super(expr) => scan.escaped = true,
                 _ => {}
@@ -687,10 +698,22 @@ impl Collector<'_> {
                     self.record(&assign.object, &assign.field)
                 }
                 AstEvent::Stmt(Stmt::SuperInit(init)) => self.record_reference_args(&init.args),
-                AstEvent::Expr(Expr::Call(call)) => self.record_reference_args(&call.args),
-                AstEvent::Expr(Expr::MethodCall(call)) => self.record_reference_args(&call.args),
-                AstEvent::Expr(Expr::StaticCall(call)) => self.record_reference_args(&call.args),
-                AstEvent::Expr(Expr::New(new)) => self.record_reference_args(&new.args),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                }) => self.record_reference_args(&call.args),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::MethodCall { data: call },
+                    ..
+                }) => self.record_reference_args(&call.args),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                }) => self.record_reference_args(&call.args),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::New { data: new },
+                    ..
+                }) => self.record_reference_args(&new.args),
                 AstEvent::Lambda(lambda) => {
                     // Parameters bind with their annotated types instead of
                     // the walker's untyped bindings; the scope's exit closes

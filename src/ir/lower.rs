@@ -21,6 +21,7 @@
 //! rather than silently dropping work, so later slices can extend coverage
 //! incrementally without changing behavior.
 
+use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 pub(super) mod defer_stability;
 mod expressions;
@@ -1265,12 +1266,17 @@ fn lower_block(
         // Operand temporaries preserve call evaluation order and managed roots;
         // the length must be read after evaluating the argument.
         if let Stmt::Expr(statement) = stmt
-            && let Expr::MethodCall(call) = &statement.expr
+            && let Expr {
+                kind: ExprKind::MethodCall { data: call },
+                span: _call_span,
+                id: _call_id,
+                ..
+            } = &statement.expr
             && call.args.len() == 1
             && ctx
                 .tables
                 .static_call_classes
-                .and_then(|owners| owners.get(&call.id))
+                .and_then(|owners| owners.get(&_call_id.to_owned()))
                 .and_then(|owner| {
                     ctx.tables
                         .symbols
@@ -1285,7 +1291,7 @@ fn lower_block(
             let object = lower_expr(&call.object, ctx)?;
             let Type::Array(ref element) = object.ty.to_source() else {
                 return Err(unsupported(
-                    call.span,
+                    _call_span.to_owned(),
                     "storage append requires an array receiver",
                 ));
             };
@@ -1299,31 +1305,31 @@ fn lower_block(
             let receiver = HirExpr {
                 kind: HirExprKind::Var(receiver_name.clone()),
                 ty: object.ty.clone(),
-                span: call.span,
+                span: _call_span.to_owned(),
             };
             let argument = HirExpr {
                 kind: HirExprKind::Var(value_name.clone()),
                 ty: (**element).clone().into(),
-                span: call.span,
+                span: _call_span.to_owned(),
             };
             let index = HirExpr {
                 kind: HirExprKind::Var(index_name.clone()),
                 ty: Type::I64,
-                span: call.span,
+                span: _call_span.to_owned(),
             };
             out.push(HirStmt::Let {
                 name: receiver_name,
                 mutable: false,
                 ty: object.ty.clone(),
                 value: object,
-                span: call.span,
+                span: _call_span.to_owned(),
             });
             out.push(HirStmt::Let {
                 name: value_name,
                 mutable: false,
                 ty: argument.ty.clone(),
                 value,
-                span: call.span,
+                span: _call_span.to_owned(),
             });
             out.push(HirStmt::Let {
                 name: index_name,
@@ -1340,9 +1346,9 @@ fn lower_block(
                         super_class: None,
                     },
                     ty: Type::I64,
-                    span: call.span,
+                    span: _call_span.to_owned(),
                 },
-                span: call.span,
+                span: _call_span.to_owned(),
             });
             let length = HirExpr {
                 kind: HirExprKind::Binary {
@@ -1351,11 +1357,11 @@ fn lower_block(
                     rhs: Box::new(HirExpr {
                         kind: HirExprKind::Int(1),
                         ty: Type::I64,
-                        span: call.span,
+                        span: _call_span.to_owned(),
                     }),
                 },
                 ty: Type::I64,
-                span: call.span,
+                span: _call_span.to_owned(),
             };
             out.push(HirStmt::Expr(HirExpr {
                 kind: HirExprKind::MethodCall {
@@ -1368,13 +1374,13 @@ fn lower_block(
                     super_class: None,
                 },
                 ty: Type::Void,
-                span: call.span,
+                span: _call_span.to_owned(),
             }));
             out.push(HirStmt::IndexAssign {
                 array: receiver,
                 index,
                 value: argument,
-                span: call.span,
+                span: _call_span.to_owned(),
             });
             continue;
         }

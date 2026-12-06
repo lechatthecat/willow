@@ -1907,7 +1907,11 @@ mod tests {
         };
         let mut placeholders = 0;
         for event in AstWalk::new(AstEvent::Block(&stored.body)) {
-            if let AstEvent::Expr(Expr::Lambda(lambda)) = event {
+            if let AstEvent::Expr(Expr {
+                kind: ExprKind::Lambda { data: lambda },
+                ..
+            }) = event
+            {
                 assert!(matches!(&lambda.body, LambdaBody::Block(b) if b.stmts.is_empty()));
                 placeholders += 1;
             }
@@ -1925,17 +1929,24 @@ mod tests {
         let mut joins = 0;
         for event in roots(&normalized).into_iter().flat_map(AstWalk::new) {
             match event {
-                AstEvent::Expr(Expr::Lambda(_)) => lambdas += 1,
-                AstEvent::Expr(Expr::Call(call)) if call.callee == "fetch" => {
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Lambda { .. },
+                    ..
+                }) => lambdas += 1,
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                }) if call.callee == "fetch" => {
                     if call.spawn.is_some() {
                         spawned_fetches += 1;
                     } else {
                         ordinary_fetches += 1;
                     }
                 }
-                AstEvent::Expr(Expr::MethodCall(call)) if call.method.as_str() == "join" => {
-                    joins += 1
-                }
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::MethodCall { data: call },
+                    ..
+                }) if call.method.as_str() == "join" => joins += 1,
                 _ => {}
             }
         }

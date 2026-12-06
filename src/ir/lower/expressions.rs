@@ -1,5 +1,6 @@
 //! Expression lowering and pattern binding.
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 use crate::semantic::intrinsics::{FreeBuiltin, OutputBuiltin};
 
@@ -29,13 +30,28 @@ use crate::semantic::intrinsics::{FreeBuiltin, OutputBuiltin};
 pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagnostic> {
     // Operator lowering checks/transcribes every operator, including the root.
     // Do not read and clone the root's type twice.
-    let checked_type = if matches!(expr, Expr::Binary(_) | Expr::Unary(_)) {
+    let checked_type = if matches!(
+        expr,
+        Expr {
+            kind: ExprKind::Binary { .. },
+            ..
+        } | Expr {
+            kind: ExprKind::Unary { .. },
+            ..
+        }
+    ) {
         None
     } else {
         required_expr_type(expr.id(), expr.span(), ctx)?
     };
     if ctx.tables.checked
-        && matches!(expr, Expr::Lambda(_))
+        && matches!(
+            expr,
+            Expr {
+                kind: ExprKind::Lambda { .. },
+                ..
+            }
+        )
         && !ctx
             .tables
             .lambda_captures
@@ -44,7 +60,16 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
         return Err(missing_fact(expr.span(), "lambda captures"));
     }
     if ctx.tables.checked
-        && matches!(expr, Expr::StaticCall(_) | Expr::StaticField(_))
+        && matches!(
+            expr,
+            Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::StaticField { .. },
+                ..
+            }
+        )
         && !ctx
             .tables
             .static_call_classes
@@ -52,18 +77,32 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
     {
         return Err(missing_fact(expr.span(), "static target"));
     }
-    if matches!(expr, Expr::Call(_) | Expr::StaticCall(_))
-        && let Some(output) = ctx
-            .tables
-            .analysis_calls
-            .and_then(|calls| calls.get(&expr.id()))
-            .copied()
-            .flatten()
-            .and_then(|target| target.output())
+    if matches!(
+        expr,
+        Expr {
+            kind: ExprKind::Call { .. },
+            ..
+        } | Expr {
+            kind: ExprKind::StaticCall { .. },
+            ..
+        }
+    ) && let Some(output) = ctx
+        .tables
+        .analysis_calls
+        .and_then(|calls| calls.get(&expr.id()))
+        .copied()
+        .flatten()
+        .and_then(|target| target.output())
     {
         let args = match expr {
-            Expr::Call(c) => &c.args,
-            Expr::StaticCall(c) => &c.args,
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } => &c.args,
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } => &c.args,
             _ => unreachable!(),
         };
         let spawned = expr.spawn_keyword().is_some();
@@ -96,14 +135,16 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
     // lexical/function scopes before recognizing prelude output.
     if !ctx.tables.checked {
         let site = match expr {
-            Expr::Call(c)
-                if ctx.lookup(&c.callee).is_none() && !ctx.fn_returns.contains_key(&c.callee) =>
-            {
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } if ctx.lookup(&c.callee).is_none() && !ctx.fn_returns.contains_key(&c.callee) => {
                 Some((c.callee.clone(), c.args.as_slice()))
             }
-            Expr::StaticCall(c) => {
-                Some((QualifiedName::join(&c.class, &c.method), c.args.as_slice()))
-            }
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } => Some((QualifiedName::join(&c.class, &c.method), c.args.as_slice())),
             _ => None,
         };
         if let Some((name, args)) = site
@@ -156,9 +197,48 @@ fn lower_expr_inner(
             .as_ref()
             .and_then(|ty| builtin_types::unary_arg(ty, B::Task).cloned());
         let call = match expr {
-            Expr::Call(c) => lower_call_expr(c, call_type, ctx)?,
-            Expr::MethodCall(m) => lower_method_call_expr(m, call_type, ctx)?,
-            Expr::StaticCall(s) => lower_static_call_expr(s, call_type, ctx)?,
+            Expr {
+                kind: ExprKind::Call { data: c },
+                span: _c_span,
+                id: _c_id,
+                ..
+            } => lower_call_expr(
+                Expr {
+                    span: _c_span.to_owned(),
+                    id: _c_id.to_owned(),
+                    kind: c,
+                },
+                call_type,
+                ctx,
+            )?,
+            Expr {
+                kind: ExprKind::MethodCall { data: m },
+                span: _m_span,
+                id: _m_id,
+                ..
+            } => lower_method_call_expr(
+                Expr {
+                    span: _m_span.to_owned(),
+                    id: _m_id.to_owned(),
+                    kind: m,
+                },
+                call_type,
+                ctx,
+            )?,
+            Expr {
+                kind: ExprKind::StaticCall { data: s },
+                span: _s_span,
+                id: _s_id,
+                ..
+            } => lower_static_call_expr(
+                Expr {
+                    span: _s_span.to_owned(),
+                    id: _s_id.to_owned(),
+                    kind: s,
+                },
+                call_type,
+                ctx,
+            )?,
             _ => unreachable!("only calls carry a spawn keyword"),
         };
         let call = spawned_builtin_thunk(call, expr.id(), ctx);
@@ -172,59 +252,248 @@ fn lower_expr_inner(
         });
     }
     match expr {
-        Expr::Integer(n, span, _) => Ok(lit(
+        Expr {
+            kind: ExprKind::Integer { value: n },
+            span,
+            ..
+        } => Ok(lit(
             HirExprKind::Int(*n as i64),
             ctx.normalize(checked_type.as_ref().unwrap_or(&Type::I64)),
             *span,
         )),
-        Expr::Char(c, span, _) => Ok(lit(
+        Expr {
+            kind: ExprKind::Char { value: c },
+            span,
+            ..
+        } => Ok(lit(
             HirExprKind::Int(i64::from(u32::from(*c))),
             ctx.normalize(checked_type.as_ref().unwrap_or(&Type::Char)),
             *span,
         )),
-        Expr::Float(f, span, _) => Ok(lit(
+        Expr {
+            kind: ExprKind::Float { value: f },
+            span,
+            ..
+        } => Ok(lit(
             HirExprKind::Float(*f),
             ctx.normalize(checked_type.as_ref().unwrap_or(&Type::F64)),
             *span,
         )),
-        Expr::Bool(b, span, _) => Ok(lit(
+        Expr {
+            kind: ExprKind::Bool { value: b },
+            span,
+            ..
+        } => Ok(lit(
             HirExprKind::Bool(*b),
             ctx.normalize(checked_type.as_ref().unwrap_or(&Type::Bool)),
             *span,
         )),
-        Expr::String(s, span, _) => Ok(lit(
+        Expr {
+            kind: ExprKind::String { value: s },
+            span,
+            ..
+        } => Ok(lit(
             HirExprKind::Str(s.clone()),
             ctx.normalize(checked_type.as_ref().unwrap_or(&Type::String)),
             *span,
         )),
-        Expr::Var(name, span, id) => lower_var_expr(*id, name, *span, checked_type, ctx),
-        Expr::Binary(_) | Expr::Unary(_) => lower_operator_tree(expr, ctx),
-        Expr::Call(c) => lower_call_expr(c, checked_type, ctx),
-        Expr::Print(inner, newline, span, _) => {
-            lower_print_expr(&[inner.as_ref()], *newline, *span, checked_type, ctx)
+        Expr {
+            kind: ExprKind::Var { name },
+            span,
+            id,
+            ..
+        } => lower_var_expr(*id, name, *span, checked_type, ctx),
+        Expr {
+            kind: ExprKind::Binary { .. },
+            ..
         }
-        Expr::ArrayLiteral(elements, span, _) => {
-            lower_array_literal_expr(elements, *span, checked_type, ctx)
-        }
-        Expr::Index(array, index, span, _) => {
-            lower_index_expr(array, index, *span, checked_type, ctx)
-        }
-        Expr::Ternary(t) => lower_ternary_expr(t, checked_type, ctx),
-        Expr::New(n) => lower_new_expr(n, checked_type, ctx),
-        Expr::FieldAccess(object, field, span, _) => {
-            lower_field_access_expr(object, field, *span, checked_type, ctx)
-        }
-        Expr::MethodCall(m) => lower_method_call_expr(m, checked_type, ctx),
-        Expr::ObjectLiteral(o) => lower_object_literal_expr(o, checked_type, ctx),
-        Expr::StaticField(s) => lower_static_field_expr(s, checked_type, ctx),
-        Expr::StaticCall(s) => lower_static_call_expr(s, checked_type, ctx),
-        Expr::Range(r) => lower_range_expr(r, checked_type, ctx),
-        Expr::Select(select) => lower_select_expr(select, checked_type, ctx),
-        Expr::TryPropagate(inner, span, _) => {
-            lower_try_propagate_expr(inner, *span, checked_type, ctx)
-        }
-        Expr::Lambda(l) => lower_lambda_expr(l, checked_type, ctx),
-        Expr::Match(m) => lower_match(m, checked_type, ctx),
+        | Expr {
+            kind: ExprKind::Unary { .. },
+            ..
+        } => lower_operator_tree(expr, ctx),
+        Expr {
+            kind: ExprKind::Call { data: c },
+            span: _c_span,
+            id: _c_id,
+            ..
+        } => lower_call_expr(
+            Expr {
+                span: _c_span.to_owned(),
+                id: _c_id.to_owned(),
+                kind: c,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            kind:
+                ExprKind::Print {
+                    expr: inner,
+                    newline,
+                },
+            span,
+            ..
+        } => lower_print_expr(&[inner.as_ref()], *newline, *span, checked_type, ctx),
+        Expr {
+            kind: ExprKind::ArrayLiteral { elements },
+            span,
+            ..
+        } => lower_array_literal_expr(elements, *span, checked_type, ctx),
+        Expr {
+            kind: ExprKind::Index { array, index },
+            span,
+            ..
+        } => lower_index_expr(array, index, *span, checked_type, ctx),
+        Expr {
+            id: _t_id,
+            kind: ExprKind::Ternary { data: t },
+            span: _t_span,
+            ..
+        } => lower_ternary_expr(
+            Expr {
+                span: _t_span.to_owned(),
+                id: _t_id.to_owned(),
+                kind: t,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            id: _n_id,
+            kind: ExprKind::New { data: n },
+            span: _n_span,
+            ..
+        } => lower_new_expr(
+            Expr {
+                span: _n_span.to_owned(),
+                id: _n_id.to_owned(),
+                kind: n,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            kind: ExprKind::FieldAccess { object, field },
+            span,
+            ..
+        } => lower_field_access_expr(object, field, *span, checked_type, ctx),
+        Expr {
+            kind: ExprKind::MethodCall { data: m },
+            span: _m_span,
+            id: _m_id,
+            ..
+        } => lower_method_call_expr(
+            Expr {
+                span: _m_span.to_owned(),
+                id: _m_id.to_owned(),
+                kind: m,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            id: _o_id,
+            kind: ExprKind::ObjectLiteral { data: o },
+            span: _o_span,
+            ..
+        } => lower_object_literal_expr(
+            Expr {
+                span: _o_span.to_owned(),
+                id: _o_id.to_owned(),
+                kind: o,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            kind: ExprKind::StaticField { data: s },
+            span: _s_span,
+            id: _s_id,
+            ..
+        } => lower_static_field_expr(
+            Expr {
+                span: _s_span.to_owned(),
+                id: _s_id.to_owned(),
+                kind: s,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            kind: ExprKind::StaticCall { data: s },
+            span: _s_span,
+            id: _s_id,
+            ..
+        } => lower_static_call_expr(
+            Expr {
+                span: _s_span.to_owned(),
+                id: _s_id.to_owned(),
+                kind: s,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            id: _r_id,
+            kind: ExprKind::Range { data: r },
+            span: _r_span,
+            ..
+        } => lower_range_expr(
+            Expr {
+                span: _r_span.to_owned(),
+                id: _r_id.to_owned(),
+                kind: r,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            id: _select_id,
+            kind: ExprKind::Select { data: select },
+            span: _select_span,
+            ..
+        } => lower_select_expr(
+            Expr {
+                span: _select_span.to_owned(),
+                id: _select_id.to_owned(),
+                kind: select,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            kind: ExprKind::TryPropagate { expr: inner },
+            span,
+            ..
+        } => lower_try_propagate_expr(inner, *span, checked_type, ctx),
+        Expr {
+            kind: ExprKind::Lambda { data: l },
+            span: _l_span,
+            id: _l_id,
+            ..
+        } => lower_lambda_expr(
+            Expr {
+                span: _l_span.to_owned(),
+                id: _l_id.to_owned(),
+                kind: l,
+            },
+            checked_type,
+            ctx,
+        ),
+        Expr {
+            id: _m_id,
+            kind: ExprKind::Match { data: m },
+            span: _m_span,
+            ..
+        } => lower_match(
+            Expr {
+                span: _m_span.to_owned(),
+                id: _m_id.to_owned(),
+                kind: m,
+            },
+            checked_type,
+            ctx,
+        ),
     }
 }
 
@@ -486,10 +755,10 @@ fn lower_var_expr(
 fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagnostic> {
     enum Step<'a> {
         Enter(&'a Expr),
-        Binary(&'a BinaryExpr),
-        ShortCircuitRhs(&'a BinaryExpr),
+        Binary(Expr<&'a BinaryExpr>),
+        ShortCircuitRhs(Expr<&'a BinaryExpr>),
         ResumeRegistrations,
-        Unary(&'a UnaryExpr),
+        Unary(Expr<&'a UnaryExpr>),
     }
     let mut work = vec![Step::Enter(expr)];
     let mut values: Vec<HirExpr> = Vec::new();
@@ -548,7 +817,11 @@ fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagn
             }
         };
         match expr {
-            Expr::Binary(binary) => {
+            Expr {
+                kind: ExprKind::Binary { data: binary },
+                ..
+            } => {
+                let binary = expr.with_kind(&**binary);
                 work.push(Step::Binary(binary));
                 if matches!(binary.op, BinOp::And | BinOp::Or) && !ctx.deferred_callees.skipped {
                     work.push(Step::ShortCircuitRhs(binary));
@@ -557,11 +830,21 @@ fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagn
                 }
                 work.push(Step::Enter(&binary.lhs));
             }
-            Expr::Unary(unary) => {
+            Expr {
+                kind: ExprKind::Unary { data: unary },
+                span: _unary_span,
+                id: _unary_id,
+                ..
+            } => {
+                let unary = expr.with_kind(&**unary);
                 if unary.op == UnaryOp::Neg
-                    && let Expr::Integer(n, _, _) = &unary.expr
+                    && let Expr {
+                        kind: ExprKind::Integer { value: n },
+                        ..
+                    } = &unary.expr
                 {
-                    let ty = required_expr_type(unary.id, unary.span, ctx)?.unwrap_or(Type::I64);
+                    let ty = required_expr_type(_unary_id.to_owned(), _unary_span.to_owned(), ctx)?
+                        .unwrap_or(Type::I64);
                     values.push(lit(
                         HirExprKind::Int((-*n) as i64),
                         if work.is_empty() {
@@ -569,7 +852,7 @@ fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagn
                         } else {
                             ty
                         },
-                        unary.span,
+                        _unary_span.to_owned(),
                     ));
                     continue;
                 }
@@ -607,7 +890,7 @@ fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagn
     lower_value_args
 )]
 fn lower_call_expr(
-    c: &CallExpr,
+    c: Expr<&CallExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -678,7 +961,11 @@ fn lower_call_expr(
         if c.args.len() != 3 || !c.type_args.is_empty() {
             return Err(unsupported(c.span, "malformed quantified expression"));
         }
-        let Expr::Lambda(predicate) = &c.args[2].expr else {
+        let Expr {
+            kind: ExprKind::Lambda { data: predicate },
+            ..
+        } = &c.args[2].expr
+        else {
             return Err(unsupported(c.span, "quantifier predicate binder"));
         };
         let crate::parser::ast::LambdaBody::Expr(body) = &predicate.body else {
@@ -1091,7 +1378,7 @@ fn lower_index_expr(
     lower_value_args
 )]
 fn lower_ternary_expr(
-    t: &TernaryExpr,
+    t: Expr<&TernaryExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -1150,7 +1437,7 @@ fn lower_ternary_expr(
     lower_value_args
 )]
 fn lower_new_expr(
-    n: &NewExpr,
+    n: Expr<&NewExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -1236,7 +1523,7 @@ fn lower_field_access_expr(
     lower_value_args
 )]
 fn lower_method_call_expr(
-    m: &MethodCallExpr,
+    m: Expr<&MethodCallExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -1255,7 +1542,12 @@ fn lower_method_call_expr(
 
     // `super.method(args)`: the receiver is `self`, and the checker typed the
     // `super` receiver as the base class whose implementation is called.
-    if let Expr::Var(name, span, id) = &m.object
+    if let Expr {
+        kind: ExprKind::Var { name },
+        span,
+        id,
+        ..
+    } = &m.object
         && name == "super"
         && ctx.lookup("super").is_none()
     {
@@ -1393,7 +1685,7 @@ fn lower_method_call_expr(
     lower_value_args
 )]
 fn lower_object_literal_expr(
-    o: &ObjectLiteralExpr,
+    o: Expr<&ObjectLiteralExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -1411,7 +1703,7 @@ fn lower_object_literal_expr(
 
 #[inline(never)]
 fn lower_static_field_expr(
-    s: &StaticFieldExpr,
+    s: Expr<&StaticFieldExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -1495,7 +1787,7 @@ fn lower_static_field_expr(
     lower_value_args
 )]
 fn lower_static_call_expr(
-    s: &StaticCallExpr,
+    s: Expr<&StaticCallExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -1514,7 +1806,7 @@ fn lower_static_call_expr(
     // `config::LIMIT`: an uppercase bare member parses like a fieldless
     // variant; a module's `const` takes precedence, as in the checker.
     //
-    if s.is_bare_member()
+    if s.is_bare_member(s.span)
         && let Some(value) = ctx.tables.module_constant(&s.class, &s.method)
     {
         return Ok(lit(
@@ -1525,7 +1817,7 @@ fn lower_static_call_expr(
     }
     // A bare uppercase member on a class is a property, just like a
     // lowercase StaticField. Keep explicit `Member()` calls distinct.
-    if s.is_bare_member() {
+    if s.is_bare_member(s.span) {
         let resolved = ctx.tables.static_call_class(&s.id, &s.class);
         let class = if is_self_type_name(&resolved) {
             ctx.current_class.as_deref().unwrap_or(&resolved)
@@ -1539,11 +1831,13 @@ fn lower_static_call_expr(
                 .is_some_and(|symbols| symbols.lookup_class(class).is_some())
         {
             return lower_static_field_expr(
-                &StaticFieldExpr {
-                    id: s.id,
-                    class: s.class.clone(),
-                    field: s.method.clone(),
+                Expr {
                     span: s.span,
+                    id: s.id,
+                    kind: &StaticFieldExpr {
+                        class: s.class.clone(),
+                        field: s.method.clone(),
+                    },
                 },
                 checked_type,
                 ctx,
@@ -1605,7 +1899,7 @@ fn lower_static_call_expr(
     lower_value_args
 )]
 fn lower_range_expr(
-    r: &RangeExpr,
+    r: Expr<&RangeExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -1646,7 +1940,7 @@ fn lower_range_expr(
     lower_value_args
 )]
 fn lower_select_expr(
-    select: &SelectExpr,
+    select: Expr<&SelectExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -1818,7 +2112,7 @@ fn lower_try_propagate_expr(
     lower_value_args
 )]
 fn lower_lambda_expr(
-    l: &LambdaExpr,
+    l: Expr<&LambdaExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {
@@ -2048,7 +2342,7 @@ fn enum_variant_value_type(
     lower_value_args
 )]
 fn lower_match(
-    m: &crate::parser::ast::MatchExpr,
+    m: Expr<&crate::parser::ast::MatchExpr>,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
 ) -> Result<HirExpr, Diagnostic> {

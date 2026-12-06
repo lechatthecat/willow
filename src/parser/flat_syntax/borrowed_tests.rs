@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::parser::ownership::CLONED_EXPR_NODES;
 
 #[test]
@@ -86,24 +87,34 @@ fn borrowed_flat_wire_matches_owned_wire_across_syntax_forms() {
 fn borrowed_flat_wire_copies_only_branch_shells_with_linear_work() {
     for deep in [false, true] {
         for count in [8, 32, 128, 512, 2048] {
-            let leaf = || Expr::String("retained payload".into(), Span::dummy(), ExprId::fresh());
+            let leaf = || Expr {
+                kind: ExprKind::String {
+                    value: "retained payload".into(),
+                },
+                span: Span::dummy(),
+                id: ExprId::fresh(),
+            };
             let expr = if deep {
                 let mut expr = leaf();
                 for _ in 0..count {
-                    expr = Expr::Index(
-                        Box::new(expr),
-                        Box::new(leaf()),
-                        Span::dummy(),
-                        ExprId::fresh(),
-                    );
+                    expr = Expr {
+                        kind: ExprKind::Index {
+                            array: Box::new(expr),
+                            index: Box::new(leaf()),
+                        },
+                        span: Span::dummy(),
+                        id: ExprId::fresh(),
+                    };
                 }
                 expr
             } else {
-                Expr::ArrayLiteral(
-                    (0..count).map(|_| leaf()).collect(),
-                    Span::dummy(),
-                    ExprId::fresh(),
-                )
+                Expr {
+                    kind: ExprKind::ArrayLiteral {
+                        elements: (0..count).map(|_| leaf()).collect(),
+                    },
+                    span: Span::dummy(),
+                    id: ExprId::fresh(),
+                }
             };
             CLONED_EXPR_NODES.set(0);
             SERIALIZED_EXPR_NODES.set(0);
@@ -134,16 +145,106 @@ fn borrowed_flat_wire_preserves_source_on_serializer_failure() {
             Ok(())
         }
     }
-    let expr = Expr::ArrayLiteral(
-        vec![Expr::String(
-            "original".into(),
-            Span::dummy(),
-            ExprId::fresh(),
-        )],
-        Span::dummy(),
-        ExprId::fresh(),
-    );
+    let expr = Expr {
+        kind: ExprKind::ArrayLiteral {
+            elements: vec![Expr {
+                kind: ExprKind::String {
+                    value: "original".into(),
+                },
+                span: Span::dummy(),
+                id: ExprId::fresh(),
+            }],
+        },
+        span: Span::dummy(),
+        id: ExprId::fresh(),
+    };
     let before = serde_json::to_vec(&expr).unwrap();
     assert!(serde_json::to_writer(Reject, &expr).is_err());
     assert_eq!(serde_json::to_vec(&expr).unwrap(), before);
+}
+
+#[test]
+fn expression_header_preserves_legacy_wire_and_semantic_keys() {
+    let mut variants = std::collections::HashSet::new();
+    let fixtures: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../tests/fixtures/expression_wire.json")).unwrap();
+    for fixture in fixtures {
+        let source = fixture["source"].as_str().unwrap();
+        let wire = fixture["wire"].as_str().unwrap();
+        let restored: Program = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_string(&restored).unwrap(), wire, "{source}");
+        let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
+        let (parsed, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        assert_eq!(
+            crate::compiler_db::syntax::without_ids(&parsed),
+            crate::compiler_db::syntax::without_ids(&restored),
+            "{source}",
+        );
+        let mut nodes = Vec::new();
+        let Item::Function(function) = &restored.items[0] else {
+            panic!("function")
+        };
+        nodes.extend(function.body.stmts.iter().map(NodeRef::Stmt));
+        while let Some(node) = nodes.pop() {
+            if let NodeRef::Expr(expr) = node {
+                variants.insert(std::mem::discriminant(&expr.kind));
+                assert_eq!(expr.id(), expr.id);
+                assert_eq!(expr.span(), expr.span);
+                let copy = expr.clone();
+                assert_eq!(copy.id(), expr.id());
+                assert_eq!(
+                    serde_json::to_vec(&copy).unwrap(),
+                    serde_json::to_vec(expr).unwrap()
+                );
+                if let ExprKind::Lambda { data } = &expr.kind {
+                    let typed = expr.with_kind((**data).clone());
+                    let typed_wire = serde_json::to_vec(&typed).unwrap();
+                    let decoded: Expr<LambdaExpr> = serde_json::from_slice(&typed_wire).unwrap();
+                    assert_eq!(decoded.id, expr.id);
+                    assert_eq!(decoded.span, expr.span);
+                    assert_eq!(serde_json::to_vec(&decoded).unwrap(), typed_wire);
+                }
+            }
+            node.for_each_child(|child| nodes.push(child));
+        }
+    }
+    // Print is compiler-built; parsed println calls use the ordinary Call form.
+    assert_eq!(variants.len(), 23);
+    println!(
+        "Expr={} BinaryExpr={} CallExpr={} AstEvent={}",
+        std::mem::size_of::<Expr>(),
+        std::mem::size_of::<BinaryExpr>(),
+        std::mem::size_of::<CallExpr>(),
+        std::mem::size_of::<crate::parser::iter::AstEvent<'_>>()
+    );
+}
+
+#[test]
+fn expression_header_print_wire_uses_parent_identity_and_span() {
+    let child = Expr {
+        kind: ExprKind::Integer { value: 42 },
+        span: Span::new(8, 10, 1, 9),
+        id: ExprId::fresh(),
+    };
+    let root = Expr {
+        kind: ExprKind::Print {
+            expr: Box::new(child),
+            newline: true,
+        },
+        span: Span::new(0, 11, 1, 1),
+        id: ExprId::fresh(),
+    };
+    let wire = serde_json::to_value(&root).unwrap();
+    let fields = wire["nodes"][0]["shell"]["Expr"]["Print"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fields.len(), 4);
+    assert_eq!(fields[1], true);
+    assert_eq!(fields[2], serde_json::to_value(root.span).unwrap());
+    assert_eq!(fields[3], serde_json::to_value(root.id).unwrap());
+    let restored: Expr = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(restored.id(), root.id());
+    assert_eq!(restored.span(), root.span());
+    assert_eq!(serde_json::to_value(restored).unwrap(), wire);
 }

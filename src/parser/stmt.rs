@@ -2,6 +2,7 @@ use super::Parser;
 use super::ast::*;
 use crate::diagnostics::{Diagnostic, ErrorCode, FixSuggestion, Label, Severity, Span};
 use crate::lexer::token::TokenKind;
+use crate::parser::ast::ExprKind;
 
 #[willow_continuations::parser]
 impl Parser {
@@ -35,7 +36,11 @@ impl Parser {
                         }
                     }
                     Stmt::Expr(ExprStmt {
-                        expr: Expr::Match(m),
+                        expr:
+                            Expr {
+                                kind: ExprKind::Match { data: m },
+                                ..
+                            },
                         ..
                     }) if matches!(
                         m.source,
@@ -141,7 +146,11 @@ impl Parser {
                         init,
                         span,
                     }));
-                    init = Expr::Var(name, span, ExprId::fresh());
+                    init = Expr {
+                        kind: ExprKind::Var { name },
+                        span,
+                        id: ExprId::fresh(),
+                    };
                 }
                 self.default_import_usage.bind_pattern(&pattern);
                 tuple_scopes.push((std::mem::take(&mut stmts), pattern, init, else_block, span));
@@ -161,18 +170,28 @@ impl Parser {
                     unreachable!()
                 };
                 let span = binding.span;
-                let object = Expr::Var(binding.name.clone(), span, ExprId::fresh());
+                let object = Expr {
+                    kind: ExprKind::Var {
+                        name: binding.name.clone(),
+                    },
+                    span,
+                    id: ExprId::fresh(),
+                };
                 stmts.push(statement);
                 stmts.push(Stmt::Defer(DeferStmt {
-                    body: DeferBody::Expr(Expr::MethodCall(Box::new(MethodCallExpr {
-                        spawn: None,
-                        chain_start: None,
-                        id: ExprId::fresh(),
-                        object,
-                        method: "$use_close".into(),
-                        args: vec![],
+                    body: DeferBody::Expr(Expr {
+                        kind: ExprKind::MethodCall {
+                            data: Box::new(MethodCallExpr {
+                                spawn: None,
+                                chain_start: None,
+                                object,
+                                method: "$use_close".into(),
+                                args: vec![],
+                            }),
+                        },
                         span,
-                    }))),
+                        id: ExprId::fresh(),
+                    }),
                     span,
                 }));
                 continue;
@@ -217,14 +236,18 @@ impl Parser {
             };
             prefix.push(Stmt::Expr(ExprStmt {
                 span: span.to(end),
-                expr: Expr::Match(Box::new(MatchExpr {
-                    block_arm_tail: false,
-                    id: ExprId::fresh(),
-                    scrutinee: Box::new(init),
+                expr: Expr {
+                    kind: ExprKind::Match {
+                        data: Box::new(MatchExpr {
+                            block_arm_tail: false,
+                            scrutinee: Box::new(init),
+                            source,
+                            arms,
+                        }),
+                    },
                     span: span.to(end),
-                    source,
-                    arms,
-                })),
+                    id: ExprId::fresh(),
+                },
             }));
             stmts = prefix;
         }
@@ -389,7 +412,11 @@ impl Parser {
                 // Match and block bodies are block-like and accept an optional
                 // trailing semicolon.
                 match &body {
-                    DeferBody::Expr(Expr::Match(_)) | DeferBody::Block(_) => {
+                    DeferBody::Expr(Expr {
+                        kind: ExprKind::Match { .. },
+                        ..
+                    })
+                    | DeferBody::Block(_) => {
                         if self.check(TokenKind::Semicolon) {
                             self.advance();
                         }
@@ -409,12 +436,18 @@ impl Parser {
                 let mut expr = self.parse_match_expr()?;
                 if self.match_arm_block_depth == Some(self.brace_depth)
                     && self.check(TokenKind::RBrace)
-                    && let Expr::Match(m) = &mut expr
+                    && let Expr {
+                        kind: ExprKind::Match { data: m },
+                        ..
+                    } = &mut expr
                 {
                     m.block_arm_tail = true;
                 }
                 if self.check(TokenKind::RBrace)
-                    && let Expr::Match(m) = &expr
+                    && let Expr {
+                        kind: ExprKind::Match { data: m },
+                        ..
+                    } = &expr
                     && m.arms
                         .iter()
                         .any(|arm| matches!(arm.body, MatchBody::Expr(_)))
@@ -536,7 +569,11 @@ impl Parser {
         });
         if walk {
             Ok(Stmt::While(WhileStmt {
-                cond: Expr::Bool(true, keyword_span, ExprId::fresh()),
+                cond: Expr {
+                    kind: ExprKind::Bool { value: true },
+                    span: keyword_span,
+                    id: ExprId::fresh(),
+                },
                 invariants: Vec::new(),
                 variant: None,
                 body: Block {
@@ -654,12 +691,22 @@ impl Parser {
             TokenKind::SelfKw => {
                 let s = self.current_span();
                 self.advance();
-                Expr::Var("self".to_string(), s, ExprId::fresh())
+                Expr {
+                    kind: ExprKind::Var {
+                        name: "self".to_string(),
+                    },
+                    span: s,
+                    id: ExprId::fresh(),
+                }
             }
             TokenKind::Ident(name) => {
                 let s = self.current_span();
                 self.advance();
-                Expr::Var(name, s, ExprId::fresh())
+                Expr {
+                    kind: ExprKind::Var { name },
+                    span: s,
+                    id: ExprId::fresh(),
+                }
             }
             _ => unreachable!("is_field_assign_ahead checked"),
         };
@@ -881,7 +928,11 @@ impl Parser {
         };
         let matched = Self::let_match(MatchSource::WhileLet, whole, head, body, exit);
         Ok(Stmt::While(WhileStmt {
-            cond: Expr::Bool(true, span, ExprId::fresh()),
+            cond: Expr {
+                kind: ExprKind::Bool { value: true },
+                span,
+                id: ExprId::fresh(),
+            },
             invariants: Vec::new(),
             variant: None,
             body: Block {
@@ -968,7 +1019,11 @@ impl Parser {
                 let span = cond.span();
                 (
                     Pattern::Wildcard(span, PatternId::fresh()),
-                    Expr::Bool(true, span, ExprId::fresh()),
+                    Expr {
+                        kind: ExprKind::Bool { value: true },
+                        span,
+                        id: ExprId::fresh(),
+                    },
                     std::iter::once(Guard::If(cond)).chain(links).collect(),
                 )
             }
@@ -978,27 +1033,31 @@ impl Parser {
         let then_span = pattern.span().to(then_block.span);
         let fallback_span = fallback.span;
         Stmt::Expr(ExprStmt {
-            expr: Expr::Match(Box::new(MatchExpr {
-                block_arm_tail: false,
-                id: ExprId::fresh(),
-                scrutinee: Box::new(scrutinee),
-                arms: vec![
-                    MatchArm {
-                        pattern,
-                        guard,
-                        body: MatchBody::Block(then_block),
-                        span: then_span,
-                    },
-                    MatchArm {
-                        pattern: Pattern::Wildcard(fallback_span, PatternId::fresh()),
-                        guard: Vec::new(),
-                        body: MatchBody::Block(fallback),
-                        span: fallback_span,
-                    },
-                ],
+            expr: Expr {
+                kind: ExprKind::Match {
+                    data: Box::new(MatchExpr {
+                        block_arm_tail: false,
+                        scrutinee: Box::new(scrutinee),
+                        arms: vec![
+                            MatchArm {
+                                pattern,
+                                guard,
+                                body: MatchBody::Block(then_block),
+                                span: then_span,
+                            },
+                            MatchArm {
+                                pattern: Pattern::Wildcard(fallback_span, PatternId::fresh()),
+                                guard: Vec::new(),
+                                body: MatchBody::Block(fallback),
+                                span: fallback_span,
+                            },
+                        ],
+                        source,
+                    }),
+                },
                 span,
-                source,
-            })),
+                id: ExprId::fresh(),
+            },
             span,
         })
     }
@@ -1089,8 +1148,13 @@ impl Parser {
         // `array[index] = value;` — element assignment. Detected after parsing
         // the lvalue expression because the index can be an arbitrary expression
         // (fixed lookahead cannot find the `=`).
-        if matches!(expr, Expr::Index(..))
-            && matches!(self.peek_kind(), TokenKind::Eq)
+        if matches!(
+            expr,
+            Expr {
+                kind: ExprKind::Index { .. },
+                ..
+            }
+        ) && matches!(self.peek_kind(), TokenKind::Eq)
             && !matches!(
                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
                 Some(TokenKind::Eq)
@@ -1099,7 +1163,12 @@ impl Parser {
             self.advance(); // consume `=`
             let value = self.parse_expr()?;
             self.expect(TokenKind::Semicolon)?;
-            let Expr::Index(array, index, idx_span, _) = &mut expr else {
+            let Expr {
+                kind: ExprKind::Index { array, index },
+                span: idx_span,
+                ..
+            } = &mut expr
+            else {
                 unreachable!("checked Expr::Index above");
             };
             return Ok(Stmt::IndexAssign(IndexAssignStmt {
@@ -1113,8 +1182,13 @@ impl Parser {
         // after parsing the lvalue (StaticField, or a bare uppercase StaticCall).
         // The type checker enforces
         // mutability (immutable → E0832); codegen stores into global storage.
-        if (matches!(expr, Expr::StaticField(_))
-            || matches!(&expr, Expr::StaticCall(call) if call.is_bare_member()))
+        if (matches!(
+            expr,
+            Expr {
+                kind: ExprKind::StaticField { .. },
+                ..
+            }
+        ) || matches!(&expr, Expr { kind: ExprKind::StaticCall { data: call }, span: _call_span, id: _call_id, .. } if call.is_bare_member(_call_span.to_owned())))
             && matches!(self.peek_kind(), TokenKind::Eq)
             && !matches!(
                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
@@ -1125,8 +1199,16 @@ impl Parser {
             let value = self.parse_expr()?;
             self.expect(TokenKind::Semicolon)?;
             let (class, field, span) = match &mut expr {
-                Expr::StaticField(sf) => (&mut sf.class, &mut sf.field, sf.span),
-                Expr::StaticCall(call) => (&mut call.class, &mut call.method, call.span),
+                Expr {
+                    kind: ExprKind::StaticField { data: sf },
+                    span: _sf_span,
+                    ..
+                } => (&mut sf.class, &mut sf.field, _sf_span.to_owned()),
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    span: _call_span,
+                    ..
+                } => (&mut call.class, &mut call.method, _call_span.to_owned()),
                 _ => unreachable!("checked static member above"),
             };
             return Ok(Stmt::StaticFieldAssign(StaticFieldAssignStmt {
@@ -1140,8 +1222,13 @@ impl Parser {
         // (`a.b.v`, `ps[0].x`, `make().x`). The one-level `x.f = v` fast path is
         // caught by lookahead in `parse_stmt`; this handles the general case
         // after the lvalue has been parsed.
-        if matches!(expr, Expr::FieldAccess(..))
-            && matches!(self.peek_kind(), TokenKind::Eq)
+        if matches!(
+            expr,
+            Expr {
+                kind: ExprKind::FieldAccess { .. },
+                ..
+            }
+        ) && matches!(self.peek_kind(), TokenKind::Eq)
             && !matches!(
                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
                 Some(TokenKind::Eq)
@@ -1150,7 +1237,12 @@ impl Parser {
             self.advance(); // consume `=`
             let value = self.parse_expr()?;
             self.expect(TokenKind::Semicolon)?;
-            let Expr::FieldAccess(object, field, fa_span, _) = &mut expr else {
+            let Expr {
+                kind: ExprKind::FieldAccess { object, field },
+                span: fa_span,
+                ..
+            } = &mut expr
+            else {
                 unreachable!("checked Expr::FieldAccess above");
             };
             return Ok(Stmt::FieldAssign(FieldAssignStmt {
@@ -1206,16 +1298,20 @@ impl Parser {
         rhs: Expr,
         span: crate::diagnostics::Span,
     ) -> Result<Stmt, Diagnostic> {
-        let binary = |left: Expr| {
-            Expr::Binary(Box::new(BinaryExpr {
-                id: ExprId::fresh(),
-                op,
-                lhs: left,
-                rhs,
-                span,
-            }))
+        let binary = |left: Expr| Expr {
+            kind: ExprKind::Binary {
+                data: Box::new(BinaryExpr { op, lhs: left, rhs }),
+            },
+            span,
+            id: ExprId::fresh(),
         };
-        let temp_var = |name: &str| Expr::Var(name.to_owned(), span, ExprId::fresh());
+        let temp_var = |name: &str| Expr {
+            kind: ExprKind::Var {
+                name: name.to_owned(),
+            },
+            span,
+            id: ExprId::fresh(),
+        };
         let temp_let = |name: &str, init, synthetic_kind| {
             Stmt::Let(LetStmt {
                 synthetic_kind,
@@ -1229,7 +1325,11 @@ impl Parser {
         };
         let scoped = |stmts| {
             Stmt::If(IfStmt {
-                cond: Expr::Bool(true, span, ExprId::fresh()),
+                cond: Expr {
+                    kind: ExprKind::Bool { value: true },
+                    span,
+                    id: ExprId::fresh(),
+                },
                 then_block: Block {
                     id: BodyId::fresh(),
                     stmts,
@@ -1240,25 +1340,34 @@ impl Parser {
             })
         };
         match &mut lhs {
-            Expr::Var(name, _, _) => Ok(Stmt::Assign(AssignStmt {
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => Ok(Stmt::Assign(AssignStmt {
                 value: binary(temp_var(name)),
                 name: std::mem::take(name),
                 span,
             })),
-            Expr::FieldAccess(object, field, target_span, _) => {
+            Expr {
+                kind: ExprKind::FieldAccess { object, field },
+                span: target_span,
+                ..
+            } => {
                 // The receiver is captured before the read and the RHS. `self`
                 // is a stable binding; keep constructor field initialization
                 // visible to definite-assignment analysis.
-                let is_self = matches!(&**object, Expr::Var(name, _, _) if name == "self");
+                let is_self = matches!(&**object, Expr { kind: ExprKind::Var { name }, .. } if name == "self");
                 let receiver = format!("$compound_receiver_{}", span.start);
                 let read_object = temp_var(if is_self { "self" } else { &receiver });
                 let store_object = temp_var(if is_self { "self" } else { &receiver });
-                let read = Expr::FieldAccess(
-                    Box::new(read_object),
-                    field.clone(),
-                    *target_span,
-                    ExprId::fresh(),
-                );
+                let read = Expr {
+                    kind: ExprKind::FieldAccess {
+                        object: Box::new(read_object),
+                        field: field.clone(),
+                    },
+                    span: *target_span,
+                    id: ExprId::fresh(),
+                };
                 let assignment = Stmt::FieldAssign(FieldAssignStmt {
                     target_span: *target_span,
                     object: store_object,
@@ -1279,15 +1388,21 @@ impl Parser {
                     ]))
                 }
             }
-            Expr::Index(array, index, target_span, _) => {
+            Expr {
+                kind: ExprKind::Index { array, index },
+                span: target_span,
+                ..
+            } => {
                 let receiver = format!("$compound_array_{}", span.start);
                 let subscript = format!("$compound_index_{}", span.start);
-                let read = Expr::Index(
-                    Box::new(temp_var(&receiver)),
-                    Box::new(temp_var(&subscript)),
-                    *target_span,
-                    ExprId::fresh(),
-                );
+                let read = Expr {
+                    kind: ExprKind::Index {
+                        array: Box::new(temp_var(&receiver)),
+                        index: Box::new(temp_var(&subscript)),
+                    },
+                    span: *target_span,
+                    id: ExprId::fresh(),
+                };
                 let assignment = Stmt::IndexAssign(IndexAssignStmt {
                     array: temp_var(&receiver),
                     index: temp_var(&subscript),

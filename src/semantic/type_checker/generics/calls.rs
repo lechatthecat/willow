@@ -1,5 +1,6 @@
 //! Generic function argument checking, inference and specialization.
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 
 struct GenericCallArguments {
@@ -42,8 +43,18 @@ impl TypeChecker {
     /// need their bodies checked and typed.
     fn check_deferred_lambdas_plainly(&mut self, call_args: &[CallArg], deferred: &[bool]) {
         for (arg, _) in call_args.iter().zip(deferred).filter(|(_, d)| **d) {
-            if let Expr::Lambda(lambda) = &arg.expr {
-                let ty = self.check_lambda(lambda);
+            if let Expr {
+                kind: ExprKind::Lambda { data: lambda },
+                span: _lambda_span,
+                id: _lambda_id,
+                ..
+            } = &arg.expr
+            {
+                let ty = self.check_lambda(Expr {
+                    span: _lambda_span.to_owned(),
+                    id: _lambda_id.to_owned(),
+                    kind: lambda,
+                });
                 self.expr_types.insert(arg.expr.id(), ty);
             }
         }
@@ -109,7 +120,13 @@ impl TypeChecker {
         if !uses_parameters(expected, parameters) {
             return self.check_argument_expecting(expr, expected, checked);
         }
-        if let (Expr::ArrayLiteral(elements, _, _), Type::FixedArray(element, _)) = (expr, expected)
+        if let (
+            Expr {
+                kind: ExprKind::ArrayLiteral { elements },
+                ..
+            },
+            Type::FixedArray(element, _),
+        ) = (expr, expected)
         {
             let mut actual = crate::semantic::generic_inference::enum_hole();
             for item in elements {
@@ -145,12 +162,30 @@ impl TypeChecker {
             crate::semantic::builtin_types::BuiltinTypeId::Array,
         )
         .is_some()
-            && matches!(expr, Expr::Ternary(_) | Expr::Match(_))
+            && matches!(
+                expr,
+                Expr {
+                    kind: ExprKind::Ternary { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                }
+            )
         {
             return self.check_or_reuse_expr(expr, checked);
         }
         if matches!(expected, Type::Generic(..) | Type::FixedArray(..))
-            && matches!(expr, Expr::Ternary(_) | Expr::Match(_))
+            && matches!(
+                expr,
+                Expr {
+                    kind: ExprKind::Ternary { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                }
+            )
         {
             let context = expected.substitute_names(|name| {
                 parameters
@@ -158,8 +193,34 @@ impl TypeChecker {
                     .then(crate::semantic::generic_inference::enum_hole)
             });
             let ty = match expr {
-                Expr::Ternary(t) => self.check_ternary_expr(t, Some(&context), checked),
-                Expr::Match(m) => self.check_match_expr(m, Some(&context), checked),
+                Expr {
+                    id: _t_id,
+                    kind: ExprKind::Ternary { data: t },
+                    span: _t_span,
+                    ..
+                } => self.check_ternary_expr(
+                    Expr {
+                        span: _t_span.to_owned(),
+                        id: _t_id.to_owned(),
+                        kind: t,
+                    },
+                    Some(&context),
+                    checked,
+                ),
+                Expr {
+                    kind: ExprKind::Match { data: m },
+                    span: _m_span,
+                    id: _m_id,
+                    ..
+                } => self.check_match_expr(
+                    Expr {
+                        span: _m_span.to_owned(),
+                        id: _m_id.to_owned(),
+                        kind: m,
+                    },
+                    Some(&context),
+                    checked,
+                ),
                 _ => unreachable!(),
             };
             self.expr_types.insert(expr.id(), ty.clone());
@@ -172,22 +233,28 @@ impl TypeChecker {
         // Only enum constructors produce inference holes. Ordinary values keep
         // their own type, even when their formal parameter is a generic enum.
         let (variant, args) = match expr {
-            Expr::Call(call)
-                if self.prelude_variant_name_is_unshadowed(&call.callee)
-                    && self.enum_nameable_bare(enum_name) =>
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } if self.prelude_variant_name_is_unshadowed(&call.callee)
+                && self.enum_nameable_bare(enum_name) =>
             {
                 (call.callee.as_str(), call.args.as_slice())
             }
-            Expr::Var(name, _, _)
-                if self.prelude_variant_name_is_unshadowed(name)
-                    && self.enum_nameable_bare(enum_name) =>
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } if self.prelude_variant_name_is_unshadowed(name)
+                && self.enum_nameable_bare(enum_name) =>
             {
                 (name.as_str(), &[][..])
             }
-            Expr::StaticCall(call)
-                if call.type_args.is_empty()
-                    && self.static_call_enum_key(&call.class).as_deref()
-                        == Some(enum_name.as_str()) =>
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } if call.type_args.is_empty()
+                && self.static_call_enum_key(&call.class).as_deref()
+                    == Some(enum_name.as_str()) =>
             {
                 (call.method.as_str(), call.args.as_slice())
             }
@@ -260,15 +327,30 @@ impl TypeChecker {
                 .collect(),
         );
         self.record_variant_use(enum_name, variant, expr.span());
-        if matches!(expr, Expr::Call(_) | Expr::Var(..)) {
+        if matches!(
+            expr,
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::Var { .. },
+                ..
+            }
+        ) {
             self.enum_variant_resolutions
                 .insert(expr.id(), enum_name.clone());
         }
-        if let Expr::StaticCall(call) = expr {
-            self.record_type_use(&call.class, &result, call.span);
-            self.check_source_type_name(&call.class, call.span);
+        if let Expr {
+            kind: ExprKind::StaticCall { data: call },
+            span: _call_span,
+            id: _call_id,
+            ..
+        } = expr
+        {
+            self.record_type_use(&call.class, &result, _call_span.to_owned());
+            self.check_source_type_name(&call.class, _call_span.to_owned());
             self.static_call_classes.insert(
-                call.id,
+                _call_id.to_owned(),
                 crate::semantic::ids::TypeId::from_source_name(enum_name),
             );
         }
@@ -279,7 +361,7 @@ impl TypeChecker {
 
     pub(super) fn is_inferred_enum_constructor(&self, expr: &Expr) -> bool {
         self.enum_variant_resolutions.contains_key(&expr.id())
-            || matches!(expr, Expr::StaticCall(call)
+            || matches!(expr, Expr { kind: ExprKind::StaticCall { data: call },   .. }
                 if call.type_args.is_empty() && self.static_call_enum_key(&call.class).is_some())
     }
 
@@ -290,13 +372,19 @@ impl TypeChecker {
         let mut pending = vec![(expr, expected.clone())];
         while let Some((expr, expected)) = pending.pop() {
             match expr {
-                Expr::Ternary(t) => {
+                Expr {
+                    kind: ExprKind::Ternary { data: t },
+                    ..
+                } => {
                     self.expr_types.insert(expr.id(), expected.clone());
                     pending.push((&t.then_expr, expected.clone()));
                     pending.push((&t.else_expr, expected));
                     continue;
                 }
-                Expr::Match(m) => {
+                Expr {
+                    kind: ExprKind::Match { data: m },
+                    ..
+                } => {
                     self.expr_types.insert(expr.id(), expected.clone());
                     pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
                         MatchBody::Expr(expr) => Some((expr.as_ref(), expected.clone())),
@@ -309,8 +397,14 @@ impl TypeChecker {
             }
             self.expr_types.insert(expr.id(), expected.clone());
             let (variant, args) = match expr {
-                Expr::Call(call) => (call.callee.as_str(), call.args.as_slice()),
-                Expr::StaticCall(call) => (call.method.as_str(), call.args.as_slice()),
+                Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                } => (call.callee.as_str(), call.args.as_slice()),
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                } => (call.method.as_str(), call.args.as_slice()),
                 _ => continue,
             };
             if let Some((_, payloads, _)) = self.expected_qualified_variant(variant, &expected) {
@@ -386,7 +480,7 @@ impl TypeChecker {
 
     pub(in crate::semantic::type_checker) fn check_generic_call(
         &mut self,
-        c: &CallExpr,
+        c: Expr<&CallExpr>,
         context: CallContext<'_>,
     ) -> Option<Type> {
         // Contextual inference can reach this entry without check_named_call.
@@ -477,7 +571,16 @@ impl TypeChecker {
                         .cloned()
                         .unwrap_or(actual)
                 } else if self.is_inferred_enum_constructor(&arg.expr)
-                    || matches!(arg.expr, Expr::Ternary(_) | Expr::Match(_))
+                    || matches!(
+                        arg.expr,
+                        Expr {
+                            kind: ExprKind::Ternary { .. },
+                            ..
+                        } | Expr {
+                            kind: ExprKind::Match { .. },
+                            ..
+                        }
+                    )
                 {
                     self.resolve_generic_argument(&arg.expr, &expected);
                     expected
@@ -688,8 +791,13 @@ impl TypeChecker {
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                matches!(a.expr, Expr::Lambda(_))
-                    && a.mode == CallArgMode::Value
+                matches!(
+                    a.expr,
+                    Expr {
+                        kind: ExprKind::Lambda { .. },
+                        ..
+                    }
+                ) && a.mode == CallArgMode::Value
                     && template
                         .params
                         .get(i)
@@ -870,7 +978,13 @@ impl TypeChecker {
             }
         }
         for i in (0..call_args.len()).filter(|&i| deferred[i]) {
-            let Expr::Lambda(lambda) = &call_args[i].expr else {
+            let Expr {
+                kind: ExprKind::Lambda { data: lambda },
+                span: _lambda_span,
+                id: _lambda_id,
+                ..
+            } = &call_args[i].expr
+            else {
                 unreachable!("deferred arguments are lambdas")
             };
             // A constructor reports the type parameters left open as one
@@ -882,7 +996,11 @@ impl TypeChecker {
                     parameter_names.contains(name) && inference.binding(name).is_none()
                 });
             let lambda_ty = self.check_inferred_generic_lambda(
-                lambda,
+                Expr {
+                    span: _lambda_span.to_owned(),
+                    id: _lambda_id.to_owned(),
+                    kind: lambda,
+                },
                 &params[i],
                 LambdaInferenceContext {
                     parameter_names,
@@ -1236,7 +1354,7 @@ impl TypeChecker {
 
     fn check_inferred_generic_lambda(
         &mut self,
-        lambda: &LambdaExpr,
+        lambda: Expr<&LambdaExpr>,
         formal: &Type,
         context: LambdaInferenceContext<'_, '_>,
     ) -> Type {
@@ -1323,7 +1441,7 @@ fn untyped_array(ty: &Type) -> bool {
 }
 
 fn is_empty_array_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::ArrayLiteral(elements, _, _) if elements.is_empty())
+    matches!(expr, Expr { kind: ExprKind::ArrayLiteral { elements }, .. } if elements.is_empty())
 }
 
 /// Whether a closure parameter without an annotation sits where the formal

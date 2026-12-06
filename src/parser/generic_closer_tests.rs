@@ -2,6 +2,7 @@
 use super::*;
 use crate::diagnostics::FileId;
 use crate::lexer::Lexer;
+use crate::parser::ast::ExprKind;
 
 thread_local! {
     pub(super) static TABLE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -127,7 +128,9 @@ fn generic_closer_speculation_restores_cursor() {
     let Stmt::Let(binding) = &f.body.stmts[0] else {
         panic!()
     };
-    assert!(matches!(&binding.init, Expr::Binary(b) if b.op == BinOp::Ge));
+    assert!(
+        matches!(&binding.init, Expr { kind: ExprKind::Binary { data: b },   .. } if b.op == BinOp::Ge)
+    );
 }
 
 #[test]
@@ -143,16 +146,26 @@ fn generic_closer_operator_and_cache_semantics() {
         let Stmt::Let(binding) = &f.body.stmts[index] else {
             panic!()
         };
-        assert!(matches!(binding.init, Expr::Ternary(_)));
+        assert!(matches!(
+            binding.init,
+            Expr {
+                kind: ExprKind::Ternary { .. },
+                ..
+            }
+        ));
     }
     let Stmt::Let(binding) = &f.body.stmts[3] else {
         panic!()
     };
-    assert!(matches!(&binding.init, Expr::Binary(b) if b.op == BinOp::Ge));
+    assert!(
+        matches!(&binding.init, Expr { kind: ExprKind::Binary { data: b }, span: _b_span, id: _b_id, .. } if b.op == BinOp::Ge)
+    );
     let Stmt::Assign(assign) = &f.body.stmts[5] else {
         panic!()
     };
-    assert!(matches!(&assign.value, Expr::Binary(b) if b.op == BinOp::Shr));
+    assert!(
+        matches!(&assign.value, Expr { kind: ExprKind::Binary { data: b }, span: _b_span, id: _b_id, .. } if b.op == BinOp::Shr)
+    );
     parse_ok("fn f(x: Option<i64>) { let y: Option<i64>= Some(x? | 1); }");
     parse_ok("fn f() { let x: Option<i64>= None; let f = c ? |x: i64| x : |x: i64| x; }");
 }

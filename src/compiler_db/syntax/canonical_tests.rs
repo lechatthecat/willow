@@ -1,5 +1,6 @@
 use super::*;
 use crate::diagnostics::FileId;
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 
 fn parse(source: &str) -> Program {
@@ -113,13 +114,31 @@ fn typed_keys_preserve_float_bits_and_large_integers() {
         ),
     ] {
         assert_ne!(
-            semantic(&Expr::Float(a, span, ExprId::fresh())),
-            semantic(&Expr::Float(b, span, ExprId::fresh()))
+            semantic(&Expr {
+                kind: ExprKind::Float { value: a },
+                span,
+                id: ExprId::fresh()
+            }),
+            semantic(&Expr {
+                kind: ExprKind::Float { value: b },
+                span,
+                id: ExprId::fresh()
+            })
         );
     }
     assert_ne!(
-        semantic(&Expr::Integer(i128::MAX, span, ExprId::fresh())),
-        semantic(&Expr::Integer(i128::MAX - 1, span, ExprId::fresh()))
+        semantic(&Expr {
+            kind: ExprKind::Integer { value: i128::MAX },
+            span,
+            id: ExprId::fresh()
+        }),
+        semantic(&Expr {
+            kind: ExprKind::Integer {
+                value: i128::MAX - 1
+            },
+            span,
+            id: ExprId::fresh()
+        })
     );
 }
 
@@ -155,21 +174,35 @@ fn canonical_work_is_linear_for_deep_and_wide_syntax() {
     for deep in [false, true] {
         for count in [8, 32, 128, 512, 2048] {
             let span = Span::dummy();
-            let leaf = || Expr::Integer(1, span, ExprId::fresh());
+            let leaf = || Expr {
+                kind: ExprKind::Integer { value: 1 },
+                span,
+                id: ExprId::fresh(),
+            };
             let tree = if deep {
                 let mut expr = leaf();
                 for _ in 0..count {
-                    expr = Expr::Binary(Box::new(BinaryExpr {
-                        lhs: expr,
-                        rhs: leaf(),
-                        op: BinOp::Add,
+                    expr = Expr {
+                        kind: ExprKind::Binary {
+                            data: Box::new(BinaryExpr {
+                                lhs: expr,
+                                rhs: leaf(),
+                                op: BinOp::Add,
+                            }),
+                        },
                         span,
                         id: ExprId::fresh(),
-                    }));
+                    };
                 }
                 expr
             } else {
-                Expr::ArrayLiteral((0..count).map(|_| leaf()).collect(), span, ExprId::fresh())
+                Expr {
+                    kind: ExprKind::ArrayLiteral {
+                        elements: (0..count).map(|_| leaf()).collect(),
+                    },
+                    span,
+                    id: ExprId::fresh(),
+                }
             };
             key::EVENTS.set(0);
             let key = key::encode(&tree, key::Mode::default()).0;

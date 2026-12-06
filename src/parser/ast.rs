@@ -1032,58 +1032,148 @@ pub struct ExprStmt {
     pub span: Span,
 }
 
+/// An expression has one identity and source location, independent of its kind.
 #[derive(Debug)]
-pub enum Expr {
-    Integer(i128, Span, ExprId),
-    Char(char, Span, ExprId),
-    Float(f64, Span, ExprId),
-    Bool(bool, Span, ExprId),
-    String(String, Span, ExprId),
-    Var(String, Span, ExprId),
-    Binary(Box<BinaryExpr>),
-    Unary(Box<UnaryExpr>),
-    Call(Box<CallExpr>),
+pub struct Expr<T = ExprKind> {
+    pub kind: T,
+    pub span: Span,
+    pub id: ExprId,
+}
+
+impl<T> Expr<T> {
+    /// Borrow or replace the payload without changing this node's identity.
+    pub fn with_kind<U>(&self, kind: U) -> Expr<U> {
+        Expr {
+            kind,
+            span: self.span,
+            id: self.id,
+        }
+    }
+}
+impl<T> std::ops::Deref for Expr<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.kind
+    }
+}
+impl<T> Copy for Expr<&T> {}
+impl<T> Clone for Expr<&T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl Clone for Expr<LambdaExpr> {
+    fn clone(&self) -> Self {
+        self.with_kind(self.kind.clone())
+    }
+}
+impl Clone for Expr<MethodCallExpr> {
+    fn clone(&self) -> Self {
+        self.with_kind(self.kind.clone())
+    }
+}
+
+#[derive(Debug)]
+pub enum ExprKind {
+    Integer {
+        value: i128,
+    },
+    Char {
+        value: char,
+    },
+    Float {
+        value: f64,
+    },
+    Bool {
+        value: bool,
+    },
+    String {
+        value: String,
+    },
+    Var {
+        name: String,
+    },
+    Binary {
+        data: Box<BinaryExpr>,
+    },
+    Unary {
+        data: Box<UnaryExpr>,
+    },
+    Call {
+        data: Box<CallExpr>,
+    },
     /// `obj.field`
-    FieldAccess(Box<Expr>, String, Span, ExprId),
+    FieldAccess {
+        object: Box<Expr>,
+        field: String,
+    },
     /// `obj.method(args)`
-    MethodCall(Box<MethodCallExpr>),
+    MethodCall {
+        data: Box<MethodCallExpr>,
+    },
     /// `ClassName::method(args)` — static/constructor call
-    StaticCall(Box<StaticCallExpr>),
+    StaticCall {
+        data: Box<StaticCallExpr>,
+    },
     /// `ClassName::property` — static property read. No parens; the
     /// value is loaded from the class's static global storage.
-    StaticField(StaticFieldExpr),
+    StaticField {
+        data: StaticFieldExpr,
+    },
     /// `new ClassName(args...)` — object construction via a constructor. Resolves to an
     /// explicit `init` or an implicit memberwise
     /// constructor.
-    New(Box<NewExpr>),
+    New {
+        data: Box<NewExpr>,
+    },
     /// `ClassName { field: value, ... }`
-    ObjectLiteral(Box<ObjectLiteralExpr>),
-    /// `select { ... }` placeholder for future async select lowering
-    Select(SelectExpr),
-    Print(Box<Expr>, bool, Span, ExprId), // bool = newline
-    Ternary(Box<TernaryExpr>),
+    ObjectLiteral {
+        data: Box<ObjectLiteralExpr>,
+    },
+    /// `select { ... }` readiness cases and their executable bodies
+    Select {
+        data: SelectExpr,
+    },
+    Print {
+        expr: Box<Expr>,
+        newline: bool,
+    },
+    Ternary {
+        data: Box<TernaryExpr>,
+    },
     /// `start..end` — half-open i64 range for `for` loops
-    Range(Box<RangeExpr>),
+    Range {
+        data: Box<RangeExpr>,
+    },
     /// `|params| expr` or `|params| { block }` — anonymous function. It is a
     /// `fn` value when it captures nothing and a `closure` value when it does; the two are
     /// different types.
-    Lambda(Box<LambdaExpr>),
-    Match(Box<MatchExpr>),
+    Lambda {
+        data: Box<LambdaExpr>,
+    },
+    Match {
+        data: Box<MatchExpr>,
+    },
     /// `expr?` — propagate Result::Err early (the ? operator)
-    TryPropagate(Box<Expr>, Span, ExprId),
+    TryPropagate {
+        expr: Box<Expr>,
+    },
     /// `[a, b, c]` — array literal
-    ArrayLiteral(Vec<Expr>, Span, ExprId),
+    ArrayLiteral {
+        elements: Vec<Expr>,
+    },
     /// `arr[index]` — array index access
-    Index(Box<Expr>, Box<Expr>, Span, ExprId),
+    Index {
+        array: Box<Expr>,
+        index: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LambdaExpr {
-    pub id: ExprId,
     pub params: Vec<LambdaParam>,
     pub return_type: Option<Type>,
     pub body: LambdaBody,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1101,39 +1191,31 @@ pub enum LambdaBody {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TernaryExpr {
-    pub id: ExprId,
     pub condition: Expr,
     pub then_expr: Expr,
     pub else_expr: Expr,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RangeExpr {
-    pub id: ExprId,
     pub start: Expr,
     pub end: Expr,
-    pub span: Span,
 }
 
 /// `ClassName::property` — a static property read. `class` may be
 /// module-qualified (e.g. `geom::Config`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StaticFieldExpr {
-    pub id: ExprId,
     pub class: String,
     pub field: String,
-    pub span: Span,
 }
 
 /// `new ClassName(args...)` object construction.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NewExpr {
-    pub id: ExprId,
     pub class_name: String,
     pub type_args: Vec<Type>,
     pub args: Vec<CallArg>,
-    pub span: Span,
 }
 
 impl Expr {
@@ -1142,99 +1224,52 @@ impl Expr {
     }
 
     pub fn id(&self) -> ExprId {
-        match self {
-            Self::Char(_, _, id)
-            | Self::Integer(_, _, id)
-            | Self::Float(_, _, id)
-            | Self::Bool(_, _, id)
-            | Self::String(_, _, id)
-            | Self::Var(_, _, id)
-            | Self::TryPropagate(_, _, id)
-            | Self::ArrayLiteral(_, _, id)
-            | Self::FieldAccess(_, _, _, id)
-            | Self::Print(_, _, _, id)
-            | Self::Index(_, _, _, id) => *id,
-            Self::Binary(e) => e.id,
-            Self::Unary(e) => e.id,
-            Self::Call(e) => e.id,
-            Self::MethodCall(e) => e.id,
-            Self::StaticCall(e) => e.id,
-            Self::StaticField(e) => e.id,
-            Self::New(e) => e.id,
-            Self::ObjectLiteral(e) => e.id,
-            Self::Select(e) => e.id,
-            Self::Ternary(e) => e.id,
-            Self::Range(e) => e.id,
-            Self::Lambda(e) => e.id,
-            Self::Match(e) => e.id,
-        }
+        self.id
     }
 
     /// The `spawn` keyword in front of this call, when it has one.
     pub fn spawn_keyword(&self) -> Option<Span> {
         match self {
-            Expr::Call(c) => c.spawn,
-            Expr::MethodCall(m) => m.spawn,
-            Expr::StaticCall(s) => s.spawn,
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } => c.spawn,
+            Expr {
+                kind: ExprKind::MethodCall { data: m },
+                ..
+            } => m.spawn,
+            Expr {
+                kind: ExprKind::StaticCall { data: s },
+                ..
+            } => s.spawn,
             _ => None,
         }
     }
 
     pub fn span(&self) -> Span {
-        match self {
-            Expr::Binary(b) => b.span,
-            Expr::Unary(u) => u.span,
-            Expr::Call(c) => c.span,
-            Expr::MethodCall(m) => m.span,
-            Expr::StaticCall(s) => s.span,
-            Expr::StaticField(s) => s.span,
-            Expr::New(n) => n.span,
-            Expr::ObjectLiteral(o) => o.span,
-            Expr::Select(s) => s.span,
-            Expr::Ternary(t) => t.span,
-            Expr::Range(r) => r.span,
-            Expr::Lambda(l) => l.span,
-            Expr::Match(m) => m.span,
-            Expr::Char(_, s, _)
-            | Expr::Integer(_, s, _)
-            | Expr::Float(_, s, _)
-            | Expr::Bool(_, s, _)
-            | Expr::String(_, s, _)
-            | Expr::Var(_, s, _)
-            | Expr::Print(_, _, s, _)
-            | Expr::FieldAccess(_, _, s, _)
-            | Expr::TryPropagate(_, s, _)
-            | Expr::ArrayLiteral(_, s, _)
-            | Expr::Index(_, _, s, _) => *s,
-        }
+        self.span
     }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BinaryExpr {
-    pub id: ExprId,
     pub op: BinOp,
     pub lhs: Expr,
     pub rhs: Expr,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UnaryExpr {
-    pub id: ExprId,
     pub op: UnaryOp,
     pub expr: Expr,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CallExpr {
     #[serde(default)]
     pub type_args: Vec<Type>,
-    pub id: ExprId,
     pub callee: String,
     pub args: Vec<CallArg>,
-    pub span: Span,
     /// Span of a leading `spawn` keyword: the call starts its callee
     /// as a task (`spawn f(args)`). `None` for an ordinary call.
     #[serde(default)]
@@ -1316,11 +1351,9 @@ impl std::fmt::Display for MethodSpelling {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MethodCallExpr {
-    pub id: ExprId,
     pub object: Expr,
     pub method: MethodSpelling,
     pub args: Vec<CallArg>,
-    pub span: Span,
     /// Span of a leading `spawn` keyword: the call starts its callee
     /// as a task (`spawn f(args)`). `None` for an ordinary call.
     #[serde(default)]
@@ -1334,12 +1367,10 @@ pub struct MethodCallExpr {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StaticCallExpr {
-    pub id: ExprId,
     pub class: String,
     pub type_args: Vec<Type>,
     pub method: String,
     pub args: Vec<CallArg>,
-    pub span: Span,
     /// Exact member token, even when qualifier or arguments use the same name.
     pub method_span: Span,
     /// Span of a leading `spawn` keyword: the call starts its callee
@@ -1353,8 +1384,8 @@ impl StaticCallExpr {
     /// uppercase member as a fieldless enum variant, so this is also how a
     /// module's `const` (`config::LIMIT`, constant resolution) arrives. The call
     /// span ends at the member token exactly when no argument list follows.
-    pub fn is_bare_member(&self) -> bool {
-        self.args.is_empty() && self.span.end == self.method_span.end
+    pub fn is_bare_member(&self, span: Span) -> bool {
+        self.args.is_empty() && span.end == self.method_span.end
     }
 }
 
@@ -1362,10 +1393,8 @@ impl StaticCallExpr {
 pub struct ObjectLiteralExpr {
     #[serde(default)]
     pub type_args: Vec<Type>,
-    pub id: ExprId,
     pub class: String,
     pub fields: Vec<ObjectLiteralField>,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1377,9 +1406,7 @@ pub struct ObjectLiteralField {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SelectExpr {
-    pub id: ExprId,
     pub cases: Vec<SelectCase>,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1758,10 +1785,8 @@ pub struct MatchExpr {
     /// Unterminated match statement at the end of a source match-arm block.
     #[serde(default)]
     pub block_arm_tail: bool,
-    pub id: ExprId,
     pub scrutinee: Box<Expr>,
     pub arms: Vec<MatchArm>,
-    pub span: Span,
     /// The surface syntax this `match` was written as. `if let` / `while let`
     /// are parsed into a `match` whose last arm is a synthetic `_`; only diagnostics look at this.
     ///
@@ -1895,7 +1920,11 @@ mod node_identity_tests {
                 assert!(seen.insert(first));
                 for _ in 0..count {
                     let _inner = NodeIdSession::enter();
-                    let expr = Expr::Integer(1, Span::dummy(), ExprId::fresh());
+                    let expr = Expr {
+                        kind: ExprKind::Integer { value: 1 },
+                        span: Span::dummy(),
+                        id: ExprId::fresh(),
+                    };
                     assert_eq!(expr.id(), expr.clone().id());
                     assert!(seen.insert(expr.id()));
                     let pattern = Pattern::Wildcard(Span::dummy(), PatternId::fresh());
@@ -1996,7 +2025,11 @@ mod node_identity_tests {
     fn fresh_session_ids_are_distinct_from_placeholder() {
         let _session = NodeIdSession::enter();
         for _ in 0..64 {
-            let expr = Expr::Integer(1, Span::dummy(), ExprId::fresh());
+            let expr = Expr {
+                kind: ExprKind::Integer { value: 1 },
+                span: Span::dummy(),
+                id: ExprId::fresh(),
+            };
             assert_ne!(expr.id(), ExprId::placeholder());
             assert_ne!(expr.id().0, PLACEHOLDER_ID);
             let pattern = Pattern::Wildcard(Span::dummy(), PatternId::fresh());

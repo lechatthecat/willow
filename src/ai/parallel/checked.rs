@@ -1,5 +1,6 @@
 //! Query-only projections of already checked purity, data and proof facts.
 //! No annotation is inferred from spelling and no solver is started here.
+use crate::parser::ast::ExprKind;
 use crate::{
     Frontend,
     ai::Snapshot,
@@ -70,7 +71,7 @@ pub(super) fn target_union(kind: crate::qualified_name::SyntheticKind) -> bool {
 pub(super) fn lambda_bodies<'a>(
     program: &'a Program,
     index: &crate::compiler_db::ids::BodyIndex,
-) -> Vec<(BodyId, BodyId, &'a LambdaExpr)> {
+) -> Vec<(BodyId, BodyId, Expr<&'a LambdaExpr>)> {
     let mut pending: Vec<_> = crate::ai::capture_body_roots(program, Some(index))
         .into_iter()
         .map(|(_, _, id, event)| (id, event))
@@ -101,7 +102,10 @@ fn loop_free(body: AstEvent<'_>) -> bool {
     let mut walk = AstWalk::new(body);
     while let Some(event) = walk.next() {
         match event {
-            AstEvent::Expr(Expr::Lambda(_)) => walk.skip_children(),
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Lambda { .. },
+                ..
+            }) => walk.skip_children(),
             AstEvent::Stmt(Stmt::While(_) | Stmt::For(_)) => return false,
             _ => {}
         }

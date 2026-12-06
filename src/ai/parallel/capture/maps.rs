@@ -1,5 +1,6 @@
 //! Capture collection rewrites from checked AST identities, never source regexes.
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::semantic::builtin_types::{BuiltinTypeId, unary_arg};
 
 #[derive(Clone)]
@@ -33,13 +34,22 @@ impl Builder<'_, '_> {
             let [Stmt::Expr(statement)] = loop_.body.stmts.as_slice() else {
                 continue;
             };
-            let Expr::MethodCall(push) = &statement.expr else {
+            let Expr {
+                kind: ExprKind::MethodCall { data: push },
+                span: _push_span,
+                ..
+            } = &statement.expr
+            else {
                 continue;
             };
             if push.method.as_str() != "push" || push.args.len() != 1 || push.spawn.is_some() {
                 continue;
             }
-            let Expr::Var(destination, ..) = &push.object else {
+            let Expr {
+                kind: ExprKind::Var { name: destination },
+                ..
+            } = &push.object
+            else {
                 continue;
             };
             if destination != &binding.name {
@@ -47,14 +57,21 @@ impl Builder<'_, '_> {
             }
             let mapped = &push.args[0].expr;
             let (args, direct_call): (&[CallArg], bool) = match mapped {
-                Expr::Call(call) => (&call.args, true),
-                Expr::StaticCall(call) if !call.is_bare_member() => (&call.args, true),
+                Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                } => (&call.args, true),
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    span: _call_span,
+                    ..
+                } if !call.is_bare_member(_call_span.to_owned()) => (&call.args, true),
                 _ => (&[], false),
             };
             let mut op = self.empty(loop_.span, ordinal);
             self.expression(&mut op, mapped);
             let direct_element = args.len() == 1
-                && matches!(&args[0].expr, Expr::Var(name, ..) if name == &loop_.name);
+                && matches!(&args[0].expr, Expr { kind: ExprKind::Var { name }, .. } if name == &loop_.name);
             let closed_arguments = args
                 .iter()
                 .map(|arg| &arg.expr)
@@ -81,7 +98,7 @@ impl Builder<'_, '_> {
                         })
                     })
                 });
-            let compatible = matches!(&binding.init, Expr::ArrayLiteral(values, ..) if values.is_empty())
+            let compatible = matches!(&binding.init, Expr { kind: ExprKind::ArrayLiteral { elements: values }, .. } if values.is_empty())
                 && self
                     .ty(&binding.init)
                     .is_some_and(|ty| unary_arg(ty, BuiltinTypeId::Array) == Some(&Type::I64))
@@ -179,7 +196,7 @@ impl Builder<'_, '_> {
                         .map_or(mapped.span().end, |a| a.expr.span().start),
                     display: None,
                 },
-                push_method: location(self.path, push.span),
+                push_method: location(self.path, _push_span.to_owned()),
                 element: loop_.name.clone(),
                 adapter: !direct_element || self.generic_map_call(mapped),
                 operation: op,
@@ -190,8 +207,15 @@ impl Builder<'_, '_> {
 
     fn generic_map_call(&self, expression: &Expr) -> bool {
         let start = match expression {
-            Expr::Call(call) => call.span.start,
-            Expr::StaticCall(call) => call.method_span.start,
+            Expr {
+                kind: ExprKind::Call { data: _call },
+                span: _call_span,
+                ..
+            } => _call_span.to_owned().start,
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } => call.method_span.start,
             _ => return false,
         };
         // Hydrated calls have already been specialized and may have no type_args.

@@ -1,5 +1,6 @@
 //! Structured compiler CFG. Worklists bound native stack; continuations are shared.
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
 type CapturedExpression = (
     Span,
@@ -61,21 +62,33 @@ impl Body {
                 }
                 Job::Condition(e, yes, no, exits, entry) => {
                     let target = match e {
-                        Expr::Bool(value, ..) => {
+                        Expr {
+                            kind: ExprKind::Bool { value },
+                            ..
+                        } => {
                             if *value {
                                 yes
                             } else {
                                 no
                             }
                         }
-                        Expr::Unary(u) if u.op == UnaryOp::Not => {
+                        Expr {
+                            kind: ExprKind::Unary { data: u },
+                            ..
+                        } if u.op == UnaryOp::Not => {
                             body.condition(&mut jobs, &u.expr, no, yes, exits)
                         }
-                        Expr::Binary(b) if b.op == BinOp::And => {
+                        Expr {
+                            kind: ExprKind::Binary { data: b },
+                            ..
+                        } if b.op == BinOp::And => {
                             let rhs = body.condition(&mut jobs, &b.rhs, yes, no, exits);
                             body.condition(&mut jobs, &b.lhs, rhs, no, exits)
                         }
-                        Expr::Binary(b) if b.op == BinOp::Or => {
+                        Expr {
+                            kind: ExprKind::Binary { data: b },
+                            ..
+                        } if b.op == BinOp::Or => {
                             let rhs = body.condition(&mut jobs, &b.rhs, yes, no, exits);
                             body.condition(&mut jobs, &b.lhs, yes, rhs, exits)
                         }
@@ -85,9 +98,14 @@ impl Body {
                         }
                     };
                     // Boolean composition nodes still retain their checked type.
-                    if matches!(e, Expr::Bool(..))
-                        || matches!(e, Expr::Unary(u) if u.op == UnaryOp::Not)
-                        || matches!(e, Expr::Binary(b) if matches!(b.op, BinOp::And|BinOp::Or))
+                    if matches!(
+                        e,
+                        Expr {
+                            kind: ExprKind::Bool { .. },
+                            ..
+                        }
+                    ) || matches!(e, Expr { kind: ExprKind::Unary { data: u },   .. } if u.op == UnaryOp::Not)
+                        || matches!(e, Expr { kind: ExprKind::Binary { data: b },   .. } if matches!(b.op, BinOp::And|BinOp::Or))
                     {
                         body.capture(e, entry, types);
                     }
@@ -141,17 +159,34 @@ impl Body {
         let operation = match e {
             // `print`/`println` parse as calls; their resolved builtin target
             // (never a user shadow) is the same IO operation as `Expr::Print`.
-            Expr::Call(_) if target.is_some_and(|t| t.output().is_some()) => {
-                Some("io:print".into())
-            }
-            Expr::Call(c) => Some(Operation::Call(c.callee.clone())),
-            Expr::StaticCall(c) => {
-                Some(Operation::Static(QualifiedName::join(&c.class, &c.method)))
-            }
-            Expr::MethodCall(c) => Some(Operation::Method(c.method.to_string())),
-            Expr::Print(..) => Some("io:print".into()),
-            Expr::Select(_) => Some("wait:select".into()),
-            Expr::New(_) => Some("allocate:new".into()),
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            } if target.is_some_and(|t| t.output().is_some()) => Some("io:print".into()),
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } => Some(Operation::Call(c.callee.clone())),
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } => Some(Operation::Static(QualifiedName::join(&c.class, &c.method))),
+            Expr {
+                kind: ExprKind::MethodCall { data: c },
+                ..
+            } => Some(Operation::Method(c.method.to_string())),
+            Expr {
+                kind: ExprKind::Print { .. },
+                ..
+            } => Some("io:print".into()),
+            Expr {
+                kind: ExprKind::Select { .. },
+                ..
+            } => Some("wait:select".into()),
+            Expr {
+                kind: ExprKind::New { .. },
+                ..
+            } => Some("allocate:new".into()),
             _ => None,
         };
         self.expressions.push((
@@ -178,7 +213,12 @@ impl Body {
         };
         match &d.body {
             DeferBody::Block(b) => self.block(jobs, b, next, exits),
-            DeferBody::Expr(e @ Expr::Match(_)) => self.expr(jobs, e, next, exits),
+            DeferBody::Expr(
+                e @ Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                },
+            ) => self.expr(jobs, e, next, exits),
             DeferBody::Expr(e) => {
                 let node = self.node(
                     e.span(),
@@ -318,7 +358,15 @@ impl Body {
                     self.expr(jobs, &s.target, entry, exits)
                 }
                 Stmt::Defer(d) => match &d.body {
-                    DeferBody::Expr(e) if !matches!(e, Expr::Match(_)) => {
+                    DeferBody::Expr(e)
+                        if !matches!(
+                            e,
+                            Expr {
+                                kind: ExprKind::Match { .. },
+                                ..
+                            }
+                        ) =>
+                    {
                         self.sequence(jobs, Self::children(AstEvent::Expr(e)), next, exits)
                     }
                     _ => next,
@@ -373,11 +421,20 @@ impl Body {
             },
             false,
         );
-        if !matches!(e, Expr::Select(_)) {
+        if !matches!(
+            e,
+            Expr {
+                kind: ExprKind::Select { .. },
+                ..
+            }
+        ) {
             self.capture(e, operation, types);
         }
         let target = match e {
-            Expr::Binary(b) if b.op == BinOp::And || b.op == BinOp::Or => {
+            Expr {
+                kind: ExprKind::Binary { data: b },
+                ..
+            } if b.op == BinOp::And || b.op == BinOp::Or => {
                 let rhs = self.expr(jobs, &b.rhs, operation, exits);
                 let (yes, no) = if b.op == BinOp::And {
                     (rhs, operation)
@@ -386,16 +443,26 @@ impl Body {
                 };
                 self.condition(jobs, &b.lhs, yes, no, exits)
             }
-            Expr::Ternary(t) => {
+            Expr {
+                kind: ExprKind::Ternary { data: t },
+                ..
+            } => {
                 let yes = self.expr(jobs, &t.then_expr, operation, exits);
                 let no = self.expr(jobs, &t.else_expr, operation, exits);
                 self.condition(jobs, &t.condition, yes, no, exits)
             }
-            Expr::TryPropagate(value, ..) => {
+            Expr {
+                kind: ExprKind::TryPropagate { expr: value },
+                ..
+            } => {
                 self.nodes[operation].1 = vec![next, exits.ret.unwrap_or(0)];
                 self.expr(jobs, value, operation, exits)
             }
-            Expr::Match(m) => {
+            Expr {
+                kind: ExprKind::Match { data: m },
+                span: _m_span,
+                ..
+            } => {
                 let mut arms = Vec::new();
                 let mut covered = false;
                 for arm in &m.arms {
@@ -416,8 +483,20 @@ impl Body {
                     // other predicates retain structural alternatives, not a
                     // claim that their conjunction is executable.
                     let compatible = match (&*m.scrutinee, pattern) {
-                        (Expr::Bool(v, ..), Pattern::LiteralBool(p, ..)) => v == p,
-                        (Expr::Integer(v, ..), Pattern::LiteralInt(p, ..)) => v == p,
+                        (
+                            Expr {
+                                kind: ExprKind::Bool { value: v },
+                                ..
+                            },
+                            Pattern::LiteralBool(p, ..),
+                        ) => v == p,
+                        (
+                            Expr {
+                                kind: ExprKind::Integer { value: v },
+                                ..
+                            },
+                            Pattern::LiteralInt(p, ..),
+                        ) => v == p,
                         _ => true,
                     };
                     if compatible && !covered {
@@ -428,14 +507,29 @@ impl Body {
                             || compatible
                                 && matches!(
                                     (&*m.scrutinee, pattern),
-                                    (Expr::Bool(..), Pattern::LiteralBool(..))
-                                        | (Expr::Integer(..), Pattern::LiteralInt(..))
+                                    (
+                                        Expr {
+                                            kind: ExprKind::Bool { .. },
+                                            ..
+                                        },
+                                        Pattern::LiteralBool(..)
+                                    ) | (
+                                        Expr {
+                                            kind: ExprKind::Integer { .. },
+                                            ..
+                                        },
+                                        Pattern::LiteralInt(..)
+                                    )
                                 ));
                 }
-                let fork = self.node(m.span, arms, false);
+                let fork = self.node(_m_span.to_owned(), arms, false);
                 self.expr(jobs, &m.scrutinee, fork, exits)
             }
-            Expr::Select(select) => {
+            Expr {
+                kind: ExprKind::Select { data: select },
+                span: _select_span,
+                ..
+            } => {
                 let mut arms = Vec::new();
                 let mut operands = Vec::new();
                 for case in &select.cases {
@@ -465,11 +559,14 @@ impl Body {
                         .push((case.span, None, None, Some(op.into()), arm));
                     arms.push(arm);
                 }
-                let fork = self.node(select.span, arms, false);
+                let fork = self.node(_select_span.to_owned(), arms, false);
                 self.capture(e, fork, types);
                 self.sequence(jobs, operands, fork, exits)
             }
-            Expr::Lambda(_) => operation,
+            Expr {
+                kind: ExprKind::Lambda { .. },
+                ..
+            } => operation,
             _ => self.sequence(jobs, Self::children(AstEvent::Expr(e)), operation, exits),
         };
         self.nodes[entry].1 = vec![target];

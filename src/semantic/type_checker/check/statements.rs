@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 
 #[willow_continuations::checker]
 impl TypeChecker {
@@ -57,7 +58,7 @@ impl TypeChecker {
         if s.walk
             && (s.mode != LockMode::Mutex
                 || !s.additional.is_empty()
-                || !matches!(&s.target, Expr::Var(name, ..) if name != &s.binding))
+                || !matches!(&s.target, Expr { kind: ExprKind::Var { name }, .. } if name != &s.binding))
         {
             self.push(
                 Diagnostic::new(
@@ -645,7 +646,10 @@ impl TypeChecker {
             Type::Void => Type::Void,
             other => {
                 let iterable_name = match &s.iterable {
-                    Expr::Var(name, ..) => Some(name.as_str()),
+                    Expr {
+                        kind: ExprKind::Var { name },
+                        ..
+                    } => Some(name.as_str()),
                     _ => None,
                 };
                 let help = match builtin_types::resolve(other).map(|ty| ty.id) {
@@ -686,7 +690,13 @@ impl TypeChecker {
             );
         }
         self.symbols.push_scope();
-        if !matches!(s.iterable, Expr::Range(_)) {
+        if !matches!(
+            s.iterable,
+            Expr {
+                kind: ExprKind::Range { .. },
+                ..
+            }
+        ) {
             self.define_var(
                 "iteration".into(),
                 VarInfo {
@@ -715,7 +725,11 @@ impl TypeChecker {
         self.check_defer_body_shape(d);
         let capture_entry = matches!(
             d.body,
-            DeferBody::Block(_) | DeferBody::Expr(Expr::Match(_))
+            DeferBody::Block(_)
+                | DeferBody::Expr(Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                })
         )
         .then(|| self.local.capture_bindings.clone());
         match &d.body {
@@ -726,7 +740,7 @@ impl TypeChecker {
         }
         if matches!(
             &d.body,
-            DeferBody::Expr(Expr::Call(call)) if self.builtin_calls.free(&call.id) == Some(crate::semantic::intrinsics::FreeBuiltin::Recover)
+            DeferBody::Expr(Expr { kind: ExprKind::Call { data: call },  id: _call_id, .. }) if self.builtin_calls.free(&_call_id.to_owned()) == Some(crate::semantic::intrinsics::FreeBuiltin::Recover)
         ) {
             self.push(
                 Self::error_at(
@@ -763,17 +777,33 @@ impl TypeChecker {
         // handling without changing the parent's result/control flow.
         // A select evaluates at cleanup, like a block or match. Normal
         // cleanup may wait through the native continuation adapter.
-        let supported = matches!(&d.body, DeferBody::Expr(Expr::Select(_)))
-            || matches!(
-                &d.body,
-                DeferBody::Expr(
-                    Expr::Call(_)
-                        | Expr::StaticCall(_)
-                        | Expr::MethodCall(_)
-                        | Expr::Print(..)
-                        | Expr::Match(_)
-                ) | DeferBody::Block(_)
-            );
+        let supported = matches!(
+            &d.body,
+            DeferBody::Expr(Expr {
+                kind: ExprKind::Select { .. },
+                ..
+            })
+        ) || matches!(
+            &d.body,
+            DeferBody::Expr(
+                Expr {
+                    kind: ExprKind::Call { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::StaticCall { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::MethodCall { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::Print { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                }
+            ) | DeferBody::Block(_)
+        );
         if !supported {
             self.push_error(
                 ErrorCode::E0905,
@@ -796,17 +826,26 @@ impl TypeChecker {
         // (operands are stashed at registration), silently missing the
         // caller's variable — reject them in v1 (review fix).
         let ref_arg_span = match &d.body {
-            DeferBody::Expr(Expr::Call(c)) => c
+            DeferBody::Expr(Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            }) => c
                 .args
                 .iter()
                 .find(|a| !matches!(a.mode, CallArgMode::Value))
                 .map(|a| a.span),
-            DeferBody::Expr(Expr::StaticCall(c)) => c
+            DeferBody::Expr(Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            }) => c
                 .args
                 .iter()
                 .find(|a| !matches!(a.mode, CallArgMode::Value))
                 .map(|a| a.span),
-            DeferBody::Expr(Expr::MethodCall(m)) => m
+            DeferBody::Expr(Expr {
+                kind: ExprKind::MethodCall { data: m },
+                ..
+            }) => m
                 .args
                 .iter()
                 .find(|a| !matches!(a.mode, CallArgMode::Value))
@@ -847,7 +886,13 @@ impl TypeChecker {
         // `return Result::Ok();` (zero-arg) is the success value of a
         // `Result<void, E>` function: the Ok payload is void, so no
         // argument is required.
-        if let Some(Expr::StaticCall(sc)) = &s.value {
+        if let Some(Expr {
+            kind: ExprKind::StaticCall { data: sc },
+
+            id: _sc_id,
+            ..
+        }) = &s.value
+        {
             let returns_result_void =
                 builtin_types::binary_args(&self.local.current_return_type, B::Result)
                     .is_some_and(|(ok, _)| *ok == Type::Void);
@@ -860,9 +905,9 @@ impl TypeChecker {
                 // and HIR lowering asks the checker for the type of any
                 // static call it cannot resolve itself.
                 self.expr_types
-                    .insert(sc.id, self.local.current_return_type.clone());
+                    .insert(_sc_id.to_owned(), self.local.current_return_type.clone());
                 self.static_call_classes.insert(
-                    sc.id,
+                    _sc_id.to_owned(),
                     crate::semantic::ids::TypeId::from_source_name(&sc.class),
                 );
                 return;
@@ -905,8 +950,8 @@ impl TypeChecker {
         // emit this advisory only with the final resolved types.
         // `scope.add(task)` hands the task to the scope, whose
         // `finish()` joins it; its returned handle is optional.
-        let scope_owned = matches!(&s.expr, Expr::MethodCall(call)
-            if self.builtin_calls.get(&call.id) == Some(&Intrinsic::ScopeAdd));
+        let scope_owned = matches!(&s.expr, Expr { kind: ExprKind::MethodCall { data: call },  id: _call_id, .. }
+            if self.builtin_calls.get(&_call_id.to_owned()) == Some(&Intrinsic::ScopeAdd));
         // `spawn f();` is the explicit way to detach a task.
         let detached = s.expr.spawn_keyword().is_some();
         if !self.template_precheck

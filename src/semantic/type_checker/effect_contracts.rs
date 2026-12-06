@@ -1,6 +1,7 @@
 //! Declaration contracts consume the same solved effects as lock checking.
 use super::*;
 use crate::compiler_db::effects::EffectWitness;
+use crate::parser::ast::ExprKind;
 use crate::semantic::call_graph::CallGraph;
 use crate::semantic::effects::{EffectFacts, EffectProblem, RuntimeEffects};
 const CONTRACT_EFFECTS: RuntimeEffects = RuntimeEffects::MAY_BLOCK
@@ -301,7 +302,7 @@ impl TypeChecker {
 
     /// ABI rows describe the runtime entry point, not the typed storage-word
     /// conversions emitted before calling it. Preserve scalar/non-pair calls.
-    fn contract_call_storage_allocates(&self, call: &MethodCallExpr) -> bool {
+    fn contract_call_storage_allocates(&self, call: Expr<&MethodCallExpr>) -> bool {
         matches!(
             self.builtin_calls.get(&call.id),
             Some(Intrinsic::CellSet | Intrinsic::RwCellWrite | Intrinsic::ChannelSend)
@@ -452,9 +453,14 @@ impl TypeChecker {
                 // lower_for consumes a syntactic range's bounds directly;
                 // only that range is unmaterialized, not ranges in its body.
                 if let AstEvent::Stmt(Stmt::For(stmt)) = event
-                    && let Expr::Range(range) = &stmt.iterable
+                    && let Expr {
+                        kind: ExprKind::Range { data: _range },
+
+                        id: _range_id,
+                        ..
+                    } = &stmt.iterable
                 {
-                    inline_ranges.insert(range.id);
+                    inline_ranges.insert(_range_id.to_owned());
                 }
                 let stored = match event {
                     // HIR lowering snapshots Map iteration with entries();
@@ -496,11 +502,11 @@ impl TypeChecker {
                 let enum_type = self.expr_types.get(&expr.id());
                 // Starting a task allocates its stack and handle.
                 let allocates = expr.spawn_keyword().is_some() || match expr {
-                    Expr::String(..)
-                    | Expr::ArrayLiteral(..)
-                    | Expr::ObjectLiteral(_)
-                    | Expr::New(_) => true,
-                    Expr::TryPropagate(inner, span, _) => {
+                    Expr { kind: ExprKind::String { .. }, .. }
+                    | Expr { kind: ExprKind::ArrayLiteral { .. }, .. }
+                    | Expr { kind: ExprKind::ObjectLiteral { .. }, .. }
+                    | Expr { kind: ExprKind::New { .. }, .. } => true,
+                    Expr { kind: ExprKind::TryPropagate { expr: inner }, span, .. } => {
                         let (allocates, conversion) = self.expr_types.get(&inner.id())
                             .map(|source| self.contract_propagation_allocates(source, return_type, &mut heaps))
                             .unwrap_or((true, None));
@@ -528,16 +534,16 @@ impl TypeChecker {
                         }
                         allocates
                     },
-                    Expr::Range(range) => !inline_ranges.remove(&range.id),
-                    Expr::MethodCall(call) => self.contract_call_storage_allocates(call),
-                    Expr::Select(select) => select.cases.iter().any(|case| matches!(&case.kind,
+                    Expr { kind: ExprKind::Range { data: _range },  id: _range_id, .. } => !inline_ranges.remove(&_range_id.to_owned()),
+                    Expr {span: _call_span,  kind: ExprKind::MethodCall { data: call },  id: _call_id, .. } => self.contract_call_storage_allocates(Expr { span: _call_span.to_owned(), id: _call_id.to_owned(), kind: call }),
+                    Expr { kind: ExprKind::Select { data: select },   .. } => select.cases.iter().any(|case| matches!(&case.kind,
                         SelectCaseKind::Send { channel, .. } if self.contract_unary_storage_allocates(channel))),
-                    Expr::Binary(b) => {
+                    Expr { kind: ExprKind::Binary { data: b },   .. } => {
                         b.op == BinOp::Add && self.expr_types.get(&expr.id()) == Some(&Type::String)
                     }
-                    Expr::Call(_) => self.enum_variant_resolutions.contains_key(&expr.id())
+                    Expr { kind: ExprKind::Call { .. }, .. } => self.enum_variant_resolutions.contains_key(&expr.id())
                         && enum_type.is_none_or(|ty| self.contract_enum_allocates(ty, &mut heaps)),
-                    Expr::Var(name, ..) => {
+                    Expr { kind: ExprKind::Var { name }, .. } => {
                         (self.enum_variant_resolutions.contains_key(&expr.id())
                                 && enum_type.is_none_or(|ty| self.contract_enum_allocates(ty, &mut heaps)))
                             || (self
@@ -548,7 +554,7 @@ impl TypeChecker {
                                     matches!(f.constant, Some(ConstValue::String(_)))
                                 }))
                     }
-                    Expr::StaticCall(c) => {
+                    Expr { kind: ExprKind::StaticCall { data: c },   .. } => {
                         (self.is_static_enum_variant(&c.class, &c.method)
                                 && enum_type.is_none_or(|ty| self.contract_enum_allocates(ty, &mut heaps)))
                             || self
@@ -556,7 +562,7 @@ impl TypeChecker {
                                 .lookup_module_func(&c.class, &c.method)
                                 .is_some_and(|f| matches!(f.constant, Some(ConstValue::String(_))))
                     }
-                    Expr::StaticField(c) => {
+                    Expr { kind: ExprKind::StaticField { data: c },   .. } => {
                         (self.is_static_enum_variant(&c.class, &c.field)
                                 && enum_type.is_none_or(|ty| self.contract_enum_allocates(ty, &mut heaps)))
                             || self
@@ -564,12 +570,12 @@ impl TypeChecker {
                                 .lookup_module_func(&c.class, &c.field)
                                 .is_some_and(|f| matches!(f.constant, Some(ConstValue::String(_))))
                     }
-                    Expr::Lambda(lambda) => {
+                    Expr { kind: ExprKind::Lambda { data: lambda },  id: _lambda_id, .. } => {
                         walk.skip_children();
                         let id = self
                             .body_queries
                             .as_ref()
-                            .and_then(|q| q.index().lambda_in(body_id, lambda.id))
+                            .and_then(|q| q.index().lambda_in(body_id, _lambda_id.to_owned()))
                             .or(match &lambda.body {
                                 LambdaBody::Block(b) => Some(b.id),
                                 _ => None,
@@ -578,7 +584,7 @@ impl TypeChecker {
                             pending.push((
                                 FunctionId::lambda(id),
                                 id,
-                                match self.expr_types.get(&lambda.id) {
+                                match self.expr_types.get(&_lambda_id.to_owned()) {
                                     Some(Type::Fn(_, ret) | Type::Closure(_, ret)) => ret.as_ref(),
                                     _ => lambda.return_type.as_ref().unwrap_or(&VOID),
                                 },
@@ -590,7 +596,7 @@ impl TypeChecker {
                         }
                         // Only a captured environment allocates per evaluation;
                         // a captureless value is one shared, permanent object.
-                        self.lambda_allocates_environment(lambda.id)
+                        self.lambda_allocates_environment(_lambda_id.to_owned())
                     }
                     _ => false,
                 };

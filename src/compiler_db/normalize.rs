@@ -1,6 +1,7 @@
 //! Compiler-owned standard-library name normalization. Rewrites imported or
 //! aliased collection references and builtin module aliases before lowering.
 
+use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 use std::collections::{HashMap, HashSet};
@@ -64,15 +65,15 @@ impl StdCollectionImports {
         self.split.borrow_mut().take()
     }
 
-    fn enter_lambda(&self, lambda: &mut LambdaExpr) {
+    fn enter_lambda(&self, lambda: Expr<&mut LambdaExpr>) {
         if let Some(split) = &*self.split.borrow() {
-            split.enter(lambda);
+            split.enter(lambda.span, lambda.id, &mut *lambda.kind);
         }
     }
 
-    fn exit_lambda(&self, lambda: &mut LambdaExpr) {
+    fn exit_lambda(&self, lambda: Expr<&mut LambdaExpr>) {
         if let Some(split) = &*self.split.borrow() {
-            split.exit(lambda);
+            split.exit(lambda.span, lambda.id, lambda.kind);
         }
     }
 }
@@ -147,11 +148,16 @@ impl LambdaSplit {
         self.error.borrow_mut().get_or_insert(error);
     }
 
-    fn enter(&self, lambda: &mut LambdaExpr) {
+    fn enter(
+        &self,
+        _lambda_span: crate::diagnostics::Span,
+        _lambda_id: crate::parser::ast::ExprId,
+        lambda: &mut LambdaExpr,
+    ) {
         let parent = self.parents.borrow().last().expect("split root").0;
         // A lambda without a contextual identity is checked inline by its
         // parent (see check_lambda_body), so it also stays inline here.
-        let Some(id) = self.index.lambda_in(parent, lambda.id) else {
+        let Some(id) = self.index.lambda_in(parent, _lambda_id.to_owned()) else {
             self.parents.borrow_mut().push((parent, false));
             return;
         };
@@ -164,7 +170,12 @@ impl LambdaSplit {
         }
     }
 
-    fn exit(&self, lambda: &mut LambdaExpr) {
+    fn exit(
+        &self,
+        _lambda_span: crate::diagnostics::Span,
+        _lambda_id: crate::parser::ast::ExprId,
+        lambda: &mut LambdaExpr,
+    ) {
         let (id, split) = self.parents.borrow_mut().pop().expect("entered lambda");
         if !split {
             return;
@@ -173,7 +184,7 @@ impl LambdaSplit {
             let placeholder = LambdaBody::Block(Block {
                 id,
                 stmts: Vec::new(),
-                span: lambda.span,
+                span: _lambda_span.to_owned(),
             });
             bodies
                 .borrow_mut()
@@ -422,27 +433,48 @@ pub(crate) fn normalize_std_collection_stmt(stmt: &mut Stmt, imports: &StdCollec
 )]
 pub(crate) fn normalize_std_collection_expr(expr: &mut Expr, imports: &StdCollectionImports) {
     match expr {
-        Expr::StaticField(_) => {}
-        Expr::Binary(binary) => {
+        Expr {
+            kind: ExprKind::StaticField { .. },
+            ..
+        } => {}
+        Expr {
+            kind: ExprKind::Binary { data: binary },
+            ..
+        } => {
             normalize_std_collection_expr(&mut binary.lhs, imports);
             normalize_std_collection_expr(&mut binary.rhs, imports);
         }
-        Expr::Unary(unary) => normalize_std_collection_expr(&mut unary.expr, imports),
-        Expr::Call(call) => {
+        Expr {
+            kind: ExprKind::Unary { data: unary },
+            ..
+        } => normalize_std_collection_expr(&mut unary.expr, imports),
+        Expr {
+            kind: ExprKind::Call { data: call },
+            ..
+        } => {
             for arg in &mut call.args {
                 normalize_std_collection_call_arg(arg, imports);
             }
         }
-        Expr::FieldAccess(object, _, _, _) => {
+        Expr {
+            kind: ExprKind::FieldAccess { object, .. },
+            ..
+        } => {
             normalize_std_collection_expr(object, imports);
         }
-        Expr::MethodCall(call) => {
+        Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } => {
             normalize_std_collection_expr(&mut call.object, imports);
             for arg in &mut call.args {
                 normalize_std_collection_call_arg(arg, imports);
             }
         }
-        Expr::StaticCall(call) => {
+        Expr {
+            kind: ExprKind::StaticCall { data: call },
+            ..
+        } => {
             if let Some(item) = std_collection_item_name(&call.class, imports) {
                 call.class = item.to_string();
             }
@@ -458,7 +490,10 @@ pub(crate) fn normalize_std_collection_expr(expr: &mut Expr, imports: &StdCollec
                 normalize_std_collection_call_arg(arg, imports);
             }
         }
-        Expr::New(n) => {
+        Expr {
+            kind: ExprKind::New { data: n },
+            ..
+        } => {
             for ty in &mut n.type_args {
                 normalize_std_collection_type(ty, imports);
             }
@@ -466,23 +501,44 @@ pub(crate) fn normalize_std_collection_expr(expr: &mut Expr, imports: &StdCollec
                 normalize_std_collection_call_arg(arg, imports);
             }
         }
-        Expr::ObjectLiteral(object) => {
+        Expr {
+            kind: ExprKind::ObjectLiteral { data: object },
+            ..
+        } => {
             for field in &mut object.fields {
                 normalize_std_collection_expr(&mut field.value, imports);
             }
         }
-        Expr::Print(arg, _, _, _) => normalize_std_collection_expr(arg, imports),
-        Expr::Ternary(ternary) => {
+        Expr {
+            kind: ExprKind::Print { expr: arg, .. },
+            ..
+        } => normalize_std_collection_expr(arg, imports),
+        Expr {
+            kind: ExprKind::Ternary { data: ternary },
+            ..
+        } => {
             normalize_std_collection_expr(&mut ternary.condition, imports);
             normalize_std_collection_expr(&mut ternary.then_expr, imports);
             normalize_std_collection_expr(&mut ternary.else_expr, imports);
         }
-        Expr::Range(range) => {
+        Expr {
+            kind: ExprKind::Range { data: range },
+            ..
+        } => {
             normalize_std_collection_expr(&mut range.start, imports);
             normalize_std_collection_expr(&mut range.end, imports);
         }
-        Expr::Lambda(lambda) => {
-            imports.enter_lambda(lambda);
+        Expr {
+            kind: ExprKind::Lambda { data: lambda },
+            span: _lambda_span,
+            id: _lambda_id,
+            ..
+        } => {
+            imports.enter_lambda(Expr {
+                span: _lambda_span.to_owned(),
+                id: _lambda_id.to_owned(),
+                kind: lambda,
+            });
             for param in &mut lambda.params {
                 if let Some(ty) = &mut param.ty {
                     normalize_std_collection_type(ty, imports);
@@ -495,9 +551,16 @@ pub(crate) fn normalize_std_collection_expr(expr: &mut Expr, imports: &StdCollec
                 LambdaBody::Expr(body) => normalize_std_collection_expr(body, imports),
                 LambdaBody::Block(block) => normalize_std_collection_block(block, imports),
             }
-            imports.exit_lambda(lambda);
+            imports.exit_lambda(Expr {
+                span: _lambda_span.to_owned(),
+                id: _lambda_id.to_owned(),
+                kind: lambda,
+            });
         }
-        Expr::Match(match_expr) => {
+        Expr {
+            kind: ExprKind::Match { data: match_expr },
+            ..
+        } => {
             normalize_std_collection_expr(&mut match_expr.scrutinee, imports);
             for arm in &mut match_expr.arms {
                 for guard in &mut arm.guard {
@@ -509,17 +572,29 @@ pub(crate) fn normalize_std_collection_expr(expr: &mut Expr, imports: &StdCollec
                 }
             }
         }
-        Expr::TryPropagate(inner, _, _) => normalize_std_collection_expr(inner, imports),
-        Expr::ArrayLiteral(elements, _, _) => {
+        Expr {
+            kind: ExprKind::TryPropagate { expr: inner },
+            ..
+        } => normalize_std_collection_expr(inner, imports),
+        Expr {
+            kind: ExprKind::ArrayLiteral { elements },
+            ..
+        } => {
             for element in elements {
                 normalize_std_collection_expr(element, imports);
             }
         }
-        Expr::Index(array, index, _, _) => {
+        Expr {
+            kind: ExprKind::Index { array, index },
+            ..
+        } => {
             normalize_std_collection_expr(array, imports);
             normalize_std_collection_expr(index, imports);
         }
-        Expr::Select(s) => {
+        Expr {
+            kind: ExprKind::Select { data: s },
+            ..
+        } => {
             for case in &mut s.cases {
                 match &mut case.kind {
                     SelectCaseKind::Recv { channel, .. } => {
@@ -540,12 +615,30 @@ pub(crate) fn normalize_std_collection_expr(expr: &mut Expr, imports: &StdCollec
                 normalize_std_collection_block(&mut case.body, imports);
             }
         }
-        Expr::Integer(_, _, _)
-        | Expr::Char(..)
-        | Expr::Float(_, _, _)
-        | Expr::Bool(_, _, _)
-        | Expr::String(_, _, _)
-        | Expr::Var(_, _, _) => {}
+        Expr {
+            kind: ExprKind::Integer { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Char { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Float { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Bool { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::String { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Var { .. },
+            ..
+        } => {}
     }
 }
 

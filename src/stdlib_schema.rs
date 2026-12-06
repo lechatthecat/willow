@@ -4,6 +4,7 @@
 //! consume this export index. Source-backed types derive their arity and public
 //! methods from the bundled declaration; this table only routes their names.
 
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::Type;
 
 /// A type used in a standard-library function signature.
@@ -905,26 +906,26 @@ pub(crate) fn attach_array_storage(program: &mut crate::parser::ast::Program) {
                 && matches!(method.body.stmts.as_slice(), [Stmt::Let(index), Stmt::Expr(resize), Stmt::IndexAssign(store)]
                     if !index.mutable && index.name != method.params[0].name && index.name != "self"
                         && index.ty.as_ref().is_none_or(|ty| *ty == Type::I64)
-                        && matches!(&index.init, Expr::MethodCall(call)
-                            if matches!(&call.object, Expr::Var(name, _, _) if name == "self")
+                        && matches!(&index.init, Expr { kind: ExprKind::MethodCall { data: call }, span: _call_span, id: _call_id, .. }
+                            if matches!(&call.object, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
                                 && call.method.kind() == crate::semantic::intrinsics::MethodName::AbiLen && call.args.is_empty())
-                        && matches!(&resize.expr, Expr::MethodCall(call)
-                            if matches!(&call.object, Expr::Var(name, _, _) if name == "self")
+                        && matches!(&resize.expr, Expr { kind: ExprKind::MethodCall { data: call }, span: _call_span, id: _call_id, .. }
+                            if matches!(&call.object, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
                                 && call.method.kind() == crate::semantic::intrinsics::MethodName::AbiResize && call.args.len() == 1
                                 && call.args[0].mode == crate::parser::ast::CallArgMode::Value
-                                && matches!(&call.args[0].expr, Expr::Binary(sum)
+                                && matches!(&call.args[0].expr, Expr { kind: ExprKind::Binary { data: sum },   .. }
                                     if sum.op == crate::parser::ast::BinOp::Add
-                                        && matches!(&sum.lhs, Expr::Var(name, _, _) if name == &index.name)
-                                        && matches!(&sum.rhs, Expr::Integer(1, _, _))))
-                        && matches!(&store.array, Expr::Var(name, _, _) if name == "self")
-                        && matches!(&store.index, Expr::Var(name, _, _) if name == &index.name)
-                        && matches!(&store.value, Expr::Var(name, _, _) if name == &method.params[0].name));
+                                        && matches!(&sum.lhs, Expr { kind: ExprKind::Var { name }, .. } if name == &index.name)
+                                        && matches!(&sum.rhs, Expr { kind: ExprKind::Integer { value: 1 }, .. })))
+                        && matches!(&store.array, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
+                        && matches!(&store.index, Expr { kind: ExprKind::Var { name }, .. } if name == &index.name)
+                        && matches!(&store.value, Expr { kind: ExprKind::Var { name }, .. } if name == &method.params[0].name));
             let length = !method.is_static()
                 && method.params.is_empty()
                 && method.return_type == Type::I64
                 && matches!(method.body.stmts.as_slice(), [Stmt::Return(statement)]
-                    if matches!(&statement.value, Some(Expr::MethodCall(call))
-                        if matches!(&call.object, Expr::Var(name, _, _) if name == "self")
+                    if matches!(&statement.value, Some(Expr { kind: ExprKind::MethodCall { data: call }, span: _call_span, id: _call_id, .. })
+                        if matches!(&call.object, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
                             && call.method.kind() == crate::semantic::intrinsics::MethodName::AbiLen && call.args.is_empty()));
             method.array_body_optimization = if append {
                 crate::parser::ast::ArrayBodyOptimization::Append

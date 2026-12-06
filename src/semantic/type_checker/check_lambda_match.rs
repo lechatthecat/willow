@@ -1,5 +1,6 @@
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
@@ -132,14 +133,14 @@ impl TypeChecker {
         }
     }
 
-    pub(super) fn check_lambda(&mut self, l: &LambdaExpr) -> Type {
+    pub(super) fn check_lambda(&mut self, l: Expr<&LambdaExpr>) -> Type {
         self.check_lambda_with_context(l, None, None, false)
     }
 
     /// Check a lambda against the callable type its context asks for. Both
     /// callable types supply the same context — parameter types and a return
     /// type — and differ only in what the lambda ends up being.
-    pub(super) fn check_lambda_expecting(&mut self, l: &LambdaExpr, expected: &Type) -> Type {
+    pub(super) fn check_lambda_expecting(&mut self, l: Expr<&LambdaExpr>, expected: &Type) -> Type {
         let (Type::Fn(params, ret) | Type::Closure(params, ret)) = expected else {
             return self.check_lambda(l);
         };
@@ -165,7 +166,7 @@ impl TypeChecker {
     /// with the lambda's own parameter and result types.
     pub(super) fn check_lambda_for_callable(
         &mut self,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         signature: &Type,
         params: Option<&[Type]>,
         ret: Option<&Type>,
@@ -211,10 +212,14 @@ impl TypeChecker {
     /// Runs while the enclosing function's locals are still the visible
     /// variable scope, so `lookup_var` answers for exactly the names a capture
     /// could name.
-    fn collect_lambda_captures(&mut self, l: &LambdaExpr) -> Vec<LambdaCapture> {
+    fn collect_lambda_captures(&mut self, l: Expr<&LambdaExpr>) -> Vec<LambdaCapture> {
         if !self.local.capture_syntax.contains_key(&l.id) {
             let mut scan = CaptureScan::new(self);
-            scan.walk(AstEvent::Lambda(l));
+            scan.walk(AstEvent::Lambda(Expr {
+                span: l.span,
+                id: l.id,
+                kind: l.kind,
+            }));
             self.local.capture_syntax.extend(scan.finished);
         }
         let syntax = self
@@ -305,7 +310,7 @@ impl TypeChecker {
 
     pub(super) fn check_lambda_with_param_context(
         &mut self,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         expected_params: &[Type],
         expected_closure: bool,
     ) -> Type {
@@ -331,7 +336,7 @@ impl TypeChecker {
 
     pub(super) fn check_lambda_with_context(
         &mut self,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         expected_params: Option<&[Type]>,
         expected_return: Option<&Type>,
         expected_closure: bool,
@@ -343,7 +348,7 @@ impl TypeChecker {
     /// Check a lambda and return its type with the names it captures.
     fn check_lambda_in_context(
         &mut self,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         expected_params: Option<&[Type]>,
         expected_return: Option<&Type>,
         expected_closure: bool,
@@ -385,7 +390,7 @@ impl TypeChecker {
 
     pub(super) fn check_lambda_scoped(
         &mut self,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         lambda_body: Option<BodyId>,
         lambda_callable: Option<FunctionId>,
         expected_params: Option<&[Type]>,
@@ -447,7 +452,7 @@ impl TypeChecker {
 
     fn check_lambda_with_context_inner(
         &mut self,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         expected_params: Option<&[Type]>,
         expected_return: Option<&Type>,
         expected_closure: bool,
@@ -958,7 +963,7 @@ impl TypeChecker {
 
     pub(super) fn check_match_expr(
         &mut self,
-        m: &MatchExpr,
+        m: Expr<&MatchExpr>,
         expected: Option<&Type>,
         checked: bool,
     ) -> Type {
@@ -979,7 +984,7 @@ impl TypeChecker {
             self.check_expr(&m.scrutinee)
         };
         if Self::contains_error_type(&scrutinee_ty) {
-            return self.check_match_arms_without_scrutinee(m, expected, checked);
+            return self.check_match_arms_without_scrutinee(m.kind, expected, checked);
         }
 
         if m.arms.is_empty() {
@@ -1577,8 +1582,13 @@ impl TypeChecker {
             pattern.span(),
             "expected an Option scrutinee",
         ));
-        if let Some(Expr::MethodCall(call)) = scrutinee
-            && self.builtin_calls.candidate(&call.id) == Some(&Intrinsic::ChannelRecv)
+        if let Some(Expr {
+            kind: ExprKind::MethodCall { data: _call },
+
+            id: _call_id,
+            ..
+        }) = scrutinee
+            && self.builtin_calls.candidate(&_call_id.to_owned()) == Some(&Intrinsic::ChannelRecv)
         {
             diagnostic = diagnostic
                 .with_help("Channel::recv() returns T; use `recv_opt()` to receive an Option<T>");
@@ -1945,7 +1955,7 @@ impl TypeChecker {
 
     fn finish_match_expr(
         &mut self,
-        m: &MatchExpr,
+        m: Expr<&MatchExpr>,
         exhaustive: bool,
         result_type: Option<Type>,
         errors_before_match: usize,
@@ -2019,15 +2029,26 @@ impl TypeChecker {
                 continue;
             }
             match expr {
-                Expr::Call(_) if self.enum_variant_resolutions.contains_key(&expr.id()) => {}
-                Expr::StaticCall(call)
-                    if call.type_args.is_empty()
-                        && self.static_call_enum_key(&call.class).is_some() => {}
-                Expr::Match(m) => pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
+                Expr {
+                    kind: ExprKind::Call { .. },
+                    ..
+                } if self.enum_variant_resolutions.contains_key(&expr.id()) => {}
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                } if call.type_args.is_empty()
+                    && self.static_call_enum_key(&call.class).is_some() => {}
+                Expr {
+                    kind: ExprKind::Match { data: m },
+                    ..
+                } => pending.extend(m.arms.iter().filter_map(|arm| match &arm.body {
                     MatchBody::Expr(expr) => Some((expr.as_ref(), expected)),
                     _ => None,
                 })),
-                Expr::Ternary(t) => {
+                Expr {
+                    kind: ExprKind::Ternary { data: t },
+                    ..
+                } => {
                     pending.push((&t.then_expr, expected));
                     pending.push((&t.else_expr, expected));
                 }
@@ -2188,12 +2209,21 @@ impl<'a> CaptureScan<'a> {
                 AstEvent::EnterScope => self.scopes.push(),
                 AstEvent::ExitScope => self.scopes.pop(),
                 AstEvent::Bind(name) => self.scopes.insert(name.into(), self.active.len()),
-                AstEvent::Expr(Expr::Var(name, ..)) => self.note_use(name, None),
-                AstEvent::Expr(Expr::Call(call)) => self.note_use(&call.callee, None),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                }) => self.note_use(name, None),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                }) => self.note_use(&call.callee, None),
                 AstEvent::ExitStmt(Stmt::Assign(assign)) => {
                     self.note_use(&assign.name, Some(assign.span))
                 }
-                AstEvent::ExitExpr(Expr::Lambda(_)) => self.finish_lambda(),
+                AstEvent::ExitExpr(Expr {
+                    kind: ExprKind::Lambda { .. },
+                    ..
+                }) => self.finish_lambda(),
                 _ => {}
             }
         }
@@ -2286,19 +2316,33 @@ mod lambda_capture_tests {
                         declaration_span: span,
                     },
                 );
-                let mut expr = Expr::Var("outer".into(), span, ExprId::fresh());
-                for _ in 0..50_000 {
-                    expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
-                }
-                let lambda = LambdaExpr {
-                    id: ExprId::fresh(),
-                    params: Vec::new(),
-                    return_type: None,
-                    body: LambdaBody::Expr(Box::new(expr)),
+                let mut expr = Expr {
+                    kind: ExprKind::Var {
+                        name: "outer".into(),
+                    },
                     span,
+                    id: ExprId::fresh(),
+                };
+                for _ in 0..50_000 {
+                    expr = Expr {
+                        kind: ExprKind::TryPropagate {
+                            expr: Box::new(expr),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    };
+                }
+                let lambda = Expr {
+                    id: ExprId::fresh(),
+                    span,
+                    kind: LambdaExpr {
+                        params: Vec::new(),
+                        return_type: None,
+                        body: LambdaBody::Expr(Box::new(expr)),
+                    },
                 };
                 let mut scan = CaptureScan::new(&checker);
-                scan.walk(AstEvent::Lambda(&lambda));
+                scan.walk(AstEvent::Lambda(lambda.with_kind(&lambda.kind)));
                 let captured = &scan.finished[&lambda.id];
                 assert_eq!(
                     captured

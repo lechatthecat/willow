@@ -5,6 +5,8 @@
 mod lambdas;
 mod vtables;
 
+mod lambda_inventory;
+
 use crate::diagnostics::Span;
 use crate::id_collections::IdMap;
 use crate::qualified_name::QualifiedName;
@@ -87,7 +89,7 @@ impl AsRef<MethodDecl> for MethodBody<'_> {
 enum BodyTarget<'a> {
     Lambda {
         name: &'a str,
-        lambda: &'a LambdaExpr,
+        lambda: Expr<&'a LambdaExpr>,
     },
     /// A free function, under the symbol this unit compiles it by: the bare
     /// name for the entry program, the mangled module symbol for a module.
@@ -109,7 +111,7 @@ impl<'a> UnitBody<'a> {
     pub(crate) fn lambda(
         body: crate::parser::ast::BodyId,
         name: &'a str,
-        lambda: &'a LambdaExpr,
+        lambda: Expr<&'a LambdaExpr>,
     ) -> Self {
         Self {
             body: Some(body),
@@ -182,7 +184,7 @@ pub(super) struct GeneratedCallable {
     parent: BodyId,
     id: ExprId,
     name: String,
-    lambda: LambdaExpr,
+    lambda: Expr<LambdaExpr>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -202,7 +204,8 @@ pub struct DeclaredModule {
     /// module-qualified symbols. The body phase compiles these
     /// same symbols; the collector numbers from zero per unit, so the names
     /// cannot be re-derived later without renumbering.
-    lambdas: Vec<(String, LambdaExpr)>,
+    #[serde(with = "lambda_inventory")]
+    lambdas: Vec<(String, ExprId)>,
     generated_callables: Vec<GeneratedCallable>,
     /// The semantic body of each entry in `lambdas`, same order, walked once by
     /// the declaration phase. Empty on the standalone path.
@@ -231,9 +234,10 @@ pub struct DeclaredProgram {
     /// captures and enum/pattern resolutions still come from its source checker.
     normalized_expr_types: IdMap<ExprId, crate::parser::ast::Type>,
     /// Lambdas collected and declared by the declaration phase; the body phase
-    /// compiles these same symbols, so they are not re-collected (the collector
-    /// numbers them by traversal order).
-    lambdas: Vec<(String, LambdaExpr)>,
+    /// compiles these same symbols. Identities resolve into the retained program
+    /// without owning overlapping copies of nested lambda bodies.
+    #[serde(with = "lambda_inventory")]
+    lambdas: Vec<(String, ExprId)>,
     generated_callables: Vec<GeneratedCallable>,
     /// The semantic body of each entry in `lambdas`, same order.
     lambda_bodies: Vec<crate::parser::ast::BodyId>,
@@ -409,13 +413,13 @@ impl BodyPlanner {
     /// reads its IR out of `lir_functions` by name instead.
     pub fn module_body_plan<'a>(&self, unit: &'a DeclaredModule) -> Vec<UnitBody<'a>> {
         let mut plan = Vec::new();
-        Self::push_lambda_targets(&unit.lambdas, &unit.lambda_bodies, &mut plan);
+        Self::push_lambda_targets(&unit.program, &unit.lambdas, &unit.lambda_bodies, &mut plan);
         for generated in &unit.generated_callables {
             plan.push(UnitBody {
                 body: None,
                 target: BodyTarget::Lambda {
                     name: &generated.name,
-                    lambda: &generated.lambda,
+                    lambda: generated.lambda.with_kind(&generated.lambda.kind),
                 },
             });
         }
@@ -444,13 +448,13 @@ impl BodyPlanner {
     /// body phase has always emitted them.
     pub fn program_body_plan<'a>(&self, unit: &'a DeclaredProgram) -> Vec<UnitBody<'a>> {
         let mut plan = Vec::new();
-        Self::push_lambda_targets(&unit.lambdas, &unit.lambda_bodies, &mut plan);
+        Self::push_lambda_targets(&unit.program, &unit.lambdas, &unit.lambda_bodies, &mut plan);
         for generated in &unit.generated_callables {
             plan.push(UnitBody {
                 body: None,
                 target: BodyTarget::Lambda {
                     name: &generated.name,
-                    lambda: &generated.lambda,
+                    lambda: generated.lambda.with_kind(&generated.lambda.kind),
                 },
             });
         }
@@ -476,14 +480,25 @@ impl BodyPlanner {
     /// two orders are the same walk, which `bind_lambda_body_names` already
     /// relies on.
     fn push_lambda_targets<'a>(
-        lambdas: &'a [(String, LambdaExpr)],
+        program: &'a Program,
+        lambdas: &'a [(String, ExprId)],
         bodies: &[crate::parser::ast::BodyId],
         plan: &mut Vec<UnitBody<'a>>,
     ) {
-        for (index, (name, lambda)) in lambdas.iter().enumerate() {
+        let nodes: IdMap<_, _> = collect_lambda_nodes(program)
+            .into_iter()
+            .map(|lambda| (lambda.id, lambda))
+            .collect();
+        for (index, (name, id)) in lambdas.iter().enumerate() {
+            let lambda = nodes
+                .get(id)
+                .expect("declared lambda belongs to its program");
             plan.push(UnitBody {
                 body: bodies.get(index).copied(),
-                target: BodyTarget::Lambda { name, lambda },
+                target: BodyTarget::Lambda {
+                    name,
+                    lambda: *lambda,
+                },
             });
         }
     }
@@ -857,7 +872,7 @@ impl UnitCodegenContext<'_> {
         // without this pass a module body's lambda reaches codegen with no name
         // at all. The symbols carry the module prefix because the collector
         // restarts its numbering for every unit it is given.
-        let lambdas: Vec<(String, LambdaExpr)> = collect_lambdas_in_program(program)
+        let lambdas: Vec<(String, Expr<&LambdaExpr>)> = collect_lambdas_in_program(program)
             .into_iter()
             .enumerate()
             .map(|(index, (_, lambda))| (module_lambda_symbol(&module_prefix, index), lambda))
@@ -868,7 +883,16 @@ impl UnitCodegenContext<'_> {
                 name,
                 FunctionId::free(lambda_symbol(index)).in_namespace(canonical_path),
             );
-            self.declare_lambda(name, lambda, expr_types, lambda_bodies.get(index).copied())?;
+            self.declare_lambda(
+                name,
+                Expr {
+                    span: lambda.span,
+                    id: lambda.id,
+                    kind: lambda.kind,
+                },
+                expr_types,
+                lambda_bodies.get(index).copied(),
+            )?;
             self.lambda_names
                 .insert(lambda.id, self.func_ids.scope().lookup_id(name));
         }
@@ -889,6 +913,10 @@ impl UnitCodegenContext<'_> {
 
         let generated_callables =
             self.declare_generated_callables(program, expr_types, Some(&module_prefix))?;
+        let lambdas = lambdas
+            .into_iter()
+            .map(|(name, node)| (name, node.id))
+            .collect();
         Ok(DeclaredModule {
             generated_callables,
             init_unit,
@@ -1029,7 +1057,15 @@ impl UnitCodegenContext<'_> {
             );
         }
         match &target.target {
-            BodyTarget::Lambda { name, lambda } => self.compile_lambda(name, lambda, target.body),
+            BodyTarget::Lambda { name, lambda } => self.compile_lambda(
+                name,
+                Expr {
+                    span: lambda.span,
+                    id: lambda.id,
+                    kind: lambda.kind,
+                },
+                target.body,
+            ),
             BodyTarget::Function { symbol, decl } => {
                 self.compile_function_named(symbol.as_ref(), decl, target.body)
             }
@@ -1185,9 +1221,9 @@ impl UnitCodegenContext<'_> {
     }
 
     fn install_module_scope(&mut self, unit: &DeclaredModule) {
-        for (name, lambda) in &unit.lambdas {
+        for (name, id) in &unit.lambdas {
             self.lambda_names
-                .insert(lambda.id, self.func_ids.scope().lookup_id(name));
+                .insert(*id, self.func_ids.scope().lookup_id(name));
         }
         self.builtin_module_aliases = unit.builtin_module_aliases.clone();
         self.visible_modules = unit.visible_modules.clone();
@@ -1335,7 +1371,16 @@ impl UnitCodegenContext<'_> {
         let lambdas = collect_lambdas_in_program(program);
         let lambda_bodies = self.unit_lambda_bodies(program, &lambdas)?;
         for (index, (name, lambda)) in lambdas.iter().enumerate() {
-            self.declare_lambda(name, lambda, expr_types, lambda_bodies.get(index).copied())?;
+            self.declare_lambda(
+                name,
+                Expr {
+                    span: lambda.span,
+                    id: lambda.id,
+                    kind: lambda.kind,
+                },
+                expr_types,
+                lambda_bodies.get(index).copied(),
+            )?;
             self.lambda_names
                 .insert(lambda.id, self.func_ids.scope().lookup_id(name));
         }
@@ -1358,6 +1403,10 @@ impl UnitCodegenContext<'_> {
         self.declare_static_init()?;
 
         let generated_callables = self.declare_generated_callables(program, expr_types, None)?;
+        let lambdas = lambdas
+            .into_iter()
+            .map(|(name, node)| (name, node.id))
+            .collect();
         Ok(DeclaredProgram {
             generated_callables,
             program: normalized_program,
@@ -1382,9 +1431,9 @@ impl UnitCodegenContext<'_> {
         unit: &DeclaredProgram,
         emit: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        for (name, lambda) in &unit.lambdas {
+        for (name, id) in &unit.lambdas {
             self.lambda_names
-                .insert(lambda.id, self.func_ids.scope().lookup_id(name));
+                .insert(*id, self.func_ids.scope().lookup_id(name));
         }
         self.builtin_module_aliases = unit.builtin_module_aliases.clone();
         self.visible_modules = unit.visible_modules.clone();
@@ -1470,26 +1519,37 @@ impl UnitCodegenContext<'_> {
             function.params.iter().map(|p| p.ty.clone()).collect(),
             Box::new(function.return_type.clone()),
         );
-        let lambda = LambdaExpr {
+        let lambda = Expr {
             id,
             span,
-            params: function
-                .params
-                .iter()
-                .map(|p| LambdaParam {
-                    name: p.name.clone(),
-                    ty: Some(p.ty.to_source()),
-                    span: p.span,
-                })
-                .collect(),
-            return_type: Some(function.return_type.to_source()),
-            body: LambdaBody::Block(Block {
-                id: parent,
-                stmts: Vec::new(),
-                span,
-            }),
+            kind: LambdaExpr {
+                params: function
+                    .params
+                    .iter()
+                    .map(|p| LambdaParam {
+                        name: p.name.clone(),
+                        ty: Some(p.ty.to_source()),
+                        span: p.span,
+                    })
+                    .collect(),
+                return_type: Some(function.return_type.to_source()),
+                body: LambdaBody::Block(Block {
+                    id: parent,
+                    stmts: Vec::new(),
+                    span,
+                }),
+            },
         };
-        self.declare_typed_lambda(&name, &lambda, Some(ty), None)?;
+        self.declare_typed_lambda(
+            &name,
+            Expr {
+                span: lambda.span,
+                id: lambda.id,
+                kind: &lambda.kind,
+            },
+            Some(ty),
+            None,
+        )?;
         Ok(GeneratedCallable {
             unit,
             parent,
@@ -1504,7 +1564,7 @@ impl UnitCodegenContext<'_> {
         unit: &mut DeclaredProgram,
         lir: &crate::ir::lowered::LirProgram,
     ) -> Result<()> {
-        let source: HashSet<_> = unit.lambdas.iter().map(|(_, l)| l.id).collect();
+        let source: HashSet<_> = unit.lambdas.iter().map(|(_, id)| *id).collect();
         for lambda in &lir.lambdas {
             if source.contains(&lambda.id) {
                 continue;
@@ -1565,7 +1625,15 @@ impl UnitCodegenContext<'_> {
     ) -> Result<()> {
         self.install_generated_callables(generated);
         for callable in generated {
-            self.compile_lambda(&callable.name, &callable.lambda, None)?;
+            self.compile_lambda(
+                &callable.name,
+                Expr {
+                    span: callable.lambda.span,
+                    id: callable.lambda.id,
+                    kind: &callable.lambda.kind,
+                },
+                None,
+            )?;
         }
         Ok(())
     }

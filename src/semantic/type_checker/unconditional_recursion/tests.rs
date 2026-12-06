@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::semantic::type_checker::check_source;
 
 fn warnings(source: &str, expected: usize) {
@@ -190,10 +191,15 @@ fn unconditional_recursion_linear_syntax_counts() {
         let mut checker = TypeChecker::new();
         // Isolate analysis operation counts from the other compiler passes.
         for event in AstWalk::new(AstEvent::Block(&f.body)) {
-            if let AstEvent::Expr(Expr::Call(c)) = event
+            if let AstEvent::Expr(Expr {
+                kind: ExprKind::Call { data: c },
+
+                id: _c_id,
+                ..
+            }) = event
                 && c.callee == "f"
             {
-                checker.local.recursive_calls.insert(c.id);
+                checker.local.recursive_calls.insert(_c_id.to_owned());
             }
         }
         let (flow, count) = analyze(&checker, &f.body);
@@ -245,8 +251,14 @@ fn unconditional_recursion_deep_expression_counts() {
         };
         let mut checker = TypeChecker::new();
         for event in AstWalk::new(AstEvent::Block(&f.body)) {
-            if let AstEvent::Expr(Expr::Call(c)) = event {
-                checker.local.recursive_calls.insert(c.id);
+            if let AstEvent::Expr(Expr {
+                kind: ExprKind::Call { data: _c },
+
+                id: _c_id,
+                ..
+            }) = event
+            {
+                checker.local.recursive_calls.insert(_c_id.to_owned());
             }
         }
         let (flow, count) = analyze(&checker, &f.body);
@@ -330,7 +342,13 @@ fn unconditional_recursion_abstract_receiver_identity_work_is_linear() {
         let other = FunctionId::method(TypeId::local("OtherInstantiation"), "f");
         METHOD_INTERN_REQUESTS.with(|requests| requests.set(0));
         for event in AstWalk::new(AstEvent::Block(&f.body)) {
-            if let AstEvent::Expr(e @ Expr::MethodCall(_)) = event {
+            if let AstEvent::Expr(
+                e @ Expr {
+                    kind: ExprKind::MethodCall { .. },
+                    ..
+                },
+            ) = event
+            {
                 checker.record_recursive_call(e, &[other]);
                 assert!(!checker.local.recursive_calls.contains(&e.id()));
                 checker.record_recursive_call(e, &[target]);

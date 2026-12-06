@@ -675,7 +675,7 @@ impl TypeChecker {
     /// Already evaluated or identity-less lambdas retain inline checking.
     pub(super) fn check_lambda_body(
         &mut self,
-        l: &LambdaExpr,
+        l: Expr<&LambdaExpr>,
         body: Option<BodyId>,
         callable: Option<FunctionId>,
         expected_params: Option<&[Type]>,

@@ -3,6 +3,7 @@
 //! direct binding facts provide provisional labels during checking. Final
 //! execution-order labels are resolved by `capture_flow` before caching a body.
 use super::*;
+use crate::parser::ast::ExprKind;
 
 /// Mutable binding facts are distinct from immutable expression snapshots.
 /// Persistent roots make branch entry O(1); diff skips shared tree nodes.
@@ -34,16 +35,24 @@ impl TypeChecker {
             return;
         }
         match expr {
-            Expr::Ternary(branch) => {
-                self.local.callable_causes.remove(&branch.span);
-                self.merge_capture_cause(branch.then_expr.span(), branch.span);
-                self.merge_capture_cause(branch.else_expr.span(), branch.span);
+            Expr {
+                kind: ExprKind::Ternary { data: branch },
+                span: _branch_span,
+                ..
+            } => {
+                self.local.callable_causes.remove(&_branch_span.to_owned());
+                self.merge_capture_cause(branch.then_expr.span(), _branch_span.to_owned());
+                self.merge_capture_cause(branch.else_expr.span(), _branch_span.to_owned());
             }
-            Expr::Match(branch) => {
-                self.local.callable_causes.remove(&branch.span);
+            Expr {
+                kind: ExprKind::Match { data: branch },
+                span: _branch_span,
+                ..
+            } => {
+                self.local.callable_causes.remove(&_branch_span.to_owned());
                 for arm in &branch.arms {
                     if let MatchBody::Expr(value) = &arm.body {
-                        self.merge_capture_cause(value.span(), branch.span);
+                        self.merge_capture_cause(value.span(), _branch_span.to_owned());
                     }
                 }
             }

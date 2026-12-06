@@ -2,6 +2,7 @@
 //! Iterative walkers that gather string literals, lambdas, runtime-checked
 //! names, and reference-debug strings from a `Program` before codegen.
 
+use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
 use std::collections::HashSet;
 
@@ -75,12 +76,24 @@ pub(crate) fn walk_reference_args_in_block(block: &Block, visit: &mut dyn FnMut(
     for event in AstWalk::new(AstEvent::Block(block)) {
         match event {
             AstEvent::CallArguments(expr) => match expr {
-                Expr::Call(c) => visit_reference_args(&c.callee, &c.args, visit),
-                Expr::MethodCall(c) => visit_reference_args(&c.method, &c.args, visit),
-                Expr::StaticCall(c) => {
+                Expr {
+                    kind: ExprKind::Call { data: c },
+                    ..
+                } => visit_reference_args(&c.callee, &c.args, visit),
+                Expr {
+                    kind: ExprKind::MethodCall { data: c },
+                    ..
+                } => visit_reference_args(&c.method, &c.args, visit),
+                Expr {
+                    kind: ExprKind::StaticCall { data: c },
+                    ..
+                } => {
                     visit_reference_args(&QualifiedName::join(&c.class, &c.method), &c.args, visit)
                 }
-                Expr::New(c) => visit_reference_args(
+                Expr {
+                    kind: ExprKind::New { data: c },
+                    ..
+                } => visit_reference_args(
                     &QualifiedName::join(&c.class_name, "init"),
                     &c.args,
                     visit,
@@ -159,18 +172,28 @@ fn collect_strings(
 ) {
     for event in walk {
         match event {
-            AstEvent::Expr(Expr::String(value, _, _))
+            AstEvent::Expr(Expr {
+                kind: ExprKind::String { value },
+                ..
+            })
             | AstEvent::Pattern(Pattern::LiteralString(value, ..)) => out.push(value.clone()),
-            AstEvent::ExitExpr(Expr::Call(c))
-                if matches!(
-                    builtins.free(&c.id),
-                    Some(
-                        crate::semantic::intrinsics::FreeBuiltin::Format
-                            | crate::semantic::intrinsics::FreeBuiltin::Panic
-                    )
-                ) =>
+            AstEvent::ExitExpr(Expr {
+                kind: ExprKind::Call { data: c },
+
+                id: _c_id,
+                ..
+            }) if matches!(
+                builtins.free(&_c_id.to_owned()),
+                Some(
+                    crate::semantic::intrinsics::FreeBuiltin::Format
+                        | crate::semantic::intrinsics::FreeBuiltin::Panic
+                )
+            ) =>
             {
-                if let Some(Expr::String(spec, _, _)) = c.args.first().map(|a| &a.expr)
+                if let Some(Expr {
+                    kind: ExprKind::String { value: spec },
+                    ..
+                }) = c.args.first().map(|a| &a.expr)
                     && let Ok(segments) = crate::interpolate::parse_spec(spec)
                 {
                     out.push(String::new());
@@ -186,52 +209,61 @@ fn collect_strings(
     }
 }
 
-pub(crate) fn collect_lambdas_in_program(program: &Program) -> Vec<(String, LambdaExpr)> {
+/// Collect borrowed nodes in the existing postorder. The retained Program owns
+/// each body once, even when lambdas are deeply nested.
+pub(crate) fn collect_lambda_nodes(program: &Program) -> Vec<Expr<&LambdaExpr>> {
     let mut out = Vec::new();
-    let mut counter = 0usize;
     for item in &program.items {
         match item {
-            Item::Function(f) => collect_lambdas_in_block(&f.body, &mut counter, &mut out),
+            Item::Function(f) => {
+                collect_lambda_nodes_from_walk(AstWalk::new(AstEvent::Block(&f.body)), &mut out)
+            }
             Item::Class(c) => {
-                for m in &c.methods {
-                    collect_lambdas_in_block(&m.body, &mut counter, &mut out);
+                for method in &c.methods {
+                    collect_lambda_nodes_from_walk(
+                        AstWalk::new(AstEvent::Block(&method.body)),
+                        &mut out,
+                    );
                 }
                 for ctor in &c.constructors {
-                    collect_lambdas_in_block(&ctor.body, &mut counter, &mut out);
+                    collect_lambda_nodes_from_walk(
+                        AstWalk::new(AstEvent::Block(&ctor.body)),
+                        &mut out,
+                    );
                 }
                 for field in &c.fields {
                     if let Some(init) = &field.initializer {
-                        collect_lambdas_from_walk(
+                        collect_lambda_nodes_from_walk(
                             AstWalk::new(AstEvent::Expr(init)),
-                            &mut counter,
                             &mut out,
                         );
                     }
                 }
             }
-            Item::Enum(_) | Item::Interface(_) => {} // no bodies
+            Item::Enum(_) | Item::Interface(_) => {}
         }
     }
     out
 }
 
-pub(crate) fn collect_lambdas_in_block(
-    block: &Block,
-    counter: &mut usize,
-    out: &mut Vec<(String, LambdaExpr)>,
-) {
-    collect_lambdas_from_walk(AstWalk::new(AstEvent::Block(block)), counter, out);
+pub(crate) fn collect_lambdas_in_program(program: &Program) -> Vec<(String, Expr<&LambdaExpr>)> {
+    collect_lambda_nodes(program)
+        .into_iter()
+        .enumerate()
+        .map(|(index, lambda)| (super::symbols::lambda_symbol(index), lambda))
+        .collect()
 }
-fn collect_lambdas_from_walk(
-    walk: AstWalk<'_>,
-    counter: &mut usize,
-    out: &mut Vec<(String, LambdaExpr)>,
-) {
+
+fn collect_lambda_nodes_from_walk<'a>(walk: AstWalk<'a>, out: &mut Vec<Expr<&'a LambdaExpr>>) {
     for event in walk {
-        if let AstEvent::ExitExpr(Expr::Lambda(lambda)) = event {
-            let name = super::symbols::lambda_symbol(*counter);
-            *counter += 1;
-            out.push((name, *lambda.clone()));
+        if let AstEvent::ExitExpr(
+            node @ Expr {
+                kind: ExprKind::Lambda { data },
+                ..
+            },
+        ) = event
+        {
+            out.push(node.with_kind(data.as_ref()));
         }
     }
 }
@@ -265,13 +297,22 @@ pub(crate) fn collect_nil_check_names(program: &Program) -> Vec<String> {
 pub(crate) fn collect_nil_check_names_in_block(block: &Block, out: &mut HashSet<String>) {
     for event in AstWalk::new(AstEvent::Block(block)) {
         match event {
-            AstEvent::Expr(Expr::FieldAccess(_, name, _, _)) => {
+            AstEvent::Expr(Expr {
+                kind: ExprKind::FieldAccess { field: name, .. },
+                ..
+            }) => {
                 out.insert(name.clone());
             }
-            AstEvent::Expr(Expr::MethodCall(m)) => {
+            AstEvent::Expr(Expr {
+                kind: ExprKind::MethodCall { data: m },
+                ..
+            }) => {
                 out.insert(m.method.as_str().to_owned());
             }
-            AstEvent::Expr(Expr::StaticCall(s)) => {
+            AstEvent::Expr(Expr {
+                kind: ExprKind::StaticCall { data: s },
+                ..
+            }) => {
                 out.insert(QualifiedName::join(&s.class, &s.method));
             }
             _ => {}
@@ -285,14 +326,91 @@ mod tests {
     use crate::diagnostics::Span;
 
     #[test]
+    fn nested_lambda_inventory_borrows_each_body_once() {
+        for depth in [128, 256, 512, 2048] {
+            let tokens = crate::lexer::Lexer::new("fn main() {}").tokenize().unwrap();
+            let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
+            assert!(errors.is_empty());
+            let mut node = Expr {
+                kind: ExprKind::Integer { value: 1 },
+                span: Span::dummy(),
+                id: ExprId::fresh(),
+            };
+            let mut addresses = Vec::new();
+            for level in 0..depth {
+                let body = if level % 2 == 0 {
+                    LambdaBody::Expr(Box::new(node))
+                } else {
+                    LambdaBody::Block(Block {
+                        id: BodyId::fresh(),
+                        span: Span::dummy(),
+                        stmts: vec![Stmt::Expr(ExprStmt {
+                            expr: node,
+                            span: Span::dummy(),
+                        })],
+                    })
+                };
+                let data = Box::new(LambdaExpr {
+                    params: Vec::new(),
+                    return_type: None,
+                    body,
+                });
+                addresses.push(std::ptr::from_ref(data.as_ref()));
+                node = Expr {
+                    kind: ExprKind::Lambda { data },
+                    span: Span::dummy(),
+                    id: ExprId::fresh(),
+                };
+            }
+            let Item::Function(function) = &mut program.items[0] else {
+                unreachable!()
+            };
+            function.body.stmts.push(Stmt::Expr(ExprStmt {
+                expr: node,
+                span: Span::dummy(),
+            }));
+            let expressions = AstWalk::new(AstEvent::Block(&function.body))
+                .filter(|event| matches!(event, AstEvent::Expr(_)))
+                .count();
+            let entries = collect_lambdas_in_program(&program);
+            assert_eq!(entries.len(), depth);
+            for (index, (name, node)) in entries.iter().enumerate() {
+                assert_eq!(name, &super::super::symbols::lambda_symbol(index));
+                assert_eq!(
+                    std::ptr::from_ref(node.kind),
+                    addresses[index],
+                    "must borrow the original body, not a subtree clone"
+                );
+            }
+            assert_eq!(expressions, depth + 1);
+            println!(
+                "lambda depth={depth} source_nodes={expressions} borrowed_entries={} copied_nodes=0",
+                entries.len()
+            );
+        }
+    }
+
+    #[test]
     fn deep_collection_uses_a_one_megabyte_stack() {
         std::thread::Builder::new()
             .stack_size(1024 * 1024)
             .spawn(|| {
                 let span = Span::new(0, 0, 1, 1);
-                let mut expr = Expr::String("deep".into(), span, ExprId::fresh());
+                let mut expr = Expr {
+                    kind: ExprKind::String {
+                        value: "deep".into(),
+                    },
+                    span,
+                    id: ExprId::fresh(),
+                };
                 for _ in 0..50_000 {
-                    expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
+                    expr = Expr {
+                        kind: ExprKind::TryPropagate {
+                            expr: Box::new(expr),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    };
                 }
                 let mut strings = Vec::new();
                 collect_string_literals_in_expr(&expr, &mut strings, &Default::default());

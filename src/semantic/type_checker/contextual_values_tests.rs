@@ -1,6 +1,7 @@
 //! A value `match`/ternary whose arms are distinct classes takes the type it
 //! flows into when every arm converts to it.
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::{lexer::Lexer, parser::Parser};
 
 const PREFIX: &str = r#"
@@ -145,7 +146,16 @@ fn contextual_values_record_expected_type() {
             continue;
         };
         let value = r.value.as_ref().unwrap();
-        assert!(matches!(value, Expr::Match(_) | Expr::Ternary(_)));
+        assert!(matches!(
+            value,
+            Expr {
+                kind: ExprKind::Match { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::Ternary { .. },
+                ..
+            }
+        ));
         assert_eq!(
             checker.expr_types[&value.id()],
             Type::Named("Filter".into())

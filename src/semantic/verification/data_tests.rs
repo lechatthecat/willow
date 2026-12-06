@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 
 fn parse(source: &str) -> Program {
     let (program, errors) =
@@ -278,7 +279,12 @@ fn checked_length_encoding_uses_receiver_identity() {
         let f = functions[names["f"]];
         let id = AstWalk::new(AstEvent::Block(&f.body))
             .find_map(|event| match event {
-                AstEvent::Expr(Expr::MethodCall(c)) => Some(c.id),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::MethodCall { data: _c },
+
+                    id: _c_id,
+                    ..
+                }) => Some(_c_id.to_owned()),
                 _ => None,
             })
             .unwrap();

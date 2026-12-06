@@ -11,6 +11,7 @@
 //! anything taken under it. Nesting two such locks of one type is then a cycle,
 //! while a parent reached before its differently typed child is ordered.
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::semantic::builtin_constructors::BuiltinConstructor;
 use std::collections::{HashMap, HashSet};
 
@@ -258,15 +259,23 @@ struct Analysis<'a> {
 impl Analysis<'_> {
     fn identity(&self, expr: &Expr, locals: &HashMap<String, Identity>) -> Identity {
         match expr {
-            Expr::Var(name, ..) => locals.get(name).cloned().unwrap_or_default(),
-            Expr::StaticField(field) => self
+            Expr {
+                kind: ExprKind::Var { name },
+                ..
+            } => locals.get(name).cloned().unwrap_or_default(),
+            Expr {
+                kind: ExprKind::StaticField { data: field },
+                ..
+            } => self
                 .globals
                 .get(&(field.class.clone(), field.field.clone()))
                 .cloned()
                 .unwrap_or_default(),
-            Expr::StaticCall(call)
-                if BuiltinConstructor::resolve(&call.class, &call.method)
-                    .is_some_and(BuiltinConstructor::scheduler_lock) =>
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } if BuiltinConstructor::resolve(&call.class, &call.method)
+                .is_some_and(BuiltinConstructor::scheduler_lock) =>
             {
                 Identity {
                     class: Some(Class::Allocation(expr.id())),
@@ -339,25 +348,50 @@ impl Analysis<'_> {
         if let Some(&node) = self.value_calls.get(&expr.span()) {
             return Some(node);
         }
-        if matches!(expr, Expr::Call(_) | Expr::StaticCall(_) | Expr::New(_))
-            && let Some(Some(target)) = self.resolved_calls.get(&expr.id())
+        if matches!(
+            expr,
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            } | Expr {
+                kind: ExprKind::New { .. },
+                ..
+            }
+        ) && let Some(Some(target)) = self.resolved_calls.get(&expr.id())
         {
             return self.target_node(*target);
         }
         match expr {
-            Expr::Call(call) if locals.contains_key(&call.callee) => Some(self.opaque),
-            Expr::Call(call) => self.target_node(FunctionId::free_from_source_name(&call.callee)),
-            Expr::StaticCall(call)
-                if BuiltinConstructor::resolve(&call.class, &call.method)
-                    .is_some_and(BuiltinConstructor::scheduler_lock) =>
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } if locals.contains_key(&call.callee) => Some(self.opaque),
+            Expr {
+                kind: ExprKind::Call { data: call },
+                ..
+            } => self.target_node(FunctionId::free_from_source_name(&call.callee)),
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } if BuiltinConstructor::resolve(&call.class, &call.method)
+                .is_some_and(BuiltinConstructor::scheduler_lock) =>
             {
                 None
             }
-            Expr::StaticCall(call) => self.target_node(FunctionId::method(
+            Expr {
+                kind: ExprKind::StaticCall { data: call },
+                ..
+            } => self.target_node(FunctionId::method(
                 TypeId::from_source_name(&call.class),
                 &call.method,
             )),
-            Expr::MethodCall(call) => {
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } => {
                 let Some(Type::Named(owner) | Type::Generic(owner, _)) =
                     self.types.get(&call.object.id())
                 else {
@@ -369,7 +403,10 @@ impl Analysis<'_> {
                     .copied()
                     .or_else(|| self.target_node(id))
             }
-            Expr::New(call) => self.target_node(FunctionId::method(
+            Expr {
+                kind: ExprKind::New { data: call },
+                ..
+            } => self.target_node(FunctionId::method(
                 TypeId::from_source_name(&call.class_name),
                 "init",
             )),
@@ -429,7 +466,10 @@ impl Analysis<'_> {
                     };
                     locals.insert(binding.name.clone(), value);
                 }
-                AstEvent::Expr(Expr::Lambda(_)) => walk.skip_children(),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Lambda { .. },
+                    ..
+                }) => walk.skip_children(),
                 AstEvent::Expr(expr) if !held.is_empty() => {
                     if let Some(callee) = self.call_node(expr, &locals) {
                         // A call alone is never rejected here: the edge to the callee
@@ -459,7 +499,10 @@ impl Analysis<'_> {
                         let mut expressions = AstWalk::new(AstEvent::Expr(target));
                         while let Some(event) = expressions.next() {
                             match event {
-                                AstEvent::Expr(Expr::Lambda(_)) => expressions.skip_children(),
+                                AstEvent::Expr(Expr {
+                                    kind: ExprKind::Lambda { .. },
+                                    ..
+                                }) => expressions.skip_children(),
                                 AstEvent::Expr(expr) => {
                                     if let Some(callee) = self.call_node(expr, &locals)
                                         && let Some((nodes, ..)) = held.last().cloned()
@@ -596,7 +639,7 @@ pub(crate) fn collect(
             )),
             Item::Class(class) => {
                 for field in &class.fields {
-                    if field.is_static() && !field.is_mut() && field.initializer.as_ref().is_some_and(|expr| matches!(expr, Expr::StaticCall(call) if BuiltinConstructor::resolve(&call.class, &call.method).is_some_and(BuiltinConstructor::scheduler_lock))) {
+                    if field.is_static() && !field.is_mut() && field.initializer.as_ref().is_some_and(|expr| matches!(expr, Expr { kind: ExprKind::StaticCall { data: call },   .. } if BuiltinConstructor::resolve(&call.class, &call.method).is_some_and(BuiltinConstructor::scheduler_lock))) {
                         analysis.globals.insert((class.name.clone(), field.name.clone()), Identity {
                             class: Some(Class::Global(field.span)), same: Some(field.span),
                         });

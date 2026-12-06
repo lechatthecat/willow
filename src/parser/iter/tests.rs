@@ -1,6 +1,7 @@
 use super::*;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
+use crate::parser::ast::ExprKind;
 use crate::semantic::scopes::Scopes;
 
 fn parse(source: &str) -> Program {
@@ -32,7 +33,10 @@ fn body_of(source: &str, name: &str) -> Block {
 fn block_vars(body: &Block) -> Vec<String> {
     AstWalk::new(AstEvent::Block(body))
         .filter_map(|event| match event {
-            AstEvent::Expr(Expr::Var(name, ..)) => Some(name.clone()),
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Var { name },
+                ..
+            }) => Some(name.clone()),
             _ => None,
         })
         .collect()
@@ -68,7 +72,10 @@ fn scope_trace(source: &str) -> ScopeTrace {
                 let depth = scopes.len().checked_sub(1).expect("an open scope");
                 scopes.insert(name.to_owned(), depth);
             }
-            AstEvent::Expr(Expr::Var(name, ..)) => {
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Var { name },
+                ..
+            }) => {
                 trace
                     .resolved
                     .push((name.clone(), scopes.get(name).copied()));
@@ -344,7 +351,10 @@ fn p30_pruning_a_lambda_skips_only_the_body() {
     while let Some(event) = walk.next() {
         match event {
             AstEvent::Lambda(_) => walk.skip_children(),
-            AstEvent::Expr(Expr::Var(name, ..)) => seen.push(name.as_str()),
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Var { name },
+                ..
+            }) => seen.push(name.as_str()),
             _ => {}
         }
     }
@@ -519,8 +529,14 @@ fn p42_select_case_bindings_are_scoped_to_their_case() {
 
 fn expr_label(expr: &Expr) -> Option<&str> {
     match expr {
-        Expr::Binary(_) => Some("binary"),
-        Expr::Var(name, ..) => Some(name),
+        Expr {
+            kind: ExprKind::Binary { .. },
+            ..
+        } => Some("binary"),
+        Expr {
+            kind: ExprKind::Var { name },
+            ..
+        } => Some(name),
         _ => None,
     }
 }
@@ -561,7 +577,10 @@ fn p45_a_subtree_can_be_pruned() {
                 walk.push(AstEvent::Block(&branch.then_block));
                 walk.push(AstEvent::Expr(&branch.cond));
             }
-            AstEvent::Expr(Expr::Var(name, ..)) => seen.push(name.as_str()),
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Var { name },
+                ..
+            }) => seen.push(name.as_str()),
             _ => {}
         }
     }

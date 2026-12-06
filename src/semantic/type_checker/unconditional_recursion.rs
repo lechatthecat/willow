@@ -6,6 +6,7 @@
 use super::TypeChecker;
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::qualified_name::SyntheticKind;
@@ -170,10 +171,22 @@ impl Flow<'_> {
 
     fn operands(&self, expr: &Expr) -> u8 {
         match expr {
-            Expr::Call(c) => self.args(&c.args),
-            Expr::StaticCall(c) => self.args(&c.args),
-            Expr::MethodCall(c) => then(self.expr(&c.object), self.args(&c.args)),
-            Expr::Print(value, ..) => self.expr(value),
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } => self.args(&c.args),
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } => self.args(&c.args),
+            Expr {
+                kind: ExprKind::MethodCall { data: c },
+                ..
+            } => then(self.expr(&c.object), self.args(&c.args)),
+            Expr {
+                kind: ExprKind::Print { expr: value, .. },
+                ..
+            } => self.expr(value),
             _ => NEXT,
         }
     }
@@ -190,10 +203,22 @@ impl Flow<'_> {
                 let cleanup = match &defer.body {
                     DeferBody::Block(b) => self.block(b),
                     DeferBody::Expr(
-                        e @ (Expr::Call(_)
-                        | Expr::MethodCall(_)
-                        | Expr::StaticCall(_)
-                        | Expr::Print(..)),
+                        e @ (Expr {
+                            kind: ExprKind::Call { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::MethodCall { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::StaticCall { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Print { .. },
+                            ..
+                        }),
                     ) => self.invoke(e),
                     DeferBody::Expr(e) => self.expr(e),
                 };
@@ -230,13 +255,27 @@ impl Flow<'_> {
             Stmt::While(s) => {
                 let body = self.block(&s.body);
                 let mut exits = body & (RETURN | RECURSE | STOP);
-                if body & BREAK != 0 || !matches!(s.cond, Expr::Bool(true, ..)) {
+                if body & BREAK != 0
+                    || !matches!(
+                        s.cond,
+                        Expr {
+                            kind: ExprKind::Bool { value: true },
+                            ..
+                        }
+                    )
+                {
                     exits |= NEXT;
                 }
                 if body & (NEXT | CONTINUE) != 0 {
                     exits |= STOP;
                 }
-                if matches!(s.cond, Expr::Bool(false, ..)) {
+                if matches!(
+                    s.cond,
+                    Expr {
+                        kind: ExprKind::Bool { value: false },
+                        ..
+                    }
+                ) {
                     exits = NEXT;
                 }
                 then(self.expr(&s.cond), exits)
@@ -262,10 +301,22 @@ impl Flow<'_> {
             }
             Stmt::Defer(s) => match &s.body {
                 DeferBody::Expr(
-                    e @ (Expr::Call(_)
-                    | Expr::MethodCall(_)
-                    | Expr::StaticCall(_)
-                    | Expr::Print(..)),
+                    e @ (Expr {
+                        kind: ExprKind::Call { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::MethodCall { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::StaticCall { .. },
+                        ..
+                    }
+                    | Expr {
+                        kind: ExprKind::Print { .. },
+                        ..
+                    }),
                 ) => self.operands(e),
                 _ => NEXT,
             },
@@ -274,21 +325,70 @@ impl Flow<'_> {
 
     fn expression(&self, expr: &Expr) -> u8 {
         match expr {
-            Expr::Integer(..)
-            | Expr::Char(..)
-            | Expr::Float(..)
-            | Expr::Bool(..)
-            | Expr::String(..)
-            | Expr::Var(..)
-            | Expr::StaticField(_)
-            | Expr::Lambda(_) => NEXT,
-            Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_) => {
-                then(self.operands(expr), self.invoke(expr))
+            Expr {
+                kind: ExprKind::Integer { .. },
+                ..
             }
-            Expr::New(c) => self.args(&c.args),
-            Expr::Print(value, ..) | Expr::FieldAccess(value, ..) => self.expr(value),
-            Expr::Unary(e) => self.expr(&e.expr),
-            Expr::Binary(e) => {
+            | Expr {
+                kind: ExprKind::Char { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Float { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Bool { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::String { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Var { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticField { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::Lambda { .. },
+                ..
+            } => NEXT,
+            Expr {
+                kind: ExprKind::Call { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::MethodCall { .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::StaticCall { .. },
+                ..
+            } => then(self.operands(expr), self.invoke(expr)),
+            Expr {
+                kind: ExprKind::New { data: c },
+                ..
+            } => self.args(&c.args),
+            Expr {
+                kind: ExprKind::Print { expr: value, .. },
+                ..
+            }
+            | Expr {
+                kind: ExprKind::FieldAccess { object: value, .. },
+                ..
+            } => self.expr(value),
+            Expr {
+                kind: ExprKind::Unary { data: e },
+                ..
+            } => self.expr(&e.expr),
+            Expr {
+                kind: ExprKind::Binary { data: e },
+                ..
+            } => {
                 let rhs = self.expr(&e.rhs);
                 then(
                     self.expr(&e.lhs),
@@ -299,19 +399,40 @@ impl Flow<'_> {
                     },
                 )
             }
-            Expr::Ternary(e) => then(
+            Expr {
+                kind: ExprKind::Ternary { data: e },
+                ..
+            } => then(
                 self.expr(&e.condition),
                 self.expr(&e.then_expr) | self.expr(&e.else_expr),
             ),
-            Expr::TryPropagate(e, ..) => then(self.expr(e), NEXT | RETURN),
-            Expr::Index(a, i, ..) => then(self.expr(a), self.expr(i)),
-            Expr::Range(e) => then(self.expr(&e.start), self.expr(&e.end)),
-            Expr::ArrayLiteral(es, ..) => es.iter().fold(NEXT, |f, e| then(f, self.expr(e))),
-            Expr::ObjectLiteral(o) => o
+            Expr {
+                kind: ExprKind::TryPropagate { expr: e },
+                ..
+            } => then(self.expr(e), NEXT | RETURN),
+            Expr {
+                kind: ExprKind::Index { array: a, index: i },
+                ..
+            } => then(self.expr(a), self.expr(i)),
+            Expr {
+                kind: ExprKind::Range { data: e },
+                ..
+            } => then(self.expr(&e.start), self.expr(&e.end)),
+            Expr {
+                kind: ExprKind::ArrayLiteral { elements: es },
+                ..
+            } => es.iter().fold(NEXT, |f, e| then(f, self.expr(e))),
+            Expr {
+                kind: ExprKind::ObjectLiteral { data: o },
+                ..
+            } => o
                 .fields
                 .iter()
                 .fold(NEXT, |f, e| then(f, self.expr(&e.value))),
-            Expr::Match(m) => {
+            Expr {
+                kind: ExprKind::Match { data: m },
+                ..
+            } => {
                 // Type checking has established exhaustiveness. A guard may
                 // fail and try the remaining arms; its own exits still count.
                 let mut arms = 0;
@@ -336,7 +457,10 @@ impl Flow<'_> {
                 }
                 then(self.expr(&m.scrutinee), arms)
             }
-            Expr::Select(s) => {
+            Expr {
+                kind: ExprKind::Select { data: s },
+                ..
+            } => {
                 let mut operands = NEXT;
                 let mut arms = 0;
                 for case in &s.cases {

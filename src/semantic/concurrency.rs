@@ -1,6 +1,7 @@
 use crate::compiler_db::checks::{CheckInput, CheckKind, CheckRecord, CheckValue};
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::ids::is_self_type_name;
@@ -389,40 +390,54 @@ impl ConcurrencyAnalyzer {
     fn check_block(&mut self, block: &Block, calls: &BuiltinCalls) {
         for event in AstWalk::new(AstEvent::Block(block)) {
             match event {
-                AstEvent::Expr(Expr::Call(call)) => {
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Call { data: call },
+                    span: _call_span,
+                    id: _call_id,
+                    ..
+                }) => {
                     self.count_spawn(call.spawn);
                     if call.callee == "join" {
                         if self.cache_checks {
                             self.check_reads
                                 .get_mut()
-                                .insert(CheckInput::Method(call.id));
+                                .insert(CheckInput::Method(_call_id.to_owned()));
                         }
-                        if calls.get(&call.id) == Some(&Intrinsic::TaskJoin) {
+                        if calls.get(&_call_id.to_owned()) == Some(&Intrinsic::TaskJoin) {
                             self.report.join_operations += 1;
                         }
                     }
                     if call.spawn.is_some() {
                         self.check_task_sync_helper_call(
                             &FunctionId::free_from_source_name(&call.callee),
-                            call.span,
+                            _call_span.to_owned(),
                         );
                     }
                 }
-                AstEvent::Expr(Expr::MethodCall(method)) => {
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::MethodCall { data: method },
+                    span: _method_span,
+                    ..
+                }) => {
                     self.count_spawn(method.spawn);
                     if method.spawn.is_some()
-                        && matches!(&method.object, Expr::Var(name, _, _) if name == "self")
+                        && matches!(&method.object, Expr { kind: ExprKind::Var { name }, .. } if name == "self")
                         && let Some(class_name) = &self.current_class
                     {
                         self.check_task_sync_helper_call(
                             &FunctionId::method(*class_name, method.method.as_str()),
-                            method.span,
+                            _method_span.to_owned(),
                         );
                     }
                 }
                 // Method operation accounting follows its receiver, as in the
                 // original recursive traversal, and precedes its arguments.
-                AstEvent::CallArguments(Expr::MethodCall(method)) => {
+                AstEvent::CallArguments(Expr {
+                    kind: ExprKind::MethodCall { data: method },
+
+                    id: _method_id,
+                    ..
+                }) => {
                     let name = method.method.kind();
                     if !matches!(name, MethodName::Join | MethodName::JoinResult)
                         && name.channel().is_none()
@@ -434,9 +449,9 @@ impl ConcurrencyAnalyzer {
                     if self.cache_checks {
                         self.check_reads
                             .get_mut()
-                            .insert(CheckInput::Method(method.id));
+                            .insert(CheckInput::Method(_method_id.to_owned()));
                     }
-                    match calls.get(&method.id) {
+                    match calls.get(&_method_id.to_owned()) {
                         Some(Intrinsic::TaskJoin | Intrinsic::TaskJoinResult) => {
                             self.report.join_operations += 1
                         }
@@ -449,7 +464,11 @@ impl ConcurrencyAnalyzer {
                         _ => {}
                     }
                 }
-                AstEvent::Expr(Expr::StaticCall(static_call)) => {
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::StaticCall { data: static_call },
+                    span: _static_call_span,
+                    ..
+                }) => {
                     self.count_spawn(static_call.spawn);
                     if static_call.spawn.is_none() {
                         continue;
@@ -474,9 +493,12 @@ impl ConcurrencyAnalyzer {
                             )
                         }
                     };
-                    self.check_task_sync_helper_call(&callee, static_call.span);
+                    self.check_task_sync_helper_call(&callee, _static_call_span.to_owned());
                 }
-                AstEvent::Expr(Expr::Select(select)) => {
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Select { data: select },
+                    ..
+                }) => {
                     self.report.select_expressions += 1;
                     // Join counters commute with visiting case operands; all
                     // cases share this select's enclosing callable context.
@@ -578,7 +600,13 @@ mod tests {
                 let span = statement.span;
                 let mut expr = statement.expr.take();
                 for _ in 0..50_000 {
-                    expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
+                    expr = Expr {
+                        kind: ExprKind::TryPropagate {
+                            expr: Box::new(expr),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    };
                 }
                 body.stmts.push(Stmt::Expr(ExprStmt { expr, span }));
                 let program = Program {
@@ -617,7 +645,13 @@ mod tests {
                 let span = statement.span;
                 let mut expr = statement.expr.take();
                 for _ in 0..50_000 {
-                    expr = Expr::TryPropagate(Box::new(expr), span, ExprId::fresh());
+                    expr = Expr {
+                        kind: ExprKind::TryPropagate {
+                            expr: Box::new(expr),
+                        },
+                        span,
+                        id: ExprId::fresh(),
+                    };
                 }
                 statement.expr = expr;
                 let analyzer = ConcurrencyAnalyzer::new().check_program_with_helpers(

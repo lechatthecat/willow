@@ -99,6 +99,7 @@ impl FreeBuiltin {
 mod tests {
     use super::*;
     use crate::lexer::Lexer;
+    use crate::parser::ast::ExprKind;
     use crate::parser::iter::{AstEvent, AstWalk};
     use crate::parser::{Parser, ast::Expr};
     use crate::semantic::type_checker::TypeChecker;
@@ -161,7 +162,12 @@ mod tests {
                 })
                 .flat_map(|body| AstWalk::new(AstEvent::Block(body)))
                 .filter_map(|event| match event {
-                    AstEvent::Expr(Expr::Call(c)) if c.callee == name => Some(c.id),
+                    AstEvent::Expr(Expr {
+                        kind: ExprKind::Call { data: c },
+
+                        id: _c_id,
+                        ..
+                    }) if c.callee == name => Some(_c_id.to_owned()),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -189,8 +195,18 @@ mod tests {
                     })
                     .flat_map(|body| AstWalk::new(AstEvent::Block(body)))
                 {
-                    if let AstEvent::Expr(Expr::Call(c)) = event {
-                        assert_eq!(checker.builtin_calls.free(&c.id), None, "{name}/{arity}");
+                    if let AstEvent::Expr(Expr {
+                        kind: ExprKind::Call { data: _c },
+
+                        id: _c_id,
+                        ..
+                    }) = event
+                    {
+                        assert_eq!(
+                            checker.builtin_calls.free(&_c_id.to_owned()),
+                            None,
+                            "{name}/{arity}"
+                        );
                     }
                 }
             }

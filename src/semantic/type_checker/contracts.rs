@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::symbols::VarInfo;
 
@@ -55,39 +56,87 @@ impl TypeChecker {
                 AstEvent::Bind(name) => bindings.insert(name.to_owned(), true),
                 AstEvent::Expr(expr) => {
                     let allowed = match expr {
-                        Expr::Integer(..)
-                        | Expr::Char(..)
-                        | Expr::String(..)
-                        | Expr::Float(..)
-                        | Expr::Bool(..)
-                        | Expr::Binary(_)
-                        | Expr::Unary(_)
-                        | Expr::Ternary(_)
-                        | Expr::Index(..)
-                        | Expr::FieldAccess(..) => true,
+                        Expr {
+                            kind: ExprKind::Integer { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Char { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::String { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Float { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Bool { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Binary { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Unary { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Ternary { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Index { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::FieldAccess { .. },
+                            ..
+                        } => true,
                         // Statement arms can mutate state or return from the enclosing
                         // function; runtime contracts permit expression arms only.
-                        Expr::Match(m) => m
+                        Expr {
+                            kind: ExprKind::Match { data: m },
+                            ..
+                        } => m
                             .arms
                             .iter()
                             .all(|arm| matches!(arm.body, MatchBody::Expr(_))),
-                        Expr::MethodCall(c) => {
+                        Expr {
+                            kind: ExprKind::MethodCall { data: c },
+
+                            id: _c_id,
+                            ..
+                        } => {
                             matches!(
-                                self.builtin_calls.get(&c.id),
+                                self.builtin_calls.get(&_c_id.to_owned()),
                                 Some(Intrinsic::FrozenArrayLen | Intrinsic::StringLen)
                             ) && self
                                 .expr_types
                                 .get(&c.object.id())
                                 .is_some_and(|ty| self.verification_immutable_type(ty, immutable))
                         }
-                        Expr::Call(c) if matches!(c.callee.as_str(), "forall" | "exists") => true,
-                        Expr::Call(c) => {
+                        Expr {
+                            kind: ExprKind::Call { data: c },
+                            ..
+                        } if matches!(c.callee.as_str(), "forall" | "exists") => true,
+                        Expr {
+                            kind: ExprKind::Call { data: c },
+                            ..
+                        } => {
                             c.type_args.is_empty()
                                 && self.symbols.lookup_var(&c.callee).is_none()
                                 && self.symbols.lookup_func(&c.callee).is_some_and(|f| f.pure)
                                 && c.args.iter().all(|a| a.mode == CallArgMode::Value)
                         }
-                        Expr::StaticCall(c) if !c.is_bare_member() => {
+                        Expr {
+                            kind: ExprKind::StaticCall { data: c },
+                            span: _c_span,
+                            ..
+                        } if !c.is_bare_member(_c_span.to_owned()) => {
                             c.type_args.is_empty()
                                 && self
                                     .symbols
@@ -95,7 +144,10 @@ impl TypeChecker {
                                     .is_some_and(|f| f.pure)
                                 && c.args.iter().all(|a| a.mode == CallArgMode::Value)
                         }
-                        Expr::Var(name, ..) => {
+                        Expr {
+                            kind: ExprKind::Var { name },
+                            ..
+                        } => {
                             if bindings.get(name).copied().unwrap_or(false) {
                                 true
                             } else if name == "result" && params.is_some() && !post {
@@ -147,11 +199,17 @@ impl TypeChecker {
                                     })
                             }
                         }
-                        Expr::StaticField(s) => self
+                        Expr {
+                            kind: ExprKind::StaticField { data: s },
+                            ..
+                        } => self
                             .symbols
                             .lookup_module_func(&s.class, &s.field)
                             .is_some_and(|f| f.constant.is_some() && scalar(&f.return_type)),
-                        Expr::StaticCall(s) if s.args.is_empty() && s.type_args.is_empty() => self
+                        Expr {
+                            kind: ExprKind::StaticCall { data: s },
+                            ..
+                        } if s.args.is_empty() && s.type_args.is_empty() => self
                             .symbols
                             .lookup_module_func(&s.class, &s.method)
                             .is_some_and(|f| f.constant.is_some() && scalar(&f.return_type)),

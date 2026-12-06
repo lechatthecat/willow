@@ -1,5 +1,6 @@
 use super::{TypeChecker, check_source};
 use crate::diagnostics::Span;
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::{CallArg, Expr, ExprId, MethodCallExpr, REBUILT_TYPE_NODES, Type};
 use crate::semantic::builtin_types::BuiltinTypeId as B;
 
@@ -360,16 +361,24 @@ fn generic_parameter_method_diagnostics_specialization_counts() {
     }
 }
 
-fn method_call(spelling: &str) -> MethodCallExpr {
+fn method_call(spelling: &str) -> Expr<MethodCallExpr> {
     let span = Span::dummy();
-    MethodCallExpr {
+    Expr {
         id: ExprId::fresh(),
-        object: Expr::Var("receiver".into(), span, ExprId::fresh()),
-        method: spelling.to_owned().into(),
-        args: Vec::new(),
         span,
-        spawn: None,
-        chain_start: None,
+        kind: MethodCallExpr {
+            object: Expr {
+                kind: ExprKind::Var {
+                    name: "receiver".into(),
+                },
+                span,
+                id: ExprId::fresh(),
+            },
+            method: spelling.to_owned().into(),
+            args: Vec::new(),
+            spawn: None,
+            chain_start: None,
+        },
     }
 }
 
@@ -421,7 +430,14 @@ fn dispatch_copies_only_payloads_owned_by_the_result() {
                 let copies = rebuilt_nodes(
                     || {
                         assert_eq!(
-                            &checker.check_receiver_method_call(receiver, &call),
+                            &checker.check_receiver_method_call(
+                                receiver,
+                                Expr {
+                                    span: call.span,
+                                    id: call.id,
+                                    kind: &call.kind
+                                }
+                            ),
                             expected
                         );
                     },
@@ -437,8 +453,11 @@ fn dispatch_copies_only_payloads_owned_by_the_result() {
         for receiver in [&map, &frozen] {
             let keyed_call = |method| {
                 let mut call = method_call(method);
-                call.args
-                    .push(CallArg::value(Expr::Integer(0, call.span, ExprId::fresh())));
+                call.kind.args.push(CallArg::value(Expr {
+                    kind: ExprKind::Integer { value: 0 },
+                    span: call.span,
+                    id: ExprId::fresh(),
+                }));
                 call
             };
             let get = keyed_call("get");
@@ -447,7 +466,14 @@ fn dispatch_copies_only_payloads_owned_by_the_result() {
                 let keys = rebuilt_nodes(
                     || {
                         assert_eq!(
-                            checker.check_receiver_method_call(receiver, &contains),
+                            checker.check_receiver_method_call(
+                                receiver,
+                                Expr {
+                                    span: contains.span,
+                                    id: contains.id,
+                                    kind: &contains.kind
+                                }
+                            ),
                             Type::Bool
                         );
                     },
@@ -455,7 +481,17 @@ fn dispatch_copies_only_payloads_owned_by_the_result() {
                 );
                 let reads = rebuilt_nodes(
                     || {
-                        assert_eq!(checker.check_receiver_method_call(receiver, &get), option);
+                        assert_eq!(
+                            checker.check_receiver_method_call(
+                                receiver,
+                                Expr {
+                                    span: get.span,
+                                    id: get.id,
+                                    kind: &get.kind
+                                }
+                            ),
+                            option
+                        );
                     },
                     calls,
                 );
@@ -475,11 +511,13 @@ fn channel_send_adds_no_caller_context_type_retention() {
     let mut checker = TypeChecker::new();
     checker.symbols.push_scope();
     let mut call = method_call("send");
-    call.args.push(CallArg::value(Expr::Var(
-        "value".into(),
-        call.span,
-        ExprId::fresh(),
-    )));
+    call.kind.args.push(CallArg::value(Expr {
+        kind: ExprKind::Var {
+            name: "value".into(),
+        },
+        span: call.span,
+        id: ExprId::fresh(),
+    }));
     for depth in [0, 8, 32, 128] {
         let item = nested_type(depth);
         let channel = B::Channel.apply(vec![item.clone()]);
@@ -495,7 +533,7 @@ fn channel_send_adds_no_caller_context_type_retention() {
         for calls in [1, 8, 64] {
             let checking_value = rebuilt_nodes(
                 || {
-                    let got = checker.check_expr_expecting(&call.args[0].expr, &item);
+                    let got = checker.check_expr_expecting(&call.kind.args[0].expr, &item);
                     assert_eq!(got, item);
                     assert!(checker.types_compatible(&item, &got));
                 },
@@ -504,7 +542,14 @@ fn channel_send_adds_no_caller_context_type_retention() {
             let send = rebuilt_nodes(
                 || {
                     assert_eq!(
-                        checker.check_receiver_method_call(&channel, &call),
+                        checker.check_receiver_method_call(
+                            &channel,
+                            Expr {
+                                span: call.span,
+                                id: call.id,
+                                kind: &call.kind
+                            }
+                        ),
                         Type::Void
                     );
                 },
@@ -535,11 +580,20 @@ fn channel_send_marks_only_explicit_spawn_as_a_task_start() {
             );
             for _ in 0..count {
                 let mut call = method_call("send");
-                call.spawn = spawned.then_some(span);
-                call.args
-                    .push(CallArg::value(Expr::Integer(1, span, ExprId::fresh())));
+                call.kind.spawn = spawned.then_some(span);
+                call.kind.args.push(CallArg::value(Expr {
+                    kind: ExprKind::Integer { value: 1 },
+                    span,
+                    id: ExprId::fresh(),
+                }));
                 let id = call.id;
-                let ty = checker.check_expr(&Expr::MethodCall(Box::new(call)));
+                let ty = checker.check_expr(&Expr {
+                    span: call.span,
+                    id: call.id,
+                    kind: ExprKind::MethodCall {
+                        data: Box::new(call.kind),
+                    },
+                });
                 assert_eq!(
                     ty,
                     if spawned {
@@ -588,7 +642,14 @@ fn array_method_dispatch_adds_no_element_copies_to_specialization() {
             Type::FixedArray(Box::new(item.clone()), 3),
         ] {
             assert_eq!(
-                checker.check_receiver_method_call(&receiver, &call),
+                checker.check_receiver_method_call(
+                    &receiver,
+                    Expr {
+                        span: call.span,
+                        id: call.id,
+                        kind: &call.kind
+                    }
+                ),
                 Type::I64
             );
             assert_eq!(checker.static_call_classes[&call.id], owner);
@@ -603,7 +664,11 @@ fn array_method_dispatch_adds_no_element_copies_to_specialization() {
                         assert_eq!(
                             checker.resolve_method(
                                 &class,
-                                &call,
+                                Expr {
+                                    span: call.span,
+                                    id: call.id,
+                                    kind: &call.kind
+                                },
                                 &call.method,
                                 Some((call.method.kind(), None))
                             ),
@@ -615,7 +680,14 @@ fn array_method_dispatch_adds_no_element_copies_to_specialization() {
                 let dispatch = rebuilt_nodes(
                     || {
                         assert_eq!(
-                            checker.check_receiver_method_call(&receiver, &call),
+                            checker.check_receiver_method_call(
+                                &receiver,
+                                Expr {
+                                    span: call.span,
+                                    id: call.id,
+                                    kind: &call.kind
+                                }
+                            ),
                             Type::I64
                         );
                     },
@@ -682,11 +754,21 @@ fn option_payload_probe_borrows_map_value_types() {
         let check_calls = |spelling, count| {
             let mut checker = TypeChecker::new();
             let mut call = method_call(spelling);
-            call.args
-                .push(CallArg::value(Expr::Integer(1, call.span, ExprId::fresh())));
+            call.kind.args.push(CallArg::value(Expr {
+                kind: ExprKind::Integer { value: 1 },
+                span: call.span,
+                id: ExprId::fresh(),
+            }));
             let copies = rebuilt_nodes(
                 || {
-                    checker.check_receiver_method_call(&option, &call);
+                    checker.check_receiver_method_call(
+                        &option,
+                        Expr {
+                            span: call.span,
+                            id: call.id,
+                            kind: &call.kind,
+                        },
+                    );
                 },
                 count,
             );

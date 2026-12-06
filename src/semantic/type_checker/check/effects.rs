@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 
 #[willow_continuations::checker]
@@ -960,8 +961,14 @@ impl TypeChecker {
         };
         if target.output().is_some() {
             let args = match call {
-                Expr::Call(call) => &call.args,
-                Expr::StaticCall(call) => &call.args,
+                Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                } => &call.args,
+                Expr {
+                    kind: ExprKind::StaticCall { data: call },
+                    ..
+                } => &call.args,
                 _ => return false,
             };
             // Output itself cannot recoverably panic, but implicit display can.
@@ -984,7 +991,10 @@ impl TypeChecker {
                 )
             });
         }
-        if let Expr::MethodCall(method) = call
+        if let Expr {
+            kind: ExprKind::MethodCall { data: method },
+            ..
+        } = call
             && !self.is_super_receiver(&method.object)
             && !self.final_method_receiver(&method.object, target)
         {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::{lexer::Lexer, parser::Parser, semantic::TypeChecker};
 
 fn checked(source: &str) -> (Program, TypeChecker) {
@@ -263,9 +264,10 @@ fn semantic_facts_reference_places_twenty_four_perspectives() {
                     })
                     .flat_map(|f| AstWalk::new(AstEvent::Block(&f.body)))
                     .find_map(|event| match event {
-                        AstEvent::Expr(Expr::Call(call)) if call.callee == "consume" => {
-                            Some(&call.args[0].expr)
-                        }
+                        AstEvent::Expr(Expr {
+                            kind: ExprKind::Call { data: call },
+                            ..
+                        }) if call.callee == "consume" => Some(&call.args[0].expr),
                         _ => None,
                     })
                     .unwrap();
@@ -650,7 +652,10 @@ fn composite_receivers_build_only_their_final_types() {
                     }
                     let receivers: Vec<_> = AstWalk::new(AstEvent::Block(&f.body))
                         .filter_map(|event| match event {
-                            AstEvent::Expr(Expr::MethodCall(m)) => Some(&m.object),
+                            AstEvent::Expr(Expr {
+                                kind: ExprKind::MethodCall { data: m },
+                                ..
+                            }) => Some(&m.object),
                             _ => None,
                         })
                         .collect();
@@ -664,7 +669,10 @@ fn composite_receivers_build_only_their_final_types() {
                                     let _: SemanticType = ctx.normalize(&fact).into();
                                 }
                             }
-                            if let Expr::Call(c) = receiver
+                            if let Expr {
+                                kind: ExprKind::Call { data: c },
+                                ..
+                            } = receiver
                                 && c.callee == "captured"
                             {
                                 // The cell operand and its loaded callable own one signature each.
@@ -672,7 +680,11 @@ fn composite_receivers_build_only_their_final_types() {
                                 let _: SemanticType = (&binding.ty).into();
                                 let _: SemanticType = (&binding.ty).into();
                             }
-                            if let Expr::Match(m) = receiver {
+                            if let Expr {
+                                kind: ExprKind::Match { data: m },
+                                ..
+                            } = receiver
+                            {
                                 // The HIR owns the arm annotations separately from their expressions.
                                 for arm in &m.arms {
                                     let crate::parser::ast::MatchBody::Expr(e) = &arm.body else {
@@ -751,8 +763,16 @@ fn checked_map_receivers_build_only_their_final_types() {
                 for field in [false, true] {
                     let receivers: Vec<_> = AstWalk::new(AstEvent::Block(&f.body))
                         .filter_map(|event| match event {
-                            AstEvent::Expr(Expr::MethodCall(m))
-                                if matches!(m.object, Expr::FieldAccess(..)) == field =>
+                            AstEvent::Expr(Expr {
+                                kind: ExprKind::MethodCall { data: m },
+                                ..
+                            }) if matches!(
+                                m.object,
+                                Expr {
+                                    kind: ExprKind::FieldAccess { .. },
+                                    ..
+                                }
+                            ) == field =>
                             {
                                 Some(&m.object)
                             }

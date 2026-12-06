@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::{lexer::Lexer, parser::Parser};
 
 const PREFIX: &str = r#"
@@ -227,7 +228,13 @@ fn buildgraph_contextual_match_twenty_perspectives() {
             for item in &program.items {
                 if let Item::Function(f) = item {
                     for event in AstWalk::new(AstEvent::Block(&f.body)) {
-                        if let AstEvent::Expr(e @ Expr::ArrayLiteral(..)) = event {
+                        if let AstEvent::Expr(
+                            e @ Expr {
+                                kind: ExprKind::ArrayLiteral { .. },
+                                ..
+                            },
+                        ) = event
+                        {
                             assert_ne!(
                                 checker.expr_types[&e.id()],
                                 Type::Array(Box::new(Type::Void)),
@@ -471,18 +478,24 @@ fn freeze_inference_records_call_targets_and_receiver_types() {
     for item in &program.items {
         if let Item::Function(f) = item {
             for event in AstWalk::new(AstEvent::Block(&f.body)) {
-                if let AstEvent::Expr(Expr::MethodCall(call)) = event {
+                if let AstEvent::Expr(Expr {
+                    kind: ExprKind::MethodCall { data: call },
+
+                    id: _call_id,
+                    ..
+                }) = event
+                {
                     freezes += 1;
                     assert!(call.method.kind() == MethodName::Freeze);
                     match f.name.as_str() {
-                        "f" => assert!(checker.builtin_calls.get(&call.id).is_none()),
+                        "f" => assert!(checker.builtin_calls.get(&_call_id.to_owned()).is_none()),
                         "g" => assert_eq!(
-                            checker.builtin_calls.get(&call.id),
+                            checker.builtin_calls.get(&_call_id.to_owned()),
                             Some(&Intrinsic::MapFreeze)
                         ),
                         _ => {}
                     }
-                    assert!(checker.analysis_calls[&call.id].is_some());
+                    assert!(checker.analysis_calls[&_call_id.to_owned()].is_some());
                     let receiver = &checker.expr_types[&call.object.id()];
                     assert!(!format!("{receiver:?}").contains("Void"));
                 }

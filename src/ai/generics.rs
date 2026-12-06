@@ -1,6 +1,7 @@
 //! Source declaration provenance retained across monomorphization for AI queries.
 use super::*;
 use crate::ai::SymbolKind;
+use crate::parser::ast::ExprKind;
 use crate::parser::ast::ImportDecl;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::analysis_symbols::{Declaration, Facts};
@@ -182,11 +183,25 @@ impl Source {
         let mut written = BTreeMap::new();
         for event in roots.into_iter().flat_map(AstWalk::new) {
             match event {
-                AstEvent::Expr(Expr::Call(c)) => {
-                    written.insert((c.span.file_id.0, c.span.start), c.callee.clone());
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Call { data: c },
+                    span: _c_span,
+                    ..
+                }) => {
+                    written.insert(
+                        (_c_span.to_owned().file_id.0, _c_span.to_owned().start),
+                        c.callee.clone(),
+                    );
                 }
-                AstEvent::Expr(Expr::New(c)) => {
-                    written.insert((c.span.file_id.0, c.span.start), c.class_name.clone());
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::New { data: c },
+                    span: _c_span,
+                    ..
+                }) => {
+                    written.insert(
+                        (_c_span.to_owned().file_id.0, _c_span.to_owned().start),
+                        c.class_name.clone(),
+                    );
                 }
                 _ => {}
             }

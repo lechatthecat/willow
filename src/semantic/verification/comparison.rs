@@ -1,6 +1,7 @@
 //! Versioned scalar and immutable-data contract comparison. Unknown evidence is never preservation.
 use super::*;
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 #[path = "comparison_calls.rs"]
 mod calls;
 use crate::parser::iter::{AstEvent, AstWalk};
@@ -252,7 +253,12 @@ pub(crate) fn from_checked(
                 .chain(&f.ensures)
                 .flat_map(|e| AstWalk::new(AstEvent::Expr(e))),
         ) {
-            if let AstEvent::Expr(expr @ Expr::Var(n, ..)) = event
+            if let AstEvent::Expr(
+                expr @ Expr {
+                    kind: ExprKind::Var { name: n },
+                    ..
+                },
+            ) = event
                 && let Some(&id) = names.get(targets.get(&expr.id()).unwrap_or(n).as_str())
                 && fs[id].constant.is_some()
             {

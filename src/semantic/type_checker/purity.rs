@@ -1,5 +1,6 @@
 //! Compiler-only purity facts. Runtime waiting effects are deliberately independent.
 use super::*;
+use crate::parser::ast::ExprKind;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::call_graph::CallGraph;
 use std::collections::VecDeque;
@@ -913,80 +914,144 @@ impl TypeChecker {
                         // Allocation is outside the supported purity subset.
                         // Literal allocations have no resolved call edge, and
                         // a constructor's body alone cannot prove allocation pure.
-                        Expr::ArrayLiteral(..) | Expr::ObjectLiteral(_) | Expr::New(_) => {
-                            Some(PuritySummary::UNKNOWN)
+                        Expr {
+                            kind: ExprKind::ArrayLiteral { .. },
+                            ..
                         }
+                        | Expr {
+                            kind: ExprKind::ObjectLiteral { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::New { .. },
+                            ..
+                        } => Some(PuritySummary::UNKNOWN),
                         // Failure paths can allocate an enum and invoke an
                         // implicit Into conversion absent from the call graph.
-                        Expr::TryPropagate(..) => Some(PuritySummary::UNKNOWN),
-                        Expr::Binary(b)
-                            if b.op == BinOp::Add
-                                && self.expr_types.get(&expr.id()) == Some(&Type::String) =>
+                        Expr {
+                            kind: ExprKind::TryPropagate { .. },
+                            ..
+                        } => Some(PuritySummary::UNKNOWN),
+                        Expr {
+                            kind: ExprKind::Binary { data: b },
+                            ..
+                        } if b.op == BinOp::Add
+                            && self.expr_types.get(&expr.id()) == Some(&Type::String) =>
                         {
                             Some(PuritySummary::UNKNOWN)
                         }
                         // Contextual variants can bypass call-edge recording.
                         // Use the same resolved enum identity as lowering, not
                         // the presence of an ordinary function call edge.
-                        Expr::Call(_) | Expr::Var(..)
-                            if self.enum_variant_resolutions.contains_key(&expr.id()) =>
-                        {
+                        Expr {
+                            kind: ExprKind::Call { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Var { .. },
+                            ..
+                        } if self.enum_variant_resolutions.contains_key(&expr.id()) => {
                             Some(PuritySummary::UNKNOWN)
                         }
-                        Expr::StaticCall(c) if self.static_call_enum_key(&c.class).is_some() => {
+                        Expr {
+                            kind: ExprKind::StaticCall { data: c },
+                            ..
+                        } if self.static_call_enum_key(&c.class).is_some() => {
                             Some(PuritySummary::UNKNOWN)
                         }
-                        Expr::StaticField(c) if self.static_call_enum_key(&c.class).is_some() => {
+                        Expr {
+                            kind: ExprKind::StaticField { data: c },
+                            ..
+                        } if self.static_call_enum_key(&c.class).is_some() => {
                             Some(PuritySummary::UNKNOWN)
                         }
-                        Expr::FieldAccess(receiver, ..) | Expr::Index(receiver, ..) => (!self
+                        Expr {
+                            kind:
+                                ExprKind::FieldAccess {
+                                    object: receiver, ..
+                                },
+                            ..
+                        }
+                        | Expr {
+                            kind:
+                                ExprKind::Index {
+                                    array: receiver, ..
+                                },
+                            ..
+                        } => (!self
                             .expr_types
                             .get(&receiver.id())
                             .is_some_and(|ty| self.verification_immutable_type(ty, immutable)))
                         .then_some(PuritySummary::READ_EXTERNAL),
-                        Expr::StaticField(..) => Some(PuritySummary::READ_EXTERNAL),
-                        Expr::StaticCall(c)
-                            if self.is_static_field_call(c)
-                                && self
-                                    .symbols
-                                    .lookup_module_func(&c.class, &c.method)
-                                    .is_none_or(|f| f.constant.is_none()) =>
+                        Expr {
+                            kind: ExprKind::StaticField { .. },
+                            ..
+                        } => Some(PuritySummary::READ_EXTERNAL),
+                        Expr {
+                            id: _c_id,
+                            kind: ExprKind::StaticCall { data: c },
+                            span: _c_span,
+                            ..
+                        } if self.is_static_field_call(Expr {
+                            span: _c_span.to_owned(),
+                            id: _c_id.to_owned(),
+                            kind: c,
+                        }) && self
+                            .symbols
+                            .lookup_module_func(&c.class, &c.method)
+                            .is_none_or(|f| f.constant.is_none()) =>
                         {
                             Some(PuritySummary::READ_EXTERNAL)
                         }
-                        Expr::Var(name, ..) if references.get(name).copied().unwrap_or(false) => {
+                        Expr {
+                            kind: ExprKind::Var { name },
+                            ..
+                        } if references.get(name).copied().unwrap_or(false) => {
                             Some(PuritySummary::READ_EXTERNAL)
                         }
-                        Expr::Print(..) => Some(PuritySummary::WRITE_EXTERNAL),
-                        Expr::Select(..) => Some(PuritySummary::NONDETERMINISTIC),
-                        Expr::Binary(b)
-                            if matches!(b.op, BinOp::Eq | BinOp::Ne)
-                                && self.expr_types.get(&b.lhs.id()).is_some_and(|t| {
-                                    !matches!(
-                                        t,
-                                        Type::I8
-                                            | Type::I16
-                                            | Type::I32
-                                            | Type::U16
-                                            | Type::U32
-                                            | Type::U64
-                                            | Type::Char
-                                            | Type::U8
-                                            | Type::I64
-                                            | Type::F64
-                                            | Type::Bool
-                                            | Type::String
-                                    )
-                                }) =>
+                        Expr {
+                            kind: ExprKind::Print { .. },
+                            ..
+                        } => Some(PuritySummary::WRITE_EXTERNAL),
+                        Expr {
+                            kind: ExprKind::Select { .. },
+                            ..
+                        } => Some(PuritySummary::NONDETERMINISTIC),
+                        Expr {
+                            kind: ExprKind::Binary { data: b },
+                            ..
+                        } if matches!(b.op, BinOp::Eq | BinOp::Ne)
+                            && self.expr_types.get(&b.lhs.id()).is_some_and(|t| {
+                                !matches!(
+                                    t,
+                                    Type::I8
+                                        | Type::I16
+                                        | Type::I32
+                                        | Type::U16
+                                        | Type::U32
+                                        | Type::U64
+                                        | Type::Char
+                                        | Type::U8
+                                        | Type::I64
+                                        | Type::F64
+                                        | Type::Bool
+                                        | Type::String
+                                )
+                            }) =>
                         {
                             Some(PuritySummary::NONDETERMINISTIC)
                         }
-                        Expr::Lambda(lambda) => {
+                        Expr {
+                            kind: ExprKind::Lambda { data: _lambda },
+
+                            id: _lambda_id,
+                            ..
+                        } => {
                             // Only a captured environment allocates per
                             // evaluation; a captureless value is one shared,
                             // permanent object. Creation never runs the body.
                             walk.skip_children();
-                            self.lambda_allocates_environment(lambda.id)
+                            self.lambda_allocates_environment(_lambda_id.to_owned())
                                 .then_some(PuritySummary::UNKNOWN)
                         }
                         _ => None,
@@ -1004,7 +1069,15 @@ impl TypeChecker {
                             Some(PuritySummary::WRITE_EXTERNAL)
                         }
                         Stmt::Lock(_) => Some(PuritySummary::NONDETERMINISTIC),
-                        Stmt::For(s) if !matches!(s.iterable, Expr::Range(_)) => {
+                        Stmt::For(s)
+                            if !matches!(
+                                s.iterable,
+                                Expr {
+                                    kind: ExprKind::Range { .. },
+                                    ..
+                                }
+                            ) =>
+                        {
                             (!self.expr_types.get(&s.iterable.id()).is_some_and(|ty| {
                                 crate::semantic::builtin_types::unary_arg(
                                     ty,

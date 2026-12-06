@@ -2,6 +2,7 @@
 use super::encode::integer_bounds;
 use super::*;
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::semantic::field_writes::FieldWrites;
 use error::FailureKind::Unsupported;
 use std::collections::BTreeMap;
@@ -125,7 +126,11 @@ impl DataTypes<'_> {
                 if has(f, EffectContractKind::VerificationHeap) {
                     use crate::parser::iter::{AstEvent, AstWalk};
                     for event in AstWalk::new(AstEvent::Block(&f.body)) {
-                        if let AstEvent::Expr(Expr::New(c)) = event {
+                        if let AstEvent::Expr(Expr {
+                            kind: ExprKind::New { data: c },
+                            ..
+                        }) = event
+                        {
                             let ty = Type::Named(c.class_name.clone());
                             roots.insert(type_key(&ty), ty);
                         }

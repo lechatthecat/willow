@@ -3,6 +3,7 @@
 //! Desugaring can therefore compose default signatures without retaining their
 //! bodies; a copied default shell refers to the same immutable body artifact.
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -665,7 +666,11 @@ impl UnitArtifacts {
                                     ),
                                 );
                             }
-                            *expr = Expr::Bool(false, expr.span(), expr.id());
+                            *expr = Expr {
+                                kind: ExprKind::Bool { value: false },
+                                span: expr.span(),
+                                id: expr.id(),
+                            };
                         }
                     }
                 }

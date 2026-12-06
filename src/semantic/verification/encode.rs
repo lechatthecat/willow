@@ -1,5 +1,6 @@
 use super::*;
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::qualified_name::QualifiedName;
 use error::FailureKind::Unsupported;
@@ -285,9 +286,18 @@ impl<'a> Encoder<'a> {
     }
     fn expr(&mut self, expr: &Expr, state: &State, gate: &Value) -> VerificationResult<Value> {
         let spawned = match expr {
-            Expr::Call(c) => c.spawn.is_some(),
-            Expr::StaticCall(c) => c.spawn.is_some(),
-            Expr::MethodCall(c) => c.spawn.is_some(),
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } => c.spawn.is_some(),
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } => c.spawn.is_some(),
+            Expr {
+                kind: ExprKind::MethodCall { data: c },
+                ..
+            } => c.spawn.is_some(),
             _ => false,
         };
         if spawned {
@@ -332,9 +342,14 @@ impl<'a> Encoder<'a> {
     ) -> VerificationResult<Value> {
         let context = expected.filter(|ty| ty.integer_layout().is_some());
         let is_integer_literal = |expr: &Expr| {
-            matches!(expr, Expr::Integer(..))
-                || matches!(expr, Expr::Unary(unary) if unary.op == UnaryOp::Neg
-                    && matches!(unary.expr, Expr::Integer(..)))
+            matches!(
+                expr,
+                Expr {
+                    kind: ExprKind::Integer { .. },
+                    ..
+                }
+            ) || matches!(expr, Expr { kind: ExprKind::Unary { data: unary },   .. } if unary.op == UnaryOp::Neg
+                    && matches!(unary.expr, Expr { kind: ExprKind::Integer { .. }, .. }))
         };
         let (l, r) =
             if context.is_none() && is_integer_literal(&b.lhs) && !is_integer_literal(&b.rhs) {
@@ -425,6 +440,10 @@ impl<'a> Encoder<'a> {
         }
         Ok(value)
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the exhaustive expression dispatch and its source-order behavior together; named AST fields expand the patterns"
+    )]
     fn expr_inner(
         &mut self,
         expr: &Expr,
@@ -433,21 +452,36 @@ impl<'a> Encoder<'a> {
         expected: Option<&Type>,
     ) -> VerificationResult<Value> {
         match expr {
-            Expr::Integer(n, ..) => {
+            Expr {
+                kind: ExprKind::Integer { value: n },
+                ..
+            } => {
                 let mut value = Value::literal(integer(*n), false);
                 if let Some(ty) = expected.filter(|ty| ty.integer_layout().is_some()) {
                     value.ty = ty.clone();
                 }
                 Ok(value)
             }
-            Expr::Char(c, ..) => Ok(Value {
+            Expr {
+                kind: ExprKind::Char { value: c },
+                ..
+            } => Ok(Value {
                 text: integer(u32::from(*c)),
                 boolean: false,
                 ty: Type::Char,
             }),
-            Expr::Bool(b, ..) => Ok(Value::literal(b.to_string(), true)),
-            Expr::String(s, ..) => self.typed_node(byte_string(s), &Type::String),
-            Expr::Var(n, ..) => {
+            Expr {
+                kind: ExprKind::Bool { value: b },
+                ..
+            } => Ok(Value::literal(b.to_string(), true)),
+            Expr {
+                kind: ExprKind::String { value: s },
+                ..
+            } => self.typed_node(byte_string(s), &Type::String),
+            Expr {
+                kind: ExprKind::Var { name: n },
+                ..
+            } => {
                 if let Some(root) = state.refs.get(n) {
                     if self
                         .objects
@@ -491,7 +525,10 @@ impl<'a> Encoder<'a> {
                     _ => Err(Unsupported.error(format!("unknown scalar binding `{n}`"))),
                 }
             }
-            Expr::Index(array, index, ..) => {
+            Expr {
+                kind: ExprKind::Index { array, index },
+                ..
+            } => {
                 let array = self.expr(array, state, gate)?;
                 let index = self.expr(index, state, gate)?;
                 let element = frozen_element(&array.ty)
@@ -513,7 +550,10 @@ impl<'a> Encoder<'a> {
                     &element,
                 )
             }
-            Expr::FieldAccess(object, field, ..) => {
+            Expr {
+                kind: ExprKind::FieldAccess { object, field },
+                ..
+            } => {
                 let object = self.expr(object, state, gate)?;
                 if self.data.mutable_records.contains(&object.ty) && !self.heap_mode {
                     return Err(Unsupported
@@ -532,11 +572,19 @@ impl<'a> Encoder<'a> {
                     &ty,
                 )
             }
-            Expr::MethodCall(c) if c.args.is_empty() => {
+            Expr {
+                kind: ExprKind::MethodCall { data: c },
+
+                id: _c_id,
+                ..
+            } if c.args.is_empty() => {
                 use crate::semantic::intrinsics::{Intrinsic, MethodName};
                 // Check resolved intrinsic identity before encoding a length.
                 // Unchecked comparison/test ASTs additionally check the receiver type.
-                let intrinsic = self.data.calls.map(|calls| calls.get(&c.id).copied());
+                let intrinsic = self
+                    .data
+                    .calls
+                    .map(|calls| calls.get(&_c_id.to_owned()).copied());
                 let object = self.expr(&c.object, state, gate)?;
                 if c.method.kind() == MethodName::Len {
                     if object.ty == Type::String
@@ -556,11 +604,20 @@ impl<'a> Encoder<'a> {
                 }
                 Err(Unsupported.error("unsupported verification method"))
             }
-            Expr::Match(m) => self.match_expr(m, state, gate, expected),
-            Expr::Call(c) if matches!(c.callee.as_str(), "forall" | "exists") => {
+            Expr {
+                kind: ExprKind::Match { data: m },
+                ..
+            } => self.match_expr(m, state, gate, expected),
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } if matches!(c.callee.as_str(), "forall" | "exists") => {
                 self.quantifier(c, state, gate)
             }
-            Expr::Unary(u) => {
+            Expr {
+                kind: ExprKind::Unary { data: u },
+                ..
+            } => {
                 let v = self.expr_expecting(&u.expr, state, gate, expected)?;
                 match u.op {
                     UnaryOp::Neg if v.ty.integer_layout().is_some() => {
@@ -572,8 +629,14 @@ impl<'a> Encoder<'a> {
                     _ => Err(Unsupported.error("unsupported unary operation")),
                 }
             }
-            Expr::Binary(b) => self.binary_expr(b, state, gate, expected),
-            Expr::Ternary(t) => {
+            Expr {
+                kind: ExprKind::Binary { data: b },
+                ..
+            } => self.binary_expr(b, state, gate, expected),
+            Expr {
+                kind: ExprKind::Ternary { data: t },
+                ..
+            } => {
                 let c = self.expr(&t.condition, state, gate)?;
                 if !c.boolean {
                     return Err(Unsupported.error("non-boolean condition"));
@@ -587,17 +650,46 @@ impl<'a> Encoder<'a> {
                 }
                 self.typed_node(format!("(ite {} {} {})", c.text, a.text, b.text), &a.ty)
             }
-            Expr::Call(c) => self.call(c.id, &c.callee, &c.type_args, &c.args, state, gate),
-            Expr::New(c) if self.heap_mode => self.record_new(c, state, gate),
-            Expr::StaticCall(c) if self.data.targets.is_some_and(|t| t.contains_key(&c.id)) => self
-                .call(
-                    c.id,
+            Expr {
+                kind: ExprKind::Call { data: c },
+
+                id: _c_id,
+                ..
+            } => self.call(
+                _c_id.to_owned(),
+                &c.callee,
+                &c.type_args,
+                &c.args,
+                state,
+                gate,
+            ),
+            Expr {
+                kind: ExprKind::New { data: c },
+                span: _c_span,
+                id: _c_id,
+                ..
+            } if self.heap_mode => {
+                self.record_new(_c_span.to_owned(), _c_id.to_owned(), c, state, gate)
+            }
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+
+                id: _c_id,
+                ..
+            } if self
+                .data
+                .targets
+                .is_some_and(|t| t.contains_key(&_c_id.to_owned())) =>
+            {
+                self.call(
+                    _c_id.to_owned(),
                     &format!("{}::{}", c.class, c.method),
                     &c.type_args,
                     &c.args,
                     state,
                     gate,
-                ),
+                )
+            }
             _ => Err(Unsupported.error("unsupported expression in i64/bool V1")),
         }
     }
@@ -708,7 +800,11 @@ impl<'a> Encoder<'a> {
         if low.ty != Type::I64 || high.ty != Type::I64 {
             return Err(Unsupported.error("quantifier bounds must be i64"));
         }
-        let Expr::Lambda(lambda) = &c.args[2].expr else {
+        let Expr {
+            kind: ExprKind::Lambda { data: lambda },
+            ..
+        } = &c.args[2].expr
+        else {
             return Err(Unsupported.error("quantifier requires a lambda binder"));
         };
         if lambda.params.len() != 1
@@ -1081,7 +1177,7 @@ impl<'a> Encoder<'a> {
                 }
                 Stmt::Expr(s) => {
                     if self.heap_mode
-                        && matches!(&s.expr, Expr::Call(c) if c.callee == "panic" && c.spawn.is_none())
+                        && matches!(&s.expr, Expr { kind: ExprKind::Call { data: c },   .. } if c.callee == "panic" && c.spawn.is_none())
                     {
                         self.check_releases(state, "lock invariant on panic")?;
                         self.guard_at(&state.alive, "false".into(), "panic safety", s.span)?;
@@ -1380,7 +1476,11 @@ impl<'a> Encoder<'a> {
             );
         }
         let array;
-        let (start, end, counter, element) = if let Expr::Range(range) = &s.iterable {
+        let (start, end, counter, element) = if let Expr {
+            kind: ExprKind::Range { data: range },
+            ..
+        } = &s.iterable
+        {
             let start = self.expr(&range.start, state, &state.alive.clone())?;
             let end = self.expr(&range.end, state, &state.alive.clone())?;
             (start, end, s.name.clone(), None)
@@ -1392,7 +1492,7 @@ impl<'a> Encoder<'a> {
             // Head invariants/ranks use outer bindings, not the element binder.
             for expression in s.invariants.iter().chain(s.variant.iter()) {
                 if AstWalk::new(AstEvent::Expr(expression))
-                    .any(|e| matches!(e,AstEvent::Expr(Expr::Var(name,..)) if *name == s.name))
+                    .any(|e| matches!(e,AstEvent::Expr(Expr { kind: ExprKind::Var { name }, .. }) if *name == s.name))
                 {
                     return Err(Unsupported.error("array loop annotations cannot reference the element binder at an exhausted head"));
                 }
@@ -1424,30 +1524,62 @@ impl<'a> Encoder<'a> {
         let saved_element = state.env.get(&s.name).cloned();
         let limit = format!("$for_end_{}", s.body.id);
         state.env.insert(limit.clone(), end);
-        let cond = Expr::Binary(Box::new(BinaryExpr {
-            id: ExprId::fresh(),
-            lhs: Expr::Var(counter.clone(), s.span, ExprId::fresh()),
-            op: BinOp::Lt,
-            rhs: Expr::Var(limit.clone(), s.span, ExprId::fresh()),
+        let cond = Expr {
+            kind: ExprKind::Binary {
+                data: Box::new(BinaryExpr {
+                    lhs: Expr {
+                        kind: ExprKind::Var {
+                            name: counter.clone(),
+                        },
+                        span: s.span,
+                        id: ExprId::fresh(),
+                    },
+                    op: BinOp::Lt,
+                    rhs: Expr {
+                        kind: ExprKind::Var {
+                            name: limit.clone(),
+                        },
+                        span: s.span,
+                        id: ExprId::fresh(),
+                    },
+                }),
+            },
             span: s.span,
-        }));
-        let default_variant = Expr::Binary(Box::new(BinaryExpr {
             id: ExprId::fresh(),
-            lhs: Expr::Var(limit.clone(), s.span, ExprId::fresh()),
-            op: BinOp::Sub,
-            rhs: Expr::Var(counter.clone(), s.span, ExprId::fresh()),
+        };
+        let default_variant = Expr {
+            kind: ExprKind::Binary {
+                data: Box::new(BinaryExpr {
+                    lhs: Expr {
+                        kind: ExprKind::Var {
+                            name: limit.clone(),
+                        },
+                        span: s.span,
+                        id: ExprId::fresh(),
+                    },
+                    op: BinOp::Sub,
+                    rhs: Expr {
+                        kind: ExprKind::Var {
+                            name: counter.clone(),
+                        },
+                        span: s.span,
+                        id: ExprId::fresh(),
+                    },
+                }),
+            },
             span: s.span,
-        }));
+            id: ExprId::fresh(),
+        };
         self.inferred_loop_annotations.push(InferredLoopAnnotations {
             location: s.span,
             kind: if element.is_some() { "frozen_array" } else { "range" },
             counter: if element.is_some() { "iteration".into() } else { counter.clone() },
-            captured_start: if let Expr::Range(range) = &s.iterable {
+            captured_start: if let Expr { kind: ExprKind::Range { data: range },   .. } = &s.iterable {
                 contract_text(&range.start)
             } else {
                 "0".into()
             },
-            captured_end: if let Expr::Range(range) = &s.iterable {
+            captured_end: if let Expr { kind: ExprKind::Range { data: range },   .. } = &s.iterable {
                 contract_text(&range.end)
             } else {
                 format!("({}).len()", contract_text(&s.iterable))
@@ -1656,7 +1788,10 @@ pub(super) fn encode(
     }
     for clause in &f.ensures {
         for event in AstWalk::new(AstEvent::Expr(clause)) {
-            if let AstEvent::Expr(Expr::Var(name, ..)) = event
+            if let AstEvent::Expr(Expr {
+                kind: ExprKind::Var { name },
+                ..
+            }) = event
                 && state.refs.contains_key(name)
             {
                 return Err(Unsupported.error("mutable input in ensures requires an unavailable post-heap summary; return a scalar observation"));
@@ -1875,7 +2010,10 @@ fn index_loop_writes(
             }
             Stmt::Assign(s) => BTreeSet::from([s.name.clone()]),
             Stmt::FieldAssign(s) => match &s.object {
-                Expr::Var(name, ..) => BTreeSet::from([name.clone()]),
+                Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                } => BTreeSet::from([name.clone()]),
                 _ => return Err(Unsupported.error("loop heap write requires a named frame root")),
             },
             Stmt::Lock(s) => {
@@ -1887,7 +2025,11 @@ fn index_loop_writes(
                 for target in
                     std::iter::once(&s.target).chain(s.additional.iter().map(|m| &m.target))
                 {
-                    let Expr::Var(name, ..) = target else {
+                    let Expr {
+                        kind: ExprKind::Var { name },
+                        ..
+                    } = target
+                    else {
                         return Err(Unsupported.error("loop lock requires a named frame root"));
                     };
                     names.insert(name.clone());
@@ -1947,15 +2089,23 @@ pub(super) fn resolved_edges(
                 .flat_map(|e| AstWalk::new(AstEvent::Expr(e))),
         )
         .filter_map(|event| match event {
-            AstEvent::Expr(e @ (Expr::Call(_) | Expr::StaticCall(_)))
-                if targets.is_some_and(|t| t.contains_key(&e.id())) =>
-            {
-                targets
-                    .and_then(|t| t.get(&e.id()))
-                    .and_then(|n| names.get(n.as_str()))
-                    .copied()
-            }
-            AstEvent::Expr(Expr::Call(c)) => names.get(c.callee.as_str()).copied(),
+            AstEvent::Expr(
+                e @ (Expr {
+                    kind: ExprKind::Call { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::StaticCall { .. },
+                    ..
+                }),
+            ) if targets.is_some_and(|t| t.contains_key(&e.id())) => targets
+                .and_then(|t| t.get(&e.id()))
+                .and_then(|n| names.get(n.as_str()))
+                .copied(),
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            }) => names.get(c.callee.as_str()).copied(),
             _ => None,
         })
         .collect()

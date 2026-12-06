@@ -1,5 +1,6 @@
 //! Load each contract dependency once per isolated revision in a comparison.
 use super::*;
+use crate::parser::ast::ExprKind;
 
 // One table spans both revisions (their function indices are disjoint).
 // Only full semantic identity, including transitive dependencies, permits
@@ -78,7 +79,16 @@ fn contract_edges(
             let AstEvent::Expr(e) = e else {
                 return None;
             };
-            if !matches!(e, Expr::Call(_) | Expr::StaticCall(_)) {
+            if !matches!(
+                e,
+                Expr {
+                    kind: ExprKind::Call { .. },
+                    ..
+                } | Expr {
+                    kind: ExprKind::StaticCall { .. },
+                    ..
+                }
+            ) {
                 return None;
             }
             let name = data
@@ -86,7 +96,11 @@ fn contract_edges(
                 .and_then(|t| t.get(&e.id()))
                 .map(String::as_str)
                 .or({
-                    if let Expr::Call(c) = e {
+                    if let Expr {
+                        kind: ExprKind::Call { data: c },
+                        ..
+                    } = e
+                    {
                         Some(c.callee.as_str())
                     } else {
                         None

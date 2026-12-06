@@ -3,6 +3,7 @@
 use super::{ids::BodyIndex, lir_artifact::FlatLir, query::QueryTable};
 use crate::driver::OverflowChecks;
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::{
     diagnostics::{Diagnostic, Span},
     ir::{
@@ -489,19 +490,29 @@ fn collect_callable_sites(
     let mut parents = vec![root];
     for event in AstWalk::new(event) {
         match event {
-            AstEvent::Expr(Expr::Lambda(lambda)) => {
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Lambda { data: _lambda },
+
+                id: _lambda_id,
+                ..
+            }) => {
                 let body = index
                     .lambda_in(
                         *parents
                             .last()
                             .expect("AST traversal retains the enclosing callable identity"),
-                        lambda.id,
+                        _lambda_id.to_owned(),
                     )
                     .context("missing contextual lambda body identity")?;
                 parents.push(body);
             }
-            AstEvent::ExitExpr(Expr::Lambda(lambda)) => {
-                lambdas.entry(lambda.id).or_default().push_back(
+            AstEvent::ExitExpr(Expr {
+                kind: ExprKind::Lambda { data: _lambda },
+
+                id: _lambda_id,
+                ..
+            }) => {
+                lambdas.entry(_lambda_id.to_owned()).or_default().push_back(
                     parents
                         .pop()
                         .expect("lambda exit matches a pushed callable identity"),
@@ -527,28 +538,47 @@ pub(crate) fn copied_lambdas<'b>(
     index: &BodyIndex,
     copy: BodyId,
     block: &'b crate::parser::ast::Block,
-) -> Result<Vec<(BodyId, &'b crate::parser::ast::LambdaExpr)>> {
+) -> Result<
+    Vec<(
+        BodyId,
+        crate::parser::ast::Expr<&'b crate::parser::ast::LambdaExpr>,
+    )>,
+> {
     let mut parents = vec![copy];
     let mut lambdas = Vec::new();
     for event in AstWalk::new(AstEvent::Block(block)) {
         match event {
-            AstEvent::Expr(Expr::Lambda(lambda)) => {
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Lambda { data: _lambda },
+
+                id: _lambda_id,
+                ..
+            }) => {
                 let body = index
                     .lambda_in(
                         *parents
                             .last()
                             .expect("AST traversal retains the enclosing callable identity"),
-                        lambda.id,
+                        _lambda_id.to_owned(),
                     )
                     .context("missing contextual lambda body identity")?;
                 parents.push(body);
             }
-            AstEvent::ExitExpr(Expr::Lambda(lambda)) => {
+            AstEvent::ExitExpr(Expr {
+                kind: ExprKind::Lambda { data: lambda },
+                span: _lambda_span,
+                id: _lambda_id,
+                ..
+            }) => {
                 lambdas.push((
                     parents
                         .pop()
                         .expect("lambda exit matches a pushed callable identity"),
-                    &**lambda,
+                    Expr {
+                        kind: &**lambda,
+                        span: *_lambda_span,
+                        id: *_lambda_id,
+                    },
                 ));
             }
             _ => {}

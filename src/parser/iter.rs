@@ -5,13 +5,14 @@
 //! callable bodies independently can prune [`AstEvent::Lambda`] with
 //! [`AstWalk::skip_children`].
 use super::ast::*;
+use crate::parser::ast::ExprKind;
 
 #[derive(Clone, Copy)]
 pub enum AstEvent<'a> {
     Block(&'a Block),
     Stmt(&'a Stmt),
     Expr(&'a Expr),
-    Lambda(&'a LambdaExpr),
+    Lambda(Expr<&'a LambdaExpr>),
     ExitExpr(&'a Expr),
     ExitStmt(&'a Stmt),
     EnterScope,
@@ -63,7 +64,7 @@ impl<'a> Iterator for AstWalk<'a> {
                 self.stack.push(AstEvent::ExitExpr(expr));
                 push_expr(&mut self.pending, expr);
             }
-            AstEvent::Lambda(lambda) => push_lambda(&mut self.pending, lambda),
+            AstEvent::Lambda(lambda) => push_lambda(&mut self.pending, lambda.kind),
             AstEvent::Pattern(pattern) => push_pattern(&mut self.pending, pattern),
             AstEvent::ExitExpr(_)
             | AstEvent::ExitStmt(_)
@@ -163,30 +164,73 @@ fn push_stmt<'a>(pending: &mut Vec<AstEvent<'a>>, stmt: &'a Stmt) {
         Stmt::Expr(stmt) => pending.push(AstEvent::Expr(&stmt.expr)),
     }
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the exhaustive expression dispatch and its source-order behavior together; named AST fields expand the patterns"
+)]
 fn push_expr<'a>(pending: &mut Vec<AstEvent<'a>>, node: &'a Expr) {
     match node {
-        Expr::Integer(..)
-        | Expr::Char(..)
-        | Expr::Float(..)
-        | Expr::Bool(..)
-        | Expr::String(..)
-        | Expr::Var(..)
-        | Expr::StaticField(_) => {}
-        Expr::Binary(expr) => {
+        Expr {
+            kind: ExprKind::Integer { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Char { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Float { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Bool { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::String { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::Var { .. },
+            ..
+        }
+        | Expr {
+            kind: ExprKind::StaticField { .. },
+            ..
+        } => {}
+        Expr {
+            kind: ExprKind::Binary { data: expr },
+            ..
+        } => {
             pending.push(AstEvent::Expr(&expr.lhs));
             pending.push(AstEvent::Expr(&expr.rhs));
         }
-        Expr::Unary(expr) => pending.push(AstEvent::Expr(&expr.expr)),
-        Expr::Call(call)
-            if matches!(call.callee.as_str(), "forall" | "exists")
-                && call.args.len() == 3
-                && matches!(call.args[2].expr, Expr::Lambda(_)) =>
+        Expr {
+            kind: ExprKind::Unary { data: expr },
+            ..
+        } => pending.push(AstEvent::Expr(&expr.expr)),
+        Expr {
+            kind: ExprKind::Call { data: call },
+            ..
+        } if matches!(call.callee.as_str(), "forall" | "exists")
+            && call.args.len() == 3
+            && matches!(
+                call.args[2].expr,
+                Expr {
+                    kind: ExprKind::Lambda { .. },
+                    ..
+                }
+            ) =>
         {
             // A quantifier binder is a lexical expression scope, not a callable
             // body. All semantic inventories must agree on that distinction.
             pending.push(AstEvent::Expr(&call.args[0].expr));
             pending.push(AstEvent::Expr(&call.args[1].expr));
-            let Expr::Lambda(lambda) = &call.args[2].expr else {
+            let Expr {
+                kind: ExprKind::Lambda { data: lambda },
+                ..
+            } = &call.args[2].expr
+            else {
                 unreachable!()
             };
             pending.push(AstEvent::EnterScope);
@@ -197,30 +241,51 @@ fn push_expr<'a>(pending: &mut Vec<AstEvent<'a>>, node: &'a Expr) {
             }
             pending.push(AstEvent::ExitScope);
         }
-        Expr::Call(call) => {
+        Expr {
+            kind: ExprKind::Call { data: call },
+            ..
+        } => {
             pending.push(AstEvent::CallArguments(node));
             push_args(pending, &call.args);
         }
-        Expr::FieldAccess(object, ..) => pending.push(AstEvent::Expr(object)),
-        Expr::MethodCall(call) => {
+        Expr {
+            kind: ExprKind::FieldAccess { object, .. },
+            ..
+        } => pending.push(AstEvent::Expr(object)),
+        Expr {
+            kind: ExprKind::MethodCall { data: call },
+            ..
+        } => {
             pending.push(AstEvent::Expr(&call.object));
             pending.push(AstEvent::CallArguments(node));
             push_args(pending, &call.args);
         }
-        Expr::StaticCall(call) => {
+        Expr {
+            kind: ExprKind::StaticCall { data: call },
+            ..
+        } => {
             pending.push(AstEvent::CallArguments(node));
             push_args(pending, &call.args);
         }
-        Expr::New(new) => {
+        Expr {
+            kind: ExprKind::New { data: new },
+            ..
+        } => {
             pending.push(AstEvent::CallArguments(node));
             push_args(pending, &new.args);
         }
-        Expr::ObjectLiteral(object) => {
+        Expr {
+            kind: ExprKind::ObjectLiteral { data: object },
+            ..
+        } => {
             for field in &object.fields {
                 pending.push(AstEvent::Expr(&field.value));
             }
         }
-        Expr::Select(select) => {
+        Expr {
+            kind: ExprKind::Select { data: select },
+            ..
+        } => {
             for case in &select.cases {
                 pending.push(AstEvent::EnterScope);
                 match &case.kind {
@@ -245,18 +310,39 @@ fn push_expr<'a>(pending: &mut Vec<AstEvent<'a>>, node: &'a Expr) {
                 pending.push(AstEvent::ExitScope);
             }
         }
-        Expr::Print(value, ..) => pending.push(AstEvent::Expr(value)),
-        Expr::Ternary(expr) => {
+        Expr {
+            kind: ExprKind::Print { expr: value, .. },
+            ..
+        } => pending.push(AstEvent::Expr(value)),
+        Expr {
+            kind: ExprKind::Ternary { data: expr },
+            ..
+        } => {
             pending.push(AstEvent::Expr(&expr.condition));
             pending.push(AstEvent::Expr(&expr.then_expr));
             pending.push(AstEvent::Expr(&expr.else_expr));
         }
-        Expr::Range(expr) => {
+        Expr {
+            kind: ExprKind::Range { data: expr },
+            ..
+        } => {
             pending.push(AstEvent::Expr(&expr.start));
             pending.push(AstEvent::Expr(&expr.end));
         }
-        Expr::Lambda(lambda) => pending.push(AstEvent::Lambda(lambda)),
-        Expr::Match(expr) => {
+        Expr {
+            kind: ExprKind::Lambda { data: lambda },
+            span: _lambda_span,
+            id: _lambda_id,
+            ..
+        } => pending.push(AstEvent::Lambda(Expr {
+            span: *_lambda_span,
+            id: *_lambda_id,
+            kind: &**lambda,
+        })),
+        Expr {
+            kind: ExprKind::Match { data: expr },
+            ..
+        } => {
             pending.push(AstEvent::Expr(&expr.scrutinee));
             for arm in &expr.arms {
                 pending.push(AstEvent::EnterScope);
@@ -274,13 +360,22 @@ fn push_expr<'a>(pending: &mut Vec<AstEvent<'a>>, node: &'a Expr) {
                 pending.push(AstEvent::ExitScope);
             }
         }
-        Expr::TryPropagate(inner, _, _) => pending.push(AstEvent::Expr(inner)),
-        Expr::ArrayLiteral(elements, _, _) => {
+        Expr {
+            kind: ExprKind::TryPropagate { expr: inner },
+            ..
+        } => pending.push(AstEvent::Expr(inner)),
+        Expr {
+            kind: ExprKind::ArrayLiteral { elements },
+            ..
+        } => {
             for element in elements {
                 pending.push(AstEvent::Expr(element));
             }
         }
-        Expr::Index(array, index, _, _) => {
+        Expr {
+            kind: ExprKind::Index { array, index },
+            ..
+        } => {
             pending.push(AstEvent::Expr(array));
             pending.push(AstEvent::Expr(index));
         }

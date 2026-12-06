@@ -2,6 +2,7 @@
 //! Bindings retain lexical identity; assignments, branches and loop backedges
 //! union rather than kill. Heap fields merge by member name (sound under aliases
 //! and inheritance). Unmodelled stores and module boundaries remain explicit.
+use crate::parser::ast::ExprKind;
 mod bounds;
 #[cfg(test)]
 mod construction_tests;
@@ -145,6 +146,10 @@ impl Builder<'_> {
         self.solver.register_signature(id, sig.clone());
         sig
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the exhaustive expression dispatch and its source-order behavior together; named AST fields expand the patterns"
+    )]
     fn root(&mut self, id: FunctionId, params: &[Param], root: AstEvent<'_>, public: bool) {
         let sig = self.signature(id, params.len());
         if public {
@@ -197,7 +202,11 @@ impl Builder<'_> {
                     // A direct `(receiver.field)(args)` is a match binding in
                     // the parser. Preserve the scrutinee's value identity, just
                     // as for a source-written `match value { binding => ... }`.
-                    if let Expr::Match(m) = e {
+                    if let Expr {
+                        kind: ExprKind::Match { data: m },
+                        ..
+                    } = e
+                    {
                         let source = self.expr(&m.scrutinee);
                         for arm in &m.arms {
                             if let Pattern::Binding { name, .. } = &arm.pattern {
@@ -211,7 +220,11 @@ impl Builder<'_> {
                             }
                         }
                     }
-                    if let Expr::Var(name, ..) = e {
+                    if let Expr {
+                        kind: ExprKind::Var { name },
+                        ..
+                    } = e
+                    {
                         if let Some(source) = env.get(name) {
                             self.solver.edge(source, node);
                         } else if !self.origins.contains_key(&e.span()) {
@@ -246,17 +259,32 @@ impl Builder<'_> {
                 AstEvent::ExitExpr(e) => {
                     let out = self.expr(e);
                     let arguments = match e {
-                        Expr::Call(c) => Some(&c.args),
-                        Expr::MethodCall(c) => Some(&c.args),
-                        Expr::StaticCall(c) => Some(&c.args),
-                        Expr::New(c) => Some(&c.args),
+                        Expr {
+                            kind: ExprKind::Call { data: c },
+                            ..
+                        } => Some(&c.args),
+                        Expr {
+                            kind: ExprKind::MethodCall { data: c },
+                            ..
+                        } => Some(&c.args),
+                        Expr {
+                            kind: ExprKind::StaticCall { data: c },
+                            ..
+                        } => Some(&c.args),
+                        Expr {
+                            kind: ExprKind::New { data: c },
+                            ..
+                        } => Some(&c.args),
                         _ => None,
                     };
                     if let Some(args) = arguments {
                         self.reference_writes(args, &env);
                     }
                     match e {
-                        Expr::Lambda(l) => {
+                        Expr {
+                            kind: ExprKind::Lambda { data: l },
+                            ..
+                        } => {
                             let id = owners
                                 .pop()
                                 .expect("lambda exit matches an entered function owner");
@@ -266,7 +294,10 @@ impl Builder<'_> {
                             }
                             env.exit();
                         }
-                        Expr::Match(m) => {
+                        Expr {
+                            kind: ExprKind::Match { data: m },
+                            ..
+                        } => {
                             for arm in &m.arms {
                                 match &arm.body {
                                     MatchBody::Expr(value) => {
@@ -277,38 +308,59 @@ impl Builder<'_> {
                                 }
                             }
                         }
-                        Expr::Ternary(t) => {
+                        Expr {
+                            kind: ExprKind::Ternary { data: t },
+                            ..
+                        } => {
                             for e in [&t.then_expr, &t.else_expr] {
                                 let source = self.expr(e);
                                 self.solver.edge(source, out);
                             }
                         }
-                        Expr::ArrayLiteral(elements, ..) => {
+                        Expr {
+                            kind: ExprKind::ArrayLiteral { elements },
+                            ..
+                        } => {
                             for e in elements {
                                 let source = self.expr(e);
                                 self.solver.edge(source, out);
                             }
                         }
-                        Expr::Index(array, ..) => {
+                        Expr {
+                            kind: ExprKind::Index { array, .. },
+                            ..
+                        } => {
                             let source = self.expr(array);
                             self.solver.edge(source, out);
                         }
-                        Expr::FieldAccess(_, name, ..) => {
+                        Expr {
+                            kind: ExprKind::FieldAccess { field: name, .. },
+                            ..
+                        } => {
                             let source = self.field(name);
                             self.solver.edge(source, out);
                         }
-                        Expr::StaticField(s) => {
+                        Expr {
+                            kind: ExprKind::StaticField { data: s },
+                            ..
+                        } => {
                             let source = self.field(&s.field);
                             self.solver.edge(source, out);
                         }
-                        Expr::ObjectLiteral(o) => {
+                        Expr {
+                            kind: ExprKind::ObjectLiteral { data: o },
+                            ..
+                        } => {
                             for field in &o.fields {
                                 let source = self.expr(&field.value);
                                 let dest = self.field(&field.name);
                                 self.solver.edge(source, dest);
                             }
                         }
-                        Expr::Call(c) => {
+                        Expr {
+                            kind: ExprKind::Call { data: c },
+                            ..
+                        } => {
                             if let Some(callee) = env.get(&c.callee) {
                                 self.calls.insert(e.span(), callee);
                                 for arg in &c.args {
@@ -322,15 +374,42 @@ impl Builder<'_> {
                                 self.invoke(e, &c.args, out);
                             }
                         }
-                        Expr::MethodCall(c) => self.invoke(e, &c.args, out),
-                        Expr::StaticCall(c) => self.invoke(e, &c.args, out),
-                        Expr::New(c) => self.invoke(e, &c.args, out),
-                        Expr::Var(..)
-                        | Expr::Integer(..)
-                        | Expr::Char(..)
-                        | Expr::Float(..)
-                        | Expr::Bool(..)
-                        | Expr::String(..) => {}
+                        Expr {
+                            kind: ExprKind::MethodCall { data: c },
+                            ..
+                        } => self.invoke(e, &c.args, out),
+                        Expr {
+                            kind: ExprKind::StaticCall { data: c },
+                            ..
+                        } => self.invoke(e, &c.args, out),
+                        Expr {
+                            kind: ExprKind::New { data: c },
+                            ..
+                        } => self.invoke(e, &c.args, out),
+                        Expr {
+                            kind: ExprKind::Var { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Integer { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Char { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Float { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::Bool { .. },
+                            ..
+                        }
+                        | Expr {
+                            kind: ExprKind::String { .. },
+                            ..
+                        } => {}
                         _ => self.solver.unknown(out, STORAGE),
                     }
                 }
@@ -396,10 +475,22 @@ impl Builder<'_> {
                 continue;
             }
             let destination = match &arg.expr {
-                Expr::Var(name, ..) => env.get(name),
-                Expr::Index(array, ..) => Some(self.expr(array)),
-                Expr::FieldAccess(_, name, ..) => Some(self.field(name)),
-                Expr::StaticField(s) => Some(self.field(&s.field)),
+                Expr {
+                    kind: ExprKind::Var { name },
+                    ..
+                } => env.get(name),
+                Expr {
+                    kind: ExprKind::Index { array, .. },
+                    ..
+                } => Some(self.expr(array)),
+                Expr {
+                    kind: ExprKind::FieldAccess { field: name, .. },
+                    ..
+                } => Some(self.field(name)),
+                Expr {
+                    kind: ExprKind::StaticField { data: s },
+                    ..
+                } => Some(self.field(&s.field)),
                 _ => None,
             };
             let value = self.expr(&arg.expr);
@@ -483,8 +574,18 @@ impl Builder<'_> {
 
     fn invoke(&mut self, e: &Expr, args: &[CallArg], out: usize) {
         let summarized = match e {
-            Expr::MethodCall(call) => self.collection(call.id, Some(&call.object), args, out),
-            Expr::StaticCall(call) => self.collection(call.id, None, args, out),
+            Expr {
+                kind: ExprKind::MethodCall { data: call },
+
+                id: _call_id,
+                ..
+            } => self.collection(_call_id.to_owned(), Some(&call.object), args, out),
+            Expr {
+                kind: ExprKind::StaticCall { data: _call },
+
+                id: _call_id,
+                ..
+            } => self.collection(_call_id.to_owned(), None, args, out),
             _ => false,
         };
         if summarized {
@@ -492,8 +593,13 @@ impl Builder<'_> {
         }
         let target = self.resolved.get(&e.id()).copied().flatten();
         if self.invoke_target(target, args, out, e.span()) {
-            if matches!(e, Expr::MethodCall(_))
-                && target.is_some_and(|t| self.open_methods.contains(&t))
+            if matches!(
+                e,
+                Expr {
+                    kind: ExprKind::MethodCall { .. },
+                    ..
+                }
+            ) && target.is_some_and(|t| self.open_methods.contains(&t))
             {
                 self.solver.unknown(out, EXTERNAL);
                 self.storage_escape = true;
@@ -504,7 +610,11 @@ impl Builder<'_> {
                 .types
                 .get(&e.id())
                 .is_some_and(|ty| self.storage_type(ty));
-            if let Expr::MethodCall(call) = e {
+            if let Expr {
+                kind: ExprKind::MethodCall { data: call },
+                ..
+            } = e
+            {
                 self.storage_escape |= self
                     .types
                     .get(&call.object.id())

@@ -2,6 +2,7 @@
 //! into callers; only their proved contracts and contract dependencies are loaded.
 use super::*;
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use crate::parser::iter::{AstEvent, AstWalk};
 use std::sync::Arc;
 
@@ -114,7 +115,11 @@ impl World {
                             .and_then(|t| t.get(&expr.id()))
                             .map(String::as_str)
                             .or({
-                                if let Expr::Call(c) = expr {
+                                if let Expr {
+                                    kind: ExprKind::Call { data: c },
+                                    ..
+                                } = expr
+                                {
                                     Some(c.callee.as_str())
                                 } else {
                                     None

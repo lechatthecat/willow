@@ -1,5 +1,6 @@
 use super::*;
 use crate::lexer::Lexer;
+use crate::parser::ast::ExprKind;
 use crate::parser::iter::{AstEvent, AstWalk};
 
 fn parse(source: &str) -> Program {
@@ -18,18 +19,28 @@ fn if_expression_span_and_node_identity() {
     let Stmt::Let(binding) = &f.body.stmts[0] else {
         panic!()
     };
-    let Expr::Ternary(outer) = &binding.init else {
+    let Expr {
+        kind: ExprKind::Ternary { data: outer },
+        span: _outer_span,
+        ..
+    } = &binding.init
+    else {
         panic!()
     };
-    let Expr::Ternary(inner) = &outer.else_expr else {
+    let Expr {
+        kind: ExprKind::Ternary { data: _inner },
+        span: _inner_span,
+        ..
+    } = &outer.else_expr
+    else {
         panic!()
     };
     assert_eq!(
-        &source[outer.span.start..outer.span.end],
+        &source[_outer_span.to_owned().start.._outer_span.to_owned().end],
         "if a { 1 } else if b { 2 } else { 3 }"
     );
     assert_eq!(
-        &source[inner.span.start..inner.span.end],
+        &source[_inner_span.to_owned().start.._inner_span.to_owned().end],
         "if b { 2 } else { 3 }"
     );
     let mut ids = std::collections::HashSet::new();
@@ -67,7 +78,15 @@ fn if_expression_linear_reads_and_ast_size() {
                 panic!()
             };
             let conditionals = AstWalk::new(AstEvent::Block(&f.body))
-                .filter(|event| matches!(event, AstEvent::Expr(Expr::Ternary(_))))
+                .filter(|event| {
+                    matches!(
+                        event,
+                        AstEvent::Expr(Expr {
+                            kind: ExprKind::Ternary { .. },
+                            ..
+                        })
+                    )
+                })
                 .count();
             assert_eq!(conditionals, if shape == "fanout" { n - 1 } else { n });
             samples.push((n, reads, conditionals));
@@ -100,7 +119,13 @@ fn if_expression_deep_nesting_uses_continuations() {
     };
     assert_eq!(
         AstWalk::new(AstEvent::Block(&f.body))
-            .filter(|event| matches!(event, AstEvent::Expr(Expr::Ternary(_))))
+            .filter(|event| matches!(
+                event,
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Ternary { .. },
+                    ..
+                })
+            ))
             .count(),
         n
     );

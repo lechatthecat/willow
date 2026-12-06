@@ -1,6 +1,7 @@
 //! Fail-closed static verification over checked scalars and immutable data.
 //! Mathematical integers model values; every finite-width operation has a
 //! separate safety obligation. Summaries share helper bodies across call sites.
+use crate::parser::ast::ExprKind;
 mod cache;
 pub(crate) mod modular;
 #[cfg(test)]
@@ -879,24 +880,42 @@ fn contract_text(expr: &Expr) -> String {
         match part {
             Part::Text(text) => output.push_str(&text),
             Part::Expr(expr) => match expr {
-                Expr::Integer(n, ..) => output.push_str(&n.to_string()),
-                Expr::Bool(b, ..) => output.push_str(&b.to_string()),
-                Expr::Var(n, ..) => output.push_str(n),
-                Expr::Binary(b) => {
+                Expr {
+                    kind: ExprKind::Integer { value: n },
+                    ..
+                } => output.push_str(&n.to_string()),
+                Expr {
+                    kind: ExprKind::Bool { value: b },
+                    ..
+                } => output.push_str(&b.to_string()),
+                Expr {
+                    kind: ExprKind::Var { name: n },
+                    ..
+                } => output.push_str(n),
+                Expr {
+                    kind: ExprKind::Binary { data: b },
+                    ..
+                } => {
                     stack.push(Part::Text(")".into()));
                     stack.push(Part::Expr(&b.rhs));
                     stack.push(Part::Text(format!(" {} ", b.op.symbol())));
                     stack.push(Part::Expr(&b.lhs));
                     stack.push(Part::Text("(".into()));
                 }
-                Expr::Unary(u) => {
+                Expr {
+                    kind: ExprKind::Unary { data: u },
+                    ..
+                } => {
                     stack.push(Part::Text(")".into()));
                     stack.push(Part::Expr(&u.expr));
                     stack.push(Part::Text(
                         if u.op == UnaryOp::Neg { "(-" } else { "(!" }.into(),
                     ));
                 }
-                Expr::Ternary(t) => {
+                Expr {
+                    kind: ExprKind::Ternary { data: t },
+                    ..
+                } => {
                     stack.push(Part::Text(")".into()));
                     stack.push(Part::Expr(&t.else_expr));
                     stack.push(Part::Text(" : ".into()));
@@ -905,18 +924,27 @@ fn contract_text(expr: &Expr) -> String {
                     stack.push(Part::Expr(&t.condition));
                     stack.push(Part::Text("(".into()));
                 }
-                Expr::FieldAccess(object, field, ..) => {
+                Expr {
+                    kind: ExprKind::FieldAccess { object, field },
+                    ..
+                } => {
                     stack.push(Part::Text(format!(").{field}")));
                     stack.push(Part::Expr(object));
                     stack.push(Part::Text("(".into()));
                 }
-                Expr::Index(array, index, ..) => {
+                Expr {
+                    kind: ExprKind::Index { array, index },
+                    ..
+                } => {
                     stack.push(Part::Text("]".into()));
                     stack.push(Part::Expr(index));
                     stack.push(Part::Text("[".into()));
                     stack.push(Part::Expr(array));
                 }
-                Expr::MethodCall(call) => {
+                Expr {
+                    kind: ExprKind::MethodCall { data: call },
+                    ..
+                } => {
                     stack.push(Part::Text(")".into()));
                     for (i, arg) in call.args.iter().enumerate().rev() {
                         stack.push(Part::Expr(&arg.expr));
@@ -928,7 +956,10 @@ fn contract_text(expr: &Expr) -> String {
                     stack.push(Part::Expr(&call.object));
                     stack.push(Part::Text("(".into()));
                 }
-                Expr::Call(call) => {
+                Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                } => {
                     stack.push(Part::Text(")".into()));
                     for (i, arg) in call.args.iter().enumerate().rev() {
                         stack.push(Part::Expr(&arg.expr));
@@ -938,7 +969,10 @@ fn contract_text(expr: &Expr) -> String {
                     }
                     stack.push(Part::Text(format!("{}(", call.callee)));
                 }
-                Expr::Lambda(lambda) if matches!(lambda.body, LambdaBody::Expr(_)) => {
+                Expr {
+                    kind: ExprKind::Lambda { data: lambda },
+                    ..
+                } if matches!(lambda.body, LambdaBody::Expr(_)) => {
                     let LambdaBody::Expr(body) = &lambda.body else {
                         unreachable!()
                     };
@@ -953,7 +987,10 @@ fn contract_text(expr: &Expr) -> String {
                             .join(", ")
                     )));
                 }
-                Expr::Match(m) if m.arms.iter().all(|a| matches!(a.body, MatchBody::Expr(_))) => {
+                Expr {
+                    kind: ExprKind::Match { data: m },
+                    ..
+                } if m.arms.iter().all(|a| matches!(a.body, MatchBody::Expr(_))) => {
                     stack.push(Part::Text(" }".into()));
                     for arm in m.arms.iter().rev() {
                         stack.push(Part::Text(", ".into()));

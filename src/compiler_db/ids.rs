@@ -1,4 +1,5 @@
 use crate::id_collections::IdMap;
+use crate::parser::ast::ExprKind;
 use std::collections::HashMap;
 
 pub use crate::parser::ast::BodyId;
@@ -93,7 +94,12 @@ mod tests {
         let source = interface.methods[0].default_body.as_ref().unwrap().clone();
         let expressions: Vec<_> = AstWalk::new(AstEvent::Block(&source))
             .filter_map(|event| match event {
-                AstEvent::Expr(Expr::Lambda(lambda)) => Some(lambda.id),
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Lambda { data: _lambda },
+
+                    id: _lambda_id,
+                    ..
+                }) => Some(_lambda_id.to_owned()),
                 _ => None,
             })
             .collect();
@@ -356,18 +362,26 @@ impl BodyIndex {
             let mut parents = vec![root];
             for event in AstWalk::new(event) {
                 match event {
-                    AstEvent::Expr(Expr::Lambda(lambda)) => {
+                    AstEvent::Expr(Expr {
+                        kind: ExprKind::Lambda { data: _lambda },
+
+                        id: _lambda_id,
+                        ..
+                    }) => {
                         let id = self
                             .lambda_in(
                                 *parents.last().expect(
                                     "AST traversal retains the enclosing callable identity",
                                 ),
-                                lambda.id,
+                                _lambda_id.to_owned(),
                             )
                             .context("missing contextual lambda identity")?;
                         parents.push(id);
                     }
-                    AstEvent::ExitExpr(Expr::Lambda(_)) => result.push(
+                    AstEvent::ExitExpr(Expr {
+                        kind: ExprKind::Lambda { .. },
+                        ..
+                    }) => result.push(
                         parents
                             .pop()
                             .expect("lambda exit matches a pushed callable identity"),
@@ -450,15 +464,20 @@ impl BodyIndex {
                 self.visits += 1;
             }
             match event {
-                AstEvent::Expr(Expr::Lambda(lambda)) => {
+                AstEvent::Expr(Expr {
+                    kind: ExprKind::Lambda { data: _lambda },
+
+                    id: _lambda_id,
+                    ..
+                }) => {
                     let previous = self
                         .previous
                         .as_ref()
-                        .and_then(|p| p.lambdas.get(&lambda.id))
+                        .and_then(|p| p.lambdas.get(&_lambda_id.to_owned()))
                         .copied();
                     let id = *self
                         .lambdas
-                        .entry(lambda.id)
+                        .entry(_lambda_id.to_owned())
                         .or_insert_with(|| previous.unwrap_or_else(BodyId::fresh));
                     self.register(
                         id,
@@ -467,12 +486,15 @@ impl BodyIndex {
                             parent: *parents
                                 .last()
                                 .expect("AST traversal retains the enclosing callable identity"),
-                            expr: lambda.id,
+                            expr: _lambda_id.to_owned(),
                         },
                     );
                     parents.push(id);
                 }
-                AstEvent::ExitExpr(Expr::Lambda(_)) => {
+                AstEvent::ExitExpr(Expr {
+                    kind: ExprKind::Lambda { .. },
+                    ..
+                }) => {
                     parents.pop();
                 }
                 _ => {}
