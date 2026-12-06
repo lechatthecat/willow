@@ -361,6 +361,8 @@ pub enum EffectContractKind {
     /// A compiler-only body constraint, checked separately from waiting effects.
     Pure,
     Verified,
+    /// Stateful VC generation, selected only by `@verified(heap)`.
+    VerificationHeap,
     /// `@sending`: every returned value is fresh and unaliased, so the caller
     /// receives exclusive ownership (checked in the callee body).
     Sending,
@@ -377,6 +379,7 @@ impl EffectContractKind {
         match self {
             Self::Pure => "pure",
             Self::Verified => "verified",
+            Self::VerificationHeap => "verified_heap",
             Self::Sending => "sending",
             Self::NoWait => "no_wait",
             Self::NoBlock => "no_block",
@@ -390,7 +393,7 @@ impl EffectContractKind {
     pub fn forbidden(self) -> willow_abi::RuntimeEffects {
         use willow_abi::RuntimeEffects as E;
         match self {
-            Self::Pure | Self::Verified | Self::Sending => E::NONE,
+            Self::Pure | Self::Verified | Self::VerificationHeap | Self::Sending => E::NONE,
             Self::NoWait => E::MAY_BLOCK.union(E::MAY_SUSPEND),
             Self::NoBlock => E::MAY_BLOCK,
             Self::NoSuspend => E::MAY_SUSPEND,
@@ -802,6 +805,9 @@ pub struct LockTarget {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LockStmt {
+    /// Proof-only predicates, scoped over the protected bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<Expr>,
     /// Hand-over-hand traversal. The parser encloses this in a `while true`
     /// so all source flow analyses see an ordinary loop with a fresh loan.
     #[serde(default)]

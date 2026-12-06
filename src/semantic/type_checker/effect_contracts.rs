@@ -1033,7 +1033,7 @@ impl TypeChecker {
                 EffectContractKind::Pure => 3,
                 EffectContractKind::Verified => 4,
                 // Ownership contract: checked by the transfer analysis.
-                EffectContractKind::Sending => continue,
+                EffectContractKind::Sending | EffectContractKind::VerificationHeap => continue,
                 EffectContractKind::NoWait => 0,
                 EffectContractKind::NoBlock => 1,
                 EffectContractKind::NoSuspend => 2,
@@ -1139,6 +1139,27 @@ impl TypeChecker {
     }
 
     fn report_static_verification(&mut self, program: &Program) {
+        if !self.enforce_send_sync {
+            for item in &program.items {
+                if let Item::Function(f) = item
+                    && f.effect_contracts
+                        .iter()
+                        .any(|a| a.kind == EffectContractKind::VerificationHeap)
+                {
+                    self.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            ErrorCode::E2631,
+                            "@verified(heap) requires completed transfer/loan checking",
+                        )
+                        .with_label(Label::primary(
+                            f.span,
+                            "enable ownership checking before verification",
+                        )),
+                    );
+                }
+            }
+        }
         let diagnostics = self.proofs.check(super::verification::Inputs {
             program,
             diagnostics: &self.errors,
@@ -1175,6 +1196,7 @@ impl TypeChecker {
                 c.kind,
                 EffectContractKind::Pure
                     | EffectContractKind::Verified
+                    | EffectContractKind::VerificationHeap
                     | EffectContractKind::Sending
             )
         });

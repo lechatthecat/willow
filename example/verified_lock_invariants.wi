@@ -1,0 +1,34 @@
+// The first acquisition attaches a closed predicate to a fresh lock value.
+@verified(heap)
+fn bounded_counter() -> i64
+    ensures result >= 0 && result <= 10
+{
+    let counter = Mutex::new(0);
+    lock counter as mut value
+        invariant value >= 0 && value <= 10
+    {
+        if value < 10 { value = value + 1; }
+        return value;
+    }
+}
+
+@verified(heap)
+fn two_counters() -> i64
+    ensures result == 3
+{
+    let left = Mutex::new(0);
+    let right = Mutex::new(0);
+    lock left as mut a, right as mut b
+        invariant a >= 0
+        invariant b >= 0
+    {
+        a = 1;
+        b = 2;
+        return a + b;
+    }
+}
+
+fn main() {
+    println(bounded_counter());
+    println(two_counters());
+}

@@ -506,12 +506,24 @@ impl Parser {
         for member in &additional {
             self.default_import_usage.bind(&member.binding);
         }
+        let (invariants, variant) = match self.parse_loop_annotations() {
+            Ok(annotations) => annotations,
+            Err(error) => {
+                self.default_import_usage.restore(scope);
+                return Err(error);
+            }
+        };
+        if variant.is_some() {
+            self.default_import_usage.restore(scope);
+            return Err(self.err(ErrorCode::E0103, "lock accepts invariants, not a variant"));
+        }
         let result = self.parse_block();
         self.default_import_usage.restore(scope);
         let body = result?;
         let span = keyword_span.to(body.span);
 
         let lock = Stmt::Lock(LockStmt {
+            invariants,
             walk,
             additional,
             mode,

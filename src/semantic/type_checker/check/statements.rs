@@ -135,6 +135,7 @@ impl TypeChecker {
                 },
             );
         }
+        self.check_loop_contracts(&s.invariants, None);
         self.local.lock_depth += 1;
         self.local.lexical_block_depth += 1;
         for stmt in &s.body.stmts {

@@ -31,6 +31,12 @@ Manual examples remain runnable, but the automated example catalog does not exec
 
 ## Contracts across modules
 
+`willow run example/verified_heap_frames.wi` demonstrates inferred ownership
+frames, aliases and field loop invariants. `willow run
+example/verified_lock_invariants.wi` demonstrates scalar invariants on individual
+and group locks, including early return. The [design note](verified_heap_and_locks.md)
+explains the supported subset and the cases that fail closed.
+
 `willow run example/modular_verification/main.wi` proves and runs a caller of an
 imported `@verified` function. Its `requires` clause is a caller obligation;
 its `ensures` clause supplies the caller's result guarantee. Contracts can call

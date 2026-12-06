@@ -139,6 +139,7 @@ pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> S
     let symbols = crate::semantic::ids::SymbolInterner::new();
     let _symbols = symbols.enter();
     let mut checker = crate::semantic::TypeChecker::new();
+    checker.set_enforce_send_sync(true);
     checker.proofs.configure(options.clone());
     checker.proofs.replace_cache(std::mem::take(cache));
     checker.check_module_program(&program);

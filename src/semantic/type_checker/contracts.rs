@@ -46,6 +46,7 @@ impl TypeChecker {
     ) {
         let mut bindings =
             crate::semantic::scopes::Scopes::with_frame(std::iter::empty::<(String, bool)>());
+        let mut owned_records = HashMap::new();
         let mut walk = AstWalk::new(AstEvent::Expr(expression));
         while let Some(event) = walk.next() {
             match event {
@@ -110,6 +111,36 @@ impl TypeChecker {
                                     && self.symbols.lookup_var(name).is_some_and(|v| {
                                         scalar(&v.ty)
                                             || self.verification_immutable_type(&v.ty, immutable)
+                                            || (params.is_none()
+                                                || (!post
+                                                    && params.is_some_and(|p| {
+                                                        p.get(name.as_str())
+                                                            .is_some_and(|p| p.sending)
+                                                    })))
+                                                && *owned_records
+                                                    .entry(v.ty.clone())
+                                                    .or_insert_with(|| {
+                                                        let Type::Named(class) = &v.ty else {
+                                                            return false;
+                                                        };
+                                                        self.symbols
+                                                            .lookup_class(class)
+                                                            .is_some_and(|class| {
+                                                                !class.is_open
+                                                                    && class.base_class.is_none()
+                                                                    && class
+                                                                        .instance_field_order
+                                                                        .iter()
+                                                                        .all(|(name, _)| {
+                                                                            let ty = &class.fields
+                                                                                [name]
+                                                                                .ty;
+                                                                            scalar(ty)
+                                                                                || *ty
+                                                                                    == Type::String
+                                                                        })
+                                                            })
+                                                    })
                                     }))
                                     || self.symbols.lookup_func(name).is_some_and(|f| {
                                         f.constant.is_some() && scalar(&f.return_type)

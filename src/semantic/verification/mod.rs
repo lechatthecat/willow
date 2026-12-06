@@ -14,6 +14,8 @@ pub mod comparison;
 mod data;
 mod encode;
 mod error;
+#[cfg(test)]
+mod heap_tests;
 pub use cache::ProofCache;
 use data::*;
 use willow_abi::environment::Setting;
@@ -104,6 +106,7 @@ pub struct Report {
     pub obligations: Vec<Obligation>,
     pub vc_nodes: usize,
     pub inferred_loop_annotations: Vec<InferredLoopAnnotations>,
+    pub inferred_frames: Vec<String>,
 }
 #[derive(Clone)]
 pub struct Options {
@@ -192,8 +195,12 @@ fn report(f: &FunctionDecl, options: &Options) -> Report {
         location: f.span,
         status: Status::Unknown,
         model: "checked-i64",
-        verified_scope: "checked scalars, byte strings, immutable data, bounded quantifiers and annotated loops",
-        analyzer_version: "5",
+        verified_scope: if has(f, EffectContractKind::VerificationHeap) {
+            "owned record frames, scalar local lock invariants, checked values and annotated loops"
+        } else {
+            "checked scalars, byte strings, immutable data, bounded quantifiers and annotated loops"
+        },
+        analyzer_version: "6",
         solver_version: solver::VERSION,
         solver_timeout_ms: options.timeout_ms,
         approval_status: "UNVERIFIED",
@@ -205,6 +212,7 @@ fn report(f: &FunctionDecl, options: &Options) -> Report {
         obligations: Vec::new(),
         vc_nodes: 0,
         inferred_loop_annotations: Vec::new(),
+        inferred_frames: Vec::new(),
     }
 }
 
@@ -336,8 +344,8 @@ fn diagnostic(code: ErrorCode, span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(Severity::Error, code, message).with_label(Label::primary(span,"static verification failed")).with_help("check the failed obligation and candidate inputs; UNKNOWN is not a proof; replay saved SMT with the pinned Z3 version")
 }
 
-/// Caller must complete type and purity checking first. `prior_error` prevents
-/// ill-typed or impure declarations from acquiring a successful proof report.
+/// Caller must complete type, purity and transfer/loan checking first.
+/// `prior_error` prevents unchecked or invalid declarations from acquiring proof.
 pub fn verify(program: &Program, options: &Options, prior_error: bool) -> Verification {
     verify_cached(program, options, prior_error, &mut ProofCache::default())
 }
@@ -534,7 +542,10 @@ fn verify_with_data(
             Err(FailureKind::Unsupported
                 .error("type or purity checking failed")
                 .into())
-        } else if verified && !has(f, EffectContractKind::Pure) {
+        } else if verified
+            && !has(f, EffectContractKind::Pure)
+            && !has(f, EffectContractKind::VerificationHeap)
+        {
             Err(FailureKind::Unsupported
                 .error("@verified requires @pure")
                 .into())
@@ -630,6 +641,10 @@ struct ProofContext<'a> {
 }
 
 impl ProofContext<'_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "proof phases, cache admission and dependency exports form one ordered solver transaction"
+    )]
     fn verify_function(
         &self,
         id: usize,
@@ -703,6 +718,7 @@ impl ProofContext<'_> {
         let cache_key =
             cache::identity(&summary, &r.dependencies, &r.dependency_digests, f, options);
         r.inferred_loop_annotations = summary.inferred_loop_annotations;
+        r.inferred_frames = summary.inferred_frames;
         let cached = cache.get(&f.name, &cache_key);
         let cache_hit = cached.is_some();
         let mut args = Vec::new();
@@ -794,7 +810,15 @@ impl ProofContext<'_> {
                     },
                     |solver| {
                         Ok((want == Answer::Unsat).then(|| {
-                            presentation::capture(solver, data, f, &args, &summary.sites, phase)
+                            presentation::capture(
+                                solver,
+                                data,
+                                f,
+                                &args,
+                                &summary.sites,
+                                phase,
+                                &summary.observations,
+                            )
                         }))
                     },
                 )?;

@@ -1,0 +1,31 @@
+// Transfer checking supplies the frame; no explicit modifies list is needed.
+class Counter { pub value: i64; pub untouched: i64; }
+
+@verified(heap)
+fn reset(@sending counter: Counter) -> i64
+    ensures result == 3
+{
+    counter.value = 3;
+    return counter.value;
+}
+
+@verified(heap)
+fn count(n: i64) -> i64
+    requires n >= 0 && n <= 100
+    ensures result == n
+{
+    let counter = new Counter(0, 9);
+    let alias = counter;
+    for i in 0..n
+        invariant counter.value == i
+    {
+        alias.value = alias.value + 1;
+    }
+    return counter.value;
+}
+
+fn main() {
+    let counter = new Counter(7, 9);
+    println(reset(counter));
+    println(count(5));
+}

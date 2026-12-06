@@ -174,6 +174,9 @@ fn stmt_children<'a>(node: &'a Stmt, visit: &mut impl FnMut(NodeRef<'a>)) {
             for member in &v.additional {
                 visit(NodeRef::Expr(&member.target));
             }
+            for invariant in &v.invariants {
+                visit(NodeRef::Expr(invariant));
+            }
             for st in &v.body.stmts {
                 visit(NodeRef::Stmt(st));
             }
@@ -362,6 +365,9 @@ fn stmt_children_mut<'a>(node: &'a mut Stmt, visit: &mut impl FnMut(NodeMut<'a>)
             visit(NodeMut::Expr(&mut v.target));
             for member in &mut v.additional {
                 visit(NodeMut::Expr(&mut member.target));
+            }
+            for invariant in &mut v.invariants {
+                visit(NodeMut::Expr(invariant));
             }
             for st in &mut v.body.stmts {
                 visit(NodeMut::Stmt(st));
@@ -572,7 +578,7 @@ clone_shell_struct!(LockStmt {
         mutable,
         span
     ],
-    syntax: [target, additional, body]
+    syntax: [target, additional, invariants, body]
 });
 clone_shell_struct!(ForStmt {
     metadata: [name, name_span, span],

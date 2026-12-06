@@ -24,6 +24,7 @@ pub(super) struct DataTypes<'a> {
     pub fields: HashMap<Type, HashMap<String, (usize, Type)>>,
     pub variants: HashMap<Type, HashMap<String, usize>>,
     pub errors: HashMap<Type, VerificationError>,
+    pub mutable_records: std::collections::HashSet<Type>,
     pub visits: usize,
 }
 pub(super) fn type_key(ty: &Type) -> String {
@@ -119,7 +120,16 @@ impl DataTypes<'_> {
                     .map(|p| &p.ty)
                     .chain(std::iter::once(&f.return_type))
                 {
-                    roots.insert(type_key(ty), ty);
+                    roots.insert(type_key(ty), ty.clone());
+                }
+                if has(f, EffectContractKind::VerificationHeap) {
+                    use crate::parser::iter::{AstEvent, AstWalk};
+                    for event in AstWalk::new(AstEvent::Block(&f.body)) {
+                        if let AstEvent::Expr(Expr::New(c)) = event {
+                            let ty = Type::Named(c.class_name.clone());
+                            roots.insert(type_key(&ty), ty);
+                        }
+                    }
                 }
             }
         }
@@ -171,6 +181,10 @@ impl DataTypes<'_> {
             let key = type_key(ty);
             if let Some(elem) = frozen_element(ty) {
                 self.register(elem, declarations, writes, depth + 1)?;
+                if self.mutable_records.contains(elem) {
+                    return Err(Unsupported
+                        .error("mutable array elements require an unsupported alias model"));
+                }
                 let elem_sort = sort(elem)?;
                 self.definitions += &format!(
                     "(declare-datatypes () (({name} (make_{key} (len_{key} Int) (values_{key} (Array Int {elem_sort}))))))\n"
@@ -196,7 +210,7 @@ impl DataTypes<'_> {
                             .iter()
                             .any(|f| !f.is_static() && writes.is_reassigned(&f.name, f.span))
                         {
-                            return Err(Unsupported.error("record contains reassigned fields"));
+                            self.mutable_records.insert(ty.clone());
                         }
                         vec![Constructor {
                             name: c.name.clone(),
@@ -235,6 +249,11 @@ impl DataTypes<'_> {
                 for c in &ctors {
                     for (_, t) in &c.fields {
                         self.register(t, declarations, writes, depth + 1)?;
+                        if self.mutable_records.contains(t) {
+                            return Err(Unsupported.error(
+                                "nested mutable records require an unsupported alias model",
+                            ));
+                        }
                     }
                 }
                 let mut forms = Vec::new();

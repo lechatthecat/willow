@@ -3,6 +3,9 @@ use crate::id_collections::IdMap;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::qualified_name::QualifiedName;
 use error::FailureKind::Unsupported;
+#[path = "heap.rs"]
+mod heap;
+use heap::{HeapObject, HeldLock};
 
 #[derive(Clone, Debug)]
 pub(super) struct Value {
@@ -82,6 +85,8 @@ pub(super) struct Summary {
     pub dependencies: BTreeSet<usize>,
     pub loop_symbols: std::collections::BTreeMap<String, String>,
     pub inferred_loop_annotations: Vec<InferredLoopAnnotations>,
+    pub inferred_frames: Vec<String>,
+    pub observations: Vec<(String, String, Type)>,
 }
 // Every assignment and return carries its reachability guard. Branches can
 // update one symbolic environment sequentially without copying or re-merging
@@ -89,6 +94,7 @@ pub(super) struct Summary {
 #[derive(Clone)]
 struct State {
     env: im::HashMap<String, Value>,
+    refs: im::HashMap<String, String>,
     alive: Value,
     result: Value,
     returned: Value,
@@ -106,6 +112,14 @@ struct LoopShape<'a> {
     bounds: Option<(&'a Value, &'a Value)>,
 }
 struct Encoder<'a> {
+    function_index: usize,
+    heap_mode: bool,
+    objects: HashMap<String, HeapObject>,
+    held: Vec<HeldLock>,
+    held_bindings: HashMap<String, usize>,
+    held_roots: std::collections::HashSet<String>,
+    heap_definitions: String,
+    inferred_frames: BTreeSet<String>,
     data: &'a DataTypes<'a>,
     functions: &'a [&'a FunctionDecl],
     names: &'a HashMap<&'a str, usize>,
@@ -125,6 +139,7 @@ struct Encoder<'a> {
     loop_writes: HashMap<BodyId, BTreeSet<String>>,
     verified: bool,
     jumps: Vec<(Value, Value)>,
+    loop_lock_depths: Vec<usize>,
     next_quantifier: usize,
     scoped_nodes: usize,
     fragments: Vec<String>,
@@ -137,7 +152,26 @@ impl<'a> Encoder<'a> {
         names: &'a HashMap<&'a str, usize>,
         data: &'a DataTypes<'a>,
     ) -> Self {
+        let mut encoder = Self::without_locations(function_id, functions, names, data);
+        encoder.locations = source_locations(functions[function_id]);
+        encoder
+    }
+
+    fn without_locations(
+        function_id: usize,
+        functions: &'a [&'a FunctionDecl],
+        names: &'a HashMap<&'a str, usize>,
+        data: &'a DataTypes<'a>,
+    ) -> Self {
         Self {
+            function_index: function_id,
+            heap_mode: has(functions[function_id], EffectContractKind::VerificationHeap),
+            objects: HashMap::new(),
+            held: Vec::new(),
+            held_bindings: HashMap::new(),
+            held_roots: std::collections::HashSet::new(),
+            heap_definitions: String::new(),
+            inferred_frames: BTreeSet::new(),
             data,
             functions,
             names,
@@ -146,7 +180,7 @@ impl<'a> Encoder<'a> {
             sites: Vec::new(),
             phase: "pre_safe",
             location: functions[function_id].span,
-            locations: source_locations(functions[function_id]),
+            locations: IdMap::default(),
             assumptions: Vec::new(),
             dependencies: BTreeSet::new(),
             depth: 0,
@@ -161,6 +195,7 @@ impl<'a> Encoder<'a> {
             loop_writes: HashMap::new(),
             verified: has(functions[function_id], EffectContractKind::Verified),
             jumps: Vec::new(),
+            loop_lock_depths: Vec::new(),
             next_quantifier: 0,
             scoped_nodes: 0,
             fragments: Vec::new(),
@@ -249,6 +284,15 @@ impl<'a> Encoder<'a> {
         }
     }
     fn expr(&mut self, expr: &Expr, state: &State, gate: &Value) -> VerificationResult<Value> {
+        let spawned = match expr {
+            Expr::Call(c) => c.spawn.is_some(),
+            Expr::StaticCall(c) => c.spawn.is_some(),
+            Expr::MethodCall(c) => c.spawn.is_some(),
+            _ => false,
+        };
+        if spawned {
+            return Err(Unsupported.error("spawn requires an unsupported concurrent heap summary"));
+        }
         self.depth += 1;
         if self.depth > 256 {
             return Err(Unsupported.error("expression depth budget exceeded"));
@@ -404,6 +448,21 @@ impl<'a> Encoder<'a> {
             Expr::Bool(b, ..) => Ok(Value::literal(b.to_string(), true)),
             Expr::String(s, ..) => self.typed_node(byte_string(s), &Type::String),
             Expr::Var(n, ..) => {
+                if let Some(root) = state.refs.get(n) {
+                    if self
+                        .objects
+                        .get(root)
+                        .is_some_and(|o| o.lock_kind.is_some())
+                    {
+                        return Err(Unsupported
+                            .error("lock handles may only be used as lexical lock targets"));
+                    }
+                    return state
+                        .env
+                        .get(root)
+                        .cloned()
+                        .ok_or_else(|| Unsupported.error("missing heap frame"));
+                }
                 if let Some(v) = state.env.get(n) {
                     return Ok(v.clone());
                 }
@@ -456,6 +515,10 @@ impl<'a> Encoder<'a> {
             }
             Expr::FieldAccess(object, field, ..) => {
                 let object = self.expr(object, state, gate)?;
+                if self.data.mutable_records.contains(&object.ty) && !self.heap_mode {
+                    return Err(Unsupported
+                        .error("mutable record requires @verified(heap) and an owned frame"));
+                }
                 let fields = self.data.fields.get(&object.ty).ok_or_else(|| {
                     Unsupported.error("field access requires an immutable record")
                 })?;
@@ -525,6 +588,7 @@ impl<'a> Encoder<'a> {
                 self.typed_node(format!("(ite {} {} {})", c.text, a.text, b.text), &a.ty)
             }
             Expr::Call(c) => self.call(c.id, &c.callee, &c.type_args, &c.args, state, gate),
+            Expr::New(c) if self.heap_mode => self.record_new(c, state, gate),
             Expr::StaticCall(c) if self.data.targets.is_some_and(|t| t.contains_key(&c.id)) => self
                 .call(
                     c.id,
@@ -560,6 +624,9 @@ impl<'a> Encoder<'a> {
             .get(name)
             .ok_or_else(|| Unsupported.error("callee body unavailable"))?;
         let f = self.functions[id];
+        if has(f, EffectContractKind::VerificationHeap) {
+            return Err(Unsupported.error("stateful calls require an unavailable heap summary"));
+        }
         if !has(f, EffectContractKind::Pure) {
             return Err(Unsupported.error("callee is not @pure"));
         }
@@ -568,6 +635,9 @@ impl<'a> Encoder<'a> {
         }
         let mut args = Vec::new();
         for (a, p) in arguments.iter().zip(&f.params) {
+            if self.data.mutable_records.contains(&p.ty) {
+                return Err(Unsupported.error("mutable frames cannot escape through calls"));
+            }
             if a.mode != CallArgMode::Value {
                 return Err(Unsupported.error("reference argument"));
             }
@@ -659,6 +729,7 @@ impl<'a> Encoder<'a> {
         let symbol = format!("q{}", self.next_quantifier);
         self.next_quantifier += 1;
         let mut bound = state.clone();
+        bound.refs.remove(&lambda.params[0].name);
         bound.env.insert(
             lambda.params[0].name.clone(),
             Value::literal(&symbol, false),
@@ -783,6 +854,7 @@ impl<'a> Encoder<'a> {
                         .is_some_and(|ctors| ctors[i].fields.is_empty())
                 });
                 if !fieldless {
+                    branch.refs.remove(name);
                     branch.env.insert(name.clone(), value.clone());
                     return Ok(Value::literal("true", true));
                 }
@@ -875,11 +947,20 @@ impl<'a> Encoder<'a> {
             return Err(Unsupported.error("block depth budget exceeded"));
         }
         let mut locals = std::collections::BTreeMap::new();
+        let saved_refs = state.refs.clone();
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let(s) => {
+                    if self.heap_let(s, state)? {
+                        continue;
+                    }
                     let v =
                         self.expr_expecting(&s.init, state, &state.alive.clone(), s.ty.as_ref())?;
+                    if self.data.mutable_records.contains(&v.ty) {
+                        return Err(
+                            Unsupported.error("mutable alias requires a direct owned binding")
+                        );
+                    }
                     if let Some(t) = &s.ty
                         && v.ty != *t
                     {
@@ -888,9 +969,15 @@ impl<'a> Encoder<'a> {
                     locals
                         .entry(s.name.clone())
                         .or_insert_with(|| state.env.get(&s.name).cloned());
+                    state.refs.remove(&s.name);
                     state.env.insert(s.name.clone(), v);
                 }
                 Stmt::Assign(s) => {
+                    if state.refs.contains_key(&s.name) {
+                        return Err(
+                            Unsupported.error("rebinding an owned heap frame is unsupported")
+                        );
+                    }
                     let old = state
                         .env
                         .get(&s.name)
@@ -906,7 +993,10 @@ impl<'a> Encoder<'a> {
                         &old.ty,
                     )?;
                     state.env.insert(s.name.clone(), merged);
+                    self.check_lock_write(&s.name, state, s.span)?;
                 }
+                Stmt::FieldAssign(s) if self.heap_mode => self.field_write(s, state)?,
+                Stmt::Lock(s) if self.heap_mode => self.lock_block(s, state, depth + 1)?,
                 Stmt::If(s) => {
                     let c = self.expr(&s.cond, state, &state.alive.clone())?;
                     if !c.boolean {
@@ -942,6 +1032,8 @@ impl<'a> Encoder<'a> {
                 )?,
                 Stmt::For(s) => self.for_loop(s, state, depth + 1)?,
                 Stmt::Break(_) | Stmt::Continue(_) => {
+                    let lock_depth = self.loop_lock_depths.last().copied().unwrap_or(0);
+                    self.check_releases_from(state, "lock invariant on loop exit", lock_depth)?;
                     let (broken, continued) = self
                         .jumps
                         .last()
@@ -962,6 +1054,7 @@ impl<'a> Encoder<'a> {
                     state.alive = Value::literal("false", true);
                 }
                 Stmt::Return(s) => {
+                    self.check_releases(state, "lock invariant on return")?;
                     let v = self.expr_expecting(
                         s.value
                             .as_ref()
@@ -987,6 +1080,14 @@ impl<'a> Encoder<'a> {
                     state.alive = Value::literal("false", true);
                 }
                 Stmt::Expr(s) => {
+                    if self.heap_mode
+                        && matches!(&s.expr, Expr::Call(c) if c.callee == "panic" && c.spawn.is_none())
+                    {
+                        self.check_releases(state, "lock invariant on panic")?;
+                        self.guard_at(&state.alive, "false".into(), "panic safety", s.span)?;
+                        state.alive = Value::literal("false", true);
+                        continue;
+                    }
                     self.expr(&s.expr, state, &state.alive.clone())?;
                 }
                 _ => {
@@ -996,6 +1097,7 @@ impl<'a> Encoder<'a> {
                 }
             }
         }
+        state.refs = saved_refs;
         for (name, saved) in locals {
             if let Some(v) = saved {
                 state.env.insert(name, v);
@@ -1114,6 +1216,10 @@ impl<'a> Encoder<'a> {
         // bindings visible at the head are forgotten; lexical locals stay local.
         let mut head = state.clone();
         let mut writes = self.loop_writes.remove(&body_block.id).unwrap_or_default();
+        writes = writes
+            .into_iter()
+            .map(|name| state.refs.get(&name).cloned().unwrap_or(name))
+            .collect();
         if let Some(name) = step {
             writes.insert(name.to_owned());
         }
@@ -1133,7 +1239,9 @@ impl<'a> Encoder<'a> {
                     if annotation_index == Some(name.as_str()) {
                         "iteration"
                     } else {
-                        &name
+                        self.objects
+                            .get(&name)
+                            .map_or(name.as_str(), |o| o.display_name.as_str())
                     },
                 ),
             );
@@ -1143,6 +1251,11 @@ impl<'a> Encoder<'a> {
             if value.ty != Type::Bool {
                 let domain = self.node(domain(&value.ty, &value.text), true)?;
                 head.alive = self.and(&head.alive, &domain)?;
+            }
+            if let Some(holds) =
+                self.loop_lock_invariant(&name, &state.env[&name], &value, &incoming, span)?
+            {
+                head.alive = self.and(&head.alive, &holds)?;
             }
             let previous = head
                 .env
@@ -1197,7 +1310,9 @@ impl<'a> Encoder<'a> {
         }
         self.jumps
             .push((Value::literal("false", true), Value::literal("false", true)));
+        self.loop_lock_depths.push(self.held.len());
         self.block(body_block, &mut body, depth)?;
+        self.loop_lock_depths.pop();
         self.location = span;
         let (broken, continued) = self
             .jumps
@@ -1259,6 +1374,11 @@ impl<'a> Encoder<'a> {
     }
 
     fn for_loop(&mut self, s: &ForStmt, state: &mut State, depth: usize) -> VerificationResult<()> {
+        if self.held_bindings.contains_key(&s.name) || state.refs.contains_key(&s.name) {
+            return Err(
+                Unsupported.error("loop binder shadows an owned frame or active lock binding")
+            );
+        }
         let array;
         let (start, end, counter, element) = if let Expr::Range(range) = &s.iterable {
             let start = self.expr(&range.start, state, &state.alive.clone())?;
@@ -1482,6 +1602,10 @@ pub(super) fn application(name: &str, args: &[String]) -> String {
         format!("({name} {})", args.join(" "))
     }
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered pre/body/post obligations share the same symbolic state and summary assembly"
+)]
 pub(super) fn encode(
     id: usize,
     functions: &[&FunctionDecl],
@@ -1493,6 +1617,9 @@ pub(super) fn encode(
         return Err(Unsupported.error("generic or external function outside V1"));
     }
     data.check(&f.return_type)?;
+    if data.mutable_records.contains(&f.return_type) {
+        return Err(Unsupported.error("mutable frame escape through a return is unsupported"));
+    }
     let ret = sort(&f.return_type)?;
     let mut params = Vec::new();
     let mut env = im::HashMap::new();
@@ -1514,6 +1641,7 @@ pub(super) fn encode(
     }
     let mut state = State {
         env,
+        refs: im::HashMap::new(),
         alive: Value::literal("true", true),
         result: Value {
             text: default_value(&f.return_type),
@@ -1522,8 +1650,20 @@ pub(super) fn encode(
         },
         returned: Value::literal("false", true),
     };
-    let initial = state.clone();
     let mut e = Encoder::new(id, functions, names, data);
+    for p in &f.params {
+        e.frame_parameter(p, &mut state)?;
+    }
+    for clause in &f.ensures {
+        for event in AstWalk::new(AstEvent::Expr(clause)) {
+            if let AstEvent::Expr(Expr::Var(name, ..)) = event
+                && state.refs.contains_key(name)
+            {
+                return Err(Unsupported.error("mutable input in ensures requires an unavailable post-heap summary; return a scalar observation"));
+            }
+        }
+    }
+    let initial = state.clone();
     let id = format!("{}{}", data.symbol_namespace, symbol(f));
     let pre = e.clauses(&f.requires, &state)?;
     let pre_safe = e.safety();
@@ -1550,6 +1690,7 @@ pub(super) fn encode(
     let mut contract_dependencies = e.dependencies.clone();
     index_loop_writes(&f.body, &mut e.loop_writes, 0)?;
     e.block(&f.body, &mut state, 0)?;
+    definitions += &e.heap_definitions;
     for h in &e.havoc {
         definitions += &format!("(declare-const {} {})\n", h.text, sort(&h.ty)?);
     }
@@ -1666,8 +1807,21 @@ pub(super) fn encode(
         definitions,
         nodes: e.nodes.len() + c.nodes.len() + e.scoped_nodes + c.scoped_nodes,
         dependencies: e.dependencies,
+        observations: if e.heap_mode {
+            e.havoc
+                .iter()
+                .filter_map(|v| {
+                    e.loop_symbols
+                        .get(&v.text)
+                        .map(|name| (v.text.clone(), name.clone(), v.ty.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         loop_symbols: e.loop_symbols,
         inferred_loop_annotations: e.inferred_loop_annotations,
+        inferred_frames: e.inferred_frames.into_iter().collect(),
     })
 }
 // Some parser spans identify only an operator. Fold descendant token ranges
@@ -1720,6 +1874,26 @@ fn index_loop_writes(
                 BTreeSet::new()
             }
             Stmt::Assign(s) => BTreeSet::from([s.name.clone()]),
+            Stmt::FieldAssign(s) => match &s.object {
+                Expr::Var(name, ..) => BTreeSet::from([name.clone()]),
+                _ => return Err(Unsupported.error("loop heap write requires a named frame root")),
+            },
+            Stmt::Lock(s) => {
+                let mut names = index_loop_writes(&s.body, index, depth + 1)?;
+                names.remove(&s.binding);
+                for member in &s.additional {
+                    names.remove(&member.binding);
+                }
+                for target in
+                    std::iter::once(&s.target).chain(s.additional.iter().map(|m| &m.target))
+                {
+                    let Expr::Var(name, ..) = target else {
+                        return Err(Unsupported.error("loop lock requires a named frame root"));
+                    };
+                    names.insert(name.clone());
+                }
+                names
+            }
             Stmt::If(s) => {
                 let mut names = index_loop_writes(&s.then_block, index, depth + 1)?;
                 if let Some(b) = &s.else_block {
@@ -1820,6 +1994,7 @@ pub(super) fn contract_predicates(
     let ret = sort(&f.return_type)?;
     let mut state = State {
         env,
+        refs: im::HashMap::new(),
         alive: Value::literal("true", true),
         result: Value {
             text: "returned".into(),

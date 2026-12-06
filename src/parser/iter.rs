@@ -138,6 +138,7 @@ fn push_stmt<'a>(pending: &mut Vec<AstEvent<'a>>, stmt: &'a Stmt) {
                     .iter()
                     .map(|member| AstEvent::Bind(&member.binding)),
             );
+            pending.extend(stmt.invariants.iter().map(AstEvent::Expr));
             pending.push(AstEvent::Block(&stmt.body));
             pending.push(AstEvent::ExitScope);
         }

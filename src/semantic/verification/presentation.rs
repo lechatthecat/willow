@@ -333,6 +333,7 @@ pub(super) fn capture(
     args: &[String],
     sites: &[ProofSite],
     phase: &str,
+    observations: &[(String, String, Type)],
 ) -> Presentation {
     let mut display = Presentation::default();
     let mut limitations = BTreeSet::new();
@@ -361,6 +362,12 @@ pub(super) fn capture(
             display.inputs.push(DisplayInput {
                 name: param.name.clone(),
                 value: renderer.value(arg, &param.ty, 0)?,
+            });
+        }
+        for (symbol, name, ty) in observations {
+            display.inputs.push(DisplayInput {
+                name: name.clone(),
+                value: renderer.value(symbol, ty, 0)?,
             });
         }
         // Only ensures truth has already passed all safety obligations. Earlier

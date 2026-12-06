@@ -180,6 +180,16 @@ impl Parser {
                 _ => None,
             };
             if let Some(kind) = simple {
+                if kind == EffectContractKind::Verified && self.eat(TokenKind::LParen) {
+                    if self.expect_ident()? != "heap" {
+                        return Err(self.err(ErrorCode::E0102, "expected @verified(heap)"));
+                    }
+                    self.expect(TokenKind::RParen)?;
+                    push(EffectContract {
+                        kind: EffectContractKind::VerificationHeap,
+                        span: start.to(self.previous_span()),
+                    });
+                }
                 push(EffectContract {
                     kind,
                     span: start.to(self.previous_span()),
@@ -229,10 +239,14 @@ impl Parser {
         }
         // Normalize the implication once, before registration, checking, query
         // capture and proof generation. An explicit purity span takes precedence.
-        if !contracts.iter().any(|c| c.kind == EffectContractKind::Pure)
-            && let Some(index) = contracts
-                .iter()
-                .position(|c| c.kind == EffectContractKind::Verified)
+        if !contracts.iter().any(|c| {
+            matches!(
+                c.kind,
+                EffectContractKind::Pure | EffectContractKind::VerificationHeap
+            )
+        }) && let Some(index) = contracts
+            .iter()
+            .position(|c| c.kind == EffectContractKind::Verified)
         {
             // Match the established `@pure @verified` order so adding the
             // implication does not change protected contract digests.
