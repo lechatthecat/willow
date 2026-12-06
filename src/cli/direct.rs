@@ -574,15 +574,15 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
     match &result.data {
         DirectQueryData::Ambiguous { candidates } => {
             for candidate in candidates {
-                lines.push(format!(
-                    "  {} ({}) {}",
-                    candidate
-                        .qualified_name
-                        .as_deref()
-                        .unwrap_or(&candidate.selector),
-                    candidate.kind,
-                    selected_location(candidate.location.as_ref())
-                ));
+                lines.push(match &candidate.qualified_name {
+                    Some(name) => format!("  {} ({}) [{name}]", candidate.selector, candidate.kind),
+                    None => format!(
+                        "  {} ({}) {}",
+                        candidate.selector,
+                        candidate.kind,
+                        selected_location(candidate.location.as_ref())
+                    ),
+                });
             }
         }
         DirectQueryData::Unknown { suggestions } => {
@@ -682,7 +682,8 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
             Status::Unknown if willow_compiler::ai::direct::split_location(&options.selector).is_none() => lines.push("No symbol matches this selector and its filters. Use a qualified symbol name or file:line:column on an identifier or expression.".into()),
             Status::Unknown => lines.push("No typed expression or declaration was found at this position (keywords, whitespace and comments have no type). Place the cursor on an expression or identifier, or use `willow type QUALIFIED_SYMBOL`.".into()),
             Status::Unanalyzed => lines.push("A semantic expression or declaration was found, but its type is unavailable in this analysis. Run `willow check .` for diagnostics; try a typed expression or declaration identifier.".into()),
-            Status::Ambiguous => lines.push("Multiple semantic candidates overlap this position. Select a declaration identifier or a qualified symbol.".into()),
+            Status::Ambiguous if willow_compiler::ai::direct::split_location(&options.selector).is_none() => lines.push("Multiple semantic candidates match this selector. Use one of the candidate selectors shown above.".into()),
+            Status::Ambiguous => lines.push("Multiple semantic candidates overlap this position. Select a declaration identifier or use a candidate selector when shown above.".into()),
             _ => {}
         }
     }
@@ -1836,19 +1837,46 @@ mod tests {
 
     #[test]
     fn type_failure_kinds_have_distinct_explanations() {
-        let options = Options::parse(&["type".into(), "main.wi:1:1".into()]).unwrap();
-        for (status, reason) in [
-            (Status::Unknown, "No typed expression"),
-            (Status::Unanalyzed, "type is unavailable"),
-            (Status::Ambiguous, "Multiple semantic candidates"),
-        ] {
-            let mut value = CommandOutput::new(DirectCommand::Type, status);
-            value.result = Some(CommandResult::Query(Box::new(DirectQueryResult::new(
-                status,
-                DirectQueryData::Empty {},
-            ))));
-            let text = human(&value, &options);
-            assert!(text.contains(reason), "{text}");
+        for selector in ["main.wi:1:1", "main::summarize::a"] {
+            let options = Options::parse(&["type".into(), selector.into()]).unwrap();
+            for (status, reason) in [
+                (
+                    Status::Unknown,
+                    if selector.contains("::") {
+                        "No symbol matches this selector"
+                    } else {
+                        "No typed expression"
+                    },
+                ),
+                (Status::Unanalyzed, "type is unavailable"),
+                (Status::Ambiguous, "Multiple semantic candidates"),
+            ] {
+                let mut value = CommandOutput::new(DirectCommand::Type, status);
+                value.result = Some(CommandResult::Query(Box::new(DirectQueryResult::new(
+                    status,
+                    DirectQueryData::Empty {},
+                ))));
+                let text = human(&value, &options);
+                assert!(text.contains(reason), "{text}");
+                if status == Status::Ambiguous {
+                    assert!(
+                        text.contains(if selector.contains("::") {
+                            "match this selector"
+                        } else {
+                            "overlap this position"
+                        }),
+                        "{text}"
+                    );
+                    assert!(
+                        !text.contains(if selector.contains("::") {
+                            "this position"
+                        } else {
+                            "this selector"
+                        }),
+                        "{text}"
+                    );
+                }
+            }
         }
     }
     #[test]

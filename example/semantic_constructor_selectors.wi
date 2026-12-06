@@ -1,0 +1,20 @@
+// willow symbol semantic_constructor_selectors::Counter::init::self --source example/semantic_constructor_selectors.wi
+// willow type semantic_constructor_selectors::Counter::init::start --source example/semantic_constructor_selectors.wi
+// willow refs semantic_constructor_selectors::Counter::init::initial --source example/semantic_constructor_selectors.wi
+// willow type semantic_constructor_selectors::summarize::value --source example/semantic_constructor_selectors.wi
+// Paste a candidate's position selector to distinguish the shadowed declarations.
+class Counter {
+    pub value: i64;
+    pub init(self, start: i64) {
+        let initial = start + 1;
+        self.value = initial;
+    }
+}
+fn summarize(value: i64) -> i64 {
+    let increment = |value: i64| value + 1;
+    return increment(value);
+}
+fn main() {
+    println(new Counter(4).value);
+    println(summarize(4));
+}

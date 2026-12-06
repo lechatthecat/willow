@@ -39,7 +39,7 @@ impl Fixture {
         assert_eq!(
             output.status.code(),
             Some(code),
-            "{}\n{}",
+            "{args:?}\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -1712,6 +1712,167 @@ fn project_check_checks_unimported_sources_without_importing_names() {
         }
         // Explicit source checks keep their reachable-source semantics.
         assert!(f.run(&["check", "src/main.wi"]).status.success(), "{label}");
+    }
+}
+
+#[test]
+fn constructor_local_selectors_accept_source_names_and_keep_overload_identity() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src/order.wi"), "module order;\npub class Order {\n pub qty: i64;\n pub init(self, qty: i64) { let initial = qty; self.qty = initial; }\n pub fn value(self) -> i64 { let result = self.qty; return result; }\n}\npub fn submit(n: i64) -> i64 { return n; }\n").unwrap();
+    for project in [false, true] {
+        let extra = if project {
+            vec![]
+        } else {
+            vec!["--source", "src/main.wi"]
+        };
+        for command in ["symbol", "refs", "type"] {
+            for name in ["self", "qty", "initial"] {
+                let plain = format!("order::Order::init::{name}");
+                let numbered = format!("order::Order::init#0::{name}");
+                let plain = f.json(&[vec![command, &plain], extra.clone()].concat(), 0);
+                let numbered = f.json(&[vec![command, &numbered], extra.clone()].concat(), 0);
+                assert_eq!(
+                    plain["result"]["selected"]["id"],
+                    numbered["result"]["selected"]["id"]
+                );
+                assert!(plain["result"]["selected"]["id"].is_string());
+            }
+        }
+        for name in [
+            "Order::init::qty",
+            "init::initial",
+            "order::Order::value::result",
+        ] {
+            f.json(&[vec!["symbol", name], extra.clone()].concat(), 0);
+        }
+        f.json(
+            &[
+                vec!["rename", "order::Order::init::qty", "amount", "--dry-run"],
+                extra.clone(),
+            ]
+            .concat(),
+            0,
+        );
+        f.json(
+            &[
+                vec![
+                    "symbol",
+                    "order::Order::init::initial",
+                    "--kind",
+                    "parameter",
+                ],
+                extra,
+            ]
+            .concat(),
+            1,
+        );
+    }
+    fs::write(f.0.join("src/main.wi"), "class C { pub n: i64; pub init(self) { let value = 1; self.n = value; } pub init(self, n: i64) { let value = n; self.n = value; } } fn main() { println(new C().n); }\n").unwrap();
+    for name in [
+        "main::C::init",
+        "main::C::init::self",
+        "main::C::init::value",
+    ] {
+        let ambiguous = f.json(&["symbol", name], 1);
+        assert_eq!(ambiguous["status"], "ambiguous", "{ambiguous}");
+        let candidates = ambiguous["result"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_ne!(candidates[0]["selector"], candidates[1]["selector"]);
+        for candidate in candidates {
+            let chosen = f.json(&["symbol", candidate["selector"].as_str().unwrap()], 0);
+            assert_eq!(chosen["result"]["selected"]["id"], candidate["id"]);
+        }
+    }
+    // An explicit ordinal must never silently select another overload.
+    f.json(&["symbol", "main::C::init#0::n"], 1);
+    f.json(&["symbol", "main::C::init#1::n"], 0);
+    f.json(&["symbol", "main::C::init#2::self"], 1);
+}
+
+#[test]
+fn ambiguous_local_selectors_are_pasteable_in_every_output_format() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src/main.wi"), "fn summarize(a: i64) -> i64 {\n let f = |a: i64| a + 1;\n if a > 0 { let a = 2; return f(a); }\n return a;\n}\nfn main() { println(summarize(1)); }\n").unwrap();
+    for extra in [&[][..], &["--source", "src/main.wi"][..]] {
+        for command in ["symbol", "refs", "type", "rename"] {
+            let mut args = vec![command, "main::summarize::a"];
+            if command == "rename" {
+                args.extend(["amount", "--dry-run"]);
+            }
+            args.extend_from_slice(extra);
+            let ambiguous = f.json(&args, 1);
+            assert_eq!(ambiguous["status"], "ambiguous", "{ambiguous}");
+            let candidates = ambiguous["result"]["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 3, "{ambiguous}");
+            let text = String::from_utf8(f.run(&args).stdout).unwrap();
+            assert!(!text.contains("this position"), "{text}");
+            if command == "type" {
+                assert!(text.contains("this selector"), "{text}");
+            }
+            let displayed: Vec<_> = text
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix("  ")
+                        .and_then(|line| line.split_whitespace().next())
+                })
+                .collect();
+            assert_eq!(displayed.len(), candidates.len(), "{text}");
+            let ndjson = f.run(&[args.clone(), vec!["--format", "ndjson"]].concat());
+            assert_eq!(ndjson.status.code(), Some(1));
+            let ndjson: Value = serde_json::from_slice(&ndjson.stdout).unwrap();
+            assert_eq!(
+                ndjson["result"]["candidates"],
+                ambiguous["result"]["candidates"]
+            );
+            let mut ids = std::collections::BTreeSet::new();
+            for (candidate, shown) in candidates.iter().zip(displayed) {
+                let selector = candidate["selector"].as_str().unwrap();
+                assert_eq!(shown, selector, "{text}");
+                let chosen = f.json(&[&["symbol", shown][..], extra].concat(), 0);
+                assert_eq!(chosen["result"]["selected"]["id"], candidate["id"]);
+                assert!(ids.insert(candidate["id"].as_str().unwrap()));
+                let mut round_trip = vec![command, shown];
+                if command == "rename" {
+                    round_trip.extend(["amount", "--dry-run"]);
+                }
+                round_trip.extend_from_slice(extra);
+                f.json(&round_trip, 0);
+            }
+        }
+        // Filtering a mixed binding/parameter collision preserves reusable positions.
+        let binding = f.json(
+            &[
+                &["symbol", "main::summarize::a", "--kind", "binding"][..],
+                extra,
+            ]
+            .concat(),
+            0,
+        );
+        let selector = binding["result"]["selected"]["selector"].as_str().unwrap();
+        let chosen = f.json(&[&["symbol", selector][..], extra].concat(), 0);
+        assert_eq!(
+            chosen["result"]["selected"]["id"],
+            binding["result"]["selected"]["id"]
+        );
+        let unknown = f.json(&[&["symbol", "main::summarize::aa"][..], extra].concat(), 1);
+        assert_eq!(unknown["status"], "unknown", "{unknown}");
+        let suggestions = unknown["result"]["suggestions"].as_array().unwrap();
+        assert!(suggestions.len() >= 3, "{unknown}");
+        let mut ids = std::collections::BTreeSet::new();
+        for suggestion in suggestions {
+            let chosen = f.json(
+                &[&["symbol", suggestion.as_str().unwrap()][..], extra].concat(),
+                0,
+            );
+            assert!(
+                ids.insert(
+                    chosen["result"]["selected"]["id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                )
+            );
+        }
     }
 }
 
@@ -5704,7 +5865,7 @@ fn local_selectors_symbol_line_order_and_rename_dry_run_counts() {
     let text = String::from_utf8(f.run(&["symbol", "main::shadow::x"]).stdout).unwrap();
     assert!(!text.contains('@'), "{text}");
     assert!(
-        text.contains("  main::shadow::x (binding) src/main.wi:"),
+        text.contains("  src/main.wi:") && text.contains("[main::shadow::x]"),
         "{text}"
     );
     for typo in ["main::shadow::y", "main::search::eval"] {

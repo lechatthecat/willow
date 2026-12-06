@@ -361,6 +361,17 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         ("example/semantic_generic_queries.wi", "7\ngeneric\n11\n"),
         ("example/semantic_cli_local_selectors.wi", "1\n3\n5\nab\n"),
+        ("example/semantic_constructor_selectors.wi", "5\n5\n"),
+        (
+            "example/builtin_constructors.wi",
+            "11\nchannel\nbounded\nmutex\nrwlock\ncell\nrwcell\n42\ntrue\nfalse\nfalse\n7\n",
+        ),
+        ("example/map_nested_insertion.wi", "2\n2\n4\n"),
+        ("example/output_effects.wi", "1\n2\n3\n014\n"),
+        ("example/parallel_map_suggestions.wi", "[1, 0, 1, 0, 1]\n"),
+        ("example/task_stack_size.wi", "256\n256\n"),
+        ("example/verified_heap_frames.wi", "3\n5\n"),
+        ("example/verified_lock_invariants.wi", "1\n3\n"),
         (
             "example/semantic_generic_closure_calls.wi",
             "4\nab\n12\nq!!\n",
@@ -1682,6 +1693,11 @@ fn runnable_project_example_cases() -> &'static [ProjectExampleCase] {
 fn runnable_rust_project_example_cases() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
         (
+            "example/rust_enum",
+            "example/rust_enum/src/main.wi",
+            "missing\nhello\nmissing\n42\nerror\n1\nmarker\nnamed unit\n",
+        ),
+        (
             "example/rust_owned_record",
             "example/rust_owned_record/src/main.wi",
             "40\n41\n42\n40\n41\n42\n",
@@ -2295,6 +2311,34 @@ fn test_pure_imported_interface_scope_example() {
     let (out, ok) = compile_file_and_run("tests/regressions/semantic_scope/main.wi");
     assert!(ok, "{out}");
     assert_eq!(out, "19\n");
+}
+
+#[test]
+fn test_semantic_constructor_selectors_example() {
+    let (out, ok) = compile_file_and_run("example/semantic_constructor_selectors.wi");
+    assert!(ok, "{out}");
+    assert_eq!(out, "5\n5\n");
+}
+
+#[test]
+fn test_added_runnable_catalog_entries() {
+    for path in [
+        "example/builtin_constructors.wi",
+        "example/map_nested_insertion.wi",
+        "example/output_effects.wi",
+        "example/parallel_map_suggestions.wi",
+        "example/task_stack_size.wi",
+        "example/verified_heap_frames.wi",
+        "example/verified_lock_invariants.wi",
+    ] {
+        let (_, expected) = runnable_example_cases()
+            .iter()
+            .find(|(entry, _)| *entry == path)
+            .unwrap();
+        let (out, ok) = compile_file_and_run(path);
+        assert!(ok, "{path}: {out}");
+        assert_eq!(out, *expected, "{path}");
+    }
 }
 
 #[test]

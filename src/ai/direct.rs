@@ -1002,6 +1002,7 @@ impl DirectSession {
                 || matches_name(&qualified)
                 || (symbol.kind == SymbolKind::Constructor && matches_name(source_selector))
                 || local_name.is_some_and(matches_name)
+                || local_name.is_some_and(|name| constructor_local_matches(name, selector))
                 || selector == symbol.name
             {
                 candidates.push(SelectedSymbol {
@@ -1056,7 +1057,8 @@ impl DirectSession {
                 });
                 if local_name.is_some() && same_scope && selector_scope.is_some() {
                     scoped_locals += 1;
-                    sole_local = (scoped_locals == 1).then(|| qualified.to_owned());
+                    sole_local =
+                        (scoped_locals == 1).then(|| (qualified.to_owned(), anchor.clone()));
                 }
                 if local_name.is_none() && same_scope && selector_scope.is_some() {
                     // Declarations sort by name; lambdas follow in source order.
@@ -1091,8 +1093,8 @@ impl DirectSession {
         }
         // Preserve a useful unambiguous same-scope fallback, without choosing
         // arbitrary locals when several declarations could have been renamed.
-        if let Some(local) = sole_local {
-            scope_fallback.insert(0, (None, local, None));
+        if let Some((local, anchor)) = sole_local {
+            scope_fallback.insert(0, (None, local, anchor));
             scope_fallback.truncate(5);
         }
         let (mut suggestions, anchors): (Vec<_>, Vec<_>) = if suggestions.is_empty() {
@@ -1106,20 +1108,26 @@ impl DirectSession {
                 .map(|(_, _, _, _, name, anchor)| (name, anchor))
                 .unzip()
         };
-        normalize_local_suggestions(
-            &mut suggestions,
-            self.session
-                .snapshot
-                .semantic
-                .symbols
-                .iter()
-                .filter(|symbol| matches!(symbol.kind, SymbolKind::Binding | SymbolKind::Parameter))
-                .map(|symbol| self.selector(symbol)),
-        );
+        let counts = if anchors.iter().any(Option::is_some) {
+            normalize_local_suggestions(
+                &mut suggestions,
+                self.session
+                    .snapshot
+                    .semantic
+                    .symbols
+                    .iter()
+                    .filter(|symbol| {
+                        matches!(symbol.kind, SymbolKind::Binding | SymbolKind::Parameter)
+                    })
+                    .map(|symbol| self.selector(symbol)),
+            )
+        } else {
+            [0; 5]
+        };
         // At most five labels are resolved, against cached sources. Lambda
         // names and shadowed locals still carry a byte-offset anchor here.
-        for (suggestion, anchor) in suggestions.iter_mut().zip(anchors) {
-            if let Some((path, start)) = anchor.filter(|_| suggestion.contains('@')) {
+        for ((suggestion, anchor), count) in suggestions.iter_mut().zip(anchors).zip(counts) {
+            if let Some((path, start)) = anchor.filter(|_| suggestion.contains('@') || count > 1) {
                 *suggestion = self.source_label(&path, start)?;
             }
         }
@@ -1976,6 +1984,96 @@ impl DirectSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! { pub(super) static CONSTRUCTOR_MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+    #[test]
+    fn constructor_local_aliases_scan_each_candidate_once() {
+        for n in [16, 64, 256] {
+            for depth in [1, 16, 64] {
+                let owner = format!("{}C", "nested::".repeat(depth));
+                let mut snapshot = Snapshot {
+                    edit_context: None,
+                    version: 1,
+                    compiler: storage::compiler_stamp(),
+                    compatibility: String::new(),
+                    workspace: "/virtual".into(),
+                    revision: String::new(),
+                    sources: BTreeMap::from([("/virtual/main.wi".into(), hash("x".repeat(n)))]),
+                    semantic: Default::default(),
+                    functions: vec![],
+                };
+                snapshot.semantic.symbols = (0..n)
+                    .map(|i| symbols::Symbol {
+                        identity: None,
+                        id: format!("local{i}"),
+                        name: "value".into(),
+                        source_name: Some(if i % 2 == 0 {
+                            format!("{owner}::init#{i}::value@{i}")
+                        } else {
+                            format!("{owner}::init#{i}::value")
+                        }),
+                        origin: Default::default(),
+                        kind: SymbolKind::Binding,
+                        location: Some(Location {
+                            display: None,
+                            path: "/virtual/main.wi".into(),
+                            start: i,
+                            end: i + 1,
+                        }),
+                        ty: None,
+                        details: Default::default(),
+                    })
+                    .collect();
+                snapshot.revision = snapshot.digest().unwrap();
+                let mut session = DirectSession::new(snapshot).unwrap();
+                CONSTRUCTOR_MATCHES.set(0);
+                let Resolution::Ambiguous { candidates } = session
+                    .resolve_typed(
+                        &format!("main::{owner}::init::value"),
+                        &SelectorFilter::default(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("all overloads must remain candidates")
+                };
+                assert_eq!(candidates.len(), n);
+                assert_eq!(CONSTRUCTOR_MATCHES.get(), n);
+                let selectors: std::collections::HashSet<_> =
+                    candidates.iter().map(|c| &c.selector).collect();
+                assert_eq!(selectors.len(), n);
+                println!(
+                    "overloads={n} depth={depth} alias_checks={} distinct_candidates={}",
+                    CONSTRUCTOR_MATCHES.get(),
+                    selectors.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn constructor_local_aliases_preserve_scope_and_explicit_ordinals() {
+        for (local, selector, expected) in [
+            ("m::C::init#0::x", "m::C::init::x", true),
+            ("m::C::init#12::x", "C::init::x", true),
+            ("m::C::init#12::x", "init::x", true),
+            ("m::C::init#0::x", "m::D::init::x", false),
+            ("m::C::init#0::x", "m::C::init::y", false),
+            ("m::C::init#0::x", "C::init#1::x", false),
+            ("m::C::other#0::x", "C::other::x", false),
+            ("m::C::init#::x", "C::init::x", false),
+            ("m::C::init#x::x", "C::init::x", false),
+            ("m::C::init::x", "C::init::x", false),
+            ("m::C::init#0::x", "x", false),
+            ("x", "init::x", false),
+        ] {
+            assert_eq!(
+                constructor_local_matches(local, selector),
+                expected,
+                "{local} / {selector}"
+            );
+        }
+    }
+
     #[test]
     fn default_method_projection_is_linear_and_unions_copy_evidence() {
         use super::super::effect_states::{
@@ -2347,41 +2445,68 @@ mod tests {
     }
 }
 
-/// A local's scoped name without its internal `@byte` identity anchor.
+/// Accept the source spelling of a constructor owner for its locals, keeping
+/// numbered selectors and identities intact. All overloads participate in
+/// resolution, so omitting an ordinal cannot silently choose a constructor.
+/// Borrowed splits avoid allocating aliases or rescanning the symbol table.
+fn constructor_local_matches(local: &str, selector: &str) -> bool {
+    #[cfg(test)]
+    tests::CONSTRUCTOR_MATCHES.set(tests::CONSTRUCTOR_MATCHES.get() + 1);
+    let Some((owner, name)) = QualifiedName::new(local).split_last() else {
+        return false;
+    };
+    let Some((owner, ordinal)) = owner.rsplit_once('#') else {
+        return false;
+    };
+    if !QualifiedName::new(owner).has_item("init")
+        || ordinal.is_empty()
+        || !ordinal.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Some((wanted_owner, wanted_name)) = QualifiedName::new(selector).split_last() else {
+        return false;
+    };
+    name == wanted_name
+        && (owner == wanted_owner || QualifiedName::new(owner).strip_tail(wanted_owner).is_some())
+}
+
+/// A local's scoped name without its optional internal `@byte` identity anchor.
+/// Standalone source names have no anchor but still need global ambiguity checks.
 fn local_plain<'a>(kind: &SymbolKind, selector: &'a str) -> Option<&'a str> {
     matches!(kind, SymbolKind::Binding | SymbolKind::Parameter)
-        .then(|| selector.rsplit_once('@'))
-        .flatten()
+        .then(|| without_local_offset(selector))
+}
+
+fn without_local_offset(selector: &str) -> &str {
+    selector
+        .rsplit_once('@')
         .filter(|(_, offset)| !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()))
-        .map(|(name, _)| name)
+        .map_or(selector, |(name, _)| name)
 }
 
 /// Only the bounded final candidates need ambiguity counts. Keep offsets for
-/// shadowed names; a second streaming pass needs no workspace-sized index.
-fn normalize_local_suggestions(suggestions: &mut [String], locals: impl Iterator<Item = String>) {
+/// shadowed names and return counts for offset-free standalone names as well;
+/// a second streaming pass needs no workspace-sized index.
+fn normalize_local_suggestions(
+    suggestions: &mut [String],
+    locals: impl Iterator<Item = String>,
+) -> [usize; 5] {
     let mut counts = [0usize; 5];
-    if !suggestions.iter().any(|name| name.contains('@')) {
-        return;
-    }
     for name in locals {
+        let plain = without_local_offset(&name);
         for (i, suggestion) in suggestions.iter().enumerate() {
-            if let (Some((plain, _)), Some((wanted, _))) =
-                (name.rsplit_once('@'), suggestion.rsplit_once('@'))
-                && plain == wanted
-            {
+            if plain == without_local_offset(suggestion) {
                 counts[i] += 1;
             }
         }
     }
     for (i, suggestion) in suggestions.iter_mut().enumerate() {
         if counts[i] == 1 {
-            suggestion.truncate(
-                suggestion
-                    .rfind('@')
-                    .expect("a unique suffix match was counted only after finding an at-sign"),
-            );
+            suggestion.truncate(without_local_offset(suggestion).len());
         }
     }
+    counts
 }
 
 /// Compare only the declaration suffix, without allocating or rescanning paths.
@@ -2465,33 +2590,49 @@ mod typo_tests {
     #[test]
     fn local_suggestion_normalization_streams_once_with_bounded_candidates() {
         for n in [16, 32, 64, 128] {
-            let visits = std::cell::Cell::new(0);
-            let mut suggestions = vec![
-                "m::f::unique@0".into(),
-                "m::f::shadow@1".into(),
-                "m::f::other@2".into(),
-            ];
-            super::normalize_local_suggestions(
-                &mut suggestions,
-                (0..n).map(|i| {
-                    visits.set(visits.get() + 1);
-                    match i {
-                        0 => "m::f::unique@0".into(),
-                        1 => "m::f::other@2".into(),
-                        _ => format!("m::f::shadow@{i}"),
+            for anchored in [false, true] {
+                let visits = std::cell::Cell::new(0);
+                let spelling = |name: &str| {
+                    if anchored {
+                        name.to_owned()
+                    } else {
+                        super::without_local_offset(name).to_owned()
                     }
-                }),
-            );
-            assert_eq!(visits.get(), n);
-            assert_eq!(
-                suggestions,
-                ["m::f::unique", "m::f::shadow@1", "m::f::other"]
-            );
-            println!(
-                "locals={n} visits={} comparison_bound={}",
-                visits.get(),
-                3 * n
-            );
+                };
+                let mut suggestions = ["m::f::unique@0", "m::f::shadow@1", "m::f::other@2"]
+                    .map(spelling)
+                    .to_vec();
+                let counts = super::normalize_local_suggestions(
+                    &mut suggestions,
+                    (0..n).map(|i| {
+                        visits.set(visits.get() + 1);
+                        spelling(&match i {
+                            0 => "m::f::unique@0".into(),
+                            1 => "m::f::other@2".into(),
+                            _ => format!("m::f::shadow@{i}"),
+                        })
+                    }),
+                );
+                assert_eq!(visits.get(), n);
+                assert_eq!(counts, [1, n - 2, 1, 0, 0]);
+                assert_eq!(
+                    suggestions,
+                    [
+                        "m::f::unique",
+                        if anchored {
+                            "m::f::shadow@1"
+                        } else {
+                            "m::f::shadow"
+                        },
+                        "m::f::other"
+                    ]
+                );
+                println!(
+                    "locals={n} anchored={anchored} visits={} comparison_bound={}",
+                    visits.get(),
+                    3 * n
+                );
+            }
         }
     }
 
