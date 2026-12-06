@@ -648,17 +648,24 @@ impl Drop for PersistentWorkers {
         // Disconnect every inbox before joining any worker. Queued drives
         // finish in FIFO order; each worker then releases its captured owner.
         self.senders.clear();
-        for handle in self.handles.drain(..) {
-            // A queued drive can collect. A registered joining thread must
-            // publish its roots rather than block that collection in join().
-            while !handle.is_finished() {
-                crate::gc::relocatable_safepoint();
-                std::thread::yield_now();
-            }
-            handle.join().unwrap_or_else(|_| {
-                crate::panic_context::fatal_invariant("persistent scheduler worker teardown failed")
-            });
+        if self.handles.is_empty() {
+            return;
         }
+        let result = {
+            let _relocation = crate::gc::RelocationSafeScope::enter();
+            // SAFETY: A queued drive or a worker's exit can collect. Publish
+            // this thread's roots once for all joins, which only access native
+            // thread state; resume GC ownership before handling a failure.
+            let _idle = unsafe { crate::gc::IdleMutator::enter() };
+            self.handles.drain(..).try_for_each(|handle| {
+                #[cfg(test)]
+                crate::test_sync::reached("persistent_worker_join_wait");
+                handle.join()
+            })
+        };
+        result.unwrap_or_else(|_| {
+            crate::panic_context::fatal_invariant("persistent scheduler worker teardown failed")
+        });
     }
 }
 
@@ -706,16 +713,20 @@ pub(super) fn sched_run_parallel_in(
     deadline: Option<Instant>,
 ) -> i64 {
     let _mutator = crate::gc::MutatorRegistration::new_in(owner);
-    // Hold drive ownership until all workers finish. Wait cooperatively because
-    // another driver may be collecting while this caller is a registered mutator.
-    let mut pool = loop {
-        match owner.worker_pool.try_lock() {
-            Ok(pool) => break pool,
-            Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                crate::gc::relocatable_safepoint_in(owner);
-                std::thread::yield_now();
-            }
+    // Hold drive ownership until all workers finish. Preserve the uncontended
+    // fast path; a competing drive may run arbitrarily long and collect.
+    let mut pool = match owner.worker_pool.try_lock() {
+        Ok(pool) => pool,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _relocation = crate::gc::RelocationSafeScope::enter();
+            // SAFETY: Only the native pool mutex is accessed until this guard
+            // drops. Publishing roots lets the active drive collect without
+            // requiring this waiting caller to poll GC safepoints.
+            let _idle = unsafe { crate::gc::IdleMutator::enter_in(owner) };
+            #[cfg(test)]
+            crate::test_sync::reached("parallel_drive_ownership_wait");
+            owner.worker_pool.lock().unwrap_or_else(|p| p.into_inner())
         }
     };
     // `static mut` storage is safe while the entry task runs alone, so such a

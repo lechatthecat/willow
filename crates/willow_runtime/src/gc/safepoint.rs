@@ -49,6 +49,7 @@ impl Drop for RelocationSafeScope {
 /// between it and generated code, holds no managed pointer outside registered
 /// root slots: scheduler drivers between task polls, and spin-waits entered
 /// directly from generated code. Roots published here are relocatable.
+#[cfg(test)]
 pub(crate) fn relocatable_safepoint() {
     relocatable_safepoint_in(crate::runtime::current());
 }

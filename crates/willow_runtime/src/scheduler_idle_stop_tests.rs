@@ -51,6 +51,122 @@ use super::*;
 use crate::gc::{isolated_runtime, reset_internal_for_test};
 use std::sync::Barrier;
 
+#[test]
+fn driver_ownership_wait_parks_across_collections() {
+    let _runtime = isolated_runtime();
+    let _watchdog = crate::test_sync::Watchdog::new("driver ownership wait");
+    let owner = crate::runtime::current();
+    let _mutator = crate::gc::MutatorRegistration::new();
+    for cycles in [1, 8, 64] {
+        let pool = owner.worker_pool.lock().unwrap();
+        let before = crate::test_sync::count("parallel_drive_ownership_wait");
+        let driver = std::thread::spawn(crate::runtime::serving(move || {
+            let _mutator = crate::gc::MutatorRegistration::new();
+            let tls = crate::gc::tlab_state_for_test();
+            // SAFETY: The object holds one scalar word; the root slot remains
+            // live until popped, the TLAB outlives the allocation, and the slot
+            // is reloaded after the drive's GC boundary.
+            let mut root = unsafe { crate::gc::willow_gc_alloc_slow(tls.as_ptr(), 1, 0, 8, 0) };
+            // SAFETY: The allocation is word-aligned and the root slot stays
+            // at this address until its matching pop below.
+            unsafe {
+                root.cast::<u64>().write(123456);
+                crate::gc::willow_push_root(&raw mut root);
+            }
+            let original = root as usize;
+            let completed = sched_run_parallel_in(owner, None, 2, None);
+            // SAFETY: Root publication kept the object alive and rewrote the
+            // slot during relocation. The slot is still live at pop.
+            unsafe {
+                assert_eq!(root.cast::<u64>().read(), 123456);
+                crate::gc::willow_pop_roots(1);
+            }
+            assert_ne!(root as usize, original);
+            completed
+        }));
+        crate::test_sync::until("driver never waited for pool ownership", || {
+            crate::test_sync::count("parallel_drive_ownership_wait") > before
+        });
+        for _ in 0..cycles {
+            crate::gc::minor_collect_pinning_for_test();
+            crate::gc::willow_gc_collect();
+        }
+        let waits = crate::test_sync::count("parallel_drive_ownership_wait") - before;
+        // Release before asserting, so a regression cannot strand the driver.
+        drop(pool);
+        assert_eq!(driver.join().unwrap(), 0);
+        eprintln!("ownership cycles={cycles} wait_entries={waits}");
+        assert!((1..=1).contains(&waits), "ownership wait must not poll");
+    }
+}
+
+#[test]
+fn driver_worker_join_parks_across_collections() {
+    struct CollectOnExit {
+        cycles: usize,
+        before: usize,
+        finished: Arc<AtomicUsize>,
+    }
+    impl Drop for CollectOnExit {
+        fn drop(&mut self) {
+            crate::test_sync::until("driver never entered worker join", || {
+                crate::test_sync::count("persistent_worker_join_wait") > self.before
+            });
+            let _mutator = crate::gc::MutatorRegistration::new();
+            for _ in 0..self.cycles {
+                crate::gc::minor_collect_pinning_for_test();
+                crate::gc::willow_gc_collect();
+            }
+            self.finished.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let _runtime = isolated_runtime();
+    let _watchdog = crate::test_sync::Watchdog::new("driver worker join");
+    let _mutator = crate::gc::MutatorRegistration::new();
+    for workers in [1, 4, 16] {
+        for cycles in [1, 8, 64] {
+            let tls = crate::gc::tlab_state_for_test();
+            // SAFETY: The object holds one scalar word; the live root slot is
+            // retained until after all joins, the TLAB outlives the allocation,
+            // and the slot is reloaded after collection.
+            let mut root = unsafe { crate::gc::willow_gc_alloc_slow(tls.as_ptr(), 1, 0, 8, 0) };
+            // SAFETY: The allocation is word-aligned and the root slot stays
+            // at this address until its matching pop below.
+            unsafe {
+                root.cast::<u64>().write(654321);
+                crate::gc::willow_push_root(&raw mut root);
+            }
+            let original = root as usize;
+            let before = crate::test_sync::count("persistent_worker_join_wait");
+            let finished = Arc::new(AtomicUsize::new(0));
+            let mut pool = PersistentWorkers::new();
+            for _ in 0..workers {
+                let exit = CollectOnExit {
+                    cycles,
+                    before,
+                    finished: Arc::clone(&finished),
+                };
+                pool.start_worker(Some(crate::runtime::current()), move |_, _, _, _| {
+                    let _ = &exit;
+                    unreachable!("the test sends no drives");
+                });
+            }
+            drop(pool);
+            // SAFETY: The collector retained the rooted object and updated
+            // the slot; its storage remains live through pop.
+            unsafe {
+                assert_eq!(root.cast::<u64>().read(), 654321);
+                crate::gc::willow_pop_roots(1);
+            }
+            assert_ne!(root as usize, original);
+            let waits = crate::test_sync::count("persistent_worker_join_wait") - before;
+            assert_eq!(finished.load(Ordering::SeqCst), workers);
+            eprintln!("join workers={workers} cycles={cycles} wait_entries={waits}");
+            assert!((1..=workers).contains(&waits), "worker join must not poll");
+        }
+    }
+}
+
 /// Never completes, and registers no wake source: the only way a drive can
 /// return with this task alive is by deciding the run is idle.
 unsafe extern "C" fn poll_pending_forever(_frame: *mut c_void) -> i32 {
