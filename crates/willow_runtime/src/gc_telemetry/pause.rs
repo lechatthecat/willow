@@ -55,13 +55,10 @@ impl PauseTelemetry {
         {
             ACTIVE.set(None);
         }
-        *self.stats.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *willow_abi::sync::recover_lock(self.stats.lock()) = None;
     }
     fn snapshot(&self) -> Stats {
-        self.stats
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .unwrap_or_default()
+        willow_abi::sync::recover_lock(self.stats.lock()).unwrap_or_default()
     }
 }
 fn default_owner() -> &'static PauseTelemetry {
@@ -137,7 +134,7 @@ impl PauseTelemetry {
         if let Some(mut a) = ACTIVE.take() {
             a.switch(Component::Metadata, now);
             a.sample.aborted = aborted;
-            let mut guard = self.stats.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = willow_abi::sync::recover_lock(self.stats.lock());
             let stats = guard.get_or_insert_with(Stats::default);
             for (histogram, ns) in stats.by_reason[a.sample.reason as usize - 1]
                 .iter_mut()

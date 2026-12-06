@@ -17,10 +17,7 @@ fn needed(state: &WillowChannelState, receive: bool) -> bool {
 pub(super) fn schedule(raw: *mut c_void, channel: &ChannelCore, receive: bool) -> *mut c_void {
     let index = usize::from(receive);
     {
-        let mut state = channel
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(channel.state.lock());
         if state.deferred_wakes[index] || !needed(&state, receive) {
             return raw;
         }
@@ -161,10 +158,7 @@ unsafe fn poll(frame: *mut c_void, receive: bool) -> i32 {
     loop {
         let mut closed_count = 0;
         let count = {
-            let mut state = channel
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = willow_abi::sync::recover_lock(channel.state.lock());
             if receive && state.closed && state.values.is_empty() {
                 for slot in &mut closed_ids[..remaining] {
                     let Some((task, generation)) = state.waiters.pop_front_ticket() else {
@@ -202,10 +196,7 @@ unsafe fn poll(frame: *mut c_void, receive: bool) -> i32 {
     // Recheck under the channel lock, including failed publication and concurrent
     // releases. Clearing the flag and observing no work is one transaction: a
     // later release either sees this worker's ownership or schedules its successor.
-    let mut state = channel
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
     if needed(&state, receive) {
         crate::task::RUNTIME_POLL_YIELD
     } else {

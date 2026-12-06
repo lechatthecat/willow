@@ -1,0 +1,10 @@
+import std::collections::Map;
+
+fn main() {
+    // A type annotation lets a closure capture the map before its first insert.
+    let values: Map<i64, i64> = Map::new();
+    values.insert((|| { values.insert(1, 2); return 3; })(), 4);
+    println(values.len());
+    println(values.get(1).unwrap());
+    println(values.get(3).unwrap());
+}

@@ -380,7 +380,8 @@ impl TypeChecker {
         if !walk.saw_cycle {
             self.marker_contract_proven.extend(walk.proven);
         }
-        let mut failure = reasons.unwrap();
+        let mut failure =
+            reasons.expect("marker analysis preserves the enabled failure accumulator");
         failure.notes.reverse();
         let name = if matches!(marker, Marker::Send) {
             "Send"
@@ -471,7 +472,8 @@ impl TypeChecker {
     ) -> (String, &'static str, Option<Span>) {
         let mut reasons = Some(MarkerFailure::default());
         self.marker_holds_with_reason(ty, marker, &mut MarkerWalk::default(), &mut reasons);
-        let mut failure = reasons.unwrap();
+        let mut failure =
+            reasons.expect("marker analysis preserves the enabled failure accumulator");
         failure.notes.reverse();
         (failure.notes.join(" -> "), failure.help.unwrap_or(
             "ensure the failing value satisfies the required Send/Sync contract before crossing a task boundary"),

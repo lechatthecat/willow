@@ -409,7 +409,9 @@ impl Analysis<'_> {
                 AstEvent::ExitScope => {
                     let mark = scopes.pop().unwrap_or(0);
                     while undo.len() > mark {
-                        let (name, old) = undo.pop().unwrap();
+                        let (name, old) = undo
+                            .pop()
+                            .expect("scope restoration only pops undo entries above its mark");
                         if let Some(old) = old {
                             locals.insert(name, old);
                         } else {
@@ -437,7 +439,10 @@ impl Analysis<'_> {
                         // A call alone is never rejected here: the edge to the callee
                         // orders every lock it takes after the held ones, and E2604
                         // rejects a call that may wait while a lock is held.
-                        let (nodes, ..) = held.last().cloned().unwrap();
+                        let (nodes, ..) = held
+                            .last()
+                            .cloned()
+                            .expect("the match guard verified a nonempty held-lock stack");
                         for node in nodes {
                             self.graph.edge(node, callee, expr.span());
                         }

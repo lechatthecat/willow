@@ -165,10 +165,7 @@ pub(super) fn load(path: &Path, limit: usize) -> Result<Option<Baseline>> {
 
 impl Stored {
     pub(super) fn materialize(&self, expected: &Baseline) -> Result<Arc<Baseline>> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("verification baseline lock poisoned"))?;
+        let mut state = willow_abi::sync::recover_lock(self.state.lock());
         if let Some(result) = &state.materialized {
             return Ok(result.clone());
         }
@@ -565,6 +562,39 @@ mod tests {
         let path = fixture.path(name);
         baseline.save(&path).unwrap();
         Baseline::load(&path).unwrap()
+    }
+
+    #[test]
+    fn addressed_poison_recovery_rewinds_and_validates_backing() {
+        let fixture = Fixture::new();
+        let original = sample("one", true);
+        for corrupt in [false, true] {
+            let name = if corrupt {
+                "poisoned-corrupt"
+            } else {
+                "poisoned-valid"
+            };
+            let loaded = stored(&fixture, name, &original);
+            let store = loaded.stored.as_ref().unwrap();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut guard = store.state.lock().unwrap();
+                guard.file.seek(SeekFrom::End(0)).unwrap();
+                panic!("interrupt materialization after moving the file cursor");
+            }));
+            if corrupt {
+                std::fs::write(fixture.path(name), b"broken header").unwrap();
+                assert!(store.materialize(&loaded).is_err());
+            } else {
+                let materialized = store.materialize(&loaded).unwrap();
+                assert_eq!(materialized.revision, original.revision);
+                assert_eq!(materialized.facts.len(), original.facts.len());
+                assert!(Arc::ptr_eq(
+                    &materialized,
+                    &store.materialize(&loaded).unwrap()
+                ));
+            }
+            assert!(store.state.is_poisoned());
+        }
     }
 
     #[test]

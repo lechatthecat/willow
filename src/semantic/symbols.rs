@@ -988,7 +988,13 @@ impl SymbolTable {
             let value =
                 self.precheck_fingerprint(&read, || crate::compiler_db::syntax::semantic(&value));
             self.journal.read(
-                journal::Key::new("symbols", Some(serde_json::to_value(read).unwrap())),
+                journal::Key::new(
+                    "symbols",
+                    Some(
+                        serde_json::to_value(read)
+                            .expect("symbol-read enum keys are JSON serializable"),
+                    ),
+                ),
                 value,
             );
         }
@@ -996,7 +1002,13 @@ impl SymbolTable {
     fn precheck_symbol_write(&self, read: SymbolRead) {
         use crate::semantic::type_checker::precheck_journal as journal;
         if self.journal.is_active() {
-            let key = journal::Key::new("symbols", Some(serde_json::to_value(&read).unwrap()));
+            let key = journal::Key::new(
+                "symbols",
+                Some(
+                    serde_json::to_value(&read)
+                        .expect("symbol-read enum keys are JSON serializable"),
+                ),
+            );
             let value = self.precheck_value(&read);
             self.journal.write(key, value);
         }
@@ -1015,7 +1027,7 @@ impl SymbolTable {
             }
             _ => return serde_json::Value::Null,
         }
-        .unwrap()
+        .expect("compiler symbol records support artifact serialization")
     }
     pub(crate) fn restore_precheck(
         &mut self,

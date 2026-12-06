@@ -23,13 +23,13 @@ impl SweepTelemetry {
         }
     }
     pub(crate) fn snapshot(&self) -> Stats {
-        *self.stats.lock().unwrap_or_else(|p| p.into_inner())
+        *willow_abi::sync::recover_lock(self.stats.lock())
     }
     pub(crate) fn reset(&self) {
-        *self.stats.lock().unwrap_or_else(|p| p.into_inner()) = Stats::default();
+        *willow_abi::sync::recover_lock(self.stats.lock()) = Stats::default();
     }
     pub(crate) fn completed(&self, objects: u64, bytes: u64, wall_ns: u64, reclaimed_bytes: u64) {
-        let mut s = self.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = willow_abi::sync::recover_lock(self.stats.lock());
         s.objects = s.objects.saturating_add(objects);
         s.bytes = s.bytes.saturating_add(bytes);
         s.wall_ns = s.wall_ns.saturating_add(wall_ns);

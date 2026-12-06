@@ -140,9 +140,7 @@ impl Pacing {
         }
     }
     pub(crate) fn snapshot(&self) -> Snapshot {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        willow_abi::sync::recover_lock(self.state.lock())
             .as_ref()
             .map_or(
                 Snapshot {
@@ -153,14 +151,14 @@ impl Pacing {
             )
     }
     pub(crate) fn publish(&self, decision: Decision) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = willow_abi::sync::recover_lock(self.state.lock());
         let stats = &mut guard.get_or_insert_with(State::default).snapshot;
         stats.version = 1;
         stats.publications = stats.publications.saturating_add(1);
         stats.decision = decision;
     }
     pub(crate) fn duty(&self, cpu: Option<u64>, wait: u64) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = willow_abi::sync::recover_lock(self.state.lock());
         let stats = &mut guard.get_or_insert_with(State::default).snapshot;
         stats.version = 1;
         stats.background_cpu_ns = stats.background_cpu_ns.saturating_add(cpu.unwrap_or(0));
@@ -170,28 +168,22 @@ impl Pacing {
             .saturating_add(u64::from(cpu.is_none()));
     }
     pub(crate) fn begin_major(&self, start: u64) {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        willow_abi::sync::recover_lock(self.state.lock())
             .get_or_insert_with(State::default)
             .begin_major(start);
     }
     pub(crate) fn abort(&self, start: u64, end: u64, nested: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        willow_abi::sync::recover_lock(self.state.lock())
             .get_or_insert_with(State::default)
             .abort(start, end, nested);
     }
     pub(crate) fn cycle(&self, start: u64, end: u64, cpu: Option<u64>, nested: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        willow_abi::sync::recover_lock(self.state.lock())
             .get_or_insert_with(State::default)
             .cycle(start, end, cpu, nested);
     }
     pub(crate) fn reset(&self) {
-        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *willow_abi::sync::recover_lock(self.state.lock()) = None;
     }
 }
 

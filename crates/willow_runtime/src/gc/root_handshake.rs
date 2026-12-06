@@ -43,11 +43,7 @@ pub(super) fn begin_with_policy_in(
     // new extents are born zeroed. Reset pinned epoch metadata before requesting
     // a stop, so bitmap zeroing is not hidden inside initial stopped work.
     let (snapshot, locked_at) = {
-        let state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         let locked_at = crate::gc_telemetry::timestamp_ns();
         assert_eq!(owner.gc.mark_phase().load(Ordering::Acquire), 0);
         (epoch_index::RegionIndex::snapshot(&state), locked_at)
@@ -69,11 +65,7 @@ pub(super) fn begin_with_policy_in(
                 coord.mutators.len(),
             );
             let (before, cycle, late_chunks) = {
-                let mut state = owner
-                    .gc
-                    .heap
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
                 // Recheck after parking: a peer may have registered native hooks
                 // since the optimistic eligibility check. Capture under the same
                 // registry lock so such hooks never enter an inline epoch.
@@ -156,35 +148,22 @@ pub(super) fn begin_with_policy_in(
                         && !reader.needs_start_publication(root as usize)
                 });
                 if let Some(first) = outside.next() {
-                    let state = owner
-                        .gc
-                        .heap
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *cycle
-                        .invalid_root
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    let state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+                    *willow_abi::sync::recover_lock(cycle.invalid_root.lock()) =
                         std::iter::once(first)
                             .chain(outside)
                             .find_map(|root| validate_payload_pointer_locked(&state, root).err());
                 }
             }
             {
-                let mut work = cycle
-                    .work
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut work = willow_abi::sync::recover_lock(cycle.work.lock());
                 work.root_scan_bytes = work
                     .root_scan_bytes
                     .saturating_add(roots.len() as u64 * std::mem::size_of::<usize>() as u64);
             }
             drop(root_job);
             drop(root_scan);
-            cycle
-                .phase
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            willow_abi::sync::recover_lock(cycle.phase.lock())
                 .transition(old_cycle::Phase::ConcurrentMark);
             Ok((before, cycle, late_chunks))
         },
@@ -194,11 +173,7 @@ pub(super) fn begin_with_policy_in(
         // Late extents may be arbitrarily numerous after collector descheduling.
         // Publish them after resume, before starting workers; captured roots and
         // SATB claims retain unresolved values in owned unindexed work meanwhile.
-        let state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         let late = cycle.objects.snapshot_late(&state, *late_chunks);
         drop(state);
         cycle.publish_late(late);

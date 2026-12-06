@@ -308,9 +308,7 @@ impl<'a, T> QueueGuard<'a, T> {
     /// that panics must not take the whole collector down with it, and the
     /// queue's invariants are counter-based, not guard-based.
     fn new(mutex: &'a Mutex<T>) -> Self {
-        let inner = mutex
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let inner = willow_abi::sync::recover_lock(mutex.lock());
         QUEUE_LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
         Self { inner }
     }

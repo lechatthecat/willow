@@ -39,11 +39,21 @@ impl Locals {
             invalid_reads: Vec::new(),
         });
         self.names.entry(name.into()).or_default().push(index);
-        self.scopes.last_mut().unwrap().push(name.into());
+        self.scopes
+            .last_mut()
+            .expect("binding occurs inside an active native-handle scope")
+            .push(name.into());
     }
     fn leave(&mut self) {
-        for name in self.scopes.pop().unwrap() {
-            self.names.get_mut(&name).unwrap().pop();
+        for name in self
+            .scopes
+            .pop()
+            .expect("scope exit matches an entered native-handle scope")
+        {
+            self.names
+                .get_mut(&name)
+                .expect("exiting scope bindings retain their name stacks")
+                .pop();
         }
     }
 }

@@ -92,7 +92,10 @@ pub(super) fn complete(
             let name =
                 QualifiedName::join(format_args!("$dispatch${}", classes[class].name), method);
             let module = classes[class].module.clone();
-            let id = hash(serde_json::to_vec(&(&module, &name)).unwrap());
+            let id = hash(
+                serde_json::to_vec(&(&module, &name))
+                    .expect("string-based semantic identities always serialize to JSON"),
+            );
             let position = result.functions.len();
             if let Some((_, parent, _)) = stack.last() {
                 result.functions[*parent].callees.push(id.clone());

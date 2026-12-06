@@ -189,7 +189,11 @@ impl<K: Clone + Eq + std::hash::Hash + Retained, V: InventoryMeasure> InventoryM
         if !self.values.contains_key(&key) {
             self.replace(key.clone(), V::default());
         }
-        let entry = std::sync::Arc::make_mut(self.values.get_mut(&key).unwrap());
+        let entry = std::sync::Arc::make_mut(
+            self.values
+                .get_mut(&key)
+                .expect("the mutable input entry was inserted when absent"),
+        );
         let result = apply(&mut entry.value);
         let (value_bytes, work) = entry.value.inventory_measure();
         self.accounting += 1 + work;

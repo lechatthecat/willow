@@ -315,7 +315,10 @@ pub(super) fn route<'a>(
                 caller_edges.insert(node.id.clone());
                 continue;
             }
-            let id = hash(serde_json::to_vec(&(&node.id, key)).unwrap());
+            let id = hash(
+                serde_json::to_vec(&(&node.id, key))
+                    .expect("string-based semantic identities always serialize to JSON"),
+            );
             caller_edges.insert(id.clone());
             routed.insert(key, id.clone());
             if !made.insert(id.clone()) {
@@ -329,7 +332,10 @@ pub(super) fn route<'a>(
                 .cloned()
                 .collect();
             if !method.wild.is_empty() {
-                let wild = hash(serde_json::to_vec(&(&node.id, "*")).unwrap());
+                let wild = hash(
+                    serde_json::to_vec(&(&node.id, "*"))
+                        .expect("string-based semantic identities always serialize to JSON"),
+                );
                 if made.insert(wild.clone()) {
                     functions.push(union(
                         wild.clone(),

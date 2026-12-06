@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Platform test helpers intentionally assert fixture state"
+)]
+
 use super::*;
 use std::sync::atomic::AtomicU64;
 

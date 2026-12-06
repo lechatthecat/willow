@@ -491,21 +491,28 @@ fn collect_callable_sites(
         match event {
             AstEvent::Expr(Expr::Lambda(lambda)) => {
                 let body = index
-                    .lambda_in(*parents.last().unwrap(), lambda.id)
+                    .lambda_in(
+                        *parents
+                            .last()
+                            .expect("AST traversal retains the enclosing callable identity"),
+                        lambda.id,
+                    )
                     .context("missing contextual lambda body identity")?;
                 parents.push(body);
             }
             AstEvent::ExitExpr(Expr::Lambda(lambda)) => {
-                lambdas
-                    .entry(lambda.id)
-                    .or_default()
-                    .push_back(parents.pop().unwrap());
+                lambdas.entry(lambda.id).or_default().push_back(
+                    parents
+                        .pop()
+                        .expect("lambda exit matches a pushed callable identity"),
+                );
             }
             AstEvent::ExitExpr(expr) if expr.spawn_keyword().is_some() => {
-                spawned
-                    .entry(expr.id())
-                    .or_default()
-                    .push_back(*parents.last().unwrap());
+                spawned.entry(expr.id()).or_default().push_back(
+                    *parents
+                        .last()
+                        .expect("AST traversal retains the enclosing callable identity"),
+                );
             }
             _ => {}
         }
@@ -527,12 +534,22 @@ pub(crate) fn copied_lambdas<'b>(
         match event {
             AstEvent::Expr(Expr::Lambda(lambda)) => {
                 let body = index
-                    .lambda_in(*parents.last().unwrap(), lambda.id)
+                    .lambda_in(
+                        *parents
+                            .last()
+                            .expect("AST traversal retains the enclosing callable identity"),
+                        lambda.id,
+                    )
                     .context("missing contextual lambda body identity")?;
                 parents.push(body);
             }
             AstEvent::ExitExpr(Expr::Lambda(lambda)) => {
-                lambdas.push((parents.pop().unwrap(), &**lambda));
+                lambdas.push((
+                    parents
+                        .pop()
+                        .expect("lambda exit matches a pushed callable identity"),
+                    &**lambda,
+                ));
             }
             _ => {}
         }

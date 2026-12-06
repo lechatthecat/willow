@@ -801,6 +801,10 @@ impl TypeChecker {
 
     /// Record resolution at the checked expression, while lexical bindings and
     /// receiver types are still available. Unknown is explicit for panic safety.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep call-kind recording and its validated resolution invariants together"
+    )]
     pub(super) fn record_resolved_call(&mut self, expr: &Expr) {
         if self.local.pending_array_methods.contains(&expr.id()) {
             return;
@@ -821,7 +825,9 @@ impl TypeChecker {
                         .is_some_and(|info| info.native.is_some())
             });
         let mut targets = match expr {
-            _ if resolved.is_some() => vec![resolved.unwrap()],
+            _ if resolved.is_some() => {
+                vec![resolved.expect("the match guard found a resolved type")]
+            }
             // Constant reads inline their value. Keep a string constant's
             // resolved identity outside AI capture too, so allocation proofs
             // distinguish it from a shadowing local without resolving again.
@@ -850,7 +856,12 @@ impl TypeChecker {
                 vec![Intrinsic::TaskJoin.function_id()]
             }
             Expr::Call(call) if self.builtin_calls.free(&call.id).is_some() => {
-                vec![self.builtin_calls.free(&call.id).unwrap().function_id()]
+                vec![
+                    self.builtin_calls
+                        .free(&call.id)
+                        .expect("the call was resolved as a builtin")
+                        .function_id(),
+                ]
             }
             Expr::Call(call) => {
                 if self.symbols.lookup_var(&call.callee).is_some() {
@@ -1659,7 +1670,9 @@ impl TypeChecker {
             self.check_spawn_captures(c.id, &info.param_infos, &c.args);
             self.record_sending_call(c.id, &info, &c.args);
             if builtin.is_some_and(FreeBuiltin::suspends) && c.spawn.is_none() {
-                let operation = builtin.unwrap().name();
+                let operation = builtin
+                    .expect("the preceding guard selected a suspending builtin")
+                    .name();
                 self.record_direct_lock_effect(c.span, operation, LockEffectKind::Suspend);
             }
             if let Some(operation) = self.imported_blocking_std_functions.get(&c.callee).copied() {
@@ -1718,7 +1731,9 @@ impl TypeChecker {
                 self.record_direct_lock_effect(c.span, "join", LockEffectKind::Suspend);
             }
             return if outputs.len() == 1 {
-                outputs.pop().unwrap()
+                outputs
+                    .pop()
+                    .expect("single-result join has exactly one output type")
             } else {
                 self.normalize_type(
                     &Type::Generic(crate::parser::tuples::name(outputs.len()), outputs),

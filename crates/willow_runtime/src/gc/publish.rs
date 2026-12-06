@@ -174,9 +174,7 @@ impl Publication {
     /// Whether `address` is a shared object a parked publication has not
     /// finished scanning. Read only in a stop.
     pub(super) fn parked_contains(&self, address: usize) -> bool {
-        self.parked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        willow_abi::sync::recover_lock(self.parked.lock())
             .values()
             .any(|parked| parked.pending.contains(&address))
     }
@@ -184,9 +182,7 @@ impl Publication {
     /// Every object of a parked publication (roots and unscanned objects),
     /// for the minor collection of the stop they parked at.
     pub(super) fn parked_objects(&self) -> Vec<usize> {
-        self.parked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        willow_abi::sync::recover_lock(self.parked.lock())
             .values()
             .flat_map(|parked| std::iter::once(parked.root).chain(parked.pending.iter().copied()))
             .collect()
@@ -405,11 +401,7 @@ fn record_task_owner(owner: &crate::runtime::Runtime, task: u64) {
         }
         None => {
             let mut log = mutator_log::PublicationLog::default();
-            let mut state = owner
-                .gc
-                .heap
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
             log.start_chunk(current_chunk_base(&state, cursor));
             log.note_owner(cursor, task);
             log.apply(&mut state, &owner.gc.publication);
@@ -745,12 +737,7 @@ fn note_result_handed_over(owner: &crate::runtime::Runtime, task_id: u64) {
         }
     }
     if owner.diagnostics.publication_verifier_enabled() {
-        owner
-            .gc
-            .publication
-            .handed_over_owners
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        willow_abi::sync::recover_lock(owner.gc.publication.handed_over_owners.lock())
             .insert(task_owner(task_id));
     }
 }
@@ -842,10 +829,7 @@ fn publish_unregistered(
         return;
     };
     let mut counts = TraversalCounts::default();
-    let mut state = gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(gc.heap.lock());
     let card_owner = traverse(owner, object, &mut hooks, Park::Disabled, &mut counts);
     drop(hooks);
     let mut log = mutator_log::PublicationLog::default();
@@ -1193,10 +1177,7 @@ fn park(
 ) -> Vec<usize> {
     let gc = &*owner.gc;
     let me = std::thread::current().id();
-    gc.publication
-        .parked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(gc.publication.parked.lock())
         .insert(me, Parked { root, pending });
     gc.publication.parks.fetch_add(1, Ordering::Relaxed);
     if let Park::WithSendOperands(operands) = mode {
@@ -1207,10 +1188,7 @@ fn park(
     } else {
         safepoint::safepoint_in(owner);
     }
-    gc.publication
-        .parked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(gc.publication.parked.lock())
         .remove(&me)
         .map(|parked| parked.pending)
         .unwrap_or_default()

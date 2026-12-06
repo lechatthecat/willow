@@ -35,13 +35,23 @@ impl Env {
         self.scopes.push(Vec::new());
     }
     fn exit(&mut self) {
-        for name in self.scopes.pop().unwrap() {
-            self.names.get_mut(&name).unwrap().pop();
+        for name in self
+            .scopes
+            .pop()
+            .expect("scope exit matches an entered environment scope")
+        {
+            self.names
+                .get_mut(&name)
+                .expect("exiting scope names retain their binding stacks")
+                .pop();
         }
     }
     fn bind(&mut self, name: &str, node: usize) {
         self.names.entry(name.into()).or_default().push(node);
-        self.scopes.last_mut().unwrap().push(name.into());
+        self.scopes
+            .last_mut()
+            .expect("binding occurs inside an entered environment scope")
+            .push(name.into());
     }
     fn get(&self, name: &str) -> Option<usize> {
         self.names.get(name)?.last().copied()
@@ -245,7 +255,9 @@ impl Builder<'_> {
                     }
                     match e {
                         Expr::Lambda(l) => {
-                            let id = owners.pop().unwrap();
+                            let id = owners
+                                .pop()
+                                .expect("lambda exit matches an entered function owner");
                             if let LambdaBody::Expr(value) = &l.body {
                                 let source = self.expr(value);
                                 self.solver.edge(source, self.solver.signatures[&id].result);
@@ -324,7 +336,13 @@ impl Builder<'_> {
                         _ => self.solver.unknown(out, STORAGE),
                     }
                 }
-                AstEvent::ExitStmt(s) => self.statement(s, &env, *owners.last().unwrap()),
+                AstEvent::ExitStmt(s) => self.statement(
+                    s,
+                    &env,
+                    *owners
+                        .last()
+                        .expect("statement traversal retains its enclosing function owner"),
+                ),
                 _ => {}
             }
         }
@@ -554,10 +572,14 @@ pub(crate) fn resolve(
     for (owner, &(id, params, _, _)) in (0u32..).zip(&roots) {
         b.solver.owner = owner;
         b.signature(id, params.len());
-        for (p, reference) in params
-            .iter()
-            .zip(&mut b.solver.signatures.get_mut(&id).unwrap().references)
-        {
+        for (p, reference) in params.iter().zip(
+            &mut b
+                .solver
+                .signatures
+                .get_mut(&id)
+                .expect("the callable signature was registered immediately before updating it")
+                .references,
+        ) {
             *reference |= matches!(p.mode, ParamMode::Reference { .. });
         }
     }
@@ -625,7 +647,12 @@ pub(crate) fn resolve(
         });
         call.unknown_reasons = solver::reasons(reasons);
         call.targets = if reasons == 0 {
-            let mut targets: Vec<_> = node.unwrap().targets.keys().copied().collect();
+            let mut targets: Vec<_> = node
+                .expect("zero unknown reasons requires an existing resolved call node")
+                .targets
+                .keys()
+                .copied()
+                .collect();
             targets.sort();
             Some(targets)
         } else {

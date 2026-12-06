@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! End-to-end compiler tests, grouped by the phase or subsystem they exercise.
 //!
 //! The modules also form practical test tiers: frontend-focused checks can run

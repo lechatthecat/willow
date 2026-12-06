@@ -1668,7 +1668,7 @@ fn lower_stmt(stmt: &Stmt, ctx: &mut LowerCtx) -> Result<HirStmt, Diagnostic> {
                 Type::Array(inner) => (**inner).clone(),
                 ty if builtin_types::unary_arg(ty, B::FrozenArray).is_some() => {
                     builtin_types::unary_arg(ty, B::FrozenArray)
-                        .unwrap()
+                        .expect("the guarded FrozenArray type has one element argument")
                         .clone()
                 }
                 // An i64 range yields i64 elements.

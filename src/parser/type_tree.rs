@@ -174,9 +174,16 @@ impl<N> Type<N> {
                         Type::Void => Type::Void,
                         Type::Never => Type::Never,
                         Type::Named(name) => Type::Named(map(name)),
-                        Type::Array(_) => Type::Array(Box::new(children.pop().unwrap())),
+                        Type::Array(_) => Type::Array(Box::new(
+                            children
+                                .pop()
+                                .expect("array reconstruction has exactly one completed element"),
+                        )),
                         Type::FixedArray(_, n) => {
-                            let element = Box::new(children.pop().unwrap());
+                            let element =
+                                Box::new(children.pop().expect(
+                                    "array reconstruction has exactly one completed element",
+                                ));
                             if erase_array_length {
                                 Type::Array(element)
                             } else {
@@ -185,7 +192,9 @@ impl<N> Type<N> {
                         }
                         Type::Generic(name, _) => generic(map(name), children),
                         Type::Fn(..) | Type::Closure(..) => {
-                            let result = Box::new(children.pop().unwrap());
+                            let result = Box::new(children.pop().expect(
+                                "callable reconstruction includes its completed return type",
+                            ));
                             let sync = callable_kind.unwrap_or(matches!(ty, Type::Fn(..)));
                             if sync {
                                 Type::Fn(children, result)
@@ -198,7 +207,9 @@ impl<N> Type<N> {
                 }
             }
         }
-        values.pop().unwrap()
+        values
+            .pop()
+            .expect("mapping a type produces one completed root")
     }
     pub fn substitute_names(&self, replacement: impl FnMut(&N) -> Option<Self>) -> Self
     where
@@ -483,7 +494,9 @@ impl<'de, N: serde::Deserialize<'de>> serde::Deserialize<'de> for Type<N> {
             };
             built[index] = Some(value);
         }
-        let root = built[0].take().unwrap();
+        let root = built[0]
+            .take()
+            .expect("the nonempty forward-edge type tree builds root zero last");
         if built.iter().any(Option::is_some) {
             return Err(D::Error::custom("unreachable type node"));
         }

@@ -50,7 +50,8 @@ impl Scalar {
                 if input {
                     output.push('&');
                     if let Some(lifetime) = lifetime {
-                        write!(output, "{lifetime} crate::").unwrap();
+                        write!(output, "{lifetime} crate::")
+                            .expect("formatting into a String cannot fail");
                     }
                     output.push_str("bridge::r#");
                 } else {
@@ -68,7 +69,7 @@ impl Scalar {
             Self::String | Self::Bytes if input => {
                 output.push('&');
                 if let Some(lifetime) = lifetime {
-                    write!(output, "{lifetime} ").unwrap();
+                    write!(output, "{lifetime} ").expect("formatting into a String cannot fail");
                 }
                 output.push_str(match (*self == Self::String, lifetime.is_some()) {
                     (true, true) => "::std::primitive::str",
@@ -93,9 +94,11 @@ impl Scalar {
                 } else {
                     "record_outputs"
                 };
-                write!(output, "crate::{module}::r#{name}").unwrap();
+                write!(output, "crate::{module}::r#{name}")
+                    .expect("formatting into a String cannot fail");
                 if input {
-                    write!(output, "<{}>", lifetime.unwrap_or("'_")).unwrap();
+                    write!(output, "<{}>", lifetime.unwrap_or("'_"))
+                        .expect("formatting into a String cannot fail");
                 }
             }
             Self::Array(t) => {
@@ -137,10 +140,10 @@ impl Scalar {
     }
     fn append_owned_type(&self, output: &mut String) {
         match self {
-            Self::Opaque(name) => {
-                write!(output, "crate::AsyncHandle<crate::bridge::r#{name}>").unwrap()
-            }
-            Self::Record(name) => write!(output, "crate::record_owned::r#{name}").unwrap(),
+            Self::Opaque(name) => write!(output, "crate::AsyncHandle<crate::bridge::r#{name}>")
+                .expect("formatting into a String cannot fail"),
+            Self::Record(name) => write!(output, "crate::record_owned::r#{name}")
+                .expect("formatting into a String cannot fail"),
             Self::Option(t) | Self::Array(t) => {
                 output.push_str(if matches!(self, Self::Option(_)) {
                     "::std::option::Option<"
@@ -166,34 +169,45 @@ impl Scalar {
         let out = format!("b{n}");
         match self {
             Self::String | Self::Bytes | Self::Opaque(_) => {
-                writeln!(source, "let {out} = &**({value});").unwrap();
+                writeln!(source, "let {out} = &**({value});")
+                    .expect("formatting into a String cannot fail");
             }
             Self::Record(name) => {
-                writeln!(source, "let {out} = borrow_record_{name}({value});").unwrap();
+                writeln!(source, "let {out} = borrow_record_{name}({value});")
+                    .expect("formatting into a String cannot fail");
             }
             Self::Array(t) if **t != Self::String => {
                 // Numeric arrays already have the adapter's owned Vec layout.
                 // Move that allocation instead of copying it for a borrowed view.
-                writeln!(source, "let {out} = std::mem::take({value});").unwrap();
+                writeln!(source, "let {out} = std::mem::take({value});")
+                    .expect("formatting into a String cannot fail");
             }
             Self::Array(t) => {
-                writeln!(source, "let {out} = ({value}).iter().map(|x{n}| {{").unwrap();
+                writeln!(source, "let {out} = ({value}).iter().map(|x{n}| {{")
+                    .expect("formatting into a String cannot fail");
                 let child = t.borrow_owned(source, &format!("x{n}"), serial);
-                writeln!(source, "{child} }}).collect();").unwrap();
+                writeln!(source, "{child} }}).collect();")
+                    .expect("formatting into a String cannot fail");
             }
             Self::Option(t) => {
-                writeln!(source, "let {out} = match {value} {{ Some(x{n}) => {{").unwrap();
+                writeln!(source, "let {out} = match {value} {{ Some(x{n}) => {{")
+                    .expect("formatting into a String cannot fail");
                 let child = t.borrow_owned(source, &format!("x{n}"), serial);
-                writeln!(source, "Some({child}) }}, None => None }};").unwrap();
+                writeln!(source, "Some({child}) }}, None => None }};")
+                    .expect("formatting into a String cannot fail");
             }
             Self::Result(a, b) => {
-                writeln!(source, "let {out} = match {value} {{ Ok(x{n}) => {{").unwrap();
+                writeln!(source, "let {out} = match {value} {{ Ok(x{n}) => {{")
+                    .expect("formatting into a String cannot fail");
                 let child = a.borrow_owned(source, &format!("x{n}"), serial);
-                writeln!(source, "Ok({child}) }}, Err(x{n}) => {{").unwrap();
+                writeln!(source, "Ok({child}) }}, Err(x{n}) => {{")
+                    .expect("formatting into a String cannot fail");
                 let child = b.borrow_owned(source, &format!("x{n}"), serial);
-                writeln!(source, "Err({child}) }} }};").unwrap();
+                writeln!(source, "Err({child}) }} }};")
+                    .expect("formatting into a String cannot fail");
             }
-            _ => writeln!(source, "let {out} = *({value});").unwrap(),
+            _ => writeln!(source, "let {out} = *({value});")
+                .expect("formatting into a String cannot fail"),
         }
         out
     }
@@ -211,24 +225,24 @@ impl Scalar {
         *serial += 1;
         let out = format!("v{n}");
         match self {
-            Self::Opaque(name) if owned => writeln!(source, "let {out} = AsyncHandle::<bridge::r#{name}>::new(frame.payload({value}, false).low, std::any::TypeId::of::<opaque_tags::r#{name}>());").unwrap(),
-            Self::String if owned => writeln!(source, "let {out} = frame.string({value}.low).to_owned();").unwrap(),
-            Self::Bytes if owned => writeln!(source, "let {out} = frame.owned_bytes({value}.low);").unwrap(),
-            Self::Record(name) if owned => writeln!(source, "let {out} = decode_owned_record_{name}(&frame, {value});").unwrap(),
-            Self::Opaque(name) => writeln!(source, "let {out} = frame.handle::<bridge::r#{name}>(frame.payload({value}, false).low, std::any::TypeId::of::<opaque_tags::r#{name}>());").unwrap(),
+            Self::Opaque(name) if owned => writeln!(source, "let {out} = AsyncHandle::<bridge::r#{name}>::new(frame.payload({value}, false).low, std::any::TypeId::of::<opaque_tags::r#{name}>());").expect("formatting into a String cannot fail"),
+            Self::String if owned => writeln!(source, "let {out} = frame.string({value}.low).to_owned();").expect("formatting into a String cannot fail"),
+            Self::Bytes if owned => writeln!(source, "let {out} = frame.owned_bytes({value}.low);").expect("formatting into a String cannot fail"),
+            Self::Record(name) if owned => writeln!(source, "let {out} = decode_owned_record_{name}(&frame, {value});").expect("formatting into a String cannot fail"),
+            Self::Opaque(name) => writeln!(source, "let {out} = frame.handle::<bridge::r#{name}>(frame.payload({value}, false).low, std::any::TypeId::of::<opaque_tags::r#{name}>());").expect("formatting into a String cannot fail"),
             Self::I8 | Self::I16 | Self::I32 | Self::I64
-                | Self::U8 | Self::U16 | Self::U32 | Self::U64 => writeln!(source, "let {out} = {value}.low as {};", self.rust()).unwrap(),
-            Self::Char => writeln!(source, "let {out} = u32::try_from({value}.low).ok().and_then(char::from_u32).expect(\"invalid Unicode scalar at Rust boundary\");").unwrap(),
-            Self::F64 => writeln!(source, "let {out} = f64::from_bits({value}.low);").unwrap(),
-            Self::Bool => writeln!(source, "let {out} = {value}.low != 0;").unwrap(),
-            Self::Void => writeln!(source, "let {out} = ();").unwrap(),
-            Self::String => writeln!(source, "let {out} = frame.string({value}.low);").unwrap(),
-            Self::Bytes => writeln!(source, "let {out} = frame.bytes({value}.low);").unwrap(),
-            Self::Record(name) => writeln!(source, "let {out} = decode_record_{name}(&frame, {value});").unwrap(),
+                | Self::U8 | Self::U16 | Self::U32 | Self::U64 => writeln!(source, "let {out} = {value}.low as {};", self.rust()).expect("formatting into a String cannot fail"),
+            Self::Char => writeln!(source, "let {out} = u32::try_from({value}.low).ok().and_then(char::from_u32).expect(\"invalid Unicode scalar at Rust boundary\");").expect("formatting into a String cannot fail"),
+            Self::F64 => writeln!(source, "let {out} = f64::from_bits({value}.low);").expect("formatting into a String cannot fail"),
+            Self::Bool => writeln!(source, "let {out} = {value}.low != 0;").expect("formatting into a String cannot fail"),
+            Self::Void => writeln!(source, "let {out} = ();").expect("formatting into a String cannot fail"),
+            Self::String => writeln!(source, "let {out} = frame.string({value}.low);").expect("formatting into a String cannot fail"),
+            Self::Bytes => writeln!(source, "let {out} = frame.bytes({value}.low);").expect("formatting into a String cannot fail"),
+            Self::Record(name) => writeln!(source, "let {out} = decode_record_{name}(&frame, {value});").expect("formatting into a String cannot fail"),
             Self::Array(t) => {
-                writeln!(source, "frame.root({value}.low);\nlet mut {out} = Vec::with_capacity(frame.array_len({value}.low));\nfor i{n} in 0..frame.array_len({value}.low) {{\nlet e{n} = frame.array_get({value}.low, i{n});").unwrap();
+                writeln!(source, "frame.root({value}.low);\nlet mut {out} = Vec::with_capacity(frame.array_len({value}.low));\nfor i{n} in 0..frame.array_len({value}.low) {{\nlet e{n} = frame.array_get({value}.low, i{n});").expect("formatting into a String cannot fail");
                 let child = t.decode_mode(source, &format!("e{n}"), serial, owned);
-                writeln!(source, "{out}.push({child}); }}").unwrap();
+                writeln!(source, "{out}.push({child}); }}").expect("formatting into a String cannot fail");
             }
             Self::Option(t) => {
                 let tag = if self.niche() {
@@ -238,10 +252,10 @@ impl Scalar {
                 } else {
                     format!("frame.tag({value})")
                 };
-                writeln!(source, "let {out} = if {tag} == 0 {{").unwrap();
+                writeln!(source, "let {out} = if {tag} == 0 {{").expect("formatting into a String cannot fail");
                 self.decode_payload(source, value, t, n);
                 let child = t.decode_mode(source, &format!("p{n}"), serial, owned);
-                writeln!(source, "Some({child}) }} else {{ None }};").unwrap();
+                writeln!(source, "Some({child}) }} else {{ None }};").expect("formatting into a String cannot fail");
             }
             Self::Result(a, b) => {
                 let tag = if self.pair() {
@@ -249,33 +263,33 @@ impl Scalar {
                 } else {
                     format!("frame.tag({value})")
                 };
-                writeln!(source, "let {out} = if {tag} == 0 {{").unwrap();
+                writeln!(source, "let {out} = if {tag} == 0 {{").expect("formatting into a String cannot fail");
                 self.decode_payload(source, value, a, n);
                 let child = a.decode_mode(source, &format!("p{n}"), serial, owned);
-                writeln!(source, "Ok({child}) }} else {{").unwrap();
+                writeln!(source, "Ok({child}) }} else {{").expect("formatting into a String cannot fail");
                 self.decode_payload(source, value, b, n);
                 let child = b.decode_mode(source, &format!("p{n}"), serial, owned);
-                writeln!(source, "Err({child}) }};").unwrap();
+                writeln!(source, "Err({child}) }};").expect("formatting into a String cannot fail");
             }
         }
         out
     }
     fn decode_payload(&self, source: &mut String, value: &str, child: &Scalar, n: usize) {
         if self.niche() {
-            writeln!(source, "let p{n} = {value};").unwrap();
+            writeln!(source, "let p{n} = {value};").expect("formatting into a String cannot fail");
         } else if self.pair() {
             writeln!(
                 source,
                 "let p{n} = BridgeValue {{ low: {value}.high, high: 0 }};"
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
         } else {
             writeln!(
                 source,
                 "let p{n} = frame.payload({value}, {});",
                 child.pair()
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
         }
     }
     fn encode(&self, source: &mut String, value: &str, serial: &mut usize) -> String {
@@ -302,11 +316,11 @@ impl Scalar {
                 source,
                 "let {out} = BridgeValue {{ low: {bits}, high: 0 }};"
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
         } else {
             match self {
                 Self::Opaque(name) => {
-                    writeln!(source, "let id{n} = handles::insert({value}, std::any::TypeId::of::<opaque_tags::r#{name}>());\nlet {out} = frame.enum_value(0, BridgeValue {{ low: id{n}, high: 0 }}, false, false);").unwrap();
+                    writeln!(source, "let id{n} = handles::insert({value}, std::any::TypeId::of::<opaque_tags::r#{name}>());\nlet {out} = frame.enum_value(0, BridgeValue {{ low: id{n}, high: 0 }}, false, false);").expect("formatting into a String cannot fail");
                 }
                 Self::String | Self::Bytes => {
                     let method = if *self == Self::String {
@@ -314,18 +328,22 @@ impl Scalar {
                     } else {
                         "output_bytes"
                     };
-                    writeln!(source, "let {out} = frame.{method}(&{value});").unwrap();
+                    writeln!(source, "let {out} = frame.{method}(&{value});")
+                        .expect("formatting into a String cannot fail");
                 }
                 Self::Record(name) => {
-                    writeln!(source, "let {out} = encode_record_{name}(&frame, {value});").unwrap()
+                    writeln!(source, "let {out} = encode_record_{name}(&frame, {value});")
+                        .expect("formatting into a String cannot fail")
                 }
                 Self::Array(t) => {
-                    writeln!(source, "let {out} = frame.array_new({value}.len(), {});\nfor (i{n}, x{n}) in {value}.into_iter().enumerate() {{", t.array_storage_flags()).unwrap();
+                    writeln!(source, "let {out} = frame.array_new({value}.len(), {});\nfor (i{n}, x{n}) in {value}.into_iter().enumerate() {{", t.array_storage_flags()).expect("formatting into a String cannot fail");
                     let child = t.encode(source, &format!("x{n}"), serial);
-                    writeln!(source, "frame.array_set({out}, i{n}, {child}); }}").unwrap();
+                    writeln!(source, "frame.array_set({out}, i{n}, {child}); }}")
+                        .expect("formatting into a String cannot fail");
                 }
                 Self::Option(t) => {
-                    writeln!(source, "let {out} = match {value} {{ Some(x{n}) => {{").unwrap();
+                    writeln!(source, "let {out} = match {value} {{ Some(x{n}) => {{")
+                        .expect("formatting into a String cannot fail");
                     let child = t.encode(source, &format!("x{n}"), serial);
                     let packed = self.pack(&child, t, 0);
                     writeln!(
@@ -337,14 +355,17 @@ impl Scalar {
                             self.pack("BridgeValue::default()", &Scalar::Void, 1)
                         }
                     )
-                    .unwrap();
+                    .expect("formatting into a String cannot fail");
                 }
                 Self::Result(a, b) => {
-                    writeln!(source, "let {out} = match {value} {{ Ok(x{n}) => {{").unwrap();
+                    writeln!(source, "let {out} = match {value} {{ Ok(x{n}) => {{")
+                        .expect("formatting into a String cannot fail");
                     let child = a.encode(source, &format!("x{n}"), serial);
-                    writeln!(source, "{} }}, Err(x{n}) => {{", self.pack(&child, a, 0)).unwrap();
+                    writeln!(source, "{} }}, Err(x{n}) => {{", self.pack(&child, a, 0))
+                        .expect("formatting into a String cannot fail");
                     let child = b.encode(source, &format!("x{n}"), serial);
-                    writeln!(source, "{} }} }};", self.pack(&child, b, 1)).unwrap();
+                    writeln!(source, "{} }} }};", self.pack(&child, b, 1))
+                        .expect("formatting into a String cannot fail");
                 }
                 _ => unreachable!(),
             }
@@ -380,19 +401,21 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
     };
     let consumed: std::collections::HashSet<_> = symbol.consume_inputs.iter().copied().collect();
     let mutable = if symbol.close_handle { "" } else { "mut " };
-    writeln!(source, "#[unsafe(no_mangle)] pub unsafe extern \"C\" fn {}(input: *const BridgeValue, output: *mut BridgeValue{metadata}) {{\nunsafe {{ {guard}({revision}); }}\nlet outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\nlet {mutable}frame = BridgeFrame::new();",symbol.abi_symbol).unwrap();
+    writeln!(source, "#[unsafe(no_mangle)] pub unsafe extern \"C\" fn {}(input: *const BridgeValue, output: *mut BridgeValue{metadata}) {{\nunsafe {{ {guard}({revision}); }}\nlet outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\nlet {mutable}frame = BridgeFrame::new();",symbol.abi_symbol).expect("formatting into a String cannot fail");
     for (i, record) in records.iter().enumerate() {
         let name = &record.name;
         writeln!(
             source,
             "frame.descriptors.insert({name:?}, unsafe {{ *records.add({i}) }});"
         )
-        .unwrap();
+        .expect("formatting into a String cannot fail");
     }
     for (i, ty) in symbol.input_types.iter().enumerate() {
-        writeln!(source, "let a{i} = unsafe {{ *input.add({i}) }};").unwrap();
+        writeln!(source, "let a{i} = unsafe {{ *input.add({i}) }};")
+            .expect("formatting into a String cannot fail");
         if ty.reference() {
-            writeln!(source, "frame.root(a{i}.low);").unwrap();
+            writeln!(source, "frame.root(a{i}.low);")
+                .expect("formatting into a String cannot fail");
         }
     }
     if symbol.close_handle {
@@ -410,10 +433,10 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
             } else {
                 ""
             };
-            writeln!(source, "let id = frame.payload(a0, false).low;\nlet lease = match handles::detach(id, std::any::TypeId::of::<opaque_tags::r#{name}>()) {{ Ok(value) => Some(value), {retired} Err(error) => std::panic::panic_any((error, id)) }};\nlet _ = blocking_call(move || drop(lease));\nunsafe {{ *output = BridgeValue::default(); }}\n}}));\nif let Err(payload) = outcome {{ bridge_panic(payload); }}\n}} ").unwrap();
+            writeln!(source, "let id = frame.payload(a0, false).low;\nlet lease = match handles::detach(id, std::any::TypeId::of::<opaque_tags::r#{name}>()) {{ Ok(value) => Some(value), {retired} Err(error) => std::panic::panic_any((error, id)) }};\nlet _ = blocking_call(move || drop(lease));\nunsafe {{ *output = BridgeValue::default(); }}\n}}));\nif let Err(payload) = outcome {{ bridge_panic(payload); }}\n}} ").expect("formatting into a String cannot fail");
             return;
         }
-        writeln!(source, "let id = frame.payload(a0, false).low;\n{{ let _region = BridgeRegion::enter(); handles::{close}(id, std::any::TypeId::of::<opaque_tags::r#{name}>()).unwrap_or_else(|error| std::panic::panic_any((error, id))); }}\nunsafe {{ *output = BridgeValue::default(); }}\n}}));\nif let Err(payload) = outcome {{ bridge_panic(payload); }}\n}} ").unwrap();
+        writeln!(source, "let id = frame.payload(a0, false).low;\n{{ let _region = BridgeRegion::enter(); handles::{close}(id, std::any::TypeId::of::<opaque_tags::r#{name}>()).unwrap_or_else(|error| std::panic::panic_any((error, id))); }}\nunsafe {{ *output = BridgeValue::default(); }}\n}}));\nif let Err(payload) = outcome {{ bridge_panic(payload); }}\n}} ").expect("formatting into a String cannot fail");
         return;
     }
     let mut serial = 0;
@@ -426,9 +449,9 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
             if symbol.auto_close {
                 // Scope cleanup may follow an explicit close or another
                 // consuming call; only that retired generation is a no-op.
-                writeln!(source, "let id = frame.payload(a{i}, false).low; let value = match handles::take::<bridge::r#{name}>(id, std::any::TypeId::of::<opaque_tags::r#{name}>()) {{ Ok(value) => value, Err(handles::HandleError::Closed) => {{ unsafe {{ *output = BridgeValue::default(); }} return; }}, Err(error) => std::panic::panic_any((error, id)), }}; let mut owned{i} = ConsumedHandle(Some(value));").unwrap();
+                writeln!(source, "let id = frame.payload(a{i}, false).low; let value = match handles::take::<bridge::r#{name}>(id, std::any::TypeId::of::<opaque_tags::r#{name}>()) {{ Ok(value) => value, Err(handles::HandleError::Closed) => {{ unsafe {{ *output = BridgeValue::default(); }} return; }}, Err(error) => std::panic::panic_any((error, id)), }}; let mut owned{i} = ConsumedHandle(Some(value));").expect("formatting into a String cannot fail");
             } else {
-                writeln!(source, "let id = frame.payload(a{i}, false).low; let mut owned{i} = ConsumedHandle(Some(handles::take::<bridge::r#{name}>(id, std::any::TypeId::of::<opaque_tags::r#{name}>()).unwrap_or_else(|error| std::panic::panic_any((error, id)))));").unwrap();
+                writeln!(source, "let id = frame.payload(a{i}, false).low; let mut owned{i} = ConsumedHandle(Some(handles::take::<bridge::r#{name}>(id, std::any::TypeId::of::<opaque_tags::r#{name}>()).unwrap_or_else(|error| std::panic::panic_any((error, id)))));").expect("formatting into a String cannot fail");
             }
             arguments.push(format!("owned{i}.take()"));
         } else {
@@ -447,9 +470,9 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
                 source,
                 "let descriptor{i} = unsafe {{ *records.add({i}) }} as usize;"
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
         }
-        writeln!(source, "let future = Box::pin(async move {{ let result: {} = bridge::r#{target}({}).await; Box::new(move |frame: &mut BridgeFrame| {{", symbol.output_type.rust_type(false), arguments.join(",")).unwrap();
+        writeln!(source, "let future = Box::pin(async move {{ let result: {} = bridge::r#{target}({}).await; Box::new(move |frame: &mut BridgeFrame| {{", symbol.output_type.rust_type(false), arguments.join(",")).expect("formatting into a String cannot fail");
         // Descriptors are immutable process-lifetime metadata, not GC values.
         if !records.is_empty() {
             for (i, record) in records.iter().enumerate() {
@@ -458,27 +481,29 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
                     "frame.descriptors.insert({:?}, descriptor{i} as *const u64);",
                     record.name
                 )
-                .unwrap();
+                .expect("formatting into a String cannot fail");
             }
         }
         let encoded = symbol.output_type.encode(source, "result", &mut serial);
-        writeln!(source, "{encoded} }}) as Completion }});\nlet task = spawn_future(future, {});\nunsafe {{ *output = task; }}\n}}));\nif let Err(payload) = outcome {{ bridge_panic(payload); }}\n}}", symbol.output_type.reference()).unwrap();
+        writeln!(source, "{encoded} }}) as Completion }});\nlet task = spawn_future(future, {});\nunsafe {{ *output = task; }}\n}}));\nif let Err(payload) = outcome {{ bridge_panic(payload); }}\n}}", symbol.output_type.reference()).expect("formatting into a String cannot fail");
         return;
     }
-    write!(source, "let adapter: fn(").unwrap();
+    write!(source, "let adapter: fn(").expect("formatting into a String cannot fail");
     for (i, ty) in symbol.input_types.iter().enumerate() {
-        write!(source, "{},", ty.rust_type(!consumed.contains(&i))).unwrap();
+        write!(source, "{},", ty.rust_type(!consumed.contains(&i)))
+            .expect("formatting into a String cannot fail");
     }
     writeln!(
         source,
         ") -> {} = bridge::r#{target};",
         symbol.output_type.rust_type(false)
     )
-    .unwrap();
+    .expect("formatting into a String cannot fail");
     if symbol.uses_blocking_pool() {
         source.push_str("let Some(result) = blocking_call(move || {\n");
         if !arguments.is_empty() {
-            writeln!(source, "let mut owned = ({},);", arguments.join(",")).unwrap();
+            writeln!(source, "let mut owned = ({},);", arguments.join(","))
+                .expect("formatting into a String cannot fail");
         }
         let borrowed: Vec<_> = symbol
             .input_types
@@ -497,18 +522,18 @@ pub(super) fn aggregate_wrapper(source: &mut String, symbol: &RustBridgeSymbol, 
             "adapter({})\n}}) else {{ unsafe {{ *output = BridgeValue::default(); }} return; }};",
             borrowed.join(",")
         )
-        .unwrap();
+        .expect("formatting into a String cannot fail");
     } else {
         writeln!(
             source,
             "let result = {{ let _region = BridgeRegion::enter(); adapter({}) }};",
             arguments.join(",")
         )
-        .unwrap();
+        .expect("formatting into a String cannot fail");
     }
     source.push_str("frame.release_handles();\n");
     let encoded = symbol.output_type.encode(source, "result", &mut serial);
-    writeln!(source,"unsafe {{ *output = {encoded}; }}\n}}));\nif let Err(payload) = outcome {{ bridge_panic(payload); }}\n}}").unwrap();
+    writeln!(source,"unsafe {{ *output = {encoded}; }}\n}}));\nif let Err(payload) = outcome {{ bridge_panic(payload); }}\n}}").expect("formatting into a String cannot fail");
 }
 
 // Adapter structs have ordinary Rust layout. Only generated field conversions
@@ -531,7 +556,7 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
                         record.name
                     )
                 )
-                .unwrap();
+                .expect("formatting into a String cannot fail");
             }
         } else {
             records.push(record);
@@ -540,17 +565,17 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
     source.push_str("#[allow(dead_code, reason = \"Shared record support may be unused by a particular adapter\")] pub mod records {\n");
     for record in &records {
         let super::Record { name, fields } = record;
-        write!(source, "pub struct r#{name}").unwrap();
+        write!(source, "pub struct r#{name}").expect("formatting into a String cannot fail");
         if !fields.is_empty() {
             source.push('<');
             for i in 0..fields.len() {
-                write!(source, "T{i},").unwrap();
+                write!(source, "T{i},").expect("formatting into a String cannot fail");
             }
             source.push('>');
         }
         source.push_str(" { ");
         for (i, (field, _)) in fields.iter().enumerate() {
-            write!(source, "pub r#{field}: T{i},").unwrap();
+            write!(source, "pub r#{field}: T{i},").expect("formatting into a String cannot fail");
         }
         source.push_str(" }\n");
     }
@@ -561,7 +586,7 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
         } else {
             "record_outputs"
         };
-        writeln!(source, "#[allow(dead_code, reason = \"Shared record support may be unused by a particular adapter\")] pub mod {module} {{").unwrap();
+        writeln!(source, "#[allow(dead_code, reason = \"Shared record support may be unused by a particular adapter\")] pub mod {module} {{").expect("formatting into a String cannot fail");
         for record in &records {
             let super::Record { name, fields } = record;
             write!(
@@ -569,7 +594,7 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
                 "pub type r#{name}{} = crate::records::r#{name}",
                 if input { "<'a>" } else { "" }
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
             if !fields.is_empty() {
                 source.push('<');
                 for (_, ty) in fields {
@@ -590,7 +615,7 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
                 "pub type r#{} = crate::records::r#{}",
                 record.name, record.name
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
             if !record.fields.is_empty() {
                 source.push('<');
                 for (_, ty) in &record.fields {
@@ -604,7 +629,7 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
         source.push_str("}\n");
         for record in &records {
             let name = &record.name;
-            writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated record adapters preserve source names and may be unused\")] fn decode_owned_record_{name}(frame: &BridgeFrame, value: BridgeValue) -> record_owned::r#{name} {{ frame.root(value.low);").unwrap();
+            writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated record adapters preserve source names and may be unused\")] fn decode_owned_record_{name}(frame: &BridgeFrame, value: BridgeValue) -> record_owned::r#{name} {{ frame.root(value.low);").expect("formatting into a String cannot fail");
             let mut offset = 1;
             let mut serial = 0;
             let mut values = Vec::new();
@@ -614,25 +639,27 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
                     "let p{offset} = frame.record_get(value.low, {offset}, {});",
                     ty.pair()
                 )
-                .unwrap();
+                .expect("formatting into a String cannot fail");
                 let value = ty.decode_mode(source, &format!("p{offset}"), &mut serial, true);
                 values.push(format!("r#{field}: {value}"));
                 offset += if ty.pair() { 2 } else { 1 };
             }
-            writeln!(source, "records::r#{name} {{ {} }} }}", values.join(",")).unwrap();
-            writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated borrowed view of owned record\")] fn borrow_record_{name}(value: &mut record_owned::r#{name}) -> record_inputs::r#{name}<'_> {{").unwrap();
+            writeln!(source, "records::r#{name} {{ {} }} }}", values.join(","))
+                .expect("formatting into a String cannot fail");
+            writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated borrowed view of owned record\")] fn borrow_record_{name}(value: &mut record_owned::r#{name}) -> record_inputs::r#{name}<'_> {{").expect("formatting into a String cannot fail");
             let mut fields = Vec::new();
             for (field, ty) in &record.fields {
                 let borrowed =
                     ty.borrow_owned(source, &format!("&mut value.r#{field}"), &mut serial);
                 fields.push(format!("r#{field}: {borrowed}"));
             }
-            writeln!(source, "records::r#{name} {{ {} }} }}", fields.join(",")).unwrap();
+            writeln!(source, "records::r#{name} {{ {} }} }}", fields.join(","))
+                .expect("formatting into a String cannot fail");
         }
     }
     for record in &records {
         let super::Record { name, fields } = record;
-        writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated record adapters preserve source names and may be unused\")] fn decode_record_{name}(frame: &BridgeFrame, value: BridgeValue) -> record_inputs::r#{name}<'_> {{ frame.root(value.low);").unwrap();
+        writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated record adapters preserve source names and may be unused\")] fn decode_record_{name}(frame: &BridgeFrame, value: BridgeValue) -> record_inputs::r#{name}<'_> {{ frame.root(value.low);").expect("formatting into a String cannot fail");
         let mut serial = 0;
         let mut offset = 1usize;
         let mut values = Vec::new();
@@ -642,12 +669,13 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
                 "let p{offset} = frame.record_get(value.low, {offset}, {});",
                 ty.pair()
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
             let child = ty.decode(source, &format!("p{offset}"), &mut serial);
             values.push(format!("r#{field}: {child}"));
             offset += if ty.pair() { 2 } else { 1 };
         }
-        writeln!(source, "records::r#{name} {{ {} }} }}", values.join(",")).unwrap();
+        writeln!(source, "records::r#{name} {{ {} }} }}", values.join(","))
+            .expect("formatting into a String cannot fail");
         let words = offset;
         let mut bitmap = vec![0u64; words.div_ceil(64) + 1];
         bitmap[0] = (bitmap.len() - 1) as u64;
@@ -659,7 +687,7 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
             offset += if ty.pair() { 2 } else { 1 };
         }
         let digest = willow_abi::gc_bitmap_fingerprint(&bitmap[1..]);
-        writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated record adapters preserve source names and may be unused\")] fn encode_record_{name}(frame: &BridgeFrame, value: record_outputs::r#{name}) -> BridgeValue {{ let object = frame.record_new(frame.descriptors[{name:?}], {words}, &{bitmap:?}, {digest});").unwrap();
+        writeln!(source, "#[allow(non_snake_case, dead_code, reason = \"Generated record adapters preserve source names and may be unused\")] fn encode_record_{name}(frame: &BridgeFrame, value: record_outputs::r#{name}) -> BridgeValue {{ let object = frame.record_new(frame.descriptors[{name:?}], {words}, &{bitmap:?}, {digest});").expect("formatting into a String cannot fail");
         offset = 1;
         for (field, ty) in fields {
             let child = ty.encode(source, &format!("value.r#{field}"), &mut serial);
@@ -669,7 +697,7 @@ pub(super) fn record_structs(source: &mut String, symbols: &[RustBridgeSymbol]) 
                 ty.pair(),
                 ty.reference()
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
             offset += if ty.pair() { 2 } else { 1 };
         }
         source.push_str("object }\n");

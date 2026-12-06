@@ -49,6 +49,7 @@ pub mod runtime_type_ids;
 pub mod schema;
 #[doc = include_str!("../TUNING.md")]
 pub mod settings;
+pub mod sync;
 pub use schema::RUNTIME_ABI;
 // Keep the existing descriptor-type import path available to ABI consumers.
 pub use runtime_type_ids::{GC_BITMAP_FRAME_TYPE_ID, GC_BITMAP_TYPE_ID, is_bitmap_type};

@@ -358,11 +358,20 @@ impl BodyIndex {
                 match event {
                     AstEvent::Expr(Expr::Lambda(lambda)) => {
                         let id = self
-                            .lambda_in(*parents.last().unwrap(), lambda.id)
+                            .lambda_in(
+                                *parents.last().expect(
+                                    "AST traversal retains the enclosing callable identity",
+                                ),
+                                lambda.id,
+                            )
                             .context("missing contextual lambda identity")?;
                         parents.push(id);
                     }
-                    AstEvent::ExitExpr(Expr::Lambda(_)) => result.push(parents.pop().unwrap()),
+                    AstEvent::ExitExpr(Expr::Lambda(_)) => result.push(
+                        parents
+                            .pop()
+                            .expect("lambda exit matches a pushed callable identity"),
+                    ),
                     _ => {}
                 }
             }
@@ -455,7 +464,9 @@ impl BodyIndex {
                         id,
                         unit,
                         BodyOwner::Lambda {
-                            parent: *parents.last().unwrap(),
+                            parent: *parents
+                                .last()
+                                .expect("AST traversal retains the enclosing callable identity"),
                             expr: lambda.id,
                         },
                     );

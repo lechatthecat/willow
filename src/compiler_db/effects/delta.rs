@@ -829,10 +829,13 @@ impl DeltaSolve<'_> {
             if seeds.removed.contains(&id) {
                 continue;
             }
-            let seed = seeds
-                .seeds
-                .entry(id)
-                .or_insert_with(|| solution.equation(id).unwrap().seed.clone());
+            let seed = seeds.seeds.entry(id).or_insert_with(|| {
+                solution
+                    .equation(id)
+                    .expect("unchanged reverse-closure members retain their solved equations")
+                    .seed
+                    .clone()
+            });
             seed.remove_effect(NO_PREEMPT);
             if !result.plan.helpers.contains_key(&id) {
                 continue;

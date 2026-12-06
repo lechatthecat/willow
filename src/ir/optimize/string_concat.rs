@@ -441,7 +441,9 @@ fn crossing_writes(
             }
         }
         if nodes.peek().is_some_and(|(n, _)| n.index == i) {
-            let (node, end) = nodes.next().unwrap();
+            let (node, end) = nodes
+                .next()
+                .expect("peek verified the next concatenation node");
             if end == i {
                 continue;
             }
@@ -1567,7 +1569,10 @@ impl<'a> ReachingDefinitions<'a> {
     }
 
     fn include_input(&mut self, snapshot: Option<usize>) {
-        let frame = self.path.last().unwrap();
+        let frame = self
+            .path
+            .last()
+            .expect("input merging runs inside an active origin traversal frame");
         let common = if frame.next == 1 || frame.common == snapshot {
             snapshot
         } else if let (Some(a), Some(b)) = (frame.common, snapshot) {
@@ -1583,7 +1588,10 @@ impl<'a> ReachingDefinitions<'a> {
         } else {
             None
         };
-        self.path.last_mut().unwrap().common = common;
+        self.path
+            .last_mut()
+            .expect("input merging runs inside an active origin traversal frame")
+            .common = common;
     }
 
     fn same_bindings(&self, a: usize, b: usize) -> bool {
@@ -1729,9 +1737,10 @@ impl<'a> ReachingDefinitions<'a> {
                 ORIGIN_EDGE_VISITS.set(ORIGIN_EDGE_VISITS.get() + 1);
                 self.ensure(pred);
                 observe(
-                    self.snapshots[self.by_block[pred].unwrap()]
-                        .state
-                        .get(local),
+                    self.snapshots[self.by_block[pred]
+                        .expect("ensuring a predecessor publishes its origin snapshot")]
+                    .state
+                    .get(local),
                 );
             }
         }
@@ -1978,7 +1987,11 @@ fn apply_block(block: &mut SourceBlock, mut nodes: Vec<Node>, snapshots: Vec<(us
     }
     if snapshots.is_empty() {
         let mut indices = removed.into_iter();
-        block.instrs.retain(|_| !indices.next().unwrap());
+        block.instrs.retain(|_| {
+            !indices
+                .next()
+                .expect("the removal bitmap has one entry per original instruction")
+        });
     } else {
         let mut snapshots = snapshots.into_iter().peekable();
         let old = std::mem::take(&mut block.instrs);

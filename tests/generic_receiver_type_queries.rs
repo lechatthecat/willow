@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Member calls through generic receivers report receiver-instantiated callee
 //! types, and generic bodies never expose instantiation aliases.
 use willow_compiler::{

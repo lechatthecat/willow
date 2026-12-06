@@ -257,9 +257,7 @@ fn register_mutator_in(owner: &crate::runtime::Runtime) {
     }
     let (lock, _) = &owner.gc.coord;
     {
-        let mut coord = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut coord = willow_abi::sync::recover_lock(lock.lock());
         let id = std::thread::current().id();
         let record = coord.mutators.entry(id).or_default();
         let buffer = record.satb_buffer.get_or_insert_with(Default::default);
@@ -313,9 +311,7 @@ fn unregister_mutator_in(owner: &crate::runtime::Runtime) {
     crate::generated_context::revoke_barrier_buffers();
     let id = std::thread::current().id();
     let (lock, cv) = &owner.gc.coord;
-    let mut coord = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut coord = willow_abi::sync::recover_lock(lock.lock());
     // A previously registered stack must not disappear from both registries.
     // Empty-stack shutdown remains legal during a collection. Nonempty raw
     // ownership cannot leave a running epoch's barrier/handshake protocol, so
@@ -331,9 +327,7 @@ fn unregister_mutator_in(owner: &crate::runtime::Runtime) {
             #[cfg(test)]
             crate::test_sync::reached("unregister_waiting_for_foreign_cycle");
             super::cycle_wait::wait_for_cycle_in(owner, coord, generation);
-            coord = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            coord = willow_abi::sync::recover_lock(lock.lock());
         }
         root::claim_legacy_owner_locked_in(&owner.gc, &coord, false);
     }
@@ -462,7 +456,7 @@ fn wait_for_mutators_with_timeout<'a>(
     let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
     while !ready(&coord) {
         let Some(deadline) = deadline else {
-            coord = cv.wait(coord).unwrap_or_else(|poison| poison.into_inner());
+            coord = willow_abi::sync::recover_lock(cv.wait(coord));
             continue;
         };
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
@@ -478,10 +472,7 @@ fn wait_for_mutators_with_timeout<'a>(
             );
             crate::failure::fatal_invariant("registered mutator handshake timed out");
         };
-        coord = cv
-            .wait_timeout(coord, remaining)
-            .unwrap_or_else(|poison| poison.into_inner())
-            .0;
+        coord = willow_abi::sync::recover_lock(cv.wait_timeout(coord, remaining)).0;
     }
     coord
 }
@@ -536,9 +527,7 @@ pub(super) fn safepoint_in(owner: &crate::runtime::Runtime) {
         crate::gc_telemetry::observations::Kind::Handshake,
     );
     let (lock, cv) = &owner.gc.coord;
-    let mut coord = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut coord = willow_abi::sync::recover_lock(lock.lock());
     if !coord.stop_requested {
         return;
     }
@@ -556,9 +545,7 @@ pub(super) fn safepoint_in(owner: &crate::runtime::Runtime) {
         cv.notify_all();
     }
     while coord.stop_requested {
-        coord = cv
-            .wait(coord)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        coord = willow_abi::sync::recover_lock(cv.wait(coord));
     }
     coord.parked.remove(&id);
 }
@@ -574,12 +561,7 @@ impl<'a> MarkerRegistration<'a> {
         crate::gc_telemetry::observations::register_for_runtime(owner);
         let id = std::thread::current().id();
         {
-            let mut coord = owner
-                .gc
-                .coord
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
             assert!(
                 coord
                     .mutators
@@ -605,9 +587,7 @@ impl<'a> MarkerRegistration<'a> {
         }
         crate::gc_mark_queue::assert_no_queue_lock_held("marker safepoint");
         let (lock, cv) = &self.owner.gc.coord;
-        let mut coord = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut coord = willow_abi::sync::recover_lock(lock.lock());
         if !coord.stop_requested {
             return;
         }
@@ -618,9 +598,7 @@ impl<'a> MarkerRegistration<'a> {
             cv.notify_all();
         }
         while coord.stop_requested {
-            coord = cv
-                .wait(coord)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            coord = willow_abi::sync::recover_lock(cv.wait(coord));
         }
         coord.parked.remove(&id);
     }
@@ -629,7 +607,7 @@ impl Drop for MarkerRegistration<'_> {
     fn drop(&mut self) {
         crate::gc_telemetry::observations::unregister_for_runtime(self.owner);
         let (lock, cv) = &self.owner.gc.coord;
-        let mut coord = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut coord = willow_abi::sync::recover_lock(lock.lock());
         let id = std::thread::current().id();
         coord.mutators.remove(&id);
         coord.stw_pending.remove(&id);
@@ -671,9 +649,7 @@ impl<'a> IdleMutator<'a> {
             barrier::flush_satb_current_in(owner, false);
             crate::gc_mark_queue::assert_no_queue_lock_held("idle mutator");
             let (lock, cv) = &owner.gc.coord;
-            let mut coord = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut coord = willow_abi::sync::recover_lock(lock.lock());
             let id = std::thread::current().id();
             *coord
                 .mutators
@@ -727,11 +703,11 @@ impl Drop for IdleMutator<'_> {
         let locked = crate::test_sync::lock(lock, "idle_resume_blocked");
         #[cfg(not(test))]
         let locked = lock.lock();
-        let mut coord = locked.unwrap_or_else(|poison| poison.into_inner());
+        let mut coord = willow_abi::sync::recover_lock(locked);
         while coord.stop_requested {
             #[cfg(test)]
             crate::test_sync::reached("idle_resume_blocked");
-            coord = cv.wait(coord).unwrap_or_else(|poison| poison.into_inner());
+            coord = willow_abi::sync::recover_lock(cv.wait(coord));
         }
         let id = std::thread::current().id();
         if let Some(published) = coord.mutators.get_mut(&id) {
@@ -762,11 +738,7 @@ pub(super) struct RegionReentry(bool);
 impl RegionReentry {
     pub(super) fn enter() -> Self {
         let id = std::thread::current().id();
-        let coord = runtime()
-            .coord
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let coord = willow_abi::sync::recover_lock(runtime().coord.0.lock());
         let inside = coord.parked.contains(&id);
         drop(coord);
         if inside {
@@ -812,7 +784,7 @@ pub(super) fn with_stw_in<R>(
         .stop_requested
         .store(true, std::sync::atomic::Ordering::Release);
     owner.gc.poll_requested.store(true, Ordering::Release);
-    let mut coord = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut coord = willow_abi::sync::recover_lock(lock.lock());
     coord.stop_requested = true;
     coord.stw_pending = coord
         .mutators

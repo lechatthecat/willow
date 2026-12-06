@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Run: cargo run -p willow_runtime --example gc_native_trace
 //! A bounded native snapshot compatible with concurrent old-generation GC.
 #![no_main]

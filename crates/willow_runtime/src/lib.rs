@@ -33,7 +33,7 @@
 //!
 //! # Lock poisoning
 //!
-//! Runtime lock users explicitly recover the guard with `PoisonError::into_inner`.
+//! Runtime lock users share `willow_abi::sync::recover_lock` for poison recovery.
 //! This applies to mutexes, read/write locks and condition-variable reacquisition;
 //! nonblocking acquisitions distinguish poison from `WouldBlock`. Poison is an
 //! advisory record of unwinding, not a reason to panic again, omit GC roots or

@@ -502,7 +502,10 @@ fn emit_parameter_clears(
         .is_some_and(|clear| clear.before_instruction == index)
     {
         instructions.push(LirInst::ClearScopeRoots {
-            locals: clears.next().unwrap().locals,
+            locals: clears
+                .next()
+                .expect("peek verified the next parameter-clear record")
+                .locals,
         });
     }
 }

@@ -131,19 +131,11 @@ pub(super) fn publish_regions_concurrently_in(
     owner: &crate::runtime::Runtime,
     marking: &ConcurrentCycle,
 ) {
-    let end = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    let end = willow_abi::sync::recover_lock(owner.gc.heap.lock())
         .old_regions
         .len();
     loop {
-        let mut state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         let before = marking.sweep_publication_cursor.load(Ordering::Relaxed);
         if before >= end {
             return;
@@ -235,17 +227,11 @@ pub(super) fn release_quarantine(epoch: u64) {
     release_quarantine_in(runtime(), epoch);
 }
 pub(super) fn release_quarantine_in(owner: &GcRuntime, epoch: u64) {
-    let count = owner
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    let count = willow_abi::sync::recover_lock(owner.heap.lock())
         .old_regions
         .len();
     for index in 0..count {
-        let mut state = owner
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(owner.heap.lock());
         let region = &mut state.old_regions[index];
         if region.sweep_state.phase == region::SweepPhase::Swept
             && region.sweep_quarantined

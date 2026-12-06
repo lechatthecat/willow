@@ -1169,7 +1169,9 @@ impl TypeChecker {
                 .peek()
                 .is_some_and(|site| site.diagnostic_index == index)
             {
-                let site = sites.next().unwrap();
+                let site = sites
+                    .next()
+                    .expect("peek verified the next deferred task-call site");
                 match site.loan {
                     Some(ty) => self.report_task_loan(&retained, site.callee, &ty, site.span),
                     None => self.report_task_method_call(site.callee, site.span),

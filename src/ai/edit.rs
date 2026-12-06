@@ -419,7 +419,11 @@ fn checked_file(root: &Path, relative: &str) -> Result<PathBuf> {
         "invalid workspace-relative path"
     );
     ensure!(
-        path.components().next().unwrap().as_os_str() != ".willow-edits",
+        path.components()
+            .next()
+            .expect("validated edit path has a normal component")
+            .as_os_str()
+            != ".willow-edits",
         "local metadata cannot be an input"
     );
     let full = root.join(path);
@@ -616,7 +620,9 @@ impl Workspace {
         fs::create_dir(&sandbox)?;
         for (path, source) in sources {
             let destination = sandbox.join(&path);
-            fs::create_dir_all(destination.parent().unwrap())?;
+            fs::create_dir_all(destination.parent().expect(
+                "sandbox destinations join validated relative file paths to the sandbox root",
+            ))?;
             fs::write(destination, source)?;
         }
         for change in &plan.changes {

@@ -446,16 +446,16 @@ impl SatbShards {
             if buffers.get(&owner).is_none() {
                 let buffer = super::safepoint::current_satb_buffer_in(gc).unwrap_or_default();
                 assert!(
-                    buffer
-                        .0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_empty(),
+                    willow_abi::sync::recover_lock(buffer.0.lock()).is_empty(),
                     "initial epoch registration found undrained SATB entries"
                 );
                 buffers.insert(owner, buffer);
             }
-            Arc::clone(buffers.get(&owner).unwrap())
+            Arc::clone(
+                buffers
+                    .get(&owner)
+                    .expect("SATB owner buffer was registered before lookup"),
+            )
         };
         let mut entries = crate::gc_telemetry::collector_profile::lock(
             &buffer.0,
@@ -471,10 +471,8 @@ impl SatbShards {
     }
 
     pub(super) fn retire_current(&self, mut publish: impl FnMut(&[usize])) {
-        let mut buffers = self.shards[SHARD.with(|shard| *shard)]
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut buffers =
+            willow_abi::sync::recover_lock(self.shards[SHARD.with(|shard| *shard)].0.lock());
         let owner = std::thread::current().id();
         if let Some(buffer) = buffers.get(&owner).cloned() {
             let mut entries = crate::gc_telemetry::collector_profile::lock(
@@ -543,7 +541,7 @@ impl SatbShards {
         if self.drained.load(Ordering::Acquire) {
             return true;
         }
-        let mut cursor = self.seal_cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cursor = willow_abi::sync::recover_lock(self.seal_cursor.lock());
         while cursor.0 < self.shards.len() {
             if !cursor.1 {
                 if !budget.reserve(1, 0, now()) {
@@ -551,10 +549,7 @@ impl SatbShards {
                 }
                 cursor.1 = true;
             }
-            let mut buffers = self.shards[cursor.0]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut buffers = willow_abi::sync::recover_lock(self.shards[cursor.0].0.lock());
             while let Some(owner) = buffers.owners.front() {
                 if !budget.reserve(1, 0, now()) {
                     return false;
@@ -562,12 +557,13 @@ impl SatbShards {
                 self.drain_visits.observe(|visits| {
                     visits.fetch_add(1, Ordering::Relaxed);
                 });
-                let mut entries = buffers
-                    .get(&owner)
-                    .unwrap()
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut entries = willow_abi::sync::recover_lock(
+                    buffers
+                        .get(&owner)
+                        .expect("queued SATB owner remains in the buffer registry")
+                        .0
+                        .lock(),
+                );
                 entries.inline_limit.set(0);
                 if !transfer_bounded(&mut entries, budget, &mut now, &mut publish) {
                     return false;
@@ -596,7 +592,7 @@ impl SatbShards {
                 .all(|id| *id == current || coord.parked.contains(id))
         );
         assert!(self.drained.load(Ordering::Acquire));
-        *self.seal_cursor.lock().unwrap_or_else(|e| e.into_inner()) = (0, false);
+        *willow_abi::sync::recover_lock(self.seal_cursor.lock()) = (0, false);
         self.drained.store(false, Ordering::Release);
         self.sealed.store(false, Ordering::Release);
     }
@@ -606,22 +602,20 @@ impl SatbShards {
             return;
         }
         self.sealed.store(true, Ordering::SeqCst);
-        let mut cursor = self.seal_cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cursor = willow_abi::sync::recover_lock(self.seal_cursor.lock());
         while cursor.0 < self.shards.len() {
-            let mut buffers = self.shards[cursor.0]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut buffers = willow_abi::sync::recover_lock(self.shards[cursor.0].0.lock());
             while let Some(owner) = buffers.owners.front() {
                 self.drain_visits.observe(|visits| {
                     visits.fetch_add(1, Ordering::Relaxed);
                 });
-                let mut entries = buffers
-                    .get(&owner)
-                    .unwrap()
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut entries = willow_abi::sync::recover_lock(
+                    buffers
+                        .get(&owner)
+                        .expect("queued SATB owner remains in the buffer registry")
+                        .0
+                        .lock(),
+                );
                 entries.inline_limit.set(0);
                 if !entries.is_empty() {
                     publish(&entries);

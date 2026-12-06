@@ -286,22 +286,17 @@ impl FrameLifetime {
         if enabled {
             // Reserve before publishing capture: native destructor diagnostics
             // must never allocate while the drop hook owns quarantined storage.
-            let mut events = self.events.lock().unwrap_or_else(|p| p.into_inner());
+            let mut events = willow_abi::sync::recover_lock(self.events.lock());
             let additional = EVENT_LIMIT.saturating_sub(events.capacity());
             events.reserve_exact(additional);
             self.capture.store(true, Ordering::Release);
         } else {
             self.capture.store(false, Ordering::Release);
-            self.events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
+            willow_abi::sync::recover_lock(self.events.lock()).clear();
         }
     }
     fn events(&self) -> Vec<FrameEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        willow_abi::sync::recover_lock(self.events.lock())
             .iter()
             .copied()
             .collect()
@@ -350,7 +345,7 @@ impl FrameLifetime {
         }
     }
     fn push_event(&self, event: FrameEvent) {
-        let mut events = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        let mut events = willow_abi::sync::recover_lock(self.events.lock());
         if events.len() == EVENT_LIMIT {
             events.pop_front();
         }

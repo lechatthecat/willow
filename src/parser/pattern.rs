@@ -93,7 +93,9 @@ impl Parser {
                         segments.push(self.expect_ident()?);
                     }
                     let variant_span = self.previous_span();
-                    let variant = segments.pop().unwrap();
+                    let variant = segments
+                        .pop()
+                        .expect("a qualified variant has at least one parsed name segment");
                     let name = segments.join("::");
                     if matches!(self.peek_kind(), TokenKind::LParen) {
                         self.advance(); // consume (

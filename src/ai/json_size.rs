@@ -57,7 +57,11 @@ impl Counter {
         let mut chunks = text.as_bytes().chunks_exact(8);
         let mut extra_bytes = 0;
         for chunk in &mut chunks {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            let word = u64::from_ne_bytes(
+                chunk
+                    .try_into()
+                    .expect("chunks_exact yields exactly eight bytes per size-counting chunk"),
+            );
             // Safe word-at-a-time scan: UTF-8 continuation and leading bytes
             // need no escaping, and ordinary strings skip all per-byte work.
             if has_zero_byte(word & 0xe0e0_e0e0_e0e0_e0e0)

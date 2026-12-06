@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Body ownership stays bounded while the global module/signature graph grows.
 use std::path::PathBuf;
 use std::process::Command;

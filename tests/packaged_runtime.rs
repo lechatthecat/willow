@@ -1,3 +1,7 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
 #![cfg(feature = "packaged")]
 
 use std::path::PathBuf;

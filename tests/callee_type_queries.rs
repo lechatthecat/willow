@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Callee source tokens report callable types without changing expression evidence.
 use willow_compiler::{
     CompilerOptions, CompilerSession,

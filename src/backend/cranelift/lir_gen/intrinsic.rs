@@ -269,9 +269,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 values.extend_from_slice(args);
                 let value = self.emit_runtime_call_with_cleanup(symbol, &values, |_| {});
                 match intrinsic {
-                    TokenIsCancelled | ScopeIsCancelled => {
-                        self.builder.ins().ireduce(types::I8, value.unwrap())
-                    }
+                    TokenIsCancelled | ScopeIsCancelled => self.builder.ins().ireduce(
+                        types::I8,
+                        value.expect("cancellation predicates return a boolean value"),
+                    ),
                     _ => value.unwrap_or_else(|| self.builder.ins().iconst(types::I8, 0)),
                 }
             }
@@ -487,7 +488,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         match intrinsic {
             IntegerConvert | IntegerWrappingConvert | IntegerCheckedConvert => {
                 let target = if intrinsic == IntegerCheckedConvert {
-                    builtin_types::unary_arg(result, builtin_types::BuiltinTypeId::Option).unwrap()
+                    builtin_types::unary_arg(result, builtin_types::BuiltinTypeId::Option)
+                        .expect("checked conversion and parsing intrinsics return Option values")
                 } else {
                     result
                 };
@@ -500,8 +502,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             }
             ScalarToString => self.emit_scalar_string(receiver, receiver_ty),
             ScalarParse => {
-                let target =
-                    builtin_types::unary_arg(result, builtin_types::BuiltinTypeId::Option).unwrap();
+                let target = builtin_types::unary_arg(result, builtin_types::BuiltinTypeId::Option)
+                    .expect("checked conversion and parsing intrinsics return Option values");
                 self.emit_scalar_parse(receiver, target)
             }
             I64ToString => {
@@ -520,21 +522,32 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         &BinOp::Add,
                         receiver,
                         args[0],
-                        receiver_ty.integer_layout().unwrap(),
+                        receiver_ty
+                            .integer_layout()
+                            .expect("checked integer intrinsics have integer receiver layouts"),
                     ),
                     I64CheckedSub => self.emit_overflowing_binop(
                         &BinOp::Sub,
                         receiver,
                         args[0],
-                        receiver_ty.integer_layout().unwrap(),
+                        receiver_ty
+                            .integer_layout()
+                            .expect("checked integer intrinsics have integer receiver layouts"),
                     ),
                     I64CheckedMul => self.emit_overflowing_binop(
                         &BinOp::Mul,
                         receiver,
                         args[0],
-                        receiver_ty.integer_layout().unwrap(),
+                        receiver_ty
+                            .integer_layout()
+                            .expect("checked integer intrinsics have integer receiver layouts"),
                     ),
-                    _ => self.emit_overflowing_neg(receiver, receiver_ty.integer_layout().unwrap()),
+                    _ => self.emit_overflowing_neg(
+                        receiver,
+                        receiver_ty
+                            .integer_layout()
+                            .expect("checked integer intrinsics have integer receiver layouts"),
+                    ),
                 };
                 // `Option<i64>` is a scalar pair: tag 0 `Some`, 1 `None` with
                 // a zero payload, as `emit_alloc_option_none` builds it.

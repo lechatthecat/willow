@@ -159,10 +159,7 @@ impl PinLease<InteriorPointer> {
     pub(crate) fn for_address(address: *const u8) -> Option<Self> {
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
         let owner = {
-            let state = runtime()
-                .heap
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = willow_abi::sync::recover_lock(runtime().heap.lock());
             find_old_region_object(&state, address as usize, true)
                 .or_else(|| {
                     find_tlab_chunk(&state, address as usize).and_then(|chunk| {
@@ -273,7 +270,7 @@ impl Default for GcRootArena {
         // Some platforms lazily allocate native mutex storage on first use,
         // including try_lock(). Pay that cost before publishing the arena so
         // even its first, empty snapshot remains allocation-free.
-        drop(cells.lock().unwrap_or_else(|error| error.into_inner()));
+        drop(willow_abi::sync::recover_lock(cells.lock()));
         Self { cells }
     }
 }
@@ -308,10 +305,7 @@ impl GcRootArena {
                 )
             };
         }
-        let mut cells = self
-            .cells
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cells = willow_abi::sync::recover_lock(self.cells.lock());
         let slot = cells.len % ARENA_CHUNK_SLOTS;
         if slot == 0 {
             cells.chunks.push(Arc::new(std::array::from_fn(|_| {
@@ -331,10 +325,7 @@ impl GcRootArena {
     }
 
     pub(crate) fn trace_slots(&self, slots: &mut Vec<*mut *mut u8>) {
-        let cells = self
-            .cells
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cells = willow_abi::sync::recover_lock(self.cells.lock());
         slots.extend((0..cells.len).map(|index| cells.cell(index).0.as_ptr()));
     }
 
@@ -350,7 +341,9 @@ impl GcRootArena {
         let cells = match self.cells.try_lock() {
             Ok(cells) => cells,
             Err(std::sync::TryLockError::WouldBlock) => return None,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                willow_abi::sync::recover_lock(Err(error))
+            }
         };
         let bound = bound.min(cells.len);
         let end = cursor.saturating_add(limit).min(bound);
@@ -371,10 +364,7 @@ impl GcRootArena {
 
 /// Publish an edge stored outside GC-managed storage. Does not safepoint.
 pub(crate) fn publish_native_reference(value: *mut u8) {
-    if let Some(cycle) = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    if let Some(cycle) = willow_abi::sync::recover_lock(runtime().heap.lock())
         .concurrent_cycle
         .as_ref()
     {

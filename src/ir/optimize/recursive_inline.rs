@@ -86,7 +86,10 @@ pub(crate) fn inline_scalar_recursion(
                 local: destination,
                 value: LirRvalue::DirectCall { args, .. },
                 span,
-            } = block.instrs.pop().unwrap()
+            } = block
+                .instrs
+                .pop()
+                .expect("the last instruction was matched as the recursive call")
             else {
                 unreachable!()
             };

@@ -140,10 +140,7 @@ impl Runtime {
 /// shared/private owners and costs nothing outside teardown.
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let pool = self
-            .worker_pool
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pool = willow_abi::sync::recover_lock(self.worker_pool.get_mut());
         drop(std::mem::take(pool));
     }
 }

@@ -238,24 +238,15 @@ impl BlockingFsState {
     }
 
     fn take_pending(&self) -> Option<crate::blocking::BlockingWork> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+        willow_abi::sync::recover_lock(self.pending.lock()).take()
     }
 
     fn keep_pending(&self, work: crate::blocking::BlockingWork) {
-        *self
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(work);
+        *willow_abi::sync::recover_lock(self.pending.lock()) = Some(work);
     }
 
     fn finish(&self, result: BlockingFsResult) {
-        *self
-            .result
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+        *willow_abi::sync::recover_lock(self.result.lock()) = Some(result);
         let task_id = self.task_id.load(Ordering::Acquire);
         if task_id != 0 {
             crate::scheduler::willow_sched_wake(task_id);
@@ -321,11 +312,7 @@ unsafe extern "C" fn poll_blocking_fs(frame: *mut c_void) -> i32 {
         }
         return crate::task::RUNTIME_POLL_BLOCKED_SYSCALL;
     }
-    let result = state
-        .result
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+    let result = willow_abi::sync::recover_lock(state.result.lock()).take();
     let Some(result) = result else {
         return crate::task::RUNTIME_POLL_BLOCKED_SYSCALL;
     };
@@ -447,11 +434,7 @@ fn spawn_blocking_fs_after_publication(
     // sitting in the mutex. Re-check and wake unconditionally; a duplicate
     // wake of a Ready/Running task is a no-op / wake_requested consume.
     {
-        let has_result = state
-            .result
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some();
+        let has_result = willow_abi::sync::recover_lock(state.result.lock()).is_some();
         if has_result {
             crate::scheduler::willow_sched_wake(task_id);
         }

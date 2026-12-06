@@ -91,7 +91,12 @@ impl FuncGen<'_, '_> {
         let mut scopes = Vec::with_capacity(graph.scopes.len());
         let mut scope_locks = Vec::with_capacity(graph.scopes.len());
         for (index, scope) in graph.scopes.iter().enumerate() {
-            let defer_depth = initial.entries.len() + depths[scope.entry_state.unwrap().0] - 1;
+            let defer_depth = initial.entries.len()
+                + depths[scope
+                    .entry_state
+                    .expect("validated cleanup scopes have entry states")
+                    .0]
+                - 1;
             let root_depth_at_entry = if cooperative {
                 super::super::RootDepth::Value(
                     self.cleanup
@@ -173,7 +178,9 @@ impl FuncGen<'_, '_> {
                             .collected_defer_sites
                             .push(super::super::AsyncDeferSite {
                                 action: entry.action.clone(),
-                                flag_offset: entry.flag_offset.unwrap(),
+                                flag_offset: entry
+                                    .flag_offset
+                                    .expect("async defer registration allocated its frame flag"),
                                 bindings: entry.bindings.clone(),
                                 recovery_capable: entry.recovery_capable,
                                 order,
@@ -187,11 +194,13 @@ impl FuncGen<'_, '_> {
         for (index, state) in graph.states.iter().enumerate() {
             let machine = if let Some(registration) = state.registrations {
                 let node = &graph.registrations[registration.0];
-                let previous = node
-                    .previous
-                    .map_or(graph.scopes[state.scope.0].entry_state.unwrap().0, |id| {
-                        registration_states[&id]
-                    });
+                let previous = node.previous.map_or(
+                    graph.scopes[state.scope.0]
+                        .entry_state
+                        .expect("validated cleanup scopes have entry states")
+                        .0,
+                    |id| registration_states[&id],
+                );
                 let machine = states[previous].clone();
                 registration_states.insert(registration, index);
                 machine

@@ -882,7 +882,10 @@ impl Parser {
             | TokenKind::U64
             | TokenKind::Char
             | TokenKind::F64 => {
-                let name = self.peek_kind().keyword_name().unwrap();
+                let name = self
+                    .peek_kind()
+                    .keyword_name()
+                    .expect("primitive type tokens have keyword spellings");
                 let span = self.current_span();
                 self.advance();
                 if self.eat(TokenKind::ColonColon) {
@@ -1122,7 +1125,9 @@ impl Parser {
         }
 
         if parts.len() >= 4 {
-            let method = parts.pop().unwrap();
+            let method = parts
+                .pop()
+                .expect("a qualified static call has at least four name parts");
             return Ok(Expr::StaticCall(Box::new(StaticCallExpr {
                 spawn: None,
                 class: parts.join("::"),
@@ -1593,7 +1598,10 @@ impl Parser {
                     span: block_span,
                 })
             } else if matches!(self.peek_kind(), TokenKind::Break | TokenKind::Continue) {
-                let keyword = self.peek_kind().keyword_name().unwrap();
+                let keyword = self
+                    .peek_kind()
+                    .keyword_name()
+                    .expect("break and continue tokens have keyword spellings");
                 let error = self
                     .err_at(
                         ErrorCode::E0102,

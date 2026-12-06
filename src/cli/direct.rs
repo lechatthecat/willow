@@ -341,7 +341,9 @@ impl Options {
                 project,
                 &self.selector,
                 &self.filter,
-                self.new_name.as_deref().unwrap(),
+                self.new_name
+                    .as_deref()
+                    .expect("rename option validation requires a replacement name"),
                 if !self.dry_run {
                     RenameMode::Apply
                 } else if self.diff {
@@ -527,7 +529,10 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
             counted(result.declarations_updated as u64, "declaration"),
             counted(result.references_updated as u64, "reference")
         );
-        let new_name = options.new_name.as_deref().unwrap();
+        let new_name = options
+            .new_name
+            .as_deref()
+            .expect("rename option validation requires a replacement name");
         let mut output = format!(
             "Renamed {} -> {new_name}\n{files} changed\n{edits}\nValidation: passed",
             options.selector
@@ -1311,7 +1316,10 @@ fn json_items(
                 if index > 0 {
                     text.push(',');
                 }
-                text.push_str(&serde_json::to_string(key).unwrap());
+                text.push_str(
+                    &serde_json::to_string(key)
+                        .expect("a JSON object key is a serializable string"),
+                );
                 text.push(':');
                 *chars += text[start..].chars().count();
                 json_items(value, text, boundaries, chars, depth + 1);
@@ -1327,7 +1335,10 @@ fn json_items(
                 if index > 0 {
                     text.push(',');
                 }
-                text.push_str(&serde_json::to_string(item).unwrap());
+                text.push_str(
+                    &serde_json::to_string(item)
+                        .expect("JSON values can always be serialized back to JSON"),
+                );
                 *chars += text[start..].chars().count();
                 boundaries.push(Boundary {
                     end: text.len(),
@@ -1339,7 +1350,10 @@ fn json_items(
             *chars += 1;
         }
         _ => {
-            text.push_str(&serde_json::to_string(value).unwrap());
+            text.push_str(
+                &serde_json::to_string(value)
+                    .expect("JSON values can always be serialized back to JSON"),
+            );
             *chars += text[start..].chars().count();
             boundaries.push(Boundary {
                 end: text.len(),

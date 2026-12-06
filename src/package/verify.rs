@@ -140,8 +140,14 @@ fn verify(path: &Path, report: &mut Verification) -> Result<(), VerificationErro
     )
     .map_err(package_error)?;
     report.dependencies = graph.packages.len() - 1;
-    super::PackageImports::new(&graph)
-        .map_err(|error| failure(error.machine_error()["kind"].as_str().unwrap(), &error))?;
+    super::PackageImports::new(&graph).map_err(|error| {
+        failure(
+            error.machine_error()["kind"]
+                .as_str()
+                .expect("package machine errors always provide a string kind"),
+            &error,
+        )
+    })?;
     report.checks.insert("dependencies", true);
     let root = graph.get(graph.root).expect("root package").source_root();
     // One synthetic entry imports every source, with distinct local bindings.
@@ -149,7 +155,8 @@ fn verify(path: &Path, report: &mut Verification) -> Result<(), VerificationErro
     let mut entry = String::new();
     for (index, module) in modules.keys().enumerate() {
         use std::fmt::Write;
-        writeln!(entry, "import {module} as verify_module_{index};").unwrap();
+        writeln!(entry, "import {module} as verify_module_{index};")
+            .expect("formatting into a String cannot fail");
     }
     entry.push_str("fn main() {}\n");
     let symbols = crate::semantic::ids::SymbolInterner::new();

@@ -52,8 +52,12 @@ pub fn tidy_packages(root: &Path) -> Result<TidyReport> {
     let mut graph = crate::module::ModuleGraph::new(src.clone());
     graph.package_graph = Some(packages.clone());
     graph.project_mode = true;
-    let (entry, _) =
-        crate::parser::Parser::new(crate::lexer::Lexer::new("").tokenize().unwrap()).parse();
+    let (entry, _) = crate::parser::Parser::new(
+        crate::lexer::Lexer::new("")
+            .tokenize()
+            .expect("empty source always tokenizes successfully"),
+    )
+    .parse();
     let resolution =
         crate::module::resolver::resolve_imports_in_graph(&entry, &src, graph, &modules);
     let errors: Vec<_> = resolution
@@ -71,7 +75,7 @@ pub fn tidy_packages(root: &Path) -> Result<TidyReport> {
 fn tidy_report(packages: &super::PackageGraph, graph: &crate::module::ModuleGraph) -> TidyReport {
     let direct: HashSet<_> = packages
         .get(packages.root)
-        .unwrap()
+        .expect("successful package resolution includes the root package")
         .dependencies
         .iter()
         .map(|d| d.alias.as_str())
@@ -174,10 +178,18 @@ pub fn outdated_packages(root: &Path, offline: bool) -> Result<OutdatedReport> {
     let graph = super::commands::inspect_source(source)?;
     let direct: HashMap<_, _> = graph
         .get(graph.root)
-        .unwrap()
+        .expect("successful package resolution includes the root package")
         .dependencies
         .iter()
-        .map(|d| (d.alias.as_str(), &graph.get(d.package).unwrap().identity))
+        .map(|d| {
+            (
+                d.alias.as_str(),
+                &graph
+                    .get(d.package)
+                    .expect("resolved dependency edges refer to packages in the graph")
+                    .identity,
+            )
+        })
         .collect();
     let mut sources = HashMap::new();
     let mut selections = HashMap::new();

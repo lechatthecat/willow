@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Allocation regression checks for the actual analysis sizing path.
 use serde::{
     Serialize,

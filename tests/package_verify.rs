@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 use std::{fs, path::PathBuf, process::Command};
 
 const MANIFEST: &str = "[project]\nname='library'\nversion='1.0.0'\n[willow]\nmanifest-version=1\n";

@@ -1,5 +1,6 @@
 //! Exercise the exact generated executor with a native-value-only frame stub.
 use willow_abi::ffi::WillowBridgeValue as BridgeValue;
+use willow_abi::sync as willow_sync;
 struct BridgeFrame;
 impl BridgeFrame {
     fn new() -> Self {
@@ -150,6 +151,43 @@ fn async_executor_pending_finish_never_waits_for_poll_lock() {
     unsafe {
         drop(Box::from_raw(context.cast::<Arc<FutureJob>>()));
     }
+}
+
+#[test]
+fn async_executor_completed_poisoned_state_finishes_once() {
+    let _guard = SERIAL.lock().unwrap();
+    let j = job(async { value(42) });
+    j.clone().run();
+    assert!(
+        contained(|| {
+            let _guard = j.state.lock().unwrap();
+            panic!("poison completed state");
+        })
+        .is_err()
+    );
+    let context = Box::into_raw(Box::new(j.clone())).cast::<u8>();
+    let mut output = BridgeValue::default();
+    assert_eq!(unsafe { finish_future(context, &mut output) }, 1);
+    assert_eq!(output.low, 42);
+    assert!(j.state.is_poisoned());
+    assert!(willow_sync::recover_lock(j.state.lock()).result.is_none());
+    assert_eq!(Arc::strong_count(&j), 1);
+}
+
+#[test]
+fn async_executor_completed_busy_state_retries_without_consuming_result() {
+    let _guard = SERIAL.lock().unwrap();
+    let j = job(async { value(43) });
+    j.clone().run();
+    let context = Box::into_raw(Box::new(j.clone())).cast::<u8>();
+    let lock = j.state.lock().unwrap();
+    let mut output = BridgeValue::default();
+    assert_eq!(unsafe { finish_future(context, &mut output) }, 0);
+    assert!(lock.result.is_some());
+    drop(lock);
+    assert_eq!(unsafe { finish_future(context, &mut output) }, 1);
+    assert_eq!(output.low, 43);
+    assert_eq!(Arc::strong_count(&j), 1);
 }
 
 #[test]

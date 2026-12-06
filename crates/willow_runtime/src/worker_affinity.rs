@@ -136,7 +136,7 @@ impl<O: AffinityObservation> WorkerAffinities<O> {
                         | INVALIDATED,
                 )
             })
-            .unwrap();
+            .expect("affinity update always returns Some");
         self.observation.update();
         WorkerAffinity {
             registry: RegistryLease::borrowed(self),

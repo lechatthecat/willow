@@ -126,7 +126,13 @@ impl StaticInitQueries {
                 statics.push(Static {
                     id: index
                         .and_then(|bodies| {
-                            bodies.static_id(field.initializer.as_ref().unwrap().id())
+                            bodies.static_id(
+                                field
+                                    .initializer
+                                    .as_ref()
+                                    .expect("static fields without initializers were filtered out")
+                                    .id(),
+                            )
                         })
                         .unwrap_or(StaticId {
                             unit,

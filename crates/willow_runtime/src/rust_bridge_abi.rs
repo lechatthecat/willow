@@ -6,6 +6,8 @@ pub(crate) mod handle_sites;
 mod reporting;
 pub(crate) use reporting::report_normal_exit;
 #[cfg(test)]
+use willow_abi::sync as willow_sync;
+#[cfg(test)]
 mod handles;
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]

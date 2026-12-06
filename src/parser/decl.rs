@@ -35,7 +35,7 @@ fn closest_effect_contract(name: &str) -> &'static str {
             }
             row[candidate.len()]
         })
-        .unwrap()
+        .expect("the effect contract candidate list is nonempty")
 }
 
 #[willow_continuations::parser]

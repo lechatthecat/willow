@@ -266,7 +266,13 @@ fn data_input(
     INPUT_VALIDATIONS.set(INPUT_VALIDATIONS.get() + 1);
     let canonical_path = std::fs::canonicalize(&path).context("data include is unavailable")?;
     ensure!(
-        contained(inputs.canonical_root.as_ref().unwrap(), &canonical_path),
+        contained(
+            inputs
+                .canonical_root
+                .as_ref()
+                .expect("the root was canonicalized above"),
+            &canonical_path
+        ),
         "data include alias escapes reviewed dependency inputs"
     );
     ensure!(

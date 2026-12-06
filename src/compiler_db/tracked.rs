@@ -766,7 +766,7 @@ impl TrackedQueryTable {
                 .filter(|(node, _)| !unique.contains(*node))
                 .map(|(_, input)| input.durability)
                 .max()
-                .unwrap();
+                .expect("removed inputs were detected before computing their durability");
             self.changed(removed_durability, next);
         }
         if replace {
@@ -890,8 +890,13 @@ impl TrackedQueryTable {
                 durability,
                 shortcut,
                 ..
-            } = frames.0.last_mut().unwrap();
-            let old = previous.as_ref().unwrap();
+            } = frames
+                .0
+                .last_mut()
+                .expect("query driving retains an active frame until it returns");
+            let old = previous
+                .as_ref()
+                .expect("green validation frames contain a previous memo");
             // Select an empty slice before iterating: filtering every edge would
             // still scan the entire dependency array on a durability shortcut.
             let dependencies = if *shortcut {
@@ -933,7 +938,10 @@ impl TrackedQueryTable {
                 frames.0.push(frame);
                 continue;
             }
-            let frame = frames.0.pop().unwrap();
+            let frame = frames
+                .0
+                .pop()
+                .expect("query driving retains an active frame until it returns");
             let memo = if green {
                 self.publish_green(frame)
             } else {
@@ -1048,7 +1056,7 @@ impl TrackedQueryTable {
             ..
         } = frame;
         let node = &guard.node;
-        let old = previous.unwrap();
+        let old = previous.expect("green validation frames contain a previous memo");
         self.bump(|s| {
             s.green_validations += 1;
             s.durability_shortcuts += usize::from(shortcut);
@@ -1085,7 +1093,11 @@ impl TrackedQueryTable {
             guard, previous, ..
         } = frame;
         let node = &guard.node;
-        self.stack.borrow_mut().last_mut().unwrap().recording = true;
+        self.stack
+            .borrow_mut()
+            .last_mut()
+            .expect("recomputation runs inside its active query frame")
+            .recording = true;
         crate::query_stats::tracked_event(node, "recompute", self.revision.0);
         let result = match provider.compute(self, node) {
             Ok(QueryOutcome::Deferred(node)) => {
@@ -1109,8 +1121,15 @@ impl TrackedQueryTable {
         // dependency set is incomplete. Guard removes the Computing entry.
         self.check_cycle()?;
         let result = result.map_err(|e| Arc::<str>::from(format!("{e:#}")));
-        let dependencies =
-            std::mem::take(&mut self.stack.borrow_mut().last_mut().unwrap().dependencies).ordered;
+        let dependencies = std::mem::take(
+            &mut self
+                .stack
+                .borrow_mut()
+                .last_mut()
+                .expect("recomputation runs inside its active query frame")
+                .dependencies,
+        )
+        .ordered;
         let equal = previous
             .as_ref()
             .is_some_and(|old| match (&old.result, &result) {
@@ -1146,14 +1165,19 @@ impl TrackedQueryTable {
             retained_bytes: dependency_bytes,
             durability,
             changed_at: if equal {
-                previous.as_ref().unwrap().changed_at
+                previous
+                    .as_ref()
+                    .expect("an equal result requires a previous memo")
+                    .changed_at
             } else {
                 self.revision
             },
             verified_at: self.revision,
             // Keep the old Arc if the semantic result is identical.
             result: if equal {
-                previous.unwrap().result
+                previous
+                    .expect("an equal result requires a previous memo")
+                    .result
             } else {
                 result
             },

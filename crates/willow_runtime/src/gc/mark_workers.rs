@@ -35,11 +35,7 @@ fn drain_initial_with_deadline_in(
         // threads. Its elected collector still drains the same bounded
         // mark work, without fabricating a static lifetime or panicking.
         let shareable = coordinator::Lease::for_runtime(owner).is_some();
-        let mut workers = owner
-            .gc
-            .marker_workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut workers = willow_abi::sync::recover_lock(owner.gc.marker_workers.lock());
         if shareable && workers.is_none() {
             *workers = mark_workers::Pool::new_for_runtime(*owner.marker_count, owner).ok();
         }
@@ -188,22 +184,14 @@ impl Pool {
         for index in 0..count {
             let shared = pool.shared.clone();
             let measurements = measurements.clone();
-            shared
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remaining_workers += 1;
+            willow_abi::sync::recover_lock(shared.0.lock()).remaining_workers += 1;
             match crate::runtime::spawn_serving(
                 std::thread::Builder::new().name(format!("willow-gc-mark-{index}")),
                 move || worker_main_indexed(shared, index, measurements, profile_enabled),
             ) {
                 Ok(thread) => pool.threads.push(thread),
                 Err(error) => {
-                    pool.shared
-                        .0
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remaining_workers -= 1;
+                    willow_abi::sync::recover_lock(pool.shared.0.lock()).remaining_workers -= 1;
                     telemetry.record_failure(Failure::Spawn);
                     pool.stop(std::time::Duration::from_secs(2));
                     return Err(error);
@@ -229,19 +217,13 @@ impl Pool {
         // yet awake. Completion is published only after all readers unregister.
         let runtime = super::coordinator::Lease::for_runtime(owner)
             .expect("background marking requires a shared runtime owner");
-        let pacing = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let pacing = willow_abi::sync::recover_lock(owner.gc.heap.lock())
             .pacer
             .enabled();
         let _job_owner = cycle.termination.enter();
         let (lock, cv) = &*self.shared;
         {
-            let mut state = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = willow_abi::sync::recover_lock(lock.lock());
             assert_eq!(state.remaining, 0);
             assert!(!state.shutdown);
             state.generation = state
@@ -274,9 +256,9 @@ struct PublishedJob<'a> {
 impl Drop for PublishedJob<'_> {
     fn drop(&mut self) {
         let (lock, cv) = self.shared;
-        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(lock.lock());
         while state.remaining != 0 {
-            state = cv.wait(state).unwrap_or_else(|p| p.into_inner());
+            state = willow_abi::sync::recover_lock(cv.wait(state));
         }
         state.job = None;
     }
@@ -288,9 +270,7 @@ impl Pool {
             return;
         }
         let (lock, cv) = &*self.shared;
-        let mut state = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(lock.lock());
         // Production shutdown occurs after run() has quiesced all readers.
         assert_eq!(state.remaining, 0, "cannot shut down active heap readers");
         state.shutdown = true;
@@ -310,10 +290,7 @@ impl Pool {
                 }
                 break;
             }
-            state = cv
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+            state = willow_abi::sync::recover_lock(cv.wait_timeout(state, remaining)).0;
         }
         drop(state);
         for thread in self.threads.drain(..) {
@@ -353,10 +330,7 @@ fn worker_main_indexed(
         worker_loop(shared.clone(), index, profile_enabled);
         drop(_lifetime);
         // worker_loop has dropped its scratch storage and all epoch owners.
-        let mut state = shared
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(shared.0.lock());
         state.remaining_workers -= 1;
         state.observation.completed();
         if state.remaining_workers == 0 {
@@ -373,19 +347,19 @@ fn worker_loop(shared: Arc<(Mutex<State>, Condvar)>, index: usize, profile_enabl
     let mut children = Vec::new();
     loop {
         let idle_start = profile_enabled.then(std::time::Instant::now);
-        let mut state = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(lock.lock());
         while !state.shutdown && state.generation == generation {
-            state = cv
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = willow_abi::sync::recover_lock(cv.wait(state));
         }
         if state.shutdown {
             return;
         }
         generation = state.generation;
-        let job = state.job.as_ref().unwrap().clone();
+        let job = state
+            .job
+            .as_ref()
+            .expect("published worker generation has an active mark job")
+            .clone();
         let cycle = &job.cycle;
         drop(state);
         let runtime = &*job.runtime;
@@ -464,9 +438,7 @@ fn worker_loop(shared: Arc<(Mutex<State>, Condvar)>, index: usize, profile_enabl
         drop(measurement);
         drop(profile);
         drop(job);
-        let mut state = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(lock.lock());
         state.remaining -= 1;
         cv.notify_all();
     }

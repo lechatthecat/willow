@@ -291,7 +291,13 @@ pub unsafe extern "C" fn willow_callstack_push_pending(
 ) {
     // SAFETY: The caller provides process-lifetime byte ranges, as the push requires.
     unsafe { willow_callstack_push(function, function_len, file, file_len, line, col) };
-    CALL_STACK.with(|slot| slot.borrow_mut().frames.last_mut().unwrap().active = false);
+    CALL_STACK.with(|slot| {
+        slot.borrow_mut()
+            .frames
+            .last_mut()
+            .expect("callstack_push just appended the pending frame")
+            .active = false
+    });
 }
 
 #[unsafe(no_mangle)]

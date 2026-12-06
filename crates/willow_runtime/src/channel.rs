@@ -161,10 +161,7 @@ unsafe fn trace_channel(payload: *mut u8, slots: &mut Vec<*mut *mut u8>) {
     // Queue operations preserve VecDeque's initialized-element invariant even
     // when another channel operation unwinds. Recover only for GC: bookkeeping
     // may be incomplete, but every remaining queued reference must stay alive.
-    let mut state = channel
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
     for value in &mut state.values {
         slots.push(std::ptr::addr_of_mut!(value.ptr_value).cast::<*mut u8>());
     }
@@ -174,10 +171,7 @@ unsafe fn trace_channel(payload: *mut u8, slots: &mut Vec<*mut *mut u8>) {
     // every mutator stopped no push can move the inbox buffer before the
     // collector rewrites these slots.
     if state.inbox_open {
-        let mut inbox = channel
-            .inbox
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inbox = willow_abi::sync::recover_lock(channel.inbox.lock());
         for value in &mut inbox.values {
             slots.push(std::ptr::addr_of_mut!(value.ptr_value).cast::<*mut u8>());
         }
@@ -190,10 +184,7 @@ unsafe fn snapshot_channel(payload: *mut u8, children: &mut Vec<*mut u8>) {
     if channel.is_ref {
         // As in STW tracing, poison must never suppress queued roots. Copy
         // directly into the caller's buffer; traversal/marking happens unlocked.
-        let state = channel
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = willow_abi::sync::recover_lock(channel.state.lock());
         children.extend(
             state
                 .values
@@ -204,10 +195,7 @@ unsafe fn snapshot_channel(payload: *mut u8, children: &mut Vec<*mut u8>) {
         );
         // Copied, never absorbed: GC paths must not change native accounting.
         if state.inbox_open {
-            let inbox = channel
-                .inbox
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let inbox = willow_abi::sync::recover_lock(channel.inbox.lock());
             children.extend(
                 inbox
                     .values
@@ -235,7 +223,9 @@ unsafe fn snapshot_channel_slice(
     let mut state = match channel.state.try_lock() {
         Ok(state) => state,
         Err(std::sync::TryLockError::WouldBlock) => return TraceSliceProgress::Retry,
-        Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(poison)) => {
+            willow_abi::sync::recover_lock(Err(poison))
+        }
     };
     // The scan covers the logical queue `values ++ inbox`. Absorbing the inbox
     // and closing it keep that order, receives pop at the front (adjusting the
@@ -250,7 +240,9 @@ unsafe fn snapshot_channel_slice(
         match channel.inbox.try_lock() {
             Ok(inbox) => Some(inbox),
             Err(std::sync::TryLockError::WouldBlock) => return TraceSliceProgress::Retry,
-            Err(std::sync::TryLockError::Poisoned(poison)) => Some(poison.into_inner()),
+            Err(std::sync::TryLockError::Poisoned(poison)) => {
+                Some(willow_abi::sync::recover_lock(Err(poison)))
+            }
         }
     } else {
         None
@@ -365,10 +357,7 @@ pub(crate) fn young_channel_for_test(is_ref: bool) -> *mut u8 {
 /// inbox is closed, since a closed inbox is empty.
 fn absorb_inbox(channel: &ChannelCore, state: &mut WillowChannelState) {
     if state.inbox_open {
-        let mut inbox = channel
-            .inbox
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inbox = willow_abi::sync::recover_lock(channel.inbox.lock());
         append_inbox(state, &mut inbox);
     }
 }
@@ -391,10 +380,7 @@ fn append_inbox(state: &mut WillowChannelState, inbox: &mut Inbox) {
 /// value it held at the back of `values`.
 fn close_inbox(channel: &ChannelCore, state: &mut WillowChannelState) {
     if state.inbox_open {
-        let mut inbox = channel
-            .inbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inbox = willow_abi::sync::recover_lock(channel.inbox.lock());
         append_inbox(state, &mut inbox);
         inbox.open = false;
         channel
@@ -408,11 +394,7 @@ fn close_inbox(channel: &ChannelCore, state: &mut WillowChannelState) {
 /// unbounded channel.
 fn open_inbox_if_idle(channel: &ChannelCore, state: &mut WillowChannelState) {
     if !state.inbox_open && !state.closed && state.capacity.is_none() && state.waiters.is_empty() {
-        channel
-            .inbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .open = true;
+        willow_abi::sync::recover_lock(channel.inbox.lock()).open = true;
         channel
             .inbox_hint
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -519,10 +501,7 @@ unsafe fn channel_try_send_value(raw: *mut c_void, value: WillowChannelValue) ->
         .inbox_hint
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        let mut inbox = channel
-            .inbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inbox = willow_abi::sync::recover_lock(channel.inbox.lock());
         if inbox.open {
             // Open implies unbounded, unclosed and no receive waiter: there is
             // no capacity, handoff or wake decision to make.
@@ -539,10 +518,7 @@ unsafe fn channel_try_send_value(raw: *mut c_void, value: WillowChannelValue) ->
     let current = crate::scheduler::willow_sched_current_task();
     crate::task::prepare_channel_wait_links();
     let (wake_receivers, wake_senders) = {
-        let mut state = channel
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(channel.state.lock());
         // A sender that found the inbox closed may run after it reopened:
         // queue behind the values it holds.
         absorb_inbox(channel, &mut state);
@@ -652,10 +628,7 @@ pub(crate) fn purge_task_from_tokens(
         // cleanup.
         let channel = unsafe { &*(address as *const ChannelCore) };
         {
-            let mut state = channel
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = willow_abi::sync::recover_lock(channel.state.lock());
             for owner in owners {
                 remove_exact(&mut state, task_id, owner);
             }
@@ -832,10 +805,7 @@ fn reserve_waiter_batch<const N: usize>(
     candidates: &mut [WakeCandidate; N],
 ) -> (usize, bool, bool) {
     crate::observation::record(crate::observation::Event::ChannelReserveLocks, 1);
-    let mut state = channel
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
     reserve_waiter_batch_locked(channel, &mut state, receive, candidates)
 }
 
@@ -907,10 +877,7 @@ fn publish_waiter_batch(
         if crate::scheduler::wake_channel_owner(*task) {
             return false;
         }
-        let mut state = channel
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(channel.state.lock());
         remove_exact(&mut state, *task, *owner);
         return true;
     }
@@ -925,10 +892,7 @@ fn publish_waiter_batch(
     // Scheduler results are shard-ordered. Index failures rather than rescanning
     // candidates for each terminal task; allocate only on this uncommon path.
     let terminal: HashSet<_> = scratch.terminal.iter().copied().collect();
-    let mut state = channel
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
     for &(task, owner) in candidates {
         if terminal.contains(&task) {
             remove_exact(&mut state, task, owner);
@@ -1054,10 +1018,7 @@ fn drain_waiters(
 fn wake_closed_empty(channel: &ChannelCore) {
     let mut wake = HashSet::new();
     {
-        let mut state = channel
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(channel.state.lock());
         if !state.closed || !state.values.is_empty() {
             return;
         }
@@ -1174,10 +1135,7 @@ fn try_recv_or_closed(
     current: u64,
 ) -> std::task::Poll<Option<WillowChannelValue>> {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    let mut state = channel
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
     refill_from_inbox(channel, &mut state);
     if let Some(value) = take_value(raw, &mut state, current) {
         open_inbox_if_idle(channel, &mut state);

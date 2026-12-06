@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Spawn evaluates its operands in the parent before publishing the child.
 #[allow(dead_code, reason = "Reuse the focused integration process harness")]
 #[path = "integration/support.rs"]

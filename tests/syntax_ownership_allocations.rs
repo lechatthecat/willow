@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Deterministic allocation evidence for syntax ownership.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

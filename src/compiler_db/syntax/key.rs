@@ -336,7 +336,10 @@ impl SerializeMap for Compound<'_> {
         self.element(v)?;
         let entry = self.writer.bytes.split_off(self.start);
         let spans = self.writer.spans.split_off(self.span_start);
-        self.map.as_mut().unwrap().push((entry, spans));
+        self.map
+            .as_mut()
+            .expect("SerializeMap is constructed with a map-entry buffer")
+            .push((entry, spans));
         Ok(())
     }
     fn end(self) -> Result<(), Error> {

@@ -146,7 +146,9 @@ fn execute(options: Options, warnings: &mut usize) -> Result<Value> {
         let prepared = workspace.prepare_parallel(
             &entry,
             project,
-            options.revision.unwrap(),
+            options
+                .revision
+                .expect("option validation requires a revision whenever preparation is requested"),
             options.prepare,
             willow_compiler::ai::edit::ChangeFormat::Diff,
             &mut emitter,
@@ -202,8 +204,14 @@ fn execute(options: Options, warnings: &mut usize) -> Result<Value> {
     report.present(options.all, options.unknown, options.explain);
     let mut result = serde_json::to_value(report)?;
     let mut unavailable_sources = HashMap::new();
-    for candidate in result["candidates"].as_array_mut().unwrap() {
-        for at in candidate["spans"].as_array_mut().unwrap() {
+    for candidate in result["candidates"]
+        .as_array_mut()
+        .expect("serialized suggestion reports contain a candidates array")
+    {
+        for at in candidate["spans"]
+            .as_array_mut()
+            .expect("serialized suggestion candidates contain a spans array")
+        {
             display(
                 at,
                 &root,
@@ -212,7 +220,10 @@ fn execute(options: Options, warnings: &mut usize) -> Result<Value> {
                 &mut unavailable_sources,
             );
         }
-        for obligation in candidate["obligations"].as_array_mut().unwrap() {
+        for obligation in candidate["obligations"]
+            .as_array_mut()
+            .expect("serialized suggestion candidates contain an obligations array")
+        {
             for key in ["witness", "origin"] {
                 if !obligation[key].is_null() {
                     display(
@@ -239,8 +250,13 @@ fn display(
     session: &mut DirectSession,
     unavailable_sources: &mut HashMap<String, String>,
 ) {
-    let path = at["path"].as_str().unwrap();
-    let start = at["start"].as_u64().unwrap() as usize;
+    let path = at["path"]
+        .as_str()
+        .expect("serialized source locations contain a string path");
+    let start = at["start"]
+        .as_u64()
+        .expect("serialized source locations contain an unsigned start offset")
+        as usize;
     // Reuse the direct CLI's revision-checked embedded source mapping and Unicode
     // index. Cache failed loads too, so repeated evidence never repeats file I/O.
     let position = if let Some(reason) = unavailable_sources.get(path) {
@@ -276,7 +292,9 @@ fn display(
 }
 
 fn human_location(at: &Value) -> String {
-    let path = at["path"].as_str().unwrap();
+    let path = at["path"]
+        .as_str()
+        .expect("serialized source locations contain a string path");
     match (at["line"].as_u64(), at["column"].as_u64()) {
         (Some(line), Some(column)) => format!("{path}:{line}:{column}"),
         _ => format!(
@@ -323,25 +341,52 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     } else if exit != 0 {
         eprintln!("{}", value.get("message").unwrap_or(&value["result"]));
     } else if let Some(candidates) = value["result"]["candidates"].as_array() {
-        println!("{}", value["result"]["guidance"].as_str().unwrap());
+        println!(
+            "{}",
+            value["result"]["guidance"]
+                .as_str()
+                .expect("suggestion results serialize this field as a string")
+        );
         for identity in ["revision", "compiler", "configuration"] {
-            println!("{identity}={}", value["result"][identity].as_str().unwrap());
+            println!(
+                "{identity}={}",
+                value["result"][identity]
+                    .as_str()
+                    .expect("suggestion results serialize this field as a string")
+            );
         }
         for candidate in candidates {
             println!(
                 "{} {} [{}] benefit={}",
-                candidate["eligibility"].as_str().unwrap(),
-                candidate["selector"].as_str().unwrap(),
-                candidate["id"].as_str().unwrap(),
-                candidate["profitability"].as_str().unwrap()
+                candidate["eligibility"]
+                    .as_str()
+                    .expect("suggestion results serialize this field as a string"),
+                candidate["selector"]
+                    .as_str()
+                    .expect("suggestion results serialize this field as a string"),
+                candidate["id"]
+                    .as_str()
+                    .expect("suggestion results serialize this field as a string"),
+                candidate["profitability"]
+                    .as_str()
+                    .expect("suggestion results serialize this field as a string")
             );
-            for obligation in candidate["obligations"].as_array().unwrap() {
+            for obligation in candidate["obligations"]
+                .as_array()
+                .expect("serialized suggestion candidates contain an obligations array")
+            {
                 println!(
                     "  {} {} at {}: {}",
-                    obligation["status"].as_str().unwrap(),
-                    obligation["reason_code"].as_str().unwrap(),
+                    obligation["status"]
+                        .as_str()
+                        .expect("suggestion results serialize this field as a string"),
+                    obligation["reason_code"]
+                        .as_str()
+                        .expect("suggestion results serialize this field as a string"),
                     human_location(&obligation["witness"]),
-                    obligation["detail"].as_str().unwrap()
+                    obligation["detail"]
+                        .as_str()
+                        .expect("suggestion results serialize this field as a string")
                 );
                 if !obligation["origin"].is_null() {
                     println!("    origin {}", human_location(&obligation["origin"]));

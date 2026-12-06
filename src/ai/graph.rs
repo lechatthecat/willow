@@ -271,7 +271,10 @@ impl Snapshot {
             "source position resolves to {} functions",
             candidates.len()
         );
-        Ok(*candidates.values().next().unwrap())
+        Ok(*candidates
+            .values()
+            .next()
+            .expect("source resolution verified exactly one candidate"))
     }
     pub fn check_revision(&self, revision: Option<&str>) -> Result<()> {
         ensure!(

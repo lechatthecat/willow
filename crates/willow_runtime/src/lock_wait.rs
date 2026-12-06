@@ -363,9 +363,7 @@ impl AsyncLockState {
     }
 
     fn inner(&self) -> MutexGuard<'_, LockStateInner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        willow_abi::sync::recover_lock(self.inner.lock())
     }
 
     /// Take the lock without contention: no owner and nobody queued ahead

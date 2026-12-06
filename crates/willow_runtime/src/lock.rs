@@ -24,7 +24,6 @@
 
 use std::os::raw::c_void;
 use std::sync::Mutex as StdMutex;
-use std::sync::PoisonError;
 use std::sync::RwLock as StdRwLock;
 
 use crate::gc::{GcObjectKind, GcStoreDestination, NativeGcRegistration, NativeGcType};
@@ -63,7 +62,7 @@ unsafe fn trace_blocking_cell(payload: *mut u8, slots: &mut Vec<*mut *mut u8>) {
     if !cell.is_ref {
         return;
     }
-    let mut word = cell.value.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut word = willow_abi::sync::recover_lock(cell.value.lock());
     if *word != 0 {
         slots.push((&mut *word as *mut i64).cast::<*mut u8>());
     }
@@ -92,7 +91,9 @@ unsafe fn snapshot_blocking_cell_slice(
         let word = match cell.value.try_lock() {
             Ok(word) => word,
             Err(std::sync::TryLockError::WouldBlock) => return TraceSliceProgress::Retry,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                willow_abi::sync::recover_lock(Err(error))
+            }
         };
         children.push(*word as *mut u8);
     }
@@ -104,7 +105,7 @@ unsafe fn snapshot_blocking_cell(payload: *mut u8, children: &mut Vec<*mut u8>) 
     // size.
     let cell = unsafe { &*(payload as *const WillowBlockingCell) };
     if cell.is_ref {
-        let word = cell.value.lock().unwrap_or_else(PoisonError::into_inner);
+        let word = willow_abi::sync::recover_lock(cell.value.lock());
         children.push(*word as *mut u8);
     }
 }
@@ -131,7 +132,7 @@ unsafe fn trace_blocking_rw_cell(payload: *mut u8, slots: &mut Vec<*mut *mut u8>
     if !cell.is_ref {
         return;
     }
-    let mut word = cell.value.write().unwrap_or_else(PoisonError::into_inner);
+    let mut word = willow_abi::sync::recover_lock(cell.value.write());
     if *word != 0 {
         slots.push((&mut *word as *mut i64).cast::<*mut u8>());
     }
@@ -158,7 +159,9 @@ unsafe fn snapshot_blocking_rw_cell_slice(
         let word = match cell.value.try_read() {
             Ok(word) => word,
             Err(std::sync::TryLockError::WouldBlock) => return TraceSliceProgress::Retry,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                willow_abi::sync::recover_lock(Err(error))
+            }
         };
         children.push(*word as *mut u8);
     }
@@ -170,7 +173,7 @@ unsafe fn snapshot_blocking_rw_cell(payload: *mut u8, children: &mut Vec<*mut u8
     // size.
     let cell = unsafe { &*(payload as *const WillowBlockingRwCell) };
     if cell.is_ref {
-        let word = cell.value.read().unwrap_or_else(PoisonError::into_inner);
+        let word = willow_abi::sync::recover_lock(cell.value.read());
         children.push(*word as *mut u8);
     }
 }
@@ -326,9 +329,7 @@ pub unsafe extern "C" fn willow_blocking_cell_new(value: i64, is_ref: i64) -> *m
 pub unsafe extern "C" fn willow_blocking_cell_get(raw: *mut c_void) -> i64 {
     // SAFETY: The caller keeps the matching constructor’s initialized WillowBlockingCell live.
     let m = unsafe { &*raw.cast::<WillowBlockingCell>() };
-    *m.value
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    *willow_abi::sync::recover_lock(m.value.lock())
 }
 
 /// # Safety
@@ -340,10 +341,7 @@ pub unsafe extern "C" fn willow_blocking_cell_get(raw: *mut c_void) -> i64 {
 pub unsafe extern "C" fn willow_blocking_cell_set(raw: *mut c_void, value: i64) {
     // SAFETY: The caller keeps the matching constructor’s initialized WillowBlockingCell live.
     let m = unsafe { &*raw.cast::<WillowBlockingCell>() };
-    let mut slot = m
-        .value
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = willow_abi::sync::recover_lock(m.value.lock());
     if m.is_ref {
         // Keep the old-value load and the store in the same critical section.
         // The barrier only publishes work; it never traces or reaches a safepoint.
@@ -391,9 +389,7 @@ pub unsafe extern "C" fn willow_blocking_rw_cell_new(value: i64, is_ref: i64) ->
 pub unsafe extern "C" fn willow_blocking_rw_cell_read(raw: *mut c_void) -> i64 {
     // SAFETY: The caller keeps the matching constructor’s initialized WillowBlockingRwCell live.
     let r = unsafe { &*raw.cast::<WillowBlockingRwCell>() };
-    *r.value
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    *willow_abi::sync::recover_lock(r.value.read())
 }
 
 /// # Safety
@@ -405,10 +401,7 @@ pub unsafe extern "C" fn willow_blocking_rw_cell_read(raw: *mut c_void) -> i64 {
 pub unsafe extern "C" fn willow_blocking_rw_cell_write(raw: *mut c_void, value: i64) {
     // SAFETY: The caller keeps the matching constructor’s initialized WillowBlockingRwCell live.
     let r = unsafe { &*raw.cast::<WillowBlockingRwCell>() };
-    let mut slot = r
-        .value
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = willow_abi::sync::recover_lock(r.value.write());
     if r.is_ref {
         // SAFETY: The reference cell supplies its previous word and incoming value. This
         // destination asserts no header bits.

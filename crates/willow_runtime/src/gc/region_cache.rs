@@ -142,7 +142,10 @@ impl RegionStorageCache {
             .front()
             .is_some_and(|(_, age)| generation - age > GC_REGION_CACHE_IDLE_SWEEPS)
         {
-            let (chunk, _) = self.survivors.pop_front().unwrap();
+            let (chunk, _) = self
+                .survivors
+                .pop_front()
+                .expect("survivor queue front was checked before removal");
             self.retained_bytes -= chunk.capacity;
             stale.push((chunk.base, chunk.capacity));
         }

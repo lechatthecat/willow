@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Run with WILLOW_GC_TRACE=/tmp/willow-gc.ndjson to record paired cycle events.
 #![no_main]
 

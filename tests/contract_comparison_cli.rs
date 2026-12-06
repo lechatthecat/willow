@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Exercise production initialization, which unit-test symbol contexts can mask.
 use std::{fs, path::Path, process::Command};
 fn git(root: &Path, args: &[&str]) -> String {

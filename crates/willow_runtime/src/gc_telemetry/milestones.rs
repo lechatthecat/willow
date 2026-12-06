@@ -96,7 +96,7 @@ impl Milestones {
         result
     }
     pub(crate) fn begin(&self, epoch: u64) {
-        let mut state = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.0.lock());
         assert!(
             state.active.len() < 2,
             "collector nesting exceeds major plus minor"
@@ -118,7 +118,7 @@ impl Milestones {
     }
 
     pub(crate) fn reached(&self, stage: GcStage) {
-        let mut state = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.0.lock());
         let Some(epoch) = state.active.last().copied() else {
             return;
         };
@@ -146,7 +146,7 @@ impl Milestones {
     }
 
     pub(crate) fn abort(&self, epoch: u64) {
-        let mut state = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.0.lock());
         if let Some(index) = state.active.iter().position(|&active| active == epoch) {
             if let Some(record) = state.records.iter_mut().find(|r| r.epoch == epoch) {
                 record.aborted = 1;
@@ -159,7 +159,7 @@ impl Milestones {
     /// The quiescent runtime reset ends every cycle without publication; it also
     /// resets the collector phase, so no record may remain active across it.
     pub(crate) fn reset(&self) {
-        let mut state = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.0.lock());
         let State {
             active,
             finished,
@@ -179,7 +179,7 @@ impl Milestones {
     /// An unpublished predecessor in the same election is quiescent once a later
     /// cycle in that election completes.
     pub(crate) fn finished(&self, epoch: u64, nested: bool) {
-        let mut state = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.0.lock());
         if let Some(index) = state.active.iter().position(|&active| active == epoch) {
             state.active.remove(index);
         }
@@ -217,7 +217,7 @@ impl Milestones {
     /// Publication happens while releasing collector election, before a later
     /// collector can begin. Never attach quiescence to a newer epoch.
     pub(crate) fn quiescent(&self) {
-        let mut state = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.0.lock());
         // An unfinished cycle still active at release is published by its stage.
         let unfinished = state.active.pop();
         let finished = state.finished.take();
@@ -231,10 +231,7 @@ impl Milestones {
     }
 
     pub(crate) fn snapshot(&self) -> CycleMilestones {
-        self.state
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        willow_abi::sync::recover_lock(self.state.0.lock())
             .records
             .back()
             .copied()
@@ -244,16 +241,16 @@ impl Milestones {
     pub(crate) fn try_snapshot(&self) -> Option<CycleMilestones> {
         match self.state.0.try_lock() {
             Ok(state) => state.records.back().copied(),
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().records.back().copied(),
+            Err(std::sync::TryLockError::Poisoned(p)) => willow_abi::sync::recover_lock(Err(p))
+                .records
+                .back()
+                .copied(),
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
 
     pub(crate) fn record(&self, epoch: u64) -> Option<CycleMilestones> {
-        self.state
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        willow_abi::sync::recover_lock(self.state.0.lock())
             .records
             .iter()
             .find(|r| r.epoch == epoch)

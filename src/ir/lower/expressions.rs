@@ -645,7 +645,9 @@ fn lower_call_expr(
         }
         ctx.pop_scope();
         let value = if joined.len() == 1 {
-            joined.pop().unwrap()
+            joined
+                .pop()
+                .expect("single-result join has exactly one joined value")
         } else {
             HirExpr {
                 kind: HirExprKind::StaticCall {
@@ -1210,7 +1212,10 @@ fn lower_method_call_expr(
         args.extend(lower_value_args(&m.args, ctx)?);
         return Ok(HirExpr {
             kind: native_call_kind(target, args),
-            ty: checked_type.clone().unwrap().into(),
+            ty: checked_type
+                .clone()
+                .expect("resolved native calls have a checked result type")
+                .into(),
             span: m.span,
         });
     }
@@ -1396,9 +1401,13 @@ fn lower_static_field_expr(
             HirExprKind::FnRef(
                 ctx.tables
                     .symbols
-                    .unwrap()
+                    .expect(
+                        "the preceding module-function lookup found this symbol table and module",
+                    )
                     .lookup_module(&s.class)
-                    .unwrap()
+                    .expect(
+                        "the preceding module-function lookup found this symbol table and module",
+                    )
                     .functions
                     .scope()
                     .lookup_id(&s.field),
@@ -1461,7 +1470,10 @@ fn lower_static_call_expr(
         let args = lower_value_args(&s.args, ctx)?;
         return Ok(HirExpr {
             kind: native_call_kind(target, args),
-            ty: checked_type.clone().unwrap().into(),
+            ty: checked_type
+                .clone()
+                .expect("resolved native calls have a checked result type")
+                .into(),
             span: s.span,
         });
     }

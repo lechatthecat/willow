@@ -455,10 +455,7 @@ impl ParallelRunState {
     /// is lowered, so a claim that reads
     /// the lowered intent also reads the stop.
     pub(super) fn publish_stop_if(&self, quiescent: impl FnOnce(&Self) -> bool) -> bool {
-        let _gate = self
-            .claim_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _gate = willow_abi::sync::recover_lock(self.claim_gate.lock());
         self.stop_intent.store(true, Ordering::SeqCst);
         // A shard is read in both passes. A claim resolving between its reads
         // changes its epoch; a claim entering after its first read sees the
@@ -717,7 +714,7 @@ pub(super) fn sched_run_parallel_in(
     // fast path; a competing drive may run arbitrarily long and collect.
     let mut pool = match owner.worker_pool.try_lock() {
         Ok(pool) => pool,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
         Err(std::sync::TryLockError::WouldBlock) => {
             let _relocation = crate::gc::RelocationSafeScope::enter();
             // SAFETY: Only the native pool mutex is accessed until this guard
@@ -726,7 +723,7 @@ pub(super) fn sched_run_parallel_in(
             let _idle = unsafe { crate::gc::IdleMutator::enter_in(owner) };
             #[cfg(test)]
             crate::test_sync::reached("parallel_drive_ownership_wait");
-            owner.worker_pool.lock().unwrap_or_else(|p| p.into_inner())
+            willow_abi::sync::recover_lock(owner.worker_pool.lock())
         }
     };
     // `static mut` storage is safe while the entry task runs alone, so such a
@@ -1098,7 +1095,7 @@ fn claim_ready_with_handoff(
                 let lock = crate::test_sync::lock(&state.claim_gate, "scheduler_claim_gate");
                 #[cfg(not(test))]
                 let lock = state.claim_gate.lock();
-                lock.unwrap_or_else(|poisoned| poisoned.into_inner())
+                willow_abi::sync::recover_lock(lock)
             });
         if shared.is_some_and(|state| state.stop.load(Ordering::Acquire)) {
             drop(claim_guard);

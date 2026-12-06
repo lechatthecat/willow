@@ -92,7 +92,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .get_function_decl(native)
             .name
             .as_deref()
-            .unwrap();
+            .expect("registered native and task constructor functions have names");
         let role = if entry == abi::INIT_ENTRY {
             "init"
         } else {
@@ -131,7 +131,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .get_function_decl(fid)
             .name
             .as_deref()
-            .unwrap();
+            .expect("registered native and task constructor functions have names");
         let role = if initializing { "init" } else { "spawn" };
         let nested = self.nested_initializer(fid);
         let fid = nested.unwrap_or_else(|| self.func_ids[format!("{name}${role}").as_str()]);

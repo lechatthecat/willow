@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 use willow_compiler::diagnostics::ErrorCode;
 use willow_compiler::lexer::Lexer;
 use willow_compiler::parser::Parser;

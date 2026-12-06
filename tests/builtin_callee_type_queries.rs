@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Callee token types for builtin and source functions/methods.
 use willow_compiler::{
     CompilerOptions, CompilerSession,

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Guard the production configuration boundary across all cfg targets.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

@@ -79,7 +79,7 @@ pub unsafe extern "C" fn willow_debug_record_handle_output(
 ) {
     // SAFETY: generated code supplies immutable static metadata and valid UTF-8.
     let file = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(file, len)) };
-    let mut sites = SITES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut sites = willow_abi::sync::recover_lock(SITES.lock());
     // SAFETY: word zero is the root node offset of the compiler descriptor.
     let mut work = vec![Visit::Value(value, unsafe { *shape } as usize)];
     while let Some(visit) = work.pop() {
@@ -174,7 +174,7 @@ pub unsafe extern "C" fn willow_debug_report_handle_site(id: u64, name: *const u
     use std::io::Write;
     // SAFETY: Rust type names are valid UTF-8 with process lifetime.
     let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name, len)) };
-    let site = SITES.lock().unwrap_or_else(|p| p.into_inner()).get(id);
+    let site = willow_abi::sync::recover_lock(SITES.lock()).get(id);
     let mut stderr = std::io::stderr().lock();
     if let Some(site) = site {
         let _ = writeln!(stderr, "  {name} created at {}:{}", site.file, site.line);

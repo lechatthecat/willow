@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! R6 protocol, conservative boundary and read-only update acceptance tests.
 use serde_json::{Value, json};
 use std::{

@@ -67,7 +67,9 @@ impl AddressIndex {
             self.len = 1;
             return;
         };
-        let existing = self.search_leaf(start).unwrap();
+        let existing = self
+            .search_leaf(start)
+            .expect("nonempty address trie has a search leaf");
         let difference = self.nodes[existing].entry.0 ^ start;
         assert_ne!(difference, 0, "duplicate heap region start");
         let split_bit = usize::BITS - 1 - difference.leading_zeros();
@@ -77,7 +79,11 @@ impl AddressIndex {
         while self.nodes[index].bit.is_some_and(|bit| bit > split_bit) {
             path[depth] = index;
             depth += 1;
-            index = self.nodes[index].children[(start >> self.nodes[index].bit.unwrap()) & 1];
+            index = self.nodes[index].children[(start
+                >> self.nodes[index]
+                    .bit
+                    .expect("trie descent condition checked that the branch has a bit"))
+                & 1];
         }
         let leaf = self.leaf_node(start, value);
         let branch = (start >> split_bit) & 1;
@@ -95,7 +101,11 @@ impl AddressIndex {
             self.root = Some(split);
         } else {
             let parent = path[depth - 1];
-            let side = (start >> self.nodes[parent].bit.unwrap()) & 1;
+            let side = (start
+                >> self.nodes[parent]
+                    .bit
+                    .expect("recorded insertion ancestor is a branch with a split bit"))
+                & 1;
             self.nodes[parent].children[side] = split;
         }
         for &parent in path[..depth].iter().rev() {
@@ -150,14 +160,22 @@ impl AddressIndex {
             return;
         }
         let parent = path[depth - 1];
-        let side = (start >> self.nodes[parent].bit.unwrap()) & 1;
+        let side = (start
+            >> self.nodes[parent]
+                .bit
+                .expect("recorded removal parent is a branch with a split bit"))
+            & 1;
         let sibling = self.nodes[parent].children[1 - side];
         self.free.push(parent);
         if depth == 1 {
             self.root = Some(sibling);
         } else {
             let grandparent = path[depth - 2];
-            let side = (start >> self.nodes[grandparent].bit.unwrap()) & 1;
+            let side = (start
+                >> self.nodes[grandparent]
+                    .bit
+                    .expect("recorded removal grandparent is a branch with a split bit"))
+                & 1;
             self.nodes[grandparent].children[side] = sibling;
             for &ancestor in path[..depth - 1].iter().rev() {
                 self.refresh(ancestor);

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Temporary executable ownership through the real CLI, compiler and child.
 use std::{
     fs,

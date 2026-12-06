@@ -115,7 +115,7 @@ impl IdleWaiters {
         if self.registered.load(Ordering::SeqCst) == 0 {
             return 0;
         }
-        let mut list = self.list.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list = willow_abi::sync::recover_lock(self.list.lock());
         let mut count = 0;
         while let Some(index) = list.head {
             list.unlink(index);
@@ -141,7 +141,7 @@ impl IdleWaiters {
         if self.registered.load(Ordering::SeqCst) == 0 {
             return;
         }
-        let list = self.list.lock().unwrap_or_else(|p| p.into_inner());
+        let list = willow_abi::sync::recover_lock(self.list.lock());
         if let Some(index) = list.by_worker.get(worker).copied().flatten() {
             // The waiter sees the new generation and unlinks itself.
             list.slots[index].thread.unpark();
@@ -187,7 +187,7 @@ impl IdleWaiters {
         // are released, including both registration-race and timeout returns.
         let _idle_mutator = unsafe { crate::gc::IdleMutator::enter_in(owner) };
         let index = {
-            let mut list = self.list.lock().unwrap_or_else(|p| p.into_inner());
+            let mut list = willow_abi::sync::recover_lock(self.list.lock());
             self.registered.fetch_add(1, Ordering::SeqCst);
             if self.generation() != start {
                 self.registered.fetch_sub(1, Ordering::SeqCst);
@@ -210,7 +210,7 @@ impl IdleWaiters {
             } else {
                 std::thread::park();
             }
-            let list = self.list.lock().unwrap_or_else(|p| p.into_inner());
+            let list = willow_abi::sync::recover_lock(self.list.lock());
             if !list.slots[index].linked
                 || self.generation() != start
                 || deadline.is_some_and(|deadline| Instant::now() >= deadline)
@@ -219,7 +219,7 @@ impl IdleWaiters {
             }
             // park_timeout may return spuriously or consume another user's token.
         }
-        let mut list = self.list.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list = willow_abi::sync::recover_lock(self.list.lock());
         if list.slots[index].linked {
             list.unlink(index);
             self.registered.fetch_sub(1, Ordering::SeqCst);

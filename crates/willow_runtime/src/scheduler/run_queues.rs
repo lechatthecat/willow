@@ -308,12 +308,8 @@ impl Drop for LocalOwnerGuard<'_> {
         if self.active {
             let owner =
                 LOCAL_QUEUE_OWNER.with(|slot| slot.borrow_mut().take().expect("owner missing"));
-            *self.queue.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner.worker);
-            *self
-                .queue
-                .spawned_owner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(owner.spawned);
+            *willow_abi::sync::recover_lock(self.queue.owner.lock()) = Some(owner.worker);
+            *willow_abi::sync::recover_lock(self.queue.spawned_owner.lock()) = Some(owner.spawned);
         }
     }
 }
@@ -357,12 +353,9 @@ impl RunQueues {
         if LOCAL_QUEUE_OWNER.with(|slot| slot.borrow().is_some()) {
             return f();
         }
-        let taken = queue.owner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let taken = willow_abi::sync::recover_lock(queue.owner.lock()).take();
         let Some(owner) = taken else { return f() };
-        let spawned = queue
-            .spawned_owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let spawned = willow_abi::sync::recover_lock(queue.spawned_owner.lock())
             .take()
             .expect("the spawn lane travels with the queue owner");
         LOCAL_QUEUE_OWNER.with(|slot| {
@@ -769,7 +762,7 @@ impl RunQueues {
                 {
                     Some(Self::remove_from_owner(&owner.worker, &queue.len, id))
                 } else {
-                    let owner = queue.owner.lock().unwrap_or_else(|e| e.into_inner());
+                    let owner = willow_abi::sync::recover_lock(queue.owner.lock());
                     owner
                         .as_ref()
                         .map(|worker| Self::remove_from_owner(worker, &queue.len, id))

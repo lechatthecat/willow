@@ -190,7 +190,9 @@ impl<'a> Analysis<'a> {
                     lambda_scopes.push((std::mem::take(&mut loops), std::mem::take(&mut owners)));
                 }
                 AstEvent::ExitExpr(Expr::Lambda(_)) => {
-                    (loops, owners) = lambda_scopes.pop().unwrap();
+                    (loops, owners) = lambda_scopes
+                        .pop()
+                        .expect("lambda exit matches a saved outer capture state");
                 }
                 AstEvent::Expr(Expr::Call(_) | Expr::MethodCall(_) | Expr::StaticCall(_)) => {
                     for &id in loops.iter().rev() {

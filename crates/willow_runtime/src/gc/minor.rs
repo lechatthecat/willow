@@ -170,14 +170,9 @@ impl<'a> MinorCollector<'a> {
         let source_chunks = state.tlab_chunks.len();
         let count_shared = state.published_young_bytes != 0;
         let track_owners = super::publish::tracks_owners(owner).then(|| {
-            std::mem::take(
-                &mut *owner
-                    .gc
-                    .publication
-                    .handed_over_owners
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            )
+            std::mem::take(&mut *willow_abi::sync::recover_lock(
+                owner.gc.publication.handed_over_owners.lock(),
+            ))
         });
         let mut collector = Self {
             owner,
@@ -507,7 +502,9 @@ impl<'a> MinorCollector<'a> {
             self.state.survivor_stats.survivor_space_reserved += GC_TLAB_CHUNK_SIZE as u64;
             self.survivor_destination = Some(index);
         }
-        let chunk = &mut self.state.tlab_chunks[self.survivor_destination.unwrap()];
+        let chunk = &mut self.state.tlab_chunks[self
+            .survivor_destination
+            .expect("survivor allocation selected or installed a destination chunk")];
         // SAFETY: The stopped collector owns the live source and a distinct aligned span of
         // its full size. It transfers descriptor ownership to this destination.
         let target = unsafe {
@@ -625,7 +622,10 @@ impl<'a> MinorCollector<'a> {
         // hooks contain managed payloads. Most entries of a growing old array
         // already point to old objects: reject them before probing the nursery
         // page index. This is the same header proof used after scan_slot below.
-        let object = HeapObject::from_payload(GcPayload::from_raw(payload).unwrap());
+        let object = HeapObject::from_payload(
+            GcPayload::from_raw(payload)
+                .expect("evacuation rejected null before constructing a payload"),
+        );
         if object.generation() == GC_GENERATION_OLD {
             return payload;
         }
@@ -926,7 +926,10 @@ impl<'a> MinorCollector<'a> {
     /// Scan only the recorded cards of a card-remembered old buffer. A buffer
     /// whose trace hook was replaced falls back to a whole-owner scan.
     fn scan_remembered_cards(&mut self, owner: usize, cards: Vec<usize>) {
-        let object = HeapObject::from_payload(GcPayload::from_raw(owner as *mut u8).unwrap());
+        let object = HeapObject::from_payload(
+            GcPayload::from_raw(owner as *mut u8)
+                .expect("remembered card owner is a non-null managed payload"),
+        );
         let metadata = object.trace_metadata();
         let range = (metadata.gc_ref_mask == 0)
             // SAFETY: The remembered old buffer cannot move during a minor. Stopped
@@ -1008,20 +1011,10 @@ impl<'a> MinorCollector<'a> {
                 retain(object.addr(), true);
                 Some(object)
             });
-            for &address in cycle
-                .deferred
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-            {
+            for &address in willow_abi::sync::recover_lock(cycle.deferred.lock()).iter() {
                 retain(address, true);
             }
-            for &address in cycle
-                .unindexed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-            {
+            for &address in willow_abi::sync::recover_lock(cycle.unindexed.lock()).iter() {
                 retain(address, true);
             }
             for chunk in &self.state.tlab_chunks {
@@ -1095,8 +1088,11 @@ impl<'a> MinorCollector<'a> {
         for owner in whole {
             // The set was taken; `scan_object` re-remembers owners that keep
             // a young child after this collection.
-            HeapObject::from_payload(GcPayload::from_raw(owner as *mut u8).unwrap())
-                .set_remembered(false);
+            HeapObject::from_payload(
+                GcPayload::from_raw(owner as *mut u8)
+                    .expect("remembered owner registry contains non-null managed payloads"),
+            )
+            .set_remembered(false);
             self.pin_root(owner as *mut u8, PinSource::RememberedOwner);
         }
         for (owner, cards) in carded {
@@ -1144,15 +1140,9 @@ impl<'a> MinorCollector<'a> {
                 crate::gc_mark_queue::ObjectRef::from_addr(address)
             });
             cycle.remap_recovery_native_retries(remap);
-            let mut deferred = cycle
-                .deferred
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut deferred = willow_abi::sync::recover_lock(cycle.deferred.lock());
             *deferred = deferred.iter().copied().filter_map(&remap).collect();
-            let mut unindexed = cycle
-                .unindexed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut unindexed = willow_abi::sync::recover_lock(cycle.unindexed.lock());
             *unindexed = unindexed.iter().copied().filter_map(remap).collect();
             self.already_queued = already_queued;
         }
@@ -1270,7 +1260,7 @@ impl<'a> MinorCollector<'a> {
                     // SAFETY: indexed offsets name headers in the retired prefix.
                     let object =
                         HeapObject::from_raw(unsafe { base.add(usize::from(last)) }.cast())
-                            .unwrap();
+                            .expect("indexed TLAB header is non-null");
                     usize::from(last) + object.size() == used
                 }) && (used == 0) == offsets.is_empty(),
                 "minor collection requires a complete TLAB header index"
@@ -1386,15 +1376,20 @@ impl<'a> MinorCollector<'a> {
                 if self.already_queued.contains(&address) {
                     continue;
                 }
-                let object =
-                    HeapObject::from_payload(GcPayload::from_raw(address as *mut u8).unwrap());
+                let object = HeapObject::from_payload(
+                    GcPayload::from_raw(address as *mut u8)
+                        .expect("published cycle address identifies a non-null managed payload"),
+                );
                 let metadata = object.trace_metadata();
                 if !self.registry.trace.contains_key(&metadata.type_id)
                     && cycle.account_scanned_inline(metadata, &mut scanned_work)
                 {
                     continue;
                 }
-                pending.push(crate::gc_mark_queue::ObjectRef::from_addr(address).unwrap());
+                pending.push(
+                    crate::gc_mark_queue::ObjectRef::from_addr(address)
+                        .expect("published cycle address identifies a non-null managed payload"),
+                );
                 if pending.len() == PUBLICATION_BATCH_SIZE {
                     cycle
                         .queue
@@ -1425,10 +1420,7 @@ impl<'a> MinorCollector<'a> {
                 let cpu = publication_cpu_start.and_then(|start| {
                     crate::gc_telemetry::workers::thread_cpu_ns()?.checked_sub(start)
                 });
-                let mut total = cycle
-                    .work
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut total = willow_abi::sync::recover_lock(cycle.work.lock());
                 total.collector_mark_cpu_ns =
                     total.collector_mark_cpu_ns.saturating_add(cpu.unwrap_or(0));
                 if let Some(cpu) = cpu.and_then(|cpu| total.cpu_ns.checked_add(cpu)) {
@@ -1497,7 +1489,8 @@ impl<'a> MinorCollector<'a> {
             let offset = index * GC_REGION_MARK_GRANULE;
             assert_eq!(offset, expected, "generated TLAB header was not published");
             // SAFETY: `offset` ends the previous object inside the prefix.
-            let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast()).unwrap();
+            let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast())
+                .expect("published TLAB start bit names a non-null header");
             assert!(
                 object.allocated()
                     && object.generation() == GC_GENERATION_YOUNG
@@ -1529,8 +1522,8 @@ impl<'a> MinorCollector<'a> {
         let budget = super::region_cache_budget(self.state);
         // SAFETY: all source objects are dead or moved, and its extent was removed above.
         if let Some(chunk) = unsafe { self.state.region_cache.retain_survivor(chunk, budget) } {
-            let layout =
-                Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>()).unwrap();
+            let layout = Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>())
+                .expect("released survivor capacity reconstructs its original allocation layout");
             // SAFETY: The owner releases this block once with the same base and Layout used to
             // allocate it.
             unsafe { dealloc(chunk.base, layout) };
@@ -1628,11 +1621,7 @@ fn minor_collect_with_roots(
     // the complete registry here would revisit every suspended task each minor.
     drop(root_scan);
     let registry = super::registry::minor_registry_snapshot_in(&owner.gc);
-    let mut state = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     owner.gc.runtime_roots.drain_pending(|address| {
         // A root may have been removed after transferring the owner elsewhere.
         // Pending addresses are obligations, not retention: under the heap lock
@@ -1651,7 +1640,7 @@ fn minor_collect_with_roots(
         state.survivor_stats.deferred_minor_collections += 1;
         let end = state
             .minor_deferral_start_bytes
-            .unwrap()
+            .expect("minor deferral initializes the allocation-clock start")
             .saturating_add(state.minor_deferral_budget_bytes);
         state.minor_retry_bytes = state
             .young_allocation_clock
@@ -1670,17 +1659,16 @@ fn minor_collect_with_roots(
         panic!("willow gc: write barrier verification failed: {message}");
     }
     if owner.diagnostics.publication_verifier_enabled()
-        && let Err(message) = super::validation::verify_publication(
-            &state,
-            &registry.trace,
-            |address| owner.gc.publication.parked_contains(address),
-            &owner
-                .gc
-                .publication
-                .handed_over_owners
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        && let Err(message) = {
+            let owners =
+                willow_abi::sync::recover_lock(owner.gc.publication.handed_over_owners.lock());
+            super::validation::verify_publication(
+                &state,
+                &registry.trace,
+                |address| owner.gc.publication.parked_contains(address),
+                &owners,
+            )
+        }
     {
         crate::gc_telemetry::failure_record::emit_in(owner, "invariant", &message);
         panic!("willow gc: publication verification failed: {message}");
@@ -1842,11 +1830,7 @@ fn collect_stopped(
     stop_work: &mut crate::gc_telemetry::stops::StopWorkV2,
 ) -> Option<(u64, u64, crate::gc_telemetry::MarkWork)> {
     {
-        let mut state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         assert!(
             state.sweeping.is_none(),
             "minor relocation must wait for old sweep finalization"
@@ -1864,11 +1848,7 @@ fn collect_stopped(
     let roots = minor_stack_roots(coord);
     drop(root_scan);
     let result = minor_collect_with_roots(owner, roots, force_pin, stop_work);
-    if let Some(cycle) = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    if let Some(cycle) = willow_abi::sync::recover_lock(owner.gc.heap.lock())
         .concurrent_cycle
         .as_ref()
         && !cycle
@@ -2054,8 +2034,8 @@ fn admit_survivor_chunk_in(owner: &crate::runtime::Runtime, state: &mut GcState)
         super::note_reservation_growth_in(owner, state);
         return true;
     }
-    let layout =
-        Layout::from_size_align(GC_TLAB_CHUNK_SIZE, std::mem::align_of::<GcHeader>()).unwrap();
+    let layout = Layout::from_size_align(GC_TLAB_CHUNK_SIZE, std::mem::align_of::<GcHeader>())
+        .expect("fixed TLAB chunk size and header alignment form a valid layout");
     // SAFETY: valid aligned region; release_survivor_reserve or the normal
     // chunk sweep owns it. Only initialized object starts below `used` are
     // readable: evacuation writes the full header and copies the full payload
@@ -2092,8 +2072,8 @@ pub(super) fn release_survivor_reserve(state: &mut GcState) {
         let budget = super::region_cache_budget(state);
         // SAFETY: unused reserve chunks never contained published objects.
         if let Some(chunk) = unsafe { state.region_cache.retain_survivor(chunk, budget) } {
-            let layout =
-                Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>()).unwrap();
+            let layout = Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>())
+                .expect("survivor reserve capacity reconstructs its original allocation layout");
             // SAFETY: The owner releases this block once with the same base and Layout used to
             // allocate it.
             unsafe { dealloc(chunk.base, layout) };
@@ -2108,20 +2088,17 @@ struct SurvivorAdmission<'a> {
 }
 impl<'a> SurvivorAdmission<'a> {
     fn new(owner: &'a crate::runtime::Runtime) -> Self {
-        prepare_survivor_reserve_in(
-            owner,
-            &mut owner
-                .gc
-                .heap
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        {
+            let mut heap = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+            prepare_survivor_reserve_in(owner, &mut heap);
+        }
         Self { owner: &owner.gc }
     }
 }
 impl Drop for SurvivorAdmission<'_> {
     fn drop(&mut self) {
-        release_survivor_reserve(&mut self.owner.heap.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut heap = willow_abi::sync::recover_lock(self.owner.heap.lock());
+        release_survivor_reserve(&mut heap);
     }
 }
 

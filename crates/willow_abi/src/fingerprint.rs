@@ -275,7 +275,12 @@ const fn hash_contract(
         let mut field = 0;
         while field < layout.fields().len() {
             hash.string(layout.fields()[field]);
-            hash.word(layout.field_offset(field, pointer_bytes).unwrap() as u64);
+            hash.word(
+                layout
+                    .field_offset(field, pointer_bytes)
+                    .expect("field index is bounded by the ABI layout field count")
+                    as u64,
+            );
             field += 1;
         }
         i += 1;

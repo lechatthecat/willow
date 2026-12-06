@@ -72,10 +72,7 @@ impl Domain {
 
     pub(crate) fn release_bound(&self) -> u64 {
         let epoch = self.current_epoch();
-        let slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let slots = willow_abi::sync::recover_lock(self.slots.lock());
         slots
             .iter()
             .map(|slot| slot.epoch.load(Ordering::Acquire))
@@ -127,10 +124,7 @@ struct ThreadUnit<'a> {
 
 impl<'a> ThreadUnit<'a> {
     fn register(domain: &'a Domain) -> Self {
-        let mut slots = domain
-            .slots
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut slots = willow_abi::sync::recover_lock(domain.slots.lock());
         let slot = Arc::new(EpochSlot {
             epoch: AtomicU64::new(IDLE),
             index: AtomicUsize::new(slots.len()),
@@ -165,11 +159,7 @@ impl<'a> ThreadUnit<'a> {
 impl Drop for ThreadUnit<'_> {
     fn drop(&mut self) {
         self.slot.epoch.store(IDLE, Ordering::Release);
-        let mut slots = self
-            .domain
-            .slots
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut slots = willow_abi::sync::recover_lock(self.domain.slots.lock());
         let index = self.slot.index.load(Ordering::Relaxed);
         slots.swap_remove(index);
         if let Some(moved) = slots.get(index) {

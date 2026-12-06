@@ -428,7 +428,9 @@ pub fn prepare_request(
             let ranges = SourceRanges::new(&source)?;
             files.insert(body.path.clone(), (source, names, 0usize, ranges));
         }
-        let (source, names, ordinal, ranges) = files.get_mut(&body.path).unwrap();
+        let (source, names, ordinal, ranges) = files
+            .get_mut(&body.path)
+            .expect("the source file cache was populated before preparing its edits");
         // query emits each body in source order; filtering and grouping retain it.
         ensure!(
             candidates

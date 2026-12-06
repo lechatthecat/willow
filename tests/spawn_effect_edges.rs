@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 use willow_compiler::semantic::{
     call_graph::{CallGraph, CallSites},
     effects::{EffectProblem, RuntimeEffects},

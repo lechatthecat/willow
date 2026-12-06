@@ -81,14 +81,14 @@ impl Measurements {
         }
     }
     pub(crate) fn snapshot(&self) -> MeasurementsV3 {
-        let mut stats = *self.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stats = *willow_abi::sync::recover_lock(self.stats.lock());
         stats.worker_threads = self.threads.load(Ordering::Acquire);
         stats.worker_busy = self.busy.load(Ordering::Acquire);
         stats.worker_idle = stats.worker_threads.saturating_sub(stats.worker_busy);
         stats
     }
     pub(crate) fn completed(&self, work: MarkWork, reclaimed: u64) {
-        let mut s = self.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = willow_abi::sync::recover_lock(self.stats.lock());
         s.mark_cpu_ns = s.mark_cpu_ns.saturating_add(work.cpu_ns);
         s.mark_cpu_missing_cycles = s
             .mark_cpu_missing_cycles
@@ -96,7 +96,7 @@ impl Measurements {
         s.reclaimed_bytes = s.reclaimed_bytes.saturating_add(reclaimed);
     }
     pub(crate) fn reset(&self) {
-        *self.stats.lock().unwrap_or_else(|p| p.into_inner()) = MeasurementsV3::default();
+        *willow_abi::sync::recover_lock(self.stats.lock()) = MeasurementsV3::default();
     }
 }
 fn default_owner() -> &'static Measurements {
@@ -189,7 +189,7 @@ impl Drop for Span<'_> {
         } else {
             None
         };
-        let mut s = self.owner.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = willow_abi::sync::recover_lock(self.owner.stats.lock());
         match self.phase {
             Phase::Roots => {
                 s.root_scan_ns = s.root_scan_ns.saturating_add(ns);

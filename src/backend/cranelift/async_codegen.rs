@@ -895,7 +895,7 @@ impl UnitCodegenContext<'_> {
             .get_function_decl(public)
             .name
             .as_deref()
-            .unwrap()
+            .expect("public continuation functions are declared with names")
             .to_owned();
         let ctor_fid = self.func_ids[format!("{symbol}$init_nested").as_str()];
         let init_fid = self.func_ids[format!("{symbol}$init").as_str()];
@@ -1331,7 +1331,7 @@ impl UnitCodegenContext<'_> {
                 "  continuation_frame name={name} file={} line={} col={}\n  suspends=true",
                 self.source_file, f.span.line, f.span.col
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
             for block in &body.lir.blocks {
                 if matches!(
                     block.terminator,
@@ -1348,7 +1348,7 @@ impl UnitCodegenContext<'_> {
                         "  suspension block={} line={} col={}",
                         block.id.0, span.line, span.col
                     )
-                    .unwrap();
+                    .expect("formatting into a String cannot fail");
                 }
             }
         }
@@ -1981,9 +1981,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .roots
             .coop_shadow_roots
             .as_ref()
-            .unwrap()
+            .expect("cooperative safepoints initialize shadow roots and their poll counter")
             .poll_counter
-            .unwrap();
+            .expect("cooperative safepoints initialize shadow roots and their poll counter");
         let fast = self.builder.create_block();
         let slow = self.builder.create_block();
         self.builder.set_cold_block(slow);

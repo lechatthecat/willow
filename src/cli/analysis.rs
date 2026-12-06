@@ -157,8 +157,11 @@ impl AnalysisCommand {
             .analysis_with_emitter(emitter)?;
         if self.operation == "query" {
             let workspace = snapshot.workspace.clone();
-            let requests: Vec<serde_json::Value> =
-                serde_json::from_slice(&std::fs::read(self.requests.as_ref().unwrap())?)?;
+            let requests: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(
+                self.requests
+                    .as_ref()
+                    .expect("query option validation requires a requests path"),
+            )?)?;
             let mut session = willow_compiler::ai::QuerySession::new(snapshot)?;
             let mut results = Vec::with_capacity(requests.len());
             for mut request in requests {
@@ -186,7 +189,8 @@ impl AnalysisCommand {
                 snapshot
                     .resolve_position(
                         std::path::Path::new(&file),
-                        self.byte.unwrap(),
+                        self.byte
+                            .expect("source-position option validation requires a byte offset"),
                         self.revision.as_deref(),
                     )?
                     .id

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};
 

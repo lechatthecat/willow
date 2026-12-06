@@ -403,7 +403,11 @@ impl RuntimeTask {
             self.wait = None;
         }
         if self.channels.as_ref().is_some_and(|wait| wait.is_vacant()) {
-            recycle_wait_links(self.channels.take().unwrap());
+            recycle_wait_links(
+                self.channels
+                    .take()
+                    .expect("vacant channel wait links were checked as present"),
+            );
         }
     }
 
@@ -565,7 +569,11 @@ impl RuntimeTask {
                 return false;
             }
             wait.wait_channels.clear();
-            recycle_wait_links(self.channels.take().unwrap());
+            recycle_wait_links(
+                self.channels
+                    .take()
+                    .expect("matched channel token belongs to present wait links"),
+            );
             return true;
         }
         let Some(index) = wait.channel_index(token.key()) else {
@@ -578,12 +586,18 @@ impl RuntimeTask {
         if let Some(lookup) = &mut wait.channel_ownership_index {
             lookup.remove(&token.key());
             if let Some(moved) = wait.wait_channels.get(index) {
-                *lookup.get_mut(&moved.key()).unwrap() = index;
+                *lookup
+                    .get_mut(&moved.key())
+                    .expect("swap-removed channel ownership retains the moved token index") = index;
             }
         }
         if wait.wait_channels.is_empty() {
             wait.channel_ownership_index = None;
-            recycle_wait_links(self.channels.take().unwrap());
+            recycle_wait_links(
+                self.channels
+                    .take()
+                    .expect("emptied channel wait links remain present until recycling"),
+            );
         }
         true
     }

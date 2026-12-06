@@ -439,7 +439,8 @@ impl Analysis {
                     if w.owner.as_deref().is_some_and(|owner| owner != f.id) {
                         continue;
                     }
-                    let location = location.unwrap();
+                    let location = location
+                        .expect("witnesses without a location were handled as unavailable above");
                     let range = ranges.partition_point(|&(path, start, _)| {
                         (path, start) <= (location.path.as_str(), location.start)
                     });

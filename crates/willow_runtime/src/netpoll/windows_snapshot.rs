@@ -23,13 +23,18 @@ pub(super) fn fill_windows_sockets(
         events: WSA_POLL_READ,
         revents: 0,
     });
-    sockets.extend(poll.interest_counts.keys().map(|&fd| WsaPollFd {
-        fd: fd as usize,
-        events: match poll.merged_interest(fd).unwrap() {
-            IoInterest::Readable => WSA_POLL_READ,
-            IoInterest::Writable => WSA_POLL_WRITE,
-            IoInterest::ReadWrite => WSA_POLL_READ | WSA_POLL_WRITE,
-        },
-        revents: 0,
+    sockets.extend(poll.interest_counts.keys().map(|&fd| {
+        WsaPollFd {
+            fd: fd as usize,
+            events: match poll
+                .merged_interest(fd)
+                .expect("indexed descriptor has at least one registered I/O interest")
+            {
+                IoInterest::Readable => WSA_POLL_READ,
+                IoInterest::Writable => WSA_POLL_WRITE,
+                IoInterest::ReadWrite => WSA_POLL_READ | WSA_POLL_WRITE,
+            },
+            revents: 0,
+        }
     }));
 }

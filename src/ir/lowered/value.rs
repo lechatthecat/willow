@@ -454,7 +454,13 @@ pub fn is_overflow_checked_binary(op: &BinOp, rhs: &LirOperand, operand_ty: &Typ
         && match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Pow => true,
             BinOp::Shl | BinOp::Shr => !rhs.integer_value().is_some_and(|n| {
-                (0..i64::from(operand_ty.integer_layout().unwrap().bits)).contains(&n)
+                (0..i64::from(
+                    operand_ty
+                        .integer_layout()
+                        .expect("the preceding type guard verified an integer layout")
+                        .bits,
+                ))
+                    .contains(&n)
             }),
             _ => false,
         }
@@ -466,7 +472,9 @@ pub fn is_overflow_checked_unary(op: &UnaryOp, operand: &LirOperand, ty: &Type) 
     *op == UnaryOp::Neg
         && ty.integer_layout().is_some()
         && !operand.integer_value().is_some_and(|n| {
-            let layout = ty.integer_layout().unwrap();
+            let layout = ty
+                .integer_layout()
+                .expect("the preceding type guard verified an integer layout");
             layout.contains(-layout.value(n))
         })
 }

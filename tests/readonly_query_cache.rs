@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Separate-process proof that semantic CLI queries consume, but never publish,
 //! the same persistent body records as check/build.
 use serde_json::{Value, json};

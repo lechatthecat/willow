@@ -1356,7 +1356,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 global
             } else {
                 let bytes = self.string_literals[&self.diagnostics.diagnostic_function].bytes;
-                let data = self.module.declare_anonymous_data(false, false).unwrap();
+                let data = self
+                    .module
+                    .declare_anonymous_data(false, false)
+                    .expect("anonymous data declarations have unique local identities");
                 let mut desc = DataDescription::new();
                 let mut contents = vec![0; willow_abi::generated_context::HELPER_DESCRIPTOR_SIZE];
                 contents[willow_abi::generated_context::HELPER_LENGTH_OFFSET..].copy_from_slice(
@@ -1366,7 +1369,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 desc.set_align(8);
                 let reference = self.module.declare_data_in_data(bytes, &mut desc);
                 desc.write_data_addr(0, reference, 0);
-                self.module.define_data(data, &desc).unwrap();
+                self.module
+                    .define_data(data, &desc)
+                    .expect("the fresh helper descriptor is valid and defined only once");
                 let global = self.module.declare_data_in_func(data, self.builder.func);
                 self.diagnostics.overflow_helper_literal = Some(global);
                 global

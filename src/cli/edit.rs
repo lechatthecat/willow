@@ -121,20 +121,30 @@ impl EditCommand {
             return if let Some(path) = &self.baseline {
                 let baseline = willow_compiler::ai::verify::Baseline::load(path)?;
                 let manifest = willow_compiler::ai::verify::EditManifest::load(
-                    self.manifest.as_ref().unwrap(),
+                    self.manifest
+                        .as_ref()
+                        .expect("tree verification option validation requires a manifest path"),
                 )?;
                 serde_json::to_value(baseline.verify_manifest(
-                    &self.root.join(self.entry.as_ref().unwrap()),
+                    &self.root.join(self.entry.as_ref().expect(
+                        "baseline and tree verification option validation requires an entry path",
+                    )),
                     self.project.then_some(self.root.as_path()),
                     &manifest,
                 )?)
                 .map_err(Into::into)
             } else {
                 let current = willow_compiler::ai::verify::Baseline::capture(
-                    &self.root.join(self.entry.as_ref().unwrap()),
+                    &self.root.join(self.entry.as_ref().expect(
+                        "baseline and tree verification option validation requires an entry path",
+                    )),
                     self.project.then_some(self.root.as_path()),
                 )?;
-                current.save(self.output.as_ref().unwrap())?;
+                current.save(
+                    self.output
+                        .as_ref()
+                        .expect("baseline option validation requires an output path"),
+                )?;
                 Ok(
                     serde_json::json!({"kind":"semantic-baseline","schema_version":1,"revision":current.revision(),"complete":current.is_complete()}),
                 )
@@ -144,10 +154,15 @@ impl EditCommand {
         let id = self.transaction.as_deref().unwrap_or("");
         match self.operation.as_str() {
             "prepare" => {
-                let request: Request =
-                    serde_json::from_slice(&std::fs::read(self.request.unwrap())?)?;
+                let request: Request = serde_json::from_slice(&std::fs::read(
+                    self.request
+                        .expect("prepare option validation requires a request path"),
+                )?)?;
                 workspace.prepare(
-                    &self.root.join(self.entry.unwrap()),
+                    &self.root.join(
+                        self.entry
+                            .expect("prepare option validation requires an entry path"),
+                    ),
                     self.project,
                     request,
                     self.changes,

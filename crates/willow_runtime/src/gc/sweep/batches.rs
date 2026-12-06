@@ -144,10 +144,7 @@ pub(crate) struct ActiveSweep {
 impl ActiveSweep {
     fn publish(&self, job: Option<Arc<Mutex<Cursor>>>) {
         let present = job.is_some();
-        *self
-            .cursor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = job;
+        *willow_abi::sync::recover_lock(self.cursor.lock()) = job;
         self.flag.store(present, Ordering::Release);
     }
 }
@@ -159,14 +156,14 @@ pub(super) fn assist_in(owner: &crate::runtime::Runtime) {
     }
     let job = match active.cursor.try_lock() {
         Ok(active) => active.clone(),
-        Err(TryLockError::Poisoned(error)) => error.into_inner().clone(),
+        Err(TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)).clone(),
         Err(TryLockError::WouldBlock) => return,
     };
     if let Some(job) = job {
         let mut cursor = match job.try_lock() {
             Ok(cursor) => cursor,
             Err(TryLockError::WouldBlock) => return,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
         };
         cursor.batch_in(owner, ALLOCATION, true);
     }
@@ -176,25 +173,12 @@ pub(super) fn execute_in(owner: &crate::runtime::Runtime, mut plan: SweepPlan) -
     let began = Instant::now();
     drop(std::mem::take(&mut plan.stale_storage));
     let job = Arc::new(Mutex::new(Cursor::new_in(owner, plan)));
-    job.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .report
-        .setup_ns = began.elapsed().as_nanos() as u64;
-    assert!(
-        owner
-            .gc
-            .active_sweep
-            .cursor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_none()
-    );
+    willow_abi::sync::recover_lock(job.lock()).report.setup_ns = began.elapsed().as_nanos() as u64;
+    assert!(willow_abi::sync::recover_lock(owner.gc.active_sweep.cursor.lock()).is_none());
     owner.gc.active_sweep.publish(Some(job.clone()));
     loop {
         let (done, completed) = {
-            let mut cursor = job
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cursor = willow_abi::sync::recover_lock(job.lock());
             let before = cursor.old;
             cursor.batch_in(owner, BACKGROUND, false);
             (cursor.done, (cursor.old > before).then(|| cursor.old - 1))
@@ -210,24 +194,15 @@ pub(super) fn execute_in(owner: &crate::runtime::Runtime, mut plan: SweepPlan) -
         }
     }
     owner.gc.active_sweep.publish(None);
-    let mut cursor = job
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cursor = willow_abi::sync::recover_lock(job.lock());
     cursor.report.sweep_wall_ns = began.elapsed().as_nanos() as u64;
     if let Some(marking) = &cursor.plan.marking {
         {
-            let mut work = marking
-                .work
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut work = willow_abi::sync::recover_lock(marking.work.lock());
             work.sweep_assist_cpu_ns = cursor.report.assist_cpu_ns;
             work.sweep_cpu_incomplete = cursor.report.assist_cpu_incomplete;
         }
-        marking
-            .phase
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .transition(old_cycle::Phase::Idle);
+        willow_abi::sync::recover_lock(marking.phase.lock()).transition(old_cycle::Phase::Idle);
     }
     owner
         .gc
@@ -423,20 +398,21 @@ impl Cursor {
                 match owner.gc.heap.try_lock() {
                     Ok(state) => state,
                     Err(TryLockError::WouldBlock) => return (true, 1),
-                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                    Err(TryLockError::Poisoned(error)) => {
+                        willow_abi::sync::recover_lock(Err(error))
+                    }
                 }
             } else {
-                owner
-                    .gc
-                    .heap
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                willow_abi::sync::recover_lock(owner.gc.heap.lock())
             };
             let waited = elapsed_ns(wait);
             self.report.heap_wait_ns += waited;
             self.report.heap_max_wait_ns = self.report.heap_max_wait_ns.max(waited);
             let held = self.hold_clock();
-            let (_, builder) = self.building.take().unwrap();
+            let (_, builder) = self
+                .building
+                .take()
+                .expect("completed region build retains its free-span builder");
             let region = &mut state.old_regions[index];
             let (spans, source) = builder.finish();
             region.free_spans = spans;
@@ -481,14 +457,10 @@ impl Cursor {
             match owner.gc.heap.try_lock() {
                 Ok(state) => state,
                 Err(TryLockError::WouldBlock) => return (false, 1),
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
             }
         } else {
-            owner
-                .gc
-                .heap
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            willow_abi::sync::recover_lock(owner.gc.heap.lock())
         };
         let waited_ns = elapsed_ns(wait);
         self.report.heap_wait_ns = self.report.heap_wait_ns.saturating_add(waited_ns);
@@ -585,7 +557,9 @@ impl Cursor {
                 owner.gc.active_sweep.release.pause();
                 let layout =
                     Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>())
-                        .unwrap();
+                        .expect(
+                            "released TLAB capacity reconstructs its original allocation layout",
+                        );
                 // SAFETY: The owner releases this block once with the same base and Layout used to
                 // allocate it.
                 unsafe { dealloc(chunk.base, layout) };
@@ -655,7 +629,8 @@ impl Cursor {
         };
         // SAFETY: Allocation metadata identifies a header-aligned object start within this live
         // region or chunk.
-        let object = HeapObject::from_raw(unsafe { region.base.add(offset) }.cast()).unwrap();
+        let object = HeapObject::from_raw(unsafe { region.base.add(offset) }.cast())
+            .expect("old region allocation index names a non-null header");
         let size = object.size();
         let header_marked = object.marked();
         let live = header_marked || retained;
@@ -723,7 +698,14 @@ impl Cursor {
             if object.promoted_by_publication() {
                 self.report.promoted_died_bytes += size as u64;
             }
-            reclaim(&owner.gc, state, object, size, reclaim_permit.unwrap());
+            reclaim(
+                &owner.gc,
+                state,
+                object,
+                size,
+                reclaim_permit
+                    .expect("reclaim branch holds the previously acquired descriptor permit"),
+            );
             self.report.reclaimed_bytes += size as u64;
             hook.map_or(Action::Progress, |hook| {
                 Action::Drop(hook, payload, observed_type)
@@ -787,10 +769,11 @@ impl Cursor {
             let hooks = match owner.gc.drop_registry.try_lock() {
                 Ok(hooks) => hooks,
                 Err(TryLockError::WouldBlock) => return Action::Yield,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
             };
             if hooks.is_empty() {
-                let first = HeapObject::from_raw(chunk.base.cast()).unwrap();
+                let first = HeapObject::from_raw(chunk.base.cast())
+                    .expect("nonempty dead chunk begins with a non-null object header");
                 if !first.is_async_frame()
                     && let Some(permit) = first.try_reclaim_permit()
                 {
@@ -804,7 +787,7 @@ impl Cursor {
                                 // SAFETY: Allocation metadata identifies a header-aligned object
                                 // start within this live region or chunk.
                                 HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast())
-                                    .unwrap();
+                                    .expect("published dead-chunk start bit names a non-null header");
                             assert!(object.allocated() && !object.marked());
                             assert_eq!(object.generation(), GC_GENERATION_YOUNG);
                             assert!(!object.is_async_frame());
@@ -859,7 +842,10 @@ impl Cursor {
             if self.build_headers {
                 // Partial indexes stay private: readers keep using atomic start
                 // bits until the complete physical-header index is published.
-                chunk.header_offsets = self.headers.take().unwrap();
+                chunk.header_offsets = self
+                    .headers
+                    .take()
+                    .expect("header-index building reserves storage before scanning");
             }
             if chunk.kind == RegionKind::Survivor {
                 if self.chunk_old {
@@ -901,7 +887,8 @@ impl Cursor {
         let offset = self.offset;
         // SAFETY: Allocation metadata identifies a header-aligned object start within this live
         // region or chunk.
-        let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast()).unwrap();
+        let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast())
+            .expect("retired chunk scan identifies a non-null header");
         let size = object.size();
         assert!(
             size >= GC_HEADER_SIZE
@@ -948,7 +935,7 @@ impl Cursor {
         if self.build_headers {
             self.headers
                 .as_mut()
-                .unwrap()
+                .expect("header-index building reserves storage before scanning")
                 .push(u16::try_from(offset).expect("TLAB offset"));
         }
         self.offset += size;
@@ -984,7 +971,14 @@ impl Cursor {
                 }
                 self.report.promoted_died_bytes += size as u64;
             }
-            reclaim(&owner.gc, state, object, size, reclaim_permit.unwrap());
+            reclaim(
+                &owner.gc,
+                state,
+                object,
+                size,
+                reclaim_permit
+                    .expect("reclaim branch holds the previously acquired descriptor permit"),
+            );
             self.report.reclaimed_bytes += size as u64;
             hook.map_or(Action::Progress, |hook| {
                 Action::Drop(hook, payload, observed_type)
@@ -1074,7 +1068,9 @@ fn sweep_drop(owner: &GcRuntime, type_id: u32) -> Result<Option<DropFn>, ()> {
     match owner.drop_registry.try_lock() {
         Ok(registry) => Ok(registry.get(&type_id).copied()),
         Err(TryLockError::WouldBlock) => Err(()),
-        Err(TryLockError::Poisoned(error)) => Ok(error.into_inner().get(&type_id).copied()),
+        Err(TryLockError::Poisoned(error)) => Ok(willow_abi::sync::recover_lock(Err(error))
+            .get(&type_id)
+            .copied()),
     }
 }
 

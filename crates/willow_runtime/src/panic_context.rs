@@ -114,9 +114,7 @@ impl PanicContext {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<PanicState>>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        willow_abi::sync::recover_lock(self.state.lock())
     }
 
     fn active(&self) -> bool {
@@ -241,10 +239,7 @@ impl PanicContext {
 
 impl Drop for PanicContext {
     fn drop(&mut self) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = willow_abi::sync::recover_lock(self.state.get_mut());
         let Some(state) = state.as_mut() else {
             return;
         };

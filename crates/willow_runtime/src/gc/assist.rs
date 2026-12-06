@@ -45,7 +45,7 @@ impl Pacing {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_add(bytes))
             })
-            .unwrap()
+            .expect("allocation counter update always returns Some")
     }
 
     pub(super) fn charge(&self, bytes: u64, completed: u64, pending: bool) -> u64 {

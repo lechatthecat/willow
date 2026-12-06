@@ -144,10 +144,15 @@ impl RegionIndex {
         assert!(state.old_regions.len() >= self.old_regions);
         self.observation.reset_pages();
         for id in self.tlab_ids.drain(..) {
-            let view = self.regions[id].take().unwrap();
+            let view = self.regions[id]
+                .take()
+                .expect("registered TLAB ID retains its region view until refresh");
             for page in view.base / PAGE_BYTES..=(view.base + view.capacity - 1) / PAGE_BYTES {
                 self.observation.page();
-                let candidates = self.pages.get_mut(&page).unwrap();
+                let candidates = self
+                    .pages
+                    .get_mut(&page)
+                    .expect("indexed region extent has entries for all covered pages");
                 for candidate in candidates.iter_mut() {
                     if *candidate == id {
                         *candidate = usize::MAX;
@@ -306,14 +311,18 @@ impl RegionIndex {
         self.observation.lookup();
         let header = address.checked_sub(GC_HEADER_SIZE)?;
         if let Some(&id) = self.large.get(&header) {
-            let view = self.regions[id].as_ref().unwrap();
+            let view = self.regions[id]
+                .as_ref()
+                .expect("large-object index refers to an occupied region view");
             return view.position(header).map(|bit| (id, bit));
         }
         for &id in self.pages.get(&(header / PAGE_BYTES))? {
             if id == usize::MAX {
                 break;
             }
-            let view = self.regions[id].as_ref().unwrap();
+            let view = self.regions[id]
+                .as_ref()
+                .expect("live page candidate refers to an occupied region view");
             if let Some(bit) = view.position(header) {
                 return Some((id, bit));
             }
@@ -322,7 +331,12 @@ impl RegionIndex {
     }
     fn locate_region(&self, address: usize) -> Option<(&RegionView, usize)> {
         let (id, bit) = self.locate_region_id(address)?;
-        Some((self.regions[id].as_ref().unwrap(), bit))
+        Some((
+            self.regions[id]
+                .as_ref()
+                .expect("successful region lookup identified an occupied view"),
+            bit,
+        ))
     }
     #[inline]
     fn locate_extent_cached(
@@ -339,7 +353,9 @@ impl RegionIndex {
         }
         let (id, bit) = self.locate_region_id(address)?;
         *hint = Some(id);
-        let view = self.regions[id].as_ref().unwrap();
+        let view = self.regions[id]
+            .as_ref()
+            .expect("successful region lookup identified an occupied view");
         Some((view, bit))
     }
     fn locate_cached(
@@ -414,12 +430,7 @@ impl RegionIndex {
         index: &std::sync::RwLock<Self>,
         address: usize,
     ) -> raw_heap::TraceMetadata {
-        debug_assert!(
-            index
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(address)
-        );
+        debug_assert!(willow_abi::sync::recover_lock(index.read()).contains(address));
         Self::read_claimed_header(address)
     }
     fn uniform_extent(&self, base: usize, capacity: usize) -> Option<bool> {
@@ -504,22 +515,13 @@ impl EpochIndex {
         )
     }
     pub(super) fn snapshot_late(&self, state: &GcState, stopped_chunks: usize) -> LatePreparation {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot_late(state, stopped_chunks)
+        willow_abi::sync::recover_lock(self.0.read()).snapshot_late(state, stopped_chunks)
     }
     pub(super) fn publish_late(&self, preparation: LatePreparation) {
-        self.0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .publish_late(preparation);
+        willow_abi::sync::recover_lock(self.0.write()).publish_late(preparation);
     }
     pub(super) fn refresh_stopped(&self, state: &GcState) {
-        self.0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .refresh_stopped(state);
+        willow_abi::sync::recover_lock(self.0.write()).refresh_stopped(state);
     }
     #[cfg(test)]
     pub(super) fn synthetic(
@@ -531,45 +533,28 @@ impl EpochIndex {
         )
     }
     pub(super) fn len(&self) -> usize {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        willow_abi::sync::recover_lock(self.0.read()).len()
     }
     pub(super) fn contains_extent(&self, base: usize) -> bool {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_extent(base)
+        willow_abi::sync::recover_lock(self.0.read()).contains_extent(base)
     }
     pub(super) fn contains(&self, address: usize) -> bool {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(address)
+        willow_abi::sync::recover_lock(self.0.read()).contains(address)
     }
     pub(super) fn claim(&self, address: usize) -> bool {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .claim(address)
+        willow_abi::sync::recover_lock(self.0.read()).claim(address)
     }
     pub(super) fn reader(&self) -> EpochReader<'_> {
         self.1.read();
         let reader = EpochReader(
-            self.0
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            willow_abi::sync::recover_lock(self.0.read()),
             self.1.borrow(),
         );
         self.1.acquired();
         reader
     }
     pub(super) fn is_marked(&self, address: usize) -> bool {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_marked(address)
+        willow_abi::sync::recover_lock(self.0.read()).is_marked(address)
     }
     /// Partition non-null `values` under one read lock: push those a claim
     /// could still turn into work onto `pending`, and count those already
@@ -581,10 +566,7 @@ impl EpochIndex {
         late_published: bool,
         pending: &mut Vec<usize>,
     ) -> (u64, u64) {
-        let index = self
-            .0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = willow_abi::sync::recover_lock(self.0.read());
         let (mut marked, mut unindexed) = (0, 0);
         for &address in values.iter().filter(|&&address| address != 0) {
             if index.is_marked(address) {
@@ -601,10 +583,7 @@ impl EpochIndex {
         (marked, unindexed)
     }
     pub(super) fn retains_allocated(&self, address: usize) -> bool {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retains_allocated(address)
+        willow_abi::sync::recover_lock(self.0.read()).retains_allocated(address)
     }
     /// # Safety
     /// Address must name an allocation claimed by this epoch's active drain.

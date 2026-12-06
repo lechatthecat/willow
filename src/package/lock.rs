@@ -259,7 +259,7 @@ impl Lock {
                 && let Some(selector) = &dependency.selector
             {
                 pins.get_mut(*url)
-                    .unwrap()
+                    .expect("the URL index and pin map are built from the same Git packages")
                     .selectors
                     .insert(selector.clone());
             }
@@ -393,7 +393,11 @@ pub(super) fn update(root: &Path) -> Result<PackageGraph> {
     let transaction = crate::workspace_transaction::WorkspaceFileTransaction::open(root)?;
     transaction.ensure_no_ai_edit()?;
     let graph = super::resolve_packages(root)?;
-    let path = graph.get(graph.root).unwrap().root.join("project.lock");
+    let path = graph
+        .get(graph.root)
+        .expect("successful package resolution includes the root package")
+        .root
+        .join("project.lock");
     atomic_write(&path, command_lock(&graph, false)?.as_bytes(), || Ok(()))?;
     Ok(graph)
 }

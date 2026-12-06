@@ -308,7 +308,13 @@ impl<B: GitBackend> GitSource<B> {
         self.cache
             .as_ref()
             .map(|cache| {
-                std::fs::read_to_string(cache.tree(revision).parent().unwrap().join("sha256"))
+                std::fs::read_to_string(
+                    cache
+                        .tree(revision)
+                        .parent()
+                        .expect("cached checkout trees are stored beneath a revision directory")
+                        .join("sha256"),
+                )
             })
             .transpose()
             .map_err(Into::into)
@@ -405,7 +411,7 @@ impl<B: GitBackend> GitSource<B> {
                     self.tags
                         .borrow()
                         .as_ref()
-                        .unwrap()
+                        .expect("successful tag loading initializes the tag cache")
                         .iter()
                         .filter(|(version, _)| {
                             self.candidate_checks.set(self.candidate_checks.get() + 1);
@@ -497,13 +503,16 @@ impl<B: GitBackend> PackageSource for GitSource<B> {
             .tags
             .borrow()
             .as_ref()
-            .unwrap()
+            .expect("successful tag loading initializes the tag cache")
             .iter()
             .map(|(v, _)| v.clone())
             .collect())
     }
     fn resolve(&self, selector: &GitSelector) -> Result<PackageIdentity, PackageError> {
-        let (reference, tag) = self.candidates(selector)?.next().unwrap();
+        let (reference, tag) = self
+            .candidates(selector)?
+            .next()
+            .expect("candidate resolution rejects an empty candidate set");
         self.at(&self.revision(&reference)?, tag.as_deref())
     }
     fn materialize(&self, identity: &PackageIdentity) -> Result<PathBuf, PackageError> {

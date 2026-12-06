@@ -243,10 +243,7 @@ pub(super) unsafe fn try_allocate(
 ) -> Option<HeapObject> {
     LOCAL
         .try_with(|lab| {
-            let mut inner = lab
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inner = willow_abi::sync::recover_lock(lab.inner.lock());
             // SAFETY: The checked span covers the header plus this payload, rounded to the
             // region granule. The caller provides the matching trace metadata.
             unsafe {
@@ -286,10 +283,7 @@ pub(super) unsafe fn try_allocate_in(
     }
     let owner = &*runtime.gc;
     with_local_in(owner, |lab| {
-        let mut inner = lab
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = willow_abi::sync::recover_lock(lab.inner.lock());
         // SAFETY: The checked span covers the header plus this payload, rounded to the region
         // granule. The caller provides the matching trace metadata.
         unsafe {
@@ -343,10 +337,7 @@ pub(super) unsafe fn refill_and_allocate_in(
         let (region, offset, len, reused) = carve_in(owner, state, span)?;
         let region_ref = &mut state.old_regions[region];
         region_ref.active_labs += 1;
-        let mut inner = lab
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = willow_abi::sync::recover_lock(lab.inner.lock());
         *inner = Inner {
             active: true,
             region,
@@ -438,11 +429,7 @@ pub(super) fn retire_private_current_in(owner: &crate::runtime::Runtime) {
     let Some(lab) = local else {
         return;
     };
-    let mut state = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     if let Some(index) = state
         .old_lab_indices
         .get(&(Arc::as_ptr(&lab) as usize))
@@ -466,11 +453,7 @@ pub(crate) fn retire_served_in(previous: &crate::runtime::Runtime) {
     if Arc::strong_count(&lab) == 2 {
         return;
     }
-    let mut state = previous
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(previous.gc.heap.lock());
     if let Some(index) = state
         .old_lab_indices
         .get(&(Arc::as_ptr(&lab) as usize))
@@ -488,7 +471,7 @@ pub(super) fn for_each_unindexed(
     mut visit: impl FnMut(HeapObject) -> Result<(), String>,
 ) -> Result<(), String> {
     for record in &state.old_labs {
-        let inner = record.lab.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = willow_abi::sync::recover_lock(record.lab.inner.lock());
         for &(offset, _) in &inner.pending[inner.pending_index..] {
             visit(
                 HeapObject::from_raw((inner.base + offset) as *mut GcHeader)
@@ -504,7 +487,7 @@ pub(super) fn for_each_unindexed(
 /// before the runtime releases its regions.
 pub(super) fn finalize_unindexed(state: &GcState, mut finalize: impl FnMut(HeapObject)) {
     for record in &state.old_labs {
-        let mut inner = record.lab.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = willow_abi::sync::recover_lock(record.lab.inner.lock());
         for &(offset, _) in &inner.pending[inner.pending_index..] {
             let object = HeapObject::from_raw((inner.base + offset) as *mut GcHeader)
                 .expect("pending buffer object has an initialized header");
@@ -566,11 +549,7 @@ fn flush_in(owner: &GcRuntime, state: &mut GcState, index: usize, deactivate: bo
             old_region_reuses,
             ..
         } = &mut *state;
-        let mut inner = old_labs[index]
-            .lab
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = willow_abi::sync::recover_lock(old_labs[index].lab.inner.lock());
         if inner.active || inner.pending_index < inner.pending.len() {
             inner.region = old_addresses.exact(inner.base).expect("live buffer region");
         }
@@ -669,11 +648,7 @@ fn retire_bounded_with_clock(
                 old_region_reuses,
                 ..
             } = &mut *state;
-            let mut inner = old_labs[index]
-                .lab
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inner = willow_abi::sync::recover_lock(old_labs[index].lab.inner.lock());
             if !inner.active && inner.pending_index == inner.pending.len() {
                 drop(inner);
                 state.old_lab_pending.remove(index);

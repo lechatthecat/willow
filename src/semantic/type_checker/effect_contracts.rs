@@ -512,7 +512,7 @@ impl TypeChecker {
                             let hub = FunctionId::synthetic_free(format!("$contract$into${conversion}"), crate::qualified_name::SyntheticKind::ContractInto);
                             // Share the virtual target union across callers and repeated ? sites.
                             if conversion_hubs.insert(conversion) {
-                                let targets = self.method_effect_ids(&Type::Named(conversion.owner_type().unwrap().to_string()), "into");
+                                let targets = self.method_effect_ids(&Type::Named(conversion.owner_type().expect("Into conversion targets are owned methods").to_string()), "into");
                                 graph.merge(hub, CallSites {
                                     has_unknown: targets.is_empty(),
                                     targets: targets.into_iter().map(|id| self.effect_index.local_target(id)).collect(),
@@ -1267,7 +1267,10 @@ impl TypeChecker {
                     conversion_span = span;
                 } else {
                     if let Some(span) = conversion_span.take().or(span) {
-                        let message = format!("`{}` calls `{callee}`", chain.last().unwrap());
+                        let message = format!(
+                            "`{}` calls `{callee}`",
+                            chain.last().expect("effect paths begin with the caller")
+                        );
                         diagnostic = diagnostic.with_label(if !proven && chain.len() == 1 {
                             Label::primary(span, message)
                         } else {

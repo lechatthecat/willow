@@ -72,7 +72,9 @@ impl FuncGen<'_, '_> {
         let kind = if *target == Type::Char {
             0
         } else {
-            let layout = target.integer_layout().unwrap();
+            let layout = target
+                .integer_layout()
+                .expect("validated scalar parsing targets are char or integer types");
             i64::from(layout.bits) | (i64::from(layout.signed) << 8)
         };
         let kind = self.builder.ins().iconst(types::I64, kind);

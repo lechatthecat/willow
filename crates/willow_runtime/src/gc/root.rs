@@ -138,10 +138,7 @@ pub(super) fn retain_transferred_roots(slots: impl IntoIterator<Item = *mut *mut
     {
         return;
     }
-    let state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = willow_abi::sync::recover_lock(runtime().heap.lock());
     if let Some(cycle) = &state.concurrent_cycle {
         for slot in slots {
             if let Some(value) = RootSlot::from_raw(slot).and_then(RootSlot::load) {
@@ -183,10 +180,7 @@ pub(crate) unsafe fn park_current_roots(depth: usize) -> u64 {
         token != 0 && token < EMPTY_PARKED_FIXED,
         "parked native stack token exhausted"
     );
-    let mut parked = runtime()
-        .parked_stack_roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut parked = willow_abi::sync::recover_lock(runtime().parked_stack_roots.lock());
     ROOT_STACK.with(|roots| {
         let mut roots = roots.borrow_mut();
         retain_transferred_roots(roots[depth..].iter().copied());
@@ -220,10 +214,7 @@ pub(crate) unsafe fn resume_parked_roots(token: u64) {
     // because stopped root snapshots take coord -> parked. Token ownership
     // keeps the entry stable across these two lock holds.
     if !current_thread_is_registered() {
-        let has_roots = !runtime()
-            .parked_stack_roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let has_roots = !willow_abi::sync::recover_lock(runtime().parked_stack_roots.lock())
             .get(&token)
             .expect("unknown parked native stack")
             .slots
@@ -232,10 +223,7 @@ pub(crate) unsafe fn resume_parked_roots(token: u64) {
             claim_root_stack_owner();
         }
     }
-    let mut parked = runtime()
-        .parked_stack_roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut parked = willow_abi::sync::recover_lock(runtime().parked_stack_roots.lock());
     let PublishedRoots {
         slots, relocatable, ..
     } = parked.remove(&token).expect("unknown parked native stack");
@@ -328,13 +316,7 @@ fn add_address_root_in(
     // Enrolled mutators are crossed by their owner's stop handshake.
     let _coord = (!owner.serves_current_thread()
         && !safepoint::current_thread_is_registered_in(owner))
-    .then(|| {
-        owner
-            .coord
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
+    .then(|| willow_abi::sync::recover_lock(owner.coord.0.lock()));
     let marking = owner.mark_phase().load(Ordering::Acquire) != 0;
     if owner.root_tlabs.generation(object as usize) == Some(GC_GENERATION_YOUNG) {
         crate::failure::fatal_invariant(
@@ -343,10 +325,7 @@ fn add_address_root_in(
         );
     }
     if marking
-        && let Some(cycle) = owner
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        && let Some(cycle) = willow_abi::sync::recover_lock(owner.heap.lock())
             .concurrent_cycle
             .as_ref()
     {
@@ -379,14 +358,7 @@ pub(crate) fn remove_runtime_root_in(owner: &crate::runtime::Runtime, object: *m
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
     let _coord = (!std::ptr::eq(owner, crate::runtime::current())
         && !safepoint::current_thread_is_registered_in(&owner.gc))
-    .then(|| {
-        owner
-            .gc
-            .coord
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
+    .then(|| willow_abi::sync::recover_lock(owner.gc.coord.0.lock()));
     barrier::satb_delete_in(owner, object);
     owner.gc.runtime_roots.remove(object);
 }
@@ -423,24 +395,13 @@ pub(crate) unsafe fn add_runtime_root_slot_in(owner: &crate::runtime::Runtime, s
     }
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
     let default_owner = std::ptr::eq(owner, crate::runtime::current());
-    let _coord =
-        (!default_owner && !safepoint::current_thread_is_registered_in(&owner.gc)).then(|| {
-            owner
-                .gc
-                .coord
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+    let _coord = (!default_owner && !safepoint::current_thread_is_registered_in(&owner.gc))
+        .then(|| willow_abi::sync::recover_lock(owner.gc.coord.0.lock()));
     // As for address roots: publication cannot cross a safepoint, and an
     // active cycle must see the referent even if the holder drops it later.
     let phase = owner.mark_phase();
     if phase.load(Ordering::Acquire) != 0
-        && let Some(cycle) = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        && let Some(cycle) = willow_abi::sync::recover_lock(owner.gc.heap.lock())
             .concurrent_cycle
             .as_ref()
     {
@@ -486,15 +447,8 @@ pub(crate) unsafe fn remove_runtime_root_slot_in(
     }
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
     let default_owner = std::ptr::eq(owner, crate::runtime::current());
-    let _coord =
-        (!default_owner && !safepoint::current_thread_is_registered_in(&owner.gc)).then(|| {
-            owner
-                .gc
-                .coord
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+    let _coord = (!default_owner && !safepoint::current_thread_is_registered_in(&owner.gc))
+        .then(|| willow_abi::sync::recover_lock(owner.gc.coord.0.lock()));
     // SAFETY: the slot stays valid until this removal returns.
     barrier::satb_delete_in(owner, unsafe { *slot });
     // The registration may sit in another worker's log after its task moved;
@@ -528,11 +482,7 @@ pub(super) fn claim_root_stack_owner() {
     if legacy_owner_is_current(runtime()) {
         return;
     }
-    let coord = runtime()
-        .coord
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let coord = willow_abi::sync::recover_lock(runtime().coord.0.lock());
     claim_legacy_owner_locked(&coord, true);
 }
 
@@ -549,10 +499,7 @@ pub(super) fn claim_legacy_owner_locked_in(
 ) {
     RuntimePathObservation::root_owner_slow(|| &gc.path_observation);
     let current = std::thread::current().id();
-    let mut owner = gc
-        .root_stack_owner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut owner = willow_abi::sync::recover_lock(gc.root_stack_owner.lock());
     // Existing legacy ownership already requires a foreign collector to defer.
     if already_unregistered && *owner == Some(current) {
         OWNER_ID.set(gc.policy_identity);
@@ -599,10 +546,7 @@ pub(super) fn clear_root_stack_owner_if_empty_in(gc: &GcRuntime) {
     }
     RuntimePathObservation::root_owner_slow(|| &gc.path_observation);
     let current = std::thread::current().id();
-    let mut owner = gc
-        .root_stack_owner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut owner = willow_abi::sync::recover_lock(gc.root_stack_owner.lock());
     if owner.as_ref().is_some_and(|existing| *existing == current) {
         *owner = None;
     }
@@ -616,14 +560,8 @@ pub(super) fn foreign_root_stack_owner_active() -> bool {
 }
 
 pub(super) fn foreign_root_stack_owner_active_in(owner: &GcRuntime) -> bool {
-    foreign_root_stack_owner_active_locked_in(
-        owner,
-        &owner
-            .coord
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    )
+    let coord = willow_abi::sync::recover_lock(owner.coord.0.lock());
+    foreign_root_stack_owner_active_locked_in(owner, &coord)
 }
 
 pub(super) fn foreign_root_stack_owner_active_locked_in(
@@ -631,10 +569,7 @@ pub(super) fn foreign_root_stack_owner_active_locked_in(
     coord: &GcCoord,
 ) -> bool {
     let current = std::thread::current().id();
-    owner
-        .root_stack_owner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(owner.root_stack_owner.lock())
         .as_ref()
         .is_some_and(|owner| *owner != current && !coord.mutators.contains_key(owner))
 }
@@ -663,10 +598,7 @@ pub(super) fn runtime_roots_snapshot_in(owner: &GcRuntime) -> Vec<*mut u8> {
     // removal; snapshot_slot_values holds the registry locks through atomic
     // reads so a concurrent handle Drop cannot free an enumerated cell.
     roots.extend(unsafe { owner.runtime_root_slots.snapshot_slot_values() });
-    let parked = owner
-        .parked_stack_roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let parked = willow_abi::sync::recover_lock(owner.parked_stack_roots.lock());
     roots.extend(
         parked
             .values()
@@ -693,10 +625,7 @@ pub(super) fn runtime_root_slots(owner: &GcRuntime) -> Vec<*mut *mut u8> {
 /// until its stack resumes or is discarded, and the stack cannot run while a
 /// stop-the-world collection rewrites it.
 pub(super) fn append_parked_roots(owner: &GcRuntime, roots: &mut MinorRoots) {
-    let parked = owner
-        .parked_stack_roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let parked = willow_abi::sync::recover_lock(owner.parked_stack_roots.lock());
     for published in parked.values() {
         published.append_to(roots);
     }

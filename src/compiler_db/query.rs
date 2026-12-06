@@ -152,7 +152,11 @@ impl<K: Clone + Eq + Hash + Debug, V> QueryTable<K, V> {
             stats.max_depth = stats.max_depth.max(depth);
         }
         crate::query_stats::query_enter(self.name, depth, |write| {
-            write(self.context.chain.borrow().last().unwrap());
+            write(
+                self.context.chain.borrow().last().expect(
+                    "the query guard retains its chain entry until exit reporting finishes",
+                ),
+            );
         });
         // A caught panic must not leave a false cycle in a reusable table.
         struct Guard<'a, K: Eq + Hash, V> {
@@ -168,7 +172,9 @@ impl<K: Clone + Eq + Hash + Debug, V> QueryTable<K, V> {
                     .map_or(0, |started| started.elapsed().as_nanos());
                 self.table.stats.borrow_mut().compute_ns += elapsed;
                 crate::query_stats::query_exit(self.table.name, self.depth, elapsed, |write| {
-                    write(self.table.context.chain.borrow().last().unwrap());
+                    write(self.table.context.chain.borrow().last().expect(
+                        "the query guard retains its chain entry until exit reporting finishes",
+                    ));
                 });
                 self.table.context.chain.borrow_mut().pop();
                 if matches!(

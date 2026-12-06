@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! End-to-end task reachability, structural Sync, source labels and cached checking.
 use std::{
     fs, io,

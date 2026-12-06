@@ -2629,7 +2629,7 @@ fn array_element_type(ty: &Type) -> Type {
         // FrozenArray<T> indexing yields T.
         Type::Generic(_, _) if builtin_types::unary_arg(ty, B::FrozenArray).is_some() => {
             builtin_types::unary_arg(ty, B::FrozenArray)
-                .unwrap()
+                .expect("the guarded FrozenArray type has an element argument")
                 .clone()
         }
         Type::Generic(name, args)

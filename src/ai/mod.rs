@@ -1059,7 +1059,9 @@ fn snapshot_with_boundary(
     let mut edges = HashMap::<(UnitId, FunctionId), BTreeSet<String>>::new();
     for (&unit, capture) in &captured {
         for (&id, locations) in &capture.declarations {
-            let node = nodes.get_mut(&resolve(unit, id)).unwrap();
+            let node = nodes
+                .get_mut(&resolve(unit, id))
+                .expect("captured declarations were inserted into the function node map");
             attach_declaration(node, capture, id, locations, &paths, &fingerprints)?;
         }
         let calls = CallSites {
@@ -1142,7 +1144,10 @@ fn snapshot_with_boundary(
         .collect();
     attach_interface_calls(&mut semantic, interface_routing.calls, &paths, &spawn_sites);
     for (key, targets) in edges {
-        nodes.get_mut(&key).unwrap().callees = targets.into_iter().collect();
+        nodes
+            .get_mut(&key)
+            .expect("call edges are recorded only for existing caller nodes")
+            .callees = targets.into_iter().collect();
     }
     let captured_ids = captured_function_ids(&captured, &nodes, &resolve);
     let indirect_ids: std::collections::HashSet<_> = indirect_functions
@@ -1646,7 +1651,10 @@ fn node_name(
 }
 
 fn node_id(module: &str, name: &str) -> String {
-    hash(serde_json::to_vec(&(module, name)).unwrap())
+    hash(
+        serde_json::to_vec(&(module, name))
+            .expect("string-based semantic identities always serialize to JSON"),
+    )
 }
 
 /// A patch keeps synthetic nodes it does not rebuild (an interface method's
@@ -1971,7 +1979,9 @@ where
                         .insert(format!("{}#{}", self.paths[&key_target.0], key_target.1).into());
                 }
             }
-            let node = nodes.get_mut(&key).unwrap();
+            let node = nodes
+                .get_mut(&key)
+                .expect("call-site projection operates on an existing caller node");
             node.unresolved.extend(unresolved);
             node.unknown |= unknown;
             node.runtime_effects |= bits;
@@ -2001,7 +2011,12 @@ fn dispatch_classes(
                         unit,
                         FunctionId::method(TypeId::from_source_name(&spelling), "$dispatch"),
                     );
-                    class_key(unit, id.owner().unwrap().as_ref())
+                    class_key(
+                        unit,
+                        id.owner()
+                            .expect("resolving a synthesized class method preserves its owner")
+                            .as_ref(),
+                    )
                 });
                 let methods = class
                     .methods
@@ -2041,7 +2056,15 @@ fn dispatch_queries(
                 let (owner, target) = resolve(unit, target);
                 dispatches
                     .entry((
-                        class_key(owner, target.owner().unwrap().as_ref()),
+                        class_key(
+                            owner,
+                            target
+                                .owner()
+                                .expect(
+                                    "virtual dispatch targets are method identities with owners",
+                                )
+                                .as_ref(),
+                        ),
                         target.name().to_string(),
                     ))
                     .or_default()
@@ -2088,7 +2111,9 @@ impl RetainedDispatch<'_> {
             };
             *state = Some(fresh);
         }
-        let state = state.as_ref().unwrap();
+        let state = state
+            .as_ref()
+            .expect("dispatch state is initialized before querying the updated graph");
         let queries: HashMap<_, _> = dispatches
             .keys()
             .filter_map(|query| Some((query.clone(), state.query(&query.0, &query.1)?.to_owned())))
@@ -2308,7 +2333,10 @@ fn complete_unknown_dispatch(
             continue;
         }
         let caller = &nodes[callers.first().expect("dispatch query has a caller")];
-        let id = hash(serde_json::to_vec(&("unresolved-dispatch", key)).unwrap());
+        let id = hash(
+            serde_json::to_vec(&("unresolved-dispatch", key))
+                .expect("string-based semantic identities always serialize to JSON"),
+        );
         dispatch.queries.insert(key.clone(), id.clone());
         changed.insert(id.clone());
         dispatch.functions.push(Function {
@@ -2360,7 +2388,13 @@ fn dispatch_sites<'p>(
         for (&span, &target) in &capture.dispatch_sites {
             let (owner, target) = resolve(unit, target);
             if let Some(id) = queries.get(&(
-                class_key(owner, target.owner().unwrap().as_ref()),
+                class_key(
+                    owner,
+                    target
+                        .owner()
+                        .expect("virtual dispatch targets are method identities with owners")
+                        .as_ref(),
+                ),
                 target.name().to_string(),
             )) && let Some(path) = paths.get(&crate::module::ModuleId(span.file_id.0))
             {
@@ -2536,11 +2570,22 @@ impl TokenHashes {
                 .into_iter()
                 .enumerate()
             {
-                let value = u64::from_le_bytes(hash[i * 8..i * 8 + 8].try_into().unwrap());
-                next[i] = result.prefix.last().unwrap()[i]
+                let value = u64::from_le_bytes(
+                    hash[i * 8..i * 8 + 8]
+                        .try_into()
+                        .expect("the selected SHA-256 digest slice contains exactly eight bytes"),
+                );
+                next[i] = result
+                    .prefix
+                    .last()
+                    .expect("rolling hash prefixes retain their initial zero entry")[i]
                     .wrapping_mul(base)
                     .wrapping_add(value);
-                power[i] = result.powers.last().unwrap()[i].wrapping_mul(base);
+                power[i] = result
+                    .powers
+                    .last()
+                    .expect("rolling hash powers retain their initial unit entry")[i]
+                    .wrapping_mul(base);
             }
             result.spans.push((token.span.start, token.span.end));
             result.prefix.push(next);
@@ -2605,11 +2650,22 @@ impl TokenHashes {
                 .into_iter()
                 .enumerate()
             {
-                let value = u64::from_le_bytes(hash[i * 8..i * 8 + 8].try_into().unwrap());
-                next[i] = result.prefix.last().unwrap()[i]
+                let value = u64::from_le_bytes(
+                    hash[i * 8..i * 8 + 8]
+                        .try_into()
+                        .expect("the selected SHA-256 digest slice contains exactly eight bytes"),
+                );
+                next[i] = result
+                    .prefix
+                    .last()
+                    .expect("rolling hash prefixes retain their initial zero entry")[i]
                     .wrapping_mul(base)
                     .wrapping_add(value);
-                power[i] = result.powers.last().unwrap()[i].wrapping_mul(base);
+                power[i] = result
+                    .powers
+                    .last()
+                    .expect("rolling hash powers retain their initial unit entry")[i]
+                    .wrapping_mul(base);
             }
             result.spans.push((range.start, range.end));
             result.prefix.push(next);

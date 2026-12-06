@@ -31,10 +31,10 @@ impl<'a> CollectorGuard<'a> {
             return None;
         }
         let gc = &*owner.gc;
-        let mut coord = gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut coord = willow_abi::sync::recover_lock(gc.coord.0.lock());
         let serialize = match gc.collect_lock.try_lock() {
             Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::Poisoned(p)) => willow_abi::sync::recover_lock(Err(p)),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
         // Election and publication are atomic to waiters, including the gap
@@ -51,7 +51,7 @@ impl<'a> CollectorGuard<'a> {
 
 impl Drop for CollectorGuard<'_> {
     fn drop(&mut self) {
-        let mut coord = self.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut coord = willow_abi::sync::recover_lock(self.gc.coord.0.lock());
         // Release serialization before publishing completion, including skip
         // and unwind paths. A new election cannot interleave under coord.
         drop(self.serialize.take());
@@ -80,7 +80,7 @@ pub(super) fn collect_for_budget_in(owner: &crate::runtime::Runtime) {
         return;
     }
     let me = std::thread::current().id();
-    let mut coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+    let mut coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     if coord.cycle_collector == Some(me) {
         return;
     }
@@ -92,13 +92,13 @@ pub(super) fn collect_for_budget_in(owner: &crate::runtime::Runtime) {
         // first and then require one whose snapshot postdates the failure.
         let generation = coord.cycle_generation;
         wait_for_cycle_in(owner, coord, generation);
-        coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+        coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     }
     let generation = coord.cycle_generation;
     if coord.cycle_collector.is_none() {
         drop(coord);
         let _ = try_collect_internal_in(owner);
-        coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+        coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     }
     wait_for_cycle_in(owner, coord, generation);
 }
@@ -107,7 +107,7 @@ pub(super) fn start_for_allocation_in(owner: &crate::runtime::Runtime) {
     if IS_COLLECTOR.get() {
         return;
     }
-    let coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+    let coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     let generation = coord.cycle_generation;
     let request = coord.cycle_collector.is_none();
     drop(coord);
@@ -116,7 +116,7 @@ pub(super) fn start_for_allocation_in(owner: &crate::runtime::Runtime) {
         // retain progress, not fall back to synchronous Retry-blind marking.
         return;
     }
-    let mut coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+    let mut coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     while coord.cycle_generation == generation && owner.gc.mark_phase().load(Ordering::Acquire) == 0
     {
         if root::foreign_root_stack_owner_active_locked_in(&owner.gc, &coord) {
@@ -125,17 +125,13 @@ pub(super) fn start_for_allocation_in(owner: &crate::runtime::Runtime) {
         if coord.stop_requested {
             drop(coord);
             safepoint::safepoint_in(owner);
-            coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+            coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
             continue;
         }
         RuntimeWaitObservation::initial_wait(|| &owner.gc.wait_observation);
         // Initial stop publication and collector retirement both notify under
         // coord. No polling or missed wake between this predicate and sleep.
-        coord = owner
-            .gc
-            .budget_cv
-            .wait(coord)
-            .unwrap_or_else(|p| p.into_inner());
+        coord = willow_abi::sync::recover_lock(owner.gc.budget_cv.wait(coord));
     }
     drop(coord);
     // If publication exposed an exhausted runway, retain the normal native
@@ -144,7 +140,7 @@ pub(super) fn start_for_allocation_in(owner: &crate::runtime::Runtime) {
 }
 
 pub(super) fn wait_for_current_cycle_in(owner: &crate::runtime::Runtime) {
-    let coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+    let coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     let generation = coord.cycle_generation;
     wait_for_cycle_in(owner, coord, generation);
 }
@@ -161,16 +157,11 @@ pub(super) fn wait_for_sweep_budget_in(owner: &crate::runtime::Runtime) -> bool 
     if IS_COLLECTOR.get() {
         return false;
     }
-    let coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
-    if coord.cycle_collector.is_none()
-        || !sweep::allocation_budget_exhausted(
-            &owner
-                .gc
-                .heap
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    {
+    let coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
+    if coord.cycle_collector.is_none() || {
+        let heap = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+        !sweep::allocation_budget_exhausted(&heap)
+    } {
         return false;
     }
     let generation = coord.cycle_generation;
@@ -186,7 +177,7 @@ pub(super) fn wait_for_minor_budget_in(owner: &crate::runtime::Runtime) -> bool 
     if IS_COLLECTOR.get() {
         return false;
     }
-    let coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+    let coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     if coord.cycle_collector.is_none() {
         return false;
     }
@@ -211,7 +202,7 @@ pub(super) fn collect_explicit_after(arm: impl FnOnce()) {
     if IS_COLLECTOR.get() {
         return;
     }
-    let mut coord = runtime().coord.0.lock().unwrap_or_else(|p| p.into_inner());
+    let mut coord = willow_abi::sync::recover_lock(runtime().coord.0.lock());
     if coord.cycle_collector.is_some() {
         let generation = coord.cycle_generation;
         coord.recovery_requested_for = Some(generation);
@@ -227,7 +218,7 @@ pub(super) fn collect_explicit_after(arm: impl FnOnce()) {
 /// retire completion. A late request during remark, Recovery or sweep cannot
 /// survive guard drop or target a subsequent election.
 pub(super) fn take_recovery_request(owner: &GcRuntime) -> bool {
-    let mut coord = owner.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+    let mut coord = willow_abi::sync::recover_lock(owner.coord.0.lock());
     let requested = coord.recovery_requested_for.take();
     coord.cycle_collector == Some(std::thread::current().id())
         && requested == Some(coord.cycle_generation)
@@ -261,24 +252,17 @@ pub(super) fn wait_for_cycle_in<'a>(
             // safepoint owns root publication and the STW parking protocol.
             drop(coord);
             safepoint::safepoint_in(owner);
-            coord = owner.gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+            coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
             continue;
         }
         RuntimeWaitObservation::sleeping(|| {
             let gc = &owner.gc;
-            let sweeping = gc
-                .heap
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            let sweeping = willow_abi::sync::recover_lock(gc.heap.lock())
                 .sweeping
                 .is_some();
             (&gc.wait_observation, sweeping)
         });
-        coord = owner
-            .gc
-            .budget_cv
-            .wait(coord)
-            .unwrap_or_else(|p| p.into_inner());
+        coord = willow_abi::sync::recover_lock(owner.gc.budget_cv.wait(coord));
     }
 }
 

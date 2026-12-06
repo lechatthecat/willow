@@ -16,10 +16,14 @@ pub(super) struct RegionCandidates {
 
 impl RegionCandidates {
     fn refresh(&mut self) {
-        self.largest = self
-            .buckets
-            .last_key_value()
-            .map(|(&bytes, indices)| (bytes, *indices.last().unwrap()));
+        self.largest = self.buckets.last_key_value().map(|(&bytes, indices)| {
+            (
+                bytes,
+                *indices
+                    .last()
+                    .expect("candidate buckets are removed when empty"),
+            )
+        });
     }
 
     pub(super) fn insert(&mut self, key: (usize, usize)) -> bool {
@@ -48,10 +52,16 @@ impl RegionCandidates {
             return false;
         }
         self.entries.remove(&key.1);
-        let bucket = self.buckets.get_mut(&key.0).unwrap();
+        let bucket = self
+            .buckets
+            .get_mut(&key.0)
+            .expect("validated candidate entry has a matching bucket");
         bucket.swap_remove(position);
         if let Some(&moved) = bucket.get(position) {
-            self.entries.get_mut(&moved).unwrap().1 = position;
+            self.entries
+                .get_mut(&moved)
+                .expect("swap-removed bucket retains the moved candidate entry")
+                .1 = position;
         }
         if bucket.is_empty() {
             self.spare = self.buckets.remove(&key.0);

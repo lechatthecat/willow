@@ -185,7 +185,7 @@ impl ClassHierarchy {
     /// An empty result means "no body in this unit", which callers must treat as
     /// unknown rather than as safe.
     pub fn dispatch_targets(&self, declared_class: &str, method: &str) -> Vec<FunctionId> {
-        let mut cached = self.dispatch.lock().expect("dispatch cache lock");
+        let mut cached = willow_abi::sync::recover_lock(self.dispatch.lock());
         let analysis = cached.get_or_insert_with(|| {
             let mut analysis = DispatchAnalysis::default();
             for (class, base) in &self.bases {

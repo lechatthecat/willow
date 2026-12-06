@@ -1193,7 +1193,10 @@ impl QuerySession {
             if typed.iter().all(|s| s.ty == first.ty) {
                 // A member token's receiver binds the owner's parameters, so
                 // only the declaration name itself shows the owner binder.
-                let ty = first.ty.as_ref().unwrap();
+                let ty = first
+                    .ty
+                    .as_ref()
+                    .expect("typed symbols were filtered to those with a declared type");
                 let at_declaration = first
                     .location
                     .as_ref()
@@ -1326,20 +1329,23 @@ impl QuerySession {
                 ..
             } => self.matching_symbols(&name, &prefix, &module, &symbol_kind, limit),
             QueryRequest::SymbolAt { file, byte, .. } => {
-                serde_json::to_value(self.symbol_at(&file, byte)).unwrap()
+                serde_json::to_value(self.symbol_at(&file, byte))
+                    .expect("typed query results contain only JSON-serializable fields")
             }
             QueryRequest::TypeAt { file, byte, .. } => {
-                serde_json::to_value(self.type_at(file, byte)).unwrap()
+                serde_json::to_value(self.type_at(file, byte))
+                    .expect("typed query results contain only JSON-serializable fields")
             }
             QueryRequest::SymbolInfo { function, .. } => {
-                serde_json::to_value(self.symbol_info(&function)).unwrap()
+                serde_json::to_value(self.symbol_info(&function))
+                    .expect("typed query results contain only JSON-serializable fields")
             }
             QueryRequest::References { function, .. } => {
-                serde_json::to_value(self.function_references(&function)).unwrap()
+                serde_json::to_value(self.function_references(&function))
+                    .expect("typed query results contain only JSON-serializable fields")
             }
-            QueryRequest::Effects { function, .. } => {
-                serde_json::to_value(self.effects(&function)).unwrap()
-            }
+            QueryRequest::Effects { function, .. } => serde_json::to_value(self.effects(&function))
+                .expect("typed query results contain only JSON-serializable fields"),
         };
         json!({"revision":self.revision(),"result":data})
     }
@@ -1652,7 +1658,7 @@ impl QuerySession {
         let assumptions = self
             .effect_states
             .as_ref()
-            .unwrap()
+            .expect("effect analysis was initialized immediately before querying assumptions")
             .typed_assumptions(i)
             .into_owned();
         let mut walk = EffectWalk::new(self, i);
@@ -2603,7 +2609,13 @@ impl Snapshot {
                 continue;
             };
             let count = old
-                .entry((&e.function, e.operation.as_ref().unwrap(), &e.fingerprint))
+                .entry((
+                    &e.function,
+                    e.operation
+                        .as_ref()
+                        .expect("the current expression operation was matched above"),
+                    &e.fingerprint,
+                ))
                 .or_default();
             let new = count[0] == 0;
             count[0] = count[0].saturating_sub(1);

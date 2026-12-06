@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Explicit task start through the CLI: ordinary calls and `spawn f(args)`
 //! across modules, machine fixes, effects, rename and runtime behavior.
 

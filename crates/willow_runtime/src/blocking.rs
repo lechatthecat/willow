@@ -222,9 +222,7 @@ impl BlockingPool {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        willow_abi::sync::recover_lock(self.state.lock())
     }
 
     /// Finish the previous job and take the next under one lock. Returns the
@@ -257,10 +255,8 @@ impl BlockingPool {
                 return None;
             }
             // Spurious notifications must not restart the idle deadline.
-            (state, _) = self
-                .work_ready
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state, _) =
+                willow_abi::sync::recover_lock(self.work_ready.wait_timeout(state, remaining));
         }
     }
 
@@ -452,7 +448,7 @@ fn run_owned_on<T: Send + 'static>(
     let output = Arc::clone(&result);
     let mut job: BlockingWork = Box::new(move || {
         let value = work();
-        *output.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+        *willow_abi::sync::recover_lock(output.lock()) = Some(value);
         crate::scheduler::willow_sched_wake(task);
     });
     loop {
@@ -468,7 +464,7 @@ fn run_owned_on<T: Send + 'static>(
     }
     loop {
         // Drop the mutex before switching stacks; pool completion needs it.
-        let value = result.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let value = willow_abi::sync::recover_lock(result.lock()).take();
         if value.is_some() {
             return value;
         }

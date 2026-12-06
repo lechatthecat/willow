@@ -18,7 +18,10 @@ impl Roots {
         if let Some(index) = self.pending_indices.remove(&address) {
             self.pending.swap_remove(index);
             if let Some(&moved) = self.pending.get(index) {
-                *self.pending_indices.get_mut(&moved).unwrap() = index;
+                *self
+                    .pending_indices
+                    .get_mut(&moved)
+                    .expect("swap-removed pending root retains the moved address index") = index;
             }
         }
     }
@@ -42,7 +45,10 @@ impl Roots {
         self.indices.remove(&address);
         self.entries.swap_remove(index);
         if let Some(&(moved, _)) = self.entries.get(index) {
-            *self.indices.get_mut(&moved).unwrap() = index;
+            *self
+                .indices
+                .get_mut(&moved)
+                .expect("swap-removed root retains the moved address index") = index;
         }
     }
 }
@@ -76,9 +82,7 @@ impl RuntimeRootSet {
         }
         let root = object as usize;
         super::mutator_log::count_shared_lock();
-        let mut roots = self.shards[Self::shard_index(root)]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut roots = willow_abi::sync::recover_lock(self.shards[Self::shard_index(root)].lock());
         if let Some(&index) = roots.indices.get(&root) {
             roots.entries[index].1 += 1;
             if roots.entries[index].1 == 0 {
@@ -102,9 +106,7 @@ impl RuntimeRootSet {
         }
         let root = object as usize;
         super::mutator_log::count_shared_lock();
-        let mut roots = self.shards[Self::shard_index(root)]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut roots = willow_abi::sync::recover_lock(self.shards[Self::shard_index(root)].lock());
         if let Some(&index) = roots.indices.get(&root)
             && roots.entries[index].1 > 0
         {
@@ -133,9 +135,7 @@ impl RuntimeRootSet {
             return;
         }
         let root = object as usize;
-        let mut roots = self.shards[Self::shard_index(root)]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut roots = willow_abi::sync::recover_lock(self.shards[Self::shard_index(root)].lock());
         if let Some(&index) = roots.indices.get(&root) {
             roots.entries[index].1 += delta;
             if roots.entries[index].1 == 0 {
@@ -152,9 +152,7 @@ impl RuntimeRootSet {
     /// Reclamation, unlike root removal, ends an owner's scan obligation.
     /// Call under the heap lock before managed storage becomes reusable.
     pub(super) fn forget_pending(&self, address: usize) {
-        self.shards[Self::shard_index(address)]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        willow_abi::sync::recover_lock(self.shards[Self::shard_index(address)].lock())
             .remove_pending(address);
     }
 
@@ -163,9 +161,7 @@ impl RuntimeRootSet {
     /// neither a pending address nor its shard lock keeps its object alive.
     pub(super) fn drain_pending(&self, mut visit: impl FnMut(usize)) {
         for shard in &self.shards {
-            let mut roots = shard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut roots = willow_abi::sync::recover_lock(shard.lock());
             while let Some(root) = roots.pending.pop() {
                 roots.pending_indices.remove(&root);
                 visit(root);
@@ -183,11 +179,7 @@ impl RuntimeRootSet {
         // Preserve the original atomic snapshot/count/reset semantics. Every
         // multi-shard operation locks in ascending order; add/remove hold only
         // one lock and never call back into the collector while holding it.
-        std::array::from_fn(|index| {
-            self.shards[index]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        })
+        std::array::from_fn(|index| willow_abi::sync::recover_lock(self.shards[index].lock()))
     }
 
     pub(super) fn snapshot(&self) -> Vec<*mut u8> {

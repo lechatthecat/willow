@@ -957,6 +957,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep operator dispatch and its checked integer-layout invariants together"
+    )]
     fn emit_lir_operators_rvalue(
         &mut self,
         function: &LirFunction,
@@ -971,14 +975,26 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 match op {
                     UnaryOp::Neg if *ty == Type::F64 => self.builder.ins().fneg(operand),
                     UnaryOp::Neg if checked => {
-                        let (negated, overflowed) =
-                            self.emit_overflowing_neg(operand, ty.integer_layout().unwrap());
+                        let (negated, overflowed) = self.emit_overflowing_neg(
+                            operand,
+                            ty.integer_layout().expect(
+                                "validated integer operations have integer operand layouts",
+                            ),
+                        );
                         self.emit_int_overflow_guard(
                             overflowed,
                             willow_abi::integer_overflow::encode(
                                 crate::backend::cranelift::emit_expr::INT_OVERFLOW_NEG,
-                                ty.integer_layout().unwrap().bits,
-                                ty.integer_layout().unwrap().signed,
+                                ty.integer_layout()
+                                    .expect(
+                                        "validated integer operations have integer operand layouts",
+                                    )
+                                    .bits,
+                                ty.integer_layout()
+                                    .expect(
+                                        "validated integer operations have integer operand layouts",
+                                    )
+                                    .signed,
                             ),
                             span,
                         );
@@ -1080,7 +1096,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         lhs,
                         rhs,
                         matches!(op, BinOp::Rem),
-                        operand_ty.integer_layout().unwrap(),
+                        operand_ty
+                            .integer_layout()
+                            .expect("validated integer operations have integer operand layouts"),
                         span,
                     );
                 }
@@ -1106,19 +1124,30 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     if float {
                         self.emit_pow_f64(lhs, rhs)
                     } else {
-                        self.emit_pow_i64(lhs, rhs, operand_ty.integer_layout().unwrap(), span)
+                        self.emit_pow_i64(
+                            lhs,
+                            rhs,
+                            operand_ty.integer_layout().expect(
+                                "validated integer operations have integer operand layouts",
+                            ),
+                            span,
+                        )
                     }
                 } else if !float
                     && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                    && self
-                        .overflow_checks()
-                        .arithmetic(operand_ty.integer_layout().unwrap())
+                    && self.overflow_checks().arithmetic(
+                        operand_ty
+                            .integer_layout()
+                            .expect("validated integer operations have integer operand layouts"),
+                    )
                 {
                     self.emit_checked_int_binop(
                         op,
                         lhs,
                         rhs,
-                        operand_ty.integer_layout().unwrap(),
+                        operand_ty
+                            .integer_layout()
+                            .expect("validated integer operations have integer operand layouts"),
                         span,
                     )
                 } else if checked_shift {
@@ -1126,7 +1155,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         op,
                         lhs,
                         rhs,
-                        operand_ty.integer_layout().unwrap(),
+                        operand_ty
+                            .integer_layout()
+                            .expect("validated integer operations have integer operand layouts"),
                         span,
                     )
                 } else {

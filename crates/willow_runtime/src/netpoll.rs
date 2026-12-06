@@ -202,7 +202,10 @@ impl RuntimeNetPoll {
         }
         remove_index_key(&mut self.by_task, removed.task_id, key);
         remove_index_key(&mut self.by_fd, removed.fd, key);
-        let counts = self.interest_counts.get_mut(&removed.fd).unwrap();
+        let counts = self
+            .interest_counts
+            .get_mut(&removed.fd)
+            .expect("registered waiter has descriptor interest counts");
         counts[0] -= usize::from(removed.interest.overlaps(IoInterest::Readable));
         counts[1] -= usize::from(removed.interest.overlaps(IoInterest::Writable));
         if *counts == [0, 0] {
@@ -458,10 +461,7 @@ impl NetpollService {
     }
 
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut RuntimeNetPoll) -> R) -> R {
-        let mut guard = self
-            .poll
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = willow_abi::sync::recover_lock(self.poll.lock());
         let result = f(&mut guard);
         self.has_waiters
             .store(guard.has_waiters(), Ordering::Release);

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! End-to-end contract checks through the compiler driver, including cache reuse.
 use std::{fs, path::PathBuf, process::Command};
 

@@ -309,8 +309,11 @@ impl TypeChecker {
                 true,
             );
             if let Some((params, result)) = signature {
-                self.analysis_symbols.references.last_mut().unwrap().ty =
-                    Some(Type::Fn(params.to_vec(), Box::new(result.clone())));
+                self.analysis_symbols
+                    .references
+                    .last_mut()
+                    .expect("reference recording appended the reference being annotated")
+                    .ty = Some(Type::Fn(params.to_vec(), Box::new(result.clone())));
             }
         }
     }
@@ -365,8 +368,11 @@ impl TypeChecker {
             Span::new(0, 0, 0, 0),
             &call.args,
         );
-        self.analysis_symbols.references.last_mut().unwrap().ty =
-            params.map(|params| Type::Fn(params, Box::new(result.clone())));
+        self.analysis_symbols
+            .references
+            .last_mut()
+            .expect("reference recording appended the reference being annotated")
+            .ty = params.map(|params| Type::Fn(params, Box::new(result.clone())));
         self.mark_last_member_use_call();
     }
     /// Builtin static calls have an exact parser token and no source declaration.
@@ -395,8 +401,11 @@ impl TypeChecker {
             "call",
             false,
         );
-        self.analysis_symbols.references.last_mut().unwrap().ty =
-            params.map(|params| Type::Fn(params, Box::new(result.clone())));
+        self.analysis_symbols
+            .references
+            .last_mut()
+            .expect("reference recording appended the reference being annotated")
+            .ty = params.map(|params| Type::Fn(params, Box::new(result.clone())));
     }
 
     /// Contextual constructor inference can replace placeholder return types
@@ -499,8 +508,11 @@ impl TypeChecker {
                 .first()
                 .and_then(|arg| self.expr_types.get(&arg.expr.id()))
             {
-                self.analysis_symbols.references.last_mut().unwrap().ty =
-                    Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void)));
+                self.analysis_symbols
+                    .references
+                    .last_mut()
+                    .expect("reference recording appended the reference being annotated")
+                    .ty = Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void)));
             }
             return;
         }
@@ -541,9 +553,16 @@ impl TypeChecker {
                         // Builtin free functions have no declaration to supply
                         // their signature to the semantic snapshot.
                         if info.declaration_span == Span::dummy() {
-                            self.analysis_symbols.references.last_mut().unwrap().ty = Some(
-                                Type::Fn(info.params.clone(), Box::new(info.return_type.clone())),
-                            );
+                            self.analysis_symbols
+                                .references
+                                .last_mut()
+                                .expect(
+                                    "reference recording appended the reference being annotated",
+                                )
+                                .ty = Some(Type::Fn(
+                                info.params.clone(),
+                                Box::new(info.return_type.clone()),
+                            ));
                         }
                     }
                 }
@@ -571,8 +590,11 @@ impl TypeChecker {
                     false,
                 );
                 if let Some(ty) = self.expr_types.get(&value.id()) {
-                    self.analysis_symbols.references.last_mut().unwrap().ty =
-                        Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void)));
+                    self.analysis_symbols
+                        .references
+                        .last_mut()
+                        .expect("reference recording appended the reference being annotated")
+                        .ty = Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void)));
                 }
             }
             Expr::StaticField(field) => {

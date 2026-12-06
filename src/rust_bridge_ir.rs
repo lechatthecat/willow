@@ -276,13 +276,14 @@ impl RustBridgeSymbol {
                 &self.records,
             ))
         }
-        .unwrap();
+        .expect("bridge signatures contain only JSON-serializable type descriptors");
         // Package identity is a separate component, shared by this bridge's
         // exports. The symbol component keeps its readable leaf name plus a
         // digest of the full Willow name/signature, avoiding namespace and
         // signature collisions without lossy identifier escaping.
         let bytes = if self.is_async {
-            serde_json::to_vec(&("async", bytes)).unwrap()
+            serde_json::to_vec(&("async", bytes))
+                .expect("bridge signatures contain only JSON-serializable type descriptors")
         } else {
             bytes
         };
@@ -308,6 +309,9 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
     );
     source.push_str(include_str!("rust_bridge_ir/panic.rs"));
     source.push_str(include_str!("rust_bridge_ir/region.rs"));
+    source.push_str("#[allow(dead_code, reason = \"Shared lock policy also supports blocking acquisitions\")] mod willow_sync {\n");
+    source.push_str(include_str!("../crates/willow_abi/src/sync.rs"));
+    source.push_str("\n}\n");
     source.push_str("#[allow(dead_code, reason = \"Shared bridge support may be unused by a particular adapter\")] mod handles {\n");
     source.push_str(include_str!(
         "../crates/willow_runtime/src/rust_bridge_abi/handles.rs"
@@ -332,7 +336,8 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
     while let Some(ty) = pending.pop() {
         match ty {
             Scalar::Opaque(name) if names.insert(name) => {
-                writeln!(source, "pub struct r#{name};").unwrap();
+                writeln!(source, "pub struct r#{name};")
+                    .expect("formatting into a String cannot fail");
             }
             Scalar::Option(child) | Scalar::Array(child) => pending.push(child),
             Scalar::Result(a, b) => {
@@ -373,14 +378,15 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
             "#[unsafe(no_mangle)]\npub extern \"C\" fn {}(",
             symbol.abi_symbol
         )
-        .unwrap();
+        .expect("formatting into a String cannot fail");
         for (i, ty) in symbol.input_types.iter().enumerate() {
-            write!(source, "a{i}: {},", ty.wire_rust()).unwrap();
+            write!(source, "a{i}: {},", ty.wire_rust())
+                .expect("formatting into a String cannot fail");
         }
         let guard = symbol.entry_guard();
-        write!(source, ") -> {} {{\nunsafe {{ {guard}({revision}); }}\nmatch std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\nlet adapter: fn(", symbol.output_type.wire_rust()).unwrap();
+        write!(source, ") -> {} {{\nunsafe {{ {guard}({revision}); }}\nmatch std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\nlet adapter: fn(", symbol.output_type.wire_rust()).expect("formatting into a String cannot fail");
         for ty in &symbol.input_types {
-            write!(source, "{},", ty.rust()).unwrap();
+            write!(source, "{},", ty.rust()).expect("formatting into a String cannot fail");
         }
         let invocation = if symbol.uses_blocking_pool() {
             "blocking_call(move || adapter("
@@ -392,16 +398,16 @@ pub fn wrappers(symbols: &[RustBridgeSymbol], abi_path: &std::path::Path, revisi
             ") -> {} = bridge::r#{target};\n{invocation}",
             symbol.output_type.rust()
         )
-        .unwrap();
+        .expect("formatting into a String cannot fail");
         for (i, ty) in symbol.input_types.iter().enumerate() {
             if *ty == Scalar::Char {
                 write!(
                     source,
                     "char::from_u32(a{i}).expect(\"invalid Unicode scalar at Rust boundary\"),"
                 )
-                .unwrap();
+                .expect("formatting into a String cannot fail");
             } else {
-                write!(source, "a{i},").unwrap();
+                write!(source, "a{i},").expect("formatting into a String cannot fail");
             }
         }
         source.push(')');

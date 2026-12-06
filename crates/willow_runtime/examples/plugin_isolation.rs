@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Run without arguments for WASM, or pass a statically linked native guest.
 #![no_main]
 use std::collections::HashMap;

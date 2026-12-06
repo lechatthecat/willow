@@ -35,7 +35,10 @@ impl SymbolTable {
         loop {
             let key = journal::Key::new(
                 "symbols",
-                Some(serde_json::to_value(SymbolRead::Class(current.to_owned())).unwrap()),
+                Some(
+                    serde_json::to_value(SymbolRead::Class(current.to_owned()))
+                        .expect("class symbol-read keys are JSON serializable"),
+                ),
             );
             if !self.journal.has_written(&key) {
                 let external;

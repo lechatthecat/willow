@@ -285,11 +285,8 @@ impl<'a> StopMeasurement<'a> {
     pub(crate) fn begin_in(runtime: &'a crate::runtime::Runtime, reason: StopReason) -> Self {
         let telemetry = &runtime.telemetry;
         let owner = &telemetry.stops;
-        let event = owner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .request(reason, timestamp_ns());
+        let event =
+            willow_abi::sync::recover_lock(owner.state.lock()).request(reason, timestamp_ns());
         telemetry
             .pause
             .begin(event.sequence, event.reason, event.requested_ns);
@@ -329,11 +326,7 @@ impl StopMeasurement<'_> {
         self.event.outcome = u32::from(aborted);
         self.event.released_ns = timestamp_ns();
         self.pause.finish(self.event.released_ns, aborted);
-        self.owner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .complete(self.event);
+        willow_abi::sync::recover_lock(self.owner.state.lock()).complete(self.event);
         self.finished = true;
     }
 }
@@ -344,11 +337,7 @@ impl Drop for StopMeasurement<'_> {
             self.event.outcome = 2;
             self.event.released_ns = timestamp_ns();
             self.pause.finish(self.event.released_ns, true);
-            self.owner
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .complete(self.event);
+            willow_abi::sync::recover_lock(self.owner.state.lock()).complete(self.event);
         }
     }
 }
@@ -356,38 +345,35 @@ impl Drop for StopMeasurement<'_> {
 impl Stops {
     /// Finite predeclared stop history; overflow still invalidates the measurement.
     pub fn transport_capacity(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .capacity
+        willow_abi::sync::recover_lock(self.state.lock()).capacity
     }
 
     pub fn snapshot_stops(&self) -> StopStatsV2 {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).stats
+        willow_abi::sync::recover_lock(self.state.lock()).stats
     }
 
     /// Every completed stop, whatever its cause, measured from request to release.
     pub(crate) fn snapshot_pauses(&self) -> PauseTotals {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).pauses
+        willow_abi::sync::recover_lock(self.state.lock()).pauses
     }
 
     /// Drain under a short telemetry-only lock. Formatting and I/O occur after the
     /// lock is released, and only after collector election is released by caller.
     pub(super) fn take_events(&self) -> Vec<StopEventV2> {
-        let mut telemetry = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut telemetry = willow_abi::sync::recover_lock(self.state.lock());
         let events = telemetry.pending.drain(..).collect();
         telemetry.stats.events_pending = 0;
         events
     }
 
     pub(super) fn discard_events(&self) {
-        let mut telemetry = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut telemetry = willow_abi::sync::recover_lock(self.state.lock());
         telemetry.pending.clear();
         telemetry.stats.events_pending = 0;
     }
 
     pub(super) fn reset_for_test(&self) {
-        let mut telemetry = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut telemetry = willow_abi::sync::recover_lock(self.state.lock());
         let sequence = telemetry.stats.last_sequence;
         let generation = telemetry.stats.reset_generation.saturating_add(1);
         *telemetry = StopTelemetry::with_capacity(telemetry.configured);
@@ -414,7 +400,7 @@ mod tests;
 pub(crate) fn diagnostic_stop() -> Option<StopEventV2> {
     let state = match default_owner().state.try_lock() {
         Ok(state) => state,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     Some(state.stats.last_event)

@@ -164,7 +164,7 @@ impl Drop for BridgeFrame {
 /// adapter is entered. Drop arbitrary Rust values inside the foreign region.
 struct ConsumedHandle<T>(Option<Box<T>>);
 impl<T> ConsumedHandle<T> {
-    fn take(&mut self) -> Box<T> { self.0.take().unwrap() }
+    fn take(&mut self) -> Box<T> { self.0.take().expect("consuming adapters take each handle exactly once") }
 }
 impl<T> Drop for ConsumedHandle<T> {
     fn drop(&mut self) {

@@ -410,7 +410,9 @@ impl VerificationSnapshotState {
             // facts, a retained proof is not valid merely because this caller's
             // source was unchanged. Do not overwrite the fresh evidence.
             cached.semantic.panic_evidence.clear();
-            let body = function.body_id.unwrap();
+            let body = function
+                .body_id
+                .expect("functions without a body were skipped above");
             let (unit, id) = callable_owner(frontend.db.bodies(), body).expect("callable body");
             if let Some(e) = frontend.db.effects.effect_capabilities(unit, id) {
                 cached.semantic.compiler_effects.insert(

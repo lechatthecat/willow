@@ -58,7 +58,7 @@ impl WorkerTelemetry {
         }
     }
     pub(crate) fn snapshot(&self) -> MarkWorkerStatsV2 {
-        *self.stats.lock().unwrap_or_else(|p| p.into_inner())
+        *willow_abi::sync::recover_lock(self.stats.lock())
     }
 }
 fn default_owner() -> &'static WorkerTelemetry {
@@ -79,10 +79,10 @@ pub struct MarkDiscoveryStats {
 }
 impl WorkerTelemetry {
     pub(crate) fn discovery_snapshot(&self) -> MarkDiscoveryStats {
-        *self.discoveries.lock().unwrap_or_else(|p| p.into_inner())
+        *willow_abi::sync::recover_lock(self.discoveries.lock())
     }
     pub(crate) fn record_discoveries(&self, checks: u64, duplicates: u64, unindexed: u64) {
-        let mut stats = self.discoveries.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stats = willow_abi::sync::recover_lock(self.discoveries.lock());
         stats.pointer_checks = stats.pointer_checks.saturating_add(checks);
         stats.duplicates = stats.duplicates.saturating_add(duplicates);
         stats.unindexed = stats.unindexed.saturating_add(unindexed);
@@ -128,7 +128,7 @@ pub(crate) enum Failure {
 
 impl WorkerTelemetry {
     pub(crate) fn record_failure(&self, failure: Failure) {
-        let mut stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stats = willow_abi::sync::recover_lock(self.stats.lock());
         let field = match failure {
             Failure::MarkerPanic => &mut stats.marker_panics,
             Failure::Spawn => &mut stats.spawn_failures,
@@ -168,7 +168,7 @@ impl Drop for JobMeasurement<'_> {
             .zip(thread_cpu_ns())
             .and_then(|(a, b)| b.checked_sub(a));
         let wall = self.start.elapsed().as_nanos();
-        let mut stats = self.owner.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stats = willow_abi::sync::recover_lock(self.owner.stats.lock());
         let mut saturated = wall > u64::MAX as u128;
         saturated |= add(&mut stats.completed_jobs, 1);
         saturated |= add(&mut stats.wall_ns, wall.min(u64::MAX as u128) as u64);

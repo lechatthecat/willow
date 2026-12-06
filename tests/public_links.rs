@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Every link and path reference in a published file (tracked, or untracked
 //! but not ignored) must reach another published file.
 //!

@@ -232,7 +232,9 @@ impl<'a> IfaceComposition<'a> {
         while let Some(name) = ready.pop() {
             if let Some(children) = dependents.get(name) {
                 for child in children {
-                    let count = remaining.get_mut(child).unwrap();
+                    let count = remaining
+                        .get_mut(child)
+                        .expect("every dependent interface has a remaining-super count");
                     *count -= 1;
                     if *count == 0 {
                         ready.push(child);
@@ -346,7 +348,9 @@ impl<'a> IfaceComposition<'a> {
                 }
                 continue;
             }
-            let mut frame = stack.pop().unwrap();
+            let mut frame = stack
+                .pop()
+                .expect("the active composition frame remains on the stack");
             #[cfg(test)]
             {
                 self.expanded += 1;
@@ -615,7 +619,9 @@ fn augment_resolved_imports<V: Clone>(
         }
         if package_aware && let Some(keys) = groups.get(import.path.as_str()) {
             for &key in keys {
-                let (_, item) = QualifiedName::new(&key).split_last().unwrap();
+                let (_, item) = QualifiedName::new(&key)
+                    .split_last()
+                    .expect("module import groups contain qualified item names");
                 out.insert(QualifiedName::join(access, item), base[key].clone());
             }
         }
@@ -778,7 +784,13 @@ fn resolve_interface_inheritance(
             _ => None,
         })
         .map(|n| {
-            let methods = composition.methods(snapshot.get_key_value(&n).unwrap().0, &snapshot);
+            let methods = composition.methods(
+                snapshot
+                    .get_key_value(&n)
+                    .expect("local interfaces were inserted into the composition snapshot")
+                    .0,
+                &snapshot,
+            );
             (n, methods)
         })
         .collect();
@@ -882,7 +894,10 @@ fn build_module_default_methods(
             if let Item::Interface(i) = it {
                 let qualified = QualifiedName::join(m.registration_name(), &i.name);
                 let composed = composition.methods(
-                    iface_index.get_key_value(&qualified).unwrap().0,
+                    iface_index
+                        .get_key_value(&qualified)
+                        .expect("module interfaces were indexed before composing their methods")
+                        .0,
                     iface_index,
                 );
                 let with_body: Vec<_> = composed

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone benchmark fixtures fail fast like test fixtures; production crates deny unwrap"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

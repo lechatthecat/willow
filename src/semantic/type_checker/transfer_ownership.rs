@@ -250,9 +250,9 @@ impl OwnershipState {
                     .graph
                     .names
                     .get_mut(&assign.name)
-                    .unwrap()
+                    .expect("a local assignment target retains its active binding stack")
                     .last_mut()
-                    .unwrap() = value;
+                    .expect("a local assignment target retains its active binding stack") = value;
                 self.graph.declarations.insert(value, declaration);
                 return;
             }
@@ -371,7 +371,10 @@ impl Graph {
 
     fn bind(&mut self, name: &str, id: usize) {
         self.names.entry(name.into()).or_default().push(id);
-        self.scopes.last_mut().unwrap().push(name.into());
+        self.scopes
+            .last_mut()
+            .expect("binding occurs inside an active ownership scope")
+            .push(name.into());
     }
 
     fn alias(&mut self, result: Option<usize>, value: &Expr) {
@@ -520,8 +523,18 @@ impl TypeChecker {
                 }
                 AstEvent::ExitScope => {
                     state.regions.pop();
-                    for name in state.graph.scopes.pop().unwrap() {
-                        state.graph.names.get_mut(&name).unwrap().pop();
+                    for name in state
+                        .graph
+                        .scopes
+                        .pop()
+                        .expect("AST scope exit matches an entered ownership scope")
+                    {
+                        state
+                            .graph
+                            .names
+                            .get_mut(&name)
+                            .expect("scope bindings retain their name stacks until exit")
+                            .pop();
                     }
                 }
                 AstEvent::Stmt(Stmt::Defer(_)) => state.deferred += 1,
@@ -536,7 +549,11 @@ impl TypeChecker {
                     state.graph.loop_id = state.graph.ticks;
                 }
                 AstEvent::ExitStmt(Stmt::While(_) | Stmt::For(_)) => {
-                    state.graph.loop_id = state.graph.loop_stack.pop().unwrap();
+                    state.graph.loop_id = state
+                        .graph
+                        .loop_stack
+                        .pop()
+                        .expect("loop exit matches an entered ownership loop");
                 }
                 AstEvent::Stmt(Stmt::Lock(lock)) => {
                     let start = state.graph.ticks;
@@ -1455,7 +1472,13 @@ impl TypeChecker {
                     state.graph.join(old, replacement);
                     state.captured_bindings.insert(replacement);
                 }
-                *state.graph.names.get_mut(name).unwrap().last_mut().unwrap() = replacement;
+                *state
+                    .graph
+                    .names
+                    .get_mut(name)
+                    .expect("the local assignment target has an active name binding")
+                    .last_mut()
+                    .expect("the local assignment target has an active name binding") = replacement;
             } else if let Some(value) = state.graph.values.get(&arg.expr.id()).copied() {
                 // Projected storage is part of its owning object; mutation can
                 // change that owner's reachable graph, unlike a copied value.

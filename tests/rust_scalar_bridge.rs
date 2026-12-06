@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! End-to-end scalar ABI contract and deterministic adapter scaling evidence.
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -379,10 +384,14 @@ fn adapter_counts_scale_once_per_declaration() {
         let source = wrappers(&symbols, Path::new("ffi.rs"), 1);
         assert_eq!(source.matches("#[unsafe(no_mangle)]").count(), count);
         assert_eq!(source.matches("let adapter:").count(), count);
+        // Three shared blocking catches and two cfg(test) poison catches are emitted once.
         assert_eq!(
             source.matches("std::panic::catch_unwind").count(),
-            count + 3
+            count + 5
         );
+        assert_eq!(source.matches("mod willow_sync {").count(), 1);
+        assert_eq!(source.matches("pub fn recover_lock<").count(), 1);
+        assert_eq!(source.matches("pub fn recover_try_lock<").count(), 1);
         assert_eq!(source.matches("BridgeRegion::enter()").count(), 2);
         assert_eq!(source.matches("struct BridgeRegion").count(), 1);
         let one = wrappers(&symbols[..1], Path::new("ffi.rs"), 1).len();

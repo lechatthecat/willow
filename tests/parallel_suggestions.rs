@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Focused suggestion protocol and safety perspectives; no program execution by query.
 use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};

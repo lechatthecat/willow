@@ -10,7 +10,10 @@ impl Parser {
     pub(super) fn parse_callable_block(&mut self) -> Result<Block, Diagnostic> {
         let saved = self.tail_expressions.replace(Default::default());
         let mut result = self.parse_block();
-        let mut tails = self.tail_expressions.take().unwrap();
+        let mut tails = self
+            .tail_expressions
+            .take()
+            .expect("callable parsing installs and preserves its tail-expression set");
         self.tail_expressions = saved;
         if let Ok(body) = &mut result {
             let mut pending = vec![body];

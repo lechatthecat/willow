@@ -262,7 +262,9 @@ struct Node {
 impl Node {
     fn build(entries: &[(String, String, String)]) -> Option<Self> {
         let first = entries.first()?;
-        let last = entries.last().unwrap();
+        let last = entries
+            .last()
+            .expect("the first entry established that this trie input is nonempty");
         let common = first
             .0
             .bytes()
@@ -286,7 +288,10 @@ impl Node {
             let end = start + entries[start..].partition_point(|e| e.0.as_bytes()[common] == digit);
             children.insert(
                 digit as char,
-                Arc::new(Self::build(&entries[start..end]).unwrap()),
+                Arc::new(
+                    Self::build(&entries[start..end])
+                        .expect("each trie partition includes its first entry"),
+                ),
             );
             start = end;
         }
@@ -580,7 +585,9 @@ impl Serialize for DeclarationSignature {
         macro_rules! field {
             ($key:literal, $field:ident) => {
                 while extra.peek().is_some_and(|(key, _)| key.as_str() < $key) {
-                    let (key, value) = extra.next().unwrap();
+                    let (key, value) = extra
+                        .next()
+                        .expect("peek found the next signature extension field");
                     map.serialize_entry(key, value)?;
                 }
                 if let Some(value) = &self.$field {
@@ -1196,7 +1203,12 @@ impl Baseline {
             }
         }
         for (key, bits) in known {
-            let effects = facts.get_mut(&key).unwrap().effects.as_mut().unwrap();
+            let effects = facts
+                .get_mut(&key)
+                .expect("propagated effect keys come from function facts")
+                .effects
+                .as_mut()
+                .expect("propagated function facts were initialized with effect state");
             effects.may = bits;
             effects.unknown &= !bits;
         }

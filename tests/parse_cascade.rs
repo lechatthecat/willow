@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 use std::fs;
 use willow_compiler::diagnostics::{
     Diagnostic, DiagnosticEmitter, ErrorCode, source_map::SourceLookup,

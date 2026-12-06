@@ -109,30 +109,37 @@ impl NativeType {
         // Each type node appends once; nested Option/Result never recopy an
         // already-generated suffix. Identity Vec/scalar paths remain moves.
         match self {
-            Self::OwnedOpaque(_) if input => write!(out, "*({value})").unwrap(),
-            Self::OwnedOpaque(_) => write!(out, "Box::new({value})").unwrap(),
-            Self::String { borrowed: false } if input => {
-                write!(out, "({value}).to_owned()").unwrap()
+            Self::OwnedOpaque(_) if input => {
+                write!(out, "*({value})").expect("formatting into a String cannot fail")
             }
-            Self::Bytes { borrowed: false } if input => write!(out, "({value}).to_vec()").unwrap(),
+            Self::OwnedOpaque(_) => {
+                write!(out, "Box::new({value})").expect("formatting into a String cannot fail")
+            }
+            Self::String { borrowed: false } if input => {
+                write!(out, "({value}).to_owned()").expect("formatting into a String cannot fail")
+            }
+            Self::Bytes { borrowed: false } if input => {
+                write!(out, "({value}).to_vec()").expect("formatting into a String cannot fail")
+            }
             Self::Record(n) => write!(
                 out,
                 "{}_{module}_{n}({value})",
                 if input { "to_native" } else { "from_native" }
             )
-            .unwrap(),
+            .expect("formatting into a String cannot fail"),
             Self::Array(t) if t.needs_conversion(input) => {
-                write!(out, "({value}).into_iter().map(|v| ").unwrap();
+                write!(out, "({value}).into_iter().map(|v| ")
+                    .expect("formatting into a String cannot fail");
                 t.append_conversion(out, "v", module, input);
                 out.push_str(").collect()");
             }
             Self::Option(t) => {
-                write!(out, "({value}).map(|v| ").unwrap();
+                write!(out, "({value}).map(|v| ").expect("formatting into a String cannot fail");
                 t.append_conversion(out, "v", module, input);
                 out.push(')');
             }
             Self::Result(a, b) => {
-                write!(out, "({value}).map(|v| ").unwrap();
+                write!(out, "({value}).map(|v| ").expect("formatting into a String cannot fail");
                 a.append_conversion(out, "v", module, input);
                 out.push_str(").map_err(|e| ");
                 b.append_conversion(out, "e", module, input);
@@ -178,32 +185,46 @@ impl NativeType {
         #[cfg(test)]
         CONVERSION_VISITS.set(CONVERSION_VISITS.get() + 1);
         match self {
-            Self::Value(_) => write!(out, "*({value})").unwrap(),
+            Self::Value(_) => {
+                write!(out, "*({value})").expect("formatting into a String cannot fail")
+            }
             // Function arguments validate nested ownership before conversion;
             // records with owned handles only emit their output conversion.
             Self::OwnedOpaque(_) => unreachable!("owned handles move directly"),
-            Self::String { borrowed: true } => write!(out, "({value}).as_str()").unwrap(),
-            Self::Bytes { borrowed: true } => write!(out, "({value}).as_slice()").unwrap(),
-            Self::String { borrowed: false } | Self::Bytes { borrowed: false } => {
-                write!(out, "std::mem::take({value})").unwrap();
+            Self::String { borrowed: true } => {
+                write!(out, "({value}).as_str()").expect("formatting into a String cannot fail")
             }
-            Self::Opaque(_) => write!(out, "&**({value})").unwrap(),
-            Self::Record(name) => write!(out, "to_native_owned_{module}_{name}({value})").unwrap(),
+            Self::Bytes { borrowed: true } => {
+                write!(out, "({value}).as_slice()").expect("formatting into a String cannot fail")
+            }
+            Self::String { borrowed: false } | Self::Bytes { borrowed: false } => {
+                write!(out, "std::mem::take({value})")
+                    .expect("formatting into a String cannot fail");
+            }
+            Self::Opaque(_) => {
+                write!(out, "&**({value})").expect("formatting into a String cannot fail")
+            }
+            Self::Record(name) => write!(out, "to_native_owned_{module}_{name}({value})")
+                .expect("formatting into a String cannot fail"),
             // Array elements are limited to scalars and strings, so this
             // predicate does not rescan a nested container subtree.
             Self::Array(t) if t.needs_owned_conversion() => {
-                write!(out, "({value}).iter_mut().map(|v| ").unwrap();
+                write!(out, "({value}).iter_mut().map(|v| ")
+                    .expect("formatting into a String cannot fail");
                 t.append_owned_conversion(out, "v", module);
                 out.push_str(").collect()");
             }
-            Self::Array(_) => write!(out, "std::mem::take({value})").unwrap(),
+            Self::Array(_) => write!(out, "std::mem::take({value})")
+                .expect("formatting into a String cannot fail"),
             Self::Option(t) => {
-                write!(out, "({value}).as_mut().map(|v| ").unwrap();
+                write!(out, "({value}).as_mut().map(|v| ")
+                    .expect("formatting into a String cannot fail");
                 t.append_owned_conversion(out, "v", module);
                 out.push(')');
             }
             Self::Result(a, b) => {
-                write!(out, "({value}).as_mut().map(|v| ").unwrap();
+                write!(out, "({value}).as_mut().map(|v| ")
+                    .expect("formatting into a String cannot fail");
                 a.append_owned_conversion(out, "v", module);
                 out.push_str(").map_err(|e| ");
                 b.append_owned_conversion(out, "e", module);
@@ -344,7 +365,11 @@ impl Deriver<'_> {
                 let name = self.type_name(p)?;
                 if name == "str"
                     && matches!(
-                        p.path.segments.last().unwrap().arguments,
+                        p.path
+                            .segments
+                            .last()
+                            .expect("validated Rust paths have a segment")
+                            .arguments,
                         syn::PathArguments::None
                     )
                 {
@@ -365,7 +390,11 @@ impl Deriver<'_> {
             return Err(fail());
         };
         let n = self.type_name(p)?;
-        let seg = p.path.segments.last().unwrap();
+        let seg = p
+            .path
+            .segments
+            .last()
+            .expect("validated Rust type paths have at least one segment");
         if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
             return self.generic_ty(&n, args, ty.span(), input);
         }
@@ -447,7 +476,9 @@ impl Deriver<'_> {
                         .get_ident()
                         .is_some_and(|n| self.opaque.contains(&ident(n))) =>
             {
-                Ok(NativeType::Opaque(ident(p.path.get_ident().unwrap())))
+                Ok(NativeType::Opaque(ident(p.path.get_ident().expect(
+                    "the Box type guard verified a single opaque type identifier",
+                ))))
             }
             ("Vec", [t]) => {
                 let elem = self.ty(t, input)?;
@@ -598,11 +629,11 @@ impl Deriver<'_> {
                 }
                 *arg = match receiver.kind {
                     syn::ReceiverKind::Reference(_, None, None) => {
-                        syn::parse_str(&format!("receiver: &{owner}")).unwrap()
+                        syn::parse_str(&format!("receiver: &{owner}"))
+                            .expect("a parsed Rust identifier forms valid receiver type syntax")
                     }
-                    syn::ReceiverKind::Value => {
-                        syn::parse_str(&format!("receiver: {owner}")).unwrap()
-                    }
+                    syn::ReceiverKind::Value => syn::parse_str(&format!("receiver: {owner}"))
+                        .expect("a parsed Rust identifier forms valid receiver type syntax"),
                     _ => {
                         return Err(self.error(
                             receiver.span(),
@@ -617,20 +648,25 @@ impl Deriver<'_> {
             attrs: method.attrs.clone(),
             vis: method.vis.clone(),
             sig: signature,
-            block: Box::new(syn::parse_str("{}").unwrap()),
+            block: Box::new(
+                syn::parse_str("{}").expect("the empty block literal is valid Rust syntax"),
+            ),
         };
         let mut derived = self.function(&function, path)?;
-        let symbol = derived.rust_bridge.as_mut().unwrap();
+        let symbol = derived
+            .rust_bridge
+            .as_mut()
+            .expect("deriving a native Rust function always attaches bridge metadata");
         symbol.native_owner = Some(owner_name.clone());
         symbol.native_method = Some(method_name.clone());
         symbol.native_receiver = method.sig.receiver().is_some();
         let native = derived
             .rust_bridge
             .as_mut()
-            .unwrap()
+            .expect("deriving a native Rust function always attaches bridge metadata")
             .native
             .as_mut()
-            .unwrap();
+            .expect("derived native bridge metadata always contains its adapter");
         native.adapter = native.adapter.replace(
             &format!("crate::{}::r#{}(", self.module, derived.name),
             &format!("crate::{}::r#{owner_name}::r#{method_name}(", self.module),
@@ -665,7 +701,8 @@ impl Deriver<'_> {
             } else {
                 ty.rust_type(true)
             };
-            write!(adapter, "{mutable}a{i}: {rust_type},").unwrap();
+            write!(adapter, "{mutable}a{i}: {rust_type},")
+                .expect("formatting into a String cannot fail");
         }
         write!(
             adapter,
@@ -673,14 +710,14 @@ impl Deriver<'_> {
             symbol.output_type.rust_type(false),
             self.module
         )
-        .unwrap();
+        .expect("formatting into a String cannot fail");
         for (i, ty) in types.iter().enumerate() {
             if owned_conversions[i] {
                 ty.append_owned_conversion(&mut adapter, &format!("&mut a{i}"), &self.module);
             } else if consumed.contains(&i) {
-                write!(adapter, "*a{i}").unwrap();
+                write!(adapter, "*a{i}").expect("formatting into a String cannot fail");
             } else if symbol.is_async {
-                write!(adapter, "a{i}").unwrap();
+                write!(adapter, "a{i}").expect("formatting into a String cannot fail");
             } else {
                 adapter.push_str(&ty.convert(&format!("a{i}"), &self.module, true));
             }
@@ -692,7 +729,7 @@ impl Deriver<'_> {
             if symbol.is_async { ".await" } else { "" },
             output.convert("result", &self.module, false)
         )
-        .unwrap();
+        .expect("formatting into a String cannot fail");
         (target, adapter)
     }
 }
@@ -908,8 +945,12 @@ impl<'ast> Visit<'ast> for HandleUses<'_> {
             .first()
             .is_some_and(|s| p.path.segments.len() == 1 && s.ident == "Box")
             || standard_path_name(&p.path).as_deref() == Some("Box"))
-            && let syn::PathArguments::AngleBracketed(a) =
-                &p.path.segments.last().unwrap().arguments
+            && let syn::PathArguments::AngleBracketed(a) = &p
+                .path
+                .segments
+                .last()
+                .expect("the recognized Box path has a final segment")
+                .arguments
             && let Some(syn::GenericArgument::Type(syn::Type::Path(p))) = a.args.first()
             && let Some(n) = p.path.get_ident()
         {
@@ -1139,13 +1180,21 @@ fn resolve_native_closers(program: &mut Program) {
         *function = closer.clone();
         function.name = name;
         function.body.id = BodyId::fresh();
-        let bridge = function.rust_bridge.as_mut().unwrap();
+        let bridge = function
+            .rust_bridge
+            .as_mut()
+            .expect("the selected native closer was collected from bridge functions");
         bridge.willow_function = function.name.clone();
         bridge.abi_symbol = function.name.clone();
         bridge.auto_close = true;
         bridge.native_method = Some("$use_close".into());
         // Both wrappers call the one adapter emitted by the public method.
-        bridge.native.as_mut().unwrap().adapter.clear();
+        bridge
+            .native
+            .as_mut()
+            .expect("the selected native closer contains native adapter metadata")
+            .adapter
+            .clear();
         true
     });
 }
@@ -1231,7 +1280,7 @@ impl RecordInterfaces {
             "pub use crate::{}::r#{name} as {}_{name};",
             d.module, d.module
         )
-        .unwrap();
+        .expect("formatting into a String cannot fail");
         let mut symbol = RustBridgeSymbol::new(
             format!("{name}_close"),
             vec![Scalar::Opaque(format!("{}_{name}", d.module))],
@@ -1282,12 +1331,20 @@ impl RecordInterfaces {
             constant: None,
             rust_bridge: Some(Box::new(symbol)),
         }));
-        let Item::Function(mut cleanup) = program.items.last().unwrap().clone() else {
+        let Item::Function(mut cleanup) = program
+            .items
+            .last()
+            .expect("the opaque cleanup function was just appended to the program")
+            .clone()
+        else {
             unreachable!()
         };
         cleanup.name.push_str("$scope");
         cleanup.body.id = BodyId::fresh();
-        let bridge = cleanup.rust_bridge.as_mut().unwrap();
+        let bridge = cleanup
+            .rust_bridge
+            .as_mut()
+            .expect("the cloned opaque cleanup function carries bridge metadata");
         bridge.willow_function = cleanup.name.clone();
         bridge.abi_symbol = cleanup.name.clone();
         bridge.auto_close = true;
@@ -1321,7 +1378,11 @@ impl RecordInterfaces {
                     "value records require all fields public; use Box<T>/&T for opaque handles",
                 ));
             }
-            let n = d.export_name(f.ident.as_ref().unwrap())?;
+            let n = d.export_name(
+                f.ident
+                    .as_ref()
+                    .expect("named Rust record fields always have identifiers"),
+            )?;
             #[cfg(test)]
             INTERFACE_NAME_VISITS.with(|visits| {
                 let mut counts = visits.get();
@@ -1330,7 +1391,10 @@ impl RecordInterfaces {
             });
             if !field_names.insert(n.clone()) {
                 return Err(d.error(
-                    f.ident.as_ref().unwrap().span(),
+                    f.ident
+                        .as_ref()
+                        .expect("named Rust record fields always have identifiers")
+                        .span(),
                     format!("duplicate record field `{n}` in `{name}`"),
                 ));
             }
@@ -1352,7 +1416,8 @@ impl RecordInterfaces {
             // borrowed-to-owned conversion while merely declaring the output.
             supports_owned_input &= !ty.contains_owned_handle();
             if supports_owned_input {
-                write!(owned_input_fields, "r#{n}: ").unwrap();
+                write!(owned_input_fields, "r#{n}: ")
+                    .expect("formatting into a String cannot fail");
                 ty.append_owned_conversion(
                     &mut owned_input_fields,
                     &format!("&mut v.r#{n}"),
@@ -1365,13 +1430,13 @@ impl RecordInterfaces {
                 "r#{n}: {},",
                 ty.convert(&format!("v.r#{n}"), &d.module, true)
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
             write!(
                 output_fields,
                 "r#{n}: {},",
                 ty.convert(&format!("v.r#{n}"), &d.module, false)
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
         }
         let unique = format!("{}_{name}", d.module);
         self.records.insert(
@@ -1395,7 +1460,7 @@ impl RecordInterfaces {
             self.owned_input_helpers.insert(unique.clone(), format!("fn to_native_owned_{unique}(v: &mut crate::record_owned::{unique}) -> crate::{}::r#{name} {{ {owned_construct} }}\n",d.module));
         }
         self.input_helpers.insert(unique.clone(), format!("fn to_native_{unique}(v: crate::record_inputs::{unique}<'_>) -> crate::{}::r#{name} {{ {native_construct} }}\n",d.module));
-        writeln!(&mut self.helpers,"fn from_native_{unique}(v: crate::{}::r#{name}) -> crate::record_outputs::{unique} {{ crate::records::{unique} {{ {output_fields} }} }}",d.module).unwrap();
+        writeln!(&mut self.helpers,"fn from_native_{unique}(v: crate::{}::r#{name}) -> crate::record_outputs::{unique} {{ crate::records::{unique} {{ {output_fields} }} }}",d.module).expect("formatting into a String cannot fail");
         program.items.push(Item::Class(ClassDecl {
             abi_storage: None,
             type_params: vec![],
@@ -1439,7 +1504,7 @@ impl RecordInterfaces {
                     while let Some(field) = fields.pop() {
                         match field {
                             Scalar::Opaque(_) => {
-                                let name = name.strip_prefix(&format!("{}_", d.module)).unwrap();
+                                let name = name.strip_prefix(&format!("{}_", d.module)).expect("record identities are qualified with their defining module prefix");
                                 return Err(d.error(d.structs[name].span(), "record inputs cannot consume owned opaque handles; pass &T as a function argument"));
                             }
                             Scalar::Record(_) => pending.push(field),
@@ -1506,15 +1571,19 @@ impl RecordInterfaces {
                 }
                 if first {
                     // Shared record definitions and conversions are emitted once per module.
-                    let native = symbol.native.as_mut().unwrap();
-                    native.definitions = definitions.take().unwrap();
+                    let native = symbol.native.as_mut().expect(
+                        "all functions derived from this Rust module have native adapter metadata",
+                    );
+                    native.definitions = definitions
+                        .take()
+                        .expect("record definitions are taken only for the first native function");
                     native.source = Some(d.source.to_owned());
                     native.adapter.insert_str(0, &self.helpers);
                     first = false;
                 }
                 // Validate the final text after helper insertion and method/close
                 // rewriting. Shared helpers are parsed only with the first adapter.
-                validate_adapter(&symbol.native.as_ref().unwrap().adapter, f.span)?;
+                validate_adapter(&symbol.native.as_ref().expect("all functions derived from this Rust module have native adapter metadata").adapter, f.span)?;
             }
         }
         Ok(())
@@ -1605,7 +1674,9 @@ fn check_record_cycles(
                 continue;
             }
             if !active.insert(n) {
-                let raw = n.strip_prefix(&format!("{}_", d.module)).unwrap();
+                let raw = n
+                    .strip_prefix(&format!("{}_", d.module))
+                    .expect("record identities are qualified with their defining module prefix");
                 return Err(d.error(
                     d.structs[raw].span(),
                     "recursive value records are unsupported",

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Focused measurement/cost reproduction; no generated language code required.
 #![no_main]
 use std::time::Instant;

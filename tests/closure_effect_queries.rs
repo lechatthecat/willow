@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Focused body-based effects regression for closure body effects.
 use willow_compiler::{
     CompilerOptions, CompilerSession,

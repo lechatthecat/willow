@@ -80,8 +80,15 @@ impl DefaultImportUsage {
 
     pub fn restore(&mut self, depth: usize) {
         while self.scopes.len() > depth {
-            for name in self.scopes.pop().unwrap() {
-                let count = self.bound.get_mut(&name).unwrap();
+            for name in self
+                .scopes
+                .pop()
+                .expect("scope restoration only pops scopes above the saved depth")
+            {
+                let count = self
+                    .bound
+                    .get_mut(&name)
+                    .expect("each scoped binding has a bound-name count");
                 *count -= 1;
                 if *count == 0 {
                     self.bound.remove(&name);

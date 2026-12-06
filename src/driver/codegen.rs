@@ -855,7 +855,11 @@ fn render_hir(
         &mut foreign,
     );
     if !foreign.is_empty() {
-        let artifacts = frontend.module_graph.artifacts.as_ref().unwrap();
+        let artifacts = frontend
+            .module_graph
+            .artifacts
+            .as_ref()
+            .expect("foreign interface defaults have a module artifact store");
         let files: std::collections::HashMap<_, _> = frontend
             .module_graph
             .files
@@ -944,7 +948,11 @@ fn render_lir(
     );
     let mut gaps = gaps.to_vec();
     if !foreign.is_empty() {
-        let artifacts = frontend.module_graph.artifacts.as_ref().unwrap();
+        let artifacts = frontend
+            .module_graph
+            .artifacts
+            .as_ref()
+            .expect("foreign interface defaults have a module artifact store");
         let files: std::collections::HashMap<_, _> = frontend
             .module_graph
             .files

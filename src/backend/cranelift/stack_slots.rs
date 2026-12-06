@@ -133,7 +133,8 @@ pub(super) fn groups(f: &LirFunction, widths: &[Option<u32>]) -> Vec<Vec<LirLoca
         }
         for (at, start) in starts.into_iter().enumerate() {
             if let Some((id, last)) = start {
-                let width = widths[id.0 as usize].unwrap();
+                let width = widths[id.0 as usize]
+                    .expect("each allocated live interval has a computed slot width");
                 let group = free.entry(width).or_default().pop().unwrap_or_else(|| {
                     groups.push(Vec::new());
                     groups.len() - 1

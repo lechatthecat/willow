@@ -46,7 +46,12 @@ pub(super) fn integer(n: impl Into<i128>) -> String {
     }
 }
 pub(super) fn bounds(v: &str) -> String {
-    integer_bounds(v, Type::<String>::I64.integer_layout().unwrap())
+    integer_bounds(
+        v,
+        Type::<String>::I64
+            .integer_layout()
+            .expect("i64 has a defined integer layout"),
+    )
 }
 pub(super) fn integer_bounds(v: &str, layout: crate::parser::ast::IntegerLayout) -> String {
     format!(
@@ -167,7 +172,11 @@ impl<'a> Encoder<'a> {
         self.data.check(ty)?;
         let mut value = self.node(expr, *ty == Type::Bool)?;
         value.ty = ty.clone();
-        self.nodes.last_mut().unwrap().0.ty = ty.clone();
+        self.nodes
+            .last_mut()
+            .expect("successful node creation appends its typed node")
+            .0
+            .ty = ty.clone();
         Ok(value)
     }
 
@@ -204,7 +213,10 @@ impl<'a> Encoder<'a> {
         location: Span,
     ) -> VerificationResult<()> {
         self.guard(gate, condition)?;
-        let site = self.sites.last_mut().unwrap();
+        let site = self
+            .sites
+            .last_mut()
+            .expect("successful guard creation appends a failure site");
         site.kind = kind;
         site.location = location;
         Ok(())
@@ -224,7 +236,8 @@ impl<'a> Encoder<'a> {
             .filter(|(_, s)| s.phase == phase)
         {
             use std::fmt::Write;
-            write!(result, "(ite (not {}) {index} ", site.term).unwrap();
+            write!(result, "(ite (not {}) {index} ", site.term)
+                .expect("formatting into a String cannot fail");
             count += 1;
         }
         result.push_str("(- 1)");
@@ -340,7 +353,9 @@ impl<'a> Encoder<'a> {
             return Err(Unsupported.error("invalid operand types"));
         }
         if matches!(b.op, BinOp::Div | BinOp::Rem) {
-            let layout = l.ty.integer_layout().unwrap();
+            let layout =
+                l.ty.integer_layout()
+                    .expect("division and remainder operand validation requires integers");
             let safe = if layout.signed {
                 format!(
                     "(and (distinct {} 0) (not (and (= {} {}) (= {} (- 1)))))",
@@ -936,7 +951,10 @@ impl<'a> Encoder<'a> {
                     let old = if is_break { &broken } else { &continued };
                     let merged =
                         self.node(format!("(or {} {})", old.text, state.alive.text), true)?;
-                    *self.jumps.last_mut().unwrap() = if is_break {
+                    *self
+                        .jumps
+                        .last_mut()
+                        .expect("the loop jump state was checked before merging it") = if is_break {
                         (merged, continued)
                     } else {
                         (broken, merged)
@@ -1126,7 +1144,10 @@ impl<'a> Encoder<'a> {
                 let domain = self.node(domain(&value.ty, &value.text), true)?;
                 head.alive = self.and(&head.alive, &domain)?;
             }
-            let previous = head.env.get(&name).unwrap();
+            let previous = head
+                .env
+                .get(&name)
+                .expect("the loop variable was found before constructing its replacement");
             let merged = self.typed_node(
                 format!("(ite {} {} {})", incoming.text, value.text, previous.text),
                 &value.ty,
@@ -1178,7 +1199,10 @@ impl<'a> Encoder<'a> {
             .push((Value::literal("false", true), Value::literal("false", true)));
         self.block(body_block, &mut body, depth)?;
         self.location = span;
-        let (broken, continued) = self.jumps.pop().unwrap();
+        let (broken, continued) = self
+            .jumps
+            .pop()
+            .expect("loop-body traversal preserves the pushed loop jump state");
         body.alive = self.node(format!("(or {} {})", body.alive.text, continued.text), true)?;
         if let Some(name) = step {
             let old = body.env[name].clone();
@@ -1393,7 +1417,7 @@ impl<'a> Encoder<'a> {
                 let id: usize = text[..end]
                     .split(':')
                     .next()
-                    .unwrap()
+                    .expect("splitting the fragment marker always produces its first field")
                     .parse()
                     .expect("fragment id");
                 pending.push(&text[end + 1..]);

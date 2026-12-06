@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Assignment source tokens must not inherit synthetic lowering types.
 use willow_compiler::{
     CompilerOptions, CompilerSession,

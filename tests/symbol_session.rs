@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Exercise the production library: no unit-test implicit arena is available.
 use willow_compiler::semantic::ids::{FunctionId, SymbolInterner, TypeId};
 

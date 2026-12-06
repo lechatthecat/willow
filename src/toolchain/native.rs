@@ -175,7 +175,9 @@ fn hash_tree(root: &Path, cache: &mut HashMap<PathBuf, String>, bytes: &mut u64)
         if finish {
             let mut h = Sha256::new();
             h.update(b"willow-native-tree-v1");
-            let children: Vec<(String, bool, PathBuf)> = entries.remove(&dir).unwrap();
+            let children: Vec<(String, bool, PathBuf)> = entries
+                .remove(&dir)
+                .expect("the traversal records each directory before scheduling its finish frame");
             for (name, directory, path) in children {
                 h.update([u8::from(directory)]);
                 h.update((name.len() as u64).to_le_bytes());
@@ -290,7 +292,11 @@ impl NativeContext<'_> {
                 }
                 let file = &cache.fetched_artifacts[&a.digest];
                 // The single downloaded file is addressed as `artifact`.
-                Some(file.parent().unwrap().to_path_buf())
+                Some(
+                    file.parent()
+                        .expect("fetched artifacts are stored beneath the artifact cache directory")
+                        .to_path_buf(),
+                )
             }
             Source::System { provider, version } => {
                 ensure!(!self.manifest.reproducible, "native_non_hermetic: {name}");
@@ -355,7 +361,7 @@ impl NativeContext<'_> {
                     }
                     let path = rooted(dir, path)?;
                     if a.linkage == Linkage::Shared {
-                        let loader = a.loader.as_ref().unwrap();
+                        let loader = a.loader.as_ref().expect("shared artifact validation requires a loader policy before input resolution");
                         if !cache.shared_exports.contains_key(&path) {
                             let mut exports = std::collections::HashSet::new();
                             payload::validate(

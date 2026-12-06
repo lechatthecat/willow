@@ -199,10 +199,7 @@ pub(crate) unsafe fn result_is_reference(allocation: *mut u8) -> bool {
         return unsafe { fixed_bitmap(allocation) }.1[0] & (1 << HEADER_WORDS) != 0;
     };
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    let active = state
-        .active
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let active = willow_abi::sync::recover_lock(state.active.lock());
     active.as_slice()[0] & (1 << HEADER_WORDS) != 0
 }
 
@@ -211,12 +208,7 @@ pub(crate) unsafe fn result_is_reference(allocation: *mut u8) -> bool {
 unsafe fn trace_stopped(payload: *mut u8, slots: &mut Vec<*mut *mut u8>) {
     // SAFETY: Registered compiler-frame payload and sidecar remain live.
     let state = unsafe { trace_state(payload) };
-    let active = state.map(|state| {
-        state
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
+    let active = state.map(|state| willow_abi::sync::recover_lock(state.active.lock()));
     let bits = match &active {
         Some(active) => active.as_slice(),
         // SAFETY: Fixed owners retain the validated descriptor throughout tracing.
@@ -247,7 +239,9 @@ unsafe fn trace_slice(
     let active = match state.map(|state| state.active.try_lock()) {
         Some(Ok(active)) => Some(active),
         Some(Err(TryLockError::WouldBlock)) => return TraceSliceProgress::Retry,
-        Some(Err(TryLockError::Poisoned(error))) => Some(error.into_inner()),
+        Some(Err(TryLockError::Poisoned(error))) => {
+            Some(willow_abi::sync::recover_lock(Err(error)))
+        }
         None => None,
     };
     let (capacity, bits) = match (&active, state) {
@@ -333,10 +327,7 @@ unsafe fn initialize(
         .expect("compiler frame extent overflow");
     assert!(end <= state.capacity_words);
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    let mut active = state
-        .active
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut active = willow_abi::sync::recover_lock(state.active.lock());
     let active = active.as_mut_slice();
     assert_inactive(active, first, end);
     // SAFETY: This inactive segment is exclusively owned, initialized before
@@ -423,10 +414,7 @@ unsafe fn allocate_with_layout(
     // A fresh sidecar is exclusively owned: no snapshot can observe it yet.
     // Copy bitmap words directly; embedded reuse still takes initialize's lock.
     if let Some(state) = &mut state {
-        let active = state
-            .active
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = willow_abi::sync::recover_lock(state.active.get_mut());
         active.as_mut_slice()[..parsed.bits.len()].copy_from_slice(parsed.bits);
     }
     // SAFETY: Own storage is uniquely owned and zeroed before publication.
@@ -579,10 +567,7 @@ pub unsafe extern "C" fn willow_compiler_frame_retire(frame: *mut u8) {
     }
     if let Some(state) = state {
         let first = (frame as usize - allocation as usize) / WORD_BYTES;
-        let mut active = state
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut active = willow_abi::sync::recover_lock(state.active.lock());
         let active = active.as_mut_slice();
         for index in layout.reference_words().map(|index| first + index) {
             active[index / 64] &= !(1 << (index % 64));

@@ -523,7 +523,12 @@ impl TypeChecker {
                     let got = self.check_expr(&s.value);
                     self.resolve_empty_array_binding(&s.name, &got);
                     // A call inside the RHS may already have resolved the target.
-                    info.ty = self.symbols.lookup_var(&s.name).unwrap().ty.clone();
+                    info.ty = self
+                        .symbols
+                        .lookup_var(&s.name)
+                        .expect("checking an assignment RHS preserves its existing target binding")
+                        .ty
+                        .clone();
                     if self
                         .local
                         .inferred_arrays
@@ -622,12 +627,13 @@ impl TypeChecker {
             ty if Self::contains_error_type(ty) => Self::error_type(),
             Type::Array(elem) | Type::FixedArray(elem, _) => (**elem).clone(),
             ty if builtin_types::binary_args(ty, B::Map).is_some() => {
-                let (key, value) = builtin_types::binary_args(ty, B::Map).unwrap();
+                let (key, value) = builtin_types::binary_args(ty, B::Map)
+                    .expect("the guarded Map type has key and value arguments");
                 Type::Generic("$Tuple2".into(), vec![key.clone(), value.clone()])
             }
             ty if builtin_types::unary_arg(ty, B::FrozenArray).is_some() => {
                 builtin_types::unary_arg(ty, B::FrozenArray)
-                    .unwrap()
+                    .expect("the guarded FrozenArray type has an element argument")
                     .clone()
             }
             Type::Generic(name, args)

@@ -156,7 +156,12 @@ fn install_thread_protection(create: impl FnOnce() -> Result<platform::Protectio
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn replace_guard(lower: usize, upper: usize) -> (usize, usize) {
     protect_current_thread();
-    PROTECTION.with(|slot| slot.borrow().as_ref().unwrap().replace_guard(lower, upper))
+    PROTECTION.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .expect("protect_current_thread installed thread protection")
+            .replace_guard(lower, upper)
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -443,7 +448,7 @@ mod platform {
         if key == 0 || key == CLAIMED {
             return Err("unsupported native thread identifier".into());
         }
-        let _setup = SETUP.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _setup = willow_abi::sync::recover_lock(SETUP.lock());
         let mut node = SLOTS.load(Ordering::Acquire);
         while !node.is_null() {
             // SAFETY: Published slot nodes have process lifetime. The registration protocol

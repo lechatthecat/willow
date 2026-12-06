@@ -1085,7 +1085,11 @@ pub(crate) fn register_completion(
 ) {
     let mut registration = Some(registration);
     global_components().tasks.with_mut(id, |task| {
-        task.register_completion(registration.take().unwrap());
+        task.register_completion(
+            registration
+                .take()
+                .expect("task lookup invokes its completion callback at most once"),
+        );
     });
     if let Some(registration) = registration {
         registration.publish();

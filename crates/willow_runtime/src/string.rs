@@ -138,10 +138,7 @@ unsafe fn alloc_validated_bytes(bytes: *const u8, len_usize: usize, payload_size
 // heap holds the literal (`Runtime::literal_slots`). This is not a lookup
 // cache: normal evaluation never takes this lock or searches this vector.
 fn initialized_literal_slots() -> std::sync::MutexGuard<'static, Vec<&'static AtomicPtr<u8>>> {
-    crate::runtime::current()
-        .literal_slots
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    willow_abi::sync::recover_lock(crate::runtime::current().literal_slots.lock())
 }
 
 // GC payloads are aligned and can never have this address.
@@ -158,7 +155,7 @@ fn slot_waiters() -> &'static std::sync::Mutex<crate::runtime::PublicationWaiter
 
 fn publish_rooted_slot(slot: &AtomicPtr<u8>, value: *mut u8) {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    let mut waiters = slot_waiters().lock().unwrap_or_else(|p| p.into_inner());
+    let mut waiters = willow_abi::sync::recover_lock(slot_waiters().lock());
     slot.store(value, Ordering::Release);
     if let Some(changed) = waiters.remove(&(slot as *const _ as usize)) {
         changed.notify_all();
@@ -173,7 +170,7 @@ fn wait_for_rooted_slot(slot: &AtomicPtr<u8>) {
     // SAFETY: The region only reads the native atomic and waits on native
     // synchronization. Drop the wait-map guard before rejoining the mutators.
     let _idle = unsafe { crate::gc::IdleMutator::enter() };
-    let mut waiters = slot_waiters().lock().unwrap_or_else(|p| p.into_inner());
+    let mut waiters = willow_abi::sync::recover_lock(slot_waiters().lock());
     if slot.load(Ordering::Acquire) != INITIALIZING {
         return;
     }
@@ -186,7 +183,7 @@ fn wait_for_rooted_slot(slot: &AtomicPtr<u8>) {
     loop {
         #[cfg(test)]
         crate::test_sync::reached("rooted_slot_waiting");
-        waiters = changed.wait(waiters).unwrap_or_else(|p| p.into_inner());
+        waiters = willow_abi::sync::recover_lock(changed.wait(waiters));
         // Publication removed this event. Return even if another initializer
         // already claimed a failed slot; the outer loop enrolls on its event.
         if !waiters

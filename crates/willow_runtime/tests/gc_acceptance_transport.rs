@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 #[path = "../examples/gc_acceptance/transport/encoding.rs"]
 mod transport;
 

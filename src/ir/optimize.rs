@@ -101,9 +101,12 @@ pub(crate) fn fold_expr(expr: &mut HirExpr) {
     for node in expr.walk_postorder(true) {
         let get = |child: &HirExpr| constants.get(&std::ptr::from_ref(child)).copied();
         let value = match &node.kind {
-            HirExprKind::Int(n) if node.ty.integer_layout().is_some() => {
-                Some(Constant::Int(node.ty.integer_layout().unwrap().value(*n)))
-            }
+            HirExprKind::Int(n) if node.ty.integer_layout().is_some() => Some(Constant::Int(
+                node.ty
+                    .integer_layout()
+                    .expect("the match guard verified an integer layout")
+                    .value(*n),
+            )),
             HirExprKind::Bool(b) => Some(Constant::Bool(*b)),
             HirExprKind::Unary { op, operand } => match (op, get(operand)) {
                 (UnaryOp::Neg, Some(Constant::Int(n))) => n.checked_neg().map(Constant::Int),
@@ -238,7 +241,13 @@ pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
                         facts.remove(name);
                         let constant = match value.kind {
                             HirExprKind::Int(n) if value.ty.integer_layout().is_some() => {
-                                Some(Constant::Int(value.ty.integer_layout().unwrap().value(n)))
+                                Some(Constant::Int(
+                                    value
+                                        .ty
+                                        .integer_layout()
+                                        .expect("the match guard verified an integer layout")
+                                        .value(n),
+                                ))
                             }
                             HirExprKind::Bool(value) => Some(Constant::Bool(value)),
                             ir_variants!(

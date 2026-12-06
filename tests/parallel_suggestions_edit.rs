@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Explicit suggestion transactions: proof-bound preparation, cold validation,
 //! stale/tamper rejection, and native observation preservation.
 use serde_json::{Value, json};

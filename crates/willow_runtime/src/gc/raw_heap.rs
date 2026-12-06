@@ -333,8 +333,10 @@ impl Object {
         let allocated = unsafe { (*self.as_ptr()).allocated };
         // SAFETY: The collector owns this live header through the metadata access.
         let descriptor = unsafe { (*self.as_ptr()).descriptor };
-        (allocated && descriptor & 1 != 0)
-            .then(|| Payload::from_raw((descriptor & !1) as *mut u8).unwrap())
+        (allocated && descriptor & 1 != 0).then(|| {
+            Payload::from_raw((descriptor & !1) as *mut u8)
+                .expect("forwarding descriptor contains a non-null target payload")
+        })
     }
 
     pub(super) fn forward_to(self, target: Self) {

@@ -328,8 +328,16 @@ impl Session {
         p.input = Vec::new();
         p.result = Some(p.cancellation.finish(result));
         if dispatched {
-            let callbacks = self.backend.as_mut().unwrap().callbacks();
-            if p.result.as_ref().unwrap().is_ok() {
+            let callbacks = self
+                .backend
+                .as_mut()
+                .expect("dispatched request retains its backend until completion handling")
+                .callbacks();
+            if p.result
+                .as_ref()
+                .expect("request result was stored before callback handling")
+                .is_ok()
+            {
                 p.callbacks = callbacks;
             }
         }
@@ -346,7 +354,10 @@ impl Session {
     }
     pub fn take(&mut self, id: RequestId) -> Option<Result<Vec<u8>, Error>> {
         self.pending.get(&id)?.result.as_ref()?;
-        let p = self.pending.remove(&id).unwrap();
+        let p = self
+            .pending
+            .remove(&id)
+            .expect("completed request was found before removal");
         self.reserved -= p.reserved;
         p.result
     }

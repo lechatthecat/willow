@@ -99,7 +99,8 @@ impl Registry {
             // SAFETY: The loader receives a live NUL-terminated name or an owned open module
             // handle. Unloading consumes that handle once.
             let handle = Handle(unsafe { os::open(&path)? });
-            let negotiation = CString::new(library.policy.abi_symbol).unwrap();
+            let negotiation = CString::new(library.policy.abi_symbol)
+                .expect("validated native ABI symbol contains no NUL");
             // SAFETY: The loader receives a live NUL-terminated name or an owned open module
             // handle. Unloading consumes that handle once.
             let pointer = unsafe { os::symbol(handle.0, &negotiation)? };
@@ -113,7 +114,8 @@ impl Registry {
             }
             let mut symbols = HashMap::new();
             for symbol in library.policy.symbols {
-                let name = CString::new(symbol.as_str()).unwrap();
+                let name = CString::new(symbol.as_str())
+                    .expect("validated permitted native symbol contains no NUL");
                 // SAFETY: The loader receives a live NUL-terminated name or an owned open module
                 // handle. Unloading consumes that handle once.
                 let pointer = unsafe { os::symbol(handle.0, &name)? };

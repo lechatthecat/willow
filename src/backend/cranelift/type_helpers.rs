@@ -39,7 +39,11 @@ pub(crate) fn clif_type<N: builtin_types::TypeName>(
         | crate::parser::ast::Type::U64
         | crate::parser::ast::Type::U8
         | crate::parser::ast::Type::I64 => {
-            let abi = match ty.integer_layout().unwrap().bits {
+            let abi = match ty
+                .integer_layout()
+                .expect("the matched integer type has a defined layout")
+                .bits
+            {
                 8 => willow_abi::AbiTy::I8,
                 16 => willow_abi::AbiTy::I16,
                 32 => willow_abi::AbiTy::I32,

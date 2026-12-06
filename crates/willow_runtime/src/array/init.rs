@@ -50,7 +50,15 @@ pub unsafe extern "C" fn willow_array_init(arr: *mut u8, length: i64, value: i64
     if pairs != 0 {
         for index in 0..length {
             // SAFETY: The source root retains a two-word box across allocation.
-            let pair = unsafe { copy_scalar_pair(value_root.as_ref().unwrap().load().cast()) };
+            let pair = unsafe {
+                copy_scalar_pair(
+                    value_root
+                        .as_ref()
+                        .expect("validated pair initialization has a rooted reference value")
+                        .load()
+                        .cast(),
+                )
+            };
             if pair.is_null() {
                 return;
             }

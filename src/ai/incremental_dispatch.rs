@@ -116,7 +116,7 @@ impl Forest {
                 &class.module,
                 QualifiedName::join(format_args!("$dispatch${}", class.name), method),
             ))
-            .unwrap(),
+            .expect("string-based semantic identities always serialize to JSON"),
         )
     }
     fn function(&self, class: usize, method: &str, point: &Point, visits: &mut usize) -> Function {
@@ -207,7 +207,10 @@ impl Method {
             cursor = forest.end[child];
         }
         if let Some(parent) = parent {
-            let parent_point = self.points.get_mut(&forest.start[parent]).unwrap();
+            let parent_point = self
+                .points
+                .get_mut(&forest.start[parent])
+                .expect("parent lookup returns only marked dispatch points");
             for &child in &point.children {
                 parent_point.children.remove(&child);
             }
@@ -231,7 +234,10 @@ impl Method {
         *visits += 1;
         self.marked.remove(&forest.position[class]);
         if let Some(parent) = self.parent(forest, class, visits) {
-            let parent_point = self.points.get_mut(&forest.start[parent]).unwrap();
+            let parent_point = self
+                .points
+                .get_mut(&forest.start[parent])
+                .expect("parent lookup returns only marked dispatch points");
             parent_point.children.remove(&class);
             *visits += point.children.len();
             parent_point.children.extend(point.children);

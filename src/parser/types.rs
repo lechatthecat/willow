@@ -222,7 +222,9 @@ impl Parser {
                         }
                         self.expect(TokenKind::RParen)?;
                         if args.len() == 1 && !comma {
-                            value = args.pop().unwrap();
+                            value = args
+                                .pop()
+                                .expect("the parenthesized type has exactly one argument");
                         } else {
                             self.tuple_arities.insert(args.len());
                             value = Type::Generic(super::tuples::name(args.len()), args);

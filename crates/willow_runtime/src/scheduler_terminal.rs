@@ -68,7 +68,7 @@ impl TerminalRetirements {
     }
 
     fn lock(shard: &PaddedShard) -> std::sync::MutexGuard<'_, RetirementShard> {
-        shard.0.lock().unwrap_or_else(|poison| poison.into_inner())
+        willow_abi::sync::recover_lock(shard.0.lock())
     }
 
     fn lock_cleanups(&self) -> std::sync::MutexGuard<'_, Vec<TerminalCleanup>> {
@@ -76,7 +76,7 @@ impl TerminalRetirements {
         let lock = crate::test_sync::lock(&self.cleanups, "terminal_cleanup_lock");
         #[cfg(not(test))]
         let lock = self.cleanups.lock();
-        lock.unwrap_or_else(|poison| poison.into_inner())
+        willow_abi::sync::recover_lock(lock)
     }
 
     #[cfg(test)]

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! The public compiler pipeline uses the platform's small native stack.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Native Rust module discovery, diagnostics, queries and executable ABI coverage.
 use std::fs;
 use std::path::PathBuf;

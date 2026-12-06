@@ -174,11 +174,7 @@ impl Drop for MarkBatch<'_> {
                 crate::gc_telemetry::workers::thread_cpu_ns()?.checked_sub(start)
             });
             assist::record_mark_cpu(cpu);
-            let mut total = self
-                .cycle
-                .work
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut total = willow_abi::sync::recover_lock(self.cycle.work.lock());
             total.objects = total.objects.saturating_add(self.work.objects);
             total.frame_scans = total.frame_scans.saturating_add(self.work.frame_scans);
             total.marked_bytes = total.marked_bytes.saturating_add(self.work.marked_bytes);
@@ -199,26 +195,14 @@ impl Drop for MarkBatch<'_> {
             // Byte-free items (zero-slot native or Retry slices) stay out of
             // the rate sample but still count as completed, so closure sees
             // an advancing native cursor as progress.
-            let mut total = self
-                .cycle
-                .work
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut total = willow_abi::sync::recover_lock(self.cycle.work.lock());
             total.objects = total.objects.saturating_add(self.work.objects);
         }
         if !self.deferred.is_empty() {
-            self.cycle
-                .deferred
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .append(&mut self.deferred);
+            willow_abi::sync::recover_lock(self.cycle.deferred.lock()).append(&mut self.deferred);
         }
         if !self.unindexed.is_empty() {
-            let mut unindexed = self
-                .cycle
-                .unindexed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut unindexed = willow_abi::sync::recover_lock(self.cycle.unindexed.lock());
             let pending = std::mem::take(&mut self.unindexed);
             if self.cycle.late_published.load(Ordering::Relaxed) && !std::thread::panicking() {
                 // Late publication already took the shared set: recheck these
@@ -381,15 +365,9 @@ impl ConcurrentCycle {
             // objects that roots and SATB values name: retain those until
             // `publish_late` rechecks them.
             if self.objects.reader().needs_start_publication(address) {
-                self.unindexed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(address);
+                willow_abi::sync::recover_lock(self.unindexed.lock()).insert(address);
             } else if !late_published {
-                let mut unindexed = self
-                    .unindexed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut unindexed = willow_abi::sync::recover_lock(self.unindexed.lock());
                 if !self.late_published.load(Ordering::Relaxed) {
                     unindexed.insert(address);
                 } else {
@@ -409,10 +387,7 @@ impl ConcurrentCycle {
     pub(super) fn publish_late(&self, late: epoch_index::LatePreparation) {
         self.objects.publish_late(late);
         let pending = {
-            let mut unindexed = self
-                .unindexed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut unindexed = willow_abi::sync::recover_lock(self.unindexed.lock());
             self.late_published.store(true, Ordering::Release);
             std::mem::take(&mut *unindexed)
         };
@@ -632,7 +607,8 @@ impl ConcurrentCycle {
             );
             batch.work.object(GC_HEADER_SIZE + metadata.payload_size, 0);
         } else {
-            let child = crate::gc_mark_queue::ObjectRef::from_ptr(child).unwrap();
+            let child = crate::gc_mark_queue::ObjectRef::from_ptr(child)
+                .expect("claimed child metadata identifies a non-null managed payload");
             // Keep one descendant in the active drain. Branches remain visible
             // to other workers; chains avoid a global enqueue/dequeue per edge.
             if batch.inline_children && batch.follow_inline_child && batch.local_child.is_none() {
@@ -667,7 +643,8 @@ impl ConcurrentCycle {
             .inject(MarkWork::new(
                 self.queue.current_epoch(),
                 MarkWorkItem::ObjectSlice {
-                    object: ObjectRef::from_addr(value).unwrap(),
+                    object: ObjectRef::from_addr(value)
+                        .expect("bitmap continuation refers to a non-null traced object"),
                     word,
                 },
             ))
@@ -686,10 +663,7 @@ impl ConcurrentCycle {
     /// Minor owns all readers and transports pending continuations before source
     /// reclamation. Move retry history with them: relocation is not progress.
     pub(super) fn remap_recovery_native_retries(&self, remap: impl Fn(usize) -> Option<usize>) {
-        let mut retries = self
-            .recovery_native_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut retries = willow_abi::sync::recover_lock(self.recovery_native_retries.lock());
         *retries = std::mem::take(&mut *retries)
             .into_iter()
             .filter_map(|(address, history)| remap(address).map(|target| (target, history)))
@@ -712,10 +686,7 @@ impl ConcurrentCycle {
         let slots = children.len() - before;
         assert!(slots <= MAX_SLOTS, "native trace exceeded its slot budget");
         if self.recovering.load(Ordering::Acquire) {
-            let mut retries = self
-                .recovery_native_retries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut retries = willow_abi::sync::recover_lock(self.recovery_native_retries.lock());
             if matches!(next, TraceSliceProgress::Retry) {
                 let entry = retries.entry(value).or_insert((offset, 0));
                 assert_eq!(entry.0, offset, "retry cursor changed without progress");
@@ -1205,12 +1176,7 @@ pub(super) fn shutdown_mark_workers_in(owner: &crate::runtime::Runtime) {
     coordinator::shutdown_in(owner);
     // Called after user main returns, or by isolated runtime reset. No active
     // cycle can outlive Pool::run(), which holds this mutex until readers leave.
-    let pool = owner
-        .gc
-        .marker_workers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let pool = willow_abi::sync::recover_lock(owner.gc.marker_workers.lock()).take();
     if let Some(mut pool) = pool {
         pool.stop(std::time::Duration::from_secs(2));
     }
@@ -1240,7 +1206,7 @@ pub(super) fn epoch_objects(
                 // SAFETY: Allocation metadata identifies a header-aligned object start within this
                 // live region or chunk.
                 HeapObject::from_raw(unsafe { chunk.base.add(usize::from(offset)) }.cast())
-                    .unwrap();
+                    .expect("retired TLAB header index names a non-null header");
             work.metadata_objects += 1;
             work.metadata_bytes += GC_HEADER_SIZE as u64;
             if object.allocated() {
@@ -1307,10 +1273,7 @@ pub(super) fn cached_cycle_in(owner: &GcRuntime) -> Option<(u64, Arc<ConcurrentC
         return cycle.map(|cycle| (generation, cycle));
     }
     let (generation, cycle) = {
-        let state = owner
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = willow_abi::sync::recover_lock(owner.heap.lock());
         (
             owner.assist_cycle_generation.load(Ordering::Relaxed),
             state.concurrent_cycle.clone(),
@@ -1425,10 +1388,7 @@ pub(super) fn assist_concurrent_mark_in(owner: &crate::runtime::Runtime, allocat
 const STALL_RETRY_LIMIT: u64 = 16;
 
 fn completed_work(cycle: &ConcurrentCycle) -> u64 {
-    let work = cycle
-        .work
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = willow_abi::sync::recover_lock(cycle.work.lock());
     work.marked_bytes
         .saturating_add(work.scanned_bytes)
         .saturating_add(work.descriptor_bytes)
@@ -1486,10 +1446,7 @@ fn assist_batch(owner: &crate::runtime::Runtime, cycle: &ConcurrentCycle) -> u64
         }
     };
     let overhead = cpu.overhead();
-    let mut total = cycle
-        .work
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut total = willow_abi::sync::recover_lock(cycle.work.lock());
     if let Some(overhead) = overhead {
         if let Some(cpu) = total.cpu_ns.checked_add(overhead) {
             total.cpu_ns = cpu;

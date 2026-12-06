@@ -1089,13 +1089,16 @@ impl TypeChecker {
                 continue;
             };
             if sites.has_unknown || !sites.indirect_spans.is_empty() {
-                nodes.get_mut(&caller).unwrap().seed(
-                    PuritySummary::UNKNOWN,
-                    sites
-                        .unknown_span
-                        .or_else(|| sites.indirect_spans.values().next().copied())
-                        .unwrap_or(span),
-                );
+                nodes
+                    .get_mut(&caller)
+                    .expect("each indexed caller span has a corresponding purity node")
+                    .seed(
+                        PuritySummary::UNKNOWN,
+                        sites
+                            .unknown_span
+                            .or_else(|| sites.indirect_spans.values().next().copied())
+                            .unwrap_or(span),
+                    );
             }
             for target in &sites.virtual_calls {
                 let dynamic = *dynamic_targets.entry(*target).or_insert_with(|| {
@@ -1110,10 +1113,13 @@ impl TypeChecker {
                     })
                 });
                 if dynamic {
-                    nodes.get_mut(&caller).unwrap().seed(
-                        PuritySummary::UNKNOWN,
-                        sites.virtual_spans.get(target).copied().unwrap_or(span),
-                    );
+                    nodes
+                        .get_mut(&caller)
+                        .expect("each indexed caller span has a corresponding purity node")
+                        .seed(
+                            PuritySummary::UNKNOWN,
+                            sites.virtual_spans.get(target).copied().unwrap_or(span),
+                        );
                 }
             }
             for target in &sites.targets {
@@ -1144,7 +1150,7 @@ impl TypeChecker {
                     });
                     nodes
                         .get_mut(&caller)
-                        .unwrap()
+                        .expect("each indexed caller span has a corresponding purity node")
                         .seed(summary, site.unwrap_or(span));
                 }
             }

@@ -112,8 +112,10 @@ use runtime_roots::RuntimeRootSet;
 use crate::id_hash::{IdMap, IdSet};
 use std::alloc::{Layout, dealloc};
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(all(debug_assertions, test))]
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
 pub use willow_abi::{GcObjectKind, GcStoreDestination};
@@ -753,7 +755,7 @@ fn charge_external_in(owner: &GcRuntime, bytes: usize) -> bool {
     }
     // Serialize increases with region reservations. Releases need no heap lock,
     // so finalizers also work during reset and stop-the-world collection.
-    let mut state = owner.heap.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(owner.heap.lock());
     // Exact inputs for the crossing checks below.
     quiesce_external_charges_in(owner);
     if !can_reserve_in(owner, &mut state, bytes) {
@@ -946,10 +948,10 @@ fn collect_for_budget() {
 }
 
 fn collect_for_budget_in(owner: &crate::runtime::Runtime) {
-    pacer::allocation_failure_in(
-        owner,
-        &owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner),
-    );
+    {
+        let heap = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+        pacer::allocation_failure_in(owner, &heap);
+    }
     let _interval = crate::gc_telemetry::observations::Span::for_runtime(
         owner,
         crate::gc_telemetry::observations::Kind::AllocationStall,
@@ -1456,21 +1458,14 @@ impl Drop for GcRuntime {
     fn drop(&mut self) {
         // Background jobs retain their runtime until all heap readers leave.
         // At final ownership release only idle workers can remain.
-        if let Some(mut pool) = self
-            .marker_workers
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
+        if let Some(mut pool) = willow_abi::sync::recover_lock(self.marker_workers.get_mut()).take()
         {
             pool.stop(std::time::Duration::from_secs(2));
         }
-        self.coordinator
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        willow_abi::sync::recover_lock(self.coordinator.get_mut()).take();
         old_lab::forget_private_owner(self.policy_identity);
-        let mut state = self.heap.lock().unwrap_or_else(|p| p.into_inner());
-        let drops = self.drop_registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.heap.lock());
+        let drops = willow_abi::sync::recover_lock(self.drop_registry.lock());
         let finalize = |object: HeapObject| {
             if !object.allocated() || object.forwarded_to().is_some() {
                 return;
@@ -1496,7 +1491,10 @@ impl Drop for GcRuntime {
             for &offset in region.allocations.keys() {
                 // SAFETY: Allocation metadata identifies a header-aligned object start within this
                 // live region or chunk.
-                finalize(HeapObject::from_raw(unsafe { region.base.add(offset) }.cast()).unwrap());
+                finalize(
+                    HeapObject::from_raw(unsafe { region.base.add(offset) }.cast())
+                        .expect("old region allocation index names a non-null header"),
+                );
             }
         }
         for chunk in state.tlab_chunks.drain(..) {
@@ -1510,7 +1508,7 @@ impl Drop for GcRuntime {
                             // within this live region or chunk.
                             unsafe { chunk.base.add(index * GC_REGION_MARK_GRANULE) }.cast(),
                         )
-                        .unwrap(),
+                        .expect("published TLAB start bit names a non-null header"),
                     );
                 });
             } else {
@@ -1519,20 +1517,20 @@ impl Drop for GcRuntime {
                         // SAFETY: Allocation metadata identifies a header-aligned object start
                         // within this live region or chunk.
                         HeapObject::from_raw(unsafe { chunk.base.add(usize::from(offset)) }.cast())
-                            .unwrap(),
+                            .expect("TLAB header offset names a non-null allocated header"),
                     );
                 }
             }
-            let layout =
-                Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>()).unwrap();
+            let layout = Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>())
+                .expect("TLAB capacity reconstructs its original allocation layout");
             // SAFETY: The owner releases this block once with the same base and Layout used to
             // allocate it.
             unsafe { dealloc(chunk.base, layout) };
         }
         // Unused survivor reserves contain no initialized payloads.
         for chunk in state.survivor_reserve.drain(..) {
-            let layout =
-                Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>()).unwrap();
+            let layout = Layout::from_size_align(chunk.capacity, std::mem::align_of::<GcHeader>())
+                .expect("survivor reserve capacity reconstructs its original allocation layout");
             // SAFETY: The owner releases this block once with the same base and Layout used to
             // allocate it.
             unsafe { dealloc(chunk.base, layout) };
@@ -1841,12 +1839,7 @@ fn automatic_collect_in(owner: &crate::runtime::Runtime, stress: bool) {
 }
 
 fn automatic_inline_eligible(owner: &crate::runtime::Runtime) -> bool {
-    let coord = owner
-        .gc
-        .coord
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     coord.mutators.len().saturating_sub(coord.parked.len()) <= 1
         && registry::mutator_collection_guard_in(&owner.gc).is_some()
 }
@@ -1948,12 +1941,7 @@ fn try_collect_internal_policy_in(
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(debug_assertions)]
-        if let Some(message) = marking
-            .invalid_root
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(message) = willow_abi::sync::recover_lock(marking.invalid_root.lock()).take() {
             crate::gc_telemetry::failure_record::emit_in(owner, "invariant", &message);
             panic!("willow gc: invalid GC pointer in root snapshot: {message}");
         }
@@ -1967,10 +1955,7 @@ fn try_collect_internal_policy_in(
             mark_closure::finish_stopped_in(owner, &marking, started)
         };
         if gc_log {
-            let waves = *marking
-                .closure_waves
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let waves = *willow_abi::sync::recover_lock(marking.closure_waves.lock());
             eprintln!(
                 "[gc] closure waves={} drains={} queue_pending={} active_drains={} candidate_rejected={} recheck_rejected={} stalled={} stall_escalations={} cap_exhausted={} concurrent_closed={}",
                 waves.waves,
@@ -1987,12 +1972,12 @@ fn try_collect_internal_policy_in(
         }
         let freed = plan.map_or(stopped_freed, |plan| sweep::concurrent_in(owner, plan));
         {
-            let swept = marking.work.lock().unwrap_or_else(PoisonError::into_inner);
+            let swept = willow_abi::sync::recover_lock(marking.work.lock());
             work.sweep_assist_cpu_ns = swept.sweep_assist_cpu_ns;
             work.sweep_cpu_incomplete = swept.sweep_cpu_incomplete;
         }
         minor::service_pending_in(owner);
-        let mut state = owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         tlab::sync_tlab_bytes_in(&owner.gc, &mut state);
         let after = state.allocated_bytes as u64;
         state.last_major_live_bytes = after;
@@ -2027,7 +2012,7 @@ fn try_collect_internal_policy_in(
                 owner,
                 crate::gc_telemetry::stops::StopReason::Recovery,
                 |coord, stop_work| {
-                    let mut state = owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
                     flush_satb_all_locked(coord, &mut state);
                     old_lab::retire_all_in(&owner.gc, &mut state);
                     owner.gc.mark_phase().store(0, Ordering::Release);
@@ -2048,7 +2033,7 @@ fn try_collect_internal_policy_in(
     // finish_concurrent may emit telemetry: never call it with the heap locked.
     // Collector serialization remains held until all next-cycle policy is ready.
     {
-        let mut state = owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         tlab::sync_tlab_bytes_in(&owner.gc, &mut state);
         let previous_goal = state.threshold_bytes as u64;
         let bytes = policy_allocated_total_in(&owner.gc, &state);
@@ -2082,7 +2067,7 @@ fn try_collect_internal_policy_in(
     }
 
     if gc_log {
-        let state = owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         eprintln!(
             "gc: heap_before={}B freed={}B heap_after={}B total_allocs={} total_frees={}",
             heap_before, freed, state.allocated_bytes, state.total_allocs, state.total_frees,
@@ -2125,10 +2110,10 @@ fn checked_payload_to_header(
     payload: *mut u8,
     context: &str,
 ) -> *mut GcHeader {
-    let result = validate_payload_pointer_locked(
-        &owner.gc.heap.lock().unwrap_or_else(PoisonError::into_inner),
-        payload,
-    );
+    let result = {
+        let heap = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+        validate_payload_pointer_locked(&heap, payload)
+    };
     result.unwrap_or_else(|message| {
         crate::gc_telemetry::failure_record::emit_in(owner, "invariant", &message);
         panic!("willow gc: invalid GC pointer in {context}: {message}");
@@ -2189,7 +2174,8 @@ fn validate_payload_pointer_locked(
             // active prefix: its cursor can precede initialization of that tail.
             // SAFETY: Allocation metadata identifies a header-aligned object start within this
             // live region or chunk.
-            let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast()).unwrap();
+            let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast())
+                .expect("validated TLAB start bit names a non-null header");
             let size = object.size();
             if object.allocated() && size >= GC_HEADER_SIZE && size <= chunk.capacity - offset {
                 return Ok(object.as_ptr());
@@ -2207,7 +2193,7 @@ fn validate_payload_pointer_locked(
 /// into a panic at the `willow_gc_init` FFI boundary, which aborts the whole
 /// test process and hides the original failure.
 fn reset_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = willow_abi::sync::recover_lock(mutex.lock());
     mutex.clear_poison();
     guard
 }
@@ -2223,10 +2209,7 @@ unsafe fn reset_internal() {
     coordinator::shutdown();
     runtime().minor_pending.store(false, Ordering::Release);
     // Exclude a concurrent collection (see runtime().collect_lock).
-    let _serialize = runtime()
-        .collect_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _serialize = willow_abi::sync::recover_lock(runtime().collect_lock.lock());
     crate::runtime::current()
         .mark_phase()
         .store(0, Ordering::Release);
@@ -2264,7 +2247,8 @@ unsafe fn reset_internal() {
         for (offset, _) in std::mem::take(&mut region.allocations) {
             // SAFETY: Allocation metadata identifies a header-aligned object start within this
             // live region or chunk.
-            let object = HeapObject::from_raw(unsafe { region.base.add(offset) }.cast()).unwrap();
+            let object = HeapObject::from_raw(unsafe { region.base.add(offset) }.cast())
+                .expect("drained old region allocation index names a non-null header");
             if let Some(drop_fn) = lookup_drop(object.type_id()) {
                 // SAFETY: reset is quiescent and this indexed payload is live.
                 unsafe {
@@ -2292,18 +2276,14 @@ unsafe fn reset_internal() {
     // no handed-over task owner may leak into a later heap's verifier (a
     // reused runtime's task ids repeat).
     state.published_young_bytes = 0;
-    runtime()
-        .publication
-        .handed_over_owners
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+    willow_abi::sync::recover_lock(runtime().publication.handed_over_owners.lock()).clear();
     for chunk in state.tlab_chunks.drain(..) {
         let mut offset = 0;
         while offset < chunk.used {
             // SAFETY: Allocation metadata identifies a header-aligned object start within this
             // live region or chunk.
-            let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast()).unwrap();
+            let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast())
+                .expect("initialized TLAB prefix contains a non-null header");
             offset += object.size();
             // Moved or previously swept objects no longer own their payloads.
             if object.allocated()
@@ -2646,10 +2626,7 @@ pub fn acceptance_collect_scoped() -> u64 {
     let mut armed = false;
     cycle_wait::collect_explicit_after(|| {
         let clean = {
-            let heap = runtime()
-                .heap
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let heap = willow_abi::sync::recover_lock(runtime().heap.lock());
             crate::gc_telemetry::footprint::window_begin(
                 (heap.old_reserved_bytes as u64).saturating_add(heap.tlab_reserved_bytes as u64),
             )
@@ -2720,13 +2697,12 @@ pub fn acceptance_inject(kind: &str) -> Result<(), &'static str> {
             // Exercise the actual explicit-request election join (CycleWait),
             // without inventing a stop-the-world interval around the delay.
             willow_gc_collect();
-            owner.join().unwrap();
+            owner
+                .join()
+                .map_err(|_| "collector injection thread panicked")?;
         }
         "lock_stall" => {
-            let heap = runtime()
-                .heap
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let heap = willow_abi::sync::recover_lock(runtime().heap.lock());
             let worker = std::thread::spawn(crate::runtime::serving(|| {
                 let _registration = MutatorRegistration::new();
                 std::hint::black_box(willow_alloc(64));
@@ -2738,7 +2714,9 @@ pub fn acceptance_inject(kind: &str) -> Result<(), &'static str> {
                 willow_gc_safepoint();
                 std::thread::yield_now();
             }
-            worker.join().unwrap();
+            worker
+                .join()
+                .map_err(|_| "allocation injection thread panicked")?;
         }
         _ => return Err("unknown acceptance fault"),
     }

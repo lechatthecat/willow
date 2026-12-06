@@ -40,27 +40,22 @@ impl Termination {
     #[cfg(any(test, feature = "gc-notification-prototype"))]
     fn notify(&self) {
         if self.3.load(Ordering::SeqCst) != 0 {
-            let _guard = self
-                .1
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = willow_abi::sync::recover_lock(self.1.lock());
             self.2.notify_all();
         }
     }
 
     #[cfg(any(test, feature = "gc-notification-prototype"))]
     pub(super) fn wait_for_change(&self, sample: u64, timeout: std::time::Duration) {
-        let guard = self
-            .1
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = willow_abi::sync::recover_lock(self.1.lock());
         self.3.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         crate::test_sync::reached("mark_termination_wait");
-        let (_guard, _) = self
-            .2
-            .wait_timeout_while(guard, timeout, |_| self.sample() == sample)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_guard, _) = willow_abi::sync::recover_lock(self.2.wait_timeout_while(
+            guard,
+            timeout,
+            |_| self.sample() == sample,
+        ));
         self.3.fetch_sub(1, Ordering::SeqCst);
     }
 

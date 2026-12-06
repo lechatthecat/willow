@@ -1,3 +1,7 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
 #![no_main]
 
 use willow_runtime::gc::willow_gc_collect;

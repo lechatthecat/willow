@@ -119,7 +119,11 @@ impl SourceCache {
         file.write_all(checksum.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::create_dir_all(entry.parent().unwrap())?;
+        fs::create_dir_all(
+            entry
+                .parent()
+                .expect("cache entries are stored beneath the package cache directory"),
+        )?;
         if entry.exists() {
             remove_tree(&entry)?;
         }
@@ -281,7 +285,9 @@ fn checksum(root: &Path, readonly: bool) -> Result<(String, ChecksumStats), Pack
     let mut stats = ChecksumStats::default();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let current = stack.last_mut().unwrap();
+        let current = stack
+            .last_mut()
+            .expect("checksum traversal returns when the final directory frame is removed");
         if let Some(filename) = current.entries.next() {
             let name = filename
                 .to_str()
@@ -332,7 +338,9 @@ fn checksum(root: &Path, readonly: bool) -> Result<(String, ChecksumStats), Pack
                 digest: hash.finalize().into(),
             });
         } else {
-            let mut finished = stack.pop().unwrap();
+            let mut finished = stack
+                .pop()
+                .expect("checksum traversal returns when the final directory frame is removed");
             if readonly {
                 let mut permissions = fs::metadata(&path)?.permissions();
                 permissions.set_readonly(true);

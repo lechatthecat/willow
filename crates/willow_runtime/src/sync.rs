@@ -8,28 +8,19 @@ pub struct RuntimeStopTheWorld {
 
 impl RuntimeStopTheWorld {
     pub fn request_pause(&self) {
-        let mut paused = self
-            .paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut paused = willow_abi::sync::recover_lock(self.paused.lock());
         *paused = true;
         self.changed.notify_all();
     }
 
     pub fn resume(&self) {
-        let mut paused = self
-            .paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut paused = willow_abi::sync::recover_lock(self.paused.lock());
         *paused = false;
         self.changed.notify_all();
     }
 
     pub fn is_paused(&self) -> bool {
-        *self
-            .paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *willow_abi::sync::recover_lock(self.paused.lock())
     }
 }
 

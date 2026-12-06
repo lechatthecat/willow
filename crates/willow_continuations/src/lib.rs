@@ -87,7 +87,9 @@ impl VisitMut for Calls<'_> {
                 if has_await(&callback.body) {
                     self.visit_expr_mut(&mut map.receiver);
                     let receiver = &map.receiver;
-                    let Expr::Closure(callback) = map.args.first().unwrap() else {
+                    let Expr::Closure(callback) = map.args.first().expect(
+                        "matched map closure remains the first argument after visiting its body",
+                    ) else {
                         unreachable!()
                     };
                     let pattern = &callback.inputs;

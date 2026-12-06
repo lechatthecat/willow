@@ -2375,7 +2375,11 @@ fn normalize_local_suggestions(suggestions: &mut [String], locals: impl Iterator
     }
     for (i, suggestion) in suggestions.iter_mut().enumerate() {
         if counts[i] == 1 {
-            suggestion.truncate(suggestion.rfind('@').unwrap());
+            suggestion.truncate(
+                suggestion
+                    .rfind('@')
+                    .expect("a unique suffix match was counted only after finding an at-sign"),
+            );
         }
     }
 }

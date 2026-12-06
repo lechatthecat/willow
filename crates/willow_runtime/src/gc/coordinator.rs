@@ -62,7 +62,7 @@ impl Owner {
 impl Drop for Coordinator {
     fn drop(&mut self) {
         let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(lock.lock());
         state.shutdown = true;
         state.pending = false;
         cv.notify_all();
@@ -135,12 +135,7 @@ impl Request {
 
 pub(super) fn request_tracked() -> Option<Request> {
     let owner = crate::runtime::current();
-    if !owner
-        .gc
-        .coord
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    if !willow_abi::sync::recover_lock(owner.gc.coord.0.lock())
         .mutators
         .contains_key(&std::thread::current().id())
     {
@@ -166,10 +161,7 @@ fn request_tracked_in(
     service_owner: Owner,
 ) -> Option<Request> {
     let owner = &runtime_owner.gc;
-    let mut coordinator = owner
-        .coordinator
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut coordinator = willow_abi::sync::recover_lock(owner.coordinator.lock());
     if coordinator.is_none() {
         match Coordinator::new(service_owner) {
             Ok(created) => *coordinator = Some(created),
@@ -182,11 +174,11 @@ fn request_tracked_in(
             }
         }
     }
-    let coordinator = coordinator.as_ref().unwrap();
+    let coordinator = coordinator
+        .as_ref()
+        .expect("successful coordinator startup installs its state");
     let (lock, cv) = &*coordinator.shared;
-    let mut state = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(lock.lock());
     if state.shutdown {
         return None;
     }
@@ -215,12 +207,7 @@ fn run(
         // Publish under coord so completion and stop requests share the
         // waiter's predicate lock. run_loop has released every GC owner.
         if let Some(owner) = owner.acquire() {
-            let _coord = owner
-                .gc
-                .coord
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
             completion.store(true, Ordering::Relaxed);
             owner.gc.budget_cv.notify_all();
         } else {
@@ -262,8 +249,7 @@ fn retry_backoff<'a>(
             || std::time::Duration::from_nanos(clock.now.load(Ordering::Acquire)),
             |state, _| {
                 clock.waits.fetch_add(1, Ordering::Release);
-                cv.wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                willow_abi::sync::recover_lock(cv.wait(state))
             },
         );
     }
@@ -271,24 +257,16 @@ fn retry_backoff<'a>(
     retry_backoff_with(
         state,
         || began.elapsed(),
-        |state, remaining| {
-            cv.wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0
-        },
+        |state, remaining| willow_abi::sync::recover_lock(cv.wait_timeout(state, remaining)).0,
     )
 }
 
 fn run_loop(service_owner: &Owner, shared: Arc<(Mutex<State>, Condvar)>) {
     let (lock, cv) = &*shared;
     loop {
-        let mut state = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(lock.lock());
         while !state.pending && !state.shutdown {
-            state = cv
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = willow_abi::sync::recover_lock(cv.wait(state));
         }
         if state.shutdown {
             return;
@@ -308,9 +286,7 @@ fn run_loop(service_owner: &Owner, shared: Arc<(Mutex<State>, Condvar)>) {
                 break true;
             }
             // Keep the selected requests owned until an actual collection.
-            let mut state = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = willow_abi::sync::recover_lock(lock.lock());
             state.pending = true;
             if attempt == CollectionAttempt::ForeignOwner {
                 // Legacy root owners need not safepoint and have no common
@@ -321,9 +297,7 @@ fn run_loop(service_owner: &Owner, shared: Arc<(Mutex<State>, Condvar)>) {
             } else {
                 drop(state);
                 cycle_wait::wait_for_current_cycle_in(&owner);
-                state = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = willow_abi::sync::recover_lock(lock.lock());
             }
             if state.shutdown {
                 break false;
@@ -331,9 +305,7 @@ fn run_loop(service_owner: &Owner, shared: Arc<(Mutex<State>, Condvar)>) {
             state.pending = false;
             selected = state.requested;
         };
-        let mut state = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(lock.lock());
         if succeeded {
             state.finished.store(selected, Ordering::Release);
         }
@@ -347,49 +319,28 @@ pub(super) fn shutdown() {
 }
 
 pub(super) fn shutdown_in(owner: &crate::runtime::Runtime) {
-    let Some(mut coordinator) = owner
-        .gc
-        .coordinator
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
+    let Some(mut coordinator) = willow_abi::sync::recover_lock(owner.gc.coordinator.lock()).take()
     else {
         return;
     };
     {
         let (lock, cv) = &*coordinator.shared;
-        let mut state = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(lock.lock());
         state.pending = false;
         state.shutdown = true;
         cv.notify_one();
     }
     // The caller may still be a registered mutator. A blocking join would
     // deadlock a coordinator awaiting its root snapshot or fallback safepoint.
-    let mut coord = owner
-        .gc
-        .coord
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
     while !coordinator.completed.load(Ordering::Relaxed) {
         if coord.stop_requested {
             drop(coord);
             safepoint::safepoint_in(owner);
-            coord = owner
-                .gc
-                .coord
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            coord = willow_abi::sync::recover_lock(owner.gc.coord.0.lock());
         } else {
             RuntimeWaitObservation::coordinator_wait(|| &owner.gc.wait_observation);
-            coord = owner
-                .gc
-                .budget_cv
-                .wait(coord)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            coord = willow_abi::sync::recover_lock(owner.gc.budget_cv.wait(coord));
         }
     }
     drop(coord);
@@ -399,7 +350,11 @@ pub(super) fn shutdown_in(owner: &crate::runtime::Runtime) {
         .as_ref()
         .is_some_and(|thread| thread.is_finished())
     {
-        let _ = coordinator.thread.take().unwrap().join();
+        let _ = coordinator
+            .thread
+            .take()
+            .expect("finished coordinator thread was checked as present")
+            .join();
     }
 }
 

@@ -517,13 +517,22 @@ fn resolve_one(
         module_path.extension().and_then(|e| e.to_str()),
         Some("wi" | "rs")
     ) {
-        let alternatives = if module_path.extension().unwrap() == "rs" {
+        let alternatives = if module_path
+            .extension()
+            .expect("the extension was matched as wi or rs")
+            == "rs"
+        {
             vec![
                 module_path.with_extension("wi"),
                 module_path.with_extension("").join("mod.wi"),
             ]
         } else if module_path.file_name().is_some_and(|name| name == "mod.wi") {
-            vec![module_path.parent().unwrap().with_extension("rs")]
+            vec![
+                module_path
+                    .parent()
+                    .expect("a mod.wi filename has a parent path")
+                    .with_extension("rs"),
+            ]
         } else {
             vec![module_path.with_extension("rs")]
         };
@@ -681,7 +690,8 @@ fn load_module_program(
             Err(e) if crate::diagnostics::source_encoding::invalid_utf8(&e).is_some() => {
                 let id = graph.reserve_source_key(key.clone(), &module_path);
                 let (diagnostic, display) = crate::diagnostics::source_encoding::diagnostic(
-                    crate::diagnostics::source_encoding::invalid_utf8(&e).unwrap(),
+                    crate::diagnostics::source_encoding::invalid_utf8(&e)
+                        .expect("the error guard identified invalid UTF-8"),
                     id.file_id(),
                 );
                 encoding_diagnostic = Some(diagnostic);

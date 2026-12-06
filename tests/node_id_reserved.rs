@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! the very first syntax identity a process allocates must not
 //! be `ExprId::placeholder()`.
 //!

@@ -62,10 +62,7 @@ impl CancellationCore {
             return;
         }
         let cancel_now = {
-            let mut tasks = self
-                .tasks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut tasks = willow_abi::sync::recover_lock(self.tasks.lock());
             if self.cancelled.load(Ordering::Acquire) {
                 true
             } else {
@@ -87,10 +84,7 @@ impl CancellationCore {
     fn child(self: &Arc<Self>) -> Arc<Self> {
         let child = Arc::new(Self::default());
         let cancel_now = {
-            let mut children = self
-                .children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut children = willow_abi::sync::recover_lock(self.children.lock());
             children.retain(|child| child.strong_count() > 0);
             if self.cancelled.load(Ordering::Acquire) {
                 true
@@ -129,17 +123,11 @@ impl CancellationCore {
             return None;
         }
         let tasks = {
-            let mut tasks = self
-                .tasks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut tasks = willow_abi::sync::recover_lock(self.tasks.lock());
             std::mem::take(&mut *tasks)
         };
         let children = {
-            let mut children = self
-                .children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut children = willow_abi::sync::recover_lock(self.children.lock());
             let live = children
                 .iter()
                 .filter_map(Weak::upgrade)
@@ -197,10 +185,7 @@ impl Drop for ScopeCore {
         // uniquely-owned descendants here; shared children retain their own
         // independent lifetime and run the same logic when their last Arc goes.
         let mut pending = {
-            let state = self
-                .state
-                .get_mut()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = willow_abi::sync::recover_lock(self.state.get_mut());
             for task in &state.tasks {
                 // Finalization releases the arena itself. Mark readers have
                 // exited; report the integer identity without accessing GC.
@@ -215,10 +200,7 @@ impl Drop for ScopeCore {
         };
         while let Some(child) = pending.pop() {
             if let Ok(mut child) = Arc::try_unwrap(child) {
-                let state = child
-                    .state
-                    .get_mut()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let state = willow_abi::sync::recover_lock(child.state.get_mut());
                 pending.append(&mut state.children);
                 // The child's Drop handles only its own tasks, with no recursive children.
             }
@@ -253,7 +235,7 @@ impl CompletionRegistration {
     pub(crate) fn publish(self) {
         if let Some(queue) = self.queue.upgrade() {
             let waiter = {
-                let mut state = queue.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut state = willow_abi::sync::recover_lock(queue.state.lock());
                 state.ready.push_back(self.index);
                 state.counts.observe_mut(|c| c[1] += 1);
                 state.waiter
@@ -267,13 +249,13 @@ impl CompletionRegistration {
 
 impl CompletionQueue {
     fn register(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.lock());
         state.remaining += 1;
         state.counts.observe_mut(|c| c[0] += 1);
     }
 
     fn poll(&self, waiter: u64) -> Option<i64> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.lock());
         state.counts.observe_mut(|c| c[2] += 1);
         if state.waiter.is_some_and(|owner| owner != waiter) {
             return Some(-2); // Only one outstanding next_index task is permitted.
@@ -298,7 +280,7 @@ impl CompletionQueue {
     }
 
     fn unregister(&self, waiter: u64) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(self.state.lock());
         if state.waiter == Some(waiter) {
             state.waiter = None;
         }
@@ -315,10 +297,7 @@ impl ScopeCore {
     /// and remain reachable through registration.
     unsafe fn add(&self, id: u64, frame: *mut u8) {
         let cancel_now = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = willow_abi::sync::recover_lock(self.state.lock());
             if self.cancelled.load(Ordering::Acquire) || state.closing || state.finished {
                 true
             } else {
@@ -350,10 +329,7 @@ impl ScopeCore {
     fn child(self: &Arc<Self>) -> Arc<Self> {
         let child = Arc::new(Self::default());
         let cancel_now = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = willow_abi::sync::recover_lock(self.state.lock());
             if self.cancelled.load(Ordering::Acquire) || state.closing || state.finished {
                 true
             } else {
@@ -392,10 +368,7 @@ impl ScopeCore {
             return None;
         }
         let (tasks, children) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = willow_abi::sync::recover_lock(self.state.lock());
             state.saw_cancelled = true;
             (
                 state.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
@@ -414,10 +387,7 @@ impl ScopeCore {
 
     fn close_and_children(&self) -> Vec<Arc<ScopeCore>> {
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = willow_abi::sync::recover_lock(self.state.lock());
             state.closing = true;
             state.children.clone()
         }
@@ -477,10 +447,7 @@ impl ScopeCore {
 
     fn finish_local(&self) -> bool {
         let (terminal_cancelled, children) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = willow_abi::sync::recover_lock(self.state.lock());
             state.closing = true;
             if state.finished {
                 return state.saw_cancelled;
@@ -492,17 +459,10 @@ impl ScopeCore {
             });
             (terminal_cancelled, state.children.clone())
         };
-        let child_cancelled = children.iter().any(|child| {
-            child
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .saw_cancelled
-        });
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let child_cancelled = children
+            .iter()
+            .any(|child| willow_abi::sync::recover_lock(child.state.lock()).saw_cancelled);
+        let mut state = willow_abi::sync::recover_lock(self.state.lock());
         if state.finished {
             return state.saw_cancelled;
         }
@@ -560,11 +520,7 @@ unsafe fn trace_task_scope(payload: *mut u8, slots: &mut Vec<*mut *mut u8>) {
     // SAFETY: The handle constructor reserves word-aligned GC storage for this payload type.
     let handle = unsafe { &*payload.cast::<TaskScopeHandle>() };
     handle.core.roots.trace_slots(slots);
-    let state = handle
-        .core
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let state = willow_abi::sync::recover_lock(handle.core.state.lock());
     slots.extend(state.children.iter().map(|child| child.gc_handle.as_ptr()));
 }
 
@@ -580,7 +536,7 @@ unsafe fn snapshot_task_scope_slice(
     let mut state = match handle.core.state.try_lock() {
         Ok(state) => state,
         Err(std::sync::TryLockError::WouldBlock) => return TraceSliceProgress::Retry,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
     };
     // Lock order matches add(): state, then arena. Neither lock is retained
     // while the collector publishes children or visits a descendant.
@@ -871,7 +827,7 @@ pub unsafe extern "C" fn willow_task_scope_track(handle: *mut u8, frame: *mut u8
     // SAFETY: the caller retains the initialized Task frame through registration.
     let id = unsafe { task_id(frame) };
     let (index, queue) = {
-        let mut state = scope.core.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_abi::sync::recover_lock(scope.core.state.lock());
         if state.closing || state.finished || scope.core.cancelled.load(Ordering::Acquire) {
             return -1;
         }
@@ -955,11 +911,7 @@ unsafe extern "C" fn cancel_scope_next(raw: *mut c_void) {
 pub unsafe extern "C" fn willow_task_scope_next_index(handle: *mut u8) -> *mut c_void {
     // SAFETY: caller retains the matching managed payload.
     let scope = unsafe { scope(handle) }.expect("live task scope");
-    let queue = scope
-        .core
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    let queue = willow_abi::sync::recover_lock(scope.core.state.lock())
         .completions
         .get_or_insert_with(Default::default)
         .clone();
@@ -1061,11 +1013,7 @@ struct ScopeFinishTraversal {
 impl ScopeFinishTraversal {
     fn poll(&mut self, mut await_task: impl FnMut(u64) -> i32) -> bool {
         while let Some(cursor) = self.stack.last_mut() {
-            let state = cursor
-                .core
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = willow_abi::sync::recover_lock(cursor.core.state.lock());
             // Another finish handle may already have released these roots.
             if !state.finished {
                 if let Some(task) = state.tasks.get(cursor.next_task) {
@@ -1143,10 +1091,7 @@ unsafe extern "C" fn poll_scope_finish(frame: *mut c_void) -> i32 {
     let Some(state) = (unsafe { finish_state(frame) }) else {
         return crate::task::RUNTIME_POLL_READY;
     };
-    let ready = state
-        .traversal
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    let ready = willow_abi::sync::recover_lock(state.traversal.lock())
         .poll(|id| crate::scheduler::willow_sched_await(id));
     if !ready {
         return crate::task::RUNTIME_POLL_PENDING;

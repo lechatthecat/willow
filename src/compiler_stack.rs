@@ -249,7 +249,10 @@ pub(crate) fn run<T>(root: Continuation<'_, T>) -> T {
     // Drop the root (including borrowed locals on unwind) before restoring the
     // outer registration. Destructors may themselves enter a nested run.
     let mut root = root;
-    let state = root.state.as_mut().unwrap();
+    let state = root
+        .state
+        .as_mut()
+        .expect("a newly constructed root continuation retains its state until the driver returns");
     let mut work = vec![Task::new(&mut **state)];
     let mut context = Context::from_waker(Waker::noop());
     while let Some(mut task) = work.pop() {
@@ -274,7 +277,7 @@ pub(crate) fn run<T>(root: Continuation<'_, T>) -> T {
     }
     root.state
         .as_mut()
-        .unwrap()
+        .expect("a newly constructed root continuation retains its state until the driver returns")
         .result
         .take()
         .expect("compiler continuation result")

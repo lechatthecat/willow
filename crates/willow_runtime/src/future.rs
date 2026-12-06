@@ -161,7 +161,10 @@ impl Handles {
         let address = entry.address as *mut T;
         if release {
             // Transfer ownership; the matching ABI release consumes the Box.
-            let mut transferred = self.live.remove(&token).unwrap();
+            let mut transferred = self
+                .live
+                .remove(&token)
+                .expect("validated live future token remains registered until removal");
             transferred.address = 0;
         }
         self.record(0, 1, usize::from(release));
@@ -170,17 +173,11 @@ impl Handles {
 }
 
 fn register<T: 'static>(value: T) -> *mut c_void {
-    handles()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .register(value)
+    willow_abi::sync::recover_lock(handles().lock()).register(value)
 }
 
 fn checked_address<T: 'static>(raw: *mut c_void, release: bool) -> *mut T {
-    handles()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .checked_address(raw, release)
+    willow_abi::sync::recover_lock(handles().lock()).checked_address(raw, release)
 }
 
 fn into_raw<T: 'static>(future: RuntimeFuture<T>) -> *mut c_void {

@@ -10,15 +10,15 @@ impl VisitMut for Calls {
         visit_mut::visit_expr_method_call_mut(self, node);
     }
 }
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = BTreeMap::new();
     for path in std::env::args().skip(1) {
-        let file = syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let file = syn::parse_file(&std::fs::read_to_string(path)?)?;
         for item in file.items {
             let syn::Item::Impl(implementation) = item else {
                 continue;
             };
-            if !matches!(&*implementation.self_ty, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "TypeChecker")
+            if !matches!(&*implementation.self_ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|segment| segment.ident == "TypeChecker"))
             {
                 continue;
             }
@@ -60,4 +60,5 @@ fn main() {
         }
     }
     println!("{}", recursive.into_iter().collect::<Vec<_>>().join(", "));
+    Ok(())
 }

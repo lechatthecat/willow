@@ -200,19 +200,32 @@ impl Solver {
     }
     fn restore(&mut self, checkpoint: &Checkpoint) {
         while self.edges.len() > checkpoint.edges {
-            let parent = self.edges.pop().unwrap();
+            let parent = self
+                .edges
+                .pop()
+                .expect("the edge count exceeds the rollback checkpoint");
             self.graph.packages[parent.0 as usize].dependencies.pop();
         }
         while self.graph.packages.len() > checkpoint.packages {
-            let package = self.graph.packages.pop().unwrap();
+            let package = self
+                .graph
+                .packages
+                .pop()
+                .expect("the package count exceeds the rollback checkpoint");
             self.known.remove(&package.identity.source);
             self.parents.pop();
             self.origins.pop();
         }
         while self.tasks.len() > checkpoint.tasks {
-            let task = self.tasks.pop().unwrap();
+            let task = self
+                .tasks
+                .pop()
+                .expect("the task count exceeds the rollback checkpoint");
             if let DependencySource::Git { url, .. } = task.source {
-                let indices = self.incoming.get_mut(url.as_str()).unwrap();
+                let indices = self
+                    .incoming
+                    .get_mut(url.as_str())
+                    .expect("every scheduled Git task is indexed by its incoming URL");
                 indices.pop();
                 if indices.is_empty() {
                     self.incoming.remove(url.as_str());
@@ -407,13 +420,20 @@ impl Solver {
                         .as_deref()
                         .ok_or_else(|| self.conflict(url.as_str()))?;
                     self.assign(&task, url.as_str(), revision, None)?;
-                    let actual = &self.graph.packages.last().unwrap().identity;
+                    let actual = &self
+                        .graph
+                        .packages
+                        .last()
+                        .expect("successful assignment appends the resolved package")
+                        .identity;
                     if *actual != pin {
                         return Err(self.conflict(url.as_str()));
                     }
                 } else {
                     let mut candidates = self.git[url.as_str()].candidates(selector)?;
-                    let (reference, tag) = candidates.next().unwrap();
+                    let (reference, tag) = candidates
+                        .next()
+                        .expect("candidate resolution rejects an empty candidate set");
                     let checkpoint = self.checkpoint();
                     let result = self.assign(&task, url.as_str(), &reference, tag.as_deref());
                     if candidates.len() != 0 {
@@ -564,7 +584,7 @@ impl Solver {
                         let candidates = self
                             .git
                             .get_mut(url.as_str())
-                            .unwrap()
+                            .expect("a Git decision retains its previously opened package source")
                             .unlock()
                             .and_then(|()| self.git[&decision.url].candidates(selector));
                         match candidates {
@@ -578,7 +598,13 @@ impl Solver {
                             }
                         }
                     }
-                    let Some((reference, tag)) = decision.candidates.as_mut().unwrap().next()
+                    let Some((reference, tag)) = decision
+                        .candidates
+                        .as_mut()
+                        .expect(
+                            "candidate initialization errors continue before retrying a decision",
+                        )
+                        .next()
                     else {
                         self.causes = decision.causes;
                         self.causes.remove(&key);

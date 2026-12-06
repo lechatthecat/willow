@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Opt-in A8 runtime microbenchmarks; run through tests/performance/preemption_gate.py.
 //! The loop models emit_sync_safepoint's countdown/GC gates. This is not a
 //! measurement of complete compiler-generated programs (see the accompanying audit).

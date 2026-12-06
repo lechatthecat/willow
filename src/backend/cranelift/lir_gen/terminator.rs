@@ -870,7 +870,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     .expect("cleanup terminator outside cleanup region");
                 self.emit_pop_roots_n(self.roots.gc_root_count - roots);
                 self.builder.ins().jump(exit, &[]);
-                self.cleanup.lir_cleanup_exit.as_mut().unwrap().2 = true;
+                self.cleanup
+                    .lir_cleanup_exit
+                    .as_mut()
+                    .expect("the cleanup terminator has an active cleanup exit")
+                    .2 = true;
                 self.locals.terminated = true;
             }
             Terminator::Return(v) => {
@@ -987,14 +991,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             self.builder.ins().load(
                 types::I32,
                 MemFlagsData::new(),
-                self.suspension.async_frame.unwrap(),
+                self.suspension
+                    .async_frame
+                    .expect("async cleanup storage requires the initialized async frame"),
                 offset + word * 4,
             )
         } else {
             self.builder.ins().stack_load(
                 reference_type(self.module.target_config()),
                 types::I32,
-                slot.unwrap(),
+                slot.expect("synchronous cleanup storage has allocated stack slots"),
                 word * 4,
             )
         }
@@ -1047,14 +1053,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().store(
                     MemFlagsData::new(),
                     value,
-                    self.suspension.async_frame.unwrap(),
+                    self.suspension
+                        .async_frame
+                        .expect("async cleanup storage requires the initialized async frame"),
                     offset + word * 4,
                 );
             } else {
                 self.builder.ins().stack_store(
                     reference_type(self.module.target_config()),
                     value,
-                    slots.unwrap(),
+                    slots.expect("synchronous cleanup storage has allocated stack slots"),
                     word * 4,
                 );
             }
@@ -1069,7 +1077,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         ledger
             .normal
             .get_mut(&key)
-            .unwrap()
+            .expect("cleanup sharing inserted the normal continuation entry")
             .continuations
             .push(continuation);
         loop {
@@ -1084,7 +1092,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 ledger
                     .normal
                     .get_mut(&key)
-                    .unwrap()
+                    .expect("cleanup sharing inserted the normal continuation entry")
                     .entries
                     .insert(identity, entry);
                 entry

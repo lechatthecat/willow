@@ -30,18 +30,13 @@ impl NativeTrace {
         }
     }
     pub(crate) fn snapshot(&self) -> Vec<NativeTraceStats> {
-        self.stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        willow_abi::sync::recover_lock(self.stats.lock())
             .as_ref()
             .map(|rows| rows.values().copied().collect())
             .unwrap_or_default()
     }
     pub(crate) fn reset(&self) {
-        let mut stats = self
-            .stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stats = willow_abi::sync::recover_lock(self.stats.lock());
         self.generation.fetch_add(1, Ordering::Relaxed);
         if let Some(rows) = stats.as_mut() {
             rows.clear();
@@ -104,11 +99,7 @@ impl Drop for Counts<'_> {
         if self.rows.is_empty() {
             return;
         }
-        let mut stats = self
-            .owner
-            .stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stats = willow_abi::sync::recover_lock(self.owner.stats.lock());
         if self.generation != self.owner.generation.load(Ordering::Relaxed) {
             return;
         }

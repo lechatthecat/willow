@@ -408,21 +408,36 @@ impl TypeChecker {
             _ => self.generics.validate_journal_key(key),
         }
     }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep journal field dispatch and validated key diagnostics together"
+    )]
     fn precheck_input(&self, key: &Key, raw: bool) -> Value {
         if key.field == "import_span" {
             return crate::compiler_db::syntax::artifact(
-                self.imported_names
-                    .get(key.key.as_ref().unwrap().as_str().unwrap()),
+                self.imported_names.get(
+                    key.key
+                        .as_ref()
+                        .expect("name dependency keys are validated strings")
+                        .as_str()
+                        .expect("name dependency keys are validated strings"),
+                ),
             )
-            .unwrap();
+            .expect("compiler source spans support artifact serialization");
         }
         if key.field == "function_span" {
             return crate::compiler_db::syntax::artifact(
                 self.symbols
-                    .lookup_func(key.key.as_ref().unwrap().as_str().unwrap())
+                    .lookup_func(
+                        key.key
+                            .as_ref()
+                            .expect("name dependency keys are validated strings")
+                            .as_str()
+                            .expect("name dependency keys are validated strings"),
+                    )
                     .map(|info| info.declaration_span),
             )
-            .unwrap();
+            .expect("compiler source spans support artifact serialization");
         }
 
         if key.field == "resolution.marker_contracts" {
@@ -449,14 +464,25 @@ impl TypeChecker {
         }
         if key.field == "registration_path" {
             return serde_json::to_value(
-                self.registration_import_paths
-                    .get(key.key.as_ref().unwrap().as_str().unwrap()),
+                self.registration_import_paths.get(
+                    key.key
+                        .as_ref()
+                        .expect("name dependency keys are validated strings")
+                        .as_str()
+                        .expect("name dependency keys are validated strings"),
+                ),
             )
-            .unwrap();
+            .expect("registration paths are JSON serializable strings");
         }
         if key.field == "type_help" {
             return self
-                .unknown_type_help_value(key.key.as_ref().unwrap().as_str().unwrap())
+                .unknown_type_help_value(
+                    key.key
+                        .as_ref()
+                        .expect("name dependency keys are validated strings")
+                        .as_str()
+                        .expect("name dependency keys are validated strings"),
+                )
                 .into();
         }
 
@@ -539,9 +565,12 @@ impl TypeChecker {
         }
 
         if key.field == "field_write" {
-            let (name, span): (String, Span) =
-                crate::compiler_db::syntax::decode_artifact(key.key.clone().unwrap())
-                    .expect("validated field dependency");
+            let (name, span): (String, Span) = crate::compiler_db::syntax::decode_artifact(
+                key.key
+                    .clone()
+                    .expect("field-write keys are present and validated before replay"),
+            )
+            .expect("validated field dependency");
             return self
                 .field_writes
                 .as_ref()
@@ -582,8 +611,12 @@ impl TypeChecker {
         }
 
         if key.field == "symbols" {
-            let read: crate::semantic::symbols::SymbolRead =
-                serde_json::from_value(key.key.clone().unwrap()).unwrap();
+            let read: crate::semantic::symbols::SymbolRead = serde_json::from_value(
+                key.key
+                    .clone()
+                    .expect("symbol dependency keys are validated SymbolRead encodings"),
+            )
+            .expect("symbol dependency keys are validated SymbolRead encodings");
             if raw {
                 self.symbols.precheck_output(&read)
             } else {
@@ -656,8 +689,14 @@ impl TypeChecker {
         }
 
         if key.field == "symbols" {
-            self.symbols
-                .restore_precheck(serde_json::from_value(key.key.clone().unwrap())?, value)
+            self.symbols.restore_precheck(
+                serde_json::from_value(
+                    key.key
+                        .clone()
+                        .expect("symbol dependency keys are present and validated before replay"),
+                )?,
+                value,
+            )
         } else {
             self.generics.restore_journal(key, value)
         }
@@ -816,7 +855,10 @@ impl TypeChecker {
             BodyId::fresh(),
             input(&(&class.name, field)),
             |checker| {
-                let cache = checker.prechecks.as_ref().unwrap();
+                let cache = checker
+                    .prechecks
+                    .as_ref()
+                    .expect("precheck caching was enabled before recording this body");
                 cache.bodies.set(cache.bodies.get() + 1);
                 checker.check_static_initializer(field, init, class);
             },
@@ -832,7 +874,7 @@ impl TypeChecker {
                     checker.symbols.journal.read(
                         Key::new("import_span", Some(name.into())),
                         crate::compiler_db::syntax::artifact(checker.imported_names.get(name))
-                            .unwrap(),
+                            .expect("compiler source spans support artifact serialization"),
                     );
                 }
                 checker.check_local_decl_collision_uncached(name, span);
@@ -854,7 +896,7 @@ impl TypeChecker {
                                 .lookup_func(&f.name)
                                 .map(|info| info.declaration_span),
                         )
-                        .unwrap(),
+                        .expect("compiler source spans support artifact serialization"),
                     );
                 }
                 checker.reject_constant_redeclaration_uncached(f)
@@ -924,7 +966,10 @@ impl TypeChecker {
             BodyId::fresh(),
             syntax,
             |checker| {
-                let cache = checker.prechecks.as_ref().unwrap();
+                let cache = checker
+                    .prechecks
+                    .as_ref()
+                    .expect("precheck caching was enabled before recording this body");
                 cache.validations.set(cache.validations.get() + 1);
                 check(checker)
             },
@@ -1035,7 +1080,10 @@ impl TypeChecker {
             BodyId::fresh(),
             syntax,
             |checker| {
-                let cache = checker.prechecks.as_ref().unwrap();
+                let cache = checker
+                    .prechecks
+                    .as_ref()
+                    .expect("precheck caching was enabled before recording this body");
                 cache.declarations.set(cache.declarations.get() + 1);
                 check(checker, isolation.as_ref());
             },

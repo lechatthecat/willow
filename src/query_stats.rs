@@ -52,7 +52,8 @@ impl Stats {
         let mut separator = "";
         for (file, count) in self.hydrates_by_file.iter().enumerate() {
             if *count != 0 {
-                write!(line, "{separator}{file}:{count}").unwrap();
+                write!(line, "{separator}{file}:{count}")
+                    .expect("formatting into a String cannot fail");
                 separator = ",";
             }
         }
@@ -70,11 +71,11 @@ impl Stats {
                 query.max_depth,
                 query.frozen_reads
             )
-            .unwrap();
+            .expect("formatting into a String cannot fail");
             if *name == "incremental" {
                 write!(line, " validations={} green_validations={} recomputations={} green_after_recompute={} changed_results={} dependency_reads={} dependency_edges={} durability_shortcuts={}",
                     query.validations, query.green_validations, query.recomputations, query.green_after_recompute,
-                    query.changed_results, query.dependency_reads, query.dependency_edges, query.durability_shortcuts).unwrap();
+                    query.changed_results, query.dependency_reads, query.dependency_edges, query.durability_shortcuts).expect("formatting into a String cannot fail");
             }
         }
         line

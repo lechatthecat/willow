@@ -433,7 +433,14 @@ fn radix_source_order(items: &mut Vec<(usize, &Symbol)>) -> usize {
     let mut buffer = items.clone();
     for byte in 0..std::mem::size_of::<usize>() {
         let mut counts = [0; 256];
-        let key = |s: &Symbol| (s.location.as_ref().unwrap().start >> (byte * 8)) & 255;
+        let key = |s: &Symbol| {
+            (s.location
+                .as_ref()
+                .expect("source ordering receives only symbols with source locations")
+                .start
+                >> (byte * 8))
+                & 255
+        };
         for &(_, s) in items.iter() {
             visits += 1;
             counts[key(s)] += 1;

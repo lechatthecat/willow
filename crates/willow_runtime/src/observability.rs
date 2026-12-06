@@ -249,7 +249,7 @@ impl RuntimeEvents {
         let state = crate::test_sync::lock(&self.hook_state, "event_hook_registration");
         #[cfg(not(test))]
         let state = self.hook_state.lock();
-        state.unwrap_or_else(|poisoned| poisoned.into_inner())
+        willow_abi::sync::recover_lock(state)
     }
 }
 
@@ -372,10 +372,7 @@ fn record_output(
         // event remains live until the callback returns.
         unsafe { (registration.hook)(&event, registration.context as *mut c_void) };
         if registration.active_callbacks.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _wait = registration
-                .wait_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _wait = willow_abi::sync::recover_lock(registration.wait_lock.lock());
             registration.quiescent.notify_all();
         }
     }
@@ -403,17 +400,11 @@ pub unsafe extern "C" fn willow_runtime_set_event_hook_v1(
     events.sinks.fetch_and(!SINK_HOOK, Ordering::Release);
     let previous = state.registration.take();
     if let Some(previous) = previous {
-        let mut wait = previous
-            .wait_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut wait = willow_abi::sync::recover_lock(previous.wait_lock.lock());
         while previous.active_callbacks.load(Ordering::Acquire) != 0 {
             #[cfg(test)]
             crate::test_sync::reached("event_hook_quiescence");
-            wait = previous
-                .quiescent
-                .wait(wait)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            wait = willow_abi::sync::recover_lock(previous.quiescent.wait(wait));
         }
     }
     if let Some(hook) = hook {

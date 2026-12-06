@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Parse all runtime source, including inactive platform branches. Keep raw
 //! unwrap/expect inside a generated catch boundary, never in unguarded C code.
 use std::path::{Path, PathBuf};

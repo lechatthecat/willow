@@ -262,8 +262,17 @@ impl Checker<'_> {
                             state.escape(self, call, block.span);
                         }
                     }
-                    for name in state.scopes.pop().unwrap().into_iter().rev() {
-                        let bindings = state.names.get_mut(name).unwrap();
+                    for name in state
+                        .scopes
+                        .pop()
+                        .expect("AST scope exit matches a pushed scope")
+                        .into_iter()
+                        .rev()
+                    {
+                        let bindings = state
+                            .names
+                            .get_mut(name)
+                            .expect("scope bindings remain registered until scope exit");
                         bindings.pop();
                         if bindings.is_empty() {
                             state.names.remove(name);
@@ -277,7 +286,11 @@ impl Checker<'_> {
                         .entry(name)
                         .or_default()
                         .push((state.next_binding, None));
-                    state.scopes.last_mut().unwrap().push(name);
+                    state
+                        .scopes
+                        .last_mut()
+                        .expect("binding events occur inside an active scope")
+                        .push(name);
                 }
                 AstEvent::Stmt(stmt) => {
                     let mut statement = StatementState {
@@ -364,16 +377,32 @@ impl Checker<'_> {
                         deferred -= 1;
                         callable -= 1;
                     }
-                    let statement = statements.pop().unwrap();
+                    let statement = statements
+                        .pop()
+                        .expect("statement exit matches a pushed statement state");
                     if let Some((name, scope)) = statement.scope_binding {
-                        let binding = state.names[name].last().unwrap().0;
+                        let binding = state.names[name]
+                            .last()
+                            .expect("a newly bound name has an active binding stack")
+                            .0;
                         state.scope_bindings.insert(binding, scope);
                     }
                     if let Some(PendingBinding { name, task, keys }) = statement.new_binding {
                         let call = task.call;
                         if let Some(name) = name {
-                            state.blocks.last_mut().unwrap().pending.insert(name, call);
-                            state.names.get_mut(name).unwrap().last_mut().unwrap().1 = Some(call);
+                            state
+                                .blocks
+                                .last_mut()
+                                .expect("pending tasks are registered inside an active block")
+                                .pending
+                                .insert(name, call);
+                            state
+                                .names
+                                .get_mut(name)
+                                .expect("a newly bound name has an active binding stack")
+                                .last_mut()
+                                .expect("a newly bound name has an active binding stack")
+                                .1 = Some(call);
                         }
                         state.by_callable.entry(callable).or_default().insert(call);
                         state
@@ -386,10 +415,26 @@ impl Checker<'_> {
                     }
                     if let Some((scope, call, binding)) = statement.attach {
                         state.task_scopes[scope].tasks.push(call);
-                        state.blocks.last_mut().unwrap().scoped.push(call);
+                        state
+                            .blocks
+                            .last_mut()
+                            .expect("pending tasks are registered inside an active block")
+                            .scoped
+                            .push(call);
                         if let Some(name) = binding {
-                            state.blocks.last_mut().unwrap().pending.insert(name, call);
-                            state.names.get_mut(name).unwrap().last_mut().unwrap().1 = Some(call);
+                            state
+                                .blocks
+                                .last_mut()
+                                .expect("pending tasks are registered inside an active block")
+                                .pending
+                                .insert(name, call);
+                            state
+                                .names
+                                .get_mut(name)
+                                .expect("a newly bound name has an active binding stack")
+                                .last_mut()
+                                .expect("a newly bound name has an active binding stack")
+                                .1 = Some(call);
                         }
                     }
                 }
@@ -801,7 +846,10 @@ impl<'a> WalkState<'a> {
     }
 
     fn place_key(&self, name: &str) -> (usize, String) {
-        let root = name.split(['.', '[']).next().unwrap();
+        let root = name
+            .split(['.', '['])
+            .next()
+            .expect("splitting a string always produces a first segment");
         let binding = self
             .names
             .get(root)

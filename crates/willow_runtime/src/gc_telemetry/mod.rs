@@ -440,7 +440,7 @@ impl Drop for Cycle<'_> {
             self._interval.abort();
             // An aborted collection has no completed work to publish. Keep its
             // epoch consumed while allowing the next elected collector to start.
-            let mut telemetry = self.owner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut telemetry = willow_abi::sync::recover_lock(self.owner.state.lock());
             telemetry.stats.phase = self.previous_phase;
             self.owner
                 .pacing
@@ -470,7 +470,7 @@ impl Cycle<'static> {
 impl<'a> Cycle<'a> {
     pub(crate) fn begin_in(owner: &'a Telemetry, kind: CycleKind) -> Self {
         let start_ns = timestamp_ns();
-        let mut telemetry = owner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut telemetry = willow_abi::sync::recover_lock(owner.state.lock());
         let minor_cpu_before = telemetry.minor_cpu_ns;
         if kind == CycleKind::Major {
             owner.pacing.begin_major(start_ns);
@@ -556,7 +556,7 @@ impl<'a> Cycle<'a> {
             .cpu_start
             .and_then(|start| workers::thread_cpu_ns()?.checked_sub(start));
         let cpu = {
-            let mut telemetry = self.owner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut telemetry = willow_abi::sync::recover_lock(self.owner.state.lock());
             let cpu = cpu.map(|cpu| {
                 if self.kind == CycleKind::Minor {
                     telemetry.minor_cpu_ns = telemetry.minor_cpu_ns.saturating_add(cpu);
@@ -585,7 +585,7 @@ impl<'a> Cycle<'a> {
         if profiling()
             && let Some(trace) = self.owner.trace().as_ref()
         {
-            let mut trace = trace.lock().unwrap_or_else(|p| p.into_inner());
+            let mut trace = willow_abi::sync::recover_lock(trace.lock());
             if let Some(writer) = trace.writer.as_mut() {
                 let result = writeln!(
                     writer,
@@ -645,7 +645,7 @@ pub(crate) fn pacing_cycle_snapshot() -> WillowGcStatsV1 {
 }
 
 pub(crate) fn pacing_cycle_snapshot_in(owner: &Telemetry) -> WillowGcStatsV1 {
-    owner.state.lock().unwrap_or_else(|p| p.into_inner()).stats
+    willow_abi::sync::recover_lock(owner.state.lock()).stats
 }
 
 /// Snapshot without RSS sampling, suitable for control loops and frequent polls.
@@ -653,11 +653,7 @@ pub(crate) fn pacing_cycle_snapshot_in(owner: &Telemetry) -> WillowGcStatsV1 {
 /// can complete between those groups. Within each group the fields agree.
 pub fn snapshot() -> WillowGcStatsV1 {
     let (counters, heap) = crate::gc::telemetry_heap_snapshot();
-    let mut stats = telemetry()
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .stats;
+    let mut stats = willow_abi::sync::recover_lock(telemetry().state.lock()).stats;
     stats.version = GC_STATS_VERSION;
     stats.struct_size = std::mem::size_of::<WillowGcStatsV1>() as u32;
     stats.timestamp_ns = timestamp_ns();
@@ -886,11 +882,7 @@ fn write_verification(
 ) -> io::Result<()> {
     let (counts, deletions, valid) = runtime.barrier_counts.variant_counts(&runtime.diagnostics);
     let stats = runtime.telemetry.measurements.snapshot();
-    let telemetry = runtime
-        .telemetry
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let telemetry = willow_abi::sync::recover_lock(runtime.telemetry.state.lock());
     let (counter_epoch, generation) = (telemetry.stats.epoch, telemetry.stats.reset_generation);
     drop(telemetry);
     writeln!(
@@ -1005,7 +997,7 @@ fn flush_observations_in(runtime: &crate::runtime::Runtime) {
     }
     // Serialize drain with output so concurrent flushes cannot reorder batches.
     if let Some(sink) = owner.trace() {
-        let mut sink = sink.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sink = willow_abi::sync::recover_lock(sink.lock());
         let (events, stats) = owner.observations.take_events();
         if let Some(writer) = sink.writer.as_mut()
             && observations::write(writer, &events, stats)
@@ -1029,7 +1021,7 @@ pub(crate) fn emit_cycle_in(runtime: &crate::runtime::Runtime, cycle: GcCycleV1)
         Vec::new()
     };
     if let Some(sink) = owner.trace() {
-        let mut sink = sink.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sink = willow_abi::sync::recover_lock(sink.lock());
         if runtime.diagnostics.trace_stops() {
             sink.stops(&events, owner);
         }
@@ -1172,7 +1164,7 @@ pub fn peak_resident_bytes() -> Option<u64> {
 }
 
 pub(crate) fn reset_for_test() {
-    let mut telemetry = telemetry().state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut telemetry = willow_abi::sync::recover_lock(telemetry().state.lock());
     let epoch = telemetry.stats.epoch;
     let generation = telemetry.stats.reset_generation.saturating_add(1);
     *telemetry = GcTelemetry::default();
@@ -1228,7 +1220,7 @@ pub fn native_memory_snapshot() -> NativeMemorySnapshot {
 pub(crate) fn diagnostic_cycle() -> Option<WillowGcStatsV1> {
     let state = match telemetry().state.try_lock() {
         Ok(state) => state,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     Some(state.stats)

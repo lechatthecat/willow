@@ -59,7 +59,11 @@ pub(super) fn sort(ty: &Type) -> VerificationResult<String> {
 }
 pub(super) fn domain(ty: &Type, value: &str) -> String {
     match ty {
-        ty if ty.integer_layout().is_some() => integer_bounds(value, ty.integer_layout().unwrap()),
+        ty if ty.integer_layout().is_some() => integer_bounds(
+            value,
+            ty.integer_layout()
+                .expect("the guarded numeric type has an integer layout"),
+        ),
         Type::Char => format!(
             "(or (and (<= 0 {value}) (<= {value} 55295)) (and (<= 57344 {value}) (<= {value} 1114111)))"
         ),
@@ -260,9 +264,11 @@ impl DataTypes<'_> {
                 // selector for each of P values (O(P*V) emitted text).
                 if let Some(Item::Enum(_)) = declarations.get(n.as_str()) {
                     use std::fmt::Write;
-                    write!(self.definitions, "(define-fun tag_{key} ((x {name})) Int ").unwrap();
+                    write!(self.definitions, "(define-fun tag_{key} ((x {name})) Int ")
+                        .expect("formatting into a String cannot fail");
                     for i in 0..ctors.len() {
-                        write!(self.definitions, "(ite ((_ is make_{key}_{i}) x) {i} ").unwrap();
+                        write!(self.definitions, "(ite ((_ is make_{key}_{i}) x) {i} ")
+                            .expect("formatting into a String cannot fail");
                     }
                     self.definitions.push_str("(- 1)");
                     self.definitions

@@ -456,14 +456,25 @@ impl TypeChecker {
                     checker
                         .prechecks
                         .as_ref()
-                        .unwrap()
+                        .expect("precheck caching was enabled before body replay")
                         .bodies
-                        .set(checker.prechecks.as_ref().unwrap().bodies.get() + 1);
+                        .set(
+                            checker
+                                .prechecks
+                                .as_ref()
+                                .expect("precheck caching was enabled before body replay")
+                                .bodies
+                                .get()
+                                + 1,
+                        );
                     check(checker);
                 });
                 return;
             }
-            let cache = self.prechecks.as_ref().unwrap();
+            let cache = self
+                .prechecks
+                .as_ref()
+                .expect("precheck caching was enabled before body replay");
             cache.bodies.set(cache.bodies.get() + 1);
         }
         let Some(queries) = self.body_queries.clone() else {
@@ -772,7 +783,10 @@ impl OrderedOutputs {
                     .peek()
                     .is_some_and(|site| site.diagnostic_index <= self.errors)
             {
-                let mut site = self.sites.next().unwrap();
+                let mut site = self
+                    .sites
+                    .next()
+                    .expect("peek verified the next diagnostic site");
                 site.diagnostic_index = checker.errors.len();
                 checker.task_method_calls.push(site);
                 self.taken += 1;

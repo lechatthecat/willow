@@ -161,11 +161,11 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
                 lock: EditLock::Persisted,
             },
         )?
-        .unwrap();
+        .expect("Edit actions always prepare a Rust bridge even without dependencies");
         let id = build
             .direct_dependencies
             .as_array()
-            .unwrap()
+            .expect("bridge resolution constructs a direct_dependencies array")
             .iter()
             .find(|dependency| dependency["alias"] == name)
             .and_then(|dependency| dependency["id"].as_str())
@@ -189,7 +189,12 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
         .map(|(alias, _)| alias.clone())
         .collect();
     for alias in &selected {
-        set_version(table(&mut doc)?.get_mut(alias).unwrap(), "*")?;
+        set_version(
+            table(&mut doc)?
+                .get_mut(alias)
+                .expect("selected dependencies come from the validated manifest being edited"),
+            "*",
+        )?;
     }
     if named_update.is_some() && !selected.is_empty() {
         // A wildcard plus a targeted Cargo update can reuse another locked
@@ -206,10 +211,15 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
                 lock: EditLock::Fresh,
             },
         )?
-        .unwrap();
+        .expect("Edit actions always prepare a Rust bridge even without dependencies");
         let versions = direct_versions(&preferred.direct_dependencies)?;
         for alias in &selected {
-            set_version(table(&mut doc)?.get_mut(alias).unwrap(), &versions[alias])?;
+            set_version(
+                table(&mut doc)?
+                    .get_mut(alias)
+                    .expect("selected dependencies come from the validated manifest being edited"),
+                &versions[alias],
+            )?;
         }
     }
     let (project, _) = parsed(&doc, &before)?;
@@ -224,11 +234,16 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
                 .map_or(EditLock::Persisted, |(_, bytes)| EditLock::Candidate(bytes)),
         },
     )?
-    .unwrap();
+    .expect("Edit actions always prepare a Rust bridge even without dependencies");
     if named_update.is_none() && !selected.is_empty() {
         let versions = direct_versions(&build.direct_dependencies)?;
         for alias in &selected {
-            set_version(table(&mut doc)?.get_mut(alias).unwrap(), &versions[alias])?;
+            set_version(
+                table(&mut doc)?
+                    .get_mut(alias)
+                    .expect("selected dependencies come from the validated manifest being edited"),
+                &versions[alias],
+            )?;
         }
         // Snapshot under the lease, then explicitly seed the final pass. The
         // persisted lock still contains the old pins until the edit commits.
@@ -244,7 +259,7 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
                 lock: EditLock::Candidate(&candidate_lock),
             },
         )?
-        .unwrap();
+        .expect("Edit actions always prepare a Rust bridge even without dependencies");
     }
     let (_, after) = parsed(&doc, &before)?;
     ensure!(
@@ -254,7 +269,7 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
     if options.read_only {
         return Ok(
             json!({"schema":1,"ok":true,"kind":"rust.update","dry_run":true,
-            "enabled":!build.direct_dependencies.as_array().unwrap().is_empty(),
+            "enabled":!build.direct_dependencies.as_array().expect("direct dependencies are serialized as an array").is_empty(),
             "dependency":name,"from":from,"to":build.direct_dependencies,
             "direct_dependencies":build.direct_dependencies,"manifest_changed":before != after,
             "diagnostics":[]}),
@@ -271,7 +286,9 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
             Some(after.as_bytes().to_vec()),
         ),
     );
-    transaction.unwrap().publish(changes)?;
+    transaction
+        .expect("writable dependency edits open a transaction before resolution")
+        .publish(changes)?;
     // A candidate, deliberately not an assertion of semantic liveness: Rust
     // macros and generated code preclude proving unused declarations textually.
     let diagnostics = if operation == "remove" {
@@ -281,7 +298,7 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
         json!([])
     };
     Ok(
-        json!({"schema":1,"ok":true,"kind":format!("rust.{operation}"),"enabled":!build.direct_dependencies.as_array().unwrap().is_empty(),
+        json!({"schema":1,"ok":true,"kind":format!("rust.{operation}"),"enabled":!build.direct_dependencies.as_array().expect("direct dependencies are serialized as an array").is_empty(),
         "dependency":name,"manifest_changed":before != after,"direct_dependencies":build.direct_dependencies,
         "bridge":{"manifest":build.directory.join("Cargo.toml")},"diagnostics":diagnostics}),
     )

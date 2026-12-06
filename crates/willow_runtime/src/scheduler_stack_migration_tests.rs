@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Platform test helpers intentionally assert fixture state"
+)]
+
 //! Deterministic claims on two real OS workers, using the production queue,
 //! task-context installation, generated entry ABI and sync safepoint.
 use super::*;

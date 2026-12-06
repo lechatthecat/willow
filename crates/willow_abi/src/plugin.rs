@@ -172,8 +172,20 @@ impl Header {
     }
     /// Validate the fixed-size header before allocating a body.
     pub fn decode(bytes: &[u8; HEADER_BYTES], limit: usize) -> Result<Self, Error> {
-        let u32_at = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-        let u64_at = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let u32_at = |i| {
+            u32::from_le_bytes(
+                bytes[i..i + 4]
+                    .try_into()
+                    .expect("fixed header word slice contains exactly four bytes"),
+            )
+        };
+        let u64_at = |i| {
+            u64::from_le_bytes(
+                bytes[i..i + 8]
+                    .try_into()
+                    .expect("fixed header word slice contains exactly eight bytes"),
+            )
+        };
         if &bytes[..4] != b"WPLG" || u32_at(4) != VERSION {
             return Err(Error::ProtocolMismatch);
         }

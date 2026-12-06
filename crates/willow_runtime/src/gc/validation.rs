@@ -157,7 +157,8 @@ pub(super) fn verify_remembered_set(
                     trace_registry,
                     (young_start, young_end),
                     &mut scratch,
-                    HeapObject::from_raw(raw.cast()).unwrap(),
+                    HeapObject::from_raw(raw.cast())
+                        .expect("stopped old-region scan identifies a non-null header"),
                 )
             })?;
         } else {
@@ -169,7 +170,8 @@ pub(super) fn verify_remembered_set(
                     trace_registry,
                     (young_start, young_end),
                     &mut scratch,
-                    HeapObject::from_raw(raw.cast()).unwrap(),
+                    HeapObject::from_raw(raw.cast())
+                        .expect("old region allocation index names a non-null header"),
                 )?;
             }
         }

@@ -150,9 +150,7 @@ impl TimerQueue {
     }
 
     fn lock(&self) -> MutexGuard<'_, TimerState> {
-        self.heap
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        willow_abi::sync::recover_lock(self.heap.lock())
     }
 
     /// Republish the hint from the heap the caller already holds.

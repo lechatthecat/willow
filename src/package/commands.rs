@@ -181,7 +181,10 @@ pub fn mutate_packages_report(
     let lock_after = super::lock::command_lock(&graph, dry_run)?;
     let (previous, previous_direct) = super::lock::previous_identities(
         lock_before.as_deref(),
-        &graph.get(graph.root).unwrap().root,
+        &graph
+            .get(graph.root)
+            .expect("successful package resolution includes the root package")
+            .root,
     )?;
     let (packages_added, mut transitive_changes) = super::output::delta(previous, &graph);
     let before_manifest: toml::Value = toml::from_str(&before)?;
@@ -197,10 +200,18 @@ pub fn mutate_packages_report(
         .unwrap_or(&empty);
     let current_direct: HashMap<_, _> = graph
         .get(graph.root)
-        .unwrap()
+        .expect("successful package resolution includes the root package")
         .dependencies
         .iter()
-        .map(|d| (d.alias.as_str(), &graph.get(d.package).unwrap().identity))
+        .map(|d| {
+            (
+                d.alias.as_str(),
+                &graph
+                    .get(d.package)
+                    .expect("resolved dependency edges refer to packages in the graph")
+                    .identity,
+            )
+        })
         .collect();
     let aliases: std::collections::BTreeSet<_> = old_deps
         .keys()
@@ -223,7 +234,7 @@ pub fn mutate_packages_report(
                 .after
                 .as_ref()
                 .or(delta.before.as_ref())
-                .unwrap()
+                .expect("a package delta has a before or after identity")
                 .source,
         )
     });
@@ -274,18 +285,20 @@ pub fn mutate_packages_report(
         return Ok(report);
     }
     use crate::workspace_transaction::FileChange;
-    transaction.unwrap().publish(vec![
-        FileChange::new(
-            "project.toml",
-            Some(before.into_bytes()),
-            Some(after.into_bytes()),
-        ),
-        FileChange::new(
-            "project.lock",
-            lock_before.map(String::into_bytes),
-            Some(lock_after.into_bytes()),
-        ),
-    ])?;
+    transaction
+        .expect("non-dry-run edits open a transaction before resolving packages")
+        .publish(vec![
+            FileChange::new(
+                "project.toml",
+                Some(before.into_bytes()),
+                Some(after.into_bytes()),
+            ),
+            FileChange::new(
+                "project.lock",
+                lock_before.map(String::into_bytes),
+                Some(lock_after.into_bytes()),
+            ),
+        ])?;
     Ok(report)
 }
 
@@ -326,7 +339,10 @@ fn plan_manifest_mutation(
                 name = dependency.manifest.project.name.clone();
                 value.insert("path", Value::from(path));
             } else {
-                let url = CanonicalGitUrl::new(git.as_deref().unwrap());
+                let url = CanonicalGitUrl::new(
+                    git.as_deref()
+                        .expect("add validation requires exactly one Git or path source"),
+                );
                 let selector = GitSelector::Version(version.as_deref().unwrap_or("*").parse()?);
                 let metadata = git_metadata(sources, &url, dry_run)?;
                 let identity = metadata.resolve(&selector)?;

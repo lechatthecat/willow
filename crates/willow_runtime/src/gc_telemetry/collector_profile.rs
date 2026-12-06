@@ -88,17 +88,13 @@ impl CollectorProfile {
         }
     }
     fn snapshot(&self) -> Snapshot {
-        *self.stats.lock().unwrap_or_else(|e| e.into_inner())
+        *willow_abi::sync::recover_lock(self.stats.lock())
     }
     fn record(&self, kind: Kind, ns: u64) {
-        self.stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .intervals[kind as usize]
-            .add(ns);
+        willow_abi::sync::recover_lock(self.stats.lock()).intervals[kind as usize].add(ns);
     }
     fn workers(&self) -> [Worker; 64] {
-        *self.workers.lock().unwrap_or_else(|e| e.into_inner())
+        *willow_abi::sync::recover_lock(self.workers.lock())
     }
 }
 fn default_owner() -> &'static CollectorProfile {
@@ -137,21 +133,18 @@ impl Drop for Span {
 /// Poison recovery matches the SATB registries' existing behavior.
 pub(crate) fn lock<T>(mutex: &Mutex<T>, kind: Kind) -> MutexGuard<'_, T> {
     if !enabled() {
-        return mutex.lock().unwrap_or_else(|e| e.into_inner());
+        return willow_abi::sync::recover_lock(mutex.lock());
     }
     let started = Instant::now();
     let (guard, collision) = match mutex.try_lock() {
         Ok(guard) => (guard, false),
-        Err(TryLockError::Poisoned(e)) => (e.into_inner(), false),
-        Err(TryLockError::WouldBlock) => (mutex.lock().unwrap_or_else(|e| e.into_inner()), true),
+        Err(TryLockError::Poisoned(e)) => (willow_abi::sync::recover_lock(Err(e)), false),
+        Err(TryLockError::WouldBlock) => (willow_abi::sync::recover_lock(mutex.lock()), true),
     };
     // Stop the acquisition timer before taking the statistics lock. Otherwise
     // observer contention would be mislabeled as SATB lock acquisition time.
     let ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    let mut s = default_owner()
-        .stats
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut s = willow_abi::sync::recover_lock(default_owner().stats.lock());
     s.intervals[kind as usize].add(ns);
     if collision {
         s.collisions[kind as usize] = s.collisions[kind as usize].saturating_add(1);
@@ -326,7 +319,7 @@ impl Drop for WorkerJob<'_> {
             Some(cpu) => w.cpu_ns = cpu,
             None => w.cpu_unavailable = 1,
         }
-        let mut workers = self.owner.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut workers = willow_abi::sync::recover_lock(self.owner.workers.lock());
         let total = &mut workers[index];
         macro_rules! add { ($($f:ident),*) => { $(total.$f = total.$f.saturating_add(w.$f);)* }; }
         add!(

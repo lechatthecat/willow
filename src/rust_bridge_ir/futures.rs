@@ -57,7 +57,7 @@ impl FutureJob {
     }
     fn run(self: Arc<Self>) {
         self.queued.store(false, Ordering::Release);
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = willow_sync::recover_lock(self.state.lock());
         if self.cancelled.load(Ordering::Acquire) {
             if self.cancel_done.load(Ordering::Acquire) {
                 return;
@@ -151,7 +151,7 @@ unsafe extern "C" fn finish_future(context: *mut u8, output: *mut BridgeValue) -
         return 0;
     }
     let result = {
-        let Ok(mut state) = job.state.try_lock() else {
+        let Some(mut state) = willow_sync::recover_try_lock(job.state.try_lock()) else {
             // A redundant queued wake can briefly own the completed state.
             // Preserve a retry rather than consuming the sole completion wake.
             unsafe {

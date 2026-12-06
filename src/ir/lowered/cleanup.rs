@@ -323,7 +323,10 @@ impl CleanupGraph {
                         let remaining =
                             len.checked_sub(*scopes).ok_or("cleanup scope underflow")?;
                         graph.ancestor_queries += 1;
-                        state = remaining.checked_sub(1).map(|index| path.unwrap()[index]);
+                        state = remaining.checked_sub(1).map(|index| {
+                            path.expect("a nonzero remaining cleanup depth has an active path")
+                                [index]
+                        });
                         scope = state.map(|id| graph.states[id.0].scope);
                         let next = regions.len();
                         let region = *regions
@@ -356,7 +359,10 @@ impl CleanupGraph {
                             parent: previous.parent,
                             registrations: Some(registration),
                         });
-                        let mut path = paths[state.unwrap().0].clone();
+                        let mut path = paths[state
+                            .expect("a validated defer scope has an active cleanup state")
+                            .0]
+                            .clone();
                         let last = path.len() - 1;
                         path.set(last, next);
                         paths.push(path);

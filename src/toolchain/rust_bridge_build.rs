@@ -1003,7 +1003,7 @@ fn generated_manifest(project: &ProjectManifest, root: &Path) -> Result<String> 
         dependencies.insert(alias.clone(), toml::Value::Table(fields));
     }
     let mut manifest: toml::Table = toml::from_str(&format!(
-        "[package]\nname = {BRIDGE_NAME:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"staticlib\"]\n[workspace]\n"
+        "[package]\nname = {BRIDGE_NAME:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"staticlib\"]\n[workspace]\n[workspace.lints.clippy]\nunwrap_used = \"deny\"\n"
     ))?;
     manifest.insert("dependencies".into(), toml::Value::Table(dependencies));
     Ok(toml::to_string(&manifest)?)

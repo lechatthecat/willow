@@ -654,7 +654,7 @@ impl Drop for OldRegion {
         for &offset in self.allocations.keys() {
             // SAFETY: the region still owns each indexed header.
             HeapObject::from_raw(unsafe { self.base.add(offset) }.cast())
-                .unwrap()
+                .expect("live region allocation index names a non-null header")
                 .reclaim_in_place();
         }
         if !self.base.is_null() {

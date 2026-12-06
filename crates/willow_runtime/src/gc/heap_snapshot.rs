@@ -23,7 +23,7 @@ pub(crate) fn telemetry_heap_snapshot() -> (
     // This thread's logged edges are visible now; other mutators' logs apply
     // at the next stop.
     mutator_log::flush_current_in(crate::runtime::current());
-    let mut state = runtime().heap.lock().unwrap_or_else(|p| p.into_inner());
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     sync_tlab_accounting(&mut state);
     let old_reserved = state.old_reserved_bytes as u64;
     let reserved = old_reserved.saturating_add(state.tlab_reserved_bytes as u64);
@@ -59,10 +59,7 @@ pub(crate) fn telemetry_heap_snapshot() -> (
 }
 
 pub(crate) fn survivor_snapshot() -> crate::gc_telemetry::GcSurvivorStats {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     sync_tlab_bytes(&mut state);
     let mut stats = state.survivor_stats;
     stats.minor_deferral_age_bytes = minor_deferral_age(&state);
@@ -135,7 +132,7 @@ pub(crate) fn telemetry_memory_snapshot() -> (
     crate::gc_telemetry::measurement::GcMemoryV3,
     crate::gc_telemetry::GcSurvivorStats,
 ) {
-    let state = runtime().heap.lock().unwrap_or_else(|p| p.into_inner());
+    let state = willow_abi::sync::recover_lock(runtime().heap.lock());
     let mut survivors = state.survivor_stats;
     survivors.minor_deferral_age_bytes = minor_deferral_age(&state);
     survivors.minor_retry_target_bytes = state.minor_retry_bytes;
@@ -145,7 +142,7 @@ pub(crate) fn telemetry_memory_snapshot() -> (
 /// A threshold decision and its category record must use the same sample.
 pub(crate) fn telemetry_memory_threshold_snapshot() -> crate::gc_telemetry::measurement::GcMemoryV3
 {
-    let mut state = runtime().heap.lock().unwrap_or_else(|p| p.into_inner());
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     sync_tlab_accounting(&mut state);
     accounting_from_state(&state)
 }
@@ -167,7 +164,7 @@ pub(crate) fn diagnostic_memory_snapshot_in(
 ) -> Option<crate::gc_telemetry::measurement::GcMemoryV3> {
     let state = match owner.heap.try_lock() {
         Ok(s) => s,
-        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(p)) => willow_abi::sync::recover_lock(Err(p)),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     // A bounded record must also have bounded sampling work: no region walk.
@@ -177,10 +174,7 @@ pub(crate) fn diagnostic_memory_snapshot_in(
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_survivor_copies() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .survivor_stats
         .survivor_copies as i64
 }
@@ -188,10 +182,7 @@ pub extern "C" fn willow_gc_survivor_copies() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_survivor_bytes() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .survivor_stats
         .survivor_bytes as i64
 }
@@ -199,10 +190,7 @@ pub extern "C" fn willow_gc_survivor_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tenured_objects() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .survivor_stats
         .tenured_objects as i64
 }
@@ -210,10 +198,7 @@ pub extern "C" fn willow_gc_tenured_objects() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tenured_bytes() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .survivor_stats
         .tenured_bytes as i64
 }
@@ -221,10 +206,7 @@ pub extern "C" fn willow_gc_tenured_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_pinned_promotions() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .survivor_stats
         .pinned_promotions as i64
 }
@@ -232,10 +214,7 @@ pub extern "C" fn willow_gc_pinned_promotions() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_survivor_space_reserved() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .survivor_stats
         .survivor_space_reserved as i64
 }
@@ -243,10 +222,7 @@ pub extern "C" fn willow_gc_survivor_space_reserved() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_survivor_space_live() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .survivor_stats
         .survivor_space_live as i64
 }
@@ -256,10 +232,7 @@ pub extern "C" fn willow_gc_survivor_space_live() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_total_allocated_bytes() -> i64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     sync_tlab_bytes(&mut state);
     state.total_allocated_bytes.min(i64::MAX as u64) as i64
 }
@@ -269,10 +242,7 @@ pub extern "C" fn willow_gc_total_allocated_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_allocated_bytes() -> i64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     sync_tlab_bytes(&mut state);
     state.allocated_bytes as i64
 }
@@ -280,10 +250,7 @@ pub extern "C" fn willow_gc_allocated_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_fast_allocations() -> i64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     sync_tlab_accounting(&mut state);
     state.tlab_fast_allocations as i64
 }
@@ -291,10 +258,7 @@ pub extern "C" fn willow_gc_tlab_fast_allocations() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_slow_allocations() -> i64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     old_lab::flush_all(&mut state);
     state.tlab_slow_allocations as i64
 }
@@ -302,61 +266,37 @@ pub extern "C" fn willow_gc_tlab_slow_allocations() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_refills() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tlab_refills as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).tlab_refills as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_large_allocations() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tlab_large_allocations as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).tlab_large_allocations as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_tlab_reserved_bytes() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tlab_reserved_bytes as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).tlab_reserved_bytes as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_minor_collections() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .minor_collections as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).minor_collections as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_promoted_objects() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .promoted_objects as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).promoted_objects as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_moved_objects() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .moved_objects as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).moved_objects as i64
 }
 
 /// Completed global stops, including aborted ones: the world stopped either way.
@@ -389,10 +329,7 @@ fn saturating_i64(value: u64) -> i64 {
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_remembered_set_size() -> i64 {
     mutator_log::flush_current_in(crate::runtime::current());
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .remembered_set
         .len() as i64
 }
@@ -401,10 +338,7 @@ pub extern "C" fn willow_gc_remembered_set_size() -> i64 {
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_dirty_card_count() -> i64 {
     mutator_log::flush_current_in(crate::runtime::current());
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .dirty_cards
         .len() as i64
 }
@@ -413,20 +347,13 @@ pub extern "C" fn willow_gc_dirty_card_count() -> i64 {
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_write_barrier_hits() -> i64 {
     mutator_log::flush_current_in(crate::runtime::current());
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .write_barrier_hits as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).write_barrier_hits as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_count() -> i64 {
-    let state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = willow_abi::sync::recover_lock(runtime().heap.lock());
     let pinned = state
         .tlab_chunks
         .iter()
@@ -438,10 +365,7 @@ pub extern "C" fn willow_gc_old_region_count() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_reserved_bytes() -> i64 {
-    let state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = willow_abi::sync::recover_lock(runtime().heap.lock());
     let regular: usize = state.old_regions.iter().map(|region| region.capacity).sum();
     let pinned: usize = state
         .tlab_chunks
@@ -455,10 +379,7 @@ pub extern "C" fn willow_gc_old_region_reserved_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_live_bytes() -> i64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     old_lab::flush_all(&mut state);
     let regular: usize = state
         .old_regions
@@ -477,10 +398,7 @@ pub extern "C" fn willow_gc_old_region_live_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_fragmentation_bytes() -> i64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     old_lab::flush_all(&mut state);
     let regular: usize = state
         .old_regions
@@ -499,10 +417,7 @@ pub extern "C" fn willow_gc_old_region_fragmentation_bytes() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_large_object_region_count() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .old_regions
         .iter()
         .filter(|region| region.kind == RegionKind::LargeObject)
@@ -512,10 +427,7 @@ pub extern "C" fn willow_gc_large_object_region_count() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_pinned_region_count() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .tlab_chunks
         .iter()
         .filter(|chunk| chunk.kind == RegionKind::Pinned)
@@ -525,10 +437,7 @@ pub extern "C" fn willow_gc_pinned_region_count() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_allocations() -> i64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     old_lab::flush_all(&mut state);
     state.old_region_allocations as i64
 }
@@ -536,10 +445,7 @@ pub extern "C" fn willow_gc_old_region_allocations() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_region_reuses() -> i64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     old_lab::flush_all(&mut state);
     state.old_region_reuses as i64
 }
@@ -547,21 +453,13 @@ pub extern "C" fn willow_gc_old_region_reuses() -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_old_regions_released() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .old_regions_released as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).old_regions_released as i64
 }
 
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_major_collections() -> i64 {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .major_collections as i64
+    willow_abi::sync::recover_lock(runtime().heap.lock()).major_collections as i64
 }
 
 /// Number of collections skipped because a foreign thread owned the root stack
@@ -583,10 +481,7 @@ pub(crate) fn registered_mutator_count() -> usize {
 }
 
 pub(crate) fn pin_snapshot() -> Vec<crate::gc_telemetry::GcPinRecord> {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    willow_abi::sync::recover_lock(runtime().heap.lock())
         .pin_records
         .values()
         .cloned()
@@ -603,7 +498,7 @@ pub(crate) fn diagnostic_coordination() -> Option<(u64, u64, u64)> {
     }
     let coord = match runtime().coord.0.try_lock() {
         Ok(coord) => coord,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     Some((
@@ -621,7 +516,7 @@ pub(crate) fn diagnostic_survivors() -> Option<crate::gc_telemetry::GcSurvivorSt
     }
     let state = match runtime().heap.try_lock() {
         Ok(state) => state,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     let mut stats = state.survivor_stats;
@@ -641,11 +536,7 @@ pub(crate) fn diagnostic_invalid_pointer_for_test() {
 /// Separately coherent survivor admission counters; region reservation bytes
 /// include the reserve from admission until transfer or release.
 pub fn survivor_reserve_snapshot() -> crate::gc_telemetry::SurvivorReserveStats {
-    runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .survivor_reserve_stats
+    willow_abi::sync::recover_lock(runtime().heap.lock()).survivor_reserve_stats
 }
 
 #[cfg(test)]

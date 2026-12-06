@@ -137,7 +137,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     fn emit_root_reservation_check(&mut self) -> RootReservation {
         let ty = reference_type(self.module.target_config());
         let count = self.builder.ins().iconst(ty, 0);
-        let count_inst = self.builder.func.dfg.value_def(count).inst().unwrap();
+        let count_inst = self
+            .builder
+            .func
+            .dfg
+            .value_def(count)
+            .inst()
+            .expect("newly emitted values are defined by instructions");
         let context = self.builder.ins().get_pinned_reg(ty);
         let top = self.builder.ins().load(
             ty,
@@ -170,7 +176,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder.seal_block(ready);
         RootReservation {
             count: count_inst,
-            check: self.builder.func.dfg.value_def(fits).inst().unwrap(),
+            check: self
+                .builder
+                .func
+                .dfg
+                .value_def(fits)
+                .inst()
+                .expect("newly emitted values are defined by instructions"),
             cold_call,
             base: self.roots.gc_root_count,
         }

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Async foreign ownership, scheduler progress and diagnostics.
 use std::fs;
 use std::path::{Path, PathBuf};

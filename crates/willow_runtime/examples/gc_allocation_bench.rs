@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Stable workload usable with the pre-telemetry runtime for an A/B comparison.
 //! cargo run -p willow_runtime --release --example gc_allocation_bench -- 1000000
 #![no_main]

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Isolated graph probe for benches/gc_acceptance. Never a universal GC gate.
 #![no_main]
 use std::cell::Cell;

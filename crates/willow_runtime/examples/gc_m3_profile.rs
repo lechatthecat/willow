@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Reproducible M3 application graph: chains, fanout and duplicate edges.
 #![no_main]
 use std::sync::{

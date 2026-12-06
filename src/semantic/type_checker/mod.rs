@@ -2797,6 +2797,9 @@ mod type_identity_scaling_tests;
 mod contextual_arrays_tests;
 
 #[cfg(test)]
+mod map_inference_reentry_tests;
+
+#[cfg(test)]
 thread_local! {
     static UNIFY_TO_EXPECTED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

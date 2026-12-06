@@ -28,7 +28,7 @@ impl willow_compiler::diagnostics::DiagnosticEmitter for WillowDiagnostics {
         value["severity"] = json!(diagnostic.severity.as_str());
         for (label, location) in value["labels"]
             .as_array_mut()
-            .unwrap()
+            .expect("serialized diagnostics always contain a labels array")
             .iter_mut()
             .zip(&diagnostic.labels)
         {
@@ -36,7 +36,7 @@ impl willow_compiler::diagnostics::DiagnosticEmitter for WillowDiagnostics {
         }
         for (fix, location) in value["fix_suggestions"]
             .as_array_mut()
-            .unwrap()
+            .expect("serialized diagnostics always contain a fix_suggestions array")
             .iter_mut()
             .zip(&diagnostic.fix_suggestions)
         {
@@ -265,6 +265,10 @@ impl RustCommand {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep Rust command execution and structured diagnostic reporting together"
+    )]
     fn execute_with_diagnostics(mut self, diagnostics: &mut WillowDiagnostics) -> Result<i32> {
         let directory = std::fs::canonicalize(&self.directory)?;
         let (_, root) =
@@ -332,9 +336,9 @@ impl RustCommand {
                     value["crate_candidates"] = bridge_query["crate_candidates"].take();
                     value["affected_willow_callers"] = impact
                         .as_object_mut()
-                        .unwrap()
+                        .expect("caller impact queries produce a JSON object")
                         .remove("affected_willow_callers")
-                        .unwrap();
+                        .expect("caller impact queries include affected_willow_callers");
                     value["impact"] = impact;
                 } else {
                     value["bridge_symbols"] = json!([]);
@@ -439,17 +443,30 @@ impl RustCommand {
                     if diagnostic["kind"] == "rust_bridge_unused_declaration_candidate" {
                         println!(
                             "note: {} ({})",
-                            diagnostic["message"].as_str().unwrap(),
-                            diagnostic["dependency"].as_str().unwrap()
+                            diagnostic["message"]
+                                .as_str()
+                                .expect("Rust command results serialize this field as a string"),
+                            diagnostic["dependency"]
+                                .as_str()
+                                .expect("Rust command results serialize this field as a string")
                         );
                     }
                 }
-                for dependency in value["direct_dependencies"].as_array().unwrap() {
+                for dependency in value["direct_dependencies"]
+                    .as_array()
+                    .expect("Rust command responses always contain a direct_dependencies array")
+                {
                     println!(
                         "{} {} ({})",
-                        dependency["alias"].as_str().unwrap(),
-                        dependency["version"].as_str().unwrap(),
-                        dependency["name"].as_str().unwrap()
+                        dependency["alias"]
+                            .as_str()
+                            .expect("Rust command results serialize this field as a string"),
+                        dependency["version"]
+                            .as_str()
+                            .expect("Rust command results serialize this field as a string"),
+                        dependency["name"]
+                            .as_str()
+                            .expect("Rust command results serialize this field as a string")
                     );
                 }
             }

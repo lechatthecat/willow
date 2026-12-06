@@ -59,21 +59,14 @@ fn run_on<T: Send + 'static>(
     let job: BlockingWork = Box::new(move || {
         // This is the start sequence point: a cancellation observed before it
         // skips the body. Later cancellation discards the owned result.
-        let cancelled = output
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cancelled
+        let cancelled = willow_abi::sync::recover_lock(output.lock()).cancelled
             || (!cleanup && crate::scheduler::willow_sched_is_cancelled(task) != 0);
         let value = work(cancelled);
-        let mut state = output
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(output.lock());
         if state.cancelled {
             drop(state);
             drop(value);
-            state = output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = willow_abi::sync::recover_lock(output.lock());
         } else {
             state.result = Some(value);
         }
@@ -83,9 +76,7 @@ fn run_on<T: Send + 'static>(
     });
     let mut pending = Some(job);
     loop {
-        let mut state = shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(shared.lock());
         state.cancelled |= crate::native_stack::cancelled() != 0;
         #[cfg(test)]
         if state.cancelled {
@@ -102,10 +93,7 @@ fn run_on<T: Send + 'static>(
             let output = shared.clone();
             pending = Some(Box::new(move || {
                 drop(value);
-                output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .done = true;
+                willow_abi::sync::recover_lock(output.lock()).done = true;
                 crate::scheduler::willow_sched_wake(task);
             }));
         }

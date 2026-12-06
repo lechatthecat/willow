@@ -240,10 +240,9 @@ impl AsyncMutex {
     fn notify_publication(&self) {
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
         let key = std::ptr::from_ref(&self.fast_published) as usize;
-        let mut waiters = crate::runtime::current()
-            .mutex_publication_waiters
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut waiters = willow_abi::sync::recover_lock(
+            crate::runtime::current().mutex_publication_waiters.lock(),
+        );
         if let Some(changed) = waiters.remove(&key) {
             changed.notify_all();
         }
@@ -253,10 +252,9 @@ impl AsyncMutex {
     fn wait_for_publication(&self, token: RegistrationToken) {
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
         let key = std::ptr::from_ref(&self.fast_published) as usize;
-        let mut waiters = crate::runtime::current()
-            .mutex_publication_waiters
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut waiters = willow_abi::sync::recover_lock(
+            crate::runtime::current().mutex_publication_waiters.lock(),
+        );
         let published = self.fast_published.load(Ordering::Acquire);
         if published & !SLOW == token
             || self.fast.load(Ordering::Acquire) & !SLOW != token
@@ -284,7 +282,7 @@ impl AsyncMutex {
         loop {
             #[cfg(test)]
             crate::test_sync::reached("mutex_publication_waiting");
-            waiters = changed.wait(waiters).unwrap_or_else(|p| p.into_inner());
+            waiters = willow_abi::sync::recover_lock(changed.wait(waiters));
             if !waiters
                 .get(&key)
                 .is_some_and(|current| std::sync::Arc::ptr_eq(current, &changed))

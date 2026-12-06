@@ -245,6 +245,27 @@ impl TypeChecker {
                     ),
                 );
             }
+            if self
+                .local
+                .inferred_maps
+                .contains_key(&info.declaration_span)
+            {
+                self.push(
+                    Self::error_at(
+                        ErrorCode::E0201,
+                        "cannot capture a map before its key and value types are known",
+                        l.span,
+                        "map types are still ambiguous",
+                    )
+                    .with_label(Label::secondary(
+                        info.declaration_span,
+                        "unresolved map declared here",
+                    ))
+                    .with_help(
+                        "annotate the map or insert a typed entry before creating the lambda",
+                    ),
+                );
+            }
             captures.push(LambdaCapture {
                 mutable: written && info.mutable && !info.is_param,
                 name,

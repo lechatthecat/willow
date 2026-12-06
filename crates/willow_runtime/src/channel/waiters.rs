@@ -83,7 +83,10 @@ impl WaiterQueue {
             }
         }
         if let Some(tail) = self.tail {
-            self.entries.get_mut(&tail).unwrap().next = Some(task);
+            self.entries
+                .get_mut(&tail)
+                .expect("waiter tail names an entry in the linked queue")
+                .next = Some(task);
         } else {
             self.head = Some(task);
         }
@@ -118,13 +121,19 @@ impl WaiterQueue {
     fn unlink(&mut self, entry: Entry) {
         if let Some(previous) = entry.previous {
             self.link_visits.observe(|count| count.set(count.get() + 1));
-            self.entries.get_mut(&previous).unwrap().next = entry.next;
+            self.entries
+                .get_mut(&previous)
+                .expect("linked waiter predecessor remains in the entry map")
+                .next = entry.next;
         } else {
             self.head = entry.next;
         }
         if let Some(next) = entry.next {
             self.link_visits.observe(|count| count.set(count.get() + 1));
-            self.entries.get_mut(&next).unwrap().previous = entry.previous;
+            self.entries
+                .get_mut(&next)
+                .expect("linked waiter successor remains in the entry map")
+                .previous = entry.previous;
         } else {
             self.tail = entry.previous;
         }

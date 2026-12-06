@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Observable order must not depend on compiler fact-table bucket order.
 use std::process::Command;
 

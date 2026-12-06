@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Bound production Rust source size, including inactive platform modules.
 //! Only modules proven to require `cfg(test)` are exempt; names are irrelevant.
 

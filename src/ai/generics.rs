@@ -651,7 +651,10 @@ fn restore_callable_identities(
         let id = if f.name == original_name && !module_changed {
             f.id.clone()
         } else {
-            hash(serde_json::to_vec(&(&f.module, &f.name)).unwrap())
+            hash(
+                serde_json::to_vec(&(&f.module, &f.name))
+                    .expect("string-based semantic identities always serialize to JSON"),
+            )
         };
         ids.insert(f.id.clone(), id.clone());
         f.id = id;

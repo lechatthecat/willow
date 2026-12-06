@@ -16,7 +16,7 @@ pub fn assume(attribute: TokenStream, item: TokenStream) -> TokenStream {
     if !valid_assumptions(tokens) {
         return "compile_error!(\"expected unique no_block and/or no_io in willow::assume(...)\");"
             .parse()
-            .unwrap();
+            .expect("fixed compile_error invocation is valid Rust token syntax");
     }
     item
 }

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Caller impact through function values and generic instantiations: a closure reaches the
 //! calls of its type key inside its
 //! own instantiation, never the callers of unrelated instantiations.

@@ -1726,7 +1726,13 @@ impl UnitCodegenContext<'_> {
         {
             sig.params
                 .extend([AbiParam::new(ptr_ty), AbiParam::new(ptr_ty)]);
-            if !f.rust_bridge.as_ref().unwrap().records.is_empty() {
+            if !f
+                .rust_bridge
+                .as_ref()
+                .expect("Rust bridge compilation requires a resolved bridge descriptor")
+                .records
+                .is_empty()
+            {
                 sig.params.push(AbiParam::new(ptr_ty));
             }
         } else if let Some(bridge) = &f.rust_bridge {
@@ -1982,7 +1988,10 @@ impl UnitCodegenContext<'_> {
         target: cranelift_module::FuncId,
     ) -> Result<cranelift_module::FuncId> {
         self.declare_handle_debug_output(f)?;
-        let bridge = f.rust_bridge.as_ref().unwrap();
+        let bridge = f
+            .rust_bridge
+            .as_ref()
+            .expect("Rust bridge compilation requires a resolved bridge descriptor");
         // Record declarations are source-local. Signature qualification supplies
         // their module prefix; an extern function namespace does not own types.
         let mut namespace = "";
@@ -2251,7 +2260,7 @@ impl UnitCodegenContext<'_> {
                 .get_function_decl(func_id)
                 .name
                 .as_deref()
-                .unwrap();
+                .expect("registered callable functions have names");
             let ctor = self.func_ids[format!("{symbol}$init").as_str()];
             self.compile_task_entry(super::async_codegen::TaskEntry {
                 ctor,

@@ -97,7 +97,7 @@ impl Table {
         Ok(self.slots[self.index(id, name)?]
             .value
             .as_ref()
-            .unwrap()
+            .expect("validated handle index refers to an occupied slot")
             .clone())
     }
     // Return ownership to the caller: arbitrary user destructors must never run
@@ -108,7 +108,10 @@ impl Table {
     }
     fn take<T: Any + Send + Sync>(&mut self, id: u64, name: TypeId) -> Result<Lease, HandleError> {
         let index = self.index(id, name)?;
-        let value = self.slots[index].value.as_mut().unwrap();
+        let value = self.slots[index]
+            .value
+            .as_mut()
+            .expect("validated handle index refers to an occupied slot");
         if !value.is::<T>() {
             return Err(HandleError::Invalid);
         }
@@ -121,7 +124,10 @@ impl Table {
     }
     fn remove(&mut self, index: usize) -> Lease {
         let slot = &mut self.slots[index];
-        let value = slot.value.take().unwrap();
+        let value = slot
+            .value
+            .take()
+            .expect("only validated occupied handle slots are removed");
         if slot.generation < u32::MAX {
             self.free.push(index as u32);
         }
@@ -170,7 +176,7 @@ extern "C" fn report_unclosed() {
     // Never destroy handles or invoke user code. Release the table mutex
     // before writing; a closed stderr must not affect the program's status.
     let (counts, live) = {
-        let table = table().lock().unwrap_or_else(|p| p.into_inner());
+        let table = super::willow_sync::recover_lock(table().lock());
         let live: Vec<_> = table
             .slots
             .iter()
@@ -199,33 +205,21 @@ extern "C" fn report_unclosed() {
     }
 }
 pub fn insert<T: Any + Send + Sync>(value: Box<T>, name: TypeId) -> u64 {
-    table()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(value, name)
+    super::willow_sync::recover_lock(table().lock()).insert(value, name)
 }
 pub fn get(id: u64, name: TypeId) -> Result<Lease, HandleError> {
-    table()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(id, name)
+    super::willow_sync::recover_lock(table().lock()).get(id, name)
 }
 /// Consume an unborrowed handle, invalidating every copy of its generation ID.
 /// Unwrapping and arbitrary user destruction happen after releasing the mutex.
 pub fn take<T: Any + Send + Sync>(id: u64, name: TypeId) -> Result<Box<T>, HandleError> {
-    let removed = table()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take::<T>(id, name)?;
+    let removed = super::willow_sync::recover_lock(table().lock()).take::<T>(id, name)?;
     let owned = Arc::try_unwrap(removed).map_err(|_| HandleError::Borrowed)?;
     owned.downcast::<T>().map_err(|_| HandleError::Invalid)
 }
 
 pub fn detach(id: u64, name: TypeId) -> Result<Lease, HandleError> {
-    table()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .close(id, name)
+    super::willow_sync::recover_lock(table().lock()).close(id, name)
 }
 pub fn close(id: u64, name: TypeId) -> Result<(), HandleError> {
     let removed = detach(id, name)?;

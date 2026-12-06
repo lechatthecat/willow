@@ -18,10 +18,7 @@ fn configured_capacity(value: Option<&str>) -> Option<usize> {
 }
 /// Preallocated event storage, excluding the bounded drained batch held by a sink.
 pub fn transport_capacity() -> usize {
-    let s = default_owner()
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let s = willow_abi::sync::recover_lock(default_owner().state.lock());
     if s.discard { 0 } else { s.capacity }
 }
 pub const ENABLED: u64 = 1;
@@ -251,10 +248,7 @@ fn thread(owner: &Observations) -> u64 {
             match next {
                 Ok(n) => id.set(n),
                 Err(_) => {
-                    owner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
+                    willow_abi::sync::recover_lock(owner.state.lock())
                         .stats
                         .flags |= SATURATED;
                     id.set(u64::MAX);
@@ -299,12 +293,13 @@ impl Observations {
         stats
     }
     pub fn snapshot(&self) -> Stats {
-        self.checkpoint(&self.state.lock().unwrap_or_else(|p| p.into_inner()))
+        let state = willow_abi::sync::recover_lock(self.state.lock());
+        self.checkpoint(&state)
     }
     /// Drain and checkpoint atomically. A consumer must retain the previous sequence
     /// and reject loss, gaps, active intervals at finalization and truncated output.
     pub fn take_events(&self) -> (Vec<Event>, Stats) {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = willow_abi::sync::recover_lock(self.state.lock());
         (s.events.drain(..).collect(), self.checkpoint(&s))
     }
 }
@@ -334,7 +329,7 @@ pub(crate) fn register_for_runtime(runtime: &crate::runtime::Runtime) {
     let owner = &runtime.telemetry.observations;
     REGISTERED.set(owner);
     let e = owner.event(3, 0);
-    let mut s = owner.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut s = willow_abi::sync::recover_lock(owner.state.lock());
     let State { stats, .. } = &mut *s;
     add(&mut stats.registered, 1, &mut stats.flags);
     s.event(e);
@@ -347,7 +342,7 @@ pub(crate) fn unregister_for_runtime(runtime: &crate::runtime::Runtime) {
     flush_progress(owner);
     let e = owner.event(4, 0);
     REGISTERED.set(std::ptr::null());
-    let mut s = owner.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut s = willow_abi::sync::recover_lock(owner.state.lock());
     let State { stats, .. } = &mut *s;
     add(&mut stats.unregistered, 1, &mut stats.flags);
     s.event(e);
@@ -397,11 +392,7 @@ pub(crate) fn work_in(runtime: &crate::runtime::Runtime, kind: usize, work: Work
     let owner = &runtime.telemetry.observations;
     let mut e = owner.event(6, kind as u64);
     e.work = work;
-    owner
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .work(e);
+    willow_abi::sync::recover_lock(owner.state.lock()).work(e);
 }
 /// Collector-local attribution; worker threads never inherit another thread's
 /// stopped phase. Restoration is unwind-safe and supports nested scopes.
@@ -447,11 +438,7 @@ pub(crate) fn graph_work_in(runtime: &crate::runtime::Runtime, mark: super::Mark
         let owner = &runtime.telemetry.observations;
         let mut e = owner.event(7, 0);
         e.work = w;
-        owner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .event(e);
+        willow_abi::sync::recover_lock(owner.state.lock()).event(e);
     }
 }
 /// RAII interval endpoints survive Rust unwinding; no trace I/O on Drop.
@@ -486,11 +473,7 @@ impl<'a> Span<'a> {
     fn start_in(owner: &'a Observations, kind: Kind) -> Self {
         flush_progress(owner);
         let mut e = owner.event(1, kind as u64);
-        e.identity = owner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .begin(e);
+        e.identity = willow_abi::sync::recover_lock(owner.state.lock()).begin(e);
         Self(Some((e, owner)))
     }
 }
@@ -501,11 +484,7 @@ impl Drop for Span<'_> {
             e.event = 2;
             e.timestamp_ns = timestamp_ns();
             e.aborted |= u64::from(std::thread::panicking());
-            owner
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .end(e, start);
+            willow_abi::sync::recover_lock(owner.state.lock()).end(e, start);
         }
     }
 }

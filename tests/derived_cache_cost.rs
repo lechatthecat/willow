@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Reproducible derived-wire boundary cost evidence for derived-wire boundary costs.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

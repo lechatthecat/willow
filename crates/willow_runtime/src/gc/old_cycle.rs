@@ -806,10 +806,7 @@ pub(super) fn record_stop(
             diagnostic.coordination_hold_ns
         );
     }
-    let mut events = owner
-        .stop_diagnostics
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut events = willow_abi::sync::recover_lock(owner.stop_diagnostics.lock());
     if events.len() == 64 {
         events.pop_front();
     }
@@ -856,10 +853,7 @@ pub(super) fn record_preparation(
             diagnostic.heap_hold_ns
         );
     }
-    *owner
-        .preparation_diagnostic
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = diagnostic;
+    *willow_abi::sync::recover_lock(owner.preparation_diagnostic.lock()) = diagnostic;
 }
 
 #[derive(Clone, Copy, Debug)]

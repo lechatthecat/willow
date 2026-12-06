@@ -26,7 +26,10 @@ impl<K: Copy + Eq + Hash> Pending<K> {
             return;
         }
         if let Some(tail) = self.tail {
-            self.links.get_mut(&tail).unwrap().1 = Some(key);
+            self.links
+                .get_mut(&tail)
+                .expect("pending registry tail names an existing link")
+                .1 = Some(key);
         } else {
             self.head = Some(key);
         }
@@ -38,12 +41,18 @@ impl<K: Copy + Eq + Hash> Pending<K> {
             return false;
         };
         if let Some(previous) = previous {
-            self.links.get_mut(&previous).unwrap().1 = next;
+            self.links
+                .get_mut(&previous)
+                .expect("pending registry predecessor remains linked")
+                .1 = next;
         } else {
             self.head = next;
         }
         if let Some(next) = next {
-            self.links.get_mut(&next).unwrap().0 = previous;
+            self.links
+                .get_mut(&next)
+                .expect("pending registry successor remains linked")
+                .0 = previous;
         } else {
             self.tail = previous;
         }

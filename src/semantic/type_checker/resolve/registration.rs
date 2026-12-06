@@ -145,7 +145,8 @@ impl TypeChecker {
         if self.symbols.journal.is_active() {
             self.symbols.journal.read(
                 super::precheck_journal::Key::new("registration_path", Some(path.into())),
-                serde_json::to_value(self.registration_import_paths.get(path)).unwrap(),
+                serde_json::to_value(self.registration_import_paths.get(path))
+                    .expect("registration paths are JSON serializable strings"),
             );
         }
         self.registration_import_paths

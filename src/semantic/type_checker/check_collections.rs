@@ -7,6 +7,7 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static ARRAY_ELEMENT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static MAP_METHOD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[willow_continuations::checker]
@@ -464,6 +465,8 @@ impl TypeChecker {
         lookup: MethodLookup<String>,
     ) -> Type {
         let (key_ty, val_ty) = payloads;
+        #[cfg(test)]
+        MAP_METHOD_CHECKS.with(|count| count.set(count.get() + 1));
         let signature = lookup.into_signature();
         let intrinsic = signature.as_ref().map(|s| s.intrinsic);
 
@@ -477,14 +480,46 @@ impl TypeChecker {
         {
             let key = self.check_expr(&m.args[0].expr);
             let value = self.check_expr(&m.args[1].expr);
-            if key != Type::Void && value != Type::Void {
+            if key != Type::Void
+                && value != Type::Void
+                && let Some(uses) = self.local.inferred_maps.remove(&declaration)
+            {
                 let ty = B::Map.apply(vec![key, value]);
-                let uses = self.local.inferred_maps.remove(&declaration).unwrap();
                 for id in uses {
                     self.local.pending_map_uses.remove(&id);
                     self.expr_types.insert(id, ty.clone());
                 }
-                self.symbols.lookup_var_mut(name).unwrap().ty = ty;
+                self.symbols
+                    .lookup_var_mut(name)
+                    .expect("checking arguments preserves the receiver binding")
+                    .ty = ty;
+            } else if let Some(ty) = self.symbols.lookup_var(name).map(|v| v.ty.clone())
+                && let Some((expected_key, expected_value)) =
+                    builtin_types::binary_args(&ty, B::Map)
+                && *expected_key != Type::Void
+                && *expected_value != Type::Void
+            {
+                // An argument can infer this same map recursively. Its first
+                // typed insertion wins; validate our already-checked arguments
+                // against it without traversing either argument a second time.
+                for (kind, expected, got, arg) in [
+                    (BuiltinArgument::MapKey, expected_key, &key, &m.args[0]),
+                    (
+                        BuiltinArgument::MapValue,
+                        expected_value,
+                        &value,
+                        &m.args[1],
+                    ),
+                ] {
+                    self.check_builtin_argument(
+                        kind,
+                        B::Map.source_name(),
+                        spelling,
+                        expected,
+                        got,
+                        arg.expr.span(),
+                    );
+                }
             }
             return Type::Void;
         }

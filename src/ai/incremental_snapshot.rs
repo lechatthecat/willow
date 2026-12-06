@@ -1465,7 +1465,9 @@ fn split(snapshot: &Snapshot) -> (Snapshot, HashMap<String, Projection>) {
         if let Some(owner) = owner {
             records
                 .get_mut(owner)
-                .unwrap()
+                .expect(
+                    "the owner index and projection records come from the same snapshot functions",
+                )
                 .semantic
                 .symbols
                 .push(s.clone());
@@ -1481,7 +1483,9 @@ fn split(snapshot: &Snapshot) -> (Snapshot, HashMap<String, Projection>) {
         {
             records
                 .get_mut(owner)
-                .unwrap()
+                .expect(
+                    "the owner index and projection records come from the same snapshot functions",
+                )
                 .semantic
                 .references
                 .push(r.clone());
@@ -2549,7 +2553,8 @@ impl VerificationSnapshotState {
                 let id = match owner {
                     BodyOwner::Function(id) => Some(id),
                     BodyOwner::InterfaceDefault(id) => Some(FunctionId::synthetic_method(
-                        id.owner_type().unwrap(),
+                        id.owner_type()
+                            .expect("interface default body owners are method identities"),
                         format!("$default${}", id.name()),
                         crate::qualified_name::SyntheticKind::InterfaceDefault,
                     )),

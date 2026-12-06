@@ -91,7 +91,9 @@ impl Options {
         let discovery = project::find_project_manifest(if directory {
             &target
         } else {
-            target.parent().unwrap()
+            target
+                .parent()
+                .expect("a canonicalized .wi file has a parent directory")
         });
         let (entry, root) = match discovery {
             Some((manifest, root)) => {
@@ -107,7 +109,11 @@ impl Options {
             target.as_path()
         } else {
             target
-                .strip_prefix(root.as_deref().unwrap_or_else(|| target.parent().unwrap()))
+                .strip_prefix(root.as_deref().unwrap_or_else(|| {
+                    target
+                        .parent()
+                        .expect("a canonicalized .wi file has a parent directory")
+                }))
                 .unwrap_or(&target)
         };
         let display_target = if display_target.as_os_str().is_empty() {

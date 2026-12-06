@@ -20,10 +20,7 @@ impl RootTlabs {
     }
 
     fn insert_view(&self, base: usize, bits: &Arc<concurrent_bitmap::ConcurrentMarkBits>) {
-        let mut pages = self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pages = willow_abi::sync::recover_lock(self.0.write());
         for page in base / GC_TLAB_CHUNK_SIZE..=base.div_ceil(GC_TLAB_CHUNK_SIZE) {
             let candidates = pages.entry(page).or_default();
             let slot = candidates
@@ -35,10 +32,7 @@ impl RootTlabs {
     }
 
     pub(super) fn remove(&self, base: usize) {
-        let mut pages = self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pages = willow_abi::sync::recover_lock(self.0.write());
         for page in base / GC_TLAB_CHUNK_SIZE..=base.div_ceil(GC_TLAB_CHUNK_SIZE) {
             let candidates = pages.get_mut(&page).expect("registered TLAB extent");
             let slot = candidates
@@ -53,18 +47,12 @@ impl RootTlabs {
     }
 
     pub(super) fn clear(&self) {
-        *self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = IdMap::default();
+        *willow_abi::sync::recover_lock(self.0.write()) = IdMap::default();
     }
 
     pub(super) fn generation(&self, address: usize) -> Option<u8> {
         let header = address.checked_sub(GC_HEADER_SIZE)?;
-        let pages = self
-            .0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pages = willow_abi::sync::recover_lock(self.0.read());
         for (base, starts) in pages.get(&(header / GC_TLAB_CHUNK_SIZE))?.iter().flatten() {
             self.1.observe(|visits| {
                 visits.fetch_add(1, Ordering::Relaxed);
@@ -83,7 +71,8 @@ impl RootTlabs {
             // Start bits acquire-publish initialized headers. The extent read
             // lock prevents backing storage release. Generation changes only
             // at a stop crossed by publication's no-safepoint interval.
-            let object = HeapObject::from_raw(header as *mut GcHeader).unwrap();
+            let object = HeapObject::from_raw(header as *mut GcHeader)
+                .expect("validated extent and start bit identify a non-null TLAB header");
             return Some(object.generation());
         }
         None

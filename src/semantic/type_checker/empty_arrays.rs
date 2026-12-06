@@ -454,7 +454,9 @@ impl TypeChecker {
                 values.extend(pending.uses);
                 continue;
             }
-            let id = values.pop().unwrap();
+            let id = values
+                .pop()
+                .expect("the nonempty value worklist remains after declaration work");
             let Some(pending) = self.local.inferred_array_values.remove(&id) else {
                 continue;
             };
@@ -530,7 +532,7 @@ impl TypeChecker {
             self.local
                 .inferred_array_values
                 .get_mut(&call.object.id())
-                .unwrap()
+                .expect("the deferred array receiver was registered before method analysis")
                 .methods
                 // Specialization/effect recording only needs the already
                 // checked receiver's identity and span. Do not clone its AST:

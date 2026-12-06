@@ -118,7 +118,11 @@ impl Capture {
         // Normal nested completion is constant time. Support abandoning an
         // outer capture without disturbing surviving inner observations.
         if state.stack.last().is_some_and(|(id, _)| *id == self.id) {
-            return state.stack.pop().unwrap().1;
+            return state
+                .stack
+                .pop()
+                .expect("journal completion matches an active capture")
+                .1;
         }
         let index = state
             .stack
@@ -192,7 +196,12 @@ fn baseline(journal: &Journal, field: &str, current: &Value) -> Value {
         if parts[0] == Value::Bool(true) {
             entries.insert(
                 encoded.clone(),
-                (key.key.clone().unwrap(), parts[1].clone()),
+                (
+                    key.key
+                        .clone()
+                        .expect("an encoded map entry always retains its original key"),
+                    parts[1].clone(),
+                ),
             );
         } else {
             entries.remove(encoded);
@@ -301,8 +310,12 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
                 let key = self.key(key);
                 let fingerprint = self.fingerprint(&key, Some(value));
                 (
-                    key.encoded.unwrap(),
-                    Value::Array(vec![key.key.unwrap(), fingerprint[1].clone()]),
+                    key.encoded
+                        .expect("map entry keys always have cached encodings"),
+                    Value::Array(vec![
+                        key.key.expect("map journal keys carry their entry key"),
+                        fingerprint[1].clone(),
+                    ]),
                 )
             })
             .collect();
@@ -342,9 +355,12 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
                     self.fingerprint(&observed, self.inner.get(&key)),
                 );
             }
-            self.fingerprints
-                .get_mut()
-                .remove(observed.encoded.as_ref().unwrap());
+            self.fingerprints.get_mut().remove(
+                observed
+                    .encoded
+                    .as_ref()
+                    .expect("map entry keys always have cached encodings"),
+            );
         }
         self.inner.insert(key, value)
     }
@@ -379,9 +395,12 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
             }
             // Entry exposes &mut V, including occupied entries returned by
             // or_insert. Invalidate before lending that mutable reference.
-            self.fingerprints
-                .get_mut()
-                .remove(observed.encoded.as_ref().unwrap());
+            self.fingerprints.get_mut().remove(
+                observed
+                    .encoded
+                    .as_ref()
+                    .expect("map entry keys always have cached encodings"),
+            );
         }
         self.inner.entry(key)
     }
@@ -455,14 +474,18 @@ impl<K: Eq + Hash + Serialize + DeserializeOwned, V: Serialize + DeserializeOwne
                 crate::compiler_db::syntax::decode_artifact(value)?;
             if present {
                 let value = crate::compiler_db::syntax::decode_artifact(value)?;
-                self.fingerprints
-                    .get_mut()
-                    .remove(key.encoded.as_ref().unwrap());
+                self.fingerprints.get_mut().remove(
+                    key.encoded
+                        .as_ref()
+                        .expect("map entry keys always have cached encodings"),
+                );
                 self.inner.insert(decoded, value);
             } else {
-                self.fingerprints
-                    .get_mut()
-                    .remove(key.encoded.as_ref().unwrap());
+                self.fingerprints.get_mut().remove(
+                    key.encoded
+                        .as_ref()
+                        .expect("map entry keys always have cached encodings"),
+                );
                 self.inner.remove(&decoded);
             }
         } else {

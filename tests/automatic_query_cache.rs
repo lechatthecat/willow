@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Deterministic default-cache policy and separate-process semantic guarantees.
 //! Synthetic admitted policies exercise restoration, not performance admission.
 use serde_json::{Value, json};

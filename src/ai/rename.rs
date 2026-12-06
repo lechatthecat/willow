@@ -191,7 +191,10 @@ fn class_relations(classes: &[&Class], mut link: impl FnMut(&str, Span, Span)) -
         if exit {
             for (name, _, _) in &c.methods {
                 visits += 1;
-                active.get_mut(name.as_str()).unwrap().pop();
+                active
+                    .get_mut(name.as_str())
+                    .expect("class traversal enters each method before scheduling its exit")
+                    .pop();
             }
             continue;
         }
@@ -404,7 +407,14 @@ impl<'a> Index<'a> {
             .iter()
             .map(|(l, id)| ((l.path.as_str(), id.as_str()), l))
             .collect();
-        let points: Vec<_> = locals.iter().map(|s| s.location.clone().unwrap()).collect();
+        let points: Vec<_> = locals
+            .iter()
+            .map(|s| {
+                s.location
+                    .clone()
+                    .expect("local rename symbols were filtered to those with locations")
+            })
+            .collect();
         for (symbol, owner) in locals
             .into_iter()
             .zip(crate::compiler_db::references::owners(&points, &ranges))
@@ -565,6 +575,10 @@ impl<'a> Index<'a> {
             )
         })
     }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep rename validation and its transaction plan together"
+    )]
     pub fn plan(
         &mut self,
         id: &str,
@@ -696,7 +710,10 @@ impl<'a> Index<'a> {
             }
         }
         if let Some((_, candidate)) = collision {
-            let l = self.symbols[candidate].location.as_ref().unwrap();
+            let l = self.symbols[candidate]
+                .location
+                .as_ref()
+                .expect("collision candidates are indexed from source declaration ranges");
             let (_, span) = self
                 .source_tokens
                 .get(&(l.path.as_str(), l.start, l.end))

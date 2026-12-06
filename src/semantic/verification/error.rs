@@ -74,7 +74,8 @@ impl FunctionFailure<'_> {
                     return text;
                 }
                 Self::Dependency { name, cause } => {
-                    write!(text, "dependency `{name}` is unverified: ").unwrap();
+                    write!(text, "dependency `{name}` is unverified: ")
+                        .expect("formatting into a String cannot fail");
                     current = &failures[*cause];
                 }
             }

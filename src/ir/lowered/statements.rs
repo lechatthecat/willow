@@ -962,7 +962,8 @@ impl<'r> Builder<'r> {
                 let elem = match ty {
                     Type::Array(elem) => elem.as_ref(),
                     // The guard above admits FrozenArray as the other representation.
-                    _ => builtin_types::unary_arg(ty, B::FrozenArray).unwrap(),
+                    _ => builtin_types::unary_arg(ty, B::FrozenArray)
+                        .expect("the guarded FrozenArray type has one element argument"),
                 };
                 let arr_name = format!("__for{n}_arr$");
                 let arr_var = HirExpr {

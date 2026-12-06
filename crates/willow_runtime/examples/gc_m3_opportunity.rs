@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Standalone runtime measurement and acceptance fixtures fail fast like tests"
+)]
+
 //! Linux CPU-window experiment. Missing /proc samples fail closed everywhere.
 #![no_main]
 use gc::opportunity::{CpuWindowV1, Priority};

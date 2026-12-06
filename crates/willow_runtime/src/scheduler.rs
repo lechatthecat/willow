@@ -312,15 +312,14 @@ impl ShardedTaskTable {
         self.lock_observation.acquired();
         #[cfg(test)]
         {
-            crate::test_sync::lock(&self.shards[index].0, "scheduler_task_shard")
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            willow_abi::sync::recover_lock(crate::test_sync::lock(
+                &self.shards[index].0,
+                "scheduler_task_shard",
+            ))
         }
         #[cfg(not(test))]
         {
-            self.shards[index]
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            willow_abi::sync::recover_lock(self.shards[index].0.lock())
         }
     }
 
@@ -1552,7 +1551,7 @@ impl SchedulerServices {
         // Lazy initialization, as well as the metadata lock, must happen with
         // preemption disabled: reentry during initialization could deadlock.
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-        let mut scheduler = owner().scheduler.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scheduler = willow_abi::sync::recover_lock(owner().scheduler.lock());
         f(&mut scheduler)
     }
 

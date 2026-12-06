@@ -655,11 +655,7 @@ fn flush_edges(
     );
     // Diagnostic readers flush here and must keep reporting after a panic
     // poisoned the heap lock, as their own reads do.
-    let mut state = runtime_owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = willow_abi::sync::recover_lock(runtime_owner.gc.heap.lock());
     count_shared_lock();
     // Chunks join the heap only under this lock, so the epoch read here
     // matches every classification below.
@@ -716,11 +712,7 @@ pub(super) fn flush_current_in(owner: &crate::runtime::Runtime) {
 /// Slow path of a full publication log: apply it under the heap lock.
 #[cold]
 pub(super) fn flush_publication(owner: &crate::runtime::Runtime, publication: &mut PublicationLog) {
-    let mut state = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     count_shared_lock();
     publication.apply(&mut state, &owner.gc.publication);
 }
@@ -756,11 +748,7 @@ pub(super) fn drain_stopped(owner: &crate::runtime::Runtime, coord: &GcCoord) {
     );
     let mut entries = 0u64;
     {
-        let mut state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         for log in logs() {
             // SAFETY: The registered mutator owns its log exclusively while running.
             // Collector-side access is restricted to stopped owners.
@@ -801,7 +789,7 @@ pub(super) fn drain_stopped(owner: &crate::runtime::Runtime, coord: &GcCoord) {
 /// matching remove it sees, so the sum can briefly be below the true count,
 /// even negative. It is exact once every log is quiescent.
 pub(super) fn net_root_slots(gc: &GcRuntime) -> isize {
-    let coord = gc.coord.0.lock().unwrap_or_else(|p| p.into_inner());
+    let coord = willow_abi::sync::recover_lock(gc.coord.0.lock());
     gc.runtime_root_slots.net_with(|| {
         coord
             .mutator_logs

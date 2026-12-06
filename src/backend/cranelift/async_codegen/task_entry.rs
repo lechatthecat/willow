@@ -528,9 +528,14 @@ impl UnitCodegenContext<'_> {
             .get_function_decl(init)
             .name
             .as_deref()
-            .unwrap();
-        let spawn =
-            self.func_ids[format!("{}$spawn", symbol.strip_suffix("$init").unwrap()).as_str()];
+            .expect("task initializer functions are declared with names");
+        let spawn = self.func_ids[format!(
+            "{}$spawn",
+            symbol
+                .strip_suffix("$init")
+                .expect("initializer symbols end in $init")
+        )
+        .as_str()];
         let mut ctx = self.output.module.make_context();
         ctx.func.signature = self
             .output

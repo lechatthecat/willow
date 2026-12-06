@@ -299,7 +299,8 @@ pub(super) fn index_retired_chunk(chunk: &mut BumpChunk) -> usize {
         );
         // SAFETY: `offset` is inside the retired prefix and equals the
         // end of the previous validated object, so it names a header.
-        let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast()).unwrap();
+        let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast())
+            .expect("retired TLAB start bit names a non-null header");
         let size = object.size();
         assert!(
             size >= GC_HEADER_SIZE
@@ -449,12 +450,8 @@ pub(super) fn unregister_tlab_state_in(owner: &crate::runtime::Runtime, address:
     // Same coord -> heap order as mutator unregistration, so a collector never
     // observes a half-retired record.
     let (lock, _) = &owner.gc.coord;
-    let _coord = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _coord = willow_abi::sync::recover_lock(lock.lock());
+    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     let Some(thread) = state.tlab_states.get(&address).map(|record| record.owner) else {
         return;
     };
@@ -477,16 +474,10 @@ pub(super) fn retire_tlabs_for_thread_in(runtime: &crate::runtime::Runtime, owne
     if std::ptr::eq(runtime, crate::runtime::current()) && !HAS_REGISTERED_TLAB.replace(false) {
         return;
     }
-    retire_owned_tlabs_locked_in(
-        runtime,
-        &mut runtime
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        owner,
-        true,
-    );
+    {
+        let mut heap = willow_abi::sync::recover_lock(runtime.gc.heap.lock());
+        retire_owned_tlabs_locked_in(runtime, &mut heap, owner, true);
+    }
 }
 
 /// Zeroed storage and start bitmaps for one TLAB chunk, prepared before the
@@ -577,7 +568,9 @@ pub(super) fn install_tlab_chunk(
         header_offsets,
         mark_bitmap,
         concurrent_marks,
-    } = storage.take().unwrap();
+    } = storage
+        .take()
+        .expect("TLAB storage was reserved before chunk installation");
     let base = block.into_raw();
     owner.gc.tlab_ever_allocated.store(true, Ordering::Release);
     state
@@ -599,7 +592,10 @@ pub(super) fn install_tlab_chunk(
     // handed to another mutator invalidates that mutator's old-value cache.
     owner.gc.chunk_epoch.fetch_add(1, Ordering::Release);
     super::publish::install_chunk_owner(owner, state, state.tlab_chunks.len() - 1);
-    let chunk = state.tlab_chunks.last().unwrap();
+    let chunk = state
+        .tlab_chunks
+        .last()
+        .expect("new TLAB chunk was appended before publication");
     owner.gc.root_tlabs.insert(chunk);
     // SAFETY: the generated TLS is owned by this allocation's mutator.
     unsafe { tlab_state_at(owner_state) }.start_bits.store(

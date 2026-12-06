@@ -9,17 +9,14 @@ static REPORTERS: Mutex<Vec<extern "C" fn()>> = Mutex::new(Vec::new());
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_rust_bridge_register_reporter(report: extern "C" fn()) {
-    REPORTERS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(report);
+    willow_abi::sync::recover_lock(REPORTERS.lock()).push(report);
 }
 
 pub(crate) fn report_normal_exit() {
     if std::thread::panicking() {
         return;
     }
-    let reporters = REPORTERS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let reporters = willow_abi::sync::recover_lock(REPORTERS.lock()).clone();
     for report in reporters {
         report();
     }

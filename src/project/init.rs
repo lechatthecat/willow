@@ -127,7 +127,10 @@ impl Scaffold {
         anyhow::ensure!(current.is_dir(), "parent is not a directory");
         if !missing.is_empty() {
             self.directories.push((current.to_path_buf(), 0));
-            let (last, count) = self.directories.last_mut().unwrap();
+            let (last, count) = self
+                .directories
+                .last_mut()
+                .expect("directory creation just appended its rollback record");
             for directory in missing.into_iter().rev() {
                 fs::create_dir(directory)?;
                 last.push(directory.file_name().context("directory has no name")?);

@@ -80,11 +80,7 @@ pub(super) fn allocation_should_collect_with_sync_in(
     if !stress && owner.gc.collection_busy.load(Ordering::Acquire) {
         return false;
     }
-    let mut state = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     allocation_policy_due_in(owner, &mut state, sync, stress)
 }
 
@@ -138,11 +134,7 @@ pub(super) fn minor_stress_enabled_in(owner: &crate::runtime::Runtime) -> bool {
 
 pub(super) fn allocation_should_minor_collect_in(owner: &crate::runtime::Runtime) -> bool {
     let stress = minor_stress_enabled_in(owner);
-    let state = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     stress || minor_allocation_due(&state)
 }
 
@@ -206,10 +198,7 @@ pub(super) fn minor_refill_should_wait_in(owner: &GcRuntime, state: &mut GcState
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_set_memory_limit(bytes: u64) -> u64 {
-    let mut state = runtime()
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     let previous = state.soft_memory.set_limit(bytes);
     state.soft_memory.sample_process();
     evict_region_cache_for(&mut state, 0);
@@ -464,15 +453,14 @@ pub(super) unsafe fn tlab_alloc_slow_in(
     let stress = owner.diagnostics.stress_enabled(StressKind::Alloc);
     let small = total_size <= GC_TLAB_MAX_OBJECT_SIZE;
     let (fast_bytes, minor_due, cached, major_due, storage_allocator) = {
-        let mut state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         // SAFETY: The mutator owns this initialized block at a stable address through
         // retirement and removal from this runtime.
         unsafe { tlab::register_tlab_state_in(&owner.gc, &mut state, state_address) };
-        let record = state.tlab_states.get_mut(&state_address).unwrap();
+        let record = state
+            .tlab_states
+            .get_mut(&state_address)
+            .expect("register_tlab_state_in inserts the current mutator record");
         let fast = fast_bytes_total(record);
         let fast_bytes = fast.saturating_sub(record.assist_observed_fast_bytes);
         record.assist_observed_fast_bytes = fast;
@@ -516,11 +504,7 @@ pub(super) unsafe fn tlab_alloc_slow_in(
         // immediately; join only when no bounded refill runway remains.
         while small
             && {
-                let mut state = owner
-                    .gc
-                    .heap
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
                 minor_refill_should_wait_in(&owner.gc, &mut state)
             }
             && cycle_wait::wait_for_minor_budget_in(owner)
@@ -548,11 +532,7 @@ pub(super) unsafe fn tlab_alloc_slow_in(
     }
 
     let mut storage = cached_storage.or_else(|| tlab::ChunkStorage::allocate(&storage_allocator));
-    let mut state = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     // SAFETY: The mutator owns this initialized block at a stable address through retirement
     // and removal from this runtime.
     unsafe { tlab::register_tlab_state_in(&owner.gc, &mut state, state_address) };
@@ -567,11 +547,7 @@ pub(super) unsafe fn tlab_alloc_slow_in(
         if storage.is_none() {
             storage = tlab::ChunkStorage::allocate(&storage_allocator);
         }
-        state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         // SAFETY: The mutator owns this initialized block at a stable address through
         // retirement and removal from this runtime.
         unsafe { tlab::register_tlab_state_in(&owner.gc, &mut state, state_address) };
@@ -590,7 +566,12 @@ pub(super) unsafe fn tlab_alloc_slow_in(
     else {
         crate::failure::fatal_invariant("fresh TLAB could not initialize a validated object");
     };
-    state.tlab_chunks.last_mut().unwrap().mark_bitmap.mark(0);
+    state
+        .tlab_chunks
+        .last_mut()
+        .expect("fresh TLAB allocation appended its chunk before marking")
+        .mark_bitmap
+        .mark(0);
     // SAFETY: the generated TLS block is aligned and remains alive for this
     // thread. Publish limit before cursor; generated code resumes only after
     // this slow-path call returns.
@@ -708,7 +689,8 @@ pub(super) fn old_region_objects(state: &GcState) -> impl Iterator<Item = HeapOb
     state.old_regions.iter().flat_map(|region| {
         region.allocations.keys().map(|&offset| {
             // SAFETY: the region allocation map owns the header at this offset.
-            HeapObject::from_raw(unsafe { region.base.add(offset) }.cast()).unwrap()
+            HeapObject::from_raw(unsafe { region.base.add(offset) }.cast())
+                .expect("old region allocation index names a non-null header")
         })
     })
 }
@@ -1056,11 +1038,7 @@ pub(super) unsafe fn allocate_old_in(
         {
             return object.payload().as_ptr();
         }
-        let mut state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         let refill = |state: &mut GcState| {
             // SAFETY: The allocation path forwards the validated payload extent, type and
             // tracing layout; its caller initializes native fields before collection.
@@ -1086,11 +1064,7 @@ pub(super) unsafe fn allocate_old_in(
             let released = state.released_bytes;
             drop(state);
             collect_for_budget_in(owner);
-            state = owner
-                .gc
-                .heap
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
             object = refill(&mut state);
             if state.released_bytes == released {
                 break;
@@ -1103,11 +1077,7 @@ pub(super) unsafe fn allocate_old_in(
     }
     // TLAB byte merging is O(TLABs); the policy checks and TLAB slow path that
     // read those bytes merge them, so the per-object path does not.
-    let mut state = owner
-        .gc
-        .heap
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     // A coordinator request can still be queued before collector election.
     // Large allocations must not turn OS scheduling latency into unbounded
     // heap growth. Request/join initial publication once the fixed request
@@ -1123,11 +1093,7 @@ pub(super) unsafe fn allocate_old_in(
     {
         drop(state);
         cycle_wait::start_for_allocation_in(owner);
-        state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     }
     // New objects are outside the sweep snapshot. Bound this floating garbage
     // rather than feeding unlimited sweep-time growth into the next live goal.
@@ -1136,18 +1102,10 @@ pub(super) unsafe fn allocate_old_in(
     while sweep::allocation_budget_exhausted(&state) {
         drop(state);
         if !cycle_wait::wait_for_sweep_budget_in(owner) {
-            state = owner
-                .gc
-                .heap
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
             break;
         }
-        state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     }
     // SAFETY: The allocation path forwards the validated payload extent, type and tracing
     // layout; its caller initializes native fields before collection.
@@ -1170,11 +1128,7 @@ pub(super) unsafe fn allocate_old_in(
         let released = state.released_bytes;
         drop(state);
         collect_for_budget_in(owner);
-        state = owner
-            .gc
-            .heap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         // SAFETY: The allocation path forwards the validated payload extent, type and tracing
         // layout; its caller initializes native fields before collection.
         header = unsafe {

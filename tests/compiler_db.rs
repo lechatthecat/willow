@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Deterministic query counts across distinct module graph shapes.
 use std::path::PathBuf;
 use std::process::{Command, Output};

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Integration test helpers intentionally fail on invalid fixtures"
+)]
+
 //! Foreign assumption evidence survives captured Git inputs and edit comparison.
 use serde_json::Value;
 use std::{

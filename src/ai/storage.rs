@@ -310,7 +310,9 @@ pub fn compact_output_paths(mut value: serde_json::Value, workspace: &str) -> se
         return value;
     }
     rewrite_strings(&mut value, &rooted);
-    let map = value.as_object_mut().unwrap();
+    let map = value
+        .as_object_mut()
+        .expect("path rewriting preserves the object shape checked at entry");
     map.insert("workspace".into(), workspace.into());
     map.insert("path_encoding".into(), PATH_ENCODING.into());
     value

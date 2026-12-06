@@ -2098,7 +2098,7 @@ impl TypeChecker {
                 Some(
                     self.symbols
                         .lookup_module(class_name)
-                        .unwrap()
+                        .expect("successful module-function lookup implies an owning module")
                         .functions
                         .scope()
                         .lookup_id(field),
