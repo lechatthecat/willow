@@ -7,8 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
 
 pub const RUNTIME_EVENT_VERSION: u32 = 1;
 pub const RUNTIME_METRICS_VERSION: u32 = 1;
@@ -204,8 +203,6 @@ struct HookState {
     registration: Option<Arc<HookRegistration>>,
 }
 
-static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-
 // Fixed thread shards keep always-on poll/park metrics off a shared hot line.
 const EVENT_SHARDS: usize = 64;
 const SINK_SCHED: u8 = 1;
@@ -343,7 +340,9 @@ fn record_output(
             .unwrap_or(u32::MAX),
         task_id,
         value,
-        timestamp_ns: START.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+        timestamp_ns: crate::monotonic_clock::elapsed()
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64,
     };
 
     if sched_trace {

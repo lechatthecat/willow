@@ -724,7 +724,6 @@ mod tests {
         let _guard = crate::gc::isolated_runtime();
         let _watchdog = crate::test_sync::Watchdog::new("legacy ABI timer ownership");
         reset_global_scheduler_for_test();
-        let _ = willow_monotonic_millis();
         let clock = crate::test_sync::SchedulerClock::new();
         DROPS.store(0, Ordering::SeqCst);
         for (index, callback) in [finish as crate::task::RuntimePollFn, cancel]

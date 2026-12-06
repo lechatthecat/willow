@@ -18,6 +18,8 @@ pub(crate) type PublicationWaiters =
 
 pub(crate) struct Runtime {
     #[cfg(test)]
+    pub(crate) clock_override: Mutex<Option<std::time::Duration>>,
+    #[cfg(test)]
     pub(crate) scheduler_hooks: crate::observation::SchedulerHooks,
     pub(crate) service_owner: OnceLock<std::sync::Weak<Runtime>>,
     /// Joined first by `Drop for Runtime`, whatever its declaration position.
@@ -68,6 +70,8 @@ impl Runtime {
         gc: fn() -> crate::gc::GcRuntime,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            clock_override: Mutex::new(None),
             service_owner: OnceLock::new(),
             #[cfg(test)]
             scheduler_hooks: crate::observation::SchedulerHooks::new(),

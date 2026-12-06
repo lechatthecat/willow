@@ -17,7 +17,7 @@ fn main() {
     let task = spawn work(ready);
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
-    // Cooperative sleep rounds its positive duration up by one clock tick.
+    // The sleep is registered at 0; advancing to 3 makes its 2ms deadline due.
     test_set_time(3);
     println(task.join());
 }
@@ -34,6 +34,12 @@ fn main() {
     assert!(trace.contains("event=task_poll"), "{trace}");
     assert!(trace.contains("event=timer_wake"), "{trace}");
     assert!(trace.contains("event=task_complete"), "{trace}");
+    assert!(
+        trace
+            .lines()
+            .any(|line| { line.contains("t_ns=3000000 ") && line.contains("event=timer_wake") }),
+        "timer events must use the same virtual clock as scheduler deadlines: {trace}"
+    );
 }
 
 #[test]

@@ -3604,7 +3604,6 @@ fn t9ha4_24_cancelling_a_sleeper_clears_its_deadline_and_the_drive_terminates() 
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
     reset_global_scheduler_for_test();
-    let _ = willow_monotonic_millis();
     let clock = crate::test_sync::SchedulerClock::new();
     let id = spawn_parked_long_sleeper(&single);
     // A short bounded drive finds nothing ready and returns at its deadline
@@ -3644,7 +3643,6 @@ fn t9ha4_25_drive_deadline_still_wins_over_a_far_off_sleeper() {
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
     reset_global_scheduler_for_test();
-    let _ = willow_monotonic_millis();
     let clock = crate::test_sync::SchedulerClock::new();
     let id = spawn_parked_long_sleeper(&single);
 
@@ -3703,7 +3701,6 @@ fn t9ha4_26_staggered_sleepers_complete_in_deadline_order() {
     let _single = single_worker_for_test();
     reset_global_scheduler_for_test();
     let _watchdog = crate::test_sync::Watchdog::new("ordered timer completion");
-    let _ = willow_monotonic_millis();
     let clock = crate::test_sync::SchedulerClock::new();
     let start = willow_monotonic_millis();
     let mut targets = Vec::new();
@@ -3890,6 +3887,23 @@ fn spawn_parked_long_sleeper(_single: &SingleWorkerForTest) -> u64 {
 }
 
 #[test]
+fn deadline_extremes_do_not_overflow_or_discard_ready_work() {
+    let _runtime = isolated_runtime();
+    let _watchdog = crate::test_sync::Watchdog::new("extreme drive deadlines");
+    let clock = crate::test_sync::SchedulerClock::new();
+    clock.advance(Duration::from_millis(1));
+    reset_global_scheduler_for_test();
+    // SAFETY: The callback accepts a null frame and uses no frame storage.
+    let id = unsafe { willow_sched_spawn(poll_ready_now, std::ptr::null_mut()) };
+    assert_eq!(willow_sched_run_until_deadline(i64::MIN), 0);
+    assert_eq!(willow_sched_task_state(id), 0);
+    assert_eq!(willow_sched_run_until_deadline(i64::MAX), 1);
+    assert_eq!(willow_sched_task_state(id), -1);
+    assert_eq!(global_timers().len(), 0);
+    reset_global_scheduler_for_test();
+}
+
+#[test]
 fn deadline_01_empty_scheduler_returns_immediately() {
     // The deadline is a CEILING, not a sleep: with nothing to run the drive
     // must return at once so the caller can decide how to wait.
@@ -3918,7 +3932,6 @@ fn deadline_02_ready_work_still_runs_before_the_deadline() {
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
     reset_global_scheduler_for_test();
-    let _ = willow_monotonic_millis();
     let _clock = crate::test_sync::SchedulerClock::new();
     // SAFETY: The callback accepts a null frame and uses no frame storage.
     let id = unsafe { willow_sched_spawn(poll_ready_now, std::ptr::null_mut()) };
@@ -3945,7 +3958,6 @@ fn deadline_03_run_returns_at_deadline_not_after_long_task() {
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
     reset_global_scheduler_for_test();
-    let _ = willow_monotonic_millis();
     let clock = crate::test_sync::SchedulerClock::new();
     let long = spawn_parked_long_sleeper(&single);
     let start = willow_monotonic_millis();
@@ -4019,7 +4031,6 @@ fn deadline_06_parked_task_timer_still_fires_before_a_far_deadline() {
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
     reset_global_scheduler_for_test();
-    let _ = willow_monotonic_millis();
     let clock = crate::test_sync::SchedulerClock::new();
     let frame = willow_async_frame_alloc(0, 0) as *mut c_void;
     // SAFETY: The supplied callback matches this frame layout; the frame storage remains live

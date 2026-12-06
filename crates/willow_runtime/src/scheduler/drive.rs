@@ -74,9 +74,11 @@ pub extern "C" fn willow_sched_run_main(target: u64) -> i64 {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_sched_run_until_deadline(deadline_ms: i64) -> i64 {
-    let remaining = (deadline_ms - willow_monotonic_millis()).max(0) as u64;
-    let deadline = crate::timer::scheduler_now() + Duration::from_millis(remaining);
-    sched_run_with_mutator(None, Some(deadline))
+    let remaining = deadline_ms.saturating_sub(willow_monotonic_millis()).max(0) as u64;
+    // A deadline beyond Instant's platform range cannot expire on that clock.
+    // Treat it as unbounded instead of panicking while converting ABI values.
+    let deadline = crate::timer::scheduler_now().checked_add(Duration::from_millis(remaining));
+    sched_run_with_mutator(None, deadline)
 }
 
 /// True while some source can still make a parked or blocked task runnable:

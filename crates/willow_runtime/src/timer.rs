@@ -1,36 +1,6 @@
 use std::time::{Duration, Instant};
 
-#[inline]
-pub(crate) fn scheduler_now() -> Instant {
-    #[cfg(test)]
-    if let Some(now) = crate::test_sync::scheduler_time() {
-        return now;
-    }
-    #[cfg(feature = "deterministic-test-clock")]
-    {
-        crate::test_clock::now()
-    }
-    #[cfg(not(feature = "deterministic-test-clock"))]
-    {
-        Instant::now()
-    }
-}
-
-#[inline]
-fn timer_elapsed() -> Duration {
-    #[cfg(test)]
-    if let Some(elapsed) = crate::test_sync::scheduler_elapsed() {
-        return elapsed;
-    }
-    #[cfg(feature = "deterministic-test-clock")]
-    {
-        crate::test_clock::elapsed()
-    }
-    #[cfg(not(feature = "deterministic-test-clock"))]
-    {
-        VALUE_EPOCH.elapsed()
-    }
-}
+pub(crate) use crate::monotonic_clock::now as scheduler_now;
 
 use crate::future;
 use crate::future::Poll;
@@ -110,23 +80,21 @@ impl GcTrace for RuntimeSleepFuture {
     }
 }
 
-// Generated Future<void> values are monotonic millisecond deadlines, not
-// pointers. Zero denotes ready. Copies own no native storage, so aliases,
-// returns, discarded values, panic recovery and cancellation need no cleanup.
-#[cfg(not(feature = "deterministic-test-clock"))]
-static VALUE_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-
-/// Process-local monotonic nanoseconds, sharing the timer epoch. Saturates
+/// Process-local monotonic nanoseconds, sharing the runtime clock origin. Saturates
 /// after i64::MAX nanoseconds; this is not a wall-clock timestamp.
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_time_now_ns() -> i64 {
-    duration_ns(timer_elapsed())
+    duration_ns(crate::monotonic_clock::elapsed())
 }
 
 fn duration_ns(elapsed: Duration) -> i64 {
     elapsed.as_nanos().min(i64::MAX as u128) as i64
 }
+
+// Generated Future<void> values are monotonic millisecond deadlines, not
+// pointers. Zero denotes ready. Copies own no native storage, so aliases,
+// returns, discarded values, panic recovery and cancellation need no cleanup.
 
 /// Make an allocation-free sleep value. Round the deadline up: millisecond
 /// quantization must never shorten the requested delay. u64 accommodates every
@@ -137,7 +105,7 @@ pub extern "C" fn willow_timer_value_sleep(ms: i64) -> u64 {
     if ms <= 0 {
         return 0;
     }
-    let elapsed = timer_elapsed();
+    let elapsed = crate::monotonic_clock::elapsed();
     let now = elapsed.as_millis().min(u64::MAX as u128) as u64;
     now.saturating_add(u64::from(!elapsed.subsec_nanos().is_multiple_of(1_000_000)))
         .saturating_add(ms as u64)
@@ -165,7 +133,9 @@ pub extern "C" fn willow_timer_value_await(deadline: u64) -> u8 {
         return 0;
     }
     loop {
-        let now = timer_elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let now = crate::monotonic_clock::elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
         let remaining = deadline.saturating_sub(now);
         if remaining == 0 {
             return 0;
@@ -203,8 +173,8 @@ mod tests {
     #[test]
     fn timer_values_allocate_no_native_storage_at_increasing_sizes() {
         use crate::scheduler::scaling_measurements::counting_allocator as counter;
-        // Initialize the epoch and TLS counters outside measurement.
-        let _ = willow_timer_value_sleep(1);
+        let _runtime = crate::gc::isolated_runtime();
+        let _clock = crate::test_sync::SchedulerClock::new();
         for count in [1, 16, 256, 4096] {
             let before = counter::thread_allocations();
             for _ in 0..count {
@@ -221,15 +191,17 @@ mod tests {
 
     #[test]
     fn timer_values_preserve_deadlines_and_copies() {
+        let _runtime = crate::gc::isolated_runtime();
+        let clock = crate::test_sync::SchedulerClock::new();
         for ms in [i64::MIN, -1, 0] {
             assert_eq!(willow_timer_value_sleep(ms), 0);
         }
         assert_eq!(willow_timer_value_yield(), 0);
-        let before = Instant::now();
         let value = willow_timer_value_sleep(3);
+        assert_eq!(value, 3);
         let alias = value;
+        clock.advance(Duration::from_millis(3));
         assert_eq!(willow_timer_value_await(alias), 0);
-        assert!(before.elapsed() >= Duration::from_millis(3));
         assert_eq!(willow_timer_value_await(value), 0);
         let huge = willow_timer_value_sleep(i64::MAX);
         assert!(huge >= i64::MAX as u64);
@@ -251,15 +223,17 @@ mod tests {
 
     #[test]
     fn monotonic_clock_elapsed_and_threads() {
+        let _runtime = crate::gc::isolated_runtime();
+        let clock = crate::test_sync::SchedulerClock::new();
         let before = willow_time_now_ns();
         assert!(before >= 0);
-        std::thread::sleep(Duration::from_millis(2));
+        clock.advance(Duration::from_millis(2));
         let other = std::thread::spawn(crate::runtime::serving(willow_time_now_ns_wrapper))
             .join()
             .unwrap();
         let after = willow_time_now_ns();
-        assert!(other - before >= 2_000_000);
-        assert!(after >= other);
+        assert_eq!(other - before, 2_000_000);
+        assert_eq!(after, other);
     }
 
     fn willow_time_now_ns_wrapper() -> i64 {
@@ -391,8 +365,12 @@ mod tests {
 
     #[test]
     fn timer_unit_12_runtime_sleep_uses_executor_path() {
+        let _runtime = crate::gc::isolated_runtime();
+        let clock = crate::test_sync::SchedulerClock::new();
         assert_eq!(await_and_release(willow_runtime_sleep(0)), 0);
-        assert_eq!(await_and_release(willow_runtime_sleep(1)), 0);
+        let future = willow_runtime_sleep(1);
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(await_and_release(future), 0);
     }
 
     #[test]

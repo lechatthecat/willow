@@ -954,29 +954,14 @@ pub unsafe extern "C" fn willow_frame_await_check(frame: *mut c_void, id: u64) {
     }
 }
 
-/// Milliseconds since process start (monotonic), for select timeout cases:
-/// the deadline is fixed once at select entry and re-checked on every
-/// (re-)probe.
+/// Milliseconds since the runtime clock's process-wide origin (monotonic).
+/// Select timeout deadlines are fixed once at entry and rechecked on every probe.
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_monotonic_millis() -> i64 {
-    monotonic_elapsed().as_millis().min(i64::MAX as u128) as i64
-}
-
-fn monotonic_elapsed() -> Duration {
-    #[cfg(test)]
-    if let Some(elapsed) = crate::test_sync::scheduler_elapsed() {
-        return elapsed;
-    }
-    #[cfg(feature = "deterministic-test-clock")]
-    {
-        crate::test_clock::elapsed()
-    }
-    #[cfg(not(feature = "deterministic-test-clock"))]
-    {
-        static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-        crate::timer::scheduler_now().saturating_duration_since(*START)
-    }
+    crate::monotonic_clock::elapsed()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 /// Start a compiler-frame sleep and return its absolute monotonic deadline.
@@ -985,7 +970,7 @@ fn monotonic_elapsed() -> Duration {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_sched_sleep_start(millis: i64) -> i64 {
-    let elapsed = monotonic_elapsed();
+    let elapsed = crate::monotonic_clock::elapsed();
     let now = elapsed.as_millis().min(i64::MAX as u128) as i64;
     let fractional = millis > 0 && !elapsed.subsec_nanos().is_multiple_of(1_000_000);
     let duration = millis

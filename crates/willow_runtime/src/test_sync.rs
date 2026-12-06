@@ -64,33 +64,20 @@ impl Drop for Watchdog {
     }
 }
 
-static SCHEDULER_TIME: crate::runtime::PerRuntime<std::sync::Mutex<Option<(Instant, Instant)>>> =
-    crate::runtime::PerRuntime::new(|| std::sync::Mutex::new(None));
-pub(crate) fn scheduler_time() -> Option<Instant> {
-    SCHEDULER_TIME.lock().unwrap().map(|(_, now)| now)
-}
-pub(crate) fn scheduler_elapsed() -> Option<Duration> {
-    SCHEDULER_TIME
-        .lock()
-        .unwrap()
-        .map(|(start, now)| now.duration_since(start))
-}
 pub(crate) struct SchedulerClock;
 impl SchedulerClock {
     pub(crate) fn new() -> Self {
-        let _ = crate::scheduler::willow_monotonic_millis();
-        let now = Instant::now();
-        assert!(SCHEDULER_TIME.lock().unwrap().replace((now, now)).is_none());
+        crate::monotonic_clock::controlled::start();
         Self
     }
     pub(crate) fn advance(&self, by: Duration) {
-        SCHEDULER_TIME.lock().unwrap().as_mut().unwrap().1 += by;
+        crate::monotonic_clock::controlled::advance(by);
         crate::scheduler::test_clock_advanced();
     }
 }
 impl Drop for SchedulerClock {
     fn drop(&mut self) {
-        *SCHEDULER_TIME.lock().unwrap() = None;
+        crate::monotonic_clock::controlled::stop();
     }
 }
 

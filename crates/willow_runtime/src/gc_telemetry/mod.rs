@@ -411,10 +411,11 @@ impl Telemetry {
 fn telemetry() -> &'static Telemetry {
     &crate::runtime::current().telemetry
 }
-static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 pub(crate) fn timestamp_ns() -> u64 {
-    elapsed_ns(*START)
+    crate::monotonic_clock::elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
 }
 pub(crate) fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u64::MAX as u128) as u64

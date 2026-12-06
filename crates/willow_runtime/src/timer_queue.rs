@@ -49,7 +49,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::task::RuntimeTaskId;
@@ -57,18 +57,13 @@ use crate::task::RuntimeTaskId;
 /// `earliest_nanos` value meaning "the heap holds no timer".
 const NO_DEADLINE: u64 = u64::MAX;
 
-/// Fixed origin for the `Instant` -> `u64` projection used by the lock-free
-/// hint. `Instant` is opaque and not directly representable in an atomic, so
-/// deadlines are stored as nanoseconds since the first use of the timer queue.
-static TIMER_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-
 /// Project an `Instant` onto the hint's integer timeline.
 ///
 /// Deadlines before the epoch saturate to 0 ("already due"), and the value is
 /// clamped below [`NO_DEADLINE`] so a real deadline can never be mistaken for
 /// the empty sentinel. u64 nanoseconds cover ~584 years of process uptime.
 fn nanos_since_epoch(at: Instant) -> u64 {
-    let nanos = at.saturating_duration_since(*TIMER_EPOCH).as_nanos();
+    let nanos = crate::monotonic_clock::since_origin(at).as_nanos();
     nanos.min(u128::from(NO_DEADLINE - 1)) as u64
 }
 
@@ -539,7 +534,7 @@ mod tests {
     // wrapping into the far future.
     #[test]
     fn tq_17_pre_epoch_deadline_saturates_to_due() {
-        let epoch = *LazyLock::force(&TIMER_EPOCH);
+        let epoch = crate::monotonic_clock::origin();
         assert_eq!(nanos_since_epoch(epoch), 0);
         // `Instant - Duration` panics near the platform's monotonic origin, so
         // the pre-epoch half of the check only runs where it is representable.

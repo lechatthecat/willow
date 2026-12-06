@@ -674,7 +674,6 @@ mod tests {
         let _guard = crate::gc::isolated_runtime();
         let _watchdog =
             crate::test_sync::Watchdog::new("blocking_work_parks_without_stalling_the_scheduler");
-        let _ = willow_monotonic_millis();
         let clock = crate::test_sync::SchedulerClock::new();
         for cancel in [false, true] {
             reset_global_scheduler_for_test();
@@ -733,7 +732,6 @@ mod tests {
         let _watchdog = crate::test_sync::Watchdog::new(
             "owned_work_backpressure_cancellation_drops_unsubmitted_jobs",
         );
-        let _ = willow_monotonic_millis();
         let clock = crate::test_sync::SchedulerClock::new();
         for count in [1, 16, 64] {
             reset_global_scheduler_for_test();
@@ -821,7 +819,6 @@ mod tests {
         let _watchdog = crate::test_sync::Watchdog::new(
             "legacy_timer_wait_parks_and_cancels_without_sleeping_worker",
         );
-        let _ = willow_monotonic_millis();
         let clock = crate::test_sync::SchedulerClock::new();
         reset_global_scheduler_for_test();
         // SAFETY: The callback accepts a null frame and uses no frame storage.
@@ -849,7 +846,6 @@ mod tests {
         let _guard = crate::gc::isolated_runtime();
         let _watchdog =
             crate::test_sync::Watchdog::new("task_sleep_rechecks_its_deadline_after_early_wakes");
-        let _ = willow_monotonic_millis();
         let clock = crate::test_sync::SchedulerClock::new();
         reset_global_scheduler_for_test();
         DONE.store(0, Ordering::SeqCst);
@@ -898,7 +894,6 @@ mod tests {
         let _watchdog = crate::test_sync::Watchdog::new(
             "timer_value_wait_parks_and_cancels_without_sleeping_worker",
         );
-        let _ = willow_monotonic_millis();
         let clock = crate::test_sync::SchedulerClock::new();
         reset_global_scheduler_for_test();
         // SAFETY: The callback accepts a null frame and uses no frame storage.
