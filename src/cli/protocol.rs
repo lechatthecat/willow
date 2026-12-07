@@ -232,6 +232,22 @@ pub(super) fn run(parsed: Result<CliCommand, ArgumentError>) -> anyhow::Result<i
                 format!("{error:#}"),
             ),
         },
+        Ok(CliCommand::Run(command)) => match command.execute_with(&mut events, true) {
+            Ok(code) => (
+                if code == 0 { "WT0000" } else { "WT2002" },
+                code,
+                String::new(),
+            ),
+            Err(error) => (
+                if events.errors > 0 {
+                    "WT2001"
+                } else {
+                    "WT2002"
+                },
+                1,
+                format!("{error:#}"),
+            ),
+        },
         Ok(command) => {
             let operation = match command {
                 CliCommand::Check(command) => Some((command, false)),
@@ -244,7 +260,7 @@ pub(super) fn run(parsed: Result<CliCommand, ArgumentError>) -> anyhow::Result<i
                 None => (
                     "WT1001",
                     2,
-                    "ndjson supports check/build without IR dumps".into(),
+                    "ndjson supports check/build/run without IR dumps".into(),
                 ),
                 Some((command, build)) => match command.execute_with(&mut events, build) {
                     Ok(()) => ("WT0000", 0, String::new()),

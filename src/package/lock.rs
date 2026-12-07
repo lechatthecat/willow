@@ -547,14 +547,21 @@ pub(crate) fn atomic_write_validated(
         {
             Ok(file) => break (Temporary(temp), file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("cannot create project lock temporary {}", temp.display())
+                });
+            }
         }
     };
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    file.write_all(bytes)
+        .with_context(|| format!("cannot write project lock temporary {}", guard.0.display()))?;
+    file.sync_all()
+        .with_context(|| format!("cannot flush project lock temporary {}", guard.0.display()))?;
     drop(file);
     validate()?;
-    std::fs::rename(&guard.0, path)?;
+    std::fs::rename(&guard.0, path)
+        .with_context(|| format!("cannot publish project lock {}", path.display()))?;
     Ok(())
 }
 

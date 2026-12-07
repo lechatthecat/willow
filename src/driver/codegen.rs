@@ -1509,20 +1509,35 @@ fn link_output(
 
     let distribution = toolchain::native::distribution::prepare(Path::new(link_output), shared)?;
     let link_result =
-        toolchain.link_native(&obj_path, &runtime_lib, link_output, rust_bridge, args);
+        toolchain.link_native_output(&obj_path, &runtime_lib, link_output, rust_bridge, args);
     discard_object(&obj_path);
-    let status = link_result?;
+    let result = link_result.map_err(|error| {
+        // Sandboxed linkers return their captured failure through the error
+        // chain; spawn failures also deserve a structured diagnostic.
+        let text = format!("{error:#}");
+        let mut diagnostic = toolchain::link_diagnostics::failure(
+            &text,
+            link_output,
+            &toolchain.runtime_library_origin(&runtime_lib),
+        );
+        diagnostic.message = format!("linking failed: {text}");
+        match emitter.emit(&diagnostic, map) {
+            Ok(()) => error,
+            Err(error) => error.into(),
+        }
+    })?;
 
-    if !status.success() {
-        let d = Diagnostic::new(
-            Severity::Error,
-            ErrorCode::E0700,
-            "linking failed: the linker exited with a non-zero status",
-        )
-        .with_help(format!(
-            "check that {} exports the required Willow runtime ABI symbols",
-            toolchain.runtime_library_origin(&runtime_lib).display()
-        ));
+    if !result.status.success() {
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let d = toolchain::link_diagnostics::failure(
+            &text,
+            link_output,
+            &toolchain.runtime_library_origin(&runtime_lib),
+        );
         emitter.emit(&d, map)?;
         anyhow::bail!(if rust_bridge.is_some() {
             "rust_bridge_link_error: linking failed"

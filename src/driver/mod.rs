@@ -318,7 +318,7 @@ impl<'a> CompilerSession<'a> {
             None
         };
         if build {
-            run_backend(
+            let result = run_backend(
                 frontend,
                 (self.src, source),
                 self.out,
@@ -326,7 +326,8 @@ impl<'a> CompilerSession<'a> {
                 &map,
                 emitter,
                 rust_bridge.as_ref().map(|bridge| (bridge, &bound)),
-            )
+            );
+            diagnostics::storage::report(result, emitter, &map)
         } else {
             Ok(())
         }

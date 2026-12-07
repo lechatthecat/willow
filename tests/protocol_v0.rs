@@ -150,7 +150,7 @@ fn argument_version_and_io_failures_finish_explicitly() {
         vec!["check", "main.wi", "--format=ndjson", "--format=human"],
         vec!["check", "main.wi", "--format=ndjson", "-o", "app"],
         vec!["build", "main.wi", "--format=ndjson", "--emit-hir"],
-        vec!["run", "main.wi", "--format=ndjson"],
+        vec!["run", "main.wi", "--format=ndjson", "--emit-hir"],
         vec!["unknown", "--format=ndjson"],
     ] {
         events(&f.run(env!("CARGO_BIN_EXE_willow"), &args), 2, "WT1001");

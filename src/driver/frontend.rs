@@ -124,7 +124,8 @@ pub(crate) fn run_frontend_with_inputs(
     inputs: compiler_db::inputs::CompilerInputs,
     emitter: &mut dyn diagnostics::DiagnosticEmitter,
 ) -> Result<Frontend> {
-    compiler_db::persistent::run(source, root, map, inputs, emitter)
+    let result = compiler_db::persistent::run(source, root, map, inputs, emitter);
+    diagnostics::storage::report(result, emitter, map)
 }
 
 pub(crate) fn run_frontend_revision(
@@ -193,7 +194,13 @@ pub(crate) fn run_frontend_revision_cached(
     // Partial syntax is useful to editors and import discovery, but omitted
     // declarations/statements are not a sound input to semantic diagnostics.
     // Finish collecting syntax errors across imports before stopping here.
-    if parse.error_count > 0 || graph.has_syntax_errors {
+    if parse.error_count > 0
+        || graph.has_syntax_errors
+        || imports
+            .diagnostics
+            .iter()
+            .any(|d| d.code == diagnostics::ErrorCode::E0700)
+    {
         anyhow::bail!(
             "aborting due to {} error(s)",
             parse.error_count + imports.error_count
@@ -1975,6 +1982,7 @@ pub(super) fn emit_frontend_diagnostics(
         })
         .collect();
     let mut imports = diagnostics::SourceMaps::default();
+    let mut source_errors = diagnostics::storage::ResolverDiagnostics::default();
     for id in ids {
         if let Some(position) = modules.lookup(id) {
             let module = &graph.files[position];
@@ -1983,7 +1991,13 @@ pub(super) fn emit_frontend_diagnostics(
                     .artifacts
                     .as_ref()
                     .expect("spooled sources")
-                    .source(module.id.file_id())?
+                    .source(module.id.file_id())
+                    .unwrap_or_else(|error| {
+                        // Preserve collected diagnostics even when their pack
+                        // cannot flush. A fallback must still fail the build.
+                        source_errors.artifact_error("cannot read diagnostic source", &error);
+                        diagnostics::source_encoding::read(&module.path).unwrap_or_default()
+                    })
             } else {
                 module.source.clone()
             };
@@ -2014,6 +2028,20 @@ pub(super) fn emit_frontend_diagnostics(
             &sources,
         )?;
     }
+    let source_errors = source_errors.into_vec();
+    if !source_errors.is_empty() {
+        let reported: std::collections::HashSet<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == diagnostics::ErrorCode::E0700)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        for diagnostic in source_errors {
+            if !reported.contains(diagnostic.message.as_str()) {
+                emitter.emit(&diagnostic, &sources)?;
+            }
+        }
+        anyhow::bail!("aborting due to compiler artifact storage failure");
+    }
     Ok(())
 }
 pub(super) fn diagnostic_error_count(diagnostics: &[diagnostics::Diagnostic]) -> usize {
@@ -2031,6 +2059,70 @@ mod frontend_phase_tests {
         let parsed = parse_phase(tokens);
         assert_eq!(parsed.outcome.error_count, 0);
         parsed.program
+    }
+
+    #[test]
+    fn artifact_failure_diagnostic_source_fallback_preserves_errors_and_failure() {
+        use diagnostics::{Diagnostic, DiagnosticEmitter, ErrorCode, Severity, SourceMap, Span};
+        struct Capture(Vec<Diagnostic>);
+        impl DiagnosticEmitter for Capture {
+            fn emit(
+                &mut self,
+                diagnostic: &Diagnostic,
+                _: &dyn diagnostics::source_map::SourceLookup,
+            ) -> std::io::Result<()> {
+                self.0.push(diagnostic.clone());
+                Ok(())
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("willow-diagnostic-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("helper.wi");
+        let source = "pub fn helper() {}";
+        for available in [true, false] {
+            if available {
+                std::fs::write(&path, source).unwrap();
+            }
+            let mut graph = module::ModuleGraph::new(root.clone());
+            graph.add_file(
+                "helper".into(),
+                "helper".into(),
+                path.clone(),
+                String::new(),
+                parse_source(source),
+            );
+            graph.artifacts = Some(UnitArtifacts::new().unwrap());
+            let id = graph.files[0].id.file_id();
+            let modules = DiagnosticModuleIndex::new(&graph);
+            for severity in [Severity::Warning, Severity::Error] {
+                let diagnostic =
+                    Diagnostic::new(severity, ErrorCode::W2002, "preserved source diagnostic")
+                        .with_label(diagnostics::Label::primary(
+                            Span::in_file(id, 0, 3, 1, 1),
+                            "source",
+                        ));
+                let mut capture = Capture(Vec::new());
+                assert!(
+                    emit_frontend_diagnostics(
+                        &[diagnostic],
+                        &SourceMap::new("main.wi", ""),
+                        &graph,
+                        &modules,
+                        &mut capture
+                    )
+                    .is_err()
+                );
+                assert_eq!(capture.0.len(), 2);
+                assert_eq!(capture.0[0].message, "preserved source diagnostic");
+                assert_eq!(capture.0[1].code, ErrorCode::E0700);
+                assert!(capture.0[1].helps[0].contains("TMPDIR"));
+            }
+            if available {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

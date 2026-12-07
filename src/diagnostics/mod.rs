@@ -5,6 +5,7 @@ pub mod reporter;
 pub(crate) mod source_encoding;
 pub mod source_map;
 pub mod span;
+pub mod storage;
 
 pub use diagnostic::{Diagnostic, Severity};
 pub use error_code::ErrorCode;

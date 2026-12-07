@@ -50,20 +50,24 @@ protocols remain available for batch/external integrations.
 
 ## Event-stream protocol
 
-`willow check main.wi --format ndjson` and `willow build main.wi -o app --format ndjson`
-emit UTF-8 NDJSON on stdout. Each line is an independent JSON object. Both accept
+`willow check main.wi --format ndjson`, `willow build main.wi -o app --format ndjson`
+and `willow run main.wi --format ndjson` emit UTF-8 NDJSON on stdout. Each line
+is an independent JSON object. These commands accept
 project directories and existing compiler flags. `--format human` selects ordinary output.
 `--protocol-version 1` optionally requires this protocol. Unsupported versions
 fail before compilation, using the server version 1 envelope for the rejection.
-V0 machine mode supports check/build, not run/debug, package operations or IR dumps.
+V0 machine mode supports check/build/run. Debug and IR dumps require human mode;
+package operations have their own machine envelopes.
 
 Every event has `schema_version: 1`, an opaque `stream_id`, zero-based contiguous
 `seq`, `event`, `code`, and object `data`. One request owns one stream.
 `request.started` (WT0001) is first; `request.finished` is last, with `status`
-(ok/error), `exit_code` (0/1/2), and display-only `message`. Success uses WT0000;
+(ok/error), `exit_code`, and display-only `message`. Compiler requests use
+exit codes 0/1/2; a successfully compiled `run` preserves the application exit
+code (128 + signal on Unix signal termination). Success uses WT0000;
 invalid arguments WT1001 (exit 2), unsupported protocol WT1002 (exit 2), diagnosed
 compilation failure WT2001 (exit 1), other compiler/project/IO failure WT2002
-(exit 1). Diagnostic events use stable E/W codes, with severity, message, labels,
+(exit 1). Application failures use WT2002 with their exit code. Diagnostic events use stable E/W codes, with severity, message, labels,
 notes, helps, and fix suggestions. Labels/fixes contain spans and resolved file
 paths (null if unavailable). Byte offsets are zero-based and end-exclusive;
 line/column are compiler one-based coordinates (zero means unavailable).
@@ -85,14 +89,15 @@ are transport/incomplete-request failures, never success. Broken pipes and
 abrupt termination cannot guarantee a terminal event.
 
 Stderr is unstructured human/tool output, outside the protocol. Cargo/linker
-stdout goes to stderr. Machine mode never runs an app; ordinary run preserves
-application output and status.
+stdout goes to stderr. `run --format ndjson` sends application stdout to stderr
+to preserve the event stream and reports the application exit status in
+`request.finished`. Ordinary run preserves application output and status.
 
 ## Boundary and scope
 
 The willow user driver owns argument/protocol adapters and statically links
 willow_compiler. CompilerSession check/run emitter
-methods perform the real project-aware frontend once, then (build only) native
+methods perform the real project-aware frontend once, then (build/run only) native
 generation/linking. There is no subprocess compiler wire ABI in V0. Driver and
 library versions are built together; NDJSON is the externally versioned boundary.
 The driver does not parse Willow or reconstruct compiler graphs. Library callers

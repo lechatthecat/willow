@@ -1,0 +1,4 @@
+// A small runnable input for build/run diagnostics and linker failure fixtures.
+fn main() {
+    println(42);
+}

@@ -1,5 +1,6 @@
 //! Host object-file, runtime-library, linker, and sidecar artifact handling.
 
+pub(crate) mod link_diagnostics;
 pub mod native;
 pub mod rust_bridge_build;
 
@@ -462,6 +463,19 @@ impl HostToolchain {
         bridge: Option<&rust_bridge_build::BridgeBuild>,
         native_args: &[String],
     ) -> Result<ExitStatus> {
+        Ok(self
+            .link_native_output(object, runtime, output, bridge, native_args)?
+            .status)
+    }
+
+    pub(crate) fn link_native_output(
+        &self,
+        object: &Path,
+        runtime: &Path,
+        output: &str,
+        bridge: Option<&rust_bridge_build::BridgeBuild>,
+        native_args: &[String],
+    ) -> Result<std::process::Output> {
         if let Some(bridge) = bridge {
             bridge.ensure_target(&target_lexicon::HOST.to_string())?;
         }
@@ -519,10 +533,7 @@ impl HostToolchain {
             if self.target.emit_debug_info {
                 command.args(retain_debug_metadata_args("windows", "msvc"));
             }
-            command
-                .stdout(std::process::Stdio::from(std::io::stderr()))
-                .status()
-                .with_context(|| "failed to run MSVC compiler driver")
+            link_diagnostics::run(&mut command).context("failed to run MSVC compiler driver")
         }
 
         #[cfg(not(all(windows, target_env = "msvc")))]
@@ -583,12 +594,14 @@ impl HostToolchain {
                     bridge,
                     policy,
                     native_args,
-                );
+                )
+                .map(|status| std::process::Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                });
             }
-            command
-                .stdout(std::process::Stdio::from(std::io::stderr()))
-                .status()
-                .with_context(|| "failed to run linker")
+            link_diagnostics::run(&mut command).context("failed to run linker")
         }
     }
 }

@@ -2,7 +2,7 @@ use crate::qualified_name::QualifiedName;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity};
+use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, storage::ResolverDiagnostics};
 use crate::lexer::Lexer;
 use crate::module::source_file::SourceFile;
 use crate::module::{ModuleGraph, ModuleKey, std_registry};
@@ -179,7 +179,7 @@ pub(crate) fn resolve_imports_in_graph(
         alias: Option<String>,
     }
 
-    let mut errors: Vec<Diagnostic> = Vec::new();
+    let mut errors = ResolverDiagnostics::default();
     let mut item_imports: Vec<ItemImport> = Vec::new();
     let bundled_path = "std::collections";
     if !graph
@@ -225,11 +225,7 @@ pub(crate) fn resolve_imports_in_graph(
                     && let Err(error) =
                         artifacts.retain_parse(id.file_id(), path, &source, &mut program)
                 {
-                    errors.push(Diagnostic::new(
-                        Severity::Error,
-                        ErrorCode::E0700,
-                        format!("cannot retain bundled syntax: {error:#}"),
-                    ));
+                    errors.artifact_error("cannot retain bundled syntax", &error);
                 }
                 crate::stdlib_schema::attach_array_storage(&mut program);
                 if let Some(artifacts) = &mut graph.artifacts {
@@ -237,13 +233,10 @@ pub(crate) fn resolve_imports_in_graph(
                         .snapshot_source(id.file_id(), &source)
                         .and_then(|()| artifacts.offload(&mut program))
                     {
-                        errors.push(Diagnostic::new(
-                            Severity::Error,
-                            ErrorCode::E0700,
-                            format!("cannot store bundled source: {error:#}"),
-                        ));
+                        errors.artifact_error("cannot store bundled source", &error);
+                    } else {
+                        source.clear();
                     }
-                    source.clear();
                 }
                 graph.add_file(
                     "$collections".into(),
@@ -257,11 +250,7 @@ pub(crate) fn resolve_imports_in_graph(
                 unit.symbol_module = None;
             }
             Ok((_, diagnostics, true)) => errors.extend(diagnostics),
-            Err(error) => errors.push(Diagnostic::new(
-                Severity::Error,
-                ErrorCode::E0700,
-                format!("cannot parse bundled source: {error:#}"),
-            )),
+            Err(error) => errors.artifact_error("cannot parse bundled source", &error),
         }
     }
 
@@ -373,7 +362,7 @@ pub(crate) fn resolve_imports_in_graph(
     ImportResolution {
         graph,
         item_imports,
-        diagnostics: errors,
+        diagnostics: errors.into_vec(),
     }
 }
 
@@ -387,7 +376,7 @@ fn resolve_import(
     consumer: PackageId,
     location: (&Path, Option<&PackageImports<'_>>),
     graph: &mut ModuleGraph,
-    errors: &mut Vec<Diagnostic>,
+    errors: &mut ResolverDiagnostics,
     item_sink: Option<&mut Vec<ItemImport>>,
 ) -> Option<ModuleKey> {
     let (alias, span) = site;
@@ -506,7 +495,7 @@ fn resolve_one(
     src_root: &Path,
     routing: Option<&PackageImports<'_>>,
     graph: &mut ModuleGraph,
-    errors: &mut Vec<Diagnostic>,
+    errors: &mut ResolverDiagnostics,
 ) {
     let (alias, span) = site;
     if graph.contains_key(key) {
@@ -670,7 +659,7 @@ fn load_module_program(
     module_path: PathBuf,
     site: (Option<&str>, crate::diagnostics::Span),
     graph: &mut ModuleGraph,
-    errors: &mut Vec<Diagnostic>,
+    errors: &mut ResolverDiagnostics,
 ) -> Option<(PathBuf, String, Program)> {
     let (alias, span) = site;
     let path = key.path.0.as_str();
@@ -726,11 +715,7 @@ fn load_module_program(
     let tracked = match tracked.transpose() {
         Ok(parsed) => parsed,
         Err(error) => {
-            errors.push(Diagnostic::new(
-                Severity::Error,
-                ErrorCode::E0700,
-                format!("cannot evaluate parsed unit: {error:#}"),
-            ));
+            errors.artifact_error("cannot evaluate parsed unit", &error);
             graph.end_key_visit(key);
             return None;
         }
@@ -746,11 +731,7 @@ fn load_module_program(
         {
             Ok(program) => program.flatten(),
             Err(error) => {
-                errors.push(Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0700,
-                    format!("cannot read parsed unit: {error:#}"),
-                ));
+                errors.artifact_error("cannot read parsed unit", &error);
                 graph.end_key_visit(key);
                 return None;
             }
@@ -790,11 +771,9 @@ fn load_module_program(
                         if let Some(artifacts) = &mut graph.artifacts {
                             match artifacts.snapshot_source(module_id.file_id(), &source) {
                                 Ok(()) => source.clear(),
-                                Err(error) => errors.push(Diagnostic::new(
-                                    Severity::Error,
-                                    ErrorCode::E0700,
-                                    format!("cannot store compiler unit: {error:#}"),
-                                )),
+                                Err(error) => {
+                                    errors.artifact_error("cannot store compiler unit", &error)
+                                }
                             }
                         }
                         let name = alias
@@ -828,14 +807,17 @@ fn load_module_program(
         && let Err(error) =
             artifacts.retain_parse(module_id.file_id(), &module_path, &source, &mut program)
     {
-        errors.push(Diagnostic::new(
-            Severity::Error,
-            ErrorCode::E0700,
-            format!("cannot retain parsed unit: {error:#}"),
-        ));
+        errors.artifact_error("cannot retain parsed unit", &error);
         graph.end_key_visit(key);
         return None;
     }
+    if !parse_errs.is_empty() {
+        graph.has_syntax_errors = true;
+        errors.extend(parse_errs);
+        // Keep import discovery and source locations available. The frontend
+        // stops before semantic checking when any loaded syntax is incomplete.
+    }
+
     // Release the current source/body before descending into dependencies.
     // Only declaration shells and import paths survive on the resolver stack.
     let mut source = source;
@@ -844,22 +826,10 @@ fn load_module_program(
             .snapshot_source(module_id.file_id(), &source)
             .and_then(|()| artifacts.offload(&mut program));
         if let Err(error) = snapshot {
-            errors.push(Diagnostic::new(
-                Severity::Error,
-                ErrorCode::E0700,
-                format!("cannot store compiler unit: {error:#}"),
-            ));
-            graph.end_key_visit(key);
-            return None;
+            errors.artifact_error("cannot store compiler unit", &error);
+        } else {
+            source = String::new();
         }
-        source = String::new();
-    }
-
-    if !parse_errs.is_empty() {
-        graph.has_syntax_errors = true;
-        errors.extend(parse_errs);
-        // Keep import discovery and source locations available. The frontend
-        // stops before semantic checking when any loaded syntax is incomplete.
     }
 
     Some((module_path, source, program))

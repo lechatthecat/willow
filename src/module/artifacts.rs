@@ -24,6 +24,10 @@ use crate::semantic::field_writes::{BodyRef, FieldWrites, RawFieldWrite, WriteCo
 #[path = "artifact_property_tests.rs"]
 mod property_tests;
 
+#[cfg(test)]
+#[path = "artifact_failure_tests.rs"]
+mod failure_tests;
+
 #[derive(Clone, Copy)]
 pub(crate) enum UnitKind {
     Ast,
@@ -154,6 +158,8 @@ struct CountedWriter<'a> {
 
 impl Write for CountedWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        failure_tests::before_write()?;
         let count = self.writer.write(bytes)?;
         *self.written += count as u64;
         Ok(count)
@@ -168,6 +174,11 @@ impl ArtifactStore {
     /// Copy one immutable record without decoding it. Scratch remains bounded
     /// by the buffered I/O implementation, including for very large records.
     pub(crate) fn copy_record(&self, source: &Self, id: usize) -> Result<usize> {
+        self.copy_record_inner(source, id)
+            .map_err(|error| crate::diagnostics::storage::context(&self.directory, error))
+    }
+
+    fn copy_record_inner(&self, source: &Self, id: usize) -> Result<usize> {
         anyhow::ensure!(
             !std::ptr::eq(self, source),
             "cannot copy within the same artifact pack"
@@ -193,9 +204,9 @@ impl ArtifactStore {
                     [(start - flushed) as usize..(start + length - flushed) as usize],
             )?;
         } else {
-            old.writer
-                .flush()
-                .context("flush copied compiler artifacts")?;
+            old.writer.flush().map_err(|error| {
+                crate::diagnostics::storage::context(&source.directory, error.into())
+            })?;
             old.reader.seek(SeekFrom::Start(start))?;
             let copied = std::io::copy(&mut (&mut old.reader).take(length), &mut writer)?;
             anyhow::ensure!(copied == length, "truncated compiler unit artifact");
@@ -207,6 +218,11 @@ impl ArtifactStore {
     }
 
     pub(crate) fn write<T: Serialize>(&self, value: &T) -> Result<usize> {
+        self.write_inner(value)
+            .map_err(|error| crate::diagnostics::storage::context(&self.directory, error))
+    }
+
+    fn write_inner<T: Serialize>(&self, value: &T) -> Result<usize> {
         let mut borrowed = self.pack.borrow_mut();
         let pack = borrowed.as_mut().expect("open artifact pack");
         let start = pack.written;
@@ -219,6 +235,8 @@ impl ArtifactStore {
         let mut entries = self.entries.borrow_mut();
         let id = entries.len();
         entries.push((start, end - start));
+        #[cfg(test)]
+        failure_tests::record_written();
         Ok(id)
     }
 
@@ -228,6 +246,11 @@ impl ArtifactStore {
     }
 
     pub(crate) fn read<T: DeserializeOwned>(&self, id: usize) -> Result<T> {
+        self.read_inner(id)
+            .map_err(|error| crate::diagnostics::storage::context(&self.directory, error))
+    }
+
+    fn read_inner<T: DeserializeOwned>(&self, id: usize) -> Result<T> {
         let _symbols = self.symbols.enter();
         let &(start, length) = self
             .entries
@@ -357,9 +380,13 @@ impl UnitArtifacts {
                         .write(true)
                         .create_new(true)
                         .open(&path)
-                        .context("open compiler unit pack")?;
+                        .map_err(|error| {
+                            crate::diagnostics::storage::context(&store.directory, error.into())
+                        })?;
                     // try_clone shares a seek position on Unix; reopen instead.
-                    let reader = File::open(&path).context("open compiler unit reader")?;
+                    let reader = File::open(&path).map_err(|error| {
+                        crate::diagnostics::storage::context(&store.directory, error.into())
+                    })?;
                     *store.pack.get_mut() = Some(ArtifactPack {
                         writer: BufWriter::with_capacity(WRITE_BUFFER_BYTES, writer),
                         reader,
@@ -390,7 +417,12 @@ impl UnitArtifacts {
                     return Ok(artifacts);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("create compiler unit storage"),
+                Err(error) => {
+                    return Err(crate::diagnostics::storage::context(
+                        &directory,
+                        error.into(),
+                    ));
+                }
             }
         }
     }
@@ -579,7 +611,12 @@ impl UnitArtifacts {
     }
 
     pub(crate) fn source(&self, id: FileId) -> Result<String> {
-        self.read(*self.sources.get(&id).context("missing source snapshot")?)
+        let record = self
+            .sources
+            .get(&id)
+            .context("missing source snapshot")
+            .map_err(|error| crate::diagnostics::storage::context(&self.directory, error))?;
+        self.read(*record)
     }
 
     fn offload_block(

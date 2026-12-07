@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
-use willow_compiler::{CompilerOptions, compile, emit_hir_text, emit_lir_text, project};
+use willow_compiler::{CompilerOptions, emit_hir_text, emit_lir_text, project};
 
 mod agent;
 mod analysis;
@@ -500,6 +500,10 @@ impl RunCommand {
                 anyhow::bail!("run accepts only one source file or project directory");
             }
         }
+        anyhow::ensure!(
+            !flags.emit_hir && !flags.emit_lir,
+            "run does not accept IR dumps"
+        );
         Ok(Self {
             source: source.unwrap_or(".").to_owned(),
             program_args: args.cloned().collect(),
@@ -508,7 +512,19 @@ impl RunCommand {
     }
 
     fn execute(self) -> Result<i32> {
-        let temporary = RunDirectory::create()?;
+        self.execute_with(&mut willow_compiler::diagnostics::HumanEmitter, false)
+    }
+
+    fn execute_with(
+        self,
+        emitter: &mut dyn willow_compiler::diagnostics::DiagnosticEmitter,
+        structured: bool,
+    ) -> Result<i32> {
+        let temporary = willow_compiler::diagnostics::storage::report(
+            RunDirectory::create(),
+            emitter,
+            &willow_compiler::diagnostics::SourceMap::new(&self.source, ""),
+        )?;
         let output = temporary.0.join(if cfg!(windows) {
             "program.exe"
         } else {
@@ -523,7 +539,7 @@ impl RunCommand {
                 !(self.options.locked || self.options.offline),
                 "`--locked` requires project mode (also --offline/--frozen)"
             );
-            compile(&self.source, &output, &self.options, None)?;
+            execute_compiler(&self.source, &output, &self.options, None, emitter, true)?;
         } else {
             BuildCommand {
                 source: None,
@@ -533,10 +549,15 @@ impl RunCommand {
                 emit_lir: false,
                 options: self.options,
             }
-            .execute()?;
+            .execute_with(emitter, true)?;
         }
-        let status = Command::new(&output)
-            .args(&self.program_args)
+        let mut child = Command::new(&output);
+        child.args(&self.program_args);
+        // Keep stdout a valid event stream; application output remains visible.
+        if structured {
+            child.stdout(std::process::Stdio::from(std::io::stderr()));
+        }
+        let status = child
             .status()
             .with_context(|| format!("failed to run {output}"))?;
         Ok(child_exit_code(status))
@@ -564,7 +585,12 @@ impl RunDirectory {
             match builder.create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(willow_compiler::diagnostics::storage::context(
+                        &path,
+                        e.into(),
+                    ));
+                }
             }
         }
     }
