@@ -640,9 +640,22 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
                 ));
             }
         }
-        DirectQueryData::Unknown { suggestions } => {
+        DirectQueryData::Unknown {
+            suggestions,
+            suggestion_candidates,
+        } => {
             for suggestion in suggestions {
-                lines.push(format!("  suggestion: {suggestion}"));
+                let mut described = false;
+                for candidate in suggestion_candidates
+                    .iter()
+                    .filter(|c| &c.selector == suggestion)
+                {
+                    lines.push(format!("  suggestion: {suggestion} ({})", candidate.kind));
+                    described = true;
+                }
+                if !described {
+                    lines.push(format!("  suggestion: {suggestion}"));
+                }
             }
         }
         _ => {}
@@ -1803,6 +1816,7 @@ mod tests {
         } else {
             DirectQueryData::Unknown {
                 suggestions: vec!["α猫".into(), "β犬".into()],
+                suggestion_candidates: Vec::new(),
             }
         };
         let mut result = DirectQueryResult::new(Status::Ok, data);

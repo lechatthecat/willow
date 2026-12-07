@@ -133,6 +133,8 @@ pub enum Resolution {
     Unknown {
         reason: String,
         suggestions: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        suggestion_candidates: Vec<SelectedSymbol>,
     },
     Ambiguous {
         candidates: Vec<SelectedSymbol>,
@@ -168,6 +170,8 @@ pub enum DirectQueryData {
     Parallel(Box<super::parallel::Report>),
     Unknown {
         suggestions: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        suggestion_candidates: Vec<SelectedSymbol>,
     },
     Ambiguous {
         candidates: Vec<SelectedSymbol>,
@@ -228,9 +232,15 @@ impl From<Resolution> for DirectQueryResult {
             Resolution::Unknown {
                 reason,
                 suggestions,
+                suggestion_candidates,
             } => {
-                let mut result =
-                    Self::new(Status::Unknown, DirectQueryData::Unknown { suggestions });
+                let mut result = Self::new(
+                    Status::Unknown,
+                    DirectQueryData::Unknown {
+                        suggestions,
+                        suggestion_candidates,
+                    },
+                );
                 result.reason = Some(reason);
                 result
             }
@@ -383,7 +393,7 @@ pub fn split_location(selector: &str) -> Option<(&str, &str, &str)> {
 
 /// Sorted owner points let each declaration scope probe ambiguous owners in
 /// logarithmic time, instead of multiplying scopes by matching owner count.
-fn inherited_method_rank(
+fn inherited_member_rank(
     scopes: impl Iterator<Item = (usize, usize)>,
     points: &[usize],
 ) -> Option<usize> {
@@ -953,21 +963,36 @@ impl DirectSession {
             .map(|s| (s.id.clone(), self.selector(s)))
             .collect()
     }
-    /// Reuse the checked inheritance forest, without expanding every class's
-    /// inherited members or following a parent chain for each method query.
-    fn inherited_method_suggestions(&self, selector: &str, filter: &SelectorFilter) -> Vec<String> {
-        let Some((owner, method)) = QualifiedName::new(selector).split_last() else {
+    /// Reuse the checked inheritance forest for fields and methods. Never
+    /// expand inherited members or walk a parent chain per declaration/query.
+    fn inherited_member_suggestions(
+        &self,
+        selector: &str,
+        filter: &SelectorFilter,
+        rename_hints: &[edit::RenameHint],
+    ) -> Vec<SelectedSymbol> {
+        let Some((owner, member)) = QualifiedName::new(selector).split_last() else {
             return vec![];
         };
         let facts = &self.snapshot().semantic;
         let mut points = Vec::new();
+        let mut module_points: HashMap<&str, Vec<usize>> = HashMap::new();
         for symbol in &facts.symbols {
+            #[cfg(test)]
+            tests::INHERITED_SYMBOL_VISITS.set(tests::INHERITED_SYMBOL_VISITS.get() + 1);
             if !matches!(symbol.kind, SymbolKind::Class | SymbolKind::Interface) {
                 continue;
             }
             let name = self.selector(symbol);
             if name == owner || QualifiedName::new(&name).strip_tail(owner).is_some() {
-                points.extend(facts.selector_owners.get(&symbol.id).into_iter().flatten());
+                let owners = facts.selector_owners.get(&symbol.id).into_iter().flatten();
+                points.extend(owners.clone());
+                if let Some(location) = &symbol.location {
+                    module_points
+                        .entry(location.path.as_str())
+                        .or_default()
+                        .extend(owners);
+                }
             }
         }
         points.sort_unstable();
@@ -975,28 +1000,66 @@ impl DirectSession {
         if points.is_empty() {
             return vec![];
         }
+        for points in module_points.values_mut() {
+            points.sort_unstable();
+            points.dedup();
+        }
+        // History is indexed once, then matched to live declaration anchors.
+        // Membership in the queried hierarchy is still checked below.
+        let renamed: std::collections::HashSet<_> = rename_hints
+            .iter()
+            .filter(|hint| {
+                #[cfg(test)]
+                tests::INHERITED_HINT_VISITS.set(tests::INHERITED_HINT_VISITS.get() + 1);
+                QualifiedName::new(&hint.selector).last_segment() == member
+            })
+            .map(|hint| (hint.path.as_str(), hint.start))
+            .collect();
         let mut ranked = Vec::new();
-        for symbol in &facts.symbols {
-            if symbol.kind != SymbolKind::Method || !self.matches_filter(symbol, filter) {
+        for (index, symbol) in facts.symbols.iter().enumerate() {
+            #[cfg(test)]
+            tests::INHERITED_SYMBOL_VISITS.set(tests::INHERITED_SYMBOL_VISITS.get() + 1);
+            if !matches!(symbol.kind, SymbolKind::Method | SymbolKind::Field)
+                || !self.matches_filter(symbol, filter)
+            {
                 continue;
             }
             let name = self.selector(symbol);
-            if QualifiedName::new(&name).last_segment() != method {
+            let previous = symbol
+                .location
+                .as_ref()
+                .is_some_and(|loc| renamed.contains(&(loc.path.as_str(), loc.start)));
+            if QualifiedName::new(&name).last_segment() != member && !previous {
                 continue;
             }
             let Some(scopes) = facts.rename_scopes.get(&symbol.id) else {
                 continue;
             };
-            if let Some(width) = inherited_method_rank(scopes.iter().copied(), &points) {
-                // The narrowest containing interval is the nearest declaration,
-                // so an inherited override precedes its overridden base method.
-                ranked.push((width, name));
+            let visible_points = if symbol.kind == SymbolKind::Field
+                && !symbol.details.is_public
+                && !symbol.details.is_protected
+            {
+                symbol
+                    .location
+                    .as_ref()
+                    .and_then(|loc| module_points.get(loc.path.as_str()))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            } else {
+                &points
+            };
+            if let Some(width) = inherited_member_rank(scopes.iter().copied(), visible_points) {
+                // Current spellings precede history; nearest declarations win.
+                // Retain distinct kinds even when their selectors are identical.
+                ranked.push((previous, width, name, symbol.kind.as_str(), index));
                 ranked.sort_unstable();
-                ranked.dedup();
                 ranked.truncate(5);
             }
         }
-        ranked.into_iter().map(|(_, name)| name).collect()
+        ranked
+            .into_iter()
+            .map(|(_, _, name, _, index)| SelectedSymbol::declaration(&facts.symbols[index], name))
+            .collect()
     }
     pub fn resolve(&mut self, selector: &str, filter: &SelectorFilter) -> Result<Value> {
         Ok(serde_json::to_value(self.resolve_typed(selector, filter)?)?)
@@ -1061,19 +1124,20 @@ impl DirectSession {
         let mut scoped_locals = 0;
         let mut owner_exists = false;
         let mut hints: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
-        for hint in edit::RenameHint::read(&self.session.snapshot)
-            .into_iter()
-            .filter(|hint| {
-                let plain = hint
-                    .selector
-                    .rsplit_once('@')
-                    .map_or(hint.selector.as_str(), |(name, _)| name);
-                [hint.selector.as_str(), plain].iter().any(|name| {
-                    *name == selector || QualifiedName::new(*name).strip_tail(selector).is_some()
-                })
+        let rename_hints = edit::RenameHint::read(&self.session.snapshot);
+        for hint in rename_hints.iter().filter(|hint| {
+            let plain = hint
+                .selector
+                .rsplit_once('@')
+                .map_or(hint.selector.as_str(), |(name, _)| name);
+            [hint.selector.as_str(), plain].iter().any(|name| {
+                *name == selector || QualifiedName::new(*name).strip_tail(selector).is_some()
             })
-        {
-            hints.entry(hint.path).or_default().insert(hint.start);
+        }) {
+            hints
+                .entry(hint.path.clone())
+                .or_default()
+                .insert(hint.start);
         }
         // Selectors separate members only with `::`. A `Type.member` spelling
         // never resolves, but its suggestions rank the `Type::member` path.
@@ -1161,6 +1225,16 @@ impl DirectSession {
                 let same_scope = selector_scope.is_none_or(|scope| {
                     owner == scope || QualifiedName::new(owner).strip_tail(scope).is_some()
                 });
+                // A private field may be suggested through a same-module
+                // subclass by the checked hierarchy path below. Generic fuzzy
+                // matching must not expose it through another owner/module.
+                if symbol.kind == SymbolKind::Field
+                    && !symbol.details.is_public
+                    && !symbol.details.is_protected
+                    && !same_scope
+                {
+                    continue;
+                }
                 let score = selector_suggestion_score(name, &segments).or_else(|| {
                     // An exact declaration path under a different module is a
                     // useful fallback, even when the module is not a typo.
@@ -1278,13 +1352,21 @@ impl DirectSession {
                 *suggestion = self.source_label(&path, start)?;
             }
         }
-        if candidates.is_empty() && located.is_none() {
-            let inherited = self.inherited_method_suggestions(&suggestion_selector, filter);
-            if !inherited.is_empty() {
-                suggestions.retain(|name| !inherited.contains(name));
-                suggestions.splice(0..0, inherited);
-                suggestions.truncate(5);
+        let suggestion_candidates = if candidates.is_empty() && located.is_none() {
+            self.inherited_member_suggestions(&suggestion_selector, filter, &rename_hints)
+        } else {
+            Vec::new()
+        };
+        if !suggestion_candidates.is_empty() {
+            let mut inherited = Vec::new();
+            for candidate in &suggestion_candidates {
+                if !inherited.contains(&candidate.selector) {
+                    inherited.push(candidate.selector.clone());
+                }
             }
+            suggestions.retain(|name| !inherited.contains(name));
+            suggestions.splice(0..0, inherited);
+            suggestions.truncate(5);
         }
         self.display_local_candidates(&mut candidates)?;
         let mut spellings = HashMap::new();
@@ -1311,6 +1393,7 @@ impl DirectSession {
                     }.to_owned()
                 }),
                 suggestions,
+                suggestion_candidates,
             },
             1 => Resolution::Ok { symbol: Box::new(candidates.remove(0)) },
             _ => Resolution::Ambiguous { candidates },
@@ -2128,7 +2211,15 @@ impl DirectSession {
                 QueryData::Effects(effects) => self.display_effects(effects, absolute)?,
                 QueryData::Empty {} => {}
             },
-            DirectQueryData::Unknown { .. } | DirectQueryData::Empty {} => {}
+            DirectQueryData::Unknown {
+                suggestion_candidates,
+                ..
+            } => {
+                for candidate in suggestion_candidates {
+                    self.display_selected(candidate, absolute)?;
+                }
+            }
+            DirectQueryData::Empty {} => {}
         }
         Ok(())
     }
@@ -2184,6 +2275,8 @@ impl DirectSession {
 mod tests {
     use super::*;
     thread_local! {
+        pub(super) static INHERITED_SYMBOL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static INHERITED_HINT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INHERITED_SCOPE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INHERITED_POINT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -2200,7 +2293,7 @@ mod tests {
                 });
                 INHERITED_SCOPE_VISITS.set(0);
                 INHERITED_POINT_PROBES.set(0);
-                let rank = inherited_method_rank(scopes, &points);
+                let rank = inherited_member_rank(scopes, &points);
                 assert_eq!(
                     rank,
                     match shape {
@@ -2218,8 +2311,108 @@ mod tests {
                 );
             }
         }
-        assert_eq!(inherited_method_rank([(1, 2)].into_iter(), &[]), None);
-        assert_eq!(inherited_method_rank([(0, 2)].into_iter(), &[2]), None);
+        assert_eq!(inherited_member_rank([(1, 2)].into_iter(), &[]), None);
+        assert_eq!(inherited_member_rank([(0, 2)].into_iter(), &[2]), None);
+    }
+
+    #[test]
+    fn inherited_field_suggestions_scan_symbols_and_history_once() {
+        for n in [16, 64, 256] {
+            for shape in ["chain", "fanout", "fragmented"] {
+                let mut snapshot = Snapshot {
+                    edit_context: None,
+                    version: 1,
+                    compiler: storage::compiler_stamp(),
+                    compatibility: String::new(),
+                    workspace: "/virtual".into(),
+                    revision: String::new(),
+                    sources: BTreeMap::new(),
+                    semantic: Default::default(),
+                    functions: vec![],
+                };
+                let mut hints = Vec::new();
+                for i in 0..n {
+                    let path = format!("/virtual/m{i}.wi");
+                    snapshot.sources.insert(path.clone(), hash("x"));
+                    for (kind, name, start) in [
+                        (SymbolKind::Class, "Leaf", 0),
+                        (SymbolKind::Field, "Root::renamed", 1),
+                    ] {
+                        let id = format!("{i}-{kind}");
+                        if kind == SymbolKind::Class {
+                            snapshot
+                                .semantic
+                                .selector_owners
+                                .insert(id.clone(), vec![i * 2]);
+                        } else {
+                            let scope = match shape {
+                                "chain" => (i * 2, n * 2),
+                                "fanout" => (i * 2, i * 2 + 1),
+                                _ => (i * 2 + 1, i * 2 + 2),
+                            };
+                            snapshot
+                                .semantic
+                                .rename_scopes
+                                .insert(id.clone(), vec![scope]);
+                        }
+                        snapshot.semantic.symbols.push(symbols::Symbol {
+                            identity: None,
+                            id,
+                            name: name.into(),
+                            source_name: Some(name.into()),
+                            origin: Default::default(),
+                            kind,
+                            location: Some(Location {
+                                display: None,
+                                path: path.clone(),
+                                start,
+                                end: start + 1,
+                            }),
+                            ty: None,
+                            details: symbols::DeclarationDetails {
+                                is_public: i % 2 == 0,
+                                ..Default::default()
+                            },
+                        });
+                    }
+                    hints.push(edit::RenameHint {
+                        selector: format!("m{i}::Root::value"),
+                        path,
+                        start: 1,
+                        digest: String::new(),
+                    });
+                }
+                snapshot.revision = snapshot.digest().unwrap();
+                let session = DirectSession::new(snapshot).unwrap();
+                for _ in 0..3 {
+                    INHERITED_SYMBOL_VISITS.set(0);
+                    INHERITED_HINT_VISITS.set(0);
+                    INHERITED_SCOPE_VISITS.set(0);
+                    INHERITED_POINT_PROBES.set(0);
+                    let candidates = session.inherited_member_suggestions(
+                        "Leaf::value",
+                        &SelectorFilter::default(),
+                        &hints,
+                    );
+                    assert_eq!(candidates.len(), if shape == "fragmented" { 0 } else { 5 });
+                    assert!(
+                        candidates.iter().all(|c| c.kind == SymbolKind::Field
+                            && c.selector.ends_with("Root::renamed"))
+                    );
+                    assert_eq!(INHERITED_SYMBOL_VISITS.get(), n * 4);
+                    assert_eq!(INHERITED_HINT_VISITS.get(), n);
+                    assert_eq!(INHERITED_SCOPE_VISITS.get(), n);
+                    assert!(INHERITED_POINT_PROBES.get() <= n * (n.ilog2() as usize + 2));
+                }
+                println!(
+                    "shape={shape} owners={n} symbols={} hints={} scopes={} probes={}",
+                    INHERITED_SYMBOL_VISITS.get(),
+                    INHERITED_HINT_VISITS.get(),
+                    INHERITED_SCOPE_VISITS.get(),
+                    INHERITED_POINT_PROBES.get()
+                );
+            }
+        }
     }
 
     thread_local! { pub(super) static CONSTRUCTOR_MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

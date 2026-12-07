@@ -10194,3 +10194,226 @@ fn builtin_allocation_paths_bound_diamond_and_recursive_callee_output() {
         }
     }
 }
+
+#[test]
+fn inherited_field_selectors_cover_commands_hierarchies_and_collisions() {
+    let f = Fixture::new();
+    let source = include_str!("../example/inherited_field_selectors.wi");
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    // Seven commands × five hierarchy/spelling perspectives, plus kind collisions.
+    for command in [
+        "symbol",
+        "type",
+        "refs",
+        "references",
+        "impact",
+        "rename",
+        "effects",
+    ] {
+        for (selector, expected) in [
+            ("main::Mid::count", "main::Root::count"),
+            ("main::Leaf::count", "main::Root::count"),
+            ("main::Leaf::middle", "main::Mid::middle"),
+            ("Sibling::count", "main::Root::count"),
+            ("main.Leaf.count", "main::Root::count"),
+        ] {
+            let mut args = vec![command, selector];
+            if command == "rename" {
+                args.extend(["changed", "--dry-run"]);
+            }
+            let value = f.json(&args, 1);
+            assert_eq!(value["result"]["status"], "unknown", "{value}");
+            assert_eq!(
+                value["result"]["suggestions"][0], expected,
+                "{args:?}: {value}"
+            );
+        }
+        let mut args = vec![command, "main::Leaf::pair"];
+        if command == "rename" {
+            args.extend(["changed", "--dry-run"]);
+        }
+        let value = f.json(&args, 1);
+        let candidates = value["result"]["suggestion_candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "{value}");
+        for kind in ["field", "method"] {
+            assert!(
+                candidates
+                    .iter()
+                    .any(|c| c["selector"] == "main::Root::pair" && c["kind"] == kind),
+                "{value}"
+            );
+            let mut filtered = args.clone();
+            filtered.extend(["--kind", kind]);
+            let value = f.json(&filtered, 1);
+            assert_eq!(
+                value["result"]["suggestion_candidates"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1,
+                "{value}"
+            );
+            assert_eq!(
+                value["result"]["suggestion_candidates"][0]["kind"], kind,
+                "{value}"
+            );
+        }
+    }
+    for (selector, kind) in [
+        ("main::Leaf::own", "field"),
+        ("main::Root::count", "field"),
+        ("main::Root::pair", "field"),
+        ("main::Root::pair", "method"),
+    ] {
+        let value = f.json(&["symbol", selector, "--kind", kind], 0);
+        assert_eq!(value["result"]["selected"]["selector"], selector, "{value}");
+        assert_eq!(value["result"]["selected"]["kind"], kind, "{value}");
+    }
+    let value = f.json(&["symbol", "main::Leaf::pair", "--absolute-paths"], 1);
+    for candidate in value["result"]["suggestion_candidates"].as_array().unwrap() {
+        assert!(
+            std::path::Path::new(candidate["location"]["path"].as_str().unwrap()).is_absolute(),
+            "{value}"
+        );
+    }
+    f.json(&["rename", "main::Leaf::count", "changed"], 1);
+    assert_eq!(fs::read_to_string(f.0.join("src/main.wi")).unwrap(), source);
+    for format in ["human", "ndjson"] {
+        let output = f.run(&["symbol", "main::Leaf::pair", "--format", format]);
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stdout).unwrap();
+        for word in ["main::Root::pair", "field", "method"] {
+            assert!(text.contains(word), "{text}");
+        }
+    }
+}
+
+#[test]
+fn inherited_field_selectors_follow_rename_history_across_commands() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/main.wi"),
+        include_str!("../example/inherited_field_selectors.wi"),
+    )
+    .unwrap();
+    f.json(&["rename", "main::Root::count", "completely_different"], 0);
+    for command in ["symbol", "type", "refs", "impact", "rename", "effects"] {
+        for selector in ["main::Mid::count", "Leaf::count", "main.Leaf.count"] {
+            let mut args = vec![command, selector];
+            if command == "rename" {
+                args.extend(["changed", "--dry-run"]);
+            }
+            let value = f.json(&args, 1);
+            assert_eq!(
+                value["result"]["suggestions"][0], "main::Root::completely_different",
+                "{args:?}: {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inherited_field_selectors_respect_imports_visibility_and_filters() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/model.wi"),
+        "pub open class Root { pub count: i64; secret: i64; } pub class Local extends Root {}\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("src/main.wi"), "import model; import model::Root as Parent; open class Mid extends Parent {} class Leaf extends Mid {} class Roots extends Parent {} class Box<T> extends model::Root { pub data: T; } fn main() {}\n").unwrap();
+    for command in ["symbol", "type", "refs", "impact", "rename", "effects"] {
+        for (selector, expected) in [
+            ("main::Leaf::count", "model::Root::count"),
+            ("Mid::count", "model::Root::count"),
+            ("Box::count", "model::Root::count"),
+            ("model::Local::secret", "model::Root::secret"),
+        ] {
+            for source in [false, true] {
+                let mut args = vec![command, selector];
+                if command == "rename" {
+                    args.extend(["changed", "--dry-run"]);
+                }
+                if source {
+                    args.extend(["--source", "src/main.wi"]);
+                }
+                let value = f.json(&args, 1);
+                assert_eq!(
+                    value["result"]["suggestions"][0], expected,
+                    "{args:?}: {value}"
+                );
+            }
+        }
+        for selector in [
+            "main::Leaf::secret",
+            "Leaf::secret",
+            "main.Leaf.secret",
+            "main::Roots::secret",
+        ] {
+            let mut args = vec![command, selector];
+            if command == "rename" {
+                args.extend(["changed", "--dry-run"]);
+            }
+            let value = f.json(&args, 1);
+            assert!(
+                !value.to_string().contains("Root::secret"),
+                "{args:?}: {value}"
+            );
+        }
+    }
+    for extra in [
+        ["--kind", "method"],
+        ["--module", "main"],
+        ["--package", "missing"],
+    ] {
+        let value = f.json(&["symbol", "Leaf::count", extra[0], extra[1]], 1);
+        assert!(!value.to_string().contains("model::Root::count"), "{value}");
+    }
+    f.json(&["rename", "model::Root::secret", "secret_replacement"], 0);
+    let value = f.json(&["symbol", "main::Leaf::secret"], 1);
+    assert!(!value.to_string().contains("secret_replacement"), "{value}");
+    let value = f.json(&["symbol", "model::Local::secret"], 1);
+    assert_eq!(
+        value["result"]["suggestions"][0], "model::Root::secret_replacement",
+        "{value}"
+    );
+}
+
+#[test]
+fn inherited_field_selectors_keep_history_inside_the_checked_hierarchy() {
+    let f = Fixture::new();
+    let source = "open class Root { pub count: i64; } class Leaf extends Root {} open class Other { pub count: i64; } class Stranger extends Other {} fn main() {}\n";
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    f.json(&["rename", "main::Other::count", "unrelated"], 0);
+    f.json(&["rename", "main::Root::count", "intermediate"], 0);
+    f.json(&["rename", "main::Root::intermediate", "replacement"], 0);
+    for (selector, expected) in [
+        ("Leaf::count", "main::Root::replacement"),
+        ("Leaf::intermediate", "main::Root::replacement"),
+        ("Stranger::count", "main::Other::unrelated"),
+    ] {
+        let value = f.json(&["symbol", selector], 1);
+        assert_eq!(value["result"]["suggestions"][0], expected, "{value}");
+        let candidates = value["result"]["suggestion_candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "{value}");
+        assert_eq!(candidates[0]["selector"], expected, "{value}");
+    }
+    // An external edit invalidates advisory anchors instead of applying stale history.
+    let path = f.0.join("src/main.wi");
+    fs::write(
+        &path,
+        format!("// external edit\n{}", fs::read_to_string(&path).unwrap()),
+    )
+    .unwrap();
+    let value = f.json(&["symbol", "Leaf::count"], 1);
+    assert!(
+        value["result"]["suggestion_candidates"].is_null(),
+        "{value}"
+    );
+    assert!(
+        !value["result"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("main::Root::replacement")),
+        "{value}"
+    );
+}

@@ -22,6 +22,16 @@ object; `--format ndjson` writes that same object on one line. Exit codes are
 0 for success, 1 for resolution/analysis failures and 2 for invalid arguments.
 This direct-command envelope is separate from the event-stream protocol below.
 
+An inherited `Sub::member` selector returns `unknown` with the declaring
+`Base::member` first in `suggestions`, for both fields and methods. Retry that
+declaration selector with any direct command. Rename history also routes an old
+field name through subclasses to its new declaration name. Private base fields
+are not suggested through subclasses in other modules. Inherited suggestions
+include `suggestion_candidates` with each declaration's `selector`, `kind` and
+location; a field and method sharing a name remain distinct candidates. Use
+`--kind field` or `--kind method` when retrying their common selector. See the
+[runnable field example](../../example/inherited_field_selectors.wi).
+
 Inherited method copies are not listed under implementing classes in `impact`
 or `overview`, whether or not a class is instantiated. They use the source
 method's selector instead; explicit overrides keep their own selectors. Default

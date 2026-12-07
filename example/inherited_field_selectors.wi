@@ -1,0 +1,15 @@
+// willow symbol inherited_field_selectors::Leaf::count --source example/inherited_field_selectors.wi
+// Retry the declaring Root selector; use --kind for the field/method pair.
+open class Root {
+    pub count: i64;
+    pub pair: i64;
+    pub fn pair(self) -> i64 { return self.pair; }
+}
+open class Mid extends Root { pub middle: i64; }
+class Leaf extends Mid { pub own: i64; }
+class Sibling extends Root {}
+fn main() {
+    let leaf = new Leaf(7, 9, 0, 0);
+    println(leaf.count);
+    println(leaf.pair());
+}
