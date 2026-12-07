@@ -63,6 +63,22 @@ fn fixture(n: usize, start: usize, end: usize) -> Snapshot {
     }))
     .unwrap();
     let mut semantic = SemanticFacts::default();
+    semantic.higher_order.insert(
+        "f".into(),
+        super::super::higher_order::Body {
+            unrepresented_indirect: false,
+            params: vec![0],
+            calls: vec![
+                super::super::higher_order::Call {
+                    forwarded: vec![],
+                    location: location.clone(),
+                    target: super::super::higher_order::Value::Parameter(0),
+                    args: vec![],
+                };
+                n
+            ],
+        },
+    );
     let symbol = serde_json::from_value(json!({
         "id":"f","name":"f","kind":"function","location":location,"ty":null
     }))
@@ -251,6 +267,8 @@ fn typed_snapshot_relocation_preserves_all_witness_coordinates() {
         }]),
     );
     let fact = &projection.semantic.witnesses["f"][0];
+    let location = &projection.semantic.higher_order["f"].calls[0].location;
+    assert_eq!((location.start, location.end), (102, 103));
     let cause = fact.witness.cause.as_ref().unwrap();
     assert_eq!(cause.location().map(|l| (l.start, l.end)), Some((102, 103)));
     let target = cause.lock.as_ref().unwrap().target.as_ref().unwrap();

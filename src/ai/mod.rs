@@ -10,6 +10,7 @@ mod effect_states;
 pub mod evidence;
 pub(crate) mod generics;
 mod graph;
+mod higher_order;
 mod indirect;
 mod interfaces;
 pub mod interop;
@@ -240,6 +241,7 @@ pub(crate) fn capture(
         symbols: symbol_facts,
     } = inputs;
     let mut result = capture_unit_declarations(program, graph, indirect, symbol_facts, symbols);
+    result.semantic.higher_order = higher_order::capture::capture(program, calls, indirect, types);
     let mut pending = capture_body_roots(program, index);
     let builtin_aliases = crate::compiler_db::normalize::builtin_module_aliases(program);
     let super_calls: std::collections::HashSet<_> =
@@ -1387,6 +1389,7 @@ fn snapshot_with_boundary(
         functions,
         semantic,
     };
+    higher_order::save_bases(&mut snapshot);
     let spawn_only_edges = semantic::spawn_only_edges(&snapshot);
     graph::propagate(&mut snapshot.functions, &spawn_only_edges);
     let present_generics =

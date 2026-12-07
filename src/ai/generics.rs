@@ -753,6 +753,7 @@ pub(super) fn aggregate(
         }
     };
     let mut merged = BTreeMap::<String, Function>::new();
+    super::higher_order::remap(&mut semantic.higher_order, &remap);
     for mut f in functions.drain(..) {
         for id in &mut f.callees {
             remap(id);

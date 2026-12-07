@@ -298,6 +298,18 @@ pub(super) struct Analysis {
 }
 impl Analysis {
     pub fn new(snapshot: &Snapshot) -> Self {
+        if !snapshot.semantic.higher_order.is_empty() {
+            let projected = super::higher_order::project(snapshot);
+            let mut result = Self::from_projected(&projected);
+            for witness in &mut result.witnesses {
+                super::higher_order::canonical_id(&mut witness.function);
+            }
+            return result;
+        }
+        Self::from_projected(snapshot)
+    }
+
+    fn from_projected(snapshot: &Snapshot) -> Self {
         let index = graph::Index::new(&snapshot.functions);
         let mut result = Self {
             assumptions: super::assumptions::Analysis::new(snapshot),

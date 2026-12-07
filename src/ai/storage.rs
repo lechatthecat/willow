@@ -99,6 +99,7 @@ impl Snapshot {
             }
         }
         let instances = &self.semantic.instances;
+        super::higher_order::validate(self, &ids)?;
         ensure!(
             instances.callees.len() == instances.owners.len()
                 && instances

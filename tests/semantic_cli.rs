@@ -9134,8 +9134,11 @@ fn effect_consistency_status_matches_unknown_reasons_in_all_formats() {
     let f = Fixture::new();
     // Function flow is deliberately open at this exported boundary. The
     // available candidate has a real panic witness, plus an indirect reason.
+    // A caller supplying that known candidate has a concrete panic witness.
     fs::write(f.0.join("src/main.wi"), "pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); } fn checked(x: i64) -> i64 { return x + 1; } pub fn mixed(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) + 1; } fn relay(x: i64) -> i64 { return apply(checked, x); } fn main() { println(relay(1)); }").unwrap();
     for name in ["apply", "relay", "mixed"] {
+        let known = name == "relay";
+        let status = if known { "ok" } else { "incomplete" };
         let selector = format!("main::{name}");
         for explain in [false, true] {
             for format in ["json", "ndjson", "human"] {
@@ -9146,7 +9149,7 @@ fn effect_consistency_status_matches_unknown_reasons_in_all_formats() {
                 let output = f.run(&args);
                 assert_eq!(
                     output.status.code(),
-                    Some(1),
+                    Some(i32::from(!known)),
                     "{} {}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
@@ -9154,13 +9157,13 @@ fn effect_consistency_status_matches_unknown_reasons_in_all_formats() {
                 let text = String::from_utf8(output.stdout).unwrap();
                 if format == "human" {
                     assert!(
-                        text.contains(&format!("effects {selector}: incomplete")),
+                        text.contains(&format!("effects {selector}: {status}")),
                         "{text}"
                     );
-                    assert!(text.contains("Unknown: indirect-call"), "{text}");
+                    assert_eq!(text.contains("Unknown: indirect-call"), !known, "{text}");
                 } else {
                     let value: Value = serde_json::from_str(&text).unwrap();
-                    assert_eq!(value["result"]["status"], "incomplete", "{value}");
+                    assert_eq!(value["result"]["status"], status, "{value}");
                     if name == "mixed" {
                         let panic = value["result"]["effects"]
                             .as_array()
@@ -9174,12 +9177,13 @@ fn effect_consistency_status_matches_unknown_reasons_in_all_formats() {
                             "{value}"
                         );
                     }
-                    assert!(
+                    assert_eq!(
                         value["result"]["effects"]
                             .as_array()
                             .unwrap()
                             .iter()
                             .any(|e| !e["unknown_reasons"].as_array().unwrap().is_empty()),
+                        !known,
                         "{value}"
                     );
                 }

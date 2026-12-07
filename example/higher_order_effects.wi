@@ -1,0 +1,31 @@
+// Known callback effects are substituted at each call; fold itself remains
+// conservative when queried without a callback. Expected output: 14.0, 28.0.
+import std::collections::Array;
+pub fn fold<T, A>(xs: Array<T>, initial: A, f: fn(A, T) -> A) -> A {
+    let mut acc = initial;
+    for x in xs {
+        acc = f(acc, x);
+    }
+    return acc;
+}
+
+pub fn energy(xs: Array<f64>) -> f64 {
+    return fold(xs, 0.0, |acc, x| acc + x * x);
+}
+
+pub fn scaled_energy(xs: Array<f64>, scale: f64) -> f64 {
+    return fold(xs, 0.0, |acc, x| acc + scale * x * x);
+}
+
+pub fn checked_energy(xs: Array<f64>) -> f64 {
+    return fold(xs, 0.0, |acc, x| {
+        if x < 0.0 { panic("negative input"); }
+        return acc + x * x;
+    });
+}
+
+fn main() {
+    let xs = [1.0, 2.0, 3.0];
+    println(energy(xs));
+    println(scaled_energy(xs, 2.0));
+}

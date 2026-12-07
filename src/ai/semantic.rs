@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticFacts {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) higher_order: BTreeMap<String, higher_order::Body>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) effect_bases: BTreeMap<String, higher_order::Base>,
     #[serde(default)]
     pub interop: interop::InteropGraph,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -155,6 +159,7 @@ pub(super) struct CapturedCallSite {
 
 #[derive(Default)]
 pub(super) struct Captured {
+    pub higher_order: HashMap<FunctionId, higher_order::capture::Body>,
     pub rename_relations: super::rename::Relations,
     pub async_functions: std::collections::HashSet<FunctionId>,
     bodies: Vec<Body>,
@@ -273,11 +278,14 @@ impl Captured {
                 let replace = matches!(
                     witness.kind,
                     WitnessKind::Unavailable | WitnessKind::ExternalBoundary
-                ) || (effect == RuntimeEffects::MAY_ALLOCATE.bits()
-                    && operation.explicit_allocation()
-                    && !witness
-                        .operation()
-                        .is_some_and(CapabilityOperation::explicit_allocation));
+                ) || (witness.operation()
+                    == Some(&CapabilityOperation::IndirectCall)
+                    && operation != CapabilityOperation::IndirectCall)
+                    || (effect == RuntimeEffects::MAY_ALLOCATE.bits()
+                        && operation.explicit_allocation()
+                        && !witness
+                            .operation()
+                            .is_some_and(CapabilityOperation::explicit_allocation));
                 !replace
             }) {
                 continue;
@@ -436,6 +444,8 @@ pub(super) fn finish(
         async_functions,
         ..SemanticFacts::default()
     };
+    result.higher_order =
+        higher_order::finish(captures, functions, resolve, &location, call_sites.indirect)?;
     let mut units: Vec<_> = captures.keys().copied().collect();
     units.sort();
     for &unit in &units {
@@ -874,6 +884,7 @@ pub enum QueryRequest {
 }
 /// Own one immutable revision and its indexes. Query calls do no frontend work.
 pub struct QuerySession {
+    contextual_effects: Option<Box<QuerySession>>,
     effect_states: Option<effect_states::Analysis>,
     packages: packages::PackageIndex,
     pub(super) names: display::TypeNames,
@@ -1133,6 +1144,7 @@ impl QuerySession {
         let spawn_only_edges = spawn_only_edges(&snapshot);
         Ok(Self {
             effect_states: None,
+            contextual_effects: None,
             packages,
             names,
             snapshot,
@@ -1681,6 +1693,22 @@ impl QuerySession {
     }
 
     fn effects(&mut self, function: &str) -> QueryResult {
+        if !self.snapshot.semantic.higher_order.is_empty() {
+            if self.contextual_effects.is_none() {
+                let projected = higher_order::project(&self.snapshot);
+                self.contextual_effects = Some(Box::new(
+                    Self::new(projected)
+                        .expect("contextual effects preserve snapshot source facts"),
+                ));
+            }
+            let mut result = self
+                .contextual_effects
+                .as_mut()
+                .expect("initialized above")
+                .effects(function);
+            higher_order::canonicalize(&mut result);
+            return result;
+        }
         let Some(&i) = self.functions.get(function) else {
             return QueryResult {
                 status: if self.symbols.contains_key(function) { Status::Unanalyzed } else { Status::Unknown },
@@ -1793,8 +1821,8 @@ impl QuerySession {
                 .witness
                 .as_ref()
                 .and_then(|w| w.owner.as_deref())
-                .filter(|id| parents.contains_key(id))
-                .or(fact.via_function.as_deref());
+                .or(fact.via_function.as_deref())
+                .and_then(|id| executable.get(id).copied().flatten());
             let mut chain = Vec::new();
             let mut cursor = owner;
             while let Some(id) = cursor {
