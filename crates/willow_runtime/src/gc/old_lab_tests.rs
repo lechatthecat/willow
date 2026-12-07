@@ -875,3 +875,85 @@ fn private_old_lab_flush_and_prune_account_once() {
     assert_eq!(first.headroom.policy.load(Ordering::Acquire), 52);
     assert_eq!(second.headroom.policy.load(Ordering::Acquire), 200);
 }
+
+#[test]
+fn cold_frame_samples_buy_runway_without_changing_single_main_or_array_budgets() {
+    let _guard = isolated_runtime();
+    for frames in [false, true] {
+        for count in [1usize, 1024, 8192] {
+            // SAFETY: Each iteration drops every root before resetting its private runtime.
+            unsafe { reset_internal_for_test() };
+            let _labs = LabsOn::new();
+            let mut roots = Vec::with_capacity(count);
+            for _ in 0..count {
+                let kind = if frames {
+                    GcObjectKind::AsyncFrame
+                } else {
+                    GcObjectKind::ArrayBuffer
+                };
+                // SAFETY: The zeroed 128-byte payload contains no references or native fields.
+                let object = unsafe { willow_alloc_with_layout(kind, 0, 128, 0) };
+                assert!(!object.is_null());
+                roots.push(crate::gc::GcRootHandle::new(object));
+            }
+            let stats = crate::gc_telemetry::snapshot();
+            if frames && count == 8192 {
+                assert_eq!(stats.major_cycles, 0);
+                assert!(stats.heap.major_trigger_bytes >= 16 * 1024 * 1024);
+            } else if count == 1 {
+                assert!(stats.heap.major_trigger_bytes <= 1024 * 1024);
+            } else if !frames && count == 8192 {
+                assert!(stats.major_cycles >= 1);
+            }
+            assert_eq!(stats.minor_cycles, 0);
+            assert_eq!(
+                stats.heap.minor_trigger_bytes,
+                nursery::initial_budget() as u64
+            );
+            println!(
+                "cold_sample frames={frames} count={count} allocated={} major={} minor={}",
+                stats.counters.allocation_bytes, stats.major_cycles, stats.minor_cycles
+            );
+            drop(roots);
+        }
+    }
+    // SAFETY: Every root and fixture allocation is dead before the final reset.
+    unsafe { reset_internal_for_test() };
+}
+
+#[test]
+fn cold_frame_runway_follows_actual_peer_allocation_and_stays_bounded() {
+    let _guard = isolated_runtime();
+    for peers in [1usize, 4, 16] {
+        // SAFETY: Previous worker joins and root drops leave this runtime exclusively owned.
+        unsafe { reset_internal_for_test() };
+        let _labs = LabsOn::new();
+        let main_frame = crate::async_frame::willow_async_frame_alloc(1, 0).cast::<u8>();
+        let main_root = GcRootHandle::new(main_frame);
+        assert!(crate::gc_telemetry::snapshot().heap.major_trigger_bytes <= 1024 * 1024);
+        for _ in 0..peers {
+            std::thread::spawn(crate::runtime::serving(|| {
+                let roots: Vec<_> = (0..16384)
+                    .map(|_| {
+                        let frame = crate::async_frame::willow_async_frame_alloc(1, 0).cast::<u8>();
+                        GcRootHandle::new(frame)
+                    })
+                    .collect();
+                let stats = crate::gc_telemetry::snapshot();
+                assert_eq!(stats.major_cycles, 0);
+                assert_eq!(stats.minor_cycles, 0);
+                assert!(stats.heap.major_trigger_bytes >= 16 * 1024 * 1024);
+                drop(roots);
+            }))
+            .join()
+            .unwrap();
+        }
+        assert_eq!(
+            runtime().heap.lock().unwrap().threshold_bytes,
+            32 * 1024 * 1024
+        );
+        drop(main_root);
+    }
+    // SAFETY: All peer threads joined and all roots were removed.
+    unsafe { reset_internal_for_test() };
+}

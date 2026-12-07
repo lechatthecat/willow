@@ -1808,6 +1808,7 @@ fn append_object_reference_slots(
     }
 }
 
+#[cfg(test)]
 fn automatic_collect(stress: bool) {
     automatic_collect_in(crate::runtime::current(), stress);
 }

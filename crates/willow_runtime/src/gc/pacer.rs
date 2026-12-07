@@ -66,6 +66,71 @@ pub(super) fn reset_threshold(state: &mut super::GcState) {
     publish(state, MIN_GOAL, MIN_GOAL, "reset");
 }
 
+// A cold burst of nonmoving task frames otherwise triggers repeated whole-root
+// scans before the collector has a retention sample. Grant bounded startup
+// runway when an existing allocation-policy sample observes another frame
+// after at least one chunk of actual old allocation. Minor survival feedback
+// remains independent: it cannot predict retention of these nonmoving objects.
+// Merely entering the scheduler (including a single async main doing array
+// growth) supplies no evidence. This is policy at a locked sampling boundary,
+// never an extra operation on the allocation or spawn fast path.
+const FRAME_STARTUP_GOAL: u64 = 32 * 1024 * 1024;
+
+pub(super) fn frame_allocation_in(
+    owner: &crate::runtime::Runtime,
+    state: &mut super::GcState,
+    type_id: u32,
+    layout_id: u64,
+    payload_size: usize,
+    mask: u64,
+) {
+    if state.threshold_bytes as u64 >= FRAME_STARTUP_GOAL
+        || state
+            .total_allocated_bytes
+            .saturating_sub(state.young_allocation_clock)
+            < super::GC_TLAB_CHUNK_SIZE as u64
+        || state.major_collections != 0
+        || state.concurrent_cycle.is_some()
+        || state.sweeping.is_some()
+        || state.memory_limit_bytes.is_some()
+        || state.soft_memory.enabled()
+    {
+        return;
+    }
+    let frame = type_id == willow_abi::GC_BITMAP_FRAME_TYPE_ID
+        || type_id == willow_abi::runtime_type_ids::COMPILER_FRAME_TYPE_ID
+        || (type_id == 0
+            && layout_id
+                == willow_abi::gc_layout_id(
+                    willow_abi::GcObjectKind::AsyncFrame,
+                    payload_size as i64,
+                    0,
+                    mask,
+                ));
+    // Native-heavy owners (for example, one channel per waiting task) need
+    // ordinary cold collection feedback. A frame grant must not postpone
+    // their tracing/finalization and shift that work into a later wake burst.
+    let old_allocated = state
+        .total_allocated_bytes
+        .saturating_sub(state.young_allocation_clock);
+    if frame
+        && owner
+            .gc
+            .native_accounting
+            .bytes
+            .load(std::sync::atomic::Ordering::Relaxed) as u64
+            <= old_allocated
+    {
+        publish_in(
+            owner,
+            state,
+            FRAME_STARTUP_GOAL,
+            FRAME_STARTUP_GOAL,
+            "frame_allocation",
+        );
+    }
+}
+
 #[cfg(test)]
 pub(super) fn sample_threshold(state: &mut super::GcState) {
     sample_threshold_in(crate::runtime::current(), state);
@@ -542,6 +607,178 @@ mod tests {
         // SAFETY: The test controls its isolated runtime at this reset boundary; no other
         // mutator or subsequent access relies on the discarded heap.
         unsafe { reset_internal() };
+    }
+
+    #[test]
+    fn cold_frame_sample_requires_measured_allocation_and_preserves_learned_policy() {
+        use super::super::*;
+        let _guard = isolated_runtime();
+        let owner = crate::runtime::current();
+        for paced in [false, true] {
+            for mode in 0..8 {
+                let mut state = GcState::default();
+                state.pacer.set_enabled_for_test(paced);
+                state.total_allocated_bytes = GC_TLAB_CHUNK_SIZE as u64;
+                match mode {
+                    0 => state.total_allocated_bytes -= 1,
+                    1 => state.young_allocation_clock = 1,
+                    2 => state.major_collections = 1,
+                    3 => state.memory_limit_bytes = Some(64 * 1024 * 1024),
+                    4 => {
+                        state.soft_memory.set_limit(64 * 1024 * 1024);
+                    }
+                    5 => state.threshold_bytes = FRAME_STARTUP_GOAL as usize,
+                    6 => state.threshold_bytes = 2 * FRAME_STARTUP_GOAL as usize,
+                    _ => {}
+                }
+                let before = (
+                    state.threshold_bytes,
+                    state.pacer_trigger,
+                    state.nursery_threshold_bytes,
+                );
+                let layout = willow_abi::gc_layout_id(GcObjectKind::AsyncFrame, 128, 0, 8);
+                frame_allocation_in(owner, &mut state, 0, layout, 128, 8);
+                if mode == 7 {
+                    assert_eq!(state.threshold_bytes as u64, FRAME_STARTUP_GOAL);
+                    assert_eq!(state.pacer_trigger, FRAME_STARTUP_GOAL);
+                    assert_eq!(state.nursery_threshold_bytes, before.2);
+                    owner.gc.headroom.policy.store(19, Ordering::Release);
+                    // Repeated samples must not refresh the grant or invalidate
+                    // allocation headroom after the first policy publication.
+                    frame_allocation_in(owner, &mut state, 0, layout, 128, 8);
+                    assert_eq!(owner.gc.headroom.policy.load(Ordering::Acquire), 19);
+                } else {
+                    assert_eq!(
+                        (
+                            state.threshold_bytes,
+                            state.pacer_trigger,
+                            state.nursery_threshold_bytes
+                        ),
+                        before,
+                        "paced={paced} mode={mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cold_frame_sample_keeps_native_dominated_pressure_and_owner_isolation() {
+        use super::super::*;
+        let owner = crate::runtime::Runtime::new(crate::scheduler::environment_worker_config);
+        let other = crate::runtime::Runtime::new(crate::scheduler::environment_worker_config);
+        for native in [0, GC_TLAB_CHUNK_SIZE, GC_TLAB_CHUNK_SIZE + 1, usize::MAX] {
+            let mut state = GcState {
+                total_allocated_bytes: GC_TLAB_CHUNK_SIZE as u64,
+                ..GcState::default()
+            };
+            owner
+                .gc
+                .native_accounting
+                .bytes
+                .store(native, Ordering::Relaxed);
+            owner.gc.headroom.policy.store(19, Ordering::Release);
+            other.gc.headroom.policy.store(23, Ordering::Release);
+            frame_allocation_in(
+                &owner,
+                &mut state,
+                willow_abi::GC_BITMAP_FRAME_TYPE_ID,
+                0,
+                1024,
+                0,
+            );
+            let granted = native <= GC_TLAB_CHUNK_SIZE;
+            assert_eq!(
+                state.threshold_bytes as u64,
+                if granted {
+                    FRAME_STARTUP_GOAL
+                } else {
+                    MIN_GOAL
+                }
+            );
+            assert_eq!(
+                owner.gc.headroom.policy.load(Ordering::Acquire),
+                if granted { 0 } else { 19 }
+            );
+            assert_eq!(other.gc.headroom.policy.load(Ordering::Acquire), 23);
+        }
+        owner.gc.native_accounting.bytes.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn cold_frame_sample_preserves_minor_survival_feedback() {
+        use super::super::*;
+        let _guard = isolated_runtime();
+        for nursery in [8192, 8 * 1024 * 1024, 64 * 1024 * 1024] {
+            let mut state = GcState {
+                minor_collections: 3,
+                nursery_threshold_bytes: nursery,
+                total_allocated_bytes: GC_TLAB_CHUNK_SIZE as u64,
+                ..GcState::default()
+            };
+            frame_allocation_in(
+                crate::runtime::current(),
+                &mut state,
+                willow_abi::GC_BITMAP_FRAME_TYPE_ID,
+                0,
+                1024,
+                0,
+            );
+            assert_eq!(state.threshold_bytes as u64, FRAME_STARTUP_GOAL);
+            assert_eq!(state.nursery_threshold_bytes, nursery);
+            assert_eq!(state.minor_collections, 3);
+        }
+    }
+
+    #[test]
+    fn cold_frame_sample_classifies_layouts_without_reading_bitmap_storage() {
+        use super::super::*;
+        let _guard = isolated_runtime();
+        for (kind, ty, is_frame) in [
+            (GcObjectKind::AsyncFrame, 0, true),
+            (
+                GcObjectKind::AsyncFrame,
+                willow_abi::GC_BITMAP_FRAME_TYPE_ID,
+                true,
+            ),
+            (
+                GcObjectKind::AsyncFrame,
+                willow_abi::runtime_type_ids::COMPILER_FRAME_TYPE_ID,
+                true,
+            ),
+            (GcObjectKind::ArrayBuffer, 0, false),
+            (GcObjectKind::ArrayHandle, 0, false),
+            (GcObjectKind::Class, 0, false),
+            (GcObjectKind::Class, willow_abi::GC_BITMAP_TYPE_ID, false),
+            (GcObjectKind::Closure, 0, false),
+        ] {
+            for payload in [32usize, 128, 1024] {
+                let mut state = GcState {
+                    total_allocated_bytes: GC_TLAB_CHUNK_SIZE as u64,
+                    ..GcState::default()
+                };
+                // For bitmap types the mask represents a descriptor address.
+                // Policy must not dereference it or traverse its bitmap words.
+                let mask = 8;
+                let layout = willow_abi::gc_layout_id(kind, payload as i64, i64::from(ty), mask);
+                frame_allocation_in(
+                    crate::runtime::current(),
+                    &mut state,
+                    ty,
+                    layout,
+                    payload,
+                    mask,
+                );
+                assert_eq!(
+                    state.threshold_bytes as u64,
+                    if is_frame {
+                        FRAME_STARTUP_GOAL
+                    } else {
+                        MIN_GOAL
+                    }
+                );
+            }
+        }
     }
 
     #[test]

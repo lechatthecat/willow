@@ -76,12 +76,46 @@ pub(super) fn allocation_should_collect_with_sync_in(
     owner: &crate::runtime::Runtime,
     sync: bool,
 ) -> bool {
+    allocation_should_collect_sample_in(owner, sync, None)
+}
+
+// Keep shape sampling off the runtime allocation fast path, including its
+// register/stack footprint. Both entry points reuse the same locked policy.
+#[cold]
+#[inline(never)]
+fn allocation_should_collect_object_in(
+    owner: &crate::runtime::Runtime,
+    layout_id: u64,
+    type_id: u32,
+    payload_size: usize,
+    mask: u64,
+) -> bool {
+    allocation_should_collect_sample_in(owner, true, Some((layout_id, type_id, payload_size, mask)))
+}
+
+// Share the lock, busy checks and accounting merge with nursery policy samples.
+// Do not clone these operations into each allocation caller.
+#[inline(never)]
+fn allocation_should_collect_sample_in(
+    owner: &crate::runtime::Runtime,
+    sync: bool,
+    object: Option<(u64, u32, usize, u64)>,
+) -> bool {
     let stress = owner.diagnostics.stress_enabled(StressKind::Alloc);
     if !stress && owner.gc.collection_busy.load(Ordering::Acquire) {
         return false;
     }
     let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
-    allocation_policy_due_in(owner, &mut state, sync, stress)
+    if !stress && (state.concurrent_cycle.is_some() || state.sweeping.is_some()) {
+        return false;
+    }
+    if sync {
+        tlab::sync_tlab_bytes_in(&owner.gc, &mut state);
+    }
+    if let Some((layout_id, type_id, payload_size, mask)) = object {
+        pacer::frame_allocation_in(owner, &mut state, type_id, layout_id, payload_size, mask);
+    }
+    allocation_policy_due_in(owner, &mut state, false, stress)
 }
 
 pub(super) fn allocation_policy_due_in(
@@ -742,13 +776,19 @@ pub(super) unsafe fn allocate_object(
     if (stress
         || (runtime_policy_check_due_in(&owner.gc, total_size)
             && !consume_policy_headroom(&owner.gc, GC_TLAB_CHUNK_SIZE as u64 + total_size)))
-        && allocation_should_collect_with_sync_in(owner, true)
+        && allocation_should_collect_object_in(
+            owner,
+            layout_id,
+            type_id,
+            payload_size as usize,
+            gc_ref_mask,
+        )
     {
-        automatic_collect(stress);
+        automatic_collect_in(owner, stress);
     }
     // SAFETY: The allocation path forwards the validated payload extent, type and tracing
     // layout; its caller initializes native fields before collection.
-    unsafe { allocate_old(layout_id, type_id, payload_size, gc_ref_mask) }
+    unsafe { allocate_old_in(owner, layout_id, type_id, payload_size, gc_ref_mask) }
 }
 
 // Process-wide identity allocation prevents a reused owner address or equal
@@ -981,6 +1021,7 @@ pub(super) fn account_old_region_allocation_in(
 /// # Safety
 /// The type, tracing metadata and payload size must satisfy the allocation contract of
 /// willow_gc_alloc_layout, including reserved bitmap descriptors and native initialization.
+#[cfg(test)]
 pub(super) unsafe fn allocate_old(
     layout_id: u64,
     type_id: u32,
