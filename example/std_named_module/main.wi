@@ -1,7 +1,12 @@
 // A project module named like a std function module.
 import diff;
+// An alias reaches std even when the project has its own text module.
+import text;
+import std::text as std_text;
 
 fn main() {
     println(diff::total());
     println(diff::copied());
+    println(text::edits().len());
+    println(std_text::from_scalar(65));
 }

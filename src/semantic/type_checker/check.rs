@@ -1634,27 +1634,7 @@ impl TypeChecker {
                 None
             };
             if let Some(kind) = not_addressable {
-                let args = (0..params.len())
-                    .map(|i| format!("a{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let typed = params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ty)| format!("a{i}: {}", self.diagnostic_type_name(ty)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.push(
-                    Diagnostic::new(
-                        Severity::Error,
-                        ErrorCode::E1012,
-                        format!("`{name}` is {kind} and cannot be used as a function value"),
-                    )
-                    .with_label(Label::primary(*span, "named here as a value"))
-                    .with_help(format!(
-                        "wrap the call in a lambda instead: `|{typed}| {name}({args})`"
-                    )),
-                );
+                self.reject_builtin_function_value(name, kind, &params, *span);
                 // The type the call would have, so uses of the
                 // value do not report follow-on errors.
                 return Type::Fn(params, Box::new(ret));
@@ -1753,6 +1733,38 @@ impl TypeChecker {
         // The error type suppresses cascades: a use of the missing name
         // must not be judged as some guessed type.
         Self::error_type()
+    }
+
+    /// Builtins lowered inline have no standalone function address. Keep module
+    /// references consistent with free builtins and diagnose before lowering.
+    pub(super) fn reject_builtin_function_value(
+        &mut self,
+        name: &str,
+        kind: &str,
+        params: &[Type],
+        span: Span,
+    ) {
+        let args = (0..params.len())
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let typed = params
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| format!("a{i}: {}", self.diagnostic_type_name(ty)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.push(
+            Diagnostic::new(
+                Severity::Error,
+                ErrorCode::E1012,
+                format!("`{name}` is {kind} and cannot be used as a function value"),
+            )
+            .with_label(Label::primary(span, "named here as a value"))
+            .with_help(format!(
+                "wrap the call in a lambda instead: `|{typed}| {name}({args})`"
+            )),
+        );
     }
 
     fn check_quantifier(&mut self, c: Expr<&CallExpr>) -> Type {

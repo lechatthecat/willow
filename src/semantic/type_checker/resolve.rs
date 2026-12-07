@@ -1608,15 +1608,7 @@ impl TypeChecker {
             .lookup_module_func(class_name, method_name)
             .cloned()
         else {
-            self.push_error(
-                ErrorCode::E0350,
-                format!(
-                    "function `{}` not found in module `{}`",
-                    method_name, class_name
-                ),
-                span,
-                "not found in module",
-            );
+            self.push_missing_module_function(class_name, method_name, span);
             return Type::Void;
         };
         if fi.constant.is_some() {
@@ -1651,6 +1643,56 @@ impl TypeChecker {
         // Module-qualified ordinary calls return the declared value, just like
         // local calls. Explicit spawn wraps this result at its own boundary.
         function_call_return_type(&fi)
+    }
+
+    /// Only failed lookups consult the schema: successful resolution and emitted
+    /// code are unchanged. A matching std function cannot be missing from an
+    /// unshadowed builtin module, so no scan of user declarations is necessary.
+    fn with_std_function_hint(
+        &self,
+        diagnostic: Diagnostic,
+        written_module: &str,
+        function: &str,
+    ) -> Diagnostic {
+        let explicit_std = written_module.strip_prefix("std::");
+        let module = explicit_std.unwrap_or(written_module);
+        if !crate::stdlib_schema::is_function_module(module)
+            || !matches!(
+                crate::stdlib_schema::item(module, function).map(|item| item.kind),
+                Some(crate::stdlib_schema::StdItemKind::Function { .. })
+            )
+        {
+            return diagnostic;
+        }
+        if explicit_std.is_some() {
+            return diagnostic.with_help(format!(
+                "add `import std::{module};` and use `{module}::{function}`; \
+                 if a user module has that name, use `import std::{module} as std_{module};` \
+                 and `std_{module}::{function}`"
+            ));
+        }
+        if self.symbols.lookup_module(written_module).is_none() {
+            return diagnostic;
+        }
+        diagnostic
+            .with_note(format!(
+                "the user module `{module}` shadows the std module `std::{module}`"
+            ))
+            .with_help(format!(
+                "add `import std::{module} as std_{module};` and use `std_{module}::{function}` \
+                 (choose an unused alias)"
+            ))
+    }
+
+    fn push_missing_module_function(&mut self, module: &str, function: &str, span: Span) {
+        let diagnostic = Self::error_at(
+            ErrorCode::E0350,
+            format!("function `{function}` not found in module `{module}`"),
+            span,
+            "not found in module",
+        );
+        let diagnostic = self.with_std_function_hint(diagnostic, module, function);
+        self.push(diagnostic);
     }
 
     fn push_private_module_function(&mut self, method_name: &str, fi: &FuncInfo, span: Span) {
@@ -1695,12 +1737,14 @@ impl TypeChecker {
                 self.push_unknown_primitive_static(call);
                 return Self::error_type();
             }
-            self.push_error(
+            let diagnostic = Self::error_at(
                 ErrorCode::E0350,
                 format!("unknown name `{}` (not a module or class)", class_name),
                 span,
                 "unknown module or class",
             );
+            let diagnostic = self.with_std_function_hint(diagnostic, class_name, method_name);
+            self.push(diagnostic);
             return Type::Void;
         }
         let Some((owner, mi)) = self.lookup_method_in_hierarchy(class_name, method_name) else {
@@ -2127,6 +2171,15 @@ impl TypeChecker {
                 self.reject_reference_function_value(&format!("{class_name}::{field}"), span);
                 return Self::error_type();
             }
+            if info.declaration_span == Span::dummy() && info.module_path.is_none() {
+                self.reject_builtin_function_value(
+                    &format!("{class_name}::{field}"),
+                    "a builtin function",
+                    &info.params,
+                    span,
+                );
+                return Type::Fn(info.params, Box::new(info.return_type));
+            }
             let result = info.return_type;
             let arity = info.params.len();
             let ty = Type::Fn(info.params, Box::new(result));
@@ -2144,6 +2197,14 @@ impl TypeChecker {
                 &ty,
             );
             return ty;
+        }
+        if self.symbols.lookup_module(class_name).is_some()
+            || class_name
+                .strip_prefix("std::")
+                .is_some_and(crate::stdlib_schema::is_function_module)
+        {
+            self.push_missing_module_function(class_name, field, span);
+            return Self::error_type();
         }
         let Some(resolved) = self.resolve_static_call_class_name(class_name, span) else {
             return Type::Void;

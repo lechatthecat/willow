@@ -49,6 +49,38 @@ their source spelling, so parsing and writing `2` yields `2`. See the
 [language example](../example/concise_surface.wi) and
 [float display example](../example/f64_integral_display.wi).
 
+## Standard function modules and user modules
+
+The function modules `text`, `time`, `env`, `fs`, `path`, `net`, and `parallel`
+are available by their short names, for example `env::arg(0)`. Importing a
+user module with the same name gives that user module precedence in that file.
+This applies to both module imports (`import env;`) and item imports
+(`import env::level;`). If a missing user function exists in std, E0350 explains
+the shadowing and suggests an alias:
+
+```willow
+import env::level;              // the project's env module
+import std::env as std_env;
+
+fn main() {
+    println(level());
+    println(std_env::arg(0).unwrap_or("none"));
+}
+```
+
+For these seven modules, fully qualified expression paths such as
+`std::env::arg(0)` are not callable directly. E0350 suggests adding
+`import std::env;` and using `env::arg(0)`. The short form is still required
+when the import is already present. If a user module has that name, use the
+alias form above and choose an unused alias. The same guidance applies when
+referencing a function as a value. These module builtins have no standalone address;
+after resolving the name, wrap the call in a typed lambda when a callback is
+needed, for example `|n: i64| std_env::arg(n)`. E1012 supplies that guidance.
+User-defined module functions can be referenced directly as values.
+Imports are local to each source file.
+`std::io::print` and `std::io::println` retain their direct qualified spelling.
+See the runnable [std-named module example](../example/std_named_module/main.wi).
+
 ## Floating-point transcendental functions
 
 The `f64` transcendental functions are `sin`, `cos`, `tan`, `asin`, `acos`,

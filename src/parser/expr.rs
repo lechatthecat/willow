@@ -1354,6 +1354,20 @@ impl Parser {
             });
         }
 
+        if parts.len() == 3 {
+            let field = parts.pop().expect("std module member has three name parts");
+            return Ok(Expr {
+                kind: ExprKind::StaticField {
+                    data: StaticFieldExpr {
+                        class: parts.join("::"),
+                        field,
+                    },
+                },
+                span: span.to(self.previous_span()),
+                id: ExprId::fresh(),
+            });
+        }
+
         Err(self.err(ErrorCode::E0102, "expected fully qualified std item call"))
     }
 

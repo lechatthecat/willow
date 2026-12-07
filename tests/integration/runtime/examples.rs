@@ -920,7 +920,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "example/imported_enum_match/main.wi",
             "1\n42\n200\n8\nink\n2\n20\n",
         ),
-        ("example/std_named_module/main.wi", "6\n5\n"),
+        ("example/std_named_module/main.wi", "6\n5\n3\nA\n"),
         ("example/sending_results.wi", "3\n3\n5\n"),
         ("example/task_loans_in_loops.wi", "1\n3\n3\n4\n6\n5\n7\n7\n"),
         (

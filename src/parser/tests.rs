@@ -3283,3 +3283,25 @@ fn statement_spans_cover_complete_syntax_without_adjacent_statements() {
         assert_eq!(&source[span.start..span.end], expected);
     }
 }
+
+#[test]
+fn std_function_value_paths_parse_with_linear_token_reads() {
+    let mut samples = Vec::new();
+    for count in [1, 8, 32] {
+        let source = format!("fn main() {{ {} }}", "std::env::arg;".repeat(count));
+        PARSER_TOKEN_READS.with(|v| v.set(0));
+        let program = parse_ok(&source);
+        samples.push((count, PARSER_TOKEN_READS.with(|v| v.get())));
+        let body = &first_function(&program).body;
+        assert_eq!(body.stmts.len(), count);
+        for stmt in &body.stmts {
+            assert!(matches!(stmt, Stmt::Expr(ExprStmt {
+                expr: Expr { kind: ExprKind::StaticField { data }, .. }, ..
+            }) if data.class == "std::env" && data.field == "arg"));
+        }
+    }
+    let slope = (samples[1].1 - samples[0].1) / 7;
+    assert_eq!(samples[1].1 - samples[0].1, slope * 7);
+    assert_eq!(samples[2].1 - samples[1].1, slope * 24);
+    eprintln!("std function value token reads: {samples:?}");
+}

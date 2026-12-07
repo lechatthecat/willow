@@ -334,7 +334,23 @@ impl TypeChecker {
 
     /// Hide another unit's access name without rebuilding its type identities.
     pub fn hide_module_spelling(&mut self, name: &str) {
+        // The loader may hide both the local and canonical spelling. Once a
+        // builtin has been restored, keep its identity instead of allocating
+        // another schema module for each equivalent spelling.
+        if crate::stdlib_schema::is_function_module(name)
+            && !self.imported_names.contains_key(name)
+            && self.symbols.lookup_module(name).is_some()
+        {
+            self.signature_only_modules.insert(name.to_string());
+            return;
+        }
         self.symbols.hide_module_spelling(name);
+        // Removing a user spelling (for example `import env as envelope;`)
+        // must reveal the implicit std function module again. Allocate its own
+        // module identity after hiding, preserving the user module's aliases.
+        if crate::stdlib_schema::is_function_module(name) {
+            self.register_schema_module(name);
+        }
         self.imported_names.remove(name);
         self.signature_only_modules.insert(name.to_string());
     }
@@ -1066,5 +1082,33 @@ impl TypeChecker {
                 module_path: module_path.map(|s| s.to_string()),
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoring_std_module_keeps_metadata_constant_for_repeated_spellings() {
+        let mut counts = Vec::new();
+        for repetitions in [1, 8, 64, 256] {
+            let mut checker = TypeChecker::new();
+            checker
+                .symbols
+                .define_module("env".into(), ModuleInfo::default());
+            checker.imported_names.insert("env".into(), None);
+            let before = checker.symbols.modules.len();
+            assert!(checker.symbols.lookup_module_func("env", "arg").is_none());
+            for _ in 0..repetitions {
+                checker.hide_module_spelling("env");
+            }
+            let after = checker.symbols.modules.len();
+            assert_eq!(after, before + 1);
+            assert!(checker.symbols.lookup_module_func("env", "arg").is_some());
+            assert!(!checker.source_module_in_scope("env"));
+            counts.push((repetitions, after - before));
+        }
+        eprintln!("restored std module metadata additions: {counts:?}");
     }
 }
