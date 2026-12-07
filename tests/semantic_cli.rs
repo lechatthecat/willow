@@ -8379,7 +8379,14 @@ fn string_builtin_paths_preserve_conservative_bounds() {
         ("ends", false),
     ]) {
         let value = f.json(
-            &["effects", "--source", "src/main.wi", name, "--explain"],
+            &[
+                "effects",
+                "--source",
+                "src/main.wi",
+                name,
+                "--explain",
+                "--verbose",
+            ],
             0,
         );
         assert_eq!(
@@ -9701,6 +9708,216 @@ fn transcendental_cli_symbol_type_and_effects() {
         assert_eq!(value["result"]["bounds"]["runtime"], 0, "{op}: {value}");
         for effect in value["result"]["effects"].as_array().unwrap() {
             assert_eq!(effect["state"], "none", "{op}: {effect}");
+        }
+    }
+}
+
+#[test]
+fn builtin_allocation_paths_filter_capture_and_preserve_locations() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/main.wi"),
+        include_str!("../example/builtin_allocation_paths.wi"),
+    )
+    .unwrap();
+    for (name, count) in [("scalar", 0), ("allocating", 6), ("mixed", 6), ("relay", 6)] {
+        for explain in [false, true] {
+            let mut args = vec!["effects", "--source", "src/main.wi", name];
+            if explain {
+                args.push("--explain");
+            }
+            let value = f.json(&args, 0);
+            let paths: Vec<_> = value["result"]["effect_evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|fact| fact.get("paths"))
+                .collect();
+            assert_eq!(paths.len(), count, "{name}: {value}");
+            let output = f.run(&args);
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                text.contains("Builtin allocation paths"),
+                count > 0,
+                "{text}"
+            );
+            assert!(
+                !text.contains("normal may-allocate: none; panic may-allocate: none"),
+                "{text}"
+            );
+            if count == 0 {
+                assert!(
+                    value["result"].get("builtin_path_count").is_none(),
+                    "{value}"
+                );
+                continue;
+            }
+            assert_eq!(
+                value["result"]["builtin_path_count"],
+                serde_json::json!({"total":6,"shown":6,"omitted":0})
+            );
+            for operation in [
+                "String.substring",
+                "String.split",
+                "String.trim",
+                "i64::parse",
+                "format",
+                "String.concat",
+            ] {
+                let path = paths
+                    .iter()
+                    .find(|p| p["operation"] == operation)
+                    .unwrap_or_else(|| panic!("{operation}: {value}"));
+                assert_eq!(path["normal"]["may_allocate"], "may", "{path}");
+                assert_eq!(path["location"]["path"], "main.wi", "{path}");
+                let line = path["location"]["line"].as_u64().unwrap();
+                let column = path["location"]["column"].as_u64().unwrap();
+                assert!(line > 0 && column > 0, "{path}");
+                assert!(
+                    text.contains(&format!("{operation} at main.wi:{line}:{column}:")),
+                    "{text}"
+                );
+            }
+        }
+    }
+    for explain in [false, true] {
+        let mut args = vec!["effects", "--source", "src/main.wi", "scalar", "--verbose"];
+        if explain {
+            args.push("--explain");
+        }
+        let value = f.json(&args, 0);
+        assert_eq!(value["result"]["builtin_path_count"]["total"], 5);
+        let output = f.run(&args);
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("String.len at")
+        );
+    }
+}
+
+#[test]
+fn builtin_allocation_paths_cover_aliases_and_panic_only_operations() {
+    let f = Fixture::new();
+    let cases = [
+        ("slice", "s.slice(0, 1)", "String.slice", "may", "may"),
+        (
+            "trim_start",
+            "s.trim_start()",
+            "String.trim_start",
+            "may",
+            "none",
+        ),
+        ("trim_end", "s.trim_end()", "String.trim_end", "may", "none"),
+        ("replace", "s.replace(s, s)", "String.replace", "may", "may"),
+        ("lower", "s.to_lower()", "String.to_lower", "may", "none"),
+        ("upper", "s.to_upper()", "String.to_upper", "may", "none"),
+        ("repeat", "s.repeat(2)", "String.repeat", "may", "may"),
+        ("float_parse", "f64::parse(s)", "f64::parse", "may", "none"),
+        ("byte", "s.byte_at(0)", "String.byte_at", "none", "may"),
+        (
+            "identity",
+            "s.to_string()",
+            "String.to_string",
+            "none",
+            "none",
+        ),
+        (
+            "scalar_parse",
+            "s.parse_i64()",
+            "String.parse_i64",
+            "none",
+            "none",
+        ),
+    ];
+    let mut source = String::new();
+    for (name, expression, ..) in cases {
+        source.push_str(&format!("fn {name}(s: String) {{ {expression}; }}\n"));
+    }
+    source.push_str("fn main() {}\n");
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    for (name, _, operation, normal, panic) in cases {
+        let value = f.json(&["effects", "--source", "src/main.wi", name], 0);
+        let paths: Vec<_> = value["result"]["effect_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|fact| fact.get("paths"))
+            .collect();
+        if normal == "none" && panic == "none" {
+            assert!(paths.is_empty(), "{value}");
+        } else {
+            assert_eq!(paths.len(), 1, "{value}");
+            assert_eq!(paths[0]["operation"], operation, "{value}");
+            assert_eq!(paths[0]["normal"]["may_allocate"], normal, "{value}");
+            assert_eq!(paths[0]["panic"]["may_allocate"], panic, "{value}");
+        }
+    }
+    // A source declaration called format must never be classified as the builtin.
+    fs::write(
+        f.0.join("src/main.wi"),
+        r#"fn format(s: String) -> String { return s; } fn main() { format("x"); }"#,
+    )
+    .unwrap();
+    let value = f.json(
+        &["effects", "--source", "src/main.wi", "main", "--verbose"],
+        0,
+    );
+    assert!(value["result"]["builtin_path_count"].is_null(), "{value}");
+}
+
+#[test]
+fn builtin_allocation_paths_bound_diamond_and_recursive_callee_output() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src/order.wi"), format!(
+        "module order; pub fn leaf(s: String) {{ {} }} pub fn left(s: String) {{ leaf(s); leaf(s); }} pub fn right(s: String) {{ leaf(s); }} pub fn root(s: String) {{ left(s); right(s); root(s); }}",
+        "s.trim();".repeat(64)
+    )).unwrap();
+    fs::write(
+        f.0.join("src/main.wi"),
+        "import order; fn relay(s: String) { order::root(s); } fn main() {}",
+    )
+    .unwrap();
+    for all in [false, true] {
+        for explain in [false, true] {
+            let mut args = vec!["effects", "main::relay"];
+            if all {
+                args.push("--all");
+            }
+            if explain {
+                args.push("--explain");
+            }
+            let value = f.json(&args, 0);
+            let paths: Vec<_> = value["result"]["effect_evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|fact| fact.get("paths").is_some())
+                .collect();
+            let shown = if all { 64 } else { 50 };
+            assert_eq!(paths.len(), shown, "{value}");
+            assert_eq!(
+                value["result"]["builtin_path_count"],
+                serde_json::json!({"total":64,"shown":shown,"omitted":64-shown})
+            );
+            let mut locations = std::collections::HashSet::new();
+            for fact in paths {
+                assert_eq!(fact["paths"]["operation"], "String.trim");
+                assert_eq!(fact["paths"]["location"]["path"], "src/order.wi");
+                assert!(locations.insert(fact["paths"]["location"].to_string()));
+                assert_eq!(fact["call_chain"].as_array().unwrap().len(), 4, "{fact}");
+            }
+            let output = f.run(&args);
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(text.matches("String.trim at").count(), shown, "{text}");
+            assert_eq!(
+                text.contains("14 builtin paths omitted; use --all"),
+                !all,
+                "{text}"
+            );
         }
     }
 }

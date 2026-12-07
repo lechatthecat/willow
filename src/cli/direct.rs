@@ -253,9 +253,16 @@ impl<'a> Parser<'a> {
             "rename requires a new name"
         );
         anyhow::ensure!(
-            result.command == DirectCommand::Rename
-                || (!result.dry_run && !result.verbose && !result.diff),
+            result.command == DirectCommand::Rename || (!result.dry_run && !result.diff),
             "rename-only option"
+        );
+        anyhow::ensure!(
+            !result.verbose
+                || matches!(
+                    result.command,
+                    DirectCommand::Rename | DirectCommand::Effects
+                ),
+            "--verbose requires rename or effects"
         );
         anyhow::ensure!(!result.diff || result.dry_run, "--diff requires --dry-run");
         anyhow::ensure!(self.valid_format, "format must be human, json or ndjson");
@@ -392,11 +399,14 @@ impl Options {
             output.result = Some(CommandResult::Rename(result));
             return Ok(output);
         }
-        let mut result = session.query_typed(
+        let mut result = session.query_typed_with_options(
             self.command,
             &self.selector,
             &self.filter,
-            self.all || self.profile.is_some(),
+            willow_compiler::ai::direct::DirectQueryOptions {
+                all: self.all || self.profile.is_some(),
+                verbose: self.verbose,
+            },
         )?;
         if let Some(path) = &self.profile {
             let DirectQueryData::Parallel(report) = &mut result.data else {
@@ -987,11 +997,12 @@ fn effect_lines(
                 allocation(&path.panic.may_allocate),
             ));
         }
-        if shown < paths.len() {
-            lines.push(format!(
-                "  {} builtin paths omitted; use --all",
-                paths.len() - shown
-            ));
+        let omitted = result
+            .builtin_path_count
+            .as_ref()
+            .map_or(paths.len() - shown, |count| count.omitted);
+        if omitted > 0 {
+            lines.push(format!("  {omitted} builtin paths omitted; use --all"));
         }
     }
     if !explain {
@@ -1620,6 +1631,7 @@ mod tests {
                     .as_array()
                     .map(|facts| facts.iter().map(fixture_fact).collect())
             }),
+            builtin_path_count: None,
             no_panic: None,
             witness: None,
             meaning: value["meaning"].as_str().map(|meaning| {

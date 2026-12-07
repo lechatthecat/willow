@@ -1,0 +1,29 @@
+// Inspect operation allocation paths with `willow effects allocating --source
+// example/builtin_allocation_paths.wi`. Add --verbose to include scalar reads.
+fn scalar(s: String, needle: String) -> i64 {
+    s.contains(needle);
+    s.find(needle);
+    s.starts_with(needle);
+    s.ends_with(needle);
+    return s.len();
+}
+fn allocating(s: String) -> String {
+    let part = s.substring(0, 1);
+    s.split(part);
+    let trimmed = s.trim();
+    i64::parse(trimmed);
+    let formatted = format("{}", trimmed);
+    return formatted + part;
+}
+fn mixed(s: String) -> String {
+    scalar(s, s);
+    return allocating(s);
+}
+fn relay(s: String) -> String {
+    mixed(s);
+    return mixed(s);
+}
+fn main() {
+    println(scalar("12", "1"));
+    println(relay("12"));
+}

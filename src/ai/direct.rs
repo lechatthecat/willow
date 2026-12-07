@@ -51,6 +51,14 @@ impl std::fmt::Display for DirectCommand {
     }
 }
 
+/// Presentation policy applied by direct queries before expensive evidence
+/// expansion. Raw QueryRequest APIs remain complete and unfiltered.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirectQueryOptions {
+    pub all: bool,
+    pub verbose: bool,
+}
+
 /// A source location before or after direct-command presentation conversion.
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectedLocation {
@@ -1363,6 +1371,25 @@ impl DirectSession {
         filter: &SelectorFilter,
         all: bool,
     ) -> Result<DirectQueryResult> {
+        self.query_typed_with_options(
+            command,
+            selector,
+            filter,
+            DirectQueryOptions {
+                all,
+                verbose: false,
+            },
+        )
+    }
+
+    pub fn query_typed_with_options(
+        &mut self,
+        command: DirectCommand,
+        selector: &str,
+        filter: &SelectorFilter,
+        options: DirectQueryOptions,
+    ) -> Result<DirectQueryResult> {
+        let DirectQueryOptions { all, verbose } = options;
         use super::query_result::{QueryData, QueryResult, Status, SymbolInfo};
         let revision = self.session.revision().to_owned();
         if command == DirectCommand::Type
@@ -1506,7 +1533,9 @@ impl DirectSession {
             DirectCommand::Refs | DirectCommand::References => {
                 self.session.references_query(&function)
             }
-            DirectCommand::Effects => self.session.effects_query(&function),
+            DirectCommand::Effects => self
+                .session
+                .effects_query(&function, semantic::BuiltinPathOptions { all, verbose }),
             DirectCommand::Symbol | DirectCommand::Type => self.session.symbol_query(&function),
             _ => anyhow::bail!("unsupported direct command"),
         };
@@ -2541,6 +2570,7 @@ mod tests {
                     unknown_causes: None,
                     bounds: None,
                     effect_evidence: Some(facts),
+                    builtin_path_count: None,
                     no_panic: None,
                     witness: None,
                     compiler_witnesses: None,

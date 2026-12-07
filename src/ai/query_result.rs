@@ -178,6 +178,14 @@ pub struct EffectBounds {
     pub compiler: Option<u8>,
 }
 
+/// Counts after filtering and source-site deduplication in the direct CLI.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuiltinPathCount {
+    pub total: usize,
+    pub shown: usize,
+    pub omitted: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EffectResult {
     pub schema: &'static str,
@@ -191,6 +199,8 @@ pub struct EffectResult {
     pub bounds: Option<EffectBounds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect_evidence: Option<Vec<super::evidence::ExplainedEffect>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin_path_count: Option<BuiltinPathCount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_panic: Option<Option<crate::semantic::type_checker::PanicEvidence>>,
     #[serde(skip_serializing_if = "Option::is_none")]

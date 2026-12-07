@@ -860,6 +860,40 @@ impl CaptureExpressionContext<'_> {
                 });
             if builtin && let Some(target) = target {
                 result.semantic.builtin_calls.push((id, e.span(), *target));
+                if let Some(operation) = &operation {
+                    let operation = match &e.kind {
+                        ExprKind::MethodCall { data: call }
+                            if matches!(types.get(&call.object.id()), Some(Type::String)) =>
+                        {
+                            format!("String.{}", call.method)
+                        }
+                        _ => operation.clone(),
+                    };
+                    let runtime = crate::semantic::intrinsics::builtin_target_effects(target)
+                        .or_else(|| {
+                            crate::semantic::intrinsics::builtin_static_effects(
+                                target,
+                                builtin_aliases,
+                            )
+                        })
+                        .expect("resolved builtin effects");
+                    let normal = crate::semantic::intrinsics::builtin_contract_effects(
+                        target,
+                        builtin_aliases,
+                    )
+                    .expect("resolved builtin contract");
+                    let panic =
+                        target.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Panic);
+                    result.semantic.builtin_effect_paths(
+                        id,
+                        e.span(),
+                        &operation,
+                        normal.contains(RuntimeEffects::MAY_ALLOCATE),
+                        panic
+                            || (runtime.contains(RuntimeEffects::MAY_ALLOCATE)
+                                && runtime.contains(RuntimeEffects::MAY_PANIC)),
+                    );
+                }
             }
             if !builtin && let Some(operation) = operation {
                 if let Some(keyword) = e.spawn_keyword() {
@@ -874,29 +908,19 @@ impl CaptureExpressionContext<'_> {
             }
         }
         if let Expr {
-            kind: ExprKind::MethodCall { data: call },
+            kind: ExprKind::Binary { data: binary },
             ..
         } = e
-            && let Some(intrinsic) = calls
-                .get(&e.id())
-                .and_then(|t| t.as_ref())
-                .and_then(Intrinsic::from_function_id)
-            && matches!(
-                intrinsic,
-                Intrinsic::StringLen
-                    | Intrinsic::StringByteAt
-                    | Intrinsic::StringContains
-                    | Intrinsic::StringFind
-                    | Intrinsic::StringStartsWith
-                    | Intrinsic::StringEndsWith
-            )
+            && binary.op == BinOp::Add
+            && matches!(types.get(&e.id()), Some(Type::String))
         {
-            // Presentation only: never narrow the ABI/call-graph mask.
+            let effects = self.effects(e);
             result.semantic.builtin_effect_paths(
                 id,
                 e.span(),
-                &call.method,
-                intrinsic == Intrinsic::StringByteAt,
+                "String.concat",
+                true,
+                effects & RuntimeEffects::MAY_PANIC.bits() != 0,
             );
         }
         // A resolved enum variant has no callable body. Keep its

@@ -220,29 +220,34 @@ impl Captured {
         &mut self,
         function: FunctionId,
         span: Span,
-        method: &str,
-        may_panic: bool,
+        operation: &str,
+        normal_allocates: bool,
+        panic_allocates: bool,
     ) {
         // Zero bits keep presentation facts out of effect-state propagation.
         // RuntimeEffects retain the union, including panic-path allocation.
         let mut witness = Witness::new(WitnessKind::BuiltinEffectPaths);
-        witness.cause = Some(Cause::captured(
-            span,
-            CapabilityOperation::Other(format!("String.{method}")),
-        ));
-        witness.reason = Some(if may_panic {
-            "Normal byte access allocates nothing; an invalid offset allocates a panic message and payload. The conservative allocation bound is retained, including for GC rooting across recover()."
-        } else { "Scalar String builtin allocates neither on its normal path nor on a panic path." }.into());
+        witness.cause = Some(Cause::captured(span, operation.into()));
+        witness.certainty = Some(Certainty::ConservativeBound);
+        witness.reason = Some("Operation allocation bounds from the builtin contract and runtime ABI; argument evaluation is excluded and aggregate effects are unchanged.".into());
+        let allocation = |may| {
+            if may {
+                AllocationPath::May
+            } else {
+                AllocationPath::None
+            }
+        };
         self.builtin_sites.entry(function).or_default().push(EffectFact {
             effect: 0, witness,
             paths: Some(BuiltinPaths {
-                normal: AllocationPaths { may_allocate: AllocationPath::None },
-                panic: AllocationPaths { may_allocate: if may_panic { AllocationPath::May } else { AllocationPath::None } },
+                normal: AllocationPaths { may_allocate: allocation(normal_allocates) },
+                panic: AllocationPaths { may_allocate: allocation(panic_allocates) },
                 scope: "builtin operation only; argument evaluation and recovered continuation excluded".into(),
                 operation: None, location: None,
             }),
         });
     }
+
     pub fn channel_site(
         &mut self,
         function: FunctionId,
@@ -882,6 +887,55 @@ pub enum QueryRequest {
         function: String,
     },
 }
+/// Direct-command policy; None at the query boundary keeps raw evidence complete.
+#[derive(Clone, Copy)]
+pub(super) struct BuiltinPathOptions {
+    pub all: bool,
+    pub verbose: bool,
+}
+impl BuiltinPathOptions {
+    /// Filter and count before allocating any call-chain vectors. The graph
+    /// visits each body once; source keys also merge inherited/generic copies.
+    fn retain(
+        self,
+        facts: &mut Vec<ExplainedEffect>,
+    ) -> Option<super::query_result::BuiltinPathCount> {
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0;
+        let mut shown = 0;
+        facts.retain(|fact| {
+            let Some(path) = &fact.paths else { return true };
+            if !self.verbose
+                && matches!(path.normal.may_allocate, AllocationPath::None)
+                && matches!(path.panic.may_allocate, AllocationPath::None)
+            {
+                return false;
+            }
+            if let Some(location) = path.location.as_ref().and_then(Option::as_ref)
+                && !seen.insert((
+                    path.operation.clone(),
+                    location.path.clone(),
+                    location.start,
+                    location.end,
+                ))
+            {
+                return false;
+            }
+            total += 1;
+            if !self.all && shown >= 50 {
+                return false;
+            }
+            shown += 1;
+            true
+        });
+        (total > 0).then_some(super::query_result::BuiltinPathCount {
+            total,
+            shown,
+            omitted: total - shown,
+        })
+    }
+}
+
 /// Own one immutable revision and its indexes. Query calls do no frontend work.
 pub struct QuerySession {
     contextual_effects: Option<Box<QuerySession>>,
@@ -905,6 +959,8 @@ pub struct QuerySession {
     pub queries: usize,
     pub position_comparisons: usize,
     pub effect_edge_visits: usize,
+    /// Number of builtin call-chain entries actually constructed by queries.
+    pub builtin_chain_entries: usize,
 }
 /// A maximal source range with one constant typing answer for `TypeAt`.
 struct Segment {
@@ -1162,6 +1218,7 @@ impl QuerySession {
             queries: 0,
             position_comparisons: 0,
             effect_edge_visits: 0,
+            builtin_chain_entries: 0,
         })
     }
     pub(super) fn symbols_at(&self, file: &str, byte: usize) -> Vec<&symbols::Symbol> {
@@ -1205,9 +1262,13 @@ impl QuerySession {
         self.queries += 1;
         self.function_references(function)
     }
-    pub(super) fn effects_query(&mut self, function: &str) -> QueryResult {
+    pub(super) fn effects_query(
+        &mut self,
+        function: &str,
+        paths: BuiltinPathOptions,
+    ) -> QueryResult {
         self.queries += 1;
-        self.effects(function)
+        self.effects_with_builtin_paths(function, Some(paths))
     }
     pub(super) fn symbol_at_query(&mut self, file: &str, byte: usize) -> QueryResult {
         self.queries += 1;
@@ -1693,6 +1754,14 @@ impl QuerySession {
     }
 
     fn effects(&mut self, function: &str) -> QueryResult {
+        self.effects_with_builtin_paths(function, None)
+    }
+
+    fn effects_with_builtin_paths(
+        &mut self,
+        function: &str,
+        paths: Option<BuiltinPathOptions>,
+    ) -> QueryResult {
         if !self.snapshot.semantic.higher_order.is_empty() {
             if self.contextual_effects.is_none() {
                 let projected = higher_order::project(&self.snapshot);
@@ -1701,11 +1770,10 @@ impl QuerySession {
                         .expect("contextual effects preserve snapshot source facts"),
                 ));
             }
-            let mut result = self
-                .contextual_effects
-                .as_mut()
-                .expect("initialized above")
-                .effects(function);
+            let contextual = self.contextual_effects.as_mut().expect("initialized above");
+            let before = contextual.builtin_chain_entries;
+            let mut result = contextual.effects_with_builtin_paths(function, paths);
+            self.builtin_chain_entries += contextual.builtin_chain_entries - before;
             higher_order::canonicalize(&mut result);
             return result;
         }
@@ -1717,7 +1785,7 @@ impl QuerySession {
                     reason: Some(if self.symbols.get(function).is_some_and(|&i| self.snapshot.semantic.symbols[i].kind == SymbolKind::Method) {
                         "This interface contract has no executable body. Query an implementing method for its effects; dispatch effects depend on the implementation."
                     } else { "No executable body is available for this symbol in the selected source graph." }.into()),
-                    assumptions: None, unknown_causes: None, bounds: None, effect_evidence: None,
+                    assumptions: None, unknown_causes: None, bounds: None, effect_evidence: None, builtin_path_count: None,
                     no_panic: None, witness: None, compiler_witnesses: None, meaning: None, flow_fallbacks: Vec::new(),
                 }),
             };
@@ -1752,9 +1820,10 @@ impl QuerySession {
         evidence.extend(child_suspension_sites);
         evidence.extend(builtin_sites);
         deduplicate_evidence(&mut evidence);
+        let builtin_path_count = paths.and_then(|options| options.retain(&mut evidence));
         self.present_lock_types(&mut evidence);
-        self.attach_call_chains(&witness, &mut evidence);
-        let compiler_witnesses = self.local_compiler_witnesses(f);
+        self.builtin_chain_entries += self.attach_call_chains(&witness, &mut evidence);
+        let compiler_witnesses = self.local_compiler_witnesses(f, paths.is_none());
         // Resolution failures are unknown; bounded indirect calls and missing
         // evidence are incomplete. No Unknown reason may produce an ok header.
         let unresolved = states.iter().any(|state| {
@@ -1784,7 +1853,7 @@ impl QuerySession {
                 schema: effect_states::SCHEMA, effects: states, assumptions: Some(assumptions),
                 reason: f.unknown_reason().or(if unresolved { Some("Effect facts remain unknown: see the named callee, source location, and unknown reasons below.") } else { None }).or(if missing { Some("Effect evidence is incomplete: see the named capability and unknown reasons below.") } else { None }).map(str::to_owned),
                 unknown_causes: Some(unknown_causes), bounds: Some(EffectBounds { runtime: f.runtime_effects, compiler: self.snapshot.semantic.compiler_effects.get(&f.id).copied() }),
-                effect_evidence: Some(evidence), no_panic: Some(self.snapshot.semantic.panic_evidence.get(&f.id).cloned()),
+                effect_evidence: Some(evidence), builtin_path_count, no_panic: Some(self.snapshot.semantic.panic_evidence.get(&f.id).cloned()),
                 witness: Some(witness), compiler_witnesses: Some(compiler_witnesses),
                 meaning: Some("compiler facts and conservative runtime capability bounds; indirect-call bounds cover checked function values in this workspace, not arbitrary values supplied by future callers; external business effects and predicate feasibility are not implied"),
                 flow_fallbacks: self.snapshot.semantic.effect_calls.get(&f.id).into_iter().flatten().filter(|site| !site.fallback.is_empty()).cloned().collect(),
@@ -1795,7 +1864,7 @@ impl QuerySession {
     /// The traversal is a parent-before-child spanning tree. Share parent
     /// links, compress synthetic dispatch hops once, and materialize only the
     /// paths actually emitted as evidence.
-    fn attach_call_chains(&self, witness: &[Traversal], evidence: &mut [ExplainedEffect]) {
+    fn attach_call_chains(&self, witness: &[Traversal], evidence: &mut [ExplainedEffect]) -> usize {
         let mut parents = HashMap::new();
         let mut executable = HashMap::new();
         for node in witness {
@@ -1816,6 +1885,7 @@ impl QuerySession {
                 executable.insert(id, parent);
             }
         }
+        let mut builtin_chain_entries = 0;
         for fact in evidence {
             let owner = fact
                 .witness
@@ -1830,19 +1900,36 @@ impl QuerySession {
                 chain.push(id.to_owned());
                 cursor = *parent;
             }
+            if fact.paths.is_some() {
+                builtin_chain_entries += chain.len();
+            }
             chain.reverse();
             if !chain.is_empty() {
                 fact.call_chain = Some(chain);
             }
         }
+        builtin_chain_entries
     }
 
     /// Compiler witnesses located inside `f`'s own source ranges.
-    fn local_compiler_witnesses(&self, f: &Function) -> Option<Vec<ExplainedEffect>> {
+    fn local_compiler_witnesses(
+        &self,
+        f: &Function,
+        include_builtin_paths: bool,
+    ) -> Option<Vec<ExplainedEffect>> {
         let stored = self.snapshot.semantic.witnesses.get(&f.id)?;
         let ranges = local_ranges(&f.locations);
-        let mut facts = Vec::with_capacity(stored.len());
+        let mut facts = Vec::with_capacity(if include_builtin_paths {
+            stored.len()
+        } else {
+            0
+        });
         for fact in stored {
+            // Direct queries carry these facts once, with complete locations,
+            // in their filtered/capped runtime evidence.
+            if !include_builtin_paths && fact.paths.is_some() {
+                continue;
+            }
             let w = &fact.witness;
             let Some(loc) = w.location() else {
                 continue;

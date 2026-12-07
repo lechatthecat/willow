@@ -663,10 +663,21 @@ fn builtin_path_display_preserves_bits_and_scales_after_roundtrip() {
     assert!(abi.contains(RuntimeEffects::MAY_ALLOCATE));
     assert!(abi.contains(RuntimeEffects::MAY_PANIC));
     for n in [8, 32, 128] {
-        let source = format!(
-            "fn scan(s: String) {{ for i in 0..s.len() {{ {} }} }}\nfn relay(s: String) {{ scan(s); scan(s); }}\nfn main() {{}}",
-            "s.byte_at(i);".repeat(n)
+        let mut source = format!(
+            "fn scan(s: String) {{ for i in 0..s.len() {{ {} }} }}\nfn main() {{}}\n",
+            "s.byte_at(i); s.trim();".repeat(n)
         );
+        source.push_str("fn chain0(s: String) { scan(s); }\n");
+        for depth in 1..n {
+            source.push_str(&format!(
+                "fn chain{depth}(s: String) {{ chain{}(s); }}\n",
+                depth - 1
+            ));
+        }
+        source.push_str(&format!(
+            "fn left(s: String) {{ chain{}(s); }} fn right(s: String) {{ chain{}(s); }} fn relay(s: String) {{ left(s); left(s); right(s); }}",
+            n - 1, n - 1,
+        ));
         std::fs::write(&path, source).unwrap();
         let snapshot = crate::CompilerSession::new(
             path.to_str().unwrap(),
@@ -716,8 +727,23 @@ fn builtin_path_display_preserves_bits_and_scales_after_roundtrip() {
             .iter()
             .filter_map(|e| e.get("paths"))
             .collect();
-        assert_eq!(paths.len(), n + 1);
-        assert_eq!(session.effect_edge_visits, 1);
+        assert_eq!(paths.len(), 2 * n + 1);
+        assert_eq!(session.effect_edge_visits, n + 4);
+        for fact in value["result"]["effect_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fact| fact.get("paths").is_some())
+        {
+            assert_eq!(fact["call_chain"].as_array().unwrap().len(), n + 3);
+        }
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p["operation"] == "String.trim" && p["normal"]["may_allocate"] == "may")
+                .count(),
+            n
+        );
         assert!(
             paths
                 .iter()
@@ -726,7 +752,7 @@ fn builtin_path_display_preserves_bits_and_scales_after_roundtrip() {
                     && p["panic"]["may_allocate"] == "may")
         );
         println!(
-            "reads={n}, emitted path facts={}, graph edge visits={}",
+            "reads={n}, trims={n}, chain depth={n}, emitted path facts={}, graph edge visits={}",
             paths.len(),
             session.effect_edge_visits
         );
@@ -861,4 +887,275 @@ fn output_effects_evidence_counts_scale_with_sites_and_edges() {
         }
     }
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn builtin_allocation_paths_direct_queries_build_only_retained_chains() {
+    use crate::ai::direct::{DirectCommand, DirectQueryOptions, DirectSession, SelectorFilter};
+    let directory = std::env::temp_dir().join(format!(
+        "willow-direct-builtin-chains-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("main.wi");
+    // Vary site count and depth independently. Include scalar-only bodies,
+    // mixed bodies, repeated calls, a shared leaf and a recursive root.
+    for n in [8, 64, 256] {
+        for depth in [2, 16, 64] {
+            for mixed in [false, true] {
+                let operation = if mixed {
+                    "s.len(); s.trim();"
+                } else {
+                    "s.len();"
+                };
+                let mut source = format!(
+                    "fn leaf(s: String) {{ {} }} fn chain0(s: String) {{ leaf(s); leaf(s); }}\n",
+                    operation.repeat(n)
+                );
+                for i in 1..depth {
+                    source.push_str(&format!(
+                        "fn chain{i}(s: String) {{ chain{}(s); }}\n",
+                        i - 1
+                    ));
+                }
+                source.push_str(&format!("fn left(s: String) {{ chain{}(s); }} fn right(s: String) {{ chain{}(s); }} fn root(s: String) {{ left(s); right(s); root(s); }} fn main() {{}}", depth-1, depth-1));
+                std::fs::write(&path, source).unwrap();
+                let snapshot = crate::CompilerSession::new(
+                    path.to_str().unwrap(),
+                    "",
+                    &crate::CompilerOptions::debug(),
+                    None,
+                )
+                .analysis_with_emitter(&mut crate::diagnostics::HumanEmitter)
+                .unwrap();
+                let id = snapshot
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "root")
+                    .unwrap()
+                    .id
+                    .clone();
+                let revision = snapshot.revision.clone();
+                let mut direct = DirectSession::new(snapshot).unwrap();
+                let raw_count = if mixed { 2 * n } else { n };
+                for verbose in [false, true] {
+                    for all in [false, true] {
+                        let before = direct.session.builtin_chain_entries;
+                        let result = direct
+                            .query_typed_with_options(
+                                DirectCommand::Effects,
+                                "root",
+                                &SelectorFilter::default(),
+                                DirectQueryOptions { all, verbose },
+                            )
+                            .unwrap();
+                        let effects = result.effects().unwrap();
+                        let total = if verbose {
+                            raw_count
+                        } else if mixed {
+                            n
+                        } else {
+                            0
+                        };
+                        let shown = if all { total } else { total.min(50) };
+                        let paths: Vec<_> = effects
+                            .effect_evidence
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .filter(|f| f.paths.is_some())
+                            .collect();
+                        assert_eq!(paths.len(), shown);
+                        assert_eq!(
+                            direct.session.builtin_chain_entries - before,
+                            shown * (depth + 3),
+                            "n={n}, depth={depth}, mixed={mixed}, verbose={verbose}, all={all}"
+                        );
+                        if total == 0 {
+                            assert!(effects.builtin_path_count.is_none());
+                        } else {
+                            let count = effects.builtin_path_count.as_ref().unwrap();
+                            assert_eq!(
+                                (count.total, count.shown, count.omitted),
+                                (total, shown, total - shown)
+                            );
+                        }
+                        assert!(
+                            paths
+                                .iter()
+                                .all(|fact| fact.call_chain.as_ref().unwrap().len() == depth + 3)
+                        );
+                        assert!(
+                            effects
+                                .compiler_witnesses
+                                .iter()
+                                .flatten()
+                                .flatten()
+                                .all(|f| f.paths.is_none())
+                        );
+                    }
+                }
+                // The original direct entry point also applies its default
+                // policy before expansion, not just the CLI options overload.
+                let before = direct.session.builtin_chain_entries;
+                let result = direct
+                    .query_typed(
+                        DirectCommand::Effects,
+                        "root",
+                        &SelectorFilter::default(),
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    result
+                        .effects()
+                        .unwrap()
+                        .effect_evidence
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .filter(|f| f.paths.is_some())
+                        .count(),
+                    if mixed { n.min(50) } else { 0 }
+                );
+                assert_eq!(
+                    direct.session.builtin_chain_entries - before,
+                    if mixed { n.min(50) * (depth + 3) } else { 0 }
+                );
+                // Reusing the same QuerySession must not leak presentation
+                // policy into the raw API or mutate the stored snapshot.
+                let before = direct.session.builtin_chain_entries;
+                let raw = direct.session.query(QueryRequest::Effects {
+                    revision,
+                    function: id,
+                });
+                assert_eq!(
+                    raw["result"]["effect_evidence"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|f| f.get("paths").is_some())
+                        .count(),
+                    raw_count
+                );
+                assert!(raw["result"].get("builtin_path_count").is_none());
+                assert_eq!(
+                    direct.session.builtin_chain_entries - before,
+                    raw_count * (depth + 3)
+                );
+                println!(
+                    "sites={raw_count}, depth={}, mixed={mixed}, default chain entries={}, raw chain entries={}",
+                    depth + 3,
+                    if mixed { n.min(50) * (depth + 3) } else { 0 },
+                    raw_count * (depth + 3)
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn builtin_allocation_paths_direct_policy_reaches_contextual_queries() {
+    use crate::ai::direct::{DirectCommand, DirectQueryOptions, DirectSession, SelectorFilter};
+    let directory = std::env::temp_dir().join(format!(
+        "willow-contextual-builtin-chains-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("main.wi");
+    std::fs::write(&path, format!("fn leaf(s: String) {{ {} }} fn invoke(f: fn(String) -> void, s: String) {{ f(s); }} fn root(s: String) {{ invoke(leaf, s); }} fn main() {{}}", "s.len(); s.trim();".repeat(64))).unwrap();
+    let snapshot = crate::CompilerSession::new(
+        path.to_str().unwrap(),
+        "",
+        &crate::CompilerOptions::debug(),
+        None,
+    )
+    .analysis_with_emitter(&mut crate::diagnostics::HumanEmitter)
+    .unwrap();
+    assert!(!snapshot.semantic.higher_order.is_empty());
+    let id = snapshot
+        .functions
+        .iter()
+        .find(|f| f.name == "root")
+        .unwrap()
+        .id
+        .clone();
+    let revision = snapshot.revision.clone();
+    let mut direct = DirectSession::new(snapshot).unwrap();
+    for verbose in [false, true] {
+        for all in [false, true] {
+            let before = direct.session.builtin_chain_entries;
+            let result = direct
+                .query_typed_with_options(
+                    DirectCommand::Effects,
+                    "root",
+                    &SelectorFilter::default(),
+                    DirectQueryOptions { all, verbose },
+                )
+                .unwrap();
+            let effects = result.effects().unwrap();
+            let count = effects.builtin_path_count.as_ref().unwrap();
+            let total = if verbose { 128 } else { 64 };
+            let shown = if all { total } else { 50 };
+            assert_eq!(
+                (count.total, count.shown, count.omitted),
+                (total, shown, total - shown)
+            );
+            let paths: Vec<_> = effects
+                .effect_evidence
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|f| f.paths.is_some())
+                .collect();
+            assert_eq!(paths.len(), shown);
+            assert_eq!(direct.session.builtin_chain_entries - before, shown * 3);
+        }
+    }
+    let before = direct.session.builtin_chain_entries;
+    let raw = direct.session.query(QueryRequest::Effects {
+        revision,
+        function: id,
+    });
+    assert_eq!(
+        raw["result"]["effect_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f.get("paths").is_some())
+            .count(),
+        128
+    );
+    assert_eq!(direct.session.builtin_chain_entries - before, 128 * 3);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn builtin_allocation_paths_deduplicate_and_count_before_capping() {
+    for n in [8, 64, 256] {
+        let facts: Vec<ExplainedEffect> = (0..n).flat_map(|i| {
+            let mut fact = ExplainedEffect::new(0, Witness::new(WitnessKind::BuiltinEffectPaths), "leaf".into());
+            fact.paths = Some(serde_json::from_value(json!({
+                "operation":"String.trim", "normal":{"may_allocate":"may"}, "panic":{"may_allocate":"none"},
+                "scope":"operation", "location":{"path":"source.wi","start":i,"end":i+1}
+            })).unwrap());
+            [fact.clone(), fact]
+        }).collect();
+        for all in [false, true] {
+            let mut facts = facts.clone();
+            let count = BuiltinPathOptions {
+                verbose: false,
+                all,
+            }
+            .retain(&mut facts)
+            .unwrap();
+            let shown = if all { n } else { n.min(50) };
+            assert_eq!(
+                (count.total, count.shown, count.omitted),
+                (n, shown, n - shown)
+            );
+            assert_eq!(facts.len(), shown);
+        }
+    }
 }
