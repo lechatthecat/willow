@@ -1107,3 +1107,80 @@ fn unresolved_external_aliases_do_not_multiply_path_storage_or_output() {
         }
     }
 }
+
+#[test]
+fn proposal_discovery_normalizes_standard_types_and_aliases_without_leaf_guessing() {
+    let mut f = fixture();
+    f["paths"]["90"] = json!({"crate_id":1,"path":["alloc","string","String"],"kind":"struct"});
+    f["paths"]["91"] = json!({"crate_id":1,"path":["core","option","Option"],"kind":"enum"});
+    let string = json!({"resolved_path":{"path":"String","id":90,"args":null}});
+    f["index"]["1"]["inner"]["function"]["sig"]["output"] = json!({"resolved_path":{"path":"Option","id":91,"args":{"angle_bracketed":{"args":[{"type":string}],"constraints":[]}}}});
+    let doc = parse(&f).unwrap();
+    let sig = doc.items.iter().find_map(|i| i.signature.as_ref()).unwrap();
+    assert!(sig.free_function);
+    assert!(
+        matches!(&sig.output, Type::Standard {name, arguments} if name == "Option" && matches!(&arguments[0], Type::Standard { name, .. } if name == "String"))
+    );
+    f["paths"]["90"]["path"] = json!(["another", "string", "String"]);
+    let doc = parse(&f).unwrap();
+    assert!(
+        matches!(&doc.items.iter().find_map(|i| i.signature.as_ref()).unwrap().output, Type::Standard { arguments, .. } if arguments[0] == Type::Unknown)
+    );
+    f["index"]["10"] = json!({"id":10,"crate_id":0,"name":"Number","visibility":"public","span":null,"inner":{"type_alias":{"type":{"primitive":"i64"},"generics":{"params":[],"where_predicates":[]}}}});
+    f["index"]["0"]["inner"]["module"]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(10));
+    f["paths"]["10"] = json!({"crate_id":0,"path":["fixture","Number"],"kind":"type_alias"});
+    f["index"]["1"]["inner"]["function"]["sig"]["output"] =
+        json!({"resolved_path":{"path":"Number","id":10,"args":null}});
+    let doc = parse(&f).unwrap();
+    assert_eq!(doc.type_paths.len(), 1);
+    assert_eq!(
+        doc.type_paths[0].alias,
+        Some(Type::Primitive { name: "i64".into() })
+    );
+    assert!(doc.type_paths[0].alias_public);
+}
+
+#[test]
+fn proposal_discovery_rejected_provider_type_categories_never_gain_authority() {
+    for ty in [
+        json!({"impl_trait":[]}),
+        json!({"dyn_trait":{"traits":[],"lifetime":null}}),
+        json!({"raw_pointer":{"is_mutable":false,"type":{"primitive":"i64"}}}),
+        json!({"function_pointer":{"sig":{"inputs":[],"output":null,"is_c_variadic":false},"generic_params":[],"header":{"is_const":false,"is_unsafe":false,"is_async":false,"abi":"Rust"}}}),
+        json!({"generic":"T"}),
+    ] {
+        let mut f = fixture();
+        f["index"]["1"]["inner"]["function"]["sig"]["output"] = ty;
+        let doc = parse(&f).unwrap();
+        assert_eq!(
+            doc.items
+                .iter()
+                .find_map(|i| i.signature.as_ref())
+                .unwrap()
+                .output,
+            Type::Unknown
+        );
+    }
+}
+
+#[test]
+fn proposal_discovery_where_clauses_and_lifetime_parameters_are_not_concrete() {
+    for generics in [
+        json!({"params":[], "where_predicates":[{"bound_predicate":{"type":{"primitive":"i64"},"bounds":[],"generic_params":[]}}]}),
+        json!({"params":[{"name":"'a","kind":{"lifetime":{"outlives":[]}}}], "where_predicates":[]}),
+    ] {
+        let mut f = fixture();
+        f["index"]["1"]["inner"]["function"]["generics"] = generics;
+        let doc = parse(&f).unwrap();
+        assert!(
+            !doc.items
+                .iter()
+                .find_map(|i| i.signature.as_ref())
+                .unwrap()
+                .generic_facts_known
+        );
+    }
+}

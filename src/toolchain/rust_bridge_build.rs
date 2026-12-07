@@ -16,6 +16,7 @@ use crate::project::{ProjectManifest, RustDependencySource, RustGitSelector};
 
 pub mod commands;
 pub mod discovery;
+pub mod proposals;
 pub mod review;
 pub mod sandbox;
 

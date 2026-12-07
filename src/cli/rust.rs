@@ -9,6 +9,8 @@ use willow_compiler::toolchain::rust_bridge_build::commands::{self, Mutation};
 use willow_compiler::toolchain::rust_bridge_build::{BridgeOptions, build_bridge, inspect_bridge};
 use willow_compiler::{BuildMode, CompilerOptions, toolchain::HostToolchain};
 
+mod proposals;
+
 struct WillowDiagnostics {
     human: bool,
     values: Vec<Value>,
@@ -49,6 +51,7 @@ impl willow_compiler::diagnostics::DiagnosticEmitter for WillowDiagnostics {
 
 #[derive(Debug)]
 pub(super) struct RustCommand {
+    proposal: Option<Box<proposals::Request>>,
     operation: String,
     selector: Option<String>,
     directory: PathBuf,
@@ -99,11 +102,15 @@ impl RustCommand {
                         | "update"
                         | "rust-bridge"
                         | "discover"
+                        | "propose"
                 ),
                 "unknown rust command `{operation}`"
             );
             operation.as_str()
         };
+        if operation == "propose" {
+            return proposals::Request::parse(args);
+        }
         let mut options = BridgeOptions::new(BuildMode::Debug)?;
         let mut directory = None;
         let mut format = None;
@@ -251,6 +258,7 @@ impl RustCommand {
             _ => None,
         };
         Ok(Self {
+            proposal: None,
             operation: operation.into(),
             selector,
             directory: directory.unwrap_or_else(|| ".".into()),
@@ -331,6 +339,9 @@ impl RustCommand {
         let (_, root) =
             project::find_project_manifest(&directory).context("no project.toml found")?;
         let project = ProjectManifest::load(&root.join("project.toml"))?;
+        if let Some(request) = &self.proposal {
+            return request.execute(&root, &project, &self.options, diagnostics);
+        }
         if let Some(request) = &self.discovery {
             let value = willow_compiler::toolchain::rust_bridge_build::discovery::discover(
                 &project,

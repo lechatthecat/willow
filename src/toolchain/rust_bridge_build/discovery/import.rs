@@ -263,6 +263,46 @@ struct Import<'a> {
     visits: usize,
 }
 impl Import<'_> {
+    fn standard_type(&mut self, id: u64, args: &Value) -> Result<Option<Type>> {
+        let Some(path) = self.provider.paths.get(&id) else {
+            return Ok(None);
+        };
+        if path.crate_id == self.local_crate {
+            return Ok(None);
+        }
+        let [krate, module, name] = path.path.as_slice() else {
+            return Ok(None);
+        };
+        let name = match (krate.as_str(), module.as_str(), name.as_str()) {
+            ("alloc", "string", "String") => "String",
+            ("alloc", "vec", "Vec") => "Vec",
+            ("core", "option", "Option") => "Option",
+            ("core", "result", "Result") => "Result",
+            _ => return Ok(None),
+        };
+        let mut arguments = Vec::new();
+        if !args.is_null() {
+            let Some(angle) = args.get("angle_bracketed") else {
+                return Ok(None);
+            };
+            if angle["constraints"]
+                .as_array()
+                .is_none_or(|v| !v.is_empty())
+            {
+                return Ok(None);
+            }
+            for arg in angle["args"].as_array().ok_or_else(invalid)? {
+                let Some(ty) = arg.get("type") else {
+                    return Ok(None);
+                };
+                arguments.push(self.type_ref(ty)?);
+            }
+        }
+        Ok(Some(Type::Standard {
+            name: name.into(),
+            arguments,
+        }))
+    }
     fn type_ref(&mut self, value: &Value) -> Result<Type> {
         if value.as_object().is_none_or(|v| v.len() != 1) {
             return Err(invalid());
@@ -339,6 +379,9 @@ impl Import<'_> {
                 .map(|i| i.crate_id)
                 .or_else(|| self.provider.paths.get(&id).map(|p| p.crate_id))
                 == Some(self.local_crate);
+            if !local && let Some(ty) = self.standard_type(id, &reference["args"])? {
+                return Ok(ty);
+            }
             // A rustdoc crate ID/path is not a Cargo package/version identity.
             // Unknown is not an equality claim between two foreign types.
             if !local || !reference["args"].is_null() {
@@ -355,6 +398,8 @@ impl Import<'_> {
                     TypePath {
                         identity: path_identity.clone(),
                         path: self.paths.get(&id).ok_or_else(invalid)?.clone(),
+                        alias: None,
+                        alias_public: false,
                     },
                 );
             }
@@ -369,7 +414,7 @@ impl Import<'_> {
         self.partial = true;
         Ok(Type::Unknown)
     }
-    fn signature(&mut self, body: &Value) -> Result<Signature> {
+    fn signature(&mut self, body: &Value, free_function: bool) -> Result<Signature> {
         let sig = &body["sig"];
         let inputs = sig["inputs"]
             .as_array()
@@ -405,6 +450,7 @@ impl Import<'_> {
             }
         };
         Ok(Signature {
+            free_function,
             inputs,
             output,
             is_async: boolean(&header["is_async"])?,
@@ -647,6 +693,58 @@ pub(super) fn normalize_with_root(
     }
     let mut items = Vec::new();
     let mut ids = HashMap::new();
+    // Module containment is the proof of a free function; an impl/trait path
+    // that happens to look callable does not confer that proof.
+    let mut free_functions = HashSet::new();
+    for (&id, children) in &graph.containment {
+        if body(provider.index.get(&id).ok_or_else(invalid)?)?.0 == "module" {
+            free_functions.extend(children.iter().copied());
+        }
+    }
+    // Rust `use` can name a free function, but cannot import an associated
+    // function out of a type/trait. This also proves functions whose private
+    // containing module rustdoc stripped from the containment graph.
+    for &(target, glob) in graph.exports.values() {
+        if !glob
+            && provider
+                .index
+                .get(&target)
+                .is_some_and(|i| body(i).is_ok_and(|(k, _)| k == "function"))
+        {
+            free_functions.insert(target);
+        }
+    }
+    // Resolve aliases once after all canonical paths have been indexed. A
+    // reference stores only the identity, so cycles do not recurse on import.
+    for (&id, item) in &provider.index {
+        let (kind, value) = body(item)?;
+        if kind != "type_alias" {
+            continue;
+        }
+        let Some(key) = state.path_keys.get(&id).cloned() else {
+            continue;
+        };
+        let concrete = value["generics"]["params"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+            && value["generics"]["where_predicates"]
+                .as_array()
+                .is_some_and(Vec::is_empty);
+        let alias = if concrete {
+            Some(state.type_ref(&value["type"])?)
+        } else {
+            None
+        };
+        state.type_paths.insert(
+            key.clone(),
+            TypePath {
+                identity: key,
+                path: state.paths.get(&id).ok_or_else(invalid)?.clone(),
+                alias,
+                alias_public: graph.visibility.get(&id) == Some(&Visibility::Public),
+            },
+        );
+    }
     let mut unique = HashSet::new();
     for (&id, item) in &provider.index {
         if item.crate_id != state.local_crate {
@@ -678,7 +776,10 @@ pub(super) fn normalize_with_root(
         let (kind, value) = (provider_kind, value);
         let (kind, signature) = match kind {
             "module" => (Kind::Module, None),
-            "function" => (Kind::Function, Some(state.signature(value)?)),
+            "function" => (
+                Kind::Function,
+                Some(state.signature(value, free_functions.contains(&id))?),
+            ),
             "use" => match value.get("id").ok_or_else(invalid)? {
                 Value::Null => {
                     state.partial = true;
@@ -853,12 +954,32 @@ pub(super) fn normalize_with_root(
             stable
         };
         reexports.push(Reexport {
+            unambiguous: !glob || graph.safe_globs.contains(&id),
             from: from.identity.clone(),
             target,
             visibility: from.visibility.clone(),
             glob,
         });
     }
+    // Retain module edges even when rustdoc strips a private module path.
+    // Public glob proposals need these edges to prove the callable route.
+    let mut module_children = Vec::new();
+    for (&parent, children) in &graph.containment {
+        let Some(&index) = ids.get(&parent) else {
+            continue;
+        };
+        if items[index].kind != Kind::Module {
+            continue;
+        }
+        module_children.push(ModuleChildren {
+            parent: items[index].identity.clone(),
+            children: children
+                .iter()
+                .filter_map(|id| ids.get(id).map(|&index| items[index].identity.clone()))
+                .collect(),
+        });
+    }
+    module_children.sort_unstable_by(|a, b| a.parent.cmp(&b.parent));
     items.extend(external_items);
     items.sort_unstable_by(|a, b| a.identity.cmp(&b.identity));
     reexports.sort_unstable_by(|a, b| a.from.cmp(&b.from));
@@ -867,6 +988,7 @@ pub(super) fn normalize_with_root(
     let partial = state.partial;
     let visits = state.visits;
     Ok(Document {
+        module_children,
         schema: SCHEMA,
         identity,
         completeness: if partial {

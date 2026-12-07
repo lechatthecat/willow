@@ -1,0 +1,5 @@
+[project]
+name = "rust_api_proposals"
+version = "0.1.0"
+[rust-dependencies]
+proposal_api = { path = "native" }

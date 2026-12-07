@@ -26,44 +26,11 @@
     "provider_digest": "<provider digest>",
     "provider_format": 61,
     "provider_version": "rustdoc fixture",
-    "schema": 1,
+    "schema": 2,
     "source_digest": "41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d",
     "target": "x86_64-unknown-linux-gnu"
   },
   "items": [
-    {
-      "identity": "54031a73e2747d4f87d17d1213532b4bc5280efe050377afcdcb23eb14720952",
-      "kind": "function",
-      "location": null,
-      "namespace": "value",
-      "path": [
-        "fixture",
-        "double"
-      ],
-      "path_known": true,
-      "provenance": "rustdoc_json",
-      "publicly_reachable": true,
-      "reachability_known": true,
-      "signature": {
-        "abi": "Rust",
-        "generic_facts_known": true,
-        "inputs": [
-          {
-            "kind": "primitive",
-            "name": "u64"
-          }
-        ],
-        "is_async": false,
-        "is_const": false,
-        "is_unsafe": false,
-        "output": {
-          "kind": "primitive",
-          "name": "u64"
-        },
-        "variadic": false
-      },
-      "visibility": "public"
-    },
     {
       "identity": "6736b3ab50cd222dcffc5ca4e8db2d0ae8b237179c8dd178f7c8e71d075ad63e",
       "kind": "reexport",
@@ -81,14 +48,13 @@
       "visibility": "public"
     },
     {
-      "identity": "7e2a3da0d7c67e0c372301e496a831e787e18d28ab97bf4abbb3d3362f385381",
+      "identity": "92ed32fb8d34bcd3d79a4aac9897f5845dbf591af0a398efa5e1954f2c82adae",
       "kind": "function",
       "location": null,
       "namespace": "value",
       "path": [
         "fixture",
-        "hidden",
-        "inside"
+        "double"
       ],
       "path_known": true,
       "provenance": "rustdoc_json",
@@ -96,6 +62,7 @@
       "reachability_known": true,
       "signature": {
         "abi": "Rust",
+        "free_function": true,
         "generic_facts_known": true,
         "inputs": [
           {
@@ -160,22 +127,76 @@
       "reachability_known": true,
       "signature": null,
       "visibility": "public"
+    },
+    {
+      "identity": "f52eedb32f1ee2c0df8368c8277ec516457d66aed0ce99821c2037d61dd5357d",
+      "kind": "function",
+      "location": null,
+      "namespace": "value",
+      "path": [
+        "fixture",
+        "hidden",
+        "inside"
+      ],
+      "path_known": true,
+      "provenance": "rustdoc_json",
+      "publicly_reachable": true,
+      "reachability_known": true,
+      "signature": {
+        "abi": "Rust",
+        "free_function": true,
+        "generic_facts_known": true,
+        "inputs": [
+          {
+            "kind": "primitive",
+            "name": "u64"
+          }
+        ],
+        "is_async": false,
+        "is_const": false,
+        "is_unsafe": false,
+        "output": {
+          "kind": "primitive",
+          "name": "u64"
+        },
+        "variadic": false
+      },
+      "visibility": "public"
+    }
+  ],
+  "module_children": [
+    {
+      "children": [
+        "f52eedb32f1ee2c0df8368c8277ec516457d66aed0ce99821c2037d61dd5357d"
+      ],
+      "parent": "a3d05d0b31a5123f026a60e0f3a937d66f10b596ce11876f7222a90be42cde99"
+    },
+    {
+      "children": [
+        "92ed32fb8d34bcd3d79a4aac9897f5845dbf591af0a398efa5e1954f2c82adae",
+        "e133a2c2f70d5ea3cff8ad8c95c437559ce3f276e6e37c471334831d45a98e6f",
+        "a3d05d0b31a5123f026a60e0f3a937d66f10b596ce11876f7222a90be42cde99",
+        "6736b3ab50cd222dcffc5ca4e8db2d0ae8b237179c8dd178f7c8e71d075ad63e"
+      ],
+      "parent": "ba0668856c35ac3eb91c6697137e47e9db3caf223d970f08a91bc5e0359439ae"
     }
   ],
   "reexports": [
     {
       "from": "6736b3ab50cd222dcffc5ca4e8db2d0ae8b237179c8dd178f7c8e71d075ad63e",
       "glob": false,
-      "target": "7e2a3da0d7c67e0c372301e496a831e787e18d28ab97bf4abbb3d3362f385381",
+      "target": "f52eedb32f1ee2c0df8368c8277ec516457d66aed0ce99821c2037d61dd5357d",
+      "unambiguous": true,
       "visibility": "public"
     },
     {
       "from": "e133a2c2f70d5ea3cff8ad8c95c437559ce3f276e6e37c471334831d45a98e6f",
       "glob": false,
-      "target": "54031a73e2747d4f87d17d1213532b4bc5280efe050377afcdcb23eb14720952",
+      "target": "92ed32fb8d34bcd3d79a4aac9897f5845dbf591af0a398efa5e1954f2c82adae",
+      "unambiguous": true,
       "visibility": "public"
     }
   ],
-  "schema": 1,
+  "schema": 2,
   "type_paths": []
 }

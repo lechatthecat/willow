@@ -10,7 +10,7 @@ mod tests;
 pub use collect::{Request, discover};
 pub use import::normalize;
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 pub const PROVIDER_FORMAT: u32 = 61;
 
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +87,11 @@ pub enum Type {
         path_identity: String,
         package: Option<String>,
     },
+    /// Canonical standard-library definitions, never inferred from a leaf name.
+    Standard {
+        name: String,
+        arguments: Vec<Type>,
+    },
     Unknown,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,10 +99,13 @@ pub enum Type {
 pub struct TypePath {
     pub identity: String,
     pub path: Vec<String>,
+    pub alias: Option<Type>,
+    pub alias_public: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Signature {
+    pub free_function: bool,
     pub inputs: Vec<Type>,
     pub output: Type,
     pub is_async: bool,
@@ -191,6 +199,7 @@ pub struct Item {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Reexport {
+    pub unambiguous: bool,
     pub from: String,
     pub target: String,
     pub visibility: Visibility,
@@ -205,7 +214,14 @@ pub enum Completeness {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct ModuleChildren {
+    pub parent: String,
+    pub children: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Document {
+    pub module_children: Vec<ModuleChildren>,
     pub schema: u32,
     pub identity: Identity,
     pub completeness: Completeness,

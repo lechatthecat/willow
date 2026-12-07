@@ -1,0 +1,9 @@
+import proposed;
+fn main() {
+    println(proposed::scalar(40, 1.0, true));
+    println(proposed::text("proposal"));
+    println(proposed::borrowed("copy", [(1).checked_to_u8().unwrap(), (2).checked_to_u8().unwrap()]));
+    println(proposed::bytes([(1).checked_to_u8().unwrap(), (2).checked_to_u8().unwrap()]).len());
+    println(proposed::exported(41));
+    proposed::unit();
+}
