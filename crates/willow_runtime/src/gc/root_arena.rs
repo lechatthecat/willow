@@ -372,6 +372,53 @@ pub(crate) fn publish_native_reference(value: *mut u8) {
     }
 }
 
+/// Callback roots have a fixed runtime owner and can be released by unattached
+/// threads. Keep this cold ownership path separate from scoped mutator roots.
+pub(crate) struct CallbackRoot {
+    cell: Box<GcRootCell>,
+    owner: &'static crate::runtime::Runtime,
+}
+
+pub(crate) fn callback_mutator_registered() -> bool {
+    safepoint::current_thread_is_registered()
+}
+
+impl CallbackRoot {
+    pub(crate) fn new(value: *mut u8) -> Self {
+        let owner = crate::runtime::current();
+        let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+        publish::publish_in(owner, value, PublicationPoint::RuntimeRoot, false);
+        let cell = Box::new(GcRootCell(std::sync::atomic::AtomicPtr::new(value)));
+        // SAFETY: registration occurs on the owning mutator, and this stable
+        // cell remains alive until removal in Drop.
+        unsafe { root::add_runtime_root_slot_in(owner, cell.0.as_ptr()) };
+        Self { cell, owner }
+    }
+
+    pub(crate) fn load(&self) -> *mut u8 {
+        self.cell.0.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for CallbackRoot {
+    fn drop(&mut self) {
+        let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+        // A foreign destructor must serialize with relocation, even when its
+        // default TLS owner happens to equal this root's owner. Registered
+        // mutators instead participate in the existing stop handshake.
+        let _coord = (!safepoint::current_thread_is_registered_in(&self.owner.gc))
+            .then(|| willow_abi::sync::recover_lock(self.owner.gc.coord.0.lock()));
+        barrier::satb_delete_in(self.owner, self.load());
+        // Registration may be buffered on the creating mutator. A signed
+        // removal joins that delta at the next stop without dereferencing the
+        // now retired slot. This is the same registry protocol as scoped roots.
+        self.owner
+            .gc
+            .runtime_root_slots
+            .adjust(self.cell.0.as_ptr().cast(), -1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

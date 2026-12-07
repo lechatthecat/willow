@@ -2551,3 +2551,10 @@ mod runnext_tests;
 #[cfg(test)]
 #[path = "scheduler_compensation_tests.rs"]
 mod compensation_tests;
+
+/// Native callback producers carry their selected scheduler, not the foreign
+/// thread's TLS runtime. Waking touches native scheduler metadata only.
+pub(crate) fn wake_callback_task(owner: &'static crate::runtime::Runtime, id: u64) {
+    let components = owner.scheduler().components();
+    wake_task_in(&components.tasks, &components.run_queues, id);
+}

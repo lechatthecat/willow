@@ -21,6 +21,10 @@ name = "gc_acceptance"
 # Spool consumer gating and fault injection exist only with this feature.
 required-features = ["gc-acceptance-faults"]
 
+[[example]]
+name = "retained_callbacks"
+path = "../../example/retained_callbacks.rs"
+
 [dependencies]
 wasmi = { version = "=2.0.0", default-features = false, features = ["std", "validate", "portable-dispatch"] }
 sha2 = "0.11.0"

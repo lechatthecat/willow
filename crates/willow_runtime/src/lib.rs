@@ -85,6 +85,7 @@ pub mod async_mutex;
 pub mod async_rwlock;
 pub mod atomic;
 pub mod blocking;
+pub mod callbacks;
 pub mod cancellation;
 pub mod channel;
 mod compiler_frame;
