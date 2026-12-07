@@ -1,0 +1,5 @@
+[project]
+name = "api_discovery_example"
+version = "0.1.0"
+[rust-dependencies]
+discovery_math = { path = "native", features = ["double"] }

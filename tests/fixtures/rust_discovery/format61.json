@@ -1,0 +1,179 @@
+{
+  "root": 0,
+  "format_version": 61,
+  "target": {
+    "triple": "x86_64-unknown-linux-gnu",
+    "target_features": []
+  },
+  "index": {
+    "0": {
+      "id": 0,
+      "crate_id": 0,
+      "name": "fixture",
+      "visibility": "public",
+      "span": null,
+      "inner": {
+        "module": {
+          "items": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "is_crate": true,
+          "is_stripped": false
+        }
+      }
+    },
+    "1": {
+      "id": 1,
+      "crate_id": 0,
+      "name": "double",
+      "visibility": "public",
+      "span": null,
+      "inner": {
+        "function": {
+          "sig": {
+            "inputs": [
+              [
+                "value",
+                {
+                  "primitive": "u64"
+                }
+              ]
+            ],
+            "output": {
+              "primitive": "u64"
+            },
+            "is_c_variadic": false
+          },
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "header": {
+            "is_const": false,
+            "is_unsafe": false,
+            "is_async": false,
+            "abi": "Rust"
+          }
+        }
+      }
+    },
+    "2": {
+      "id": 2,
+      "crate_id": 0,
+      "name": null,
+      "visibility": "public",
+      "span": null,
+      "inner": {
+        "use": {
+          "name": "twice",
+          "source": "double",
+          "id": 1,
+          "is_glob": false
+        }
+      }
+    },
+    "3": {
+      "id": 3,
+      "crate_id": 0,
+      "name": "hidden",
+      "visibility": "default",
+      "span": null,
+      "inner": {
+        "module": {
+          "items": [
+            5
+          ],
+          "is_crate": false,
+          "is_stripped": false
+        }
+      }
+    },
+    "4": {
+      "id": 4,
+      "crate_id": 0,
+      "name": null,
+      "visibility": "public",
+      "span": null,
+      "inner": {
+        "use": {
+          "name": "exposed",
+          "source": "hidden::inside",
+          "id": 5,
+          "is_glob": false
+        }
+      }
+    },
+    "5": {
+      "id": 5,
+      "crate_id": 0,
+      "name": "inside",
+      "visibility": "public",
+      "span": null,
+      "inner": {
+        "function": {
+          "sig": {
+            "inputs": [
+              [
+                "value",
+                {
+                  "primitive": "u64"
+                }
+              ]
+            ],
+            "output": {
+              "primitive": "u64"
+            },
+            "is_c_variadic": false
+          },
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "header": {
+            "is_const": false,
+            "is_unsafe": false,
+            "is_async": false,
+            "abi": "Rust"
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "0": {
+      "crate_id": 0,
+      "path": [
+        "fixture"
+      ],
+      "kind": "module"
+    },
+    "1": {
+      "crate_id": 0,
+      "path": [
+        "fixture",
+        "double"
+      ],
+      "kind": "function"
+    },
+    "3": {
+      "crate_id": 0,
+      "path": [
+        "fixture",
+        "hidden"
+      ],
+      "kind": "module"
+    },
+    "5": {
+      "crate_id": 0,
+      "path": [
+        "fixture",
+        "hidden",
+        "inside"
+      ],
+      "kind": "function"
+    }
+  }
+}

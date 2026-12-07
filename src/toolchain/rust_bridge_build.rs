@@ -15,6 +15,7 @@ use crate::BuildMode;
 use crate::project::{ProjectManifest, RustDependencySource, RustGitSelector};
 
 pub mod commands;
+pub mod discovery;
 pub mod review;
 pub mod sandbox;
 

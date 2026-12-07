@@ -1,0 +1,181 @@
+{
+  "binding_authority": "compiled_explicit_adapter",
+  "completeness": "complete",
+  "diagnostics": [],
+  "graph_visits": 121,
+  "identity": {
+    "cargo_version": "cargo fixture",
+    "cfg": [
+      "unix"
+    ],
+    "cfg_complete": true,
+    "compiler_version": "rustc fixture",
+    "features": [
+      "enabled"
+    ],
+    "lock_digest": "0c030586945fe504b604ecc2e875c38ede400cd5cd73da9730302162e6b02c6f",
+    "package": {
+      "aliases": [
+        "renamed"
+      ],
+      "identity": "154e418be39324f979b6e073cb6111079d3b2db5cbb1f1c54f38f8810851b652",
+      "name": "fixture",
+      "version": "1.0.0"
+    },
+    "policy_digest": "8e2c7ac508139a02af859de64a4743c1f3946837279332c35ec8f5ddf20654ae",
+    "provider_digest": "<provider digest>",
+    "provider_format": 61,
+    "provider_version": "rustdoc fixture",
+    "schema": 1,
+    "source_digest": "41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d",
+    "target": "x86_64-unknown-linux-gnu"
+  },
+  "items": [
+    {
+      "identity": "54031a73e2747d4f87d17d1213532b4bc5280efe050377afcdcb23eb14720952",
+      "kind": "function",
+      "location": null,
+      "namespace": "value",
+      "path": [
+        "fixture",
+        "double"
+      ],
+      "path_known": true,
+      "provenance": "rustdoc_json",
+      "publicly_reachable": true,
+      "reachability_known": true,
+      "signature": {
+        "abi": "Rust",
+        "generic_facts_known": true,
+        "inputs": [
+          {
+            "kind": "primitive",
+            "name": "u64"
+          }
+        ],
+        "is_async": false,
+        "is_const": false,
+        "is_unsafe": false,
+        "output": {
+          "kind": "primitive",
+          "name": "u64"
+        },
+        "variadic": false
+      },
+      "visibility": "public"
+    },
+    {
+      "identity": "6736b3ab50cd222dcffc5ca4e8db2d0ae8b237179c8dd178f7c8e71d075ad63e",
+      "kind": "reexport",
+      "location": null,
+      "namespace": "value",
+      "path": [
+        "fixture",
+        "exposed"
+      ],
+      "path_known": true,
+      "provenance": "rustdoc_json",
+      "publicly_reachable": true,
+      "reachability_known": true,
+      "signature": null,
+      "visibility": "public"
+    },
+    {
+      "identity": "7e2a3da0d7c67e0c372301e496a831e787e18d28ab97bf4abbb3d3362f385381",
+      "kind": "function",
+      "location": null,
+      "namespace": "value",
+      "path": [
+        "fixture",
+        "hidden",
+        "inside"
+      ],
+      "path_known": true,
+      "provenance": "rustdoc_json",
+      "publicly_reachable": true,
+      "reachability_known": true,
+      "signature": {
+        "abi": "Rust",
+        "generic_facts_known": true,
+        "inputs": [
+          {
+            "kind": "primitive",
+            "name": "u64"
+          }
+        ],
+        "is_async": false,
+        "is_const": false,
+        "is_unsafe": false,
+        "output": {
+          "kind": "primitive",
+          "name": "u64"
+        },
+        "variadic": false
+      },
+      "visibility": "public"
+    },
+    {
+      "identity": "a3d05d0b31a5123f026a60e0f3a937d66f10b596ce11876f7222a90be42cde99",
+      "kind": "module",
+      "location": null,
+      "namespace": "type",
+      "path": [
+        "fixture",
+        "hidden"
+      ],
+      "path_known": true,
+      "provenance": "rustdoc_json",
+      "publicly_reachable": false,
+      "reachability_known": true,
+      "signature": null,
+      "visibility": "private"
+    },
+    {
+      "identity": "ba0668856c35ac3eb91c6697137e47e9db3caf223d970f08a91bc5e0359439ae",
+      "kind": "module",
+      "location": null,
+      "namespace": "type",
+      "path": [
+        "fixture"
+      ],
+      "path_known": true,
+      "provenance": "rustdoc_json",
+      "publicly_reachable": true,
+      "reachability_known": true,
+      "signature": null,
+      "visibility": "public"
+    },
+    {
+      "identity": "e133a2c2f70d5ea3cff8ad8c95c437559ce3f276e6e37c471334831d45a98e6f",
+      "kind": "reexport",
+      "location": null,
+      "namespace": "value",
+      "path": [
+        "fixture",
+        "twice"
+      ],
+      "path_known": true,
+      "provenance": "rustdoc_json",
+      "publicly_reachable": true,
+      "reachability_known": true,
+      "signature": null,
+      "visibility": "public"
+    }
+  ],
+  "reexports": [
+    {
+      "from": "6736b3ab50cd222dcffc5ca4e8db2d0ae8b237179c8dd178f7c8e71d075ad63e",
+      "glob": false,
+      "target": "7e2a3da0d7c67e0c372301e496a831e787e18d28ab97bf4abbb3d3362f385381",
+      "visibility": "public"
+    },
+    {
+      "from": "e133a2c2f70d5ea3cff8ad8c95c437559ce3f276e6e37c471334831d45a98e6f",
+      "glob": false,
+      "target": "54031a73e2747d4f87d17d1213532b4bc5280efe050377afcdcb23eb14720952",
+      "visibility": "public"
+    }
+  ],
+  "schema": 1,
+  "type_paths": []
+}

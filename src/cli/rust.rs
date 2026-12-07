@@ -55,6 +55,7 @@ pub(super) struct RustCommand {
     pub(super) format: OutputFormat,
     options: BridgeOptions,
     mutation: Option<Box<Mutation>>,
+    discovery: Option<willow_compiler::toolchain::rust_bridge_build::discovery::Request>,
 }
 
 /// Discover native source presence using
@@ -90,7 +91,14 @@ impl RustCommand {
             ensure!(
                 matches!(
                     operation.as_str(),
-                    "check" | "metadata" | "tree" | "add" | "remove" | "update" | "rust-bridge"
+                    "check"
+                        | "metadata"
+                        | "tree"
+                        | "add"
+                        | "remove"
+                        | "update"
+                        | "rust-bridge"
+                        | "discover"
                 ),
                 "unknown rust command `{operation}`"
             );
@@ -103,9 +111,31 @@ impl RustCommand {
         let mut name = None;
         let mut spec = RustDependencySpec::default();
         let mut breaking = false;
+        let mut provider_toolchain = None;
+        let mut discovery_package = None;
         while let Some(arg) = args.next() {
             let (key, inline) = super::request::split_option(arg);
             match key {
+                "--provider-toolchain" | "--package" | "--target" if operation == "discover" => {
+                    let value = inline
+                        .or_else(|| args.next().map(String::as_str))
+                        .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                        .with_context(|| format!("missing {key} value"))?;
+                    match key {
+                        "--provider-toolchain" => ensure!(
+                            provider_toolchain.replace(PathBuf::from(value)).is_none(),
+                            "duplicate {key}"
+                        ),
+                        "--package" => ensure!(
+                            discovery_package.replace(value.to_owned()).is_none(),
+                            "duplicate {key}"
+                        ),
+                        _ => ensure!(
+                            options.target.replace(value.to_owned()).is_none(),
+                            "duplicate {key}"
+                        ),
+                    }
+                }
                 "--dry-run" if operation == "update" && inline.is_none() => {
                     ensure!(!options.read_only, "duplicate --dry-run");
                     options.read_only = true;
@@ -227,6 +257,15 @@ impl RustCommand {
             format: format.unwrap_or_default(),
             options,
             mutation: mutation.map(Box::new),
+            discovery: if operation == "discover" {
+                Some(willow_compiler::toolchain::rust_bridge_build::discovery::Request {
+                    toolchain: provider_toolchain.ok_or_else(|| willow_compiler::package::CommandError::new("DiscoveryUnavailable", "--provider-toolchain must select an installed toolchain directory; use an explicit Rust adapter"))?,
+                    package: discovery_package.context("rust discover requires --package ALIAS_OR_ID")?,
+                    limits: Default::default(),
+                })
+            } else {
+                None
+            },
         })
     }
 
@@ -292,6 +331,17 @@ impl RustCommand {
         let (_, root) =
             project::find_project_manifest(&directory).context("no project.toml found")?;
         let project = ProjectManifest::load(&root.join("project.toml"))?;
+        if let Some(request) = &self.discovery {
+            let value = willow_compiler::toolchain::rust_bridge_build::discovery::discover(
+                &project,
+                &root,
+                &self.options,
+                request,
+            )?;
+            // Discovery is a structured inspection document in every format.
+            super::write_machine_output(&value)?;
+            return Ok(0);
+        }
         let mut enabled = !project.rust_dependencies.is_empty();
         let entry = project.entry_point(&root);
         let mut snapshot = if (self.operation == "check"
