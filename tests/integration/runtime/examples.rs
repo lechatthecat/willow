@@ -1305,7 +1305,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         (
             "example/defer_cleanup.wi",
-            "closed db\n42\nclosed db\nread failed\n0\n0\n1\n10\nbye\n",
+            "2\n1\nclosed db\n42\nclosed db\nread failed\n0\n0\n1\n10\nbye\n",
         ),
         (
             "example/defer_result_handling.wi",
@@ -2409,6 +2409,24 @@ fn test_array_fast_paths_example() {
     let (out, ok) = compile_file_and_run(path);
     assert!(ok, "{path} failed to compile or run");
     assert_eq!(out, *expected);
+}
+
+#[test]
+fn test_defer_documentation_examples() {
+    for path in [
+        "example/defer_cleanup.wi",
+        "example/defer_panic_termination.wi",
+        "example/panic_recover_service.wi",
+        "example/panic_format.wi",
+    ] {
+        let (_, expected) = runnable_example_cases()
+            .iter()
+            .find(|(entry, _)| *entry == path)
+            .expect("defer documentation example must be cataloged");
+        let (out, ok) = compile_file_and_run(path);
+        assert!(ok, "{path}: {out}");
+        assert_eq!(out, *expected, "{path}");
+    }
 }
 
 #[test]

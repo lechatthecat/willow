@@ -17,7 +17,7 @@
 //   * a recovered scope resumes after itself, so state assigned inside the
 //     scope keeps whatever value it had when the panic happened;
 //   * one task cannot recover another task's panic;
-//   * an unrecovered panic reports its call stack (and async chain) and aborts.
+//   * an unrecovered panic reports the failure and exits with status 101.
 
 class Request {
     pub id: i64;

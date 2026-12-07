@@ -4,8 +4,8 @@
 // (i64, f64, bool, String); `{:.17g}` / `{:.16f}` / `{:.6f}` keep their fixed
 // f64 formatting; `{{` and `}}` are literal braces.
 //
-// `panic(spec, args...)` shares the same engine, then reports a located
-// runtime panic and aborts:
+// `panic(spec, args...)` shares the same engine and unwinds through defers.
+// If unrecovered, it reports the runtime panic and exits with status 101:
 //
 //     panic("age out of range: {}", input);
 //     // runtime panic: age out of range: 200 at file:line:col

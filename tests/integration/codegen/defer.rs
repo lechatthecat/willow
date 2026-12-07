@@ -1,20 +1,20 @@
 use super::*;
 
-// ── defer (deferred action checking, sync Phase 2) ─────────────────────────────────────
+// ── defer (deferred action checking) ─────────────────────────────────────
 // Scope-based (Zig-style, per-iteration in loops), LIFO, operands evaluated
-// at registration. Runs on: fallthrough, return, `?`, break, continue. Not
-// on panic (abort, no unwind). 20 perspectives: 1 runs at scope end, 2 LIFO
+// at registration. Runs on: fallthrough, return, `?`, break, continue, panic
+// unwind and cancellation. Perspectives: 1 runs at scope end, 2 LIFO
 // order, 3 runs before return's caller observes (value computed first),
 // 4 args evaluated at registration, 5 receiver evaluated at registration,
 // 6 method-call defer, 7 print defer, 8 `?` propagation runs defers,
 // 9 Ok-path `?` does NOT early-run them, 10 break flushes loop-scope
 // defers, 11 continue flushes per-iteration defers, 12 loop body defer runs
 // EACH iteration, 13 nested scopes flush inner-first, 14 inner-scope defer
-// runs at inner exit not fn end, 15 non-call rejected E0905, 16 async fn
-// defer rejected E0905, 17 GC stress with String operands (rooted slots),
+// runs at inner exit not fn end, 15 non-call rejected E0905,
+// 17 GC stress with String operands (rooted slots),
 // 18 defer in main with Result main, 19 class method named `close` resolves
 // to the class (not the channel builtin) — found via defer, 20 defer does
-// NOT run on panic.
+// run during panic unwind.
 
 #[test]
 fn dfr_01_scope_end() {
@@ -185,11 +185,9 @@ fn dfr_20_runs_before_unhandled_panic_finishes() {
     assert!(out.contains("runtime panic: stop"), "{out}");
 }
 
-// Review fixes on sync defer: two silent-misbehavior holes
-// closed as compile errors. 21 reference args would mutate the hidden
-// registration-time COPY, not the caller's variable; 22 an async callee
-// would only SPAWN a task at scope exit (cleanup body never driven);
-// 23 same for Future-returning runtime calls (sleep).
+// 21 reference arguments are rejected because they would mutate a hidden
+// registration-time copy; 22 explicit spawn runs at scope exit;
+// 23 a normal deferred block can wait for sleep before the outer scope resumes.
 
 #[test]
 fn dfr_21_reference_arg_rejected() {

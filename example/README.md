@@ -29,6 +29,46 @@ Interactive or intentionally non-terminating examples should contain:
 
 Manual examples remain runnable, but the automated example catalog does not execute them.
 
+## Deferred cleanup
+
+`defer` registers cleanup for the enclosing lexical scope. Registered actions
+run once, in reverse registration order (LIFO), when that scope exits through
+fallthrough, `return`, `?` propagation, `break`, or `continue`. A loop-body defer
+runs at the end of each iteration.
+
+For `defer f(x)`, the arguments are evaluated **at registration time**; a method
+call also evaluates its receiver then. The call itself runs at scope exit.
+For `defer { f(x); }`, the block runs **at scope exit**, so it reads the value
+of `x` then:
+
+```willow
+fn show(value: i64) { println(value); }
+
+fn main() {
+    let mut x = 1;
+    defer show(x);     // Saves 1 now.
+    defer { show(x); } // Reads 2 at exit; runs first because defers are LIFO.
+    x = 2;
+}
+```
+
+This prints `2`, then `1`. The runnable
+[`defer_cleanup.wi`](defer_cleanup.wi) includes this contrast.
+Saving a receiver or argument does not deep-copy a referenced object; later
+mutations to that object's fields remain visible to the deferred call.
+
+Registered defers also run during **panic unwinding and task cancellation**.
+An inline deferred block or match can call `recover()` to consume a panic;
+execution resumes after the lexical scope that owns the defers. A helper
+function called by a defer cannot recover its caller's panic, and cancellation
+is not a panic that `recover()` can clear. An unrecovered panic reports the
+failure and exits the program with status 101 after cleanup. Normal cleanup
+may wait, but language waits while a panic remains unrecovered are rejected.
+After `recover()` consumes the panic, ordinary waiting is allowed again.
+See [`async_defer.wi`](async_defer.wi),
+[`defer_panic_termination.wi`](defer_panic_termination.wi), and
+[`panic_recover_service.wi`](panic_recover_service.wi).
+
 ## Contracts across modules
 
 `willow run example/verified_heap_frames.wi` demonstrates inferred ownership
@@ -258,8 +298,8 @@ println(squared.join().to_string());
 The v1 mapper is `fn(i64) -> i64` — a bare code address with no environment, so
 the lambda passed here must not capture an enclosing local. A lambda that does
 capture is a `closure` value instead; see `call_result_binding.wi`. Cancelling the returned Task cancels all chunk Tasks and exposes no
-partial result. A mapper panic follows the normal Task policy and aborts the
-process. See `parallel_map.wi`.
+partial result. An unrecovered mapper panic follows the normal Task policy:
+its defers run, then the process exits with status 101. See `parallel_map.wi`.
 
 ## Map type inference
 

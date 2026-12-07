@@ -1,7 +1,9 @@
 // `defer`: scope-exit cleanup for a language with no
 // destructors and no exceptions. LIFO within a scope; receiver and arguments
 // are evaluated AT REGISTRATION; runs on scope fallthrough, return, `?`
-// propagation, break, and continue — never on panic (panic aborts).
+// propagation, break, continue, panic unwind, and task cancellation.
+// An inline deferred block or match can recover a panic with recover().
+// Block-form expressions are evaluated at scope exit, not registration.
 // Scope-based like Zig: a defer in a loop body runs every iteration.
 
 class Resource {
@@ -22,8 +24,21 @@ fn read(fail: bool) -> Result<i64, String> {
     return Ok(42);
 }
 
+fn show(value: i64) {
+    println(value);
+}
+
+fn evaluation_time() {
+    let mut x = 1;
+    defer show(x);     // Saves 1 now.
+    defer { show(x); } // Reads 2 at exit; runs first because defers are LIFO.
+    x = 2;
+}
+
 fn main() {
     defer println("bye");
+
+    evaluation_time(); // Prints 2, then 1.
 
     match read(false) {
         Ok(v) => println(v),
