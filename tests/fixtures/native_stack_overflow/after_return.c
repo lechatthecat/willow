@@ -3,12 +3,16 @@
 #include <stddef.h>
 
 static _Thread_local int saw_bar;
+__attribute__((noinline)) static unsigned burn_stack(unsigned depth);
 extern void __real_willow_println_i64(int64_t);
 extern int32_t __real_willow_sync_safepoint(void);
 extern void __real_willow_gc_collect(void);
 
 void __wrap_willow_println_i64(int64_t value) {
     __real_willow_println_i64(value);
+#ifdef OVERFLOW_CLOSURE
+    if (value == 7) { (void)burn_stack(1000000); }
+#endif
     // bar's observable output arms the injection independently of the
     // compiler's diagnostic publication mechanism.
     if (value == 7) { saw_bar = 1; }

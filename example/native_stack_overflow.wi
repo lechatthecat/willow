@@ -1,5 +1,8 @@
 // Run with any argument to demonstrate the fatal overflow diagnostic.
 // With no arguments, ordinary synchronous recursion still prints 8.
+// With an argument and the default task stack budget, stderr (exit 101):
+// Willow runtime error: task stack overflow while executing function dive; reduce recursion depth or use an iterative algorithm
+// Hint: increase WILLOW_TASK_STACK_BYTES (current: 8388608 bytes; valid range: 1048576..1073741824 bytes).
 import std::collections::Array;
 
 fn dive(n: i64) -> i64 {

@@ -95,6 +95,7 @@ fn task_stack_size_fixed_depth_main_spawn_debug_release() {
                 for size in [
                     None,
                     Some(OsStr::new("1048576")),
+                    Some(OsStr::new("1048577")),
                     Some(OsStr::new("8388608")),
                 ] {
                     let output = fixture.run(size, true, workers);
@@ -103,9 +104,11 @@ fn task_stack_size_fixed_depth_main_spawn_debug_release() {
                         Some(101),
                         "release={release} spawned={spawned} size={size:?}: {output:?}"
                     );
-                    assert!(
-                        String::from_utf8_lossy(&output.stderr).contains(
-                            "task stack overflow while executing synchronous helper dive"
+                    assert_eq!(
+                        String::from_utf8_lossy(&output.stderr),
+                        super::native_stack_overflow::expected_task_diagnostic(
+                            "dive",
+                            size.unwrap_or(OsStr::new("8388608")).to_str().unwrap()
                         ),
                         "{output:?}"
                     );

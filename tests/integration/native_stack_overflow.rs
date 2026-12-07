@@ -5,6 +5,12 @@
 use super::support::*;
 use std::time::Duration;
 
+pub(super) fn expected_task_diagnostic(name: &str, bytes: &str) -> String {
+    format!(
+        "Willow runtime error: task stack overflow while executing function {name}; reduce recursion depth or use an iterative algorithm\nHint: increase WILLOW_TASK_STACK_BYTES (current: {bytes} bytes; valid range: 1048576..1073741824 bytes).\n"
+    )
+}
+
 fn run_bounded(binary: &str, overflow: bool) -> std::process::Output {
     #[cfg(unix)]
     let mut command = {
@@ -21,7 +27,10 @@ fn run_bounded(binary: &str, overflow: bool) -> std::process::Output {
     };
     #[cfg(not(unix))]
     let mut command = Command::new(binary);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .env_remove("WILLOW_TASK_STACK_BYTES")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if overflow {
         command.arg("overflow");
     }
@@ -119,12 +128,15 @@ fn check_call_and_frame_perspectives(task: bool) {
                 );
                 continue;
             }
-            assert!(!overflow.status.success(), "{name} release={release}");
+            assert_eq!(
+                overflow.status.code(),
+                Some(101),
+                "{name} release={release}"
+            );
             let stderr = String::from_utf8_lossy(&overflow.stderr);
             // `main` is the first task, so a plain `fn main` overflows its
             // task stack exactly like a spawned task does.
-            let diagnostic =
-                "Willow runtime error: task stack overflow while executing synchronous helper ";
+            let diagnostic = "Willow runtime error: task stack overflow while executing function ";
             assert!(
                 stderr.contains(diagnostic),
                 "{name} release={release}: {overflow:?}"
@@ -141,7 +153,14 @@ fn check_call_and_frame_perspectives(task: bool) {
                 "closure" => &["dive", "$lambda."],
                 _ => &["dive"],
             };
-            let helper = stderr.split(diagnostic).nth(1).unwrap();
+            let helper = stderr
+                .split(diagnostic)
+                .nth(1)
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            assert_eq!(stderr, expected_task_diagnostic(helper, "8388608"));
             assert!(
                 expected.iter().any(|name| helper.starts_with(name)),
                 "{name} release={release}: {stderr}"
@@ -156,17 +175,25 @@ fn check_call_and_frame_perspectives(task: bool) {
 #[cfg(target_os = "linux")]
 #[test]
 fn task_stack_overflow_attributes_safepoint_after_callee_return_to_caller() {
-    check_after_return_runtime(false);
+    check_injected_runtime("safepoint");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn task_stack_overflow_attributes_cleanup_after_callee_return_to_caller() {
-    check_after_return_runtime(true);
+    check_injected_runtime("cleanup");
 }
 
 #[cfg(target_os = "linux")]
-fn check_after_return_runtime(cleanup: bool) {
+#[test]
+fn task_stack_overflow_inside_closure_names_the_closure() {
+    check_injected_runtime("closure");
+}
+
+#[cfg(target_os = "linux")]
+fn check_injected_runtime(kind: &str) {
+    let cleanup = kind == "cleanup";
+    let closure = kind == "closure";
     for release in [false, true] {
         let id = unique_test_id();
         let binary = temp_path(format!("willow_after_return_{id}"));
@@ -177,7 +204,9 @@ fn check_after_return_runtime(cleanup: bool) {
         )
         .unwrap();
         let mut compile = Command::new(env!("CARGO_BIN_EXE_willow"));
-        let source = if cleanup {
+        let source = if closure {
+            "tests/fixtures/native_stack_overflow/inside_closure.wi"
+        } else if cleanup {
             "tests/fixtures/native_stack_overflow/after_return_cleanup.wi"
         } else {
             "tests/fixtures/native_stack_overflow/after_return.wi"
@@ -193,7 +222,13 @@ fn check_after_return_runtime(cleanup: bool) {
         assert!(shallow.status.success(), "release={release}: {shallow:?}");
         assert_eq!(
             String::from_utf8_lossy(&shallow.stdout),
-            if cleanup { "7\nvalue\n" } else { "7\n100000\n" }
+            if closure {
+                "7\n8\n"
+            } else if cleanup {
+                "7\nvalue\n"
+            } else {
+                "7\n100000\n"
+            }
         );
         let object = object_path(&binary);
         // Acquire the runtime's link lock only after the compiler child exits.
@@ -201,6 +236,9 @@ fn check_after_return_runtime(cleanup: bool) {
         let mut linker = Command::new("cc");
         if cleanup {
             linker.arg("-DOVERFLOW_CLEANUP");
+        }
+        if closure {
+            linker.arg("-DOVERFLOW_CLOSURE");
         }
         let link = linker
             .args(["-O0", "-fno-optimize-sibling-calls", &shim, &object])
@@ -228,9 +266,23 @@ fn check_after_return_runtime(cleanup: bool) {
             Some(101),
             "release={release}: {output:?}"
         );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let name = if closure {
+            let prefix = "Willow runtime error: task stack overflow while executing function ";
+            let name = stderr
+                .strip_prefix(prefix)
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            assert!(name.contains("$lambda."), "{stderr}");
+            name
+        } else {
+            "foo"
+        };
         assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            "Willow runtime error: task stack overflow while executing synchronous helper foo\n",
+            stderr,
+            expected_task_diagnostic(name, "8388608"),
             "release={release}"
         );
     }
@@ -255,6 +307,7 @@ mod depth_regression {
                 binary,
                 &"x".repeat(depth / STEP),
             ])
+            .env_remove("WILLOW_TASK_STACK_BYTES")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .test_output_timeout(Duration::from_secs(30))
@@ -267,8 +320,9 @@ mod depth_regression {
             true
         } else {
             assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("Willow runtime error: task stack overflow while executing synchronous helper dive"),
+                String::from_utf8_lossy(&output.stderr).contains(
+                    "Willow runtime error: task stack overflow while executing function dive"
+                ),
                 "unexpected failure at depth {depth}: {output:?}"
             );
             false
@@ -374,7 +428,34 @@ fn main(args: Array<String>) {
         assert!(!overflow.status.success(), "{overflow:?}");
         assert_eq!(
             String::from_utf8_lossy(&overflow.stderr),
-            "Willow runtime error: task stack overflow while executing synchronous helper dive<i64>\n"
+            expected_task_diagnostic("dive<i64>", "8388608")
+        );
+    }
+}
+
+#[test]
+fn native_stack_overflow_example_expected_output() {
+    let binary = temp_path(format!(
+        "willow_overflow_example_{}{}",
+        unique_test_id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+        .args(["build", "example/native_stack_overflow.wi", "-o", &binary])
+        .test_output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shallow = run_bounded(&binary, false);
+    let overflow = run_bounded(&binary, true);
+    remove_output_artifacts(&binary);
+    assert!(shallow.status.success(), "{shallow:?}");
+    assert_eq!(shallow.stdout, b"8\n");
+    assert_eq!(overflow.status.code(), Some(101), "{overflow:?}");
+    let expected = expected_task_diagnostic("dive", "8388608");
+    assert_eq!(String::from_utf8_lossy(&overflow.stderr), expected);
+    for line in expected.lines() {
+        assert!(
+            include_str!("../../example/native_stack_overflow.wi").contains(&format!("// {line}"))
         );
     }
 }

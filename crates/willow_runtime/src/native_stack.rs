@@ -980,7 +980,12 @@ mod tests {
             unsafe extern "C" fn overflow(_: *mut c_void) -> i32 {
                 // SAFETY: The nonempty diagnostic names are byte literals with process
                 // lifetime and the supplied lengths fit those literals.
-                unsafe { crate::stack_overflow::willow_stack_helper_set(b"recurse".as_ptr(), 7) };
+                if std::env::var(CHILD).as_deref() == Ok("named") {
+                    // SAFETY: The literal has process lifetime and the length matches it.
+                    unsafe {
+                        crate::stack_overflow::willow_stack_helper_set(b"recurse".as_ptr(), 7)
+                    };
+                }
                 std::hint::black_box(recurse(1_000_000));
                 RUNTIME_POLL_READY
             }
@@ -989,27 +994,32 @@ mod tests {
             unsafe { NativeStack::resume(&mut *stack) };
             panic!("task stack exhaustion was not fatal");
         }
-        for size in [None, Some("1048576"), Some("16777216")] {
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    "native_stack::tests::native_stack_overflow_reports_the_runtime_diagnostic",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .env_remove("WILLOW_TASK_STACK_BYTES");
-            if let Some(size) = size {
-                command.env("WILLOW_TASK_STACK_BYTES", size);
+        for (mode, name) in [("named", "recurse"), ("unknown", "<unknown>")] {
+            for size in [None, Some("1048576"), Some("1048577"), Some("16777216")] {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "native_stack::tests::native_stack_overflow_reports_the_runtime_diagnostic",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, mode)
+                    .env_remove("WILLOW_TASK_STACK_BYTES");
+                if let Some(size) = size {
+                    command.env("WILLOW_TASK_STACK_BYTES", size);
+                }
+                let output = command.output().unwrap();
+                assert_eq!(output.status.code(), Some(101), "size={size:?}: {output:?}");
+                let bytes = size.unwrap_or("8388608");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stderr),
+                    format!(
+                        "Willow runtime error: task stack overflow while executing function {name}; reduce recursion depth or use an iterative algorithm\nHint: increase WILLOW_TASK_STACK_BYTES (current: {bytes} bytes; valid range: 1048576..1073741824 bytes).\n"
+                    ),
+                    "size={size:?}: {output:?}"
+                );
             }
-            let output = command.output().unwrap();
-            assert_eq!(output.status.code(), Some(101), "size={size:?}: {output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("task stack overflow while executing synchronous helper recurse"),
-                "size={size:?}: {output:?}"
-            );
         }
     }
 

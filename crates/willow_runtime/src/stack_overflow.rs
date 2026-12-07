@@ -15,7 +15,41 @@ const DIAGNOSTIC: &[u8] = b"Willow runtime error: native stack overflow; reduce 
 pub(crate) type TaskHelper = Option<&'static [u8]>;
 
 const TASK_DIAGNOSTIC: &[u8] =
-    b"Willow runtime error: task stack overflow while executing synchronous helper ";
+    b"Willow runtime error: task stack overflow while executing function ";
+
+// Fixed automatic storage and integer arithmetic only: usable on the alternate
+// signal stack and Windows' overflow guarantee. No formatting machinery, TLS,
+// allocation, initialization, or locks are reachable from this writer.
+fn write_decimal(mut value: usize, write: &mut impl FnMut(&[u8])) {
+    let mut buffer = [0u8; 20]; // enough for every supported 64-bit usize
+    let mut digits = 0;
+    for byte in buffer.iter_mut().rev() {
+        *byte = b'0' + (value % 10) as u8;
+        digits += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    write(&buffer[buffer.len() - digits..]);
+}
+
+fn write_diagnostic(helper: Option<&[u8]>, bytes: usize, mut write: impl FnMut(&[u8])) {
+    if let Some(name) = helper {
+        write(TASK_DIAGNOSTIC);
+        write(if name.is_empty() { b"<unknown>" } else { name });
+        write(b"; reduce recursion depth or use an iterative algorithm\n");
+        write(b"Hint: increase WILLOW_TASK_STACK_BYTES (current: ");
+        write_decimal(bytes, &mut write);
+        write(b" bytes; valid range: ");
+        write_decimal(willow_abi::settings::MIN_TASK_STACK_BYTES, &mut write);
+        write(b"..");
+        write_decimal(willow_abi::settings::MAX_TASK_STACK_BYTES, &mut write);
+        write(b" bytes).\n");
+    } else {
+        write(DIAGNOSTIC);
+    }
+}
 
 #[derive(Default)]
 struct DiagnosticState {
@@ -171,6 +205,7 @@ mod platform {
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
+    #[cfg(test)]
     use super::DIAGNOSTIC;
 
     const CLAIMED: usize = usize::MAX;
@@ -329,24 +364,20 @@ mod platform {
                     if bounds.contains(address) {
                         // SAFETY: Each write uses the pointer and byte count from the same
                         // slice. The diagnostic literals and the published helper name have
-                        // static storage and remain readable throughout each write. POSIX
+                        // static storage; decimal buffers stay live through the write. POSIX
                         // specifies both write and _exit as async-signal-safe.
                         unsafe {
-                            if let Some(name) = slot.diagnostic.get() {
-                                for bytes in [super::TASK_DIAGNOSTIC, name, b"\n"] {
+                            super::write_diagnostic(
+                                slot.diagnostic.get(),
+                                crate::task_stack_config::diagnostic_bytes(),
+                                |bytes| {
                                     libc::write(
                                         libc::STDERR_FILENO,
                                         bytes.as_ptr().cast(),
                                         bytes.len(),
                                     );
-                                }
-                            } else {
-                                libc::write(
-                                    libc::STDERR_FILENO,
-                                    DIAGNOSTIC.as_ptr().cast(),
-                                    DIAGNOSTIC.len(),
-                                );
-                            }
+                                },
+                            );
                             libc::_exit(101);
                         }
                     }
@@ -966,16 +997,168 @@ mod platform {
     }
 }
 
+// Windows exception lookup uses an immutable linked registry, as the Unix
+// signal handler does. Test it on the host too, without Windows OS calls.
+#[cfg(any(target_os = "windows", test))]
+mod thread_diagnostics {
+    use std::ptr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+    pub(super) struct Slot {
+        key: AtomicU32,
+        next: AtomicPtr<Slot>,
+        pub(super) diagnostic: super::DiagnosticState,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Registry {
+        slots: AtomicPtr<Slot>,
+        free: Mutex<Vec<&'static Slot>>,
+    }
+
+    impl Registry {
+        pub(super) const fn new() -> Self {
+            Self {
+                slots: AtomicPtr::new(ptr::null_mut()),
+                free: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(super) fn register(&self, key: u32) -> &'static Slot {
+            // Setup alone locks/allocates. The free list makes registration
+            // O(1) amortized even for large bursts and repeated thread churn.
+            let mut free = self.free.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(slot) = free.pop() {
+                slot.diagnostic
+                    .context
+                    .store(ptr::null_mut(), Ordering::Relaxed);
+                slot.diagnostic.publish(None);
+                slot.key.store(key, Ordering::Release);
+                return slot;
+            }
+            let head = self.slots.load(Ordering::Acquire);
+            let slot = Box::leak(Box::new(Slot {
+                key: AtomicU32::new(key),
+                next: AtomicPtr::new(head),
+                diagnostic: Default::default(),
+            }));
+            self.slots.store(slot, Ordering::Release);
+            slot
+        }
+
+        // Only the owning thread releases its slot, outside its handler.
+        pub(super) fn release(&self, slot: &'static Slot) {
+            let mut free = self.free.lock().unwrap_or_else(|error| error.into_inner());
+            slot.key.store(0, Ordering::Release);
+            free.push(slot);
+        }
+
+        // Called only by the current thread's handler with its own nonzero ID.
+        pub(super) fn get(&self, key: u32) -> Option<&super::DiagnosticState> {
+            let mut node = self.slots.load(Ordering::Acquire);
+            while !node.is_null() {
+                // SAFETY: Nodes have process lifetime; next is immutable after publication.
+                let slot = unsafe { &*node };
+                if slot.key.load(Ordering::Acquire) == key {
+                    return Some(&slot.diagnostic);
+                }
+                node = slot.next.load(Ordering::Relaxed);
+            }
+            None
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn registry_storage_is_bounded_by_peak_threads_not_churn() {
+            use crate::scheduler::scaling_measurements::counting_allocator as counter;
+            let registry = Registry::new();
+            for peak in [1, 16, 256] {
+                let slots: Vec<_> = (1..=peak).map(|key| registry.register(key)).collect();
+                let mut count = 0;
+                let mut node = registry.slots.load(Ordering::Acquire);
+                while !node.is_null() {
+                    count += 1;
+                    // SAFETY: The registry retains every published node for process lifetime.
+                    node = unsafe { &*node }.next.load(Ordering::Relaxed);
+                }
+                assert_eq!(count, peak);
+                for slot in slots {
+                    registry.release(slot);
+                }
+                let before = counter::thread_allocations();
+                for key in 1..=1024 {
+                    let slot = registry.register(key);
+                    assert!(registry.get(key).is_some());
+                    registry.release(slot);
+                }
+                assert_eq!(counter::thread_allocations(), before);
+            }
+        }
+
+        #[test]
+        fn registry_keeps_simultaneous_threads_distinct() {
+            let registry = Registry::new();
+            let registered = std::sync::Barrier::new(16);
+            let inspected = std::sync::Barrier::new(16);
+            std::thread::scope(|scope| {
+                for key in 1..=16 {
+                    let (registry, registered, inspected) = (&registry, &registered, &inspected);
+                    scope.spawn(move || {
+                        let slot = registry.register(key);
+                        registered.wait();
+                        let own = registry
+                            .get(key)
+                            .is_some_and(|state| std::ptr::eq(state, &slot.diagnostic));
+                        inspected.wait();
+                        registry.release(slot);
+                        assert!(own);
+                    });
+                }
+            });
+            for key in 1..=16 {
+                assert!(registry.get(key).is_none());
+            }
+        }
+
+        #[test]
+        fn registry_reuses_slots_and_clears_names_without_handler_tls() {
+            let registry = Registry::new();
+            assert!(registry.get(1).is_none());
+            let first = registry.register(1);
+            first.diagnostic.publish(Some(b"first"));
+            let second = registry.register(2);
+            second.diagnostic.publish(Some(b"second"));
+            assert_eq!(registry.get(1).unwrap().get(), Some(&b"first"[..]));
+            assert_eq!(registry.get(2).unwrap().get(), Some(&b"second"[..]));
+            registry.release(first);
+            assert!(registry.get(1).is_none());
+            for key in 3..259 {
+                let reused = registry.register(key);
+                assert!(std::ptr::eq(first, reused));
+                assert_eq!(registry.get(key).unwrap().get(), None);
+                reused.diagnostic.publish(Some(b"reused"));
+                registry.release(reused);
+            }
+            assert_eq!(registry.get(2).unwrap().get(), Some(&b"second"[..]));
+            registry.release(second);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::OnceLock;
 
-    use super::DIAGNOSTIC;
-
     const STATUS_STACK_OVERFLOW: u32 = 0xc00000fd;
-    static TLS_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    static DIAGNOSTICS: super::thread_diagnostics::Registry =
+        super::thread_diagnostics::Registry::new();
 
     // Only the initial, ABI-stable exception code is inspected.
     #[repr(C)]
@@ -991,9 +1174,7 @@ mod platform {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn TlsAlloc() -> u32;
-        fn TlsSetValue(index: u32, value: *const c_void) -> i32;
-        fn TlsGetValue(index: u32) -> *mut c_void;
+        fn GetCurrentThreadId() -> u32;
         fn SetThreadStackGuarantee(bytes: *mut u32) -> i32;
         fn AddVectoredExceptionHandler(
             first: u32,
@@ -1016,34 +1197,26 @@ mod platform {
         // SAFETY: The OS invokes this handler with a valid signal or exception record for this
         // delivery.
         if unsafe { (*(*info).record).code } == STATUS_STACK_OVERFLOW {
-            // SAFETY: TLS is null or holds the current thread's boxed DiagnosticState.
+            // SAFETY: Registry nodes have process lifetime and this ID is the current thread's.
             // The diagnostic slices outlive WriteFile and written is its writable output.
             unsafe {
                 let mut written = 0;
-                let index = TLS_INDEX.load(std::sync::atomic::Ordering::Acquire);
-                let state = if index == u32::MAX {
-                    ptr::null_mut()
-                } else {
-                    TlsGetValue(index)
-                };
-                let helper = state
-                    .cast::<super::DiagnosticState>()
-                    .as_ref()
+                let helper = DIAGNOSTICS
+                    .get(GetCurrentThreadId())
                     .and_then(|state| state.get());
-                let parts: &[&[u8]] = if let Some(name) = helper {
-                    &[super::TASK_DIAGNOSTIC, name, b"\n"]
-                } else {
-                    &[DIAGNOSTIC]
-                };
-                for bytes in parts {
-                    WriteFile(
-                        GetStdHandle(-12i32 as u32),
-                        bytes.as_ptr().cast(),
-                        bytes.len() as u32,
-                        &mut written,
-                        ptr::null_mut(),
-                    );
-                }
+                super::write_diagnostic(
+                    helper,
+                    crate::task_stack_config::diagnostic_bytes(),
+                    |bytes| {
+                        WriteFile(
+                            GetStdHandle(-12i32 as u32),
+                            bytes.as_ptr().cast(),
+                            bytes.len() as u32,
+                            &mut written,
+                            ptr::null_mut(),
+                        );
+                    },
+                );
                 TerminateProcess(GetCurrentProcess(), 101);
                 ExitProcess(101);
             }
@@ -1051,23 +1224,17 @@ mod platform {
         0 // EXCEPTION_CONTINUE_SEARCH: preserve unrelated exception handling.
     }
 
-    pub(super) struct Protection(Box<super::DiagnosticState>);
+    pub(super) struct Protection(&'static super::thread_diagnostics::Slot);
 
     impl Drop for Protection {
         fn drop(&mut self) {
-            // SAFETY: Clear this thread's TLS pointer before its boxed DiagnosticState drops.
-            unsafe {
-                TlsSetValue(
-                    TLS_INDEX.load(std::sync::atomic::Ordering::Acquire),
-                    ptr::null(),
-                );
-            }
+            DIAGNOSTICS.release(self.0);
         }
     }
 
     impl Protection {
         pub(super) fn diagnostic(&self) -> &super::DiagnosticState {
-            &self.0
+            &self.0.diagnostic
         }
 
         pub(super) fn new() -> Result<Self, String> {
@@ -1084,12 +1251,6 @@ mod platform {
             static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
             INSTALLED
                 .get_or_init(|| {
-                    // SAFETY: TlsAlloc takes no arguments; the process retains the returned index.
-                    let index = unsafe { TlsAlloc() };
-                    if index == u32::MAX {
-                        return Err("TlsAlloc for overflow diagnostics failed".into());
-                    }
-                    TLS_INDEX.store(index, std::sync::atomic::Ordering::Release);
                     // SAFETY: The handler has the system ABI and remains executable for the process lifetime.
                     if unsafe { AddVectoredExceptionHandler(1, exception_handler) }.is_null() {
                         Err(format!(
@@ -1101,17 +1262,8 @@ mod platform {
                     }
                 })
                 .clone()?;
-            let state = Box::<super::DiagnosticState>::default();
-            // SAFETY: The Box keeps DiagnosticState aligned and immobile until Drop clears this TLS slot.
-            if unsafe {
-                TlsSetValue(
-                    TLS_INDEX.load(std::sync::atomic::Ordering::Acquire),
-                    (&*state as *const super::DiagnosticState).cast(),
-                )
-            } == 0
-            {
-                return Err("TlsSetValue for overflow diagnostics failed".into());
-            }
+            // SAFETY: This scalar OS query takes no caller-managed buffer.
+            let state = DIAGNOSTICS.register(unsafe { GetCurrentThreadId() });
             Ok(Self(state))
         }
     }
@@ -1134,6 +1286,85 @@ mod platform {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_writer_is_allocation_free_and_reports_exact_budgets() {
+        use crate::scheduler::scaling_measurements::counting_allocator as counter;
+        for size in [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            1048576,
+            1048577,
+            8388608,
+            16777216,
+            1073741824,
+            usize::MAX,
+        ] {
+            for name in [
+                "dive",
+                "Dive::run",
+                "dive<i64>",
+                "$lambda.1",
+                "<unknown>",
+                "",
+                "再帰",
+            ] {
+                let mut buffer = [0u8; 512];
+                let mut len = 0;
+                let mut writes = 0;
+                let before = counter::thread_allocations();
+                write_diagnostic(Some(name.as_bytes()), size, |part| {
+                    buffer[len..len + part.len()].copy_from_slice(part);
+                    len += part.len();
+                    writes += 1;
+                });
+                assert_eq!(counter::thread_allocations(), before);
+                assert_eq!(writes, 10, "constant segments independent of budget/name");
+                let name = if name.is_empty() { "<unknown>" } else { name };
+                assert_eq!(
+                    std::str::from_utf8(&buffer[..len]).unwrap(),
+                    format!(
+                        "Willow runtime error: task stack overflow while executing function {name}; reduce recursion depth or use an iterative algorithm\nHint: increase WILLOW_TASK_STACK_BYTES (current: {size} bytes; valid range: 1048576..1073741824 bytes).\n"
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostic_writer_streams_names_without_copying_or_growing_storage() {
+        use crate::scheduler::scaling_measurements::counting_allocator as counter;
+        for length in [1, 16, 256, 4096] {
+            let name = vec![b'x'; length];
+            let mut writes = 0;
+            let mut bytes = 0;
+            let before = counter::thread_allocations();
+            write_diagnostic(Some(&name), 8388608, |part| {
+                if writes == 1 {
+                    assert_eq!(part.as_ptr(), name.as_ptr());
+                }
+                writes += 1;
+                bytes += part.len();
+            });
+            assert_eq!(counter::thread_allocations(), before);
+            assert_eq!(writes, 10);
+            assert_eq!(bytes, length + 227);
+        }
+    }
+
+    #[test]
+    fn diagnostic_writer_preserves_the_os_stack_message() {
+        let mut writes = 0;
+        write_diagnostic(None, usize::MAX, |part| {
+            writes += 1;
+            assert_eq!(part, b"Willow runtime error: native stack overflow; reduce recursion depth or use an iterative algorithm\n");
+        });
+        assert_eq!(writes, 1);
+    }
 
     #[test]
     fn protection_setup_failure_reports_runtime_error_without_unwinding() {

@@ -1,4 +1,4 @@
-// Default: a shallow synchronous helper on a task-owned stack prints 8.
+// Default: a shallow recursive function on a task-owned stack prints 8.
 // Pass any argument to demonstrate the fatal task-stack overflow diagnostic.
 import std::collections::Array;
 

@@ -1,0 +1,4 @@
+fn main() {
+    let callback = || { println(7); return 8; };
+    println(callback());
+}
