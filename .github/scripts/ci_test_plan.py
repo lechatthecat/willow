@@ -9,6 +9,7 @@ from collections import Counter
 import heapq
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -48,9 +49,49 @@ def weight(name, timings):
     return 2.0
 
 
+def units(keys, timings, cap):
+    """Split integration tests into `::` prefix groups of at most `cap` weight.
+
+    A group is a whole subtree, or the tests directly inside one module, so a
+    lane's filter names prefixes instead of thousands of tests. O(T * D) for
+    T tests of path depth D."""
+    def leaves(items, at):
+        # An oversized flat module splits by its tests' leaf-name prefixes,
+        # one character deeper per level, which a filter names as one regex.
+        if sum(weight(key[1], timings) for key in items) <= cap:
+            return [items]
+        groups, buckets = [], {}
+        for key in items:
+            leaf = key[1].rsplit("::", 1)[-1]
+            if len(leaf) == at:
+                groups.append([key])
+            else:
+                buckets.setdefault(leaf[at], []).append(key)
+        for _, bucket in sorted(buckets.items()):
+            groups += leaves(bucket, at + 1)
+        return groups
+
+    def split(items, depth):
+        if sum(weight(key[1], timings) for key in items) <= cap:
+            return [items]
+        direct, children = [], {}
+        for key in items:
+            parts = key[1].split("::")
+            if len(parts) == depth + 1:
+                direct.append(key)
+            else:
+                children.setdefault(parts[depth], []).append(key)
+        groups = leaves(direct, 0) if direct else []
+        for _, child in sorted(children.items()):
+            groups += split(child, depth + 1)
+        return groups
+    return split(sorted(keys), 0)
+
+
 def plan(inventory, platform, timings=None):
     if platform not in PLATFORMS:
         raise ValueError(f"unsupported platform: {platform}")
+    timings = timings or {}
     lanes = {lane: [] for lane in LANES}
     integration = []
     for key, ignored in cases(inventory).items():
@@ -66,13 +107,17 @@ def plan(inventory, platform, timings=None):
         else:
             lanes["core"].append(key)
     # Longest estimated processing time first, with stable tie breaking.
-    # O(T log T + T log S), O(T + S) memory; each test is assigned exactly once.
-    pending = [(0.0, lane) for lane in LANES if lane.startswith("integration-")]
+    # O(T log T + U log S), O(T + S) memory; each test is assigned exactly once.
+    shards = [lane for lane in LANES if lane.startswith("integration-")]
+    total = sum(weight(key[1], timings) for key in integration)
+    groups = units(integration, timings, total / (len(shards) * 16))
+    pending = [(0.0, lane) for lane in shards]
     heapq.heapify(pending)
-    for key in sorted(integration, key=lambda k: (-weight(k[1], timings or {}), k)):
+    for cost, group in sorted(((sum(weight(key[1], timings) for key in group), group) for group in groups),
+                              key=lambda item: (-item[0], item[1])):
         total, lane = heapq.heappop(pending)
-        lanes[lane].append(key)
-        heapq.heappush(pending, (total + weight(key[1], timings or {}), lane))
+        lanes[lane].extend(group)
+        heapq.heappush(pending, (total + cost, lane))
     return {lane: sorted(items) for lane, items in lanes.items()}
 
 
@@ -89,13 +134,70 @@ def verify(inventory, lanes, platform):
         raise ValueError("stress lane must preserve the ignored stress selection")
 
 
-def expression(keys):
-    # Anchored exact predicates: avoid substring matches and shell argv limits.
+def expression(keys, candidates=None):
+    """A nextest filter selecting exactly `keys` among `candidates`.
+
+    Whole binaries, whole `::` subtrees and the tests directly inside one
+    module collapse to one predicate each, so the filter stays short (nextest
+    parses it recursively; thousands of terms overflow Windows' 1 MiB main
+    stack). O(C * D) for C candidate tests of path depth D."""
+    selected = set(keys)
+    candidates = selected if candidates is None else set(candidates) | selected
     by_binary = {}
-    for binary, name in keys:
+    for binary, name in candidates:
+        if not re.fullmatch(r"[A-Za-z0-9_]+(::[A-Za-z0-9_]+)*", name):
+            raise ValueError(f"unexpected test name: {name}")
         by_binary.setdefault(binary, []).append(name)
-    return " | ".join(f"(binary_id(={binary}) & ({' | '.join(f'test(={n})' for n in names)}))"
-                      for binary, names in sorted(by_binary.items())) or "none()"
+
+    def leaves(binary, names, at, start):
+        # Selected tests among `names`, the tests directly inside one module
+        # whose leaf names share their first `at` characters.
+        chosen = [name for name in names if (binary, name) in selected]
+        if not chosen:
+            return []
+        if len(chosen) == len(names) and (len(names) > 1 or at == 0):
+            stem = names[0].rsplit("::", 1)[-1][:at]
+            return [f"test(/^{start}{stem}[^:]{'+' if at == 0 else '*'}$/)"]
+        terms, buckets = [], {}
+        for name in names:
+            leaf = name.rsplit("::", 1)[-1]
+            if len(leaf) == at:
+                terms += [f"test(={name})"] if (binary, name) in selected else []
+            else:
+                buckets.setdefault(leaf[at], []).append(name)
+        for _, bucket in sorted(buckets.items()):
+            terms += leaves(binary, bucket, at + 1, start)
+        return terms
+
+    def node(binary, names, depth, prefix):
+        # Returns predicates selecting this node's selected tests.
+        chosen = [name for name in names if (binary, name) in selected]
+        if not chosen:
+            return []
+        if len(chosen) == len(names):
+            return [f"test(/^{prefix}::/)"] if prefix else [None]
+        direct, children = [], {}
+        for name in names:
+            parts = name.split("::")
+            if len(parts) == depth + 1:
+                direct.append(name)
+            else:
+                children.setdefault(parts[depth], []).append(name)
+        terms = []
+        start = prefix + "::" if prefix else ""
+        terms += leaves(binary, direct, 0, start)
+        for child, child_names in sorted(children.items()):
+            terms += node(binary, child_names, depth + 1, f"{prefix}::{child}" if prefix else child)
+        return terms
+
+    parts = []
+    for binary, names in sorted(by_binary.items()):
+        terms = node(binary, sorted(names), 0, "")
+        if terms == [None]:
+            parts.append(f"binary_id(={binary})")
+        elif terms:
+            parts.append(f"(binary_id(={binary}) & ({' | '.join(terms)}))")
+    return " | ".join(parts) or "none()"
 
 
 def invoke(args, output=None):
@@ -129,11 +231,13 @@ def main():
         timings = json.loads(args.timings.read_text(encoding="utf-8")) if args.timings else {}
         lanes = plan(inventory, args.platform, timings)
         verify(inventory, lanes, args.platform)
+        # Lanes list with --run-ignored all: every inventoried test is a candidate.
+        universe = set(cases(inventory))
         base = Path(".config/nextest.toml").read_text(encoding="utf-8")
         for lane, selected in lanes.items():
             config = args.directory / f"{lane}.toml"
             # Add a profile inheriting ci. Keep all global overrides via profile ci.
-            config.write_text(base.replace("[profile.ci]\n", "[profile.ci]\ndefault-filter = " + json.dumps(expression(selected)) + "\n", 1))
+            config.write_text(base.replace("[profile.ci]\n", "[profile.ci]\ndefault-filter = " + json.dumps(expression(selected, universe)) + "\n", 1))
             listed = args.directory / f"{lane}.json"
             invoke(["cargo", "nextest", "list", *reuse, "--config-file", str(config),
                     "--profile", "ci", "--message-format", "json", "--run-ignored", "all"], listed)
