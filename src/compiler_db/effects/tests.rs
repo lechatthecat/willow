@@ -683,7 +683,7 @@ fn cached_conditional_ownership_relocates_nested_diagnostic_labels() {
     let old_primary = old.body.stmts[1].span();
     let old_witness = old.body.stmts[0].span();
     let target = FunctionId::free("consume");
-    let cached = LoanRetention {
+    let mut cached = LoanRetention {
         span: Some(old_witness),
         via: vec![(target, old_primary)],
         pending_escapes: vec![ConditionalOwnership {
@@ -695,6 +695,7 @@ fn cached_conditional_ownership_relocates_nested_diagnostic_labels() {
             ],
         }],
     };
+    cached.pending_escapes[0].diagnostics[0].task_loan_origin = Some(old_witness);
     let wire = serde_json::to_vec(&cached).unwrap();
     let restored: LoanRetention = serde_json::from_slice(&wire).unwrap();
     let mut correspondence = super::super::syntax::Correspondence::default();
@@ -710,6 +711,16 @@ fn cached_conditional_ownership_relocates_nested_diagnostic_labels() {
     assert_eq!(relocated.span, Some(new_witness));
     assert_eq!(relocated.via, [(target, new_primary)]);
     assert_eq!(relocated.pending_escapes[0].callees, [target]);
+    assert_eq!(
+        relocated.pending_escapes[0].diagnostics[0].task_loan_origin,
+        Some(new_witness)
+    );
+    assert!(
+        serde_json::to_value(relocated.pending_escapes[0].diagnostics[0].public_view())
+            .unwrap()
+            .get("task_loan_origin")
+            .is_none()
+    );
     let labels = &relocated.pending_escapes[0].diagnostics[0].labels;
     assert_eq!(labels[0].span, new_primary);
     assert_eq!(labels[1].span, new_witness);

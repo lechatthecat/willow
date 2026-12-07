@@ -936,24 +936,9 @@ impl TypeChecker {
     }
 
     fn report_loan_errors(&mut self, state: &mut OwnershipState) {
-        // One primary diagnostic per lent value or use: the first reason wins.
-        let mut lent = HashSet::new();
-        let loan_errors = std::mem::take(&mut state.loan_errors);
-        // A conditional escape cannot hide a definite overlapping loan or
-        // transfer at the same source argument. Two linear scans preserve the
-        // first primary within each category without sorting or copying targets.
-        let deferred =
-            |entry: &(Span, OwnershipReason)| state.conditional_sites.contains_key(entry);
-        let ordered: Vec<_> = loan_errors
-            .iter()
-            .copied()
-            .filter(|entry| !deferred(entry))
-            .chain(loan_errors.iter().copied().filter(deferred))
-            .collect();
-        for (span, reason) in ordered {
-            if !lent.insert(span) {
-                continue;
-            }
+        // Retention and conditional escapes are resolved later. Keep every
+        // reason until then so a definite error cannot hide another true reason.
+        for (span, reason) in std::mem::take(&mut state.loan_errors) {
             if let Some(ty @ Type::Named(_)) = state
                 .loan_exprs
                 .get(&span)
@@ -1029,6 +1014,20 @@ impl TypeChecker {
         reason: OwnershipReason,
         diagnostic: Diagnostic,
     ) {
+        let mut diagnostic = diagnostic;
+        if diagnostic.code == ErrorCode::E2402 {
+            diagnostic.task_loan_origin = Some(
+                if matches!(
+                    reason,
+                    OwnershipReason::LoanConditionalJoin | OwnershipReason::LoanUnjoined
+                ) && !state.loan_exprs.contains_key(&span)
+                {
+                    state.witnesses.get(&span).copied().unwrap_or(span)
+                } else {
+                    span
+                },
+            );
+        }
         let Some(condition) = state
             .conditional_sites
             .get(&(span, reason))
@@ -1648,13 +1647,15 @@ impl TypeChecker {
             // so its argument retention can be checked once the unit's
             // bodies are all summarized.
             let callee = self.known_callee(state, expr);
-            if callee.is_none() {
-                state
-                    .loan_errors
-                    .push((expr.span(), OwnershipReason::LoanUnknownCallee));
-            }
             for value in loan_values {
                 state.loan_exprs.insert(value.span(), value.id());
+                // Each operand has its own loan origin, even when the whole
+                // call is indirect. Later alias uses refer to these origins.
+                if callee.is_none() {
+                    state
+                        .loan_errors
+                        .push((value.span(), OwnershipReason::LoanUnknownCallee));
+                }
                 if let (Some(callee), Some(ty)) = (callee, self.expr_types.get(&value.id())) {
                     let site = TaskMethodCall {
                         callee,

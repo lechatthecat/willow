@@ -1,0 +1,25 @@
+// A fresh @sending result can be lent to a task and reused after its join.
+import std::collections::Array;
+
+class Song { pub notes: Array<i64>; }
+class Output { pub notes: Array<i64>; }
+
+@sending fn render(song: Song) -> Array<i64> {
+    let notes: Array<i64> = [];
+    for note in song.notes { notes.push(note * 2); }
+    return notes;
+}
+
+fn play(song: Song, out: Channel<Output>) {
+    out.send(new Output(render(song)));
+}
+
+fn main() {
+    let song = new Song([1, 2, 3]);
+    let out: Channel<Output> = Channel::new();
+    let task = spawn play(song, out);
+    let result = out.recv();
+    task.join();
+    println(result.notes[2]);
+    println(song.notes[0]);
+}

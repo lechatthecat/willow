@@ -350,6 +350,7 @@ impl TypeChecker {
                 "this field is reassigned after construction",
             ));
         }
+        diagnostic.task_loan_origin = Some(span);
         diagnostic
     }
 

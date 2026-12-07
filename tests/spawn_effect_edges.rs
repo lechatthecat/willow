@@ -581,7 +581,7 @@ fn indirect_spawn_checks_arguments_as_well_as_the_callable() {
         );
         let errors = source_errors(&source);
         if spawned {
-            assert_eq!(errors.len(), 2, "{source}: {errors:?}");
+            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
             assert!(
                 errors.iter().all(|e| e.code == ErrorCode::E2402),
                 "{source}: {errors:?}"
@@ -593,7 +593,7 @@ fn indirect_spawn_checks_arguments_as_well_as_the_callable() {
                 "{errors:?}"
             );
             assert!(
-                errors
+                !errors
                     .iter()
                     .any(|e| e.message.contains("unavailable until")),
                 "{errors:?}"

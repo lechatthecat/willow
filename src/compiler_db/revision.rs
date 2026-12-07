@@ -2315,6 +2315,97 @@ mod tests {
     }
 
     #[test]
+    fn revision_task_loan_diagnostics_merge_and_recover_after_edits() {
+        let f = Fixture::new();
+        let mut warm = AnalysisRevision::default();
+        let _symbols = warm.symbols.enter();
+        let entry = f.0.join("main.wi");
+        let mut options = crate::CompilerOptions::debug();
+        options.enforce_send_sync = true;
+        for (sending, prefix) in [
+            ("", ""),
+            ("", "// shifted\n"),
+            ("@sending", "// shifted\n"),
+            ("", "\n// shifted again\n"),
+        ] {
+            f.write("main.wi", &format!("{prefix}import std::collections::Array; {sending} fn make() -> Array<i64> {{ return [1]; }} fn take(a: Array<i64>) {{}} fn main() {{ let a = make(); let alias = a; let t = spawn take(a); if true {{ t.join(); }} println(alias[0]); }}"));
+            for _ in 0..2 {
+                let session = || CompilerSession::new(entry.to_str().unwrap(), "", &options, None);
+                let mut incremental_diagnostics = Diagnostics::default();
+                let mut cold_diagnostics = Diagnostics::default();
+                let incremental = warm.analyze(session(), &mut incremental_diagnostics);
+                let cold = session().analysis_with_emitter(&mut cold_diagnostics);
+                assert!(incremental.is_err() && cold.is_err());
+                assert_eq!(incremental_diagnostics.0, cold_diagnostics.0);
+                let loans: Vec<_> = incremental_diagnostics
+                    .0
+                    .iter()
+                    .filter(|d| d["code"] == "E2402")
+                    .collect();
+                assert_eq!(loans.len(), 1, "{:?}", incremental_diagnostics.0);
+                let text = serde_json::to_string(loans[0]).unwrap();
+                assert_eq!(text.contains("stays lent"), !sending.is_empty(), "{text}");
+                assert_eq!(
+                    text.contains("cannot lend a borrowed"),
+                    sending.is_empty(),
+                    "{text}"
+                );
+                // This test emitter serializes the internal cache payload.
+                assert!(loans[0].get("task_loan_origin").is_some(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn revision_task_loan_transitive_witness_matches_cold_after_edits() {
+        let f = Fixture::new();
+        let mut warm = AnalysisRevision::default();
+        let _symbols = warm.symbols.enter();
+        let entry = f.0.join("main.wi");
+        let mut options = crate::CompilerOptions::debug();
+        options.enforce_send_sync = true;
+        for (sending, prefix) in [
+            ("", ""),
+            ("", "// shifted\n"),
+            ("@sending", "// shifted\n"),
+            ("", "\n// shifted again\n"),
+        ] {
+            f.write("main.wi", &format!("{prefix}import std::collections::Array; class Song {{ pub notes: Array<i64>; }} class Out {{ pub data: Array<i64>; }} {sending} fn render(s: Song) -> Array<i64> {{ return [1]; }} fn helper(s: Song, ch: Channel<Out>) {{ ch.send(new Out(render(s))); }} fn play(s: Song, ch: Channel<Out>) {{ helper(s, ch); }} fn main() {{ let song = new Song([1]); let ch: Channel<Out> = Channel::new(); (spawn play(song, ch)).join(); }}"));
+            for _ in 0..2 {
+                let session = || CompilerSession::new(entry.to_str().unwrap(), "", &options, None);
+                let mut incremental_diagnostics = Diagnostics::default();
+                let mut cold_diagnostics = Diagnostics::default();
+                let incremental = warm.analyze(session(), &mut incremental_diagnostics);
+                let cold = session().analysis_with_emitter(&mut cold_diagnostics);
+                assert_eq!(incremental.is_ok(), !sending.is_empty());
+                assert_eq!(cold.is_ok(), !sending.is_empty());
+                assert_eq!(incremental_diagnostics.0, cold_diagnostics.0);
+                if sending.is_empty() {
+                    let transfer = incremental_diagnostics
+                        .0
+                        .iter()
+                        .find(|d| d["code"] == "E2408")
+                        .unwrap();
+                    let primary = &transfer["labels"][0]["span"];
+                    let loan = incremental_diagnostics
+                        .0
+                        .iter()
+                        .find(|d| d["code"] == "E2402")
+                        .unwrap();
+                    assert!(
+                        loan["labels"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|label| label["kind"] == "Secondary" && &label["span"] == primary),
+                        "{loan}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn revision_imported_interface_waits_match_cold_after_body_edits() {
         let f = Fixture::new();
         f.write(

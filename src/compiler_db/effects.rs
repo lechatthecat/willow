@@ -273,7 +273,7 @@ pub(crate) struct EffectQueries {
         HashMap<UnitId, HashMap<FunctionId, crate::semantic::type_checker::purity::PuritySummary>>,
     >,
     /// Resolved argument retention of each checked unit's callables: the
-    /// first retaining span, or `None` for a callable proven not to retain.
+    /// originating retaining span, or `None` for a callable proven not to retain.
     /// A callable missing here is unknown and treated as retaining.
     pub(crate) loan_retention_facts:
         std::cell::RefCell<HashMap<UnitId, HashMap<FunctionId, Option<Span>>>>,

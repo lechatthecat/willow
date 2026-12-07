@@ -38,6 +38,11 @@ pub struct Diagnostic {
     pub(crate) invalid_join: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     capture_witness: Option<CaptureWitness>,
+    /// Loan start causing this ownership diagnostic. Equal to the primary span
+    /// for a failed start; otherwise a causal edge for a later unavailable use.
+    /// Kept in caches (including coordinate remapping), never in public output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_loan_origin: Option<Span>,
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
     pub helps: Vec<String>,
@@ -82,6 +87,7 @@ impl Diagnostic {
             undetermined: false,
             invalid_join: false,
             capture_witness: None,
+            task_loan_origin: None,
             labels: Vec::new(),
             notes: Vec::new(),
             helps: Vec::new(),

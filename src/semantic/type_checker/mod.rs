@@ -16,6 +16,9 @@ mod sending_tests;
 #[cfg(test)]
 mod shared_access_tests;
 #[cfg(test)]
+mod task_loan_diagnostic_tests;
+mod task_loan_diagnostics;
+#[cfg(test)]
 mod task_loan_flow_tests;
 
 use crate::qualified_name::QualifiedName;

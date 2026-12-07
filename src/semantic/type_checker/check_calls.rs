@@ -13,7 +13,46 @@ struct ReferencePlaceUses {
 
 #[cfg(test)]
 thread_local! {
+    static RETENTION_ORIGIN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ALIAS_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+struct ResolvedLoanRetention {
+    sites: HashMap<FunctionId, Span>,
+    origins: HashMap<FunctionId, Span>,
+}
+
+/// Preserve a deterministic originating witness through chains and recursion.
+/// SCCs are safe here: every retention edge transmits the same property.
+/// Tarjan emits callee components first, so each edge is reduced only once.
+fn retention_origins(edges: &[Vec<usize>], seeds: &[Option<Span>]) -> Vec<Option<Span>> {
+    let component = crate::semantic::effects::strongly_connected_components(edges);
+    let mut members = vec![Vec::new(); edges.len()];
+    let mut origins: Vec<Option<Span>> = vec![None; edges.len()];
+    #[cfg(test)]
+    RETENTION_ORIGIN_WORK.with(|work| work.set(0));
+    for (node, &group) in component.iter().enumerate() {
+        #[cfg(test)]
+        RETENTION_ORIGIN_WORK.with(|work| work.set(work.get() + 1));
+        members[group].push(node);
+        if let Some(seed) = seeds[node] {
+            origins[group] = Some(origins[group].map_or(seed, |old| old.min(seed)));
+        }
+    }
+    for (group, nodes) in members.iter().enumerate() {
+        for &node in nodes {
+            #[cfg(test)]
+            RETENTION_ORIGIN_WORK.with(|work| work.set(work.get() + 1));
+            for &callee in &edges[node] {
+                #[cfg(test)]
+                RETENTION_ORIGIN_WORK.with(|work| work.set(work.get() + 1));
+                if let Some(origin) = origins[component[callee]] {
+                    origins[group] = Some(origins[group].map_or(origin, |old| old.min(origin)));
+                }
+            }
+        }
+    }
+    component.into_iter().map(|group| origins[group]).collect()
 }
 
 #[willow_continuations::checker]
@@ -1208,7 +1247,7 @@ impl TypeChecker {
     /// body does, or if it passes such an argument to a callee that retains
     /// one; unknown and dynamic callees retain. One reverse-edge propagation:
     /// linear in callables plus retention edges, recursion included.
-    fn resolve_loan_retention(&mut self) -> HashMap<FunctionId, Span> {
+    fn resolve_loan_retention(&mut self) -> ResolvedLoanRetention {
         let facts = std::mem::take(&mut self.loan_retention);
         let mut retained: HashMap<FunctionId, Span> = HashMap::new();
         let mut callers: HashMap<FunctionId, Vec<(FunctionId, Span)>> = HashMap::new();
@@ -1223,10 +1262,10 @@ impl TypeChecker {
                     callers.entry(target).or_default().push((callable, *span));
                     continue;
                 }
-                let retains = *external.entry(target).or_insert_with(|| {
-                    self.external_loan_retention(&target)
-                        .is_none_or(|r| r.is_some())
-                });
+                let retains = external
+                    .entry(target)
+                    .or_insert_with(|| self.external_loan_retention(&target))
+                    .is_none_or(|r| r.is_some());
                 if retains && first.is_none_or(|old: Span| span.start < old.start) {
                     first = Some(*span);
                 }
@@ -1261,7 +1300,11 @@ impl TypeChecker {
                     let retains = if self.effect_index.callables.contains(&target) {
                         retained.contains_key(&target)
                     } else {
-                        external.get(&target).copied().unwrap_or(true)
+                        external
+                            .get(&target)
+                            .copied()
+                            .flatten()
+                            .is_none_or(|r| r.is_some())
                     };
                     retains.then_some(*span)
                 }))
@@ -1271,12 +1314,47 @@ impl TypeChecker {
                 *current = (*current).min(witness);
             }
         }
+        // Keep the local call-site witness above, and separately carry the
+        // originating operation. Rewalking a helper chain per diagnostic would
+        // be quadratic; one SCC reduction shares results for all callers.
+        let nodes: Vec<_> = retained.keys().copied().collect();
+        let indexes: HashMap<_, _> = nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let mut edges = vec![Vec::new(); nodes.len()];
+        let mut seeds: Vec<Option<Span>> = vec![None; nodes.len()];
+        for (callable, fact) in &facts {
+            let callable = self.effect_index.local_target(*callable);
+            let Some(&index) = indexes.get(&callable) else {
+                continue;
+            };
+            let mut seed = fact.span;
+            for (callee, span) in &fact.via {
+                let target = self.effect_index.local_target(*callee);
+                if let Some(&callee) = indexes.get(&target) {
+                    edges[index].push(callee);
+                } else if !self.effect_index.callables.contains(&target) {
+                    let origin = match external.get(&target).copied().flatten() {
+                        Some(None) => continue,
+                        Some(Some(origin)) => origin,
+                        None => *span,
+                    };
+                    seed = Some(seed.map_or(origin, |old| old.min(origin)));
+                }
+            }
+            if let Some(seed) = seed {
+                seeds[index] = Some(seeds[index].map_or(seed, |old| old.min(seed)));
+            }
+        }
+        let origins: HashMap<_, _> = nodes
+            .into_iter()
+            .zip(retention_origins(&edges, &seeds))
+            .filter_map(|(id, origin)| origin.map(|origin| (id, origin)))
+            .collect();
         if let Some((queries, unit)) = &self.effect_queries {
             let published = self
                 .effect_index
                 .callables
                 .iter()
-                .map(|id| (*id, retained.get(id).copied()))
+                .map(|id| (*id, origins.get(id).copied()))
                 .collect();
             queries
                 .loan_retention_facts
@@ -1293,10 +1371,10 @@ impl TypeChecker {
                     if self.effect_index.callables.contains(&target) {
                         retained.contains_key(&target)
                     } else {
-                        *external.entry(target).or_insert_with(|| {
-                            self.external_loan_retention(&target)
-                                .is_none_or(|r| r.is_some())
-                        })
+                        external
+                            .entry(target)
+                            .or_insert_with(|| self.external_loan_retention(&target))
+                            .is_none_or(|r| r.is_some())
                     }
                 });
                 if escapes {
@@ -1316,7 +1394,10 @@ impl TypeChecker {
         for (_, diagnostic) in diagnostics {
             self.push(diagnostic);
         }
-        retained
+        ResolvedLoanRetention {
+            sites: retained,
+            origins,
+        }
     }
 
     /// An imported callable's retention: `Some(span)` retains, `None` is
@@ -1359,20 +1440,21 @@ impl TypeChecker {
                 self.errors.push(diagnostic);
             }
         }
+        super::task_loan_diagnostics::coalesce(&mut self.errors);
     }
 
     /// A value lent to a spawned callee stays the caller's: the callee must
     /// not keep it past the task's completion.
     fn report_task_loan(
         &mut self,
-        retained: &HashMap<FunctionId, Span>,
+        retained: &ResolvedLoanRetention,
         callee: FunctionId,
         ty: &Type,
         span: Span,
     ) {
         let target = self.effect_index.local_target(callee);
         let witness = if self.effect_index.callables.contains(&target) {
-            match retained.get(&target) {
+            match retained.sites.get(&target) {
                 Some(witness) => Some(*witness),
                 None => return,
             }
@@ -1402,6 +1484,21 @@ impl TypeChecker {
             None => {
                 diagnostic = diagnostic.with_note(format!(
                     "`{callee}` has no body this checker can prove does not keep its argument"
+                ));
+            }
+        }
+        if let Some(origin) = retained.origins.get(&target).copied()
+            && Some(origin) != witness
+        {
+            if origin.file_id == span.file_id {
+                diagnostic = diagnostic.with_label(Label::secondary(
+                    origin,
+                    "the argument can be retained by this operation through a helper call",
+                ));
+            } else {
+                diagnostic = diagnostic.with_note(format!(
+                    "retention originates in another module at line {}, column {}",
+                    origin.line, origin.col
                 ));
             }
         }
@@ -2599,8 +2696,70 @@ mod loan_retention_order_tests {
         // The unknown external edge seeds caller before helper propagation.
         // Once helper is solved, its earlier call site must be the witness.
         let retained = checker.resolve_loan_retention();
-        assert_eq!(retained.get(&caller), Some(&span(20)));
-        assert_eq!(retained.get(&helper), Some(&span(100)));
+        assert_eq!(retained.sites.get(&caller), Some(&span(20)));
+        assert_eq!(retained.sites.get(&helper), Some(&span(100)));
+    }
+
+    #[test]
+    fn loan_retention_origins_match_reachability_oracle() {
+        for graph in 0usize..512 {
+            let mut edges = vec![Vec::new(); 3];
+            for (caller, calls) in edges.iter_mut().enumerate() {
+                for callee in 0..3 {
+                    if graph & (1 << (caller * 3 + callee)) != 0 {
+                        calls.push(callee);
+                    }
+                }
+            }
+            for mask in 0..8 {
+                let seeds: Vec<_> = (0..3)
+                    .map(|i| (mask & (1 << i) != 0).then(|| span(i + 1)))
+                    .collect();
+                let found = retention_origins(&edges, &seeds);
+                for (root, origin) in found.iter().enumerate() {
+                    let mut seen = [false; 3];
+                    let mut pending = vec![root];
+                    let mut expected = None;
+                    while let Some(node) = pending.pop() {
+                        if std::mem::replace(&mut seen[node], true) {
+                            continue;
+                        }
+                        if let Some(seed) = seeds[node] {
+                            expected = Some(expected.map_or(seed, |old: Span| old.min(seed)));
+                        }
+                        pending.extend(&edges[node]);
+                    }
+                    assert_eq!(*origin, expected, "graph={graph}, mask={mask}, root={root}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loan_retention_origins_scale_linearly() {
+        for shape in ["chain", "cycle", "fanout"] {
+            for size in [8, 32, 128] {
+                let mut edges = vec![Vec::new(); size];
+                for (i, calls) in edges.iter_mut().enumerate().take(size - 1) {
+                    calls.push(if shape == "fanout" { size - 1 } else { i + 1 });
+                }
+                if shape == "cycle" {
+                    edges[size - 1].push(0);
+                }
+                let mut seeds = vec![None; size];
+                seeds[size - 1] = Some(span(10));
+                assert_eq!(
+                    retention_origins(&edges, &seeds),
+                    vec![Some(span(10)); size]
+                );
+                let work = RETENTION_ORIGIN_WORK.with(|work| work.get());
+                let edge_count = edges.iter().map(Vec::len).sum::<usize>();
+                assert_eq!(work, 2 * size + edge_count);
+                eprintln!(
+                    "retention origins {shape} n={size} edges={edge_count} reduction_visits={work}"
+                );
+            }
+        }
     }
 
     #[test]
