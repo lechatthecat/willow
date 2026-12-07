@@ -36,6 +36,7 @@ pub(super) fn apply<'a>(
         let manifest = crate::project::ProjectManifest::load(&root.join("project.toml"))?;
         let mut options = BridgeOptions::new(inputs.options.target.build_mode)?;
         options.offline = inputs.options.offline;
+        options.sandbox = inputs.options.sandbox_rust.clone();
         // A Git verification tree need not contain generated .willow locks.
         // Read-only resolution may reconstruct one; the fingerprint still must
         // match the human-reviewed exact resolution before any claim is active.

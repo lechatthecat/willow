@@ -336,6 +336,8 @@ fn compile_failure_retains_structured_diagnostic() {
     let value = willow_compiler::package::package_error_json(&error);
     assert_eq!(value["error"]["kind"], "rust_bridge_compile_error");
     assert!(value["error"]["diagnostics"].to_string().contains("E0425"));
+    assert!(!fixture.root.join(".willow/rust/Cargo.lock").exists());
+    assert!(!fixture.root.join("project.lock").exists());
 }
 
 #[test]

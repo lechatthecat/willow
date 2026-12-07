@@ -61,6 +61,13 @@ impl CompilerInputs {
             root.is_some() || !(self.options.locked || self.options.offline),
             "`--locked` requires project mode (also --offline/--frozen)"
         );
+        let publication = if let Some(policy) = &self.options.sandbox_rust {
+            policy.validate()?;
+            self.options.offline = true;
+            crate::package::LockPublication::Preserve
+        } else {
+            publication
+        };
         if let Some(root) = root {
             self.project_mode = true;
             self.query_cache_root = Some(root.to_path_buf());

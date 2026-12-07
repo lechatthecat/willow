@@ -16,10 +16,11 @@ use crate::project::{ProjectManifest, RustDependencySource, RustGitSelector};
 
 pub mod commands;
 pub mod review;
+pub mod sandbox;
 
 const BRIDGE_NAME: &str = "willow_generated_bridge";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RustToolchain {
     pub cargo: PathBuf,
     pub rustc: PathBuf,
@@ -84,10 +85,14 @@ impl BridgeCacheKey<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeOptions {
+    pub sandbox: Option<sandbox::Policy>,
+    #[serde(skip)]
+    sandbox_worker: bool,
     /// Resolve only in the external cache, without project lock publication.
     pub read_only: bool,
+    #[serde(with = "crate::rust_bridge_ir::metadata")]
     pub symbols: Vec<crate::rust_bridge_ir::RustBridgeSymbol>,
     /// Parent of the per-project hidden project; defaults to ~/.willow/build.
     pub cache_root: PathBuf,
@@ -108,6 +113,8 @@ impl BridgeOptions {
             .or_else(|| std::env::var_os("USERPROFILE"))
             .context("cannot locate home directory for Rust bridge cache")?;
         Ok(Self {
+            sandbox: None,
+            sandbox_worker: false,
             read_only: false,
             symbols: Vec::new(),
             cache_root: PathBuf::from(home).join(".willow/build"),
@@ -132,7 +139,7 @@ pub struct CargoArtifact {
     pub fresh: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CargoMessages {
     pub artifacts: Vec<CargoArtifact>,
     pub diagnostics: Vec<Value>,
@@ -186,12 +193,17 @@ pub struct BridgeBuild {
     pub direct_dependencies: Value,
     // Hold until caller finishes consuming/linking the artifact. Another Willow
     // process must not replace the stable Cargo staticlib alias during linking.
+    pub(crate) sandbox_context: Option<sandbox::BuildContext>,
+    _sandbox_stage: Option<sandbox::Stage>,
     _lease: File,
     _project_lease: Option<crate::workspace_transaction::WorkspaceFileTransaction>,
     resolution: crate::package::lock::RustLock,
 }
 
 impl BridgeBuild {
+    pub fn sandboxed(&self) -> bool {
+        self.sandbox_context.is_some()
+    }
     fn persist_resolution(&self, root: &Path, options: &BridgeOptions) -> Result<()> {
         persist_resolution(root, &self.directory, options, &self.resolution)
     }
@@ -224,6 +236,15 @@ fn persist_resolution(
         )? == resolution.bridge_input_hash,
         "project changed before Rust publication; retry the command"
     );
+    for path in [root.join(".willow"), root.join(".willow/rust")] {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                anyhow::ensure!(metadata.is_dir(), "Rust lock parent is not a directory")
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&path)?,
+            Err(error) => return Err(error.into()),
+        }
+    }
     transaction.publish(resolution_changes(
         root, directory, options, resolution, project,
     )?)
@@ -535,6 +556,9 @@ fn prepare_bridge(
     options: &BridgeOptions,
     action: BridgeAction<'_>,
 ) -> Result<Option<BridgeBuild>> {
+    if options.sandbox.is_some() {
+        return sandbox::build(project, root, options, action);
+    }
     anyhow::ensure!(
         !options.read_only || matches!(action, BridgeAction::Metadata | BridgeAction::Edit { .. }),
         "read-only Rust resolution cannot compile adapters"
@@ -552,7 +576,9 @@ fn prepare_bridge(
         bail!("rust_bridge_abi_mismatch: incompatible adapter revision");
     }
     let root = canonicalize(root)?;
-    let project_lease = if options.read_only {
+    let project_lease = if options.sandbox_worker {
+        None
+    } else if options.read_only {
         crate::workspace_transaction::WorkspaceFileTransaction::existing(&root)?
     } else {
         Some(crate::workspace_transaction::WorkspaceFileTransaction::open(&root)?)
@@ -591,7 +617,7 @@ fn prepare_bridge(
         .open(directory.join(".willow.lock"))?;
     lease.lock().context("cannot lock Rust bridge cache")?;
     let rust_directory = root.join(".willow/rust");
-    if !options.read_only {
+    if !options.read_only && !options.sandbox_worker {
         fs::create_dir_all(&rust_directory)?;
         crate::workspace_transaction::sync_directory(&root.join(".willow"))?;
         crate::workspace_transaction::sync_directory(&root)?;
@@ -683,19 +709,25 @@ fn prepare_bridge(
             metadata,
             direct_dependencies,
             toolchain,
+            sandbox_context: None,
+            _sandbox_stage: None,
             _lease: lease,
             _project_lease: project_lease,
             resolution: rust_lock,
         };
-        if action == BridgeAction::Metadata && !options.locked && !options.read_only {
+        if action == BridgeAction::Metadata
+            && !options.locked
+            && !options.read_only
+            && !options.sandbox_worker
+        {
             build.persist_resolution(&root, options)?;
         }
         return Ok(Some(build));
     }
-    if !options.locked && !options.read_only {
+    let (messages, staticlib) = cargo.compile(options, action == BridgeAction::Check)?;
+    if !options.locked && !options.read_only && !options.sandbox_worker {
         persist_resolution(&root, &directory, options, &rust_lock)?;
     }
-    let (messages, staticlib) = cargo.compile(options, action == BridgeAction::Check)?;
     Ok(Some(BridgeBuild {
         directory,
         cache_key,
@@ -706,6 +738,8 @@ fn prepare_bridge(
         metadata,
         direct_dependencies,
         toolchain,
+        sandbox_context: None,
+        _sandbox_stage: None,
         _lease: lease,
         _project_lease: project_lease,
         resolution: rust_lock,

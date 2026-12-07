@@ -156,6 +156,17 @@ impl RustCommand {
                         ),
                     }
                 }
+                "--sandbox-rust" if inline.is_none() => options.sandbox = Some(Default::default()),
+                "--sandbox-rust-policy" => {
+                    let path = inline
+                        .or_else(|| args.next().map(String::as_str))
+                        .context("missing sandbox policy path")?;
+                    options.sandbox = Some(
+                        willow_compiler::toolchain::rust_bridge_build::sandbox::Policy::load(
+                            Path::new(path),
+                        )?,
+                    );
+                }
                 "--offline" if inline.is_none() => options.offline = true,
                 "--locked" if inline.is_none() => options.locked = true,
                 "--frozen" if inline.is_none() => {
@@ -174,6 +185,13 @@ impl RustCommand {
                     "duplicate project directory"
                 ),
             }
+        }
+        if options.sandbox.is_some() {
+            ensure!(
+                !matches!(operation, "add" | "remove" | "update"),
+                "SandboxPolicyInvalid: dependency edits require an explicit trusted command"
+            );
+            options.offline = true;
         }
         if let Some(cache) = cache {
             options.cache_root = cache;
@@ -289,6 +307,7 @@ impl RustCommand {
             let mut options = CompilerOptions::debug();
             options.locked = self.options.locked;
             options.offline = self.options.offline;
+            options.sandbox_rust = self.options.sandbox.clone();
             let session = willow_compiler::CompilerSession::new(
                 entry.to_str().context("non UTF-8 entry path")?,
                 "",
@@ -350,14 +369,32 @@ impl RustCommand {
         } else if self.operation == "doctor" {
             let host = HostToolchain::new(&CompilerOptions::debug().target);
             let runtime = host.runtime_library_status();
-            let linker = host.native_linker_status();
-            let cargo = probe(&self.options.cargo, "--version", &root, enabled);
-            let rustc = probe(&self.options.rustc, "-vV", &root, enabled);
-            let ok = runtime["available"] == true
+            let (sandbox, linker, cargo, rustc) = if self.options.sandbox.is_some() {
+                let report = willow_compiler::toolchain::rust_bridge_build::sandbox::doctor(
+                    &self.options,
+                    enabled,
+                )?;
+                (
+                    report["sandbox"].clone(),
+                    report["native_linker"].clone(),
+                    report["cargo"].clone(),
+                    report["rustc"].clone(),
+                )
+            } else {
+                (
+                    willow_compiler::toolchain::rust_bridge_build::sandbox::capabilities(),
+                    host.native_linker_status(),
+                    probe(&self.options.cargo, "--version", &root, enabled),
+                    probe(&self.options.rustc, "-vV", &root, enabled),
+                )
+            };
+            let unavailable = self.options.sandbox.is_some() && sandbox["available"] != true;
+            let ok = !unavailable
+                && runtime["available"] == true
                 && linker["available"] == true
                 && (!enabled || (cargo["available"] == true && rustc["available"] == true));
             json!({"schema":1, "ok":ok, "kind":"doctor", "runtime":runtime,
-                "native_linker":linker, "rust_interop":{"enabled":enabled}, "cargo":cargo, "rustc":rustc})
+                "native_linker":linker, "rust_interop":{"enabled":enabled}, "cargo":cargo, "rustc":rustc, "rust_build_sandbox":sandbox})
         } else {
             let build = if self.operation == "check" {
                 build_bridge(&project, &root, &self.options, true).map_err(|mut error| {
@@ -384,9 +421,10 @@ impl RustCommand {
             let mut value = json!({"schema":1, "ok":true, "kind":format!("rust.{}", self.operation), "enabled":enabled,
                 "toolchain":{"cargo":null,"rustc":null}, "direct_dependencies":[], "bridge":{"source":null,"artifact":null}, "diagnostics":[]});
             if let Some(build) = build {
+                let sandboxed = build.sandboxed();
                 value["toolchain"] = json!({"cargo":build.toolchain.cargo_version, "rustc":build.toolchain.rustc_version});
                 value["direct_dependencies"] = build.direct_dependencies;
-                value["bridge"] = json!({"artifact":build.staticlib,
+                value["bridge"] = json!({"artifact":build.staticlib, "cache_key":build.cache_key, "sandboxed":sandboxed,
                     "manifest":build.directory.join("Cargo.toml")});
                 value["diagnostics"] = json!(build.messages.diagnostics);
                 if self.operation == "tree" {
@@ -411,6 +449,7 @@ impl RustCommand {
             }
             if self.operation == "doctor" {
                 println!("Rust interop enabled: {enabled}");
+                println!("Rust build sandbox: {}", value["rust_build_sandbox"]);
                 for name in ["runtime", "native_linker", "cargo", "rustc"] {
                     println!(
                         "{name}: {} ({})",

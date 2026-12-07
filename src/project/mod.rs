@@ -68,6 +68,11 @@ impl ProjectManifest {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let _transaction = crate::workspace_transaction::WorkspaceFileTransaction::existing(root)?;
+        Self::load_snapshot(manifest_path)
+    }
+
+    /// Read a manifest from an already leased, read-only build snapshot.
+    pub(crate) fn load_snapshot(manifest_path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(manifest_path).map_err(|e| {
             ManifestError::Invalid(format!("cannot read {}: {e}", manifest_path.display()))
         })?;

@@ -1460,8 +1460,27 @@ fn link_output(
         shared,
         args,
     } = output;
-    let toolchain = HostToolchain::new(&opts.target);
-    let obj_path = toolchain.write_object(out, obj_bytes)?;
+    let toolchain = HostToolchain::new(&opts.target).with_sandbox(opts.sandbox_rust.as_ref());
+    let publication = opts
+        .sandbox_rust
+        .as_ref()
+        .map(|policy| toolchain::rust_bridge_build::sandbox::Publication::new(out, policy))
+        .transpose()?;
+    let staged_output = publication.as_ref().map(|p| p.output());
+    let link_output = staged_output
+        .as_ref()
+        .map(|p| p.to_str().context("non UTF-8 sandbox path"))
+        .transpose()?
+        .unwrap_or(out);
+    let private_object = rust_bridge
+        .filter(|bridge| bridge.sandbox_context.is_some())
+        .map(|bridge| bridge.directory.join("willow-link"));
+    let object_output = private_object
+        .as_ref()
+        .map(|path| path.to_str().context("non UTF-8 sandbox path"))
+        .transpose()?
+        .unwrap_or(link_output);
+    let obj_path = toolchain.write_object(object_output, obj_bytes)?;
     // The object is an intermediate file, deleted as soon as it has been
     // linked. `WILLOW_KEEP_OBJECT=1` keeps it, which is how a test can assert
     // on what the backend actually emitted — the imported-symbol list of the
@@ -1488,8 +1507,9 @@ fn link_output(
         }
     })?;
 
-    let distribution = toolchain::native::distribution::prepare(Path::new(out), shared)?;
-    let link_result = toolchain.link_native(&obj_path, &runtime_lib, out, rust_bridge, args);
+    let distribution = toolchain::native::distribution::prepare(Path::new(link_output), shared)?;
+    let link_result =
+        toolchain.link_native(&obj_path, &runtime_lib, link_output, rust_bridge, args);
     discard_object(&obj_path);
     let status = link_result?;
 
@@ -1513,12 +1533,15 @@ fn link_output(
 
     distribution.publish()?;
     toolchain.update_source_map(
-        out,
+        link_output,
         opts.target
             .emit_source_map
             .then_some(debug_metadata.unwrap_or("")),
     )?;
 
+    if let Some(publication) = publication {
+        publication.publish(rust_bridge)?;
+    }
     let mode = if opts.target.build_mode == BuildMode::Release {
         "release"
     } else {

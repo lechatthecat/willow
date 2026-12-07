@@ -301,6 +301,7 @@ impl<'a> CompilerSession<'a> {
                     toolchain::rust_bridge_build::BridgeOptions::new(self.opts.target.build_mode)?;
                 options.locked = self.opts.locked;
                 options.offline = self.opts.offline;
+                options.sandbox = self.opts.sandbox_rust.clone();
                 options.symbols = bound.iter().map(|(_, symbol)| symbol.clone()).collect();
                 toolchain::rust_bridge_build::build_bridge(
                     &manifest,

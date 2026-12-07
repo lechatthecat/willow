@@ -4,7 +4,7 @@ use willow_abi::workers::default_worker_count;
 #[cfg(test)]
 use willow_abi::workers::parse_worker_count;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BuildMode {
     Debug,
     Release,
@@ -57,6 +57,7 @@ impl TargetOptions {
 
 #[derive(Debug, Clone)]
 pub struct CompilerOptions {
+    pub sandbox_rust: Option<crate::toolchain::rust_bridge_build::sandbox::Policy>,
     /// Require an existing, current project.lock; never update it.
     pub locked: bool,
     /// Resolve dependencies exclusively from the local package cache.
@@ -114,6 +115,7 @@ impl CompilerOptions {
             enforce_send_sync: true,
             locked: false,
             offline: false,
+            sandbox_rust: None,
         }
     }
 
@@ -132,6 +134,7 @@ impl CompilerOptions {
             enforce_send_sync: true,
             locked: false,
             offline: false,
+            sandbox_rust: None,
         }
     }
 
@@ -150,6 +153,7 @@ impl CompilerOptions {
             enforce_send_sync: true,
             locked: false,
             offline: false,
+            sandbox_rust: None,
         }
     }
 

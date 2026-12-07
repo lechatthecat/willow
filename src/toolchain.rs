@@ -25,6 +25,9 @@ pub trait Toolchain {
 /// Toolchain for the host Rust target.
 pub struct HostToolchain {
     target: TargetOptions,
+    sandbox: Option<rust_bridge_build::sandbox::Policy>,
+    #[cfg(not(feature = "packaged"))]
+    sandbox_runtime: std::cell::RefCell<Option<rust_bridge_build::sandbox::RuntimeBuild>>,
     #[cfg(not(feature = "packaged"))]
     runtime_lock: std::cell::RefCell<Option<std::fs::File>>,
     #[cfg(not(feature = "packaged"))]
@@ -123,11 +126,22 @@ impl HostToolchain {
     pub fn new(target: &TargetOptions) -> Self {
         Self {
             target: target.clone(),
+            sandbox: None,
+            #[cfg(not(feature = "packaged"))]
+            sandbox_runtime: std::cell::RefCell::new(None),
             #[cfg(not(feature = "packaged"))]
             runtime_lock: std::cell::RefCell::new(None),
             #[cfg(not(feature = "packaged"))]
             runtime_snapshot: std::cell::RefCell::new(None),
         }
+    }
+
+    pub(crate) fn with_sandbox(
+        mut self,
+        policy: Option<&rust_bridge_build::sandbox::Policy>,
+    ) -> Self {
+        self.sandbox = policy.cloned();
+        self
     }
 
     /// The stable archive behind `resolved`, for messages that outlive this
@@ -279,6 +293,20 @@ impl Toolchain for HostToolchain {
         );
         #[cfg(not(feature = "packaged"))]
         {
+            if let Some(policy) = &self.sandbox {
+                if self.sandbox_runtime.borrow().is_none() {
+                    *self.sandbox_runtime.borrow_mut() = Some(
+                        rust_bridge_build::sandbox::build_runtime(policy, self.target.build_mode)?,
+                    );
+                }
+                return Ok(self
+                    .sandbox_runtime
+                    .borrow()
+                    .as_ref()
+                    .expect("built runtime")
+                    .path
+                    .clone());
+            }
             if let Some(snapshot) = self.runtime_snapshot.borrow().as_ref() {
                 return Ok(snapshot.path.clone());
             }
@@ -323,7 +351,48 @@ impl Toolchain for HostToolchain {
     fn update_source_map(&self, output: &str, contents: Option<&str>) -> Result<()> {
         let path = source_map_path(output);
         if let Some(contents) = contents {
-            std::fs::write(path, contents)?;
+            use std::io::Write;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => anyhow::ensure!(
+                    metadata.is_file(),
+                    "source map output is not a regular file"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+            struct Pending(PathBuf);
+            impl Drop for Pending {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let (temporary, mut file) = loop {
+                let temporary = path.parent().unwrap_or(Path::new(".")).join(format!(
+                    ".willow-map-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                match options.open(&temporary) {
+                    Ok(file) => break (Pending(temporary), file),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            // Atomic replacement never follows a destination symlink, including
+            // one swapped in after the initial type check.
+            std::fs::rename(&temporary.0, path)?;
         } else {
             let _ = std::fs::remove_file(path);
         }
@@ -500,6 +569,21 @@ impl HostToolchain {
             }
             if self.target.strip_symbols {
                 command.arg("-s");
+            }
+            if let Some(policy) = self.sandbox.as_ref().or_else(|| {
+                bridge
+                    .and_then(|b| b.sandbox_context.as_ref())
+                    .map(|c| &c.policy)
+            }) {
+                return rust_bridge_build::sandbox::link(
+                    &command,
+                    object,
+                    runtime,
+                    output,
+                    bridge,
+                    policy,
+                    native_args,
+                );
             }
             command
                 .stdout(std::process::Stdio::from(std::io::stderr()))
@@ -775,5 +859,20 @@ mod tests {
         );
         toolchain.update_source_map(&output, None).unwrap();
         assert!(!source_map_path(&output).exists());
+        #[cfg(unix)]
+        {
+            let sentinel = PathBuf::from(format!("{output}.sentinel"));
+            std::fs::write(&sentinel, "unchanged").unwrap();
+            std::os::unix::fs::symlink(&sentinel, source_map_path(&output)).unwrap();
+            assert!(
+                toolchain
+                    .update_source_map(&output, Some("replacement"))
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "unchanged");
+            toolchain.update_source_map(&output, None).unwrap();
+            assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "unchanged");
+            std::fs::remove_file(sentinel).unwrap();
+        }
     }
 }

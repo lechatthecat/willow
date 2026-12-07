@@ -1363,6 +1363,7 @@ dependencies = [
  "cranelift-object",
  "im",
  "indexmap",
+ "libc",
  "object",
  "proc-macro2",
  "rcgen",

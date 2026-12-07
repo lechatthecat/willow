@@ -49,6 +49,22 @@ fn source_hash(roots: &[&str]) -> String {
 }
 
 fn main() {
+    let rustc = std::env::var_os("RUSTC").expect("Cargo provides RUSTC");
+    let version = Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .expect("Rust compiler version");
+    assert!(
+        version.status.success(),
+        "Rust compiler version query failed"
+    );
+    let version = String::from_utf8(version.stdout).expect("Rust compiler version is UTF-8");
+    let release = version
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .expect("Rust compiler release");
+    println!("cargo:rustc-env=WILLOW_BUILD_RUST_RELEASE={release}");
+
     println!(
         "cargo:rustc-env=WILLOW_COMPILER_SCHEMA_HASH={}",
         source_hash(&[

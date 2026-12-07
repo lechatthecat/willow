@@ -1,7 +1,7 @@
 //! Persistent bridge metadata with shared definition tables. Compiler IR keeps
 //! Arc references; the cache artifact uses deterministic first-use indices.
 use super::{BridgeEnum, RecordDefinitions, RustBridgeSymbol};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ struct Metadata<'a> {
     functions: Vec<Function>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Function {
     records: Option<usize>,
     enums: Option<usize>,
@@ -39,7 +39,7 @@ fn intern<'a, T>(
 
 /// Both the persisted diagnostic artifact and build key use these bytes. No
 /// pointer value is serialized; table order follows symbol order, not hash order.
-pub(crate) fn encode(symbols: &[RustBridgeSymbol]) -> serde_json::Result<Vec<u8>> {
+fn shared_metadata(symbols: &[RustBridgeSymbol]) -> Metadata<'_> {
     let mut metadata = Metadata {
         record_tables: Vec::new(),
         enum_tables: Vec::new(),
@@ -78,7 +78,55 @@ pub(crate) fn encode(symbols: &[RustBridgeSymbol]) -> serde_json::Result<Vec<u8>
             symbol,
         });
     }
-    serde_json::to_vec_pretty(&metadata)
+    metadata
+}
+
+pub(crate) fn encode(symbols: &[RustBridgeSymbol]) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(&shared_metadata(symbols))
+}
+
+pub(crate) fn serialize<S: serde::Serializer>(
+    symbols: &[RustBridgeSymbol],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    shared_metadata(symbols).serialize(serializer)
+}
+
+pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RustBridgeSymbol>, D::Error> {
+    #[derive(Deserialize)]
+    struct Owned {
+        record_tables: Vec<RecordDefinitions>,
+        enum_tables: Vec<Arc<Vec<BridgeEnum>>>,
+        functions: Vec<Function>,
+    }
+    use serde::de::Error;
+    let metadata = Owned::deserialize(deserializer)?;
+    let mut symbols = Vec::with_capacity(metadata.functions.len());
+    for mut function in metadata.functions {
+        for (index, slot) in [
+            (function.records, &mut function.symbol.records),
+            (function.native_records, &mut function.symbol.native_records),
+        ] {
+            if let Some(index) = index {
+                *slot = metadata
+                    .record_tables
+                    .get(index)
+                    .ok_or_else(|| D::Error::custom("invalid bridge record table index"))?
+                    .clone();
+            }
+        }
+        if let Some(index) = function.enums {
+            function.symbol.enums = metadata
+                .enum_tables
+                .get(index)
+                .ok_or_else(|| D::Error::custom("invalid bridge enum table index"))?
+                .clone();
+        }
+        symbols.push(function.symbol);
+    }
+    Ok(symbols)
 }
 
 #[cfg(test)]
