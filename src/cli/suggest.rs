@@ -6,7 +6,7 @@ use willow_compiler::ai::{
     parallel::suggest,
 };
 
-pub(super) const HELP: &str = "willow suggest parallel [SELECTOR] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--all] [--include-unknown] [--explain] [--absolute-paths] [--profile FILE]\nExplicit preparation: add --prepare CANDIDATE_ID [--prepare ID ...] --revision REV. Then use edit preview/validate/apply with the returned transaction. Suggestions never apply edits.";
+pub(super) const HELP: &str = "willow suggest parallel [SELECTOR] [--kind function|method] [--module MODULE] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--all] [--include-unknown] [--explain] [--absolute-paths] [--profile FILE]\nExplicit preparation: add --prepare CANDIDATE_ID [--prepare ID ...] --revision REV. Then use edit preview/validate/apply with the returned transaction. Suggestions never apply edits.";
 
 #[derive(Default)]
 struct Options {
@@ -184,8 +184,10 @@ fn execute(options: Options, warnings: &mut usize) -> Result<Value> {
                 Some(HashSet::from([symbol.id]))
             }
             resolution => {
+                let mut result = willow_compiler::ai::direct::DirectQueryResult::from(resolution);
+                session.display_query_locations(&mut result, options.absolute)?;
                 return Ok(
-                    json!({"schema":1,"kind":"suggest.parallel","status": if matches!(resolution, Resolution::Ambiguous{..}) {"ambiguous"} else {"unknown"},"revision":session.snapshot().revision,"result":resolution}),
+                    json!({"schema":1,"kind":"suggest.parallel","status":result.status,"revision":session.snapshot().revision,"result":result}),
                 );
             }
         }
@@ -354,6 +356,35 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     value["diagnostics"] = json!({"warnings":warnings});
     if format != OutputFormat::Human {
         println!("{}", serde_json::to_string(&value)?);
+    } else if value["status"] == "ambiguous" {
+        eprintln!("suggest parallel: ambiguous");
+        for candidate in value["result"]["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let selector = candidate["selector"]
+                .as_str()
+                .expect("selected symbol has a selector");
+            let kind = candidate["kind"]
+                .as_str()
+                .expect("selected symbol has a kind");
+            // Suggestions accept only callable kind filters. Inspect other
+            // declarations with symbol rather than offering an invalid retry.
+            let context = if matches!(kind, "function" | "method") {
+                ""
+            } else {
+                "not a callable body; inspect with willow symbol: "
+            };
+            eprintln!(
+                "  {context}{}",
+                super::direct::ambiguity_hint(
+                    selector,
+                    kind,
+                    candidate["position_selector"].as_str()
+                )
+            );
+        }
     } else if exit != 0 {
         eprintln!("{}", value.get("message").unwrap_or(&value["result"]));
     } else if let Some(candidates) = value["result"]["candidates"].as_array() {

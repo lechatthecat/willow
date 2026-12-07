@@ -1606,8 +1606,14 @@ impl<'a> TokenIndex<'a> {
         let mut member_tokens = std::collections::HashSet::new();
         let mut alias_tokens = std::collections::HashSet::new();
         for (path, ts) in tokens {
+            let mut module_path = false;
             for (i, token) in ts.iter().enumerate() {
                 work.tokens_indexed += 1;
+                match token.kind {
+                    TokenKind::Module => module_path = true,
+                    TokenKind::Semicolon => module_path = false,
+                    _ => {}
+                }
                 if let TokenKind::Ident(name) = &token.kind {
                     // A value binding cannot capture the member in `x.name`
                     // or `module::name`. Keep their heads in the collision
@@ -1618,9 +1624,18 @@ impl<'a> TokenIndex<'a> {
                     if i > 0 && ts[i - 1].kind == TokenKind::As {
                         alias_tokens.insert((Path::new(path), token.span.start, token.span.end));
                     }
-                    if ts
-                        .get(i + 1)
-                        .is_some_and(|t| t.kind == TokenKind::ColonColon)
+                    // Module declarations name namespaces, including the final
+                    // segment of a nested path. A single-segment import also
+                    // names a module; item imports require a qualified path.
+                    if module_path
+                        || (i > 0
+                            && ts[i - 1].kind == TokenKind::Import
+                            && ts.get(i + 1).is_some_and(|t| {
+                                matches!(t.kind, TokenKind::Semicolon | TokenKind::As)
+                            }))
+                        || ts
+                            .get(i + 1)
+                            .is_some_and(|t| t.kind == TokenKind::ColonColon)
                     {
                         qualifiers.insert((path.as_str(), token.span.start, token.span.end));
                     }
@@ -1669,7 +1684,7 @@ struct StructuredIndex<'a> {
     member_tokens: std::collections::HashSet<(&'a str, usize, usize)>,
     references: BTreeMap<&'a str, Vec<&'a super::semantic::Expression>>,
     dispatch: BTreeMap<&'a str, Vec<&'a str>>,
-    local_ids: std::collections::HashSet<&'a str>,
+    non_function_ids: std::collections::HashSet<&'a str>,
     value_targets:
         std::collections::HashMap<(&'a Path, usize, usize), std::collections::HashSet<&'a str>>,
     alias_points: std::collections::HashSet<(&'a Path, usize, usize)>,
@@ -1740,11 +1755,16 @@ impl<'a> StructuredIndex<'a> {
                         | SymbolKind::Interface
                 )
         });
-        let local_ids: std::collections::HashSet<_> = snapshot
+        let non_function_ids: std::collections::HashSet<_> = snapshot
             .semantic
             .symbols
             .iter()
-            .filter(|s| matches!(s.kind, SymbolKind::Binding | SymbolKind::Parameter))
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Binding | SymbolKind::Parameter | SymbolKind::Module
+                )
+            })
             .map(|s| s.id.as_str())
             .collect();
         if snapshot.semantic.symbols.iter().any(|symbol| {
@@ -1785,7 +1805,7 @@ impl<'a> StructuredIndex<'a> {
                 alias_points.insert((path, l.start, l.end));
             }
             work.value_facts_indexed += 1;
-            if local_ids.contains(symbol.id.as_str())
+            if non_function_ids.contains(symbol.id.as_str())
                 && let Some(l) = &symbol.location
                 && let Ok(path) = Path::new(&l.path).strip_prefix(root)
             {
@@ -1810,9 +1830,12 @@ impl<'a> StructuredIndex<'a> {
                 continue;
             }
             // Import-target facts select a spelling within the whole import and
-            // may point at a repeated module name. The dedicated rename_imports
+            // may point at a repeated module name. Proven module targets remain
+            // namespace evidence. For item targets the dedicated rename_imports
             // path below proves the final item token, excluding qualifiers/aliases.
-            if reference.role == "import-target" {
+            if reference.role == "import-target"
+                && !non_function_ids.contains(reference.target.as_str())
+            {
                 continue;
             }
             value_targets
@@ -1831,7 +1854,7 @@ impl<'a> StructuredIndex<'a> {
             member_tokens,
             references,
             dispatch,
-            local_ids,
+            non_function_ids,
             value_targets,
             alias_points,
             has_member_rename,
@@ -2007,7 +2030,7 @@ impl<'a> StructuredIndex<'a> {
             qualifiers,
             alias_points,
             value_targets,
-            local_ids,
+            non_function_ids,
             ..
         } = self;
         let FunctionEdits {
@@ -2062,7 +2085,10 @@ impl<'a> StructuredIndex<'a> {
             }
             let mut proven_value = false;
             if let Some(targets) = value_targets.get(&point) {
-                if targets.iter().all(|target| local_ids.contains(target)) {
+                if targets
+                    .iter()
+                    .all(|target| non_function_ids.contains(target))
+                {
                     continue;
                 }
                 if targets.iter().all(|target| family.contains(target)) {
@@ -2239,6 +2265,44 @@ mod visibility_tests;
 #[cfg(test)]
 mod member_token_tests {
     use super::*;
+
+    #[test]
+    fn module_declaration_index_visits_each_token_once() {
+        for count in [1, 8, 64, 256] {
+            for depth in [1, 8, 64] {
+                let module = vec!["value"; depth].join("::");
+                let source = format!(
+                    "module {module}; import value; import value as ns; import value::value; fn value() {{ value(); }}"
+                );
+                let tokens: BTreeMap<_, _> = (0..count)
+                    .map(|i| {
+                        (
+                            format!("file{i}.wi"),
+                            crate::lexer::Lexer::new(&source).tokenize().unwrap(),
+                        )
+                    })
+                    .collect();
+                let mut work = EditWork::default();
+                let index = TokenIndex::new(&tokens, &mut work);
+                let namespaces = index.identifiers["value"]
+                    .iter()
+                    .filter(|(path, span)| {
+                        index.qualifiers.contains(&(*path, span.start, span.end))
+                    })
+                    .count();
+                assert_eq!(namespaces, count * (depth + 3));
+                assert_eq!(index.identifiers["value"].len() - namespaces, count * 3);
+                assert_eq!(
+                    work.tokens_indexed,
+                    tokens.values().map(Vec::len).sum::<usize>()
+                );
+                println!(
+                    "files={count} module_depth={depth} tokens_visited={} namespace_tokens={namespaces}",
+                    work.tokens_indexed
+                );
+            }
+        }
+    }
 
     #[test]
     fn edit_offsets_preserve_transaction_array_format() {

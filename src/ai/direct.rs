@@ -91,6 +91,9 @@ pub struct SelectedSymbol {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qualified_name: Option<String>,
     pub selector: String,
+    /// Declaration position for ambiguous retries; pair either selector with `kind`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_selector: Option<String>,
     /// Present only for source methods; selectors still classify both forms as `method`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_static: Option<bool>,
@@ -110,6 +113,7 @@ impl SelectedSymbol {
         Self {
             id: symbol.id.clone(),
             selector,
+            position_selector: None,
             name: symbol.name.clone(),
             kind: symbol.kind.clone(),
             location: symbol.location.clone().map(SelectedLocation::from),
@@ -2044,6 +2048,16 @@ impl DirectSession {
             DirectQueryData::Ambiguous { candidates } => {
                 for candidate in candidates {
                     self.display_selected(candidate, absolute)?;
+                    if let Some(location) = &candidate.location {
+                        candidate.position_selector = Some(format!(
+                            "{}:{}:{}",
+                            location.path,
+                            location.line.expect("display_selected supplies the line"),
+                            location
+                                .column
+                                .expect("display_selected supplies the column"),
+                        ));
+                    }
                 }
             }
             DirectQueryData::Impact { impact, symbol } => {

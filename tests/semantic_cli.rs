@@ -1877,6 +1877,274 @@ fn ambiguous_local_selectors_are_pasteable_in_every_output_format() {
 }
 
 #[test]
+fn ambiguity_retry_hints_cover_commands_kinds_and_formats() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/main.wi"),
+        include_str!("../example/semantic_ambiguity.wi"),
+    )
+    .unwrap();
+    for (selector, kinds) in [
+        ("main::Counter::advance", ["field", "method"]),
+        ("Twin", ["class", "variant"]),
+        ("main::shadow::value", ["binding", "parameter"]),
+        ("main", ["function", "module"]),
+    ] {
+        for command in [
+            "symbol",
+            "type",
+            "refs",
+            "references",
+            "impact",
+            "effects",
+            "rename",
+            "parallel",
+        ] {
+            let mut args = vec![command, selector];
+            if command == "rename" {
+                args.extend(["replacement", "--dry-run"]);
+            }
+            let value = f.json(&args, 1);
+            assert_eq!(value["status"], "ambiguous", "{args:?}: {value}");
+            let candidates = value["result"]["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 2, "{value}");
+            let mut actual_kinds: Vec<_> = candidates
+                .iter()
+                .map(|c| c["kind"].as_str().unwrap())
+                .collect();
+            actual_kinds.sort();
+            assert_eq!(actual_kinds, kinds);
+            let output = f.run(&args);
+            assert_eq!(output.status.code(), Some(1));
+            let text = String::from_utf8(output.stdout).unwrap();
+            let output = f.run(&[args.clone(), vec!["--format", "ndjson"]].concat());
+            assert_eq!(output.status.code(), Some(1));
+            let ndjson: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                ndjson["result"]["candidates"],
+                value["result"]["candidates"]
+            );
+            for candidate in candidates {
+                let kind = candidate["kind"].as_str().unwrap();
+                let retry = candidate["selector"].as_str().unwrap();
+                let position = candidate["position_selector"].as_str().unwrap();
+                assert!(text.contains(&format!("--kind {kind}")), "{text}");
+                assert!(
+                    text.contains(&format!("position selector `{position}`")),
+                    "{text}"
+                );
+                for chosen in [retry, position] {
+                    let selected = f.json(&["symbol", chosen, "--kind", kind], 0);
+                    assert_eq!(selected["result"]["selected"]["id"], candidate["id"]);
+                    let mut retry_args = args.clone();
+                    retry_args[1] = chosen;
+                    retry_args.extend(["--kind", kind]);
+                    let output = f.run(&[retry_args, vec!["--format", "json"]].concat());
+                    let selected: Value = serde_json::from_slice(&output.stdout).unwrap();
+                    // Non-callables may be unanalyzed by effects/impact/parallel;
+                    // module rename is unsupported. Resolution must still succeed.
+                    assert_ne!(selected["status"], "ambiguous", "{selected}");
+                    assert_ne!(selected["status"], "unknown", "{selected}");
+                    assert_ne!(selected["status"], "invalid", "{selected}");
+                    if command == "rename" && kind == "module" {
+                        assert!(
+                            selected["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("unsupported rename target"),
+                            "{selected}"
+                        );
+                    } else {
+                        assert_ne!(selected["status"], "error", "{selected}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(f.0.join("src/main.wi")).unwrap(),
+        include_str!("../example/semantic_ambiguity.wi")
+    );
+}
+
+#[test]
+fn kind_accepting_commands_document_the_filter() {
+    let f = Fixture::new();
+    for command in [
+        "overview",
+        "symbol",
+        "type",
+        "refs",
+        "references",
+        "impact",
+        "effects",
+        "rename",
+        "parallel",
+        "suggest",
+    ] {
+        for args in [vec![command, "--help"], vec!["help", command]] {
+            let output = f.run(&args);
+            assert!(output.status.success(), "{args:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains("--kind"), "{args:?}: {text}");
+            if command != "overview" {
+                assert!(text.contains("--module"), "{args:?}: {text}");
+            }
+        }
+    }
+    let output = f.run(&["--help"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    for line in text
+        .lines()
+        .filter(|line| line.contains("willow rename ") || line.contains("willow suggest parallel "))
+    {
+        assert!(
+            line.contains("--kind") && line.contains("--module"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn ambiguity_retries_preserve_source_filters_and_absolute_unicode_paths() {
+    let f = Fixture::new();
+    let source = "class A { pub static fn same() -> i64 { return 1; } }\nclass B { pub fn same(self) -> i64 { return 2; } }\nfn main() {}\n";
+    let path = f.0.join("src/猫 source.wi");
+    fs::write(&path, source).unwrap();
+    for command in [
+        "symbol", "type", "refs", "impact", "effects", "rename", "parallel", "suggest",
+    ] {
+        let mut args = vec![command];
+        if command == "suggest" {
+            args.push("parallel");
+        }
+        let selector_index = args.len();
+        args.push("same");
+        if command == "rename" {
+            args.extend(["renamed", "--dry-run"]);
+        }
+        args.extend([
+            "--source",
+            path.to_str().unwrap(),
+            "--kind",
+            "method",
+            "--module",
+            "猫 source",
+            "--absolute-paths",
+        ]);
+        let value = f.json(&args, 1);
+        assert_eq!(value["status"], "ambiguous", "{value}");
+        let output = f.run(&args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains("--kind method"), "{text}");
+        assert!(!text.contains("--kind static method"), "{text}");
+        for candidate in value["result"]["candidates"].as_array().unwrap() {
+            let position = candidate["position_selector"].as_str().unwrap();
+            // Rename keeps its established workspace-relative display policy.
+            if command != "rename" {
+                assert!(position.starts_with(path.to_str().unwrap()), "{value}");
+            }
+            assert!(
+                text.contains(&format!("position selector `{position}`")),
+                "{text}"
+            );
+            let mut retry = args.clone();
+            retry[selector_index] = position;
+            let value = f.json(&retry, 0);
+            assert_eq!(value["status"], "ok", "{retry:?}: {value}");
+        }
+        let output = f.run(&[args, vec!["--format", "ndjson"]].concat());
+        assert_eq!(output.status.code(), Some(1));
+        let ndjson: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            ndjson["result"]["candidates"],
+            value["result"]["candidates"]
+        );
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
+fn function_rename_preserves_same_named_module_declarations() {
+    for module in ["order", "outer::order"] {
+        let f = Fixture::new();
+        fs::remove_file(f.0.join("src/order.wi")).unwrap();
+        let path = f.0.join(format!("src/{}.wi", module.replace("::", "/")));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = format!("module {module};\npub fn order(n: i64) -> i64 {{ return n + 1; }}\n");
+        let caller = format!("import {module};\nfn main() {{ println(order::order(1)); }}\n");
+        fs::write(&path, &before).unwrap();
+        fs::write(f.0.join("src/main.wi"), &caller).unwrap();
+        let selector = format!("{module}::order");
+        let value = f.json(
+            &[
+                "rename",
+                &selector,
+                "renamed",
+                "--kind",
+                "function",
+                "--dry-run",
+                "--diff",
+            ],
+            0,
+        );
+        assert_eq!(value["result"]["declarations"], 1, "{value}");
+        assert_eq!(value["result"]["references"], 1, "{value}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let value = f.json(&["rename", &selector, "renamed", "--kind", "function"], 0);
+        assert_eq!(value["status"], "ok", "{value}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before.replace("fn order(", "fn renamed(")
+        );
+        assert_eq!(
+            fs::read_to_string(f.0.join("src/main.wi")).unwrap(),
+            caller.replace("::order(", "::renamed(")
+        );
+        let output = f.run(&["check"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn ambiguity_suggestion_hints_explain_non_callable_candidates() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/main.wi"),
+        include_str!("../example/semantic_ambiguity.wi"),
+    )
+    .unwrap();
+    let args = ["suggest", "parallel", "main::Counter::advance"];
+    let value = f.json(&args, 1);
+    assert_eq!(value["status"], "ambiguous", "{value}");
+    let output = f.run(&args);
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        text.contains("not a callable body; inspect with willow symbol:"),
+        "{text}"
+    );
+    for candidate in value["result"]["candidates"].as_array().unwrap() {
+        let kind = candidate["kind"].as_str().unwrap();
+        let position = candidate["position_selector"].as_str().unwrap();
+        assert!(text.contains(&format!("--kind {kind}")), "{text}");
+        assert!(
+            text.contains(&format!("position selector `{position}`")),
+            "{text}"
+        );
+        let selected = f.json(&["symbol", position, "--kind", kind], 0);
+        assert_eq!(selected["result"]["selected"]["id"], candidate["id"]);
+    }
+}
+
+#[test]
 fn local_selectors_accept_unique_names_and_disambiguate_shadowing() {
     let f = Fixture::new();
     fs::write(f.0.join("src/main.wi"), "fn serve(arg: i64) { let mut running = arg; if true { let slot = 1; println(slot); } if false { let slot = 2; println(slot); } println(running); }\nfn customer() { let r = 1; println(r); }\nfn main() { serve(1); }\n").unwrap();
@@ -5739,7 +6007,7 @@ fn minor_semantic_cli_source_spellings_calls_and_coverage() {
 #[test]
 fn minor_semantic_cli_constructor_overloads_and_field_controls() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/main.wi"), "class C { pub n: i64; pub init(self) { self.n = 0; } pub init(self, n: i64) { self.n = n; } pub fn get(self) -> i64 { return self.n; } } fn main() { let c = new C(); println(c.n); println(new C().get()); }").unwrap();
+    fs::write(f.0.join("src/main.wi"), "class C { pub n: i64; pub init(self) { self.n = 0; } pub init(self, n: i64) { self.n = n; } pub fn get(self) -> i64 { return self.n; } pub fn other(self) -> i64 { return 1; } } fn main() { let c = new C(); println(c.n); println(new C().get()); }").unwrap();
     let check = f.run(&["check"]);
     assert!(
         check.status.success(),
@@ -5760,7 +6028,12 @@ fn minor_semantic_cli_constructor_overloads_and_field_controls() {
     );
     let refs = f.json(&["refs", "main::C::get"], 0);
     assert_eq!(refs["result"]["references"][0]["role"], "call", "{refs}");
-    let collision = f.run(&["rename", "main::C::get", "n", "--dry-run"]);
+    let before = fs::read_to_string(f.0.join("src/main.wi")).unwrap();
+    let preview = f.json(&["rename", "main::C::get", "n", "--dry-run"], 0);
+    assert_eq!(preview["result"]["declarations"], 1, "{preview}");
+    assert_eq!(preview["result"]["references"], 1, "{preview}");
+    assert_eq!(fs::read_to_string(f.0.join("src/main.wi")).unwrap(), before);
+    let collision = f.run(&["rename", "main::C::get", "other", "--dry-run"]);
     assert!(!collision.status.success());
     assert!(
         format!(
@@ -5768,7 +6041,7 @@ fn minor_semantic_cli_constructor_overloads_and_field_controls() {
             String::from_utf8_lossy(&collision.stdout),
             String::from_utf8_lossy(&collision.stderr)
         )
-        .contains("conflicts with existing member C::n")
+        .contains("conflicts with existing member C::other")
     );
 }
 

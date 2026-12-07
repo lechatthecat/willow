@@ -622,14 +622,22 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
                 } else {
                     candidate.kind.as_str()
                 };
-                lines.push(match &candidate.qualified_name {
+                let label = match &candidate.qualified_name {
                     Some(name) => format!("  {} ({kind}) [{name}]", candidate.selector),
                     None => format!(
                         "  {} ({kind}) {}",
                         candidate.selector,
                         selected_location(candidate.location.as_ref())
                     ),
-                });
+                };
+                lines.push(format!(
+                    "{label}; {}",
+                    ambiguity_hint(
+                        &candidate.selector,
+                        candidate.kind.as_str(),
+                        candidate.position_selector.as_deref(),
+                    )
+                ));
             }
         }
         DirectQueryData::Unknown { suggestions } => {
@@ -831,6 +839,17 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
         lines.push(format!("Typed at: {}", location(typed.location.as_ref())));
     }
     lines
+}
+
+pub(super) fn ambiguity_hint(selector: &str, kind: &str, position: Option<&str>) -> String {
+    let mut hint = format!("hint: retry with selector `{selector}` --kind {kind}");
+    if let Some(position) = position {
+        hint.push_str(&format!(
+            "; or position selector `{position}` --kind {kind}"
+        ));
+    }
+    hint.push_str(" (keep other arguments)");
+    hint
 }
 
 fn effect_names(bits: Option<u8>) -> String {
@@ -1651,8 +1670,65 @@ mod tests {
             name: "α猫".into(),
             qualified_name: None,
             selector: "α猫".into(),
+            position_selector: None,
             is_static: None,
             call_form: None,
+        }
+    }
+
+    #[test]
+    fn ambiguity_hints_scale_per_candidate_and_survive_output_caps() {
+        let mut options = Options::parse(&["symbol".into(), "shared".into()]).unwrap();
+        for n in [2, 16, 128, 1024] {
+            let candidates = (0..n)
+                .map(|i| {
+                    let mut selected = fixture_selected();
+                    selected.selector = format!("module::Owner{i}::shared");
+                    selected.position_selector = Some(format!("src/猫 file.wi:{}:1", i + 1));
+                    selected
+                })
+                .collect();
+            let mut output = CommandOutput::new(DirectCommand::Symbol, Status::Ambiguous);
+            output.result = Some(CommandResult::Query(Box::new(DirectQueryResult::new(
+                Status::Ambiguous,
+                DirectQueryData::Ambiguous { candidates },
+            ))));
+            options.max_chars = None;
+            let text = human(&output, &options);
+            assert_eq!(text.matches("hint: retry").count(), n);
+            assert_eq!(text.matches("position selector").count(), n);
+            assert_eq!(human_items(&output, &options).len(), n + 1);
+            for format in [
+                OutputFormat::Human,
+                OutputFormat::Json,
+                OutputFormat::Ndjson,
+            ] {
+                options.format = format;
+                options.max_chars = Some(1400);
+                let capped = render(&output, &options).unwrap();
+                assert!(capped.chars().count() <= 1400);
+                if format == OutputFormat::Human {
+                    for line in capped.lines().filter(|line| line.starts_with("  ")) {
+                        assert!(line.contains("--kind function"), "{line}");
+                        assert!(line.contains("position selector"), "{line}");
+                    }
+                } else {
+                    let value: Value = serde_json::from_str(&capped).unwrap();
+                    for candidate in value["result"]["candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert_eq!(candidate["kind"], "function");
+                        assert!(candidate["selector"].is_string());
+                        assert!(candidate["position_selector"].is_string());
+                    }
+                }
+            }
+            println!(
+                "candidates={n} hints={n} position_selectors={n} human_items={}",
+                n + 1
+            );
         }
     }
     fn fixture_diff(diffs: Vec<&str>) -> CommandOutput {
