@@ -359,6 +359,8 @@ fn f() {
     let idle = scope.is_cancelled();
     let nested = scope.child();
     let owned = scope.add(spawn work());
+    let index = scope.track(spawn work());
+    let pending = scope.next_index();
     let done = scope.finish().join();
     scope.cancel();
 }
@@ -436,7 +438,7 @@ fn p44_tokens_agree() {
 /// `finish` (a fixed `Task<Result<void, Cancelled>>`).
 #[test]
 fn p45_scopes_agree() {
-    assert_agrees(SCOPES, 6);
+    assert_agrees(SCOPES, 8);
 }
 
 /// Perspective 46: a user class method that spells a builtin name is not
@@ -564,7 +566,7 @@ fn p51_every_intrinsic_is_cross_checked() {
         (CHANNELS, 4),
         (TASKS, 3),
         (TOKENS, 4),
-        (SCOPES, 6),
+        (SCOPES, 8),
     ] {
         reached.extend(assert_agrees(src, expected));
     }

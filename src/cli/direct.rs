@@ -933,6 +933,47 @@ fn effect_state_lines(
     }
 }
 
+/// Compact output lists each operation and outcome once with all of its
+/// sites; --explain keeps one line per path. One hash lookup per path.
+fn builtin_path_lines(
+    paths: &[&willow_compiler::ai::evidence::BuiltinPaths],
+    explain: bool,
+    lines: &mut Vec<String>,
+) {
+    use willow_compiler::ai::evidence::AllocationPath;
+    let allocation = |value: &AllocationPath| match value {
+        AllocationPath::May => "may",
+        AllocationPath::None => "none",
+    };
+    let mut groups: Vec<(&str, &str, &str, Vec<String>)> = Vec::new();
+    let mut group_index = std::collections::HashMap::new();
+    for path in paths {
+        let key = (
+            path.operation
+                .as_ref()
+                .map_or("builtin", |operation| operation.as_str()),
+            allocation(&path.normal.may_allocate),
+            allocation(&path.panic.may_allocate),
+        );
+        let at = location(path.location.as_ref().and_then(Option::as_ref));
+        let index = if explain {
+            groups.len()
+        } else {
+            *group_index.entry(key).or_insert(groups.len())
+        };
+        if index == groups.len() {
+            groups.push((key.0, key.1, key.2, Vec::new()));
+        }
+        groups[index].3.push(at);
+    }
+    for (operation, normal, panic, sites) in groups {
+        lines.push(format!(
+            "  {operation} at {}: normal may-allocate: {normal}; panic may-allocate: {panic}",
+            sites.join(", ")
+        ));
+    }
+}
+
 fn effect_lines(
     result: &willow_compiler::ai::query_result::EffectResult,
     selected: Option<&willow_compiler::ai::direct::SelectedSymbol>,
@@ -940,7 +981,6 @@ fn effect_lines(
     explain: bool,
     lines: &mut Vec<String>,
 ) {
-    use willow_compiler::ai::evidence::AllocationPath;
     effect_state_lines(&result.effects, lines);
     if let Some(causes) = &result.unknown_causes {
         for cause in causes.iter().take(if all { usize::MAX } else { 50 }) {
@@ -1014,21 +1054,7 @@ fn effect_lines(
         } else {
             paths.len().min(50)
         };
-        let allocation = |value: &AllocationPath| match value {
-            AllocationPath::May => "may",
-            AllocationPath::None => "none",
-        };
-        for path in &paths[..shown] {
-            lines.push(format!(
-                "  {} at {}: normal may-allocate: {}; panic may-allocate: {}",
-                path.operation
-                    .as_ref()
-                    .map_or("builtin", |operation| operation.as_str()),
-                location(path.location.as_ref().and_then(Option::as_ref)),
-                allocation(&path.normal.may_allocate),
-                allocation(&path.panic.may_allocate),
-            ));
-        }
+        builtin_path_lines(&paths[..shown], explain, lines);
         let omitted = result
             .builtin_path_count
             .as_ref()

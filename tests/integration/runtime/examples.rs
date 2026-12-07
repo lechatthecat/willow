@@ -1660,6 +1660,27 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "true\ntwo two\ntrue\ntrue\nwillow É日本\nWILLOW é日本\n|é|😀|\n",
         ),
         ("example/verified_loops.wi", "0\n0\n7\n"),
+        ("example/builtin_allocation_paths.wi", "2\n121\n"),
+        ("example/effect_evidence_consistency.wi", "3\n3\n3\n7\n"),
+        ("example/higher_order_effects.wi", "14.0\n28.0\n"),
+        ("example/inherited_field_selectors.wi", "7\n9\n"),
+        ("example/inherited_selectors.wi", "true\nfalse\n1\n2\n"),
+        (
+            "example/parallel_extended.wi",
+            "7\n7\n7\n7\n1\n2\n3\n4\n9\n2\n5\n6\n7\n7\n7\n7\n7\n7\n[9]\n",
+        ),
+        ("example/rename_member_namespaces.wi", "3\n4\n5\n"),
+        ("example/rename_nominal_types.wi", "10\n"),
+        ("example/renamed_owner_selectors.wi", "7\n9\n"),
+        ("example/semantic_ambiguity.wi", "1\n2\n"),
+        (
+            "example/semantic_static_methods.wi",
+            "1\n4\n2\n2\n3\n3\n5\n7\n6\n",
+        ),
+        ("example/storage_diagnostics.wi", "42\n"),
+        ("example/task_loan_sending.wi", "6\n1\n"),
+        ("example/task_void_types.wi", "done\n"),
+        ("example/verified_tasks.wi", "42\n42\n"),
     ]
 }
 
@@ -1693,6 +1714,21 @@ fn runnable_project_example_cases() -> &'static [ProjectExampleCase] {
 // use their existing path dependencies without pretending to test crates.io.
 fn runnable_rust_project_example_cases() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
+        (
+            "example/rust_api_discovery",
+            "example/rust_api_discovery/src/main.wi",
+            "42\n",
+        ),
+        (
+            "example/rust_api_proposals",
+            "example/rust_api_proposals/src/main.wi",
+            "42\nproposal!\n6\n3\n42\n",
+        ),
+        (
+            "example/rust_sandbox",
+            "example/rust_sandbox/src/main.wi",
+            "42\n",
+        ),
         (
             "example/rust_enum",
             "example/rust_enum/src/main.wi",

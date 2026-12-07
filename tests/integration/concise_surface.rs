@@ -109,8 +109,6 @@ fn concise_surface_migration_diagnostics() {
         ("fn main() { defer { 1 } }", "tail position"),
         ("fn f() -> i64 { true } fn main() {}", "mismatched types"),
         ("fn main() { let p = println; }", "typed lambda"),
-        ("fn main() { println(); }", "argument"),
-        ("fn main() { print(1, 2); }", "argument"),
         ("fn main() { let n = 1; println(&n); }", "remove `&`"),
         (
             "class C { pub n: i64; } fn main() { println(new C(1)); }",

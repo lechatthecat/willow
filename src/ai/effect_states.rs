@@ -391,7 +391,9 @@ impl Analysis {
                     .get(&f.id)
                     .into_iter()
                     .flatten()
-                    .filter(|site| site.indirect.is_some())
+                    // A projection-resolved site keeps its fallback, so its
+                    // remaining indirect witness still explains its source.
+                    .filter(|site| site.indirect.is_some() || !site.fallback.is_empty())
                     .collect(),
             );
             if let Some(facts) = snapshot.semantic.witnesses.get(&f.id) {

@@ -30,7 +30,7 @@ class PlanTests(unittest.TestCase):
         for path in files:
             if path.name == "process.rs": continue
             with self.subTest(path=str(path.relative_to(root))):
-                self.assertIsNone(re.search(r"\.(?:output|status|spawn)\s*\(\s*\)|SharedChild", path.read_text()))
+                self.assertIsNone(re.search(r"\.(?:output|status|spawn)\s*\(\s*\)|SharedChild", path.read_text(encoding="utf-8")))
 
     def test_four_ci_targets_preserve_native_inventory_and_stress_policy(self):
         for target, platform in [("x86_64-unknown-linux-gnu", "Linux"),
@@ -67,7 +67,9 @@ class PlanTests(unittest.TestCase):
             verify(data, lanes, "Linux")
             shards = [len(lanes[f"integration-{n}"]) for n in range(1, 5)]
             self.assertEqual(sum(shards), count)
-            self.assertLessEqual(max(shards) - min(shards), 1)
+            # Lanes take whole prefix groups of at most total/64 weight;
+            # longest-first assignment keeps them within one group.
+            self.assertLessEqual(max(shards) - min(shards), max(1, count // 64))
             self.assertEqual(lanes, plan(data, "Linux"))
 
     def test_measured_long_tests_are_spread_between_lanes(self):
@@ -78,8 +80,32 @@ class PlanTests(unittest.TestCase):
 
     def test_selection_uses_exact_binary_and_test_names(self):
         self.assertEqual(expression([]), "none()")
-        self.assertIn("binary_id(=willow::integration)", expression([("willow::integration", "m::a")]))
-        self.assertIn("test(=m::a)", expression([("willow::integration", "m::a")]))
+        universe = [("willow::integration", name) for name in ("m::a", "m::b", "m::n::c", "top")]
+        universe.append(("other", "x"))
+        pick = lambda *names: expression([("willow::integration", n) for n in names], universe)
+        self.assertEqual(pick("m::a"), "(binary_id(=willow::integration) & (test(=m::a)))")
+        # Whole subtrees, direct module tests and whole binaries collapse.
+        self.assertEqual(pick("m::n::c"), "(binary_id(=willow::integration) & (test(/^m::n::/)))")
+        self.assertEqual(pick("m::a", "m::b"), "(binary_id(=willow::integration) & (test(/^m::[^:]+$/)))")
+        self.assertEqual(pick("m::a", "m::b", "m::n::c", "top"), "binary_id(=willow::integration)")
+        with self.assertRaises(ValueError):
+            expression([("b", "bad name")])
+
+    def test_filter_size_is_bounded_by_prefix_groups_not_tests(self):
+        # nextest parses filters recursively: a term per test overflowed the
+        # 1 MiB Windows main stack. Shard filters must grow with modules only.
+        for count in (100, 1000, 10000):
+            data = inventory(0)
+            for module in range(50):
+                data["rust-suites"]["willow::integration"]["testcases"].update(
+                    {f"m{module}::s::case_{n}": {"ignored": False, "filter-match": {"status": "matches"}}
+                     for n in range(count // 50)})
+            lanes = plan(data, "Linux")
+            verify(data, lanes, "Linux")
+            universe = set(cases(data))
+            for lane, keys in lanes.items():
+                with self.subTest(count=count, lane=lane):
+                    self.assertLessEqual(expression(keys, universe).count("test("), 200)
 
     def test_matched_inventory_excludes_skipped_tests(self):
         data = inventory(1)
