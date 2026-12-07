@@ -1630,6 +1630,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         ("tests/regressions/lock_await_effects.wi", "3\n"),
         ("example/math_helpers.wi", "math helpers ok\n"),
+        ("example/math_transcendental.wi", "math transcendental ok\n"),
         ("example/numeric_conversions.wi", "4.5\n-4\n"),
         (
             "tests/regressions/open_method_effect_queries.wi",

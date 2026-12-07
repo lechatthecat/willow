@@ -2385,7 +2385,7 @@ const PRIMITIVE_TYPE_NAMES: [&str; 4] = ["i64", "f64", "u8", "String"];
 /// The `T::name(..)` functions of primitive types, with the type of their
 /// first parameter: the receiver a method-style call would have supplied.
 /// The type checker and `intrinsics::namespace_builtin` must agree.
-pub(super) const PRIMITIVE_STATICS: [(&str, &str, &str); 17] = [
+pub(super) const PRIMITIVE_STATICS: [(&str, &str, &str); 31] = [
     ("i64", "abs", "i64"),
     ("i64", "min", "i64"),
     ("i64", "max", "i64"),
@@ -2399,6 +2399,20 @@ pub(super) const PRIMITIVE_STATICS: [(&str, &str, &str); 17] = [
     ("f64", "floor", "f64"),
     ("f64", "ceil", "f64"),
     ("f64", "round", "f64"),
+    ("f64", "sin", "f64"),
+    ("f64", "cos", "f64"),
+    ("f64", "tan", "f64"),
+    ("f64", "asin", "f64"),
+    ("f64", "acos", "f64"),
+    ("f64", "atan", "f64"),
+    ("f64", "atan2", "f64"),
+    ("f64", "exp", "f64"),
+    ("f64", "ln", "f64"),
+    ("f64", "log2", "f64"),
+    ("f64", "log10", "f64"),
+    ("f64", "sinh", "f64"),
+    ("f64", "cosh", "f64"),
+    ("f64", "tanh", "f64"),
     ("f64", "from_i64", "i64"),
     ("f64", "trunc_to_i64", "f64"),
     ("f64", "to_string", "f64"),

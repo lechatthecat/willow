@@ -749,3 +749,127 @@ mod math_helpers_tests {
         assert_eq!(willow_i64_clamp(i64::MIN, i64::MIN, i64::MAX), i64::MIN);
     }
 }
+
+// Call the target C math library directly, including for constant arguments.
+// Rust/LLVM math intrinsics may otherwise substitute a different implementation.
+// Unix exposes these symbols through libm; Windows through the linked CRT.
+mod platform_math {
+    #[cfg_attr(unix, link(name = "m"))]
+    unsafe extern "C" {
+        pub(super) fn sin(value: f64) -> f64;
+        pub(super) fn cos(value: f64) -> f64;
+        pub(super) fn tan(value: f64) -> f64;
+        pub(super) fn asin(value: f64) -> f64;
+        pub(super) fn acos(value: f64) -> f64;
+        pub(super) fn atan(value: f64) -> f64;
+        pub(super) fn atan2(value: f64, other: f64) -> f64;
+        pub(super) fn exp(value: f64) -> f64;
+        pub(super) fn log(value: f64) -> f64;
+        pub(super) fn log2(value: f64) -> f64;
+        pub(super) fn log10(value: f64) -> f64;
+        pub(super) fn sinh(value: f64) -> f64;
+        pub(super) fn cosh(value: f64) -> f64;
+        pub(super) fn tanh(value: f64) -> f64;
+    }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_sin(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::sin(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_cos(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::cos(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_tan(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::tan(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_asin(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::asin(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_acos(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::acos(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_atan(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::atan(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_atan2(value: f64, other: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::atan2(value, other) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_exp(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::exp(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_ln(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::log(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_log2(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::log2(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_log10(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::log10(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_sinh(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::sinh(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_cosh(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::cosh(value) }
+}
+
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub extern "C" fn willow_f64_tanh(value: f64) -> f64 {
+    // SAFETY: the C math function accepts every binary64 input, including NaN.
+    unsafe { platform_math::tanh(value) }
+}
+
+#[cfg(test)]
+mod transcendental_tests;

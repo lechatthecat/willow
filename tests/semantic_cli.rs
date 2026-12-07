@@ -9653,3 +9653,50 @@ fn method_call_forms_scale_with_calls_without_inherited_body_copies() {
         }
     }
 }
+
+#[test]
+fn transcendental_cli_symbol_type_and_effects() {
+    let f = Fixture::new();
+    let ops = [
+        "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "log2", "log10", "sinh",
+        "cosh", "tanh",
+    ];
+    let mut source = String::new();
+    let mut selectors = Vec::new();
+    for (line, op) in ops.iter().enumerate() {
+        let args = if *op == "atan2" { "x, x" } else { "x" };
+        let declaration = format!("fn probe_{op}(x: f64) -> f64 {{ return f64::{op}({args}); }}");
+        let column = declaration.find(&format!("::{op}")).unwrap() + 3;
+        selectors.push(format!("main.wi:{}:{column}", line + 1));
+        source.push_str(&declaration);
+        source.push('\n');
+    }
+    source.push_str("fn main() {}\n");
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    for (op, selector) in ops.iter().zip(selectors) {
+        let expected = if *op == "atan2" {
+            "fn(f64, f64) -> f64"
+        } else {
+            "fn(f64) -> f64"
+        };
+        for command in ["symbol", "type"] {
+            let output = f.run(&[command, "--source", "src/main.wi", &selector]);
+            assert!(output.status.success(), "{op}: {output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let expected_line = if command == "symbol" {
+                format!("Symbol: {op} (builtin-function)\n")
+            } else {
+                format!("Type: {expected}\n")
+            };
+            assert!(text.contains(&expected_line), "{op}: {text}");
+        }
+        let value = f.json(
+            &["effects", "--source", "src/main.wi", &format!("probe_{op}")],
+            0,
+        );
+        assert_eq!(value["result"]["bounds"]["runtime"], 0, "{op}: {value}");
+        for effect in value["result"]["effects"].as_array().unwrap() {
+            assert_eq!(effect["state"], "none", "{op}: {effect}");
+        }
+    }
+}

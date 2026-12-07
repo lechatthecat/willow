@@ -1,3 +1,4 @@
+// Transcendental functions and their IEEE/accuracy contract: math_transcendental.wi
 // Numeric namespaces: i64/f64 abs, min, max, clamp; f64 sqrt, floor, ceil, round.
 // All arguments and results have the namespace's type; no implicit conversions.
 // abs(i64 minimum) and clamp with reversed bounds raise recoverable panics.

@@ -1,0 +1,33 @@
+// Target libm/CRT results; radians, no allocation/panic/block effects.
+// Accuracy and NaN payloads follow the target library, not a cross-platform
+// correctly-rounded guarantee. Constant and dynamic calls use the same runtime.
+fn dynamic(x: f64, y: f64) -> f64 { return f64::atan2(f64::sin(x), y); }
+fn main() {
+    if f64::sin(0.0) != 0.0 { panic("sin"); }
+    if f64::cos(0.0) != 1.0 { panic("cos"); }
+    if f64::tan(0.0) != 0.0 { panic("tan"); }
+    if f64::asin(0.0) != 0.0 { panic("asin"); }
+    if f64::acos(1.0) != 0.0 { panic("acos"); }
+    if f64::atan(0.0) != 0.0 { panic("atan"); }
+    if f64::atan2(0.0, 1.0) != 0.0 { panic("atan2"); }
+    if f64::exp(0.0) != 1.0 { panic("exp"); }
+    if f64::ln(1.0) != 0.0 { panic("ln"); }
+    if f64::log2(1.0) != 0.0 { panic("log2"); }
+    if f64::log10(1.0) != 0.0 { panic("log10"); }
+    if f64::sinh(0.0) != 0.0 { panic("sinh"); }
+    if f64::cosh(0.0) != 1.0 { panic("cosh"); }
+    if f64::tanh(0.0) != 0.0 { panic("tanh"); }
+    let nan = f64::parse("NaN").unwrap();
+    let inf = f64::parse("Infinity").unwrap();
+    if f64::sin(inf) == f64::sin(inf) { panic("sin infinity"); }
+    if f64::ln(-1.0) == f64::ln(-1.0) { panic("ln domain"); }
+    if f64::ln(0.0) != -inf { panic("ln zero"); }
+    if f64::exp(1000.0) != inf { panic("exp overflow"); }
+    if f64::cos(nan) == f64::cos(nan) { panic("NaN propagation"); }
+    if f64::sin(-0.0).to_string() != "-0.0" { panic("signed zero"); }
+    if f64::atan2(-0.0, 1.0).to_string() != "-0.0" { panic("atan2 signed zero"); }
+    if f64::tanh(-inf) != -1.0 { panic("tanh infinity"); }
+    let wave = |x: f64| f64::sin(x);
+    if wave(0.0) != 0.0 || dynamic(0.0, 1.0) != 0.0 { panic("call paths"); }
+    println("math transcendental ok");
+}

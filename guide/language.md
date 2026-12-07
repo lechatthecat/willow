@@ -49,6 +49,41 @@ their source spelling, so parsing and writing `2` yields `2`. See the
 [language example](../example/concise_surface.wi) and
 [float display example](../example/f64_integral_display.wi).
 
+## Floating-point transcendental functions
+
+The `f64` transcendental functions are `sin`, `cos`, `tan`, `asin`, `acos`,
+`atan`, `atan2`, `exp`, `ln`, `log2`, `log10`, `sinh`, `cosh`, and `tanh`.
+Each takes one `f64` and returns `f64`, except `f64::atan2(y, x)`, which takes
+two `f64` arguments in that order. Integers are not implicitly converted.
+Angles are in radians; `ln` is the natural logarithm.
+
+These functions call the target's C math library directly: libm on Linux and
+macOS (Intel and arm64), and the CRT on Windows. Returned bits match that
+library for the same inputs and floating-point environment. Accuracy and
+rounding are those of the target library; Willow promises neither correctly
+rounded results nor bitwise agreement between different platforms or library
+versions. NaN payloads and signs are library-dependent. Constant arguments
+also call the runtime: the compiler does not fold these functions using the
+build host's math library. They have no allocate, panic, or block effects.
+
+All functions propagate NaN. Domain errors return NaN, including `sin`, `cos`
+and `tan` of either infinity, `asin`/`acos` outside [-1, 1], and logarithms of
+negative values. `ln`, `log2` and `log10` of either signed zero return negative
+infinity; of positive infinity, positive infinity. `exp(-Infinity)` is positive
+zero; `exp(+Infinity)` and positive overflow return positive infinity.
+`sinh` preserves the sign of infinity, `cosh` returns positive infinity for
+either infinity, and `tanh(±Infinity)` returns ±1. `atan(±Infinity)` returns
+±π/2, rounded by the library.
+
+`sin`, `tan`, `asin`, `atan`, `sinh` and `tanh` preserve signed zero.
+`cos`, `cosh` and `exp` return 1 for either zero; `acos(±0)` returns π/2.
+`atan2(±0, positive x)` returns ±0 and `atan2(±0, negative x)` returns ±π,
+including positive/negative zero for x. Finite y with positive infinite x
+returns zero with y's sign; negative infinite x gives π with y's sign.
+Infinite y with finite x gives ±π/2; when both are infinite, x's sign selects
+π/4 or 3π/4 and y supplies the sign. Results at underflow and overflow follow
+the same target library. See the checked [example](../example/math_transcendental.wi).
+
 ## Tasks
 
 An ordinary call `f(args)` runs in the current task and returns its result.

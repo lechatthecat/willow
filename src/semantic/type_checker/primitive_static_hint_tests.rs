@@ -222,3 +222,31 @@ fn primitive_static_table_matches_the_intrinsics() {
         assert_eq!(entry.params[0], expected, "{owner}::{name}");
     }
 }
+
+#[test]
+fn transcendental_signatures_diagnostics_and_method_hints() {
+    for op in [
+        "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "log2", "log10", "sinh",
+        "cosh", "tanh",
+    ] {
+        let args = if op == "atan2" { "0.5, 1.0" } else { "0.5" };
+        assert!(check(&format!("let result: f64 = f64::{op}({args});")).is_empty());
+        for args in ["", "true", "1", "1.0, 2.0, 3.0"] {
+            let errors = check(&format!("f64::{op}({args});"));
+            assert!(!errors.is_empty(), "{op}({args}) accepted");
+        }
+        if op == "atan2" {
+            for args in ["0.5", "0.5, 1", "1, 0.5"] {
+                assert!(!check(&format!("f64::{op}({args});")).is_empty());
+            }
+        }
+        let error = single(&format!(
+            "x.{op}({});",
+            if op == "atan2" { "1.0" } else { "" }
+        ));
+        assert!(
+            error.helps.join("\n").contains(&format!("f64::{op}(x")),
+            "{error:?}"
+        );
+    }
+}
