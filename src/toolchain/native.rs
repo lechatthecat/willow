@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::rust_bridge_build;
 
+pub mod build;
 pub mod distribution;
 mod graph;
 mod payload;
@@ -42,6 +43,8 @@ pub struct Library {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Artifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<build::Recipe>,
     pub source: Source,
     pub digest: String,
     pub architecture: String,
@@ -111,6 +114,9 @@ pub struct Work {
 }
 #[derive(Debug)]
 pub struct NativePlan {
+    project_root: PathBuf,
+    pub builds: Vec<build::Unit>,
+    static_symbols: HashMap<String, payload::Definition>,
     pub lock: NativeLock,
     pub args: Vec<String>,
     pub shared: Vec<distribution::SharedArtifact>,
@@ -483,23 +489,7 @@ pub fn resolve(
     target: &str,
     offline: bool,
 ) -> Result<NativePlan> {
-    let triple: target_lexicon::Triple = target
-        .parse()
-        .map_err(|e| anyhow::anyhow!("native_target_invalid: {e}"))?;
-    let arch = triple.architecture.to_string();
-    ensure!(
-        matches!(arch.as_str(), "x86_64" | "aarch64"),
-        "native_target_unsupported: {target}"
-    );
-    let (abi, linker) = if target.ends_with("windows-msvc") {
-        ("c-msvc", "msvc")
-    } else if target.ends_with("apple-darwin") {
-        ("c-darwin", "darwin")
-    } else if target.ends_with("linux-gnu") {
-        ("c-sysv", "gnu")
-    } else {
-        bail!("native_target_unsupported: {target}");
-    };
+    let (arch, abi, linker) = target_properties(target)?;
     let mut work = Work::default();
     let graph = graph::Graph::new(manifest, &mut work)?;
     let components = graph.components(&mut work);
@@ -518,6 +508,8 @@ pub fn resolve(
         }
     }
     let mut identities = BTreeMap::new();
+    let mut builds = Vec::new();
+    let mut build_cache = build::Snapshot::default();
     let mut inputs = Vec::with_capacity(graph.names.len());
     let mut shared_inputs = vec![None; graph.names.len()];
     let mut distribution_names = std::collections::HashSet::new();
@@ -557,8 +549,7 @@ pub fn resolve(
             .with_context(|| format!("native_target_missing: {}: {target}", graph.path(i)))?;
         ensure!(
             a.architecture == arch && a.abi == abi && a.abi_version == "1",
-            "native_abi_mismatch: {}",
-            graph.path(i)
+            crate::package::CommandError::new("native_abi_mismatch", graph.path(i))
         );
         if a.linkage == Linkage::Shared {
             let loader = a.loader.as_ref().context("native_loader_policy_required")?;
@@ -594,20 +585,46 @@ pub fn resolve(
         );
         let source_root =
             context.resolve_source(a, name, i, &mut cache, &mut work, &mut notices)?;
-        let args = context.resolve_inputs(
-            NativeInput {
-                artifact: a,
-                name,
-                index: i,
-                source_root: source_root.as_deref(),
-            },
-            &mut cache,
-            &mut work,
-            &mut shared_inputs[i],
-        )?;
+        let (args, build_identity) = if let Some(recipe) = &a.build {
+            ensure!(
+                !manifest.reproducible,
+                "native_non_hermetic: explicit native toolchains require reproducible = false"
+            );
+            notices.push(format!("native_non_hermetic: {name}: native tools may read platform SDK and driver support files"));
+            let unit = build::prepare(
+                source_root.as_deref().context("native_build_source")?,
+                a,
+                recipe,
+                target,
+                &mut build_cache,
+            )?;
+            let key = unit.key.clone();
+            let args = vec![format!("willow-native-build:{}", builds.len())];
+            builds.push(unit);
+            (args, Some(key))
+        } else {
+            (
+                context.resolve_inputs(
+                    NativeInput {
+                        artifact: a,
+                        name,
+                        index: i,
+                        source_root: source_root.as_deref(),
+                    },
+                    &mut cache,
+                    &mut work,
+                    &mut shared_inputs[i],
+                )?,
+                None,
+            )
+        };
         identities.insert(
             (*name).to_owned(),
-            digest(&serde_json::to_vec(&(lib, target))?),
+            if let Some(key) = build_identity {
+                digest(&serde_json::to_vec(&(lib, target, key))?)
+            } else {
+                digest(&serde_json::to_vec(&(lib, target))?)
+            },
         );
         inputs.push(args);
     }
@@ -645,7 +662,20 @@ pub fn resolve(
             args.push("-Wl,--end-group".into());
         }
     }
+    build::validate_linkers(&builds)?;
+    let static_symbols = if builds.is_empty() {
+        HashMap::new()
+    } else {
+        cache
+            .symbols
+            .into_iter()
+            .map(|(name, (_, definition))| (name, definition))
+            .collect()
+    };
     Ok(NativePlan {
+        project_root: rust_bridge_build::canonicalize(root)?,
+        builds,
+        static_symbols,
         lock: NativeLock {
             schema: 1,
             target: target.into(),
@@ -658,4 +688,28 @@ pub fn resolve(
         notices,
         work,
     })
+}
+
+fn target_properties(target: &str) -> Result<(String, &'static str, &'static str)> {
+    let triple: target_lexicon::Triple = target
+        .parse()
+        .map_err(|e| anyhow::anyhow!("native_target_invalid: {e}"))?;
+    let arch = triple.architecture.to_string();
+    ensure!(
+        matches!(arch.as_str(), "x86_64" | "aarch64"),
+        crate::package::CommandError::new("native_target_unsupported", target)
+    );
+    let (abi, linker) = if target.ends_with("windows-msvc") {
+        ("c-msvc", "msvc")
+    } else if target.ends_with("apple-darwin") {
+        ("c-darwin", "darwin")
+    } else if target.ends_with("linux-gnu") {
+        ("c-sysv", "gnu")
+    } else {
+        bail!(crate::package::CommandError::new(
+            "native_target_unsupported",
+            target
+        ));
+    };
+    Ok((arch, abi, linker))
 }

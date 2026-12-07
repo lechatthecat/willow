@@ -1,0 +1,12 @@
+import native;
+fn main() {
+    match native::Counter::new(42) {
+        Ok(counter) => { use owned = counter; match owned.read() { Ok(n) => println(n), Err(e) => println(e) } }
+        Err(e) => println(e)
+    }
+    match native::Counter::new(-1) {
+        Ok(counter) => { use owned = counter; match owned.read() { Ok(n) => println(n), Err(e) => println(e) } }
+        Err(e) => println(e)
+    }
+    println(native::balance());
+}

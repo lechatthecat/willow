@@ -805,6 +805,7 @@ fn sandbox_linker_mounts_declared_native_inputs_without_a_rust_bridge() {
                 targets: BTreeMap::from([(
                     "x86_64-unknown-linux-gnu".into(),
                     Artifact {
+                        build: None,
                         source: Source::Local {
                             path: "extra".into(),
                         },

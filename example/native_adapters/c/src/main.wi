@@ -1,0 +1,17 @@
+import native;
+fn main() {
+    println(native::add(20, 22));
+    match native::text("hello 世界", 0) { Ok(value) => println(value), Err(e) => println(e) }
+    match native::bytes([1, 0, 255]) {
+        Ok(value) => {
+            if value.len() == 3 && value[0] == 1 && value[1] == 0 && value[2] == 255 {
+                println(value.len());
+            } else { println("byte contents mismatch"); }
+        }
+        Err(e) => println(e)
+    }
+    for mode in 1..7 {
+        match native::text("bad", mode) { Ok(value) => println(value), Err(e) => println(e) }
+    }
+    println(native::allocations() == native::releases());
+}

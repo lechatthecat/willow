@@ -27,6 +27,7 @@ pub trait Toolchain {
 pub struct HostToolchain {
     target: TargetOptions,
     sandbox: Option<rust_bridge_build::sandbox::Policy>,
+    native_linker: Option<native::build::Linker>,
     #[cfg(not(feature = "packaged"))]
     sandbox_runtime: std::cell::RefCell<Option<rust_bridge_build::sandbox::RuntimeBuild>>,
     #[cfg(not(feature = "packaged"))]
@@ -128,6 +129,7 @@ impl HostToolchain {
         Self {
             target: target.clone(),
             sandbox: None,
+            native_linker: None,
             #[cfg(not(feature = "packaged"))]
             sandbox_runtime: std::cell::RefCell::new(None),
             #[cfg(not(feature = "packaged"))]
@@ -135,6 +137,11 @@ impl HostToolchain {
             #[cfg(not(feature = "packaged"))]
             runtime_snapshot: std::cell::RefCell::new(None),
         }
+    }
+
+    pub(crate) fn with_native_linker(mut self, linker: Option<native::build::Linker>) -> Self {
+        self.native_linker = linker;
+        self
     }
 
     pub(crate) fn with_sandbox(
@@ -490,9 +497,13 @@ impl HostToolchain {
             } else {
                 anyhow::bail!("unsupported Windows MSVC target architecture");
             };
-            let mut command = cc::windows_registry::find_tool(target, "cl.exe")
-                .ok_or_else(|| anyhow::anyhow!("failed to find MSVC cl.exe"))?
-                .to_command();
+            let mut command = if let Some(linker) = &self.native_linker {
+                linker.command()
+            } else {
+                cc::windows_registry::find_tool(target, "cl.exe")
+                    .ok_or_else(|| anyhow::anyhow!("failed to find MSVC cl.exe"))?
+                    .to_command()
+            };
             // cl.exe cannot consume Windows verbatim paths produced by canonical temp roots.
             let object = rust_bridge_build::canonicalize(object)?;
             let output = rust_bridge_build::canonical_output_path(Path::new(output))?;
@@ -538,7 +549,10 @@ impl HostToolchain {
 
         #[cfg(not(all(windows, target_env = "msvc")))]
         {
-            let mut command = Command::new("cc");
+            let mut command = self
+                .native_linker
+                .as_ref()
+                .map_or_else(|| Command::new("cc"), native::build::Linker::command);
             command.arg(object);
             if let Some(bridge) = bridge {
                 command.arg(

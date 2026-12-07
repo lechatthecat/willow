@@ -888,6 +888,15 @@ fn module_sources(
         ));
     }
     source.push_str("pub mod bridge {\n#[allow(unused_imports, reason = \"Native type adapters share the bridge namespace\")] use crate::bridge;\n");
+    if !module_hashes.is_empty() {
+        source.push_str("#[allow(dead_code, reason = \"C adapter support is shared once per bridge\")] pub mod c {\n");
+        source.push_str(include_str!("../../crates/willow_abi/src/c.rs"));
+        source.push_str("\n}\n#[allow(dead_code, reason = \"C adapter support is shared once per bridge\")] pub mod native {\n");
+        source.push_str(include_str!(
+            "../../crates/willow_runtime/src/native_adapter.rs"
+        ));
+        source.push_str("\n}\n");
+    }
     source.push_str(&adapters);
     source.push_str("}\n");
     // Generated names contain absolute-path hashes solely for ABI disambiguation.
@@ -1196,6 +1205,29 @@ mod tests {
             target: format!("{module}_value"),
         });
         symbol
+    }
+
+    #[test]
+    fn native_c_helpers_are_shared_for_repeated_signatures() {
+        for count in [1, 16, 256] {
+            let symbols: Vec<_> = (0..count)
+                .map(|i| {
+                    native_symbol(
+                        "native",
+                        (i == 0).then_some("pub fn value() -> i64 { 42 }"),
+                        &format!("pub fn value_{i}() -> i64 {{ 42 }}"),
+                    )
+                })
+                .collect();
+            let (source, _) = module_sources(Path::new("/"), &symbols).unwrap();
+            assert_eq!(source.matches("pub struct OwnedBuffer").count(), 1);
+            assert_eq!(source.matches("pub struct Layout").count(), 1);
+            assert_eq!(source.matches("pub fn value_").count(), count);
+            println!(
+                "native_declarations={count} c_helpers=1 generated_bytes={}",
+                source.len()
+            );
+        }
     }
 
     #[test]

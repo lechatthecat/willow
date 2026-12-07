@@ -36,6 +36,7 @@ pub mod integer_overflow {
     }
 }
 
+pub mod c;
 pub mod callback;
 #[doc = include_str!("../ENVIRONMENT.md")]
 pub mod environment;

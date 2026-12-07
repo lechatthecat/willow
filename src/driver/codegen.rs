@@ -534,11 +534,12 @@ pub(super) fn run_backend(
         .and_then(|graph| graph.native.as_ref())
         .map(|plan| plan.shared.clone())
         .unwrap_or_default();
-    let native_args = frontend
+    let native_built = frontend
         .db
         .package_graph()
-        .and_then(|graph| graph.native.as_ref())
-        .map(|plan| plan.args.clone())
+        .and_then(|g| g.native.as_ref())
+        .map(|plan| plan.build(opts.sandbox_rust.is_some()))
+        .transpose()?
         .unwrap_or_default();
     let Frontend {
         program,
@@ -647,7 +648,8 @@ pub(super) fn run_backend(
             out,
             rust_bridge: rust_bridge.map(|(bridge, _)| bridge),
             shared: &native_shared,
-            args: &native_args,
+            args: &native_built.args,
+            linker: native_built.linker.clone(),
         },
         map,
         emitter,
@@ -1442,6 +1444,7 @@ struct NativeOutput<'a> {
     rust_bridge: Option<&'a toolchain::rust_bridge_build::BridgeBuild>,
     shared: &'a [toolchain::native::distribution::SharedArtifact],
     args: &'a [String],
+    linker: Option<toolchain::native::build::Linker>,
 }
 
 fn link_output(
@@ -1459,8 +1462,11 @@ fn link_output(
         rust_bridge,
         shared,
         args,
+        linker,
     } = output;
-    let toolchain = HostToolchain::new(&opts.target).with_sandbox(opts.sandbox_rust.as_ref());
+    let toolchain = HostToolchain::new(&opts.target)
+        .with_sandbox(opts.sandbox_rust.as_ref())
+        .with_native_linker(linker);
     let publication = opts
         .sandbox_rust
         .as_ref()

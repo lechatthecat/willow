@@ -34,6 +34,7 @@ impl Fixture {
             targets: BTreeMap::from([(
                 TARGET.into(),
                 Artifact {
+                    build: None,
                     source: Source::Local { path: name.into() },
                     digest: digest_tree(&dir).unwrap(),
                     architecture: "x86_64".into(),
