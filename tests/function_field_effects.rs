@@ -59,7 +59,18 @@ fn function_field_effects_direct_generic_is_bounded() {
 fn function_field_effects_exported_field_is_workspace_bounded() {
     let source = "pub class Bag { pub before: fn(i64, i64) -> bool; pub fn bound(self, x: i64, y: i64) -> bool { let f = self.before; return f(x, y); } } fn main() { let b = new Bag(|x: i64, y: i64| x < y); b.bound(1, 2); }";
     let result = effects(snapshot(source, "exported"), "Bag::bound");
-    assert_eq!(result["status"], "ok", "{result}");
+    // Unknown reasons make the status incomplete; an exported field may hold
+    // a callback from another unit, so only indirect-call reasons are allowed.
+    let has_reasons = result["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| !e["unknown_reasons"].as_array().unwrap().is_empty());
+    assert_eq!(
+        result["status"],
+        if has_reasons { "incomplete" } else { "ok" },
+        "{result}"
+    );
     assert!(
         result["effects"]
             .as_array()

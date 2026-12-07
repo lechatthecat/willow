@@ -662,8 +662,9 @@ impl Projector {
                         callees.extend(entry.call.forwarded);
                     }
                     site.target = contextual.unwrap_or(target);
+                    // Keep the fallback provenance: the source call's
+                    // indirect witness still names why flow lost the value.
                     site.indirect = None;
-                    site.fallback.clear();
                 }
                 callees.push(site.target.clone());
                 sites.push(site);
@@ -723,7 +724,6 @@ impl Projector {
                 removed.extend(forwarded.iter().cloned());
                 removed.insert(std::mem::replace(&mut site.target, target.clone()));
                 site.indirect = None;
-                site.fallback.clear();
             }
         }
         let mut kept: HashSet<_> = sites.iter().map(|s| s.target.clone()).collect();

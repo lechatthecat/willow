@@ -590,6 +590,7 @@ mod alloc_effects_tests {
         rt::willow_rust_bridge_array_get,
         rt::willow_rust_bridge_array_set,
         rt::willow_rust_bridge_enum,
+        rt::willow_rust_bridge_enum_new,
         rt::willow_rust_bridge_async_spawn,
         rt::willow_rust_bridge_fail,
         rt::willow_alloc,

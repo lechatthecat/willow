@@ -70,7 +70,13 @@ impl Fixture {
                         "--no-deps",
                         "--manifest-path",
                     ])
-                    .arg(root.join("native/Cargo.toml"))
+                    // Discovery and delivery canonicalize dependency paths,
+                    // so the package id must too (macOS /var -> /private/var).
+                    .arg(
+                        fs::canonicalize(root.join("native"))
+                            .unwrap()
+                            .join("Cargo.toml"),
+                    )
                     .output()
                     .unwrap(),
             )

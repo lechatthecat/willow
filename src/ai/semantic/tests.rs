@@ -868,7 +868,14 @@ fn output_effects_evidence_counts_scale_with_sites_and_edges() {
             let revision = snapshot.revision.clone();
             let mut session = QuerySession::new(snapshot).unwrap();
             let value = session.query(QueryRequest::Effects { revision, function });
-            let evidence = value["result"]["effect_evidence"].as_array().unwrap();
+            // Builtin allocation-path facts (effect 0) are reported beside
+            // the output effects; this test counts only the effect evidence.
+            let evidence: Vec<_> = value["result"]["effect_evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|fact| fact.get("paths").is_none())
+                .collect();
             assert_eq!(evidence.len(), 2, "{value}");
             let chain = evidence[0]["call_chain"].as_array().unwrap().len();
             assert_eq!(

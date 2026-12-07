@@ -32,7 +32,7 @@
 //!   22 interface leaf results stay correct under GC stress
 //!   23 field-only free functions are no-panic for their callers
 //!   24 the runnable example
-//!   25 bounded polymorphic direct calls (1/2/4 targets)
+//!   25 bounded polymorphic direct calls (1/2/4 targets; guarded once per body)
 //!   26 over-budget sites retain indirect dispatch (5/64 targets)
 //!   27 generated references scale linearly with repeated call sites
 //!   28 promoted calls preserve void and floating-point return ABIs
@@ -107,14 +107,26 @@ fn bounded_interface_promotion_preserves_every_target() {
 
 #[test]
 fn interface_promotion_code_growth_is_bounded_and_linear() {
+    // C0's references without any promotion: its vtable and definition only.
+    let unpromoted = count(&polymorphic_source(5, 1), &[], RELEASE, "C0.area");
     for n in [1, 2, 4, 5, 64] {
         let refs =
             [1, 2, 8].map(|calls| count(&polymorphic_source(n, calls), &[], RELEASE, "C0.area"));
         let per_site = refs[1] - refs[0];
         assert_eq!(refs[2] - refs[0], 7 * per_site, "targets={n}");
-        if n <= 4 {
+        if n == 1 {
+            // An exact singleton is a direct call at every site.
             assert!(per_site > 0, "missing direct target for {n} targets");
+        } else if n <= 4 {
+            // Guarded promotion is bounded to one site per body, so repeated
+            // guard diamonds cannot grow the body quadratically.
+            assert!(
+                refs[0] > unpromoted,
+                "missing direct target for {n} targets"
+            );
+            assert_eq!(per_site, 0, "unbounded guarded promotion for {n} targets");
         } else {
+            assert_eq!(refs[0], unpromoted, "over-budget promotion for {n} targets");
             assert_eq!(per_site, 0, "unbounded promotion for {n} targets");
         }
     }

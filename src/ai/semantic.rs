@@ -1772,8 +1772,10 @@ impl QuerySession {
             }
             let contextual = self.contextual_effects.as_mut().expect("initialized above");
             let before = contextual.builtin_chain_entries;
+            let visits_before = contextual.effect_edge_visits;
             let mut result = contextual.effects_with_builtin_paths(function, paths);
             self.builtin_chain_entries += contextual.builtin_chain_entries - before;
+            self.effect_edge_visits += contextual.effect_edge_visits - visits_before;
             higher_order::canonicalize(&mut result);
             return result;
         }

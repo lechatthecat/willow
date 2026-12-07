@@ -1325,7 +1325,8 @@ mod tests {
                                 .analysis_symbols
                                 .references
                                 .iter()
-                                .any(|r| r.span == program.imports[1].span && r.role == "type"),
+                                .any(|r| r.span == program.imports[1].span
+                                    && r.role == "import-target"),
                             "declaration reference lost"
                         );
                     }
@@ -1717,12 +1718,13 @@ mod tests {
             }
             let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
             let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
-            // Module imports need the driver; those examples run in integration.
+            // Module imports, including source-backed std modules, need the
+            // driver; those examples run in integration.
             if !errors.is_empty()
                 || !program
                     .imports
                     .iter()
-                    .all(|import| import.path.starts_with("std"))
+                    .all(|import| crate::module::std_registry::is_builtin_std_path(&import.path))
             {
                 continue;
             }

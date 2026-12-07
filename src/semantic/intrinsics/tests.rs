@@ -659,6 +659,8 @@ fn every_intrinsic_is_reachable_from_resolve() {
         "child",
         "attach",
         "finish",
+        "track",
+        "next_index",
         "wrapping_add",
         "wrapping_sub",
         "wrapping_mul",
@@ -707,7 +709,7 @@ fn all_variants_are_listed() {
     assert_eq!(unique.len(), Intrinsic::ALL.len(), "duplicate in ALL");
     assert_eq!(
         Intrinsic::ALL.len(),
-        79,
+        81,
         "Intrinsic::ALL must list every variant; update the count when adding one"
     );
 }

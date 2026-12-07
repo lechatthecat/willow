@@ -95,6 +95,11 @@ jobs:
         with:
           name: tests-${{ matrix.os }}
           path: target
+      # Lanes run on fresh runners without the build job's cargo registry.
+      # Tests that read locked dependency sources (the Cranelift stack-switch
+      # probe) need them unpacked.
+      - name: Fetch locked dependency sources
+        run: cargo fetch --locked
       - name: Run assigned tests with timing and failure diagnostics
         run: python .github/scripts/ci_test_plan.py run --platform "${{ runner.os }}" --lane "${{ matrix.lane }}" --archive target/ci-tests.tar.zst
       # nextest does not run doctests. Keep the workspace doctest coverage.

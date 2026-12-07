@@ -16,6 +16,10 @@ impl ProcessTree {
         match self.child.kill() {
             #[cfg(unix)]
             Err(error) if error.raw_os_error() == Some(3) => Ok(()), // ESRCH: group gone
+            // Darwin reports EPERM for killpg on a group whose remaining
+            // members are all zombies; nothing is left to signal.
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(1) => Ok(()),
             result => result,
         }
     }

@@ -470,7 +470,13 @@ fn map_suggestions_linear_candidate_counts() {
         let query = f.query("collect");
         assert_eq!(query["result"]["eligible"], count);
         assert_eq!(query["result"]["work"]["candidate_pairs"], 3 * count - 1);
-        assert!(query["result"]["work"]["expressions"].as_u64().unwrap() <= 8 * count + 10);
+        // Map analysis and the nested-scope pass for extended proofs are
+        // reported separately; each must stay linear in the candidate count.
+        let work = &query["result"]["work"];
+        let scoped = work["scoped_expressions"].as_u64().unwrap();
+        let primary = work["expressions"].as_u64().unwrap() - scoped;
+        assert!(primary <= 8 * count + 10, "{work}");
+        assert!(scoped <= 16 * count, "{work}");
         let selected: Vec<_> = (0..count as usize).collect();
         let tx = f.prepare(&query, &selected);
         let preview = f.edit("preview", &tx);

@@ -323,13 +323,34 @@ fn sequence_text_semantic_cli_sees_each_public_api() {
                 ])
                 .test_output()
                 .unwrap();
-            assert!(
-                output.status.success(),
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            // The higher-order functions call their callback parameter: a
+            // bounded indirect call keeps their effect status incomplete.
+            let callback = command == "effects" && module == "sequence";
+            if callback {
+                let reasons: Vec<_> = result["result"]["effects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|e| e["unknown_reasons"].as_array().unwrap())
+                    .collect();
+                assert!(!reasons.is_empty(), "{result}");
+                assert!(
+                    reasons.iter().all(|r| r["code"] == "indirect-call"),
+                    "{result}"
+                );
+            }
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(callback)),
                 "{command} {name}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(result["status"], "ok", "{result}");
+            assert_eq!(
+                result["status"],
+                if callback { "incomplete" } else { "ok" },
+                "{result}"
+            );
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains(&format!("<std>/{module}.wi")),
                 "{result}"

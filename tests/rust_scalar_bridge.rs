@@ -99,6 +99,12 @@ impl Fixture {
             .output()
             .unwrap()
     }
+    /// Resolve and download the project's registry dependencies online, so
+    /// the later `--offline` commands do not depend on another test (or CI
+    /// lane) having filled the shared cargo cache first.
+    fn fetch_dependencies(&self) {
+        self.successful(&["run"]);
+    }
     fn successful(&self, args: &[&str]) -> Output {
         let output = self.command(args);
         assert!(
@@ -1552,6 +1558,7 @@ fn opaque_regex_example_runs() {
     for file in ["project.toml", "src/native.rs", "src/main.wi"] {
         fs::copy(example.join(file), f.root.join(file)).unwrap();
     }
+    f.fetch_dependencies();
     assert_eq!(
         String::from_utf8_lossy(&f.successful(&["run", "--offline"]).stdout),
         "true\nfalse\n"
@@ -2163,6 +2170,7 @@ fn native_module_review_is_portable_across_checkout_and_line_endings() {
     for file in ["project.toml", "src/native.rs", "src/main.wi"] {
         fs::copy(example.join(file), f.root.join(file)).unwrap();
     }
+    f.fetch_dependencies();
     let willow = fs::read_to_string(f.root.join("src/main.wi")).unwrap();
     let native = fs::read_to_string(f.root.join("src/native.rs")).unwrap();
     f.reviewed_sources(&willow, &native);

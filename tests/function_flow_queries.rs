@@ -141,13 +141,23 @@ fn function_flow_query_storage_write_paths() {
 }
 
 #[test]
-fn function_flow_query_unmodelled_collection_receiver_explained() {
+fn function_flow_query_catalog_collection_receiver_is_precise() {
+    // Array::slice is summarized by the standard-library storage catalog, so
+    // the slice result holds only the receiver's elements: `slow` is never
+    // stored and cannot be called through `f`.
     let source = "fn safe(x:i64)->i64 { return x; } fn slow(x:i64)->i64 { let c=Channel<i64>::new(); return c.recv(); } fn run()->i64 { let unused=slow; let a=[safe]; let b=a.slice(0,1); let f=b[0]; return f(1); } fn main() { run(); }";
-    let result = effects(source, "collection-fallback", "run");
+    let result = effects(source, "collection-catalog", "run");
     assert!(
-        result.to_string().contains("function-flow-unknown-storage"),
+        !result.to_string().contains("function-flow-unknown-storage"),
         "{result}"
     );
+    assert_eq!(
+        result["bounds"]["runtime"].as_u64().unwrap() & 6,
+        0,
+        "{result}"
+    );
+    let slow = source.replace("let a=[safe];", "let a=[slow];");
+    let result = effects(&slow, "collection-catalog-slow", "run");
     assert_ne!(
         result["bounds"]["runtime"].as_u64().unwrap() & 6,
         0,

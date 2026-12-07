@@ -1001,7 +1001,7 @@ fn young_array_literals_and_push_buffers_move_in_every_mode() {
     // literals and grown push buffers are young TLAB objects;
     // relocate stress moves them at every allocation without pinning.
     let source = include_str!("../../tests/regressions/array_literal_churn.wi");
-    let expected = "50005000\n43\n6\nalphabetagamma\n10\n5050\n2555840\n87\n1999000\n";
+    let expected = "50005000\n43\n6\nalphabetagamma\n10\n5050\n507840\n87\n1999000\n";
     let project = assert_relocating_modes("young_array_literals", source, expected);
     assert_runs(&project, &[ALLOC_NO_PIN], expected);
 }

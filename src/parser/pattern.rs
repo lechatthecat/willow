@@ -414,7 +414,7 @@ mod tests {
             "pkg::Condition::Fracture",
             "Value",
         ] {
-            for literal in ["1.5", "-1.5", "\"text\"", "nil"] {
+            for literal in ["1.5", "-1.5", "nil"] {
                 for prefix in ["", "first, "] {
                     let source = format!(
                         "fn f() {{ match value {{\n{outer}({prefix}{literal}) => println(1),\n}} }}\nfn main() {{ sleep(0); }}"
@@ -438,8 +438,8 @@ mod tests {
                     assert!(program.items.iter().any(|item| matches!(item, crate::parser::ast::Item::Function(f) if f.name == "main")));
                 }
             }
-            // `bool` and integer literals are ordinary nested patterns.
-            for literal in ["true", "false", "0", "42", "-42"] {
+            // `bool`, integer and string literals are ordinary nested patterns.
+            for literal in ["true", "false", "0", "42", "-42", "\"text\""] {
                 for prefix in ["", "first, "] {
                     let source = format!(
                         "fn f() {{ match value {{\n{outer}({prefix}{literal}) => println(1),\n}} }}"

@@ -1033,6 +1033,9 @@ fn main() { println(new A().value() + new B().value()); }
         &[
             ("WILLOW_PANIC_EFFECTS_LOG", "1"),
             ("WILLOW_QUERY_STATS", "1"),
+            // Count one compile: the default persistent cache population
+            // re-runs the frontend to measure its admission.
+            ("WILLOW_QUERY_CACHE", "0"),
         ],
     );
     let stderr = String::from_utf8_lossy(&compile.stderr);

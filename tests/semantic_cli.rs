@@ -3870,7 +3870,28 @@ fn lambda_anchors_cover_imports_nested_siblings_and_unicode_crlf() {
                 "{text}"
             );
             for selector in [legacy, anchor.as_str()] {
-                let result = f.json(&["effects", selector], 0);
+                // A lambda that calls a local function value has a bounded
+                // indirect call: the status is incomplete, and only
+                // indirect-call reasons may cause that.
+                let output = f.run(&["effects", selector, "--format", "json"]);
+                let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let reasons: Vec<_> = result["result"]["effects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|e| e["unknown_reasons"].as_array().unwrap())
+                    .collect();
+                assert!(
+                    reasons.iter().all(|r| r["code"] == "indirect-call"),
+                    "{result}"
+                );
+                let (status, code) = if reasons.is_empty() {
+                    ("ok", 0)
+                } else {
+                    ("incomplete", 1)
+                };
+                assert_eq!(result["status"], status, "{result}");
+                assert_eq!(output.status.code(), Some(code), "{result}");
                 assert_eq!(result["result"]["selected"]["id"], node["id"]);
             }
             let filtered = f.json(&["effects", &anchor, "--kind", "method"], 1);
@@ -10185,7 +10206,18 @@ fn builtin_allocation_paths_bound_diamond_and_recursive_callee_output() {
             let output = f.run(&args);
             assert!(output.status.success(), "{output:?}");
             let text = String::from_utf8(output.stdout).unwrap();
-            assert_eq!(text.matches("String.trim at").count(), shown, "{text}");
+            // Compact output groups the same operation's sites on one line.
+            assert_eq!(
+                text.matches("String.trim at").count(),
+                if explain { shown } else { 1 },
+                "{text}"
+            );
+            let sites: usize = text
+                .lines()
+                .filter(|line| line.trim_start().starts_with("String.trim at"))
+                .map(|line| line.matches("src/order.wi:").count())
+                .sum();
+            assert_eq!(sites, shown, "{text}");
             assert_eq!(
                 text.contains("14 builtin paths omitted; use --all"),
                 !all,

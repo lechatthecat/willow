@@ -30,7 +30,7 @@ class PlanTests(unittest.TestCase):
         for path in files:
             if path.name == "process.rs": continue
             with self.subTest(path=str(path.relative_to(root))):
-                self.assertIsNone(re.search(r"\.(?:output|status|spawn)\s*\(\s*\)|SharedChild", path.read_text()))
+                self.assertIsNone(re.search(r"\.(?:output|status|spawn)\s*\(\s*\)|SharedChild", path.read_text(encoding="utf-8")))
 
     def test_four_ci_targets_preserve_native_inventory_and_stress_policy(self):
         for target, platform in [("x86_64-unknown-linux-gnu", "Linux"),

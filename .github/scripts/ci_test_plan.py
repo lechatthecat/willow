@@ -125,11 +125,11 @@ def main():
     if args.action == "prepare":
         inventory_path = args.directory / "inventory.json"
         invoke(["cargo", "nextest", "list", *reuse, "--message-format", "json"], inventory_path)
-        inventory = json.loads(inventory_path.read_text())
-        timings = json.loads(args.timings.read_text()) if args.timings else {}
+        inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+        timings = json.loads(args.timings.read_text(encoding="utf-8")) if args.timings else {}
         lanes = plan(inventory, args.platform, timings)
         verify(inventory, lanes, args.platform)
-        base = Path(".config/nextest.toml").read_text()
+        base = Path(".config/nextest.toml").read_text(encoding="utf-8")
         for lane, selected in lanes.items():
             config = args.directory / f"{lane}.toml"
             # Add a profile inheriting ci. Keep all global overrides via profile ci.
@@ -137,7 +137,7 @@ def main():
             listed = args.directory / f"{lane}.json"
             invoke(["cargo", "nextest", "list", *reuse, "--config-file", str(config),
                     "--profile", "ci", "--message-format", "json", "--run-ignored", "all"], listed)
-            if set(cases(json.loads(listed.read_text()), matched=True)) != set(selected):
+            if set(cases(json.loads(listed.read_text(encoding="utf-8")), matched=True)) != set(selected):
                 raise ValueError(f"nextest selector mismatch: {lane}")
         (args.directory / "plan.json").write_text(json.dumps(lanes, indent=2))
         print(json.dumps({"platform": args.platform, "counts": {k: len(v) for k, v in lanes.items()}}))
