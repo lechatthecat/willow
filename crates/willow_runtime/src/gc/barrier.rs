@@ -441,7 +441,12 @@ struct BarrierCallShard(AtomicU64);
 /// Processed runtime write-barrier calls of one runtime (telemetry). Relaxed,
 /// like the single counter it replaces: a read concurrent with calls may miss
 /// in-flight increments. The total saturates at `u64::MAX`.
-pub(crate) struct BarrierCallCounter([BarrierCallShard; BARRIER_CALL_SHARDS]);
+pub(crate) struct BarrierCallCounter {
+    /// A stored total. Kept apart from the shards: a thread adding to the
+    /// shard that held it would otherwise wrap a stored `u64::MAX` to zero.
+    base: AtomicU64,
+    shards: [BarrierCallShard; BARRIER_CALL_SHARDS],
+}
 
 // Shard choice is a per-thread spreading index, not runtime state.
 static NEXT_BARRIER_CALL_SHARD: std::sync::atomic::AtomicUsize =
@@ -453,28 +458,33 @@ thread_local! {
 
 impl BarrierCallCounter {
     pub(crate) const fn new() -> Self {
-        Self([const { BarrierCallShard(AtomicU64::new(0)) }; BARRIER_CALL_SHARDS])
+        Self {
+            base: AtomicU64::new(0),
+            shards: [const { BarrierCallShard(AtomicU64::new(0)) }; BARRIER_CALL_SHARDS],
+        }
     }
 
     fn increment(&self) {
         let shard = BARRIER_CALL_SHARD.with(|index| *index);
         // Uncontended per thread; wraps only after 2^64 calls on one shard.
-        self.0[shard].0.fetch_add(1, Ordering::Relaxed);
+        self.shards[shard].0.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Total processed calls. Same signature as `AtomicU64::load`.
     pub(crate) fn load(&self, order: Ordering) -> u64 {
-        self.0
+        self.shards
             .iter()
-            .fold(0u64, |sum, shard| sum.saturating_add(shard.0.load(order)))
+            .fold(self.base.load(order), |sum, shard| {
+                sum.saturating_add(shard.0.load(order))
+            })
     }
 
     /// Replace the total (reset, or a test fixture value).
     pub(crate) fn store(&self, value: u64, order: Ordering) {
-        for shard in &self.0[1..] {
+        for shard in &self.shards {
             shard.0.store(0, order);
         }
-        self.0[0].0.store(value, order);
+        self.base.store(value, order);
     }
 }
 
@@ -1424,6 +1434,14 @@ mod barrier_call_counter_tests {
         counter.increment();
         counter.increment();
         assert_eq!(counter.load(Ordering::Relaxed), u64::MAX, "saturates");
+        // Fresh threads take consecutive shards: together they cover every
+        // shard, including one a stored total could share.
+        std::thread::scope(|scope| {
+            for _ in 0..BARRIER_CALL_SHARDS {
+                scope.spawn(|| counter.increment());
+            }
+        });
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX, "no shard wraps");
     }
 
     #[test]
