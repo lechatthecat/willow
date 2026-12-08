@@ -211,7 +211,7 @@ impl CliCommand {
             }
             "fetch" => Ok(Self::Fetch(FetchCommand::parse(args)?)),
             "debug" => Ok(Self::Debug(DebugCommand::parse(args)?)),
-            source if source.ends_with(".wi") => Ok(Self::Build(BuildCommand::parse(
+            source if is_source_arg(source) => Ok(Self::Build(BuildCommand::parse(
                 &mut std::iter::once(command).chain(args),
             )?)),
             unknown => anyhow::bail!("unknown command `{unknown}`\n\n{}", usage()),
@@ -368,6 +368,17 @@ impl FetchCommand {
     }
 }
 
+/// Whether a command-line argument names a `.wi` source file rather than a
+/// project directory. Windows file names are case-insensitive, so `MAIN.WI`
+/// names the same file as `main.wi` there.
+fn is_source_arg(arg: &str) -> bool {
+    arg.ends_with(".wi")
+        || (cfg!(windows)
+            && arg.len() > 3
+            && arg.is_char_boundary(arg.len() - 3)
+            && arg[arg.len() - 3..].eq_ignore_ascii_case(".wi"))
+}
+
 impl BuildCommand {
     fn parse(args: Args<'_, '_>) -> Result<Self> {
         let mut flags = CompilerFlags::default();
@@ -393,7 +404,7 @@ impl BuildCommand {
         }
 
         let (source, project_dir) = match input {
-            Some(value) if value.ends_with(".wi") => (Some(value.to_owned()), None),
+            Some(value) if is_source_arg(value) => (Some(value.to_owned()), None),
             Some(value) => (None, Some(PathBuf::from(value))),
             None => (None, None),
         };
@@ -534,7 +545,7 @@ impl RunCommand {
             .to_str()
             .context("run output path is not UTF-8")?
             .to_owned();
-        if self.source.ends_with(".wi") {
+        if is_source_arg(&self.source) {
             anyhow::ensure!(
                 !(self.options.locked || self.options.offline),
                 "`--locked` requires project mode (also --offline/--frozen)"
@@ -612,7 +623,7 @@ impl DebugCommand {
             if arg.starts_with('-') {
                 anyhow::bail!("unknown debug option `{arg}`");
             }
-            if !arg.ends_with(".wi") {
+            if !is_source_arg(arg) {
                 anyhow::bail!("unexpected debug argument `{arg}`; expected a `.wi` source file");
             }
             if source.replace(arg.as_str()).is_some() {
@@ -822,6 +833,19 @@ fn execute_compiler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_argument_extension_follows_platform_case_rules() {
+        for arg in ["main.wi", "dir/main.wi", "x.wi"] {
+            assert!(is_source_arg(arg), "{arg}");
+        }
+        for arg in [".", "project", "main.wil", "main", "wi", "é.w"] {
+            assert!(!is_source_arg(arg), "{arg}");
+        }
+        for arg in ["MAIN.WI", "main.Wi", "dir/x.wI"] {
+            assert_eq!(is_source_arg(arg), cfg!(windows), "{arg}");
+        }
+    }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
