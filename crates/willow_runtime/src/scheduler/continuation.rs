@@ -427,6 +427,7 @@ pub unsafe extern "C" fn willow_frame_unwind(slot: *mut *mut c_void) {
     // SAFETY: the box was leaked by `willow_frame_enter`; the slot was cleared
     // above, so it is released exactly once.
     let mut stack = unsafe { Box::from_raw(raw) };
+    purge_cancelled_channel_waits();
     while let Some(entry) = pop_entry(&mut stack) {
         // SAFETY: the entry's frame is still referenced by its caller's slot.
         unsafe {
@@ -441,6 +442,18 @@ pub unsafe extern "C" fn willow_frame_unwind(slot: *mut *mut c_void) {
         }
         // SAFETY: cancellation cleanup finished before retiring its references.
         unsafe { crate::compiler_frame::willow_compiler_frame_retire(entry.frame.cast()) };
+    }
+}
+
+/// Drop the cancelled task's channel registrations before its nested frames
+/// retire. Retiring clears a frame's references, so a channel held only by a
+/// nested activation's local can be collected before the task's terminal
+/// cleanup runs; that cleanup would then follow a stale core address. Lock
+/// waits need no step here: each frame's cancel callback purges its own.
+fn purge_cancelled_channel_waits() {
+    let task = crate::scheduler::willow_sched_current_task();
+    if task != 0 {
+        crate::channel::purge_task(task);
     }
 }
 
@@ -499,6 +512,7 @@ pub unsafe extern "C" fn willow_frame_call(frame: *mut c_void) -> i32 {
                 "ordinary native adapter requires a task stack"
             );
             if crate::native_stack::cancelled() != 0 {
+                purge_cancelled_channel_waits();
                 while let Some(entry) = pop_entry(&mut stack) {
                     // SAFETY: Pop transfers this rooted activation's cleanup ownership exactly once.
                     unsafe {

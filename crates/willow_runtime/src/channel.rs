@@ -596,15 +596,18 @@ unsafe fn channel_send_barrier(raw: *mut c_void, value: WillowChannelValue) {
     };
 }
 
-#[cfg(test)]
 /// Remove a completed/cancelled task from every channel waiter queue. This is
 /// needed for a task cancelled while parked on `select`: no case is chosen, so
 /// generated unregister-all code never runs.
+///
+/// Cancellation calls this before it retires nested activation frames: a
+/// channel held only by such a frame's local stays live until the frame's
+/// references are cleared, so its registrations must go first.
 pub(crate) fn purge_task(task_id: u64) {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
     // O(channels the task actually parked on), via the task-side reverse
-    // references recorded at registration. Native core addresses
-    // stay stable and live while the waiter's rooted frame retains the wrapper.
+    // references recorded at registration. Native core addresses stay stable
+    // and live while a live frame of the waiter retains the wrapper.
     let ownership = crate::scheduler::take_channel_waits(task_id);
     purge_task_from_tokens(task_id, ownership);
 }
