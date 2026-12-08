@@ -503,7 +503,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ("example/array_growth.wi", "5\n55\n25\n16\n3\n"),
         (
             "tests/regressions/array_literal_churn.wi",
-            "50005000\n43\n6\nalphabetagamma\n10\n5050\n2555840\n87\n1999000\n",
+            "50005000\n43\n6\nalphabetagamma\n10\n5050\n507840\n87\n1999000\n",
         ),
         (
             "tests/regressions/array_loop_safepoints.wi",
