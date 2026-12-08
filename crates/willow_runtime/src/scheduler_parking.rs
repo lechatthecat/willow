@@ -365,9 +365,23 @@ mod tests {
         });
     }
 
+    /// Wait until `count` waiters are linked and waiting. The registration
+    /// counter alone is not enough: it rises before a waiter's generation
+    /// recheck, so a publication seen in between makes that waiter leave
+    /// without ever linking. A waiter holds the list lock from linking until
+    /// it waits, so a linked slot seen under the lock is waiting.
     fn registered(waiters: &IdleWaiters, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while waiters.registered.load(Ordering::SeqCst) != count {
+        while waiters
+            .list
+            .lock()
+            .unwrap()
+            .slots
+            .iter()
+            .filter(|slot| slot.linked)
+            .count()
+            != count
+        {
             assert!(Instant::now() < deadline, "waiter registration timed out");
             std::thread::yield_now();
         }
