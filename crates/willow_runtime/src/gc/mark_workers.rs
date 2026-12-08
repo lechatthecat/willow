@@ -840,6 +840,15 @@ mod configuration_tests {
 }
 
 #[test]
+fn test_reset_retires_a_recycled_marker_pool() {
+    let _guard = isolated_runtime();
+    *runtime().marker_workers.lock().unwrap() = Some(Pool::new(0).unwrap());
+    // SAFETY: Exclusive runtime, no managed objects or readers survive reset.
+    unsafe { reset_internal_for_test() };
+    assert!(runtime().marker_workers.lock().unwrap().is_none());
+}
+
+#[test]
 fn initial_small_graph_uses_no_marker_jobs_within_its_work_budget() {
     let _guard = isolated_runtime();
     // SAFETY: Exclusive runtime, no managed objects or readers survive reset.
