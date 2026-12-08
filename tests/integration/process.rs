@@ -535,8 +535,17 @@ mod tests {
         assert!(output.status.success());
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("input=custom stdin"), "{stdout}");
-        assert!(
-            stdout.contains(&format!("cwd={}", cwd.display())),
+        // Compare canonical forms: on Windows `canonicalize` yields a `\\?\`
+        // verbatim path while the child reports the plain spelling.
+        let child_cwd = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("cwd="))
+            .unwrap_or_else(|| panic!("no cwd line: {stdout}"));
+        assert_eq!(
+            std::path::Path::new(child_cwd.trim_end())
+                .canonicalize()
+                .unwrap(),
+            cwd,
             "{stdout}"
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains("fixture stderr"));
