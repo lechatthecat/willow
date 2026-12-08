@@ -2164,6 +2164,9 @@ fn test_runnable_example_catalog_is_complete() {
         )
         .collect::<Vec<_>>();
     expected_paths.push("example/native_library/src/main.wi".into());
+    // Prepared by their own script; tests/native_adapters.rs asserts their output.
+    expected_paths.push("example/native_adapters/c/src/main.wi".into());
+    expected_paths.push("example/native_adapters/cpp/src/main.wi".into());
     expected_paths.sort();
     let actual_paths = collect_runnable_example_entries();
     assert_eq!(
