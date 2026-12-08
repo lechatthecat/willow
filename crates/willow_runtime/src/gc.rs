@@ -2422,6 +2422,8 @@ pub unsafe fn reset_internal_for_test() {
     marking::shutdown_mark_workers_in(crate::runtime::current());
     // SAFETY: The caller has quiesced this runtime and relinquished access to its old heap.
     unsafe { reset_internal() };
+    // Nor may its worker counters: tests bound the jobs their own heap caused.
+    crate::runtime::current().telemetry.workers.reset_for_test();
     crate::runtime::current()
         .diagnostic_ready
         .store(true, Ordering::Release);

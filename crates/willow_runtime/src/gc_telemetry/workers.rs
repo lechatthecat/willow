@@ -60,6 +60,13 @@ impl WorkerTelemetry {
     pub(crate) fn snapshot(&self) -> MarkWorkerStatsV2 {
         *willow_abi::sync::recover_lock(self.stats.lock())
     }
+    /// Isolated test runtimes are recycled; a reset runtime starts counting
+    /// from zero like a fresh one.
+    #[cfg(test)]
+    pub(crate) fn reset_for_test(&self) {
+        *willow_abi::sync::recover_lock(self.stats.lock()) = MarkWorkerStatsV2::default();
+        *willow_abi::sync::recover_lock(self.discoveries.lock()) = MarkDiscoveryStats::default();
+    }
 }
 fn default_owner() -> &'static WorkerTelemetry {
     &super::telemetry().workers
