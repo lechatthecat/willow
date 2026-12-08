@@ -101,7 +101,7 @@ and the compiler tracks which functions may wait. More in the
 ## Try Willow
 
 Download a [prebuilt release](https://github.com/lechatthecat/willow/releases/latest)
-for Linux x86_64, macOS arm64/x86_64 or Windows x86_64 and keep its `bin/` and
+for Linux x86_64, macOS arm64 or Windows x86_64 and keep its `bin/` and
 `lib/` directories together. Linking needs a system C toolchain. Rust is
 needed only for Rust interop. Releases include checksums.
 

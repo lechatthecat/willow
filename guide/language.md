@@ -90,7 +90,7 @@ two `f64` arguments in that order. Integers are not implicitly converted.
 Angles are in radians; `ln` is the natural logarithm.
 
 These functions call the target's C math library directly: libm on Linux and
-macOS (Intel and arm64), and the CRT on Windows. Returned bits match that
+macOS arm64, and the CRT on Windows. Returned bits match that
 library for the same inputs and floating-point environment. Accuracy and
 rounding are those of the target library; Willow promises neither correctly
 rounded results nor bitwise agreement between different platforms or library

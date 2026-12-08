@@ -34,12 +34,17 @@ def legacy_stress(binary, name, platform):
         "stress_region_05", "stress_region_07", "stress_region_08"))
 
 
-def weight(name, timings):
-    # Measured local representative costs: ordinary compile/run ~1.3-3.3 s;
+def weight(key, timings):
+    # Measured representative costs: ordinary compile/run ~1.3-3.3 s;
     # a repeated codegen scaling test ~7 s; numerical release example ~22 s.
+    # Other test binaries drive the CLI or compiler per test (~5 s on Linux),
+    # while library unit tests run in-process (~0.05-0.5 s).
     # Exact timings supplied from prior JUnit runs supersede these seed costs.
+    binary, name = key
     if name in timings:
         return max(float(timings[name]), 0.001)
+    if binary != "willow::integration":
+        return 5.0 if "::" in binary else 0.3
     if name.startswith(("lexer::", "parser::")):
         return 0.01
     if "performance::test_leibniz" in name:
@@ -50,15 +55,15 @@ def weight(name, timings):
 
 
 def units(keys, timings, cap):
-    """Split integration tests into `::` prefix groups of at most `cap` weight.
+    """Split tests into per-binary `::` prefix groups of at most `cap` weight.
 
-    A group is a whole subtree, or the tests directly inside one module, so a
-    lane's filter names prefixes instead of thousands of tests. O(T * D) for
-    T tests of path depth D."""
+    A group is a whole binary, a whole subtree, or the tests directly inside
+    one module, so a lane's filter names prefixes instead of thousands of
+    tests. O(T * D) for T tests of path depth D."""
     def leaves(items, at):
         # An oversized flat module splits by its tests' leaf-name prefixes,
         # one character deeper per level, which a filter names as one regex.
-        if sum(weight(key[1], timings) for key in items) <= cap:
+        if sum(weight(key, timings) for key in items) <= cap:
             return [items]
         groups, buckets = [], {}
         for key in items:
@@ -72,7 +77,7 @@ def units(keys, timings, cap):
         return groups
 
     def split(items, depth):
-        if sum(weight(key[1], timings) for key in items) <= cap:
+        if sum(weight(key, timings) for key in items) <= cap:
             return [items]
         direct, children = [], {}
         for key in items:
@@ -85,7 +90,10 @@ def units(keys, timings, cap):
         for _, child in sorted(children.items()):
             groups += split(child, depth + 1)
         return groups
-    return split(sorted(keys), 0)
+    binaries = {}
+    for key in sorted(keys):
+        binaries.setdefault(key[0], []).append(key)
+    return [group for _, items in sorted(binaries.items()) for group in split(items, 0)]
 
 
 def plan(inventory, platform, timings=None):
@@ -93,27 +101,26 @@ def plan(inventory, platform, timings=None):
         raise ValueError(f"unsupported platform: {platform}")
     timings = timings or {}
     lanes = {lane: [] for lane in LANES}
-    integration = []
+    pool = []
     for key, ignored in cases(inventory).items():
         binary, name = key
         if ignored:
             if legacy_stress(binary, name, platform):
                 lanes["stress"].append(key)
-        elif binary == "willow::integration":
-            if name == EXAMPLE:
-                lanes["examples"].append(key)
-            else:
-                integration.append(key)
+        elif binary == "willow::integration" and name == EXAMPLE:
+            lanes["examples"].append(key)
         else:
-            lanes["core"].append(key)
+            pool.append(key)
+    # Every other test is balanced across the core and integration lanes, so
+    # no lane holds whole test binaries the slowest runner cannot finish.
     # Longest estimated processing time first, with stable tie breaking.
     # O(T log T + U log S), O(T + S) memory; each test is assigned exactly once.
-    shards = [lane for lane in LANES if lane.startswith("integration-")]
-    total = sum(weight(key[1], timings) for key in integration)
-    groups = units(integration, timings, total / (len(shards) * 16))
+    shards = [lane for lane in LANES if lane == "core" or lane.startswith("integration-")]
+    total = sum(weight(key, timings) for key in pool)
+    groups = units(pool, timings, total / (len(shards) * 16))
     pending = [(0.0, lane) for lane in shards]
     heapq.heapify(pending)
-    for cost, group in sorted(((sum(weight(key[1], timings) for key in group), group) for group in groups),
+    for cost, group in sorted(((sum(weight(key, timings) for key in group), group) for group in groups),
                               key=lambda item: (-item[0], item[1])):
         total, lane = heapq.heappop(pending)
         lanes[lane].extend(group)

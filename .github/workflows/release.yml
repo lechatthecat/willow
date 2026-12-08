@@ -32,9 +32,6 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             name: macos-arm64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            name: macos-x86_64
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             name: windows-x86_64
@@ -136,8 +133,8 @@ jobs:
         run: |
           shopt -s nullglob
           archives=(willow-*.tar.gz willow-*.zip)
-          if [ "${#archives[@]}" -ne 4 ]; then
-            echo "Expected four platform archives; found ${#archives[@]}" >&2
+          if [ "${#archives[@]}" -ne 3 ]; then
+            echo "Expected three platform archives; found ${#archives[@]}" >&2
             exit 1
           fi
           sha256sum "${archives[@]}" > SHA256SUMS

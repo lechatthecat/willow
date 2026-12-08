@@ -126,7 +126,7 @@ The boundary-witness diagnostics do not change which programs are accepted.
 ## Synchronous helpers in tasks
 
 A task can call an ordinary synchronous helper, including loops and recursion,
-on GNU/Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64 MSVC.
+on GNU/Linux x86_64/aarch64, macOS aarch64, and Windows x86_64 MSVC.
 Compiler-inserted safepoints let other tasks run while preserving the helper's
 stack. See `parallel_tasks.wi`, `task_sync_preemption.wi`,
 `task_sync_recursion.wi` (recursive helpers), and
@@ -516,7 +516,7 @@ For an offline focused audit, set `CARGO_NET_OFFLINE=true` (the actual regex
 crate and its transitive dependencies must already be cached).
 Missing tools or unavailable dependencies produce a failed audit with captured
 compiler diagnostics; the audit does not skip this example. CI installs Rust and
-runs the example audit on Linux, Windows, and both macOS architectures, with
+runs the example audit on Linux, Windows, and macOS arm64, with
 registry access required. The focused check is
 `cargo test --test integration runtime::examples::test_rust_regex_project_example -- --exact --nocapture`.
 
