@@ -95,6 +95,20 @@ fn finish(frame: *mut c_void, result: i32) -> i32 {
     result
 }
 
+/// Retire the completed callee after its result is consumed, as compiled
+/// code does after a direct await. The runtime retires a panicked callee
+/// itself, and a pending callee stays rooted by its stack entry.
+fn retire_ready_child(frame: *mut c_void, result: i32) -> i32 {
+    if result == RUNTIME_POLL_READY {
+        // SAFETY: the callee completed in this task, its own callee was
+        // retired when it completed, and nothing reads its slots again.
+        unsafe {
+            crate::compiler_frame::willow_compiler_frame_retire(get(frame, CHILD) as *mut u8)
+        };
+    }
+    result
+}
+
 unsafe extern "C" fn rec_poll(frame: *mut c_void) -> i32 {
     POLLS.fetch_add(1, Ordering::SeqCst);
     let stack = slot(frame, STACK).cast::<*mut c_void>();
@@ -123,12 +137,13 @@ unsafe extern "C" fn rec_poll(frame: *mut c_void) -> i32 {
             set(frame, CHILD, child as i64);
             // SAFETY: both frames are live; the stack word is this site's slot.
             let entered = unsafe { willow_frame_enter(frame, stack, child) };
-            finish(frame, entered)
+            finish(frame, retire_ready_child(frame, entered))
         }
-        // SAFETY: the stack word belongs to this direct-await site.
-        STATE_AWAITING => finish(frame, unsafe {
-            willow_frame_resume(stack, get(frame, CHILD) as *mut c_void)
-        }),
+        STATE_AWAITING => {
+            // SAFETY: the stack word belongs to this direct-await site.
+            let resumed = unsafe { willow_frame_resume(stack, get(frame, CHILD) as *mut c_void) };
+            finish(frame, retire_ready_child(frame, resumed))
+        }
         _ if get(frame, LEAF) > LEAF_YIELDS => {
             set(frame, LEAF, get(frame, LEAF) - 1);
             RUNTIME_POLL_YIELD
