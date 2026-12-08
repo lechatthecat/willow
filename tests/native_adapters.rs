@@ -157,7 +157,11 @@ fn native_adapter_c_header_packing_and_callback_queue_lifetime() {
             .output()
             .unwrap(),
     );
-    let toolchain = HostToolchain::new(&willow_compiler::CompilerOptions::debug().target);
+    // The object is plain C: no Willow codegen, so no debugger metadata
+    // symbol to retain (Apple's `-u` would make it a hard link error).
+    let mut target = willow_compiler::CompilerOptions::debug().target;
+    target.emit_debug_info = false;
+    let toolchain = HostToolchain::new(&target);
     let runtime = toolchain.resolve_runtime_library().unwrap();
     let executable = f.0.join("callbacks");
     assert!(
