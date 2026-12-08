@@ -1,5 +1,6 @@
 //! Interruptible idle waits. Registration, selection and removal are O(1).
 use super::*;
+use std::sync::Condvar;
 use std::sync::atomic::AtomicU64;
 
 #[derive(Debug, Default)]
@@ -14,7 +15,11 @@ struct WaitList {
 
 #[derive(Debug)]
 struct WaitSlot {
-    thread: std::thread::Thread,
+    /// Signalled under the list lock; the waiter checks its wake condition
+    /// under the same lock, so no wake is lost between check and wait. A
+    /// thread-wide park token is not used: other parkers on the thread
+    /// (execution slots, GC, exit) share it.
+    wake: Arc<Condvar>,
     worker: usize,
     previous: Option<usize>,
     next: Option<usize>,
@@ -24,18 +29,22 @@ struct WaitSlot {
 impl WaitList {
     fn insert(&mut self) -> usize {
         let worker = current_worker();
-        let slot = WaitSlot {
-            thread: std::thread::current(),
-            worker,
-            previous: None,
-            next: self.head,
-            linked: true,
-        };
         let index = if let Some(index) = self.free.pop() {
-            self.slots[index] = slot;
+            // Reuse the slot's condition variable: no allocation per wait.
+            let slot = &mut self.slots[index];
+            slot.worker = worker;
+            slot.previous = None;
+            slot.next = self.head;
+            slot.linked = true;
             index
         } else {
-            self.slots.push(slot);
+            self.slots.push(WaitSlot {
+                wake: Arc::new(Condvar::new()),
+                worker,
+                previous: None,
+                next: self.head,
+                linked: true,
+            });
             self.slots.len() - 1
         };
         if let Some(head) = self.head {
@@ -105,9 +114,9 @@ impl IdleWaiters {
     fn publish(&self, wake_worker: bool, all: bool) -> usize {
         // SeqCst couples the lock-free no-waiter path with registration's
         // generation recheck: either the publisher sees registration or the
-        // registering worker sees publication, including before park_timeout.
+        // registering worker sees publication before it waits.
         // A sole local continuation is consumed by its active publisher; it
-        // does not need either an unpark or a shared generation update.
+        // does not need either a wake or a shared generation update.
         if !wake_worker {
             return 0;
         }
@@ -120,9 +129,10 @@ impl IdleWaiters {
         while let Some(index) = list.head {
             list.unlink(index);
             self.registered.fetch_sub(1, Ordering::SeqCst);
-            // Keep the slot reserved until its waiter returns. Unpark tokens
-            // survive publication before the actual park.
-            list.slots[index].thread.unpark();
+            // Keep the slot reserved until its waiter returns. The waiter
+            // holds the list lock from registration until it waits, so this
+            // signal cannot fall between its check and its wait.
+            list.slots[index].wake.notify_one();
             count += 1;
             if !all {
                 break;
@@ -133,7 +143,7 @@ impl IdleWaiters {
 
     /// Publish work for `worker` alone: advance the generation, so a worker
     /// that probed its queue before this publication does not park on it, and
-    /// unpark that worker if it already waits. Other waiters stay parked. A
+    /// wake that worker if it already waits. Other waiters stay parked. A
     /// non-pool thread sharing the index may be woken spuriously, or may hide
     /// the worker's slot, which then sees the generation at its timeout.
     fn notify_worker(&self, worker: usize) {
@@ -144,7 +154,7 @@ impl IdleWaiters {
         let list = willow_abi::sync::recover_lock(self.list.lock());
         if let Some(index) = list.by_worker.get(worker).copied().flatten() {
             // The waiter sees the new generation and unlinks itself.
-            list.slots[index].thread.unpark();
+            list.slots[index].wake.notify_one();
         }
     }
 
@@ -186,17 +196,19 @@ impl IdleWaiters {
         // metadata and parks. Drop resumes GC ownership after the list locks
         // are released, including both registration-race and timeout returns.
         let _idle_mutator = unsafe { crate::gc::IdleMutator::enter_in(owner) };
-        let index = {
-            let mut list = willow_abi::sync::recover_lock(self.list.lock());
-            self.registered.fetch_add(1, Ordering::SeqCst);
-            if self.generation() != start {
-                self.registered.fetch_sub(1, Ordering::SeqCst);
-                crate::observation::SchedulerHooks::idle(|| owner, 1);
-                return true;
-            }
-            list.insert()
-        };
+        let mut list = willow_abi::sync::recover_lock(self.list.lock());
+        self.registered.fetch_add(1, Ordering::SeqCst);
+        if self.generation() != start {
+            self.registered.fetch_sub(1, Ordering::SeqCst);
+            crate::observation::SchedulerHooks::idle(|| owner, 1);
+            return true;
+        }
+        let index = list.insert();
+        let wake = Arc::clone(&list.slots[index].wake);
         let deadline = timeout.map(|duration| Instant::now() + duration);
+        // The lock is held from the generation check to the wait, and every
+        // signal is sent under it: a publication either precedes the check
+        // or finds this waiter waiting.
         loop {
             #[cfg(test)]
             {
@@ -205,21 +217,21 @@ impl IdleWaiters {
                     THREAD_PARK_CALLS.with(|calls| calls.set(calls.get() + 1));
                 }
             }
-            if let Some(deadline) = deadline {
-                std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-            } else {
-                std::thread::park();
-            }
-            let list = willow_abi::sync::recover_lock(self.list.lock());
+            list = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    willow_abi::sync::recover_lock(wake.wait_timeout(list, remaining)).0
+                }
+                None => willow_abi::sync::recover_lock(wake.wait(list)),
+            };
             if !list.slots[index].linked
                 || self.generation() != start
                 || deadline.is_some_and(|deadline| Instant::now() >= deadline)
             {
                 break;
             }
-            // park_timeout may return spuriously or consume another user's token.
+            // Condition variables may wake spuriously.
         }
-        let mut list = willow_abi::sync::recover_lock(self.list.lock());
         if list.slots[index].linked {
             list.unlink(index);
             self.registered.fetch_sub(1, Ordering::SeqCst);
@@ -513,9 +525,10 @@ mod tests {
                 .collect();
             registered(&waiters, 2);
             assert!(waiters.notify(false) <= 1);
-            // Force an independent wake instead of relying on a spurious OS wake.
-            for handle in &handles {
-                handle.thread().unpark();
+            // Force an independent wake instead of relying on a spurious OS
+            // wake: signal every slot without unlinking it.
+            for slot in &waiters.list.lock().unwrap().slots {
+                slot.wake.notify_all();
             }
             for handle in handles {
                 handle.join().unwrap();
