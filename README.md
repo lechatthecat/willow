@@ -18,34 +18,28 @@ Willow is experimental and not ready for production use.
 
 ## Caught at compile time
 
-This Go program passes `go build` and `go vet`. At run time, `handle` holds
-the lock while `audit` waits for a value, and `deposit` needs the same lock
-to send it:
+`handle` holds the lock while `audit` waits for a value, and `deposit` needs
+the same lock to send it. Code like this usually compiles and then hangs
+at run time:
 
-```go
-var mu sync.Mutex
+```willow
+fn audit(ch: Channel<i64>) { let v = ch.recv(); }
 
-func audit(ch chan int) { <-ch }
-
-func handle(ch chan int) {
-	mu.Lock()
-	audit(ch)
-	mu.Unlock()
+fn handle(balance: Mutex<i64>, ch: Channel<i64>) {
+    lock balance as mut value {
+        audit(ch);
+    }
 }
 
-func deposit(ch chan int) {
-	mu.Lock()
-	ch <- 5
-	mu.Unlock()
+fn deposit(balance: Mutex<i64>, ch: Channel<i64>) {
+    lock balance as mut value {
+        ch.send(5);
+    }
 }
 ```
 
-```text
-fatal error: all goroutines are asleep - deadlock!
-```
-
-The same program in Willow doesn't compile. Both waits are found, including
-the one hidden inside `audit`:
+Willow doesn't compile it. Both waits are found, including the one hidden
+inside `audit`:
 
 ```text
 error[E2604]: cannot suspend or block while holding a Willow lock
@@ -78,10 +72,9 @@ on by default, with no annotations to write.
   write `async`, effect rows or `throws`. The compiler still knows which
   functions may wait, allocate or panic, and points at the line that
   causes it, however deep it is.
-- **A lock body can't wait, even indirectly.** Linters such as Clippy's
-  `await_holding_lock` flag a wait written directly inside a critical
-  section. Willow rejects a wait three calls away, reached through a
-  function pointer or an interface method.
+- **A lock body can't wait, even indirectly.** A wait three calls away,
+  reached through a function pointer or an interface method, is rejected
+  like one written inside the lock.
 - **Tasks can borrow your locals.** Pass `&x` to a spawned task the way
   you'd pass it to a function. The compiler makes sure the task is joined
   before `x` goes out of scope, and that no two tasks write to it at once.
@@ -91,10 +84,6 @@ on by default, with no annotations to write.
 - **The compiler's database is the agent's API.** Queries run on the same
   frontend and cache as the build, so the answer an agent gets and the
   result the compiler gives can't disagree.
-
-This is the same kind of novelty as Rust's borrow checker: the ideas came
-from research, and the new part is making them the default in a language
-people write every day.
 
 ## Why an agent can trust it
 
@@ -231,11 +220,8 @@ error[E1706]: cannot pass `a` while it aliases a mutable reference
 help: join the earlier task before borrowing this place again
 ```
 
-Go accepts both versions and leaves the race to `go test -race`. Rust gives
-this guarantee to OS threads through `thread::scope`, but async tasks such as
-`tokio::spawn` need `'static` data and can't borrow locals. Willow gives it
-to its lightweight tasks. Returning a borrowing
-task from the function that lent the value fails with E1708. See the
+Returning a borrowing task from the function that lent the value fails
+with E1708. See the
 [runnable example](example/async_scoped_borrow.wi).
 
 ## Prove contracts with Z3
@@ -444,8 +430,7 @@ outliving its block; letting a `Mutex`'s contents escape its lock; and, under
 the tool reports `UNKNOWN`. This covers recursion and mutable arrays in
 `@verified` contracts, calls to functions that aren't `@pure`, and rewrites
 `suggest parallel` can't prove safe. Conservative analysis can therefore
-reject correct programs, and `suggest parallel` finds few opportunities in
-ordinary code today.
+reject correct programs.
 
 **Trusted, not checked.** Rust code, native threads and native memory
 aren't analyzed. Rust effect declarations are taken as written; a Rust call
