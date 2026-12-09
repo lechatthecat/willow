@@ -16,7 +16,7 @@ Go-style lightweight tasks, compiled to native code through
 
 Willow is experimental and not ready for production use.
 
-## A deadlock Go compiles
+## Caught at compile time
 
 This Go program passes `go build` and `go vet`. At run time, `handle` holds
 the lock while `audit` waits for a value, and `deposit` needs the same lock
