@@ -103,9 +103,9 @@ None of these need annotations.
 
 | Code | Rule |
 |---|---|
-| [E2604](guide/concurrency.md#concurrency-rules) | A `lock` body never waits, including inside the functions it calls — direct calls, function pointers, interface methods. |
-| [E2605](guide/concurrency.md#locks) | Locks that could be taken in opposite orders, or taken again while held. |
-| [E2402](guide/concurrency.md#concurrency-rules) | A non-`Sync` value can't be lent to a spawned task, including through a field of another object. |
+| [E2604](guide/concurrency.md#e2604-a-lock-body-never-waits) | A `lock` body never waits, including inside the functions it calls — direct calls, function pointers, interface methods. |
+| [E2605](guide/concurrency.md#e2605-nested-locks-follow-one-acyclic-order) | Locks that could be taken in opposite orders, or taken again while held. |
+| [E2402](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A non-`Sync` value can't be lent to a spawned task, including through a field of another object. |
 | [E2408](guide/concurrency.md#concurrency-rules) | A value protected by a `Mutex` can't be stored outside its lock scope. |
 
 At run time, if `main` and all its tasks are stuck on channels or joins, the
@@ -143,13 +143,13 @@ Loops take `invariant` and `variant`. Outside the supported fragment —
 recursion, mutable arrays in contracts, calls to functions that aren't `@pure`
 — the result is `UNKNOWN` and the build fails. A proof is never accepted on
 partial evidence. See
-[`@verified`](guide/concurrency.md#contracts-and-proofs).
+[`@verified`](guide/concurrency.md#verified-prove-a-contract-with-z3).
 
 Other contracts:
 
-- [`@effects(no_block, no_alloc, no_panic, ...)`](guide/concurrency.md#contracts-and-proofs):
+- [`@effects(no_block, no_alloc, no_panic, ...)`](guide/concurrency.md#effect-contracts-declare-the-property-on-any-function):
   the function and everything it calls lacks these effects.
-- [`requires` / `ensures`](guide/concurrency.md#contracts-and-proofs)
+- [`requires` / `ensures`](guide/concurrency.md#pure-and-run-time-contracts)
   without `@verified`: checked at run time.
 
 ## The semantic CLI
