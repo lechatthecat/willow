@@ -165,11 +165,24 @@ The semantic CLI runs on the same frontend and query database as
 willow effects main::handle    # may it wait, allocate, panic? and where
 willow impact  main::handle    # callers and callees an edit can reach
 willow rename  main::total sum --dry-run --diff
+willow parallel main::handle   # which operations can run together, and what orders the rest
+willow suggest parallel        # adjacent calls proven safe to overlap with spawn/join
 willow check   --format ndjson # diagnostics with causes and fixes
 ```
 
 Coding agents get the same answers: `willow agent sync` writes instructions
 into `AGENTS.md` or `CLAUDE.md`. See the [semantic CLI guide](guide/semantic-cli.md).
+
+### Find work that can run in parallel
+
+`willow parallel` shows the dependencies inside one function: which operations
+can run together and what keeps the others in order. `willow suggest parallel`
+finds adjacent calls that the compiler can prove safe to run at the same time
+with `spawn` and `join`, and estimates whether the work is large enough to gain
+from it. Without a function name, `suggest parallel` scans the whole file or
+project. Add `--explain` to see the reasons and source locations. Both commands only report;
+they don't change your code. See
+[finding parallel work](guide/semantic-cli.md#find-work-that-can-run-in-parallel).
 
 ## Rust interop
 
@@ -200,7 +213,6 @@ A parked task uses 757 bytes (Go 2,743, Java 1,348).
 - The checks don't prove termination, fair scheduling, or freedom from every
   data race or from deadlock outside locks.
 - Conservative analysis can reject correct programs.
-- A program runs on one process-wide runtime.
 
 ## Documentation
 
