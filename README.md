@@ -16,6 +16,86 @@ Go-style lightweight tasks, compiled to native code through
 
 Willow is experimental and not ready for production use.
 
+## A deadlock Go compiles
+
+This Go program passes `go build` and `go vet`. At run time, `handle` holds
+the lock while `audit` waits for a value, and `deposit` needs the same lock
+to send it:
+
+```go
+var mu sync.Mutex
+
+func audit(ch chan int) { <-ch }
+
+func handle(ch chan int) {
+	mu.Lock()
+	audit(ch)
+	mu.Unlock()
+}
+
+func deposit(ch chan int) {
+	mu.Lock()
+	ch <- 5
+	mu.Unlock()
+}
+```
+
+```text
+fatal error: all goroutines are asleep - deadlock!
+```
+
+The same program in Willow doesn't compile. Both waits are found, including
+the one hidden inside `audit`:
+
+```text
+error[E2604]: cannot suspend or block while holding a Willow lock
+ --> main.wi:11:12
+   |
+11 |         ch.send(5);
+   |            ^^^^ `Channel.send` suspends the task inside the critical section
+
+error[E2604]: cannot call a waiting helper while holding a Willow lock
+ --> main.wi:5:9
+  |
+1 | fn audit(ch: Channel<i64>) { let v = ch.recv(); }
+  |                                         ---- `Channel.recv` causes this transitive effect
+...
+5 |         audit(ch);
+  |         ^^^^^ `audit` may suspend the task before returning
+```
+
+An agent that moves one call into a critical section gets this error on its
+next check, not a hang in production.
+
+## What's new here
+
+Willow's parts are not new on their own. Effect systems, lock-order
+checking and compiler databases all exist in research and in tools.
+What Willow changes is where they live: in an ordinary Go-style language,
+on by default, with no annotations to write.
+
+- **Effects are inferred, then followed through every call.** You never
+  write `async`, effect rows or `throws`. The compiler still knows which
+  functions may wait, allocate or panic, and points at the line that
+  causes it, however deep it is.
+- **A lock body can't wait, even indirectly.** Linters such as Clippy's
+  `await_holding_lock` flag a wait written directly inside a critical
+  section. Willow rejects a wait three calls away, reached through a
+  function pointer or an interface method.
+- **Tasks can borrow your locals.** Pass `&x` to a spawned task the way
+  you'd pass it to a function. The compiler makes sure the task is joined
+  before `x` goes out of scope, and that no two tasks write to it at once.
+- **Proofs fail with an input.** When a `@verified` contract can't be
+  proved, Z3's counterexample is in the error, so an agent can fix the code
+  on the next try.
+- **The compiler's database is the agent's API.** Queries run on the same
+  frontend and cache as the build, so the answer an agent gets and the
+  result the compiler gives can't disagree.
+
+This is the same kind of novelty as Rust's borrow checker: the ideas came
+from research, and the new part is making them the default in a language
+people write every day.
+
 ## Why an agent can trust it
 
 An agent edits code it has only partly read. Willow is designed so that a
@@ -107,12 +187,56 @@ None of these need annotations.
 | [E2605](guide/concurrency.md#e2605-nested-locks-follow-one-acyclic-order) | Locks that could be taken in opposite orders, or taken again while held. |
 | [E2402](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A non-`Sync` value can't be lent to a spawned task, including through a field of another object. |
 | [E2408](guide/concurrency.md#concurrency-rules) | A value protected by a `Mutex` can't be stored outside its lock scope. |
+| E1706 | A local can't be lent mutably to a task while another task still borrows it. |
+| E1708 | A task holding a borrow must be joined in the block that lent it. |
 
 At run time, if `main` and all its tasks are stuck on channels or joins, the
 program prints which tasks wait on what and exits
 ([deadlock detection](guide/concurrency.md#runtime-channeljoin-deadlock-detection)).
 Integer overflow, division overflow and out-of-bounds access panic with a
 source location.
+
+## Lend locals to tasks
+
+A spawned task can borrow a local variable. A `TaskScope` joins its tasks
+before the block ends, so the borrow can't outlive the variable:
+
+```willow
+fn add_all(total: &mut i64, n: i64) {
+    for i in 0..n { total = total + i; }
+}
+
+fn main() {
+    let mut a = 0;
+    let mut b = 0;
+    let scope = TaskScope::new();
+    scope.add(spawn add_all(&a, 1000));
+    scope.add(spawn add_all(&b, 2000));
+    scope.finish().join();
+    println(a + b); // 2498500
+}
+```
+
+Lend `a` to both tasks instead and the program doesn't compile:
+
+```text
+error[E1706]: cannot pass `a` while it aliases a mutable reference
+ --> main.wi:9:29
+  |
+8 |     scope.add(spawn add_all(&a, 1000));
+  |                             -- task borrowing this place has not been joined
+9 |     scope.add(spawn add_all(&a, 2000));
+  |                             ^^ same place aliases an outstanding task borrow
+  |
+help: join the earlier task before borrowing this place again
+```
+
+Go accepts both versions and leaves the race to `go test -race`. Rust gives
+this guarantee to OS threads through `thread::scope`, but async tasks such as
+`tokio::spawn` need `'static` data and can't borrow locals. Willow gives it
+to its lightweight tasks. Returning a borrowing
+task from the function that lent the value fails with E1708. See the
+[runnable example](example/async_scoped_borrow.wi).
 
 ## Prove contracts with Z3
 
@@ -143,7 +267,9 @@ Loops take `invariant` and `variant`. Outside the supported fragment —
 recursion, mutable arrays in contracts, calls to functions that aren't `@pure`
 — the result is `UNKNOWN` and the build fails. A proof is never accepted on
 partial evidence. See
-[`@verified`](guide/concurrency.md#verified-prove-a-contract-with-z3).
+[`@verified`](guide/concurrency.md#verified-prove-a-contract-with-z3), and
+[`contract_repair.wi`](example/contract_repair.wi) for a small exercise in
+fixing a function from its counterexample.
 
 Other contracts:
 
@@ -177,8 +303,10 @@ being applied to code the analysis never saw.
 
 `willow parallel` shows the dependency graph inside a function.
 `willow suggest parallel` finds adjacent calls it can prove safe to overlap
-with `spawn` / `join`, and prepares the edit. Both are deliberately
-conservative: they report what blocks a rewrite and why. See
+with `spawn` / `join`, and prepares the rewrite as a revision-bound edit.
+Only rewrites with a proof are offered. For everything else, both commands
+report what blocks the rewrite and why, so the agent can see whether a
+small change would unlock it. See
 [finding parallel work](guide/semantic-cli.md#find-work-that-can-run-in-parallel).
 
 For data-parallel loops, `std::parallel::map` splits work across the
@@ -212,7 +340,8 @@ fn main() {
 ```
 
 There is no `async` / `await`. Any function can wait, `spawn` starts a task,
-and the compiler tracks which functions may wait. More in the
+and the compiler tracks which functions may wait. Tasks are preempted, so a
+CPU-bound loop can't starve the others. More in the
 [language reference](guide/language.md) and the
 [runnable examples](example/README.md).
 
@@ -297,18 +426,34 @@ channel-heavy work. A few cases from the
 | ping_pong: 1,000,000 channel round trips | 721.1 | **166.4** | 778.0 |
 | server_sim_c1000: 1,000 conns × 1,000 requests | 205.4 | **79.9** | 323.8 |
 
-A parked task uses 757 bytes (Go 2,743, Java 1,348).
+A parked task uses 757 bytes (Go 2,743, Java 1,348). Programs can read their
+own GC pauses with `gc_pause_count()`, `gc_pause_total_ns()` and
+`gc_pause_max_ns()` ([example](example/gc_pause_stats.wi)).
 
-## Current limits
+## What is checked, and what is trusted
 
-- Rust code, native threads and native memory aren't analyzed; Rust effect
-  declarations are trusted.
-- The checks don't prove termination, fair scheduling, or freedom from every
-  data race or from deadlock outside locks.
-- `@verified` covers a fragment of the language; outside it, the result is
-  `UNKNOWN`.
-- Conservative analysis can reject correct programs, and `suggest parallel`
-  finds few opportunities in ordinary code.
+Every guarantee falls in one of three groups.
+
+**Rejected at compile time.** Waiting inside a lock body, directly or
+through calls; lock orders that could cycle; lending non-`Sync` values to
+tasks; two tasks borrowing the same local mutably, or a borrowing task
+outliving its block; letting a `Mutex`'s contents escape its lock; and, under
+`@verified` or `@effects`, a contract or effect the compiler can't prove.
+
+**Rejected as `UNKNOWN`.** When an analysis can't decide, the build fails or
+the tool reports `UNKNOWN`. This covers recursion and mutable arrays in
+`@verified` contracts, calls to functions that aren't `@pure`, and rewrites
+`suggest parallel` can't prove safe. Conservative analysis can therefore
+reject correct programs, and `suggest parallel` finds few opportunities in
+ordinary code today.
+
+**Trusted, not checked.** Rust code, native threads and native memory
+aren't analyzed. Rust effect declarations are taken as written; a Rust call
+inside a lock needs a reviewed nonblocking declaration.
+
+Outside all three: the checks don't prove termination, fair scheduling, or
+freedom from every data race or from deadlock outside locks. Channel and
+join deadlocks are detected at run time instead.
 
 ## Documentation
 
