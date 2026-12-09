@@ -5,7 +5,7 @@
 [![CI](https://github.com/lechatthecat/willow/actions/workflows/ci.yml/badge.svg)](https://github.com/lechatthecat/willow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Willow is a language built for users who program with coding agent.** Its compiler answers
+**Willow is a language for people who write code with coding agents.** Its compiler answers
 questions an agent can't safely guess — *may this function wait, allocate or
 panic, and where?* — as machine-readable facts, and it rejects the concurrency
 mistakes that are invisible at a call site.
