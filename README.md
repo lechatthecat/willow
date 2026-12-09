@@ -452,6 +452,4 @@ join deadlocks are detected at run time instead.
   [Runtime model tests](formal/README.md) ·
   [Configuration](crates/willow_abi/ENVIRONMENT.md)
 
-This README describes `main`. For a released version, see the README at its tag.
-
 MIT licensed. See [LICENSE](LICENSE).
