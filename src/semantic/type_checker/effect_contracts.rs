@@ -92,6 +92,7 @@ fn witness_paths(
             Some(EffectWitness::Lock(w)) => w.owner,
             Some(
                 EffectWitness::External(owner)
+                | EffectWitness::ExplicitPanic { owner, .. }
                 | EffectWitness::Panic { owner, .. }
                 | EffectWitness::Allocation { owner, .. },
             ) => *owner,
@@ -145,7 +146,9 @@ fn contract_cause(witness: &EffectWitness) -> Option<(Span, &str)> {
         EffectWitness::Lock(w) if !w.cause.is_conservative => {
             Some((w.cause.span, &w.cause.operation))
         }
-        EffectWitness::Panic { source, .. } | EffectWitness::Allocation { source, .. } => Some((
+        EffectWitness::ExplicitPanic { source, .. }
+        | EffectWitness::Panic { source, .. }
+        | EffectWitness::Allocation { source, .. } => Some((
             Span::in_file(
                 crate::diagnostics::FileId(source.0),
                 source.1,
@@ -952,6 +955,14 @@ impl TypeChecker {
                             owner: caller,
                             source,
                         },
+                        None if target.builtin()
+                            == Some(crate::semantic::intrinsics::FreeBuiltin::Panic) =>
+                        {
+                            EffectWitness::ExplicitPanic {
+                                owner: caller,
+                                source,
+                            }
+                        }
                         None => EffectWitness::Panic {
                             owner: caller,
                             source,
@@ -1207,7 +1218,24 @@ impl TypeChecker {
             self.report_static_verification(program);
         }
 
-        declarations.retain(|(_, c)| {
+        // Template recovery can report effects before the final proof phase.
+        // It must not interpret a deliberately unattempted value proof as a
+        // no-panic violation. Valid builds check these obligations after full
+        // ownership checking and modular proof summaries are available.
+        let deferred_proofs: HashSet<_> = if self.template_precheck {
+            declarations
+                .iter()
+                .filter_map(|(id, c)| {
+                    (id.owner().is_none() && c.kind == EffectContractKind::Verified).then_some(*id)
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        declarations.retain(|(id, c)| {
+            if c.kind == EffectContractKind::NoPanic && deferred_proofs.contains(id) {
+                return false;
+            }
             !matches!(
                 c.kind,
                 EffectContractKind::Pure
@@ -1223,6 +1251,7 @@ impl TypeChecker {
             declarations.iter().map(|(id, _)| *id),
         );
         let proven = self.proofs.record_panic_evidence(&contract_facts);
+        let infrastructure_failures = self.proofs.infrastructure_blocked_proofs();
         let contract_facts = std::sync::Arc::new(contract_facts);
         let facts = &contract_facts;
         let graph = &graph;
@@ -1297,6 +1326,19 @@ impl TypeChecker {
                 contract.span,
                 "effect contract declared here",
             ));
+            // An unavailable proof service can leave guards undischargeable.
+            // Semantic invalidity alone is not effect causality: another error
+            // in this function or a callee may be unrelated to this hazard.
+            // Explicit panic remains independently actionable even when proof
+            // infrastructure is unavailable.
+            if contract.kind == EffectContractKind::NoPanic
+                && !matches!(
+                    summary.witness(bit),
+                    Some(EffectWitness::ExplicitPanic { .. })
+                )
+            {
+                diagnostic.cause = infrastructure_failures.get(&id).copied();
+            }
             let mut chain = vec![id.to_string()];
             let mut cursor = id;
             let mut conversion_span = None;

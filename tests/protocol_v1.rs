@@ -587,3 +587,111 @@ fn generic_operations_are_source_facing_in_snapshots_risk_and_queries() {
         assert!(!text.contains("$mono$") && !text.contains("$pkg"), "{text}");
     }
 }
+
+#[test]
+fn proof_recovery_ndjson_precheck_isolation() {
+    let safe = "@pure @verified @effects(no_panic) fn safe(x:i64)->i64 requires x>=0 && x<100 {return x+1;}";
+    let broken = "fn invoke(f:fn()->i64)->i64 {return f();} fn broken() {let mut n=0; let f=||{n=n+1;return n;}; spawn invoke(f);}";
+    let fixture = Fixture::new(&format!("{safe} {broken} fn main() {{}}"));
+    let args = [
+        "check",
+        "main.wi",
+        "--format",
+        "ndjson",
+        "--protocol-version",
+        "1",
+    ];
+    for _ in 0..2 {
+        let events = fixture.run(&args, 1);
+        assert!(events.iter().any(|e| e["code"] == "E2402"), "{events:?}");
+        assert!(!events.iter().any(|e| e["code"] == "E2610"), "{events:?}");
+    }
+    let invalid = "@pure fn leaf(x:i64)->i64 {let bad:i64=true; return x;} @pure @verified @effects(no_panic) fn dependent(x:i64)->i64 requires x>=0 && x<100 {return leaf(x)+1;}";
+    fixture.write(
+        "main.wi",
+        &format!(
+            "{safe} {invalid} @effects(no_panic) fn violation() {{panic(\"real\");}} fn main() {{}}"
+        ),
+    );
+    for _ in 0..2 {
+        let events = fixture.run(&args, 1);
+        // Template recovery has not run proofs yet. It must leave these
+        // obligations for the final checker, rather than invent violations.
+        assert!(events.iter().any(|e| e["code"] == "E0201"), "{events:?}");
+        assert!(!events.iter().any(|e| {
+            e["code"] == "E2610"
+                && e["data"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`dependent`")
+        }));
+        let violation = events
+            .iter()
+            .find(|e| {
+                e["code"] == "E2610"
+                    && e["data"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("`violation`")
+            })
+            .unwrap();
+        assert_eq!(violation["data"]["cascade"], false);
+        assert!(
+            !events.iter().any(|e| e["code"] == "E2610"
+                && e["data"]["message"].as_str().unwrap().contains("`safe`"))
+        );
+    }
+    fixture.write("main.wi", &format!("{safe} fn main() {{}}"));
+    fixture.run(&args, 0);
+}
+
+#[test]
+fn proof_recovery_ndjson_missing_solver_cascades() {
+    for imported in [false, true] {
+        let leaf = "@pure @verified @effects(no_panic) pub fn increment(x:i64)->i64 requires x>=0 && x<100 ensures result==x+1 {return x+1;}";
+        let source = if imported {
+            "import leaf; @pure @verified @effects(no_panic) fn caller(x:i64)->i64 requires x>=0 && x<100 {return leaf::increment(x);} fn main() {}".to_owned()
+        } else {
+            format!("{leaf} fn main() {{}}")
+        };
+        let fixture = Fixture::new(&source);
+        if imported {
+            fixture.write("leaf.wi", leaf);
+        }
+        let args = [
+            "check",
+            "main.wi",
+            "--format",
+            "ndjson",
+            "--protocol-version",
+            "1",
+        ];
+        for _ in 0..2 {
+            let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+                .current_dir(&fixture.0)
+                .args(args)
+                .env("WILLOW_Z3", fixture.0.join("missing-z3"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let events: Vec<Value> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let effects: Vec<_> = events.iter().filter(|e| e["code"] == "E2610").collect();
+            assert!(!effects.is_empty(), "{events:?}");
+            for effect in effects {
+                assert_eq!(effect["data"]["cascade"], true, "{events:?}");
+                let root = events
+                    .iter()
+                    .find(|e| e["seq"] == effect["data"]["root_cause"])
+                    .unwrap();
+                assert_eq!(root["code"], "E2632", "{events:?}");
+                assert_eq!(root["data"]["cascade"], false);
+                assert!(root["seq"].as_u64().unwrap() < effect["seq"].as_u64().unwrap());
+            }
+        }
+        fixture.run(&args, 0);
+    }
+}

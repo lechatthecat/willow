@@ -517,8 +517,8 @@ fn capture_compiler_effects(
                     });
                     witness
                 }
-                Some(EffectWitness::Panic {owner, source}) | Some(EffectWitness::Allocation {owner, source}) => {
-                    let panic = matches!(summary.witness(effect), Some(EffectWitness::Panic { .. }));
+                Some(EffectWitness::ExplicitPanic {owner, source}) | Some(EffectWitness::Panic {owner, source}) | Some(EffectWitness::Allocation {owner, source}) => {
+                    let panic = !matches!(summary.witness(effect), Some(EffectWitness::Allocation { .. }));
                     let mut witness = Witness::new(if panic { Kind::Panic } else { Kind::Allocation });
                     witness.owner_key = Some(*owner);
                     witness.cause = Some(Cause::captured(Span::in_file(crate::diagnostics::FileId(source.0), source.1, source.2, 0, 0), if panic { Op::PanicGuard } else { Op::Allocation }));

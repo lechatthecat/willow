@@ -42,6 +42,12 @@ const NO_PREEMPT: RuntimeEffects = RuntimeEffects::NO_PREEMPT_REGION;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum EffectWitness {
+    /// An explicit panic remains a violation when an unrelated proof blocker
+    /// is repaired. Prefer it to guard witnesses during the shared min-join.
+    ExplicitPanic {
+        owner: FunctionId,
+        source: (u32, usize, usize),
+    },
     Lock(LockEffectWitness),
     Helper {
         reason: NonpreemptibleReason,
@@ -713,7 +719,8 @@ impl EffectQueries {
                             target.target = *span;
                         }
                     }
-                    EffectWitness::Helper { source, .. }
+                    EffectWitness::ExplicitPanic { source, .. }
+                    | EffectWitness::Helper { source, .. }
                     | EffectWitness::Panic { source, .. }
                     | EffectWitness::Allocation { source, .. } => {
                         if let Some(location) = locations.get(source) {

@@ -2,7 +2,7 @@
 //! this service cannot resolve names, mutate body state, or re-enter the checker.
 use super::{PanicBasis, PanicEvidence, PanicStatus, RuntimeChecks};
 use crate::compiler_db::effects::{CallableIndex, EffectQueries, EffectWitness};
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, ErrorCode};
 use crate::id_collections::IdMap;
 use crate::module::UnitId;
 use crate::parser::ast::{ExprId, Program};
@@ -106,6 +106,23 @@ impl VerificationSession {
             })
             .collect();
         proven.into_keys().collect()
+    }
+
+    /// Invalid input prevents proof admission, but does not establish that a
+    /// particular effect was caused by that error. Only infrastructure failures
+    /// establish an unavailable proof service; semantic blockers stay internal.
+    pub(super) fn infrastructure_blocked_proofs(
+        &self,
+    ) -> HashMap<FunctionId, crate::diagnostics::diagnostic::DiagnosticCause> {
+        self.reports
+            .reports
+            .iter()
+            .filter_map(|r| {
+                r.blocked_by
+                    .filter(|cause| cause.code == ErrorCode::E2632)
+                    .map(|cause| (FunctionId::free(&r.function), cause))
+            })
+            .collect()
     }
 
     pub(super) fn check(&mut self, input: Inputs<'_>) -> Vec<Diagnostic> {

@@ -12,6 +12,7 @@ pub(super) struct Export {
     pub digest: String,
     pub dependencies: Vec<String>,
     pub error: Option<VerificationError>,
+    pub blocked_by: Option<crate::diagnostics::diagnostic::DiagnosticCause>,
 }
 impl Export {
     pub(super) fn new(
@@ -46,6 +47,7 @@ impl Export {
             digest,
             dependencies,
             error: None,
+            blocked_by: None,
         }
     }
 }
@@ -70,7 +72,12 @@ impl World {
         self.exports
             .insert(export.function.name.clone(), Arc::new(export));
     }
-    pub(super) fn fail(&mut self, f: &FunctionDecl, message: String) {
+    pub(super) fn fail(
+        &mut self,
+        f: &FunctionDecl,
+        message: String,
+        blocked_by: Option<crate::diagnostics::diagnostic::DiagnosticCause>,
+    ) {
         let mut function = f.clone();
         function.body.stmts.clear();
         function.requires.clear();
@@ -81,6 +88,7 @@ impl World {
             digest: String::new(),
             dependencies: Vec::new(),
             error: Some(FailureKind::Unsupported.error(message)),
+            blocked_by,
         });
     }
     pub(super) fn imports(

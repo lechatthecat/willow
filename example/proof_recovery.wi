@@ -1,0 +1,13 @@
+// Independent proof contracts remain valid when checking other task boundaries.
+// A task-local mutable capture is rejected at its spawn; fixing that boundary
+// does not require changing the proved arithmetic function.
+@pure @verified @effects(no_panic)
+fn increment(x: i64) -> i64 requires x >= 0 && x < 100 {
+    return x + 1;
+}
+fn invoke(f: fn() -> i64) -> i64 { return f(); }
+fn main() {
+    let f = || 41;
+    let task = spawn invoke(f);
+    println(increment(task.join()));
+}

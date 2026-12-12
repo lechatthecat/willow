@@ -22,6 +22,8 @@ pub(super) struct EventWriter<W> {
 
 struct Pending {
     code: &'static str,
+    identity: Option<willow_compiler::diagnostics::diagnostic::DiagnosticCause>,
+    cause: Option<willow_compiler::diagnostics::diagnostic::DiagnosticCause>,
     error: bool,
     /// File and line of the first label.
     at: Option<(FileId, usize)>,
@@ -37,8 +39,16 @@ fn syntax(code: &str) -> bool {
 /// For each diagnostic, the index of the likely root it cascades from.
 /// Heuristic: later errors in a file with a syntax error cascade from that
 /// file's first syntax error; a type error (E02xx) on the line of an earlier
-/// name-resolution error (E035x) cascades from it. Warnings are never cascades.
+/// name-resolution error (E035x) cascades from it. Semantic provenance takes
+/// precedence and uses exact code/span identity, independent of emission order.
+/// Warnings are never cascades.
 fn causes(pending: &[Pending]) -> Vec<Option<usize>> {
+    let identities: std::collections::HashMap<_, _> = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.error && item.cause.is_none())
+        .filter_map(|(i, item)| item.identity.map(|key| (key, i)))
+        .collect();
     let mut syntax_roots = std::collections::HashMap::new();
     let mut unresolved = std::collections::HashMap::new();
     let mut causes = Vec::with_capacity(pending.len());
@@ -46,6 +56,8 @@ fn causes(pending: &[Pending]) -> Vec<Option<usize>> {
         let file = item.at.map(|(file, _)| file);
         let cause = if !item.error {
             None
+        } else if let Some(root) = item.cause.and_then(|cause| identities.get(&cause)).copied() {
+            Some(root)
         } else if let Some(&root) = syntax_roots.get(&file) {
             Some(root)
         } else if syntax(item.code) {
@@ -62,6 +74,12 @@ fn causes(pending: &[Pending]) -> Vec<Option<usize>> {
             None
         };
         causes.push(cause);
+    }
+    let direct = causes.clone();
+    for cause in causes.iter_mut().flatten() {
+        if let Some(root) = direct[*cause] {
+            *cause = root;
+        }
     }
     causes
 }
@@ -160,6 +178,13 @@ impl<W: Write> DiagnosticEmitter for EventWriter<W> {
             .collect();
         self.pending.push(Pending {
             code: diagnostic.code.as_str(),
+            identity: diagnostic.primary_span().map(|span| {
+                willow_compiler::diagnostics::diagnostic::DiagnosticCause {
+                    code: diagnostic.code,
+                    span,
+                }
+            }),
+            cause: diagnostic.cause,
             error: diagnostic.severity == Severity::Error,
             at: diagnostic
                 .labels
@@ -508,6 +533,144 @@ mod tests {
                 (9, "WT2001", None, None),
             ]
         );
+    }
+
+    #[test]
+    fn proof_recovery_explicit_cascades_use_exact_roots() {
+        use willow_compiler::diagnostics::diagnostic::DiagnosticCause;
+        let root = pending(ErrorCode::E2402, Severity::Error, 2, 5);
+        let mut cascade = pending(ErrorCode::E2610, Severity::Error, 3, 8);
+        cascade.cause = Some(DiagnosticCause {
+            code: root.code,
+            span: root.primary_span().unwrap(),
+        });
+        let independent = pending(ErrorCode::E2610, Severity::Error, 2, 5);
+        let mut warning = cascade.clone();
+        warning.severity = Severity::Warning;
+        let events = written(&[cascade.clone(), independent, warning, root]);
+        assert_eq!(events[0]["data"]["cascade"], false);
+        assert_eq!(events[1]["data"]["cascade"], false);
+        assert_eq!(events[2]["code"], "E2402");
+        assert_eq!(events[3]["data"]["cascade"], true);
+        assert_eq!(events[3]["data"]["root_cause"], events[2]["seq"]);
+        assert_eq!(
+            written(&[cascade])[0]["data"]["cascade"],
+            false,
+            "absent roots cannot be referenced"
+        );
+    }
+
+    #[test]
+    fn proof_recovery_unrelated_semantic_error_is_not_an_ndjson_root() {
+        let symbols = willow_compiler::semantic::ids::SymbolInterner::new();
+        let _scope = symbols.enter();
+        let source = "@pure fn leaf(x:i64)->i64 {let bad:i64=true; return x;} @pure @verified @effects(no_panic) fn dependent(x:i64)->i64 requires x>=0 && x<100 {return leaf(x)+1;} @pure @verified @effects(no_panic) fn safe(x:i64)->i64 requires x>=0 && x<100 {return x+1;}";
+        let (program, errors) = willow_compiler::parser::Parser::new(
+            willow_compiler::lexer::Lexer::new(source)
+                .tokenize()
+                .unwrap(),
+        )
+        .parse();
+        assert!(errors.is_empty());
+        let mut checker = willow_compiler::semantic::TypeChecker::new();
+        checker.set_enforce_send_sync(true);
+        checker.check_program(&program);
+        let events = written(&checker.errors);
+        let cascade = events.iter().find(|e| e["code"] == "E2610").unwrap();
+        assert!(
+            cascade["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("`dependent`"),
+            "{events:?}"
+        );
+        assert_eq!(cascade["data"]["cascade"], false);
+        assert_eq!(cascade["data"]["root_cause"], Value::Null);
+        assert!(events.iter().any(|e| e["code"] == "E0201"));
+        assert_eq!(events.iter().filter(|e| e["code"] == "E2610").count(), 1);
+    }
+
+    #[test]
+    fn proof_recovery_independent_panic_stays_a_root() {
+        let symbols = willow_compiler::semantic::ids::SymbolInterner::new();
+        let _scope = symbols.enter();
+        for value in ["true", "1"] {
+            let source = format!(
+                "@pure @verified @effects(no_panic) fn bad(x:i64)->i64 {{let bad:i64={value}; let y=x+1; panic(\"real\"); return y;}}"
+            );
+            let (program, errors) = willow_compiler::parser::Parser::new(
+                willow_compiler::lexer::Lexer::new(&source)
+                    .tokenize()
+                    .unwrap(),
+            )
+            .parse();
+            assert!(errors.is_empty());
+            let mut checker = willow_compiler::semantic::TypeChecker::new();
+            checker.check_program(&program);
+            let events = written(&checker.errors);
+            assert_eq!(events.iter().any(|e| e["code"] == "E0201"), value == "true");
+            let effect = events.iter().find(|e| e["code"] == "E2610").unwrap();
+            assert_eq!(effect["data"]["cascade"], false, "{events:?}");
+            assert_eq!(effect["data"]["root_cause"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn proof_recovery_arithmetic_ndjson_does_not_blame_initializer() {
+        let symbols = willow_compiler::semantic::ids::SymbolInterner::new();
+        let _scope = symbols.enter();
+        for expression in ["100/0", "100%0", "x+1", "100/x"] {
+            for value in ["true", "1"] {
+                let source = format!(
+                    "@pure @verified @effects(no_panic) fn bad(x:i64)->i64 {{let bad:i64={value}; return {expression};}}"
+                );
+                let (program, errors) = willow_compiler::parser::Parser::new(
+                    willow_compiler::lexer::Lexer::new(&source)
+                        .tokenize()
+                        .unwrap(),
+                )
+                .parse();
+                assert!(errors.is_empty());
+                let mut checker = willow_compiler::semantic::TypeChecker::new();
+                checker.check_program(&program);
+                let events = written(&checker.errors);
+                assert_eq!(events.iter().any(|e| e["code"] == "E0201"), value == "true");
+                if expression.ends_with("/0") || expression.ends_with("%0") {
+                    assert!(events.iter().any(|e| e["code"] == "E0202"));
+                }
+                let effect = events.iter().find(|e| e["code"] == "E2610").unwrap();
+                assert_eq!(effect["data"]["cascade"], false, "{events:?}");
+                assert_eq!(effect["data"]["root_cause"], Value::Null);
+            }
+        }
+    }
+
+    #[test]
+    fn proof_recovery_ndjson_batch_counts() {
+        use willow_compiler::diagnostics::diagnostic::DiagnosticCause;
+        for n in [16usize, 64, 256] {
+            let roots: Vec<_> = (0..n)
+                .map(|i| pending(ErrorCode::E2402, Severity::Error, 0, i + 1))
+                .collect();
+            let mut diagnostics: Vec<_> = roots
+                .iter()
+                .map(|root| {
+                    let mut d = pending(ErrorCode::E2610, Severity::Error, 1, 1);
+                    d.cause = Some(DiagnosticCause {
+                        code: root.code,
+                        span: root.primary_span().unwrap(),
+                    });
+                    d
+                })
+                .collect();
+            diagnostics.extend(roots);
+            let events = written(&diagnostics);
+            assert_eq!(events.len(), 2 * n + 1);
+            for i in 0..n {
+                assert_eq!(events[i]["data"]["cascade"], false);
+                assert_eq!(events[n + i]["data"]["root_cause"], events[i]["seq"]);
+            }
+        }
     }
 
     #[test]

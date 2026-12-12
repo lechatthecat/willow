@@ -6,6 +6,9 @@ mod cache;
 pub(crate) mod modular;
 #[cfg(test)]
 mod panic_effect_tests;
+mod prior_errors;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod task_tests;
 #[cfg(test)]
@@ -27,7 +30,9 @@ mod solver;
 pub use presentation::{DisplayInput, Presentation};
 #[cfg(test)]
 mod tests;
-use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
+use crate::diagnostics::{
+    Diagnostic, ErrorCode, Label, Severity, Span, diagnostic::DiagnosticCause,
+};
 use crate::parser::ast::*;
 use encode::*;
 use error::{FailureKind, FunctionFailure, VerificationError, VerificationResult};
@@ -83,6 +88,10 @@ pub struct InferredLoopAnnotations {
 pub struct Report {
     #[serde(skip)]
     failure_kind: Option<FailureKind>,
+    /// Proof-admission provenance, not evidence that each reported effect is
+    /// caused by this error. Effect diagnostics must establish their own cause.
+    #[serde(skip)]
+    pub(crate) blocked_by: Option<crate::diagnostics::diagnostic::DiagnosticCause>,
     pub purity: serde_json::Value,
     pub contract: serde_json::Value,
     pub specification_provenance: serde_json::Value,
@@ -186,6 +195,7 @@ fn digest(text: &str) -> String {
 fn report(f: &FunctionDecl, options: &Options) -> Report {
     Report {
         failure_kind: None,
+        blocked_by: None,
         purity: serde_json::Value::Null,
         contract: serde_json::Value::Null,
         specification_provenance: serde_json::Value::Null,
@@ -248,7 +258,7 @@ fn check_with_data(
     world: Option<&mut modular::World>,
 ) -> (Vec<Diagnostic>, Verification) {
     let mut diagnostics = Vec::new();
-    let prior_error = previous.iter().any(|d| d.severity == Severity::Error);
+    let prior = prior_errors::PriorErrors::new(program, previous);
     // Methods are outside V1, including interface declarations without bodies.
     for item in &program.items {
         let attrs: Vec<_> = match item {
@@ -258,7 +268,7 @@ fn check_with_data(
         };
         for a in attrs
             .into_iter()
-            .filter(|a| !prior_error && a.kind == EffectContractKind::Verified)
+            .filter(|a| !prior.any() && a.kind == EffectContractKind::Verified)
         {
             diagnostics.push(diagnostic(
                 FailureKind::Unsupported.code(),
@@ -275,10 +285,12 @@ fn check_with_data(
     {
         return (diagnostics, Verification::default());
     }
-    let verification = verify_with_data(program, options, prior_error, cache, data, world);
+    let verification = verify_with_data(program, options, &prior, cache, data, world);
     for r in &verification.reports {
         if let Some(failure) = r.failure_kind
-            && !prior_error
+            && r.blocked_by
+                .is_none_or(|cause| cause == failure_cause(r, failure))
+            && !prior.blocks(&r.function)
         {
             let detail = r.unknown_reasons.first().cloned().unwrap_or_else(|| {
                 r.obligations
@@ -299,11 +311,7 @@ fn check_with_data(
             });
             let mut error = diagnostic(
                 failure.code(),
-                r.obligations
-                    .last()
-                    .and_then(|o| o.presentation.as_ref())
-                    .and_then(|p| p.location)
-                    .unwrap_or(r.location),
+                failure_cause(r, failure).span,
                 &format!(
                     "@verified `{}`: {}: {detail}",
                     r.function,
@@ -343,6 +351,19 @@ fn check_with_data(
     });
     (diagnostics, verification)
 }
+/// Use the same location for provenance and the diagnostic it identifies.
+fn failure_cause(report: &Report, failure: FailureKind) -> DiagnosticCause {
+    DiagnosticCause {
+        code: failure.code(),
+        span: report
+            .obligations
+            .last()
+            .and_then(|o| o.presentation.as_ref())
+            .and_then(|p| p.location)
+            .unwrap_or(report.location),
+    }
+}
+
 fn diagnostic(code: ErrorCode, span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(Severity::Error, code, message).with_label(Label::primary(span,"static verification failed")).with_help("check the failed obligation and candidate inputs; UNKNOWN is not a proof; replay saved SMT with the pinned Z3 version")
 }
@@ -363,7 +384,7 @@ pub fn verify_cached(
     verify_with_data(
         program,
         options,
-        prior_error,
+        &prior_errors::PriorErrors::all(prior_error),
         cache,
         &DataTypes::new(program, &writes),
         None,
@@ -377,7 +398,7 @@ pub fn verify_cached(
 fn verify_with_data(
     program: &Program,
     options: &Options,
-    prior_error: bool,
+    prior: &prior_errors::PriorErrors,
     cache: &mut ProofCache,
     data: &DataTypes,
     mut world: Option<&mut modular::World>,
@@ -477,13 +498,14 @@ fn verify_with_data(
         Failed(usize),
     }
     let mut states = vec![FunctionState::Pending; functions.len()];
+    let mut blocked: Vec<_> = functions.iter().map(|f| prior.cause(&f.name)).collect();
     let mut failures = Vec::new();
     let mut engine = if !valid_budget(options) {
         Err(FailureKind::Infrastructure.error("invalid verification timeout/resource budget"))
     } else if !roots
         .iter()
         .any(|i| has(functions[*i], EffectContractKind::Verified))
-        || prior_error
+        || roots.iter().all(|i| prior.blocks(&functions[*i].name))
     {
         Err(FailureKind::Unsupported.error("type or purity checking failed"))
     } else {
@@ -506,6 +528,7 @@ fn verify_with_data(
     }
     for (id, export) in imported.iter().enumerate() {
         semantic_digests[id] = export.digest.clone();
+        blocked[id] = export.blocked_by;
         match &export.error {
             Some(error) => {
                 states[id] = FunctionState::Failed(failures.len());
@@ -541,10 +564,22 @@ fn verify_with_data(
             .collect();
         // Reuse this canonical ordering for reports, cache keys and exports.
         r.dependencies.sort_unstable();
-        let result = if prior_error {
-            Err(FailureKind::Unsupported
-                .error("type or purity checking failed")
-                .into())
+        // Reuse the existing dependency schedule: no per-caller graph walk.
+        blocked[id] = blocked[id].or_else(|| {
+            edges[id].iter().find_map(|&dep| {
+                #[cfg(test)]
+                prior_errors::EDGES.with(|n| n.set(n.get() + 1));
+                blocked[dep]
+            })
+        });
+        r.blocked_by = blocked[id];
+        let result = if prior.blocks(&f.name) || blocked[id].is_some() {
+            let reason = if blocked[id].is_some_and(|cause| cause.code == ErrorCode::E2632) {
+                "verification infrastructure failed in a dependency"
+            } else {
+                "type or purity checking failed"
+            };
+            Err(FailureKind::Unsupported.error(reason).into())
         } else if verified
             && !has(f, EffectContractKind::Pure)
             && !has(f, EffectContractKind::VerificationHeap)
@@ -586,10 +621,18 @@ fn verify_with_data(
         match result {
             Ok(()) => states[id] = FunctionState::Valid,
             Err(error) => {
-                if let Some(world) = world.as_deref_mut() {
-                    world.fail(f, error.message(&failures));
+                // Infrastructure failures are proof blockers too. Establish the
+                // emitted root before exporting or processing dependent proofs.
+                // The root report still emits E2632; its dependents reuse it.
+                let infrastructure = matches!(error.kind(), FailureKind::Infrastructure);
+                if infrastructure {
+                    blocked[id] = Some(failure_cause(&r, error.kind()));
+                    r.blocked_by = blocked[id];
                 }
-                if verified {
+                if let Some(world) = world.as_deref_mut() {
+                    world.fail(f, error.message(&failures), blocked[id]);
+                }
+                if verified || infrastructure {
                     let kind = error.kind();
                     r.failure_kind = Some(kind);
                     r.status = kind.status();
@@ -601,7 +644,7 @@ fn verify_with_data(
                 failures.push(error);
             }
         }
-        if verified {
+        if verified || matches!(r.failure_kind, Some(FailureKind::Infrastructure)) {
             reports.push(r);
         }
     }
@@ -618,7 +661,7 @@ fn verify_with_data(
         let f = functions[names[r.function.as_str()]];
         let requires: Vec<_> = f.requires.iter().map(contract_text).collect();
         let ensures: Vec<_> = f.ensures.iter().map(contract_text).collect();
-        r.purity = serde_json::json!({"status": if has(f,EffectContractKind::Pure) && !prior_error {"PROVEN"} else {"UNKNOWN"}, "assumptions": [], "witnesses": []});
+        r.purity = serde_json::json!({"status": if has(f,EffectContractKind::Pure) && !prior.blocks(&f.name) && r.blocked_by.is_none_or(|cause| cause.code == ErrorCode::E2632) {"PROVEN"} else {"UNKNOWN"}, "assumptions": [], "witnesses": []});
         r.contract = serde_json::json!({"status":r.status,"requires":requires,"ensures":ensures,"verified_scope":r.verified_scope,"model":r.model,"unknown_reasons":r.unknown_reasons,"assumptions":r.dependencies});
         r.specification_provenance = serde_json::json!({"declared_origin":"developer","approval_status":"UNVERIFIED","approval_evidence":null,"contract_digest":r.contract_digest});
     }

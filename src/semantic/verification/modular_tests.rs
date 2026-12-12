@@ -510,3 +510,104 @@ fn verified_task_imported_contract_with_external_spawn() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn proof_recovery_modular_invalidity_does_not_establish_effect_causality() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "leaf.wi",
+        "@pure pub fn id(x:i64)->i64 {let bad:i64=true; return x;}",
+    );
+    fixture.write("main.wi", "import leaf; @pure @verified @effects(no_panic) fn dependent(x:i64)->i64 requires x>=0 && x<100 {return leaf::id(x)+1;} @pure @verified @effects(no_panic) fn safe(x:i64)->i64 requires x>=0 && x<100 {return x+1;} fn main() {}");
+    let first = fixture.check(None);
+    let second = fixture.check(Some(&first));
+    for frontend in [&first, &second] {
+        let diagnostics = frontend
+            .db
+            .unit_diagnostics(crate::module::UnitId::ENTRY)
+            .unwrap();
+        let effect = diagnostics
+            .iter()
+            .find(|d| d.code == ErrorCode::E2610)
+            .unwrap();
+        assert!(effect.message.contains("`dependent`"), "{diagnostics:?}");
+        assert!(
+            effect.cause.is_none(),
+            "an imported proof blocker is not automatically the effect root: {effect:?}"
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.code == ErrorCode::E2610)
+                .count(),
+            1
+        );
+    }
+    fixture.write(
+        "leaf.wi",
+        "@pure pub fn id(x:i64)->i64 {let bad:i64=1; return x;}",
+    );
+    let fixed = fixture.check(Some(&second));
+    assert!(
+        !fixed
+            .db
+            .unit_diagnostics(crate::module::UnitId::ENTRY)
+            .unwrap()
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    );
+}
+
+#[test]
+fn proof_recovery_imported_panic_remains_independent() {
+    let fixture = Fixture::new();
+    fixture.write("main.wi", "import leaf; @pure @verified @effects(no_panic) fn caller(x:i64)->i64 requires x>=0 && x<100 {let y=x+1; return leaf::bad(y);} fn main() {}");
+    let mut previous = None;
+    for (prefix, value) in [("", "true"), ("\n// moved\n", "true"), ("", "1")] {
+        fixture.write("leaf.wi", &format!("{prefix}@pure pub fn bad(x:i64)->i64 {{let bad:i64={value}; panic(\"real\"); return x;}}"));
+        let frontend = fixture.check(previous.as_ref());
+        let diagnostics = frontend
+            .db
+            .unit_diagnostics(crate::module::UnitId::ENTRY)
+            .unwrap();
+        let effect = diagnostics
+            .iter()
+            .find(|d| d.code == ErrorCode::E2610)
+            .unwrap();
+        assert!(effect.cause.is_none(), "{effect:?}");
+        assert!(
+            effect
+                .labels
+                .iter()
+                .any(|l| l.span.file_id != crate::diagnostics::FileId::ENTRY
+                    && l.message.contains("root operation")),
+            "{effect:?}"
+        );
+        previous = Some(frontend);
+    }
+}
+
+#[test]
+fn proof_recovery_imported_arithmetic_does_not_inherit_unrelated_error() {
+    let fixture = Fixture::new();
+    fixture.write("main.wi", "import leaf; @pure @verified @effects(no_panic) fn caller(x:i64)->i64 {return leaf::bad(x);} fn main() {}");
+    let mut previous = None;
+    for (prefix, value) in [("", "true"), ("\n// moved\n", "true"), ("", "1")] {
+        fixture.write(
+            "leaf.wi",
+            &format!("{prefix}@pure pub fn bad(x:i64)->i64 {{let bad:i64={value}; return 100/0;}}"),
+        );
+        let frontend = fixture.check(previous.as_ref());
+        let diagnostics = frontend
+            .db
+            .unit_diagnostics(crate::module::UnitId::ENTRY)
+            .unwrap();
+        let effect = diagnostics
+            .iter()
+            .find(|d| d.code == ErrorCode::E2610)
+            .unwrap();
+        assert!(effect.cause.is_none(), "{effect:?}");
+        assert!(effect.message.contains("`caller`"));
+        previous = Some(frontend);
+    }
+}

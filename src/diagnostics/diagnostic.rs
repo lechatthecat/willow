@@ -25,8 +25,18 @@ enum CaptureWitness {
     Note(usize),
 }
 
+/// Stable identity of a semantic root within a diagnostic batch. Source coordinates
+/// are remapped with the containing diagnostic during incremental cache replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct DiagnosticCause {
+    pub code: ErrorCode,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<DiagnosticCause>,
     pub severity: Severity,
     pub code: ErrorCode,
     pub message: String,
@@ -81,6 +91,7 @@ impl Diagnostic {
 
     pub fn new(severity: Severity, code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
+            cause: None,
             severity,
             code,
             message: message.into(),
