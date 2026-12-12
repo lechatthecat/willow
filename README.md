@@ -420,6 +420,19 @@ Put Rust code in `src/native.rs`, write `import native;`, and call
 standard library is still small, so this is how Willow reaches existing
 crates. See [Rust interop](guide/language.md#rust-interop).
 
+### HTTP and JSON API server examples
+
+- [HTTPS JSON echo server](example/https_api/README.md): a local `POST /echo`
+  server and client. Willow Tasks handle socket I/O, routing and JSON; Rust
+  interop supplies rustls TLS and httparse HTTP framing. Start here: the guide
+  includes a single OpenSSL command to generate a temporary localhost certificate
+  and the `willow run` command. The demo prints the echoed JSON and exits.
+- [PostgreSQL-backed HTTPS API](example/postgres_api/README.md): extends the
+  server example with parameterized PostgreSQL queries through Rust interop.
+  It reuses the TLS/HTTP bridge and keeps socket I/O in Willow Tasks. Requires
+  a TLS-enabled PostgreSQL server, certificates and credentials; the guide
+  covers setup, transactions, errors and cancellation.
+
 ## Performance
 
 Willow is faster than Go at parking and switching many tasks, and slower on
