@@ -25,6 +25,10 @@ required-features = ["gc-acceptance-faults"]
 name = "retained_callbacks"
 path = "../../example/retained_callbacks.rs"
 
+[[example]]
+name = "future_task_adapters"
+path = "../../example/future_task_adapters.rs"
+
 [dependencies]
 wasmi = { version = "=2.0.0", default-features = false, features = ["std", "validate", "portable-dispatch"] }
 sha2 = "0.11.0"

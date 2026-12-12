@@ -45,6 +45,7 @@ pub mod environment;
 mod environment_tests;
 pub mod ffi;
 pub mod fingerprint;
+pub mod future_task;
 pub mod native;
 pub mod plugin;
 pub mod runtime_type_ids;

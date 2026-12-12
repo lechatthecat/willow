@@ -97,6 +97,7 @@ pub(crate) mod frame_reclaim;
 pub mod fs;
 pub mod function_value;
 pub mod future;
+pub mod future_task;
 pub mod gc;
 pub mod gc_mark_queue;
 pub mod gc_telemetry;

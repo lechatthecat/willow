@@ -13,7 +13,7 @@ use abi::View;
 /// created by value_new, even on an error; null means no output.
 pub type Invoke = unsafe extern "C" fn(*mut u8, View, *mut *mut c_void) -> u32;
 
-unsafe fn copy(view: View) -> Result<Value, Status> {
+pub(crate) unsafe fn copy(view: View) -> Result<Value, Status> {
     match view.schema {
         abi::UNIT => Ok(Value::Unit),
         abi::I64 => Ok(Value::I64(view.scalar)),
