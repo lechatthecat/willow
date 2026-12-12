@@ -230,6 +230,8 @@ Mark a function `@verified` and its contract is proved at compile time.
 `@effects(no_panic)` also proves that no overflow, division or bounds check
 can fail.
 
+Install Z3 with `python -m pip install z3-solver==4.15.4.0`; put `z3` on `PATH` or set `WILLOW_Z3` to its executable path.
+
 ```willow
 @effects(no_panic)
 @verified
