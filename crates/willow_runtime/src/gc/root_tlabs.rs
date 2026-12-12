@@ -5,7 +5,11 @@ use super::*;
 
 // An allocation is exactly one index page long, but need not be page-aligned.
 // Disjoint extents therefore contribute at most two candidates to each page.
-type Candidates = [Option<(usize, Arc<concurrent_bitmap::ConcurrentMarkBits>)>; 2];
+type Candidates = [Option<(
+    usize,
+    Arc<concurrent_bitmap::ConcurrentMarkBits>,
+    Arc<tlab_starts::TlabStarts>,
+)>; 2];
 
 #[derive(Default)]
 pub(super) struct RootTlabs(
@@ -16,10 +20,15 @@ pub(super) struct RootTlabs(
 impl RootTlabs {
     pub(super) fn insert(&self, chunk: &BumpChunk) {
         assert_eq!(chunk.capacity, GC_TLAB_CHUNK_SIZE);
-        self.insert_view(chunk.base as usize, &chunk.mark_bitmap.bits);
+        self.insert_view(chunk.base as usize, &chunk.mark_bitmap.bits, &chunk.starts);
     }
 
-    fn insert_view(&self, base: usize, bits: &Arc<concurrent_bitmap::ConcurrentMarkBits>) {
+    fn insert_view(
+        &self,
+        base: usize,
+        bits: &Arc<concurrent_bitmap::ConcurrentMarkBits>,
+        starts: &Arc<tlab_starts::TlabStarts>,
+    ) {
         let mut pages = willow_abi::sync::recover_lock(self.0.write());
         for page in base / GC_TLAB_CHUNK_SIZE..=base.div_ceil(GC_TLAB_CHUNK_SIZE) {
             let candidates = pages.entry(page).or_default();
@@ -27,7 +36,7 @@ impl RootTlabs {
                 .iter_mut()
                 .find(|slot| slot.is_none())
                 .expect("disjoint fixed-size TLAB extents have at most two candidates");
-            *slot = Some((base, bits.clone()));
+            *slot = Some((base, bits.clone(), starts.clone()));
         }
     }
 
@@ -37,7 +46,7 @@ impl RootTlabs {
             let candidates = pages.get_mut(&page).expect("registered TLAB extent");
             let slot = candidates
                 .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|(start, _)| *start == base))
+                .find(|slot| slot.as_ref().is_some_and(|(start, _, _)| *start == base))
                 .expect("registered TLAB candidate");
             *slot = None;
             if candidates.iter().all(Option::is_none) {
@@ -53,7 +62,7 @@ impl RootTlabs {
     pub(super) fn generation(&self, address: usize) -> Option<u8> {
         let header = address.checked_sub(GC_HEADER_SIZE)?;
         let pages = willow_abi::sync::recover_lock(self.0.read());
-        for (base, starts) in pages.get(&(header / GC_TLAB_CHUNK_SIZE))?.iter().flatten() {
+        for (base, starts, prefix) in pages.get(&(header / GC_TLAB_CHUNK_SIZE))?.iter().flatten() {
             self.1.observe(|visits| {
                 visits.fetch_add(1, Ordering::Relaxed);
             });
@@ -63,12 +72,13 @@ impl RootTlabs {
             if offset >= GC_TLAB_CHUNK_SIZE {
                 continue;
             }
+            prefix.sync(*base, starts);
             if !offset.is_multiple_of(GC_REGION_MARK_GRANULE)
                 || !starts.contains(offset / GC_REGION_MARK_GRANULE)
             {
                 return None;
             }
-            // Start bits acquire-publish initialized headers. The extent read
+            // The initialized cursor publishes headers. The extent read
             // lock prevents backing storage release. Generation changes only
             // at a stop crossed by publication's no-safepoint interval.
             let object = HeapObject::from_raw(header as *mut GcHeader)
@@ -93,7 +103,11 @@ mod tests {
                 GC_TLAB_CHUNK_SIZE / GC_REGION_MARK_GRANULE,
             ));
             for i in 1..=count {
-                index.insert_view(i * GC_TLAB_CHUNK_SIZE + 8, &bits);
+                index.insert_view(
+                    i * GC_TLAB_CHUNK_SIZE + 8,
+                    &bits,
+                    &Arc::new(tlab_starts::TlabStarts::default()),
+                );
             }
             index.1.store(0, Ordering::Relaxed);
             for i in 1..=count {

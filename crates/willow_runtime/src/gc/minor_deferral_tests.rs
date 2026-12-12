@@ -234,7 +234,6 @@ fn minor_deferral_parallel_tlab_refills_count_once() {
                             )
                         }
                         .unwrap();
-                        publish_tlab_start_for_test(&tls, cursor as *mut u8);
                         tls.cursor
                             .store(cursor + GC_HEADER_SIZE + 8, Ordering::Release);
                     }

@@ -581,7 +581,6 @@ fn concurrent_minor_snapshot_and_relocation_scale_linearly() {
                     initialize_generated_object_at_for_test(cursor as *mut u8, bytes, 0, 1, 1)
                 }
                 .unwrap();
-                publish_tlab_start_for_test(&tls, cursor as *mut u8);
                 tls.cursor.store(cursor + bytes, Ordering::Release);
                 (cursor + GC_HEADER_SIZE) as *mut u8
             };

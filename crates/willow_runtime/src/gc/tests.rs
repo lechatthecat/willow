@@ -818,11 +818,10 @@ fn telemetry_merges_fast_tlab_deltas_once_and_on_unregister() {
     assert!(!first.is_null());
     let bytes = GC_HEADER_SIZE + 8;
     let cursor = tls.cursor.load(Ordering::Acquire);
-    // Reproduce the generated bump fast path: header, start bit, cursor.
+    // Reproduce the generated bump fast path: header, release-published cursor.
     // SAFETY: The allocation cursor reserves this aligned header and its complete payload.
     // The supplied type and mask describe the initialized words.
     unsafe { initialize_generated_object_at_for_test(cursor as *mut u8, bytes, 0, 1, 0) }.unwrap();
-    publish_tlab_start_for_test(&tls, cursor as *mut u8);
     tls.cursor.store(cursor + bytes, Ordering::Release);
     let first = crate::gc_telemetry::snapshot();
     let second = crate::gc_telemetry::snapshot();
@@ -847,13 +846,12 @@ fn telemetry_merges_fast_tlab_deltas_once_and_on_unregister() {
     reset_gc();
 }
 
-/// Reproduce one generated bump allocation: header, start bit, cursor.
+/// Reproduce one generated bump allocation: header, release-published cursor.
 fn fast_alloc_for_test(tls: &GcTlabState, bytes: usize) -> usize {
     let cursor = tls.cursor.load(Ordering::Acquire);
     // SAFETY: The allocation cursor reserves this aligned header and its complete payload.
     // The supplied type and mask describe the initialized words.
     unsafe { initialize_generated_object_at_for_test(cursor as *mut u8, bytes, 0, 1, 0) }.unwrap();
-    publish_tlab_start_for_test(tls, cursor as *mut u8);
     tls.cursor.store(cursor + bytes, Ordering::Release);
     cursor
 }
@@ -923,14 +921,17 @@ fn retirement_rejects_unpublished_and_overlapping_start_bits() {
         // payload. The supplied type and mask describe the initialized words.
         unsafe { initialize_generated_object_at_for_test(cursor as *mut u8, bytes, 0, 1, 0) }
             .unwrap();
-        if extra_bit {
-            publish_tlab_start_for_test(&tls, cursor as *mut u8);
-            publish_tlab_start_for_test(&tls, (cursor + GC_REGION_MARK_GRANULE) as *mut u8);
-        }
         tls.cursor.store(cursor + bytes, Ordering::Release);
         let result = std::panic::catch_unwind(|| {
             let mut state = runtime().heap.lock().unwrap_or_else(|p| p.into_inner());
-            retire_all_tlabs_locked(&mut state);
+            retire_all_tlabs_unindexed(&mut state);
+            let chunk = &state.tlab_chunks[0];
+            if extra_bit {
+                chunk.mark_bitmap.mark(bytes + GC_REGION_MARK_GRANULE);
+            } else {
+                chunk.mark_bitmap.unmark(bytes);
+            }
+            index_retired_chunk(&mut state.tlab_chunks[0]);
         });
         runtime().heap.clear_poison();
         let payload = result.expect_err("inconsistent start bits must be rejected");

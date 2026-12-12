@@ -168,6 +168,9 @@ impl PinLease<InteriorPointer> {
                         }
                         let relative =
                             (address as usize).checked_sub(chunk.base as usize + GC_HEADER_SIZE)?;
+                        chunk
+                            .starts
+                            .sync(chunk.base as usize, &chunk.mark_bitmap.bits);
                         let offset = chunk.mark_bitmap.last_start_in(0, relative)?;
                         // The caller borrows an already published allocation;
                         // start bits only select headers at/before that address.

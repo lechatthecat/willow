@@ -90,7 +90,6 @@ unsafe fn tlab_fast_alloc(
         )
     }
     .unwrap();
-    publish_tlab_start_for_test(tls, cursor as *mut u8);
     tls.cursor.store(cursor + total_size, Ordering::Release);
     object.payload().as_ptr()
 }

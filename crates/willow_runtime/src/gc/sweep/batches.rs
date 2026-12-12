@@ -1269,7 +1269,6 @@ mod tests {
                     descriptor: &DESCRIPTOR as *const _ as usize,
                 });
             }
-            publish_tlab_start_for_test(tls, cursor as *mut u8);
             tls.cursor
                 .store(cursor + GC_HEADER_SIZE + 8, Ordering::Release);
         }
@@ -2392,7 +2391,6 @@ mod tests {
                 // SAFETY: The allocation cursor reserves this aligned header and its complete
                 // payload. The supplied type and mask describe the initialized words.
                 unsafe { initialize_object_at(cursor as *mut u8, GC_HEADER_SIZE + 8, 0, 0, 0) }.unwrap();
-            publish_tlab_start_for_test(&tls, cursor as *mut u8);
             tls.cursor
                 .store(cursor + GC_HEADER_SIZE + 8, Ordering::Release);
             last = object.payload().as_ptr();
@@ -2454,7 +2452,6 @@ mod tests {
                 // payload. The supplied type and mask describe the initialized words.
                 unsafe { initialize_object_at(at as *mut u8, GC_HEADER_SIZE + 8, 0, 0, 0) }
                     .unwrap();
-                publish_tlab_start_for_test(&tls, at as *mut u8);
                 tls.cursor.store(at + GC_HEADER_SIZE + 8, Ordering::Release);
             }
             {

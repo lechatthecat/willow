@@ -204,6 +204,15 @@ fn private_runtime_drop_finalizes_indexed_buffered_and_young_native_owners() {
         // SAFETY: The private runtime owns this ID. The mutator's initialized TLAB
         // stays at the same address until the runtime is destroyed.
         initialize(unsafe { tlab_alloc_slow_in(&runtime, &raw mut tlab as usize, 0, 17, 8, 0) });
+        // Fast allocation must also finalize without a metadata query or refill.
+        let cursor = tlab.cursor.load(Ordering::Relaxed);
+        let size = GC_HEADER_SIZE + 8;
+        // SAFETY: the fixture owns this aligned reservation and matching finalizer.
+        let object =
+            unsafe { initialize_generated_object_at_for_test(cursor as *mut u8, size, 17, 0, 0) }
+                .unwrap();
+        initialize(object.payload().as_ptr());
+        tlab.cursor.store(cursor + size, Ordering::Release);
         runtime.gc.old_lab_policy.store(false, Ordering::Release);
         // SAFETY: The ID selects release, and initialize supplies its Box immediately.
         initialize(unsafe { allocate_old_in(&runtime, 0, 17, 8, 0) });
@@ -214,7 +223,7 @@ fn private_runtime_drop_finalizes_indexed_buffered_and_young_native_owners() {
         // runtime. In particular the buffered object's region index is absent.
         assert_eq!(count.load(Ordering::Relaxed), 0);
         drop(runtime);
-        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_eq!(count.load(Ordering::Relaxed), 4);
         assert_eq!(Arc::strong_count(count), 1);
     }
 }

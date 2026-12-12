@@ -2045,6 +2045,7 @@ fn admit_survivor_chunk_in(owner: &crate::runtime::Runtime, state: &mut GcState)
         return false;
     }
     state.survivor_reserve.push(BumpChunk {
+        starts: std::sync::Arc::new(super::tlab_starts::TlabStarts::default()),
         lookup_comparisons: crate::observation::Value::default(),
         base,
         capacity: GC_TLAB_CHUNK_SIZE,

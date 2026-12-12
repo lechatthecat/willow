@@ -69,7 +69,6 @@ fn m4_pause_scaling_probe() {
                     // complete payload. The supplied type and mask describe the initialized
                     // words.
                     unsafe { initialize_object_at(cursor as *mut u8, size, 0, 1, 1) }.unwrap();
-                    publish_tlab_start_for_test(&tls, cursor as *mut u8);
                     tls.cursor.store(cursor + size, Ordering::Release);
                     (cursor + GC_HEADER_SIZE) as *mut u8
                 };

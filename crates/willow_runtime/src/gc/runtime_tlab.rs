@@ -9,7 +9,7 @@ use super::*;
 // (concatenation, `i64.to_string`), array literals and grown push buffers are
 // short-lived and frequent, so they
 // bump-allocate young objects from a per-thread TLS block exactly as the
-// generated fast path does: same header bytes, same start-bit publication,
+// generated fast path does: same header bytes, same initialized-prefix publication,
 // same slow path. Only threads that run generated code may use one: the
 // thread inside `runtime_start` and registered mutators. Either way the block
 // retires itself before its thread-local storage goes away.
@@ -247,8 +247,6 @@ pub(crate) fn try_alloc_young<const N: usize>(layouts: [YoungLayout; N]) -> Opti
         if start == 0 || end > limit {
             return None;
         }
-        let base = limit - GC_TLAB_CHUNK_SIZE;
-        let words = tls.start_bits.load(Ordering::Relaxed) as *const AtomicU64;
         let mut cursor = start;
         let mut payloads = [std::ptr::null_mut(); N];
         for (layout, payload) in layouts.into_iter().zip(&mut payloads) {
@@ -268,16 +266,6 @@ pub(crate) fn try_alloc_young<const N: usize>(layouts: [YoungLayout; N]) -> Opti
                     descriptor: layout.descriptor as *const willow_abi::GcLayoutDescriptor as usize,
                 });
             }
-            // Publish the start bit after the header, as generated code does.
-            // The owner is the only writer of the active chunk's start words.
-            let granule = (cursor - base) / GC_REGION_MARK_GRANULE;
-            // SAFETY: the active chunk's start words cover every granule below
-            // its limit and stay alive while the chunk is active.
-            let word = unsafe { &*words.add(granule / 64) };
-            word.store(
-                word.load(Ordering::Relaxed) | (1u64 << (granule % 64)),
-                Ordering::Release,
-            );
             *payload = (cursor + GC_HEADER_SIZE) as *mut u8;
             cursor += layout.descriptor.size as usize;
         }

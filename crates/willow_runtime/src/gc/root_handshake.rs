@@ -88,7 +88,7 @@ pub(super) fn begin_with_policy_in(
                 // uncolored TLAB allocations: they stay implicitly black.
                 let late_chunks = state.tlab_chunks.len();
                 let before = state.allocated_bytes as u64;
-                // Generated allocations publish start bits after header initialization.
+                // Retirement materialized the release-published initialized prefixes.
                 // A publication racing initialization is retried after the handshake.
                 let objects = epoch_index::EpochIndex::regions(prepared);
                 let mut cycle =

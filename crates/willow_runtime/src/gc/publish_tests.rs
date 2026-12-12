@@ -41,7 +41,6 @@ fn young(refs: usize, words: usize) -> *mut u8 {
             initialize_generated_object_at_for_test(cursor as *mut u8, bytes, 0, layout_id, mask)
         }
         .unwrap();
-        publish_tlab_start_for_test(state, cursor as *mut u8);
         state.cursor.store(cursor + bytes, Ordering::Release);
         let payload = (cursor + GC_HEADER_SIZE) as *mut u8;
         // SAFETY: the payload was just bump-allocated by this thread.

@@ -272,45 +272,24 @@ pub(super) fn emit_gc_heap_store_raw(
     }
 }
 
-/// Publish one initialized header into the TLAB's persistent start map, after
-/// all header writes and before the payload escapes. Only the owner writes an
-/// active chunk's start words, and other threads read them only after
-/// synchronizing with the owner, so a plain read-modify-write suffices: no
-/// fence and no locked RMW.
-fn emit_tlab_start_publication(
+/// Publish the initialized prefix. x86 stores already have release ordering;
+/// AArch64's atomic store lowers to STLR (no fence or locked RMW). Readers may
+/// derive start maps from immutable headers below this cursor.
+fn emit_tlab_cursor_publication(
     builder: &mut FunctionBuilder<'_>,
     tlab: Value,
-    header: Value,
-    limit: Value,
-    pointer_bytes: u32,
+    cursor: Value,
+    architecture: target_lexicon::Architecture,
 ) {
-    let ptr_ty = builder.func.dfg.value_type(tlab);
-    let bitmap_slot = builder.ins().iadd_imm_s(
-        tlab,
-        willow_abi::tlab::start_bits_offset(pointer_bytes) as i64,
-    );
-    let bitmap = builder
-        .ins()
-        .load(ptr_ty, MemFlagsData::trusted(), bitmap_slot, 0);
-    let base = builder
-        .ins()
-        .iadd_imm_s(limit, -(willow_abi::tlab::CHUNK_SIZE as i64));
-    let offset = builder.ins().isub(header, base);
-    let granule = builder.ins().ushr_imm_s(
-        offset,
-        willow_abi::tlab::MARK_GRANULE_BYTES.trailing_zeros() as i64,
-    );
-    let word_index = builder.ins().ushr_imm_s(granule, 6);
-    let word_offset = builder.ins().ishl_imm_s(word_index, 3);
-    let word = builder.ins().iadd(bitmap, word_offset);
-    let one = builder.ins().iconst(types::I64, 1);
-    // CLIF integer shifts mask the count to the value width (64 here).
-    let mask = builder.ins().ishl(one, granule);
-    let bits = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), word, 0);
-    let bits = builder.ins().bor(bits, mask);
-    builder.ins().store(MemFlagsData::trusted(), bits, word, 0);
+    if architecture == target_lexicon::Architecture::X86_64 {
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), cursor, tlab, 0);
+    } else {
+        builder
+            .ins()
+            .atomic_store(MemFlagsData::trusted(), cursor, tlab);
+    }
 }
 
 impl<'a, 'b> FuncGen<'a, 'b> {
@@ -388,12 +367,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
         self.builder.switch_to_block(fast_block);
         self.builder.seal_block(fast_block);
-        self.builder
-            .ins()
-            .store(MemFlagsData::trusted(), new_cursor, tlab, 0);
-
         self.emit_young_header(cursor, &layout, total_size);
-        emit_tlab_start_publication(self.builder, tlab, cursor, limit, pointer_bytes);
+        emit_tlab_cursor_publication(
+            self.builder,
+            tlab,
+            new_cursor,
+            self.module.isa().triple().architecture,
+        );
         let payload = self.builder.ins().iadd_imm_s(cursor, header_size);
         self.builder.ins().jump(done_block, &[payload.into()]);
 
@@ -533,9 +513,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder.ins().brif(usable, fast, &[], slow, &[]);
         self.builder.switch_to_block(fast);
         self.builder.seal_block(fast);
-        self.builder
-            .ins()
-            .store(MemFlagsData::trusted(), next, tlab, 0);
         let buffer_header = self.builder.ins().iadd_imm_s(cursor, handle_size);
         self.emit_young_header(cursor, &handle, handle_size);
         self.emit_young_header(buffer_header, &buffer, buffer_total);
@@ -557,10 +534,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder
             .ins()
             .store(MemFlagsData::trusted(), length, buffer_payload, 0);
-        // Fresh storage is zeroed. Publish both starts after initialization;
-        // no call/safepoint or insertion barrier is needed for young objects.
-        emit_tlab_start_publication(self.builder, tlab, cursor, limit, pointer_bytes);
-        emit_tlab_start_publication(self.builder, tlab, buffer_header, limit, pointer_bytes);
+        // Publish both initialized headers with one cursor store.
+        emit_tlab_cursor_publication(
+            self.builder,
+            tlab,
+            next,
+            self.module.isa().triple().architecture,
+        );
         self.builder.ins().jump(done, &[payload.into()]);
         self.builder.switch_to_block(slow);
         self.builder.seal_block(slow);
@@ -1733,52 +1713,54 @@ mod tests {
     }
 
     #[test]
-    fn tlab_start_publication_codegen_has_constant_work_per_site() {
+    fn tlab_cursor_publication_codegen_has_constant_work_per_site() {
         use cranelift_codegen::ir::Opcode;
-        for sites in [1, 16, 256] {
-            let mut codegen_build = Codegen::for_tests(&CompilerOptions::debug()).unwrap();
-            let codegen = codegen_build.declaration_context();
-            let mut ctx = codegen.output.module.make_context();
-            ctx.func
-                .signature
-                .params
-                .extend([AbiParam::new(types::I64); 3]);
-            let mut fn_ctx = FunctionBuilderContext::new();
-            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_ctx);
-            let entry = builder.create_block();
-            builder.append_block_params_for_function_params(entry);
-            builder.switch_to_block(entry);
-            builder.seal_block(entry);
-            let params = builder.block_params(entry).to_vec();
-            for _ in 0..sites {
-                emit_tlab_start_publication(&mut builder, params[0], params[1], params[2], 8);
+        for architecture in [
+            target_lexicon::Architecture::X86_64,
+            target_lexicon::Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64),
+        ] {
+            for sites in [1, 16, 256] {
+                let mut codegen_build = Codegen::for_tests(&CompilerOptions::debug()).unwrap();
+                let codegen = codegen_build.declaration_context();
+                let mut ctx = codegen.output.module.make_context();
+                ctx.func
+                    .signature
+                    .params
+                    .extend([AbiParam::new(types::I64); 3]);
+                let mut fn_ctx = FunctionBuilderContext::new();
+                let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_ctx);
+                let entry = builder.create_block();
+                builder.append_block_params_for_function_params(entry);
+                builder.switch_to_block(entry);
+                builder.seal_block(entry);
+                let params = builder.block_params(entry).to_vec();
+                for _ in 0..sites {
+                    emit_tlab_cursor_publication(&mut builder, params[0], params[1], architecture);
+                }
+                builder.ins().return_(&[]);
+                builder.finalize(codegen.output.module.target_config());
+                let instructions: Vec<_> = ctx
+                    .func
+                    .layout
+                    .block_insts(entry)
+                    .map(|inst| ctx.func.dfg.insts[inst].opcode())
+                    .collect();
+                let count = |opcode| instructions.iter().filter(|&&op| op == opcode).count();
+                // One release store, no bitmap/counter operation or fence.
+                for atomic in [Opcode::AtomicRmw, Opcode::AtomicLoad, Opcode::Fence] {
+                    assert_eq!(count(atomic), 0, "{atomic:?}");
+                }
+                assert_eq!(count(Opcode::Load), 0);
+                let x86 = architecture == target_lexicon::Architecture::X86_64;
+                assert_eq!(count(Opcode::Store), if x86 { sites } else { 0 });
+                assert_eq!(count(Opcode::AtomicStore), if x86 { 0 } else { sites });
+                assert_eq!(instructions.len(), sites + 1);
+                cranelift_codegen::verify_function(&ctx.func, codegen.output.module.isa()).unwrap();
+                println!(
+                    "architecture={architecture} tlab_sites={sites} publication_instructions={} rmw=0 fences=0",
+                    instructions.len() - 1
+                );
             }
-            builder.ins().return_(&[]);
-            builder.finalize(codegen.output.module.target_config());
-            let instructions: Vec<_> = ctx
-                .func
-                .layout
-                .block_insts(entry)
-                .map(|inst| ctx.func.dfg.insts[inst].opcode())
-                .collect();
-            let count = |opcode| instructions.iter().filter(|&&op| op == opcode).count();
-            // Owner-only publication: no fence, no locked RMW, no atomics.
-            for atomic in [
-                Opcode::AtomicRmw,
-                Opcode::AtomicLoad,
-                Opcode::AtomicStore,
-                Opcode::Fence,
-            ] {
-                assert_eq!(count(atomic), 0, "{atomic:?}");
-            }
-            assert_eq!(count(Opcode::Load), 2 * sites);
-            assert_eq!(count(Opcode::Store), sites);
-            assert_eq!(instructions.len(), 18 * sites + 1);
-            cranelift_codegen::verify_function(&ctx.func, codegen.output.module.isa()).unwrap();
-            println!(
-                "tlab_sites={sites} publication_instructions={} atomics=0",
-                instructions.len() - 1
-            );
         }
     }
 

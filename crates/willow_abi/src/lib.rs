@@ -580,12 +580,11 @@ pub mod tlab {
     pub const fn limit_offset(pointer_bytes: u32) -> u32 {
         pointer_bytes
     }
-    /// While a chunk is active its owner thread is the only writer of the
-    /// cursor and the chunk's start words; other threads read them only after
-    /// synchronizing with the owner (stop handshake or a published reference).
-    /// Generated code therefore uses plain loads/stores, and allocation counts
-    /// are derived by the runtime from the cursor and start words instead of
-    /// per-object counters.
+    /// ABI-compatible start-map slot; allocation no longer writes start bits.
+    /// The owner release-publishes its cursor after initializing headers. The
+    /// runtime acquire-reads it to derive starts and counts in batches, scanning
+    /// each immutable header at most once. x86 uses a plain release store;
+    /// AArch64 uses STLR, without a fence or locked read-modify-write.
     pub const fn start_bits_offset(pointer_bytes: u32) -> u32 {
         2 * pointer_bytes
     }

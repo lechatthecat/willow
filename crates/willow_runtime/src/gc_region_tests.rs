@@ -67,7 +67,6 @@ unsafe fn tlab_fast_alloc_for_test(
         )
     }
     .unwrap();
-    publish_tlab_start_for_test(tls, cursor as *mut u8);
     tls.cursor.store(cursor + total_size, Ordering::Release);
     object.payload().as_ptr()
 }
@@ -1615,7 +1614,6 @@ fn retired_tlab_header_index_bounds_lookup_work_and_rejects_dead_headers() {
             unsafe { initialize_object_at(base.add(index * size), size, 0, 0, 0) }.unwrap();
             // SAFETY: The test owns the TLAB chunk. Header-sized objects at aligned strides and
             // their payloads lie inside it.
-            publish_tlab_start_for_test(&tls, unsafe { base.add(index * size) });
         }
         tls.cursor
             .store(base as usize + count * size, Ordering::Release);
@@ -1671,7 +1669,6 @@ fn unindexed_retired_tlab_lookups_use_start_bits() {
             unsafe { initialize_object_at(base.add(index * size), size, 0, 0, 0) }.unwrap();
             // SAFETY: The test owns the TLAB chunk. Header-sized objects at aligned strides and
             // their payloads lie inside it.
-            publish_tlab_start_for_test(&tls, unsafe { base.add(index * size) });
         }
         tls.cursor
             .store(base as usize + count * size, Ordering::Release);
@@ -2118,7 +2115,7 @@ fn pending_sweep_colors_reused_holes_before_publication() {
 
 #[test]
 #[cfg(debug_assertions)]
-fn active_tlab_validation_requires_publication_not_just_an_advanced_cursor() {
+fn active_tlab_validation_reads_only_release_published_initialized_prefix() {
     let _guard = isolated_runtime();
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
     // or subsequent access relies on the discarded heap.
@@ -2133,13 +2130,12 @@ fn active_tlab_validation_requires_publication_not_just_an_advanced_cursor() {
     // SAFETY: The GC places its aligned header immediately before the payload in the same
     // allocation.
     let payload = unsafe { header.add(GC_HEADER_SIZE) };
-    // Generated code can advance the cursor before header initialization. An
-    // unpublished tail must never be parsed, even if its flag bytes are invalid.
+    // The cursor stays at the prior initialized prefix until the new header
+    // is complete. Even arbitrary bytes beyond it must never be parsed.
     // SAFETY: The test owns the allocated span for the full stated length during this byte access.
     unsafe {
         std::ptr::write_bytes(header, 0xff, bytes);
     }
-    tls.cursor.store(header as usize + bytes, Ordering::Release);
     let address = payload as usize;
     assert!(
         std::thread::spawn(crate::runtime::serving(move || validate_payload_pointer(
@@ -2154,7 +2150,7 @@ fn active_tlab_validation_requires_publication_not_just_an_advanced_cursor() {
     // The supplied type and mask describe the initialized words.
     unsafe { initialize_object_at(header, bytes, 0, 0, 0) }.unwrap();
     assert!(validate_payload_pointer(payload, "initialized but unpublished").is_err());
-    publish_tlab_start_for_test(&tls, header);
+    tls.cursor.store(header as usize + bytes, Ordering::Release);
     assert!(
         std::thread::spawn(crate::runtime::serving(move || validate_payload_pointer(
             address as *mut u8,

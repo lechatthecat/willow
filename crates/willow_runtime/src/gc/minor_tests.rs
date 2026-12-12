@@ -992,7 +992,6 @@ fn fill_chunks(
                 initialize_generated_object_at_for_test(cursor as *mut u8, size, fast_type, 1, 0)
             }
             .unwrap();
-            publish_tlab_start_for_test(tls, cursor as *mut u8);
             tls.cursor.store(cursor + size, Ordering::Release);
             payloads.push((cursor + GC_HEADER_SIZE) as *mut u8);
         }
@@ -1104,11 +1103,10 @@ fn sparse_unindexed_source_keeps_relocation_poisoning() {
     unsafe { reset_internal() };
 }
 
-/// a nursery chunk without survivors or droppable objects is
-/// released without visiting a header, so minor metadata work is independent
-/// of its object count; debug builds index and poison reachable sources.
+/// After the one-time prefix materialization, dead nursery chunks need no
+/// second header walk. Debug builds still index and poison reachable sources.
 #[test]
-fn fully_dead_nursery_chunks_are_released_without_header_walks() {
+fn fully_dead_nursery_chunks_are_released_without_second_header_walks() {
     use crate::gc::*;
     let _guard = isolated_runtime();
     let size = GC_HEADER_SIZE + 8;
@@ -1127,7 +1125,23 @@ fn fully_dead_nursery_chunks_are_released_without_header_walks() {
                 Vec::new()
             };
             let objects = (chunks * per_chunk) as u64;
+            let prefixes: Vec<_> = runtime()
+                .heap
+                .lock()
+                .unwrap()
+                .tlab_chunks
+                .iter()
+                .map(|chunk| chunk.starts.clone())
+                .collect();
             let stop = collect_with_stop(slots);
+            let visits: usize = prefixes
+                .iter()
+                .map(|prefix| prefix.scanned.load(std::sync::atomic::Ordering::Relaxed))
+                .sum();
+            assert_eq!(
+                visits as u64, objects,
+                "each prefix header is materialized once"
+            );
             let state = runtime().heap.lock().unwrap();
             if rooted {
                 // Debug indexes and poisons the rooted source; release
@@ -1162,7 +1176,7 @@ fn fully_dead_nursery_chunks_are_released_without_header_walks() {
                 (chunks * GC_TLAB_CHUNK_SIZE) as u64 + unused_reserve
             );
             eprintln!(
-                "dead-chunk per_chunk={per_chunk} rooted={rooted} metadata={} swept={}",
+                "dead-chunk per_chunk={per_chunk} rooted={rooted} prefix_visits={visits} minor_metadata={} swept={}",
                 stop.metadata_objects, stop.swept_objects
             );
             drop(state);
@@ -1405,16 +1419,18 @@ fn minor_rejects_unpublished_and_overlapping_start_bits_in_unindexed_chunk() {
         // payload. The supplied type and mask describe the initialized words.
         unsafe { initialize_generated_object_at_for_test(cursor as *mut u8, bytes, 0, 1, 0) }
             .unwrap();
-        if extra_bit {
-            publish_tlab_start_for_test(&tls, cursor as *mut u8);
-            publish_tlab_start_for_test(&tls, (cursor + GC_REGION_MARK_GRANULE) as *mut u8);
-        }
         tls.cursor.store(cursor + bytes, Ordering::Release);
         let slot = &raw mut root as usize;
         let result = std::panic::catch_unwind(|| {
             let mut state = runtime().heap.lock().unwrap_or_else(|p| p.into_inner());
             retire_all_tlabs_unindexed(&mut state);
             assert!(state.tlab_chunks[0].needs_index());
+            let chunk = &state.tlab_chunks[0];
+            if extra_bit {
+                chunk.mark_bitmap.mark(bytes + GC_REGION_MARK_GRANULE);
+            } else {
+                chunk.mark_bitmap.unmark(bytes);
+            }
             let mut stop = crate::gc_telemetry::stops::StopWorkV2::default();
             MinorCollector::new(
                 crate::runtime::current(),

@@ -119,6 +119,7 @@ pub(super) struct OldRegion {
 /// Shared indexed storage for mutator TLABs and collector-only survivor chunks.
 /// Survivor chunks never have an owner_state and are never refilled by mutators.
 pub(super) struct BumpChunk {
+    pub(super) starts: Arc<tlab_starts::TlabStarts>,
     pub(super) lookup_comparisons: crate::observation::Value<std::sync::atomic::AtomicUsize>,
     pub(super) base: *mut u8,
     pub(super) capacity: usize,

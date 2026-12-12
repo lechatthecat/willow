@@ -365,16 +365,16 @@ pub struct GcHeader {
 /// The compiler defines one zero-initialized TLS instance of this layout in
 /// each Willow executable. The runtime receives its address only on the slow
 /// path, registers the owning chunk, and may invalidate cursor/limit while the
-/// mutator is stopped for collection. Generated code writes cursor and start
-/// words with plain stores and keeps no per-object counters; the runtime
-/// derives fast-path bytes from the cursor and counts from the start words.
+/// mutator is stopped for collection. Generated code release-publishes the
+/// initialized cursor and keeps no per-object bitmap or counters. The runtime
+/// derives starts and counts by scanning each immutable header once.
 ///
 #[repr(C)]
 pub struct GcTlabState {
     cursor: AtomicUsize,
     limit: AtomicUsize,
-    /// Stable pointer to this chunk's atomic object-start words. Published
-    /// before cursor; generated allocation sets its bit after header writes.
+    /// Stable start-map address retained for ABI compatibility and diagnostics.
+    /// Generated and runtime fast allocations do not write this map.
     start_bits: AtomicUsize,
 }
 
@@ -398,6 +398,8 @@ pub const GC_TLAB_MAX_OBJECT_SIZE: usize = 4 * 1024;
 mod layouts;
 #[path = "gc/runtime_tlab.rs"]
 mod runtime_tlab;
+#[path = "gc/tlab_starts.rs"]
+mod tlab_starts;
 use runtime_tlab::enum_pair_layout;
 pub use runtime_tlab::willow_gc_current_tlab;
 pub(crate) use runtime_tlab::{
@@ -1490,8 +1492,12 @@ impl Drop for GcRuntime {
             }
         }
         for chunk in state.tlab_chunks.drain(..) {
-            // Start bits cover active chunks too, without reading a mutator's
-            // expired TLS cursor or constructing an index during teardown.
+            // Registration keeps TLS alive through retirement or runtime
+            // destruction. Seal any remaining active prefix before finalizers;
+            // no background reader or allocating owner remains at this point.
+            chunk
+                .starts
+                .seal(chunk.base as usize, &chunk.mark_bitmap.bits);
             if chunk.header_offsets.is_empty() {
                 chunk.mark_bitmap.bits.for_each_set(|index| {
                     finalize(
@@ -2164,10 +2170,11 @@ fn validate_payload_pointer_locked(
     }
     if let Some(chunk) = find_tlab_chunk(state, payload_addr) {
         let offset = payload_addr - GC_HEADER_SIZE - chunk.base as usize;
+        chunk
+            .starts
+            .sync(chunk.base as usize, &chunk.mark_bitmap.bits);
         if offset.is_multiple_of(GC_REGION_MARK_GRANULE) && chunk.mark_bitmap.is_marked(offset) {
-            // Acquire of the start bit observes completed header initialization,
-            // even for a concurrently advancing generated TLAB. Never walk an
-            // active prefix: its cursor can precede initialization of that tail.
+            // The acquire-read cursor covers only complete immutable headers.
             // SAFETY: Allocation metadata identifies a header-aligned object start within this
             // live region or chunk.
             let object = HeapObject::from_raw(unsafe { chunk.base.add(offset) }.cast())
@@ -2533,16 +2540,6 @@ pub(crate) unsafe fn allocate_finalized_for_test(
     };
     assert!(!payload.is_null());
     payload
-}
-
-#[cfg(test)]
-fn publish_tlab_start_for_test(tls: &GcTlabState, header: *mut u8) {
-    let base = tls.limit.load(Ordering::Acquire) - GC_TLAB_CHUNK_SIZE;
-    let bit = (header as usize - base) / GC_REGION_MARK_GRANULE;
-    let words = tls.start_bits.load(Ordering::Acquire) as *const AtomicU64;
-    assert!(!words.is_null());
-    // SAFETY: fixture owns the current chunk, exactly as generated code does.
-    unsafe { &*words.add(bit / 64) }.fetch_or(1u64 << (bit % 64), Ordering::Release);
 }
 
 /// Whether a collector has requested a stop that `willow_gc_safepoint` would

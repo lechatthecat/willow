@@ -49,9 +49,9 @@ pub(super) fn fast_bytes_total(record: &TlabStateRecord) -> u64 {
     record.retired_fast_bytes.saturating_add(active)
 }
 
-/// Fast-path objects this TLAB has allocated so far. The active chunk's start
-/// words hold one bit per published header, including the slow-path first
-/// object. O(chunk words), a constant 128 for the fixed chunk size.
+/// Fast-path objects this TLAB has allocated so far. Materialize newly
+/// initialized headers before counting starts, excluding the first slow object.
+/// Across queries each header is visited once, plus O(chunk words) per query.
 fn fast_allocations_total(
     record: &TlabStateRecord,
     chunks: &[BumpChunk],
@@ -61,7 +61,11 @@ fn fast_allocations_total(
         .current_chunk
         .and_then(|base| addresses.exact(base))
         .map_or(0, |index| {
-            (chunks[index].mark_bitmap.bits.count() as u64).saturating_sub(1)
+            let chunk = &chunks[index];
+            chunk
+                .starts
+                .sync(chunk.base as usize, &chunk.mark_bitmap.bits);
+            (chunk.mark_bitmap.bits.count() as u64).saturating_sub(1)
         });
     record.retired_fast_allocations.saturating_add(active)
 }
@@ -242,6 +246,12 @@ pub(super) fn retire_tlab_locked_in(
     let Some(record) = state.tlab_states.get_mut(&address) else {
         return;
     };
+    if let Some(base) = record.current_chunk
+        && let Some(index) = state.tlab_addresses.exact(base)
+    {
+        let chunk = &state.tlab_chunks[index];
+        chunk.starts.seal(base, &chunk.mark_bitmap.bits);
+    }
     // Fold the active chunk into the retired totals so the derived counts stay
     // continuous across retirement.
     record.retired_fast_bytes = fast_bytes_total(record);
@@ -577,6 +587,7 @@ pub(super) fn install_tlab_chunk(
         .tlab_addresses
         .insert(base as usize, state.tlab_chunks.len());
     state.tlab_chunks.push(BumpChunk {
+        starts: Arc::new(tlab_starts::TlabStarts::new(owner_state)),
         lookup_comparisons: crate::observation::Value::default(),
         base,
         capacity: GC_TLAB_CHUNK_SIZE,
