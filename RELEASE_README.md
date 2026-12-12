@@ -1,5 +1,8 @@
 # Willow prebuilt distribution
 
+Releases support Linux x86_64 (GNU), macOS arm64 (Apple Silicon), and Windows
+x86_64 (MSVC). Intel macOS is not supported, tested, or released.
+
 Extract the archive for your operating system and architecture into a permanent
 directory. Keep the entire directory together:
 

@@ -2,7 +2,7 @@ name: Release
 
 # Version tags (v*) publish archives and checksums. A release-workflow update
 # on main backfills SHA256SUMS for the latest release if it is missing.
-# Manual runs only build and upload archives as workflow artifacts.
+# Manual tag runs also publish; manual branch runs only upload workflow artifacts.
 on:
   push:
     tags: ["v*"]
