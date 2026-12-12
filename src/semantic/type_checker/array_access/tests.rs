@@ -149,7 +149,9 @@ fn array_argument_access_fanout_and_reference_outputs_scale() {
         let locals = (0..count)
             .map(|i| format!("let mut b{i} = [0];"))
             .collect::<String>();
-        let args = (0..count).map(|i| format!("&b{i},")).collect::<String>();
+        let args = (0..count)
+            .map(|i| format!("&mut b{i},"))
+            .collect::<String>();
         let source = format!(
             "fn spread({params} input: Array<i64>) {{ {stores} }} fn test(a: Array<i64>) {{ {locals} spread({args} a); b0[0] = 2; }}"
         );
@@ -227,5 +229,264 @@ fn array_argument_access_fresh_constructor_edges_scale() {
         let visits = EDGE_VISITS.get();
         assert!(visits <= 12 * count + 8, "count={count}, edges={visits}");
         println!("fresh_constructors={count} propagated_edges={visits}");
+    }
+}
+
+// Diagnostic perspectives: direct/aliased/loop-carried/nested/fixed writes;
+// all eight public mutators; field writes; mutable array/element/field
+// forwarding; opaque function/static/method/constructor/callback calls;
+// a copy-only receiver and a user method named push; field/static storage;
+// ownership transfer; read-only value/reference modes; human/JSON output;
+// primary call/write locations, secondary origins, conditional help, dedup;
+// mixed reasons sharing an origin and deterministic requirement scaling.
+#[test]
+fn array_argument_access_reason_diagnostics_and_output() {
+    use crate::diagnostics::{SourceMap, reporter};
+    let definitions = "class Holder { pub a: Array<i64>; pub fn inspect(self) -> i64 { self.a[0] } pub fn push(self) {} pub static fn inspect_static(h: Holder) {} } class Sink { pub init(self, h: Holder) {} } class Copier { pub fn extend(self, values: Array<i64>) {} } class Globals { pub static mut a: Array<i64> = []; } fn inspect(h: Holder) {} fn callback(f: fn() -> Array<i64>) {} fn forward(a: &mut Array<i64>) {} fn scalar(x: &mut i64) {}";
+    let mut cases = vec![
+        ("a[0] = 2;", "a[0] = 2", AccessReason::ElementWrite),
+        (
+            "let b = a; b[0] = 2;",
+            "b[0] = 2",
+            AccessReason::ElementWrite,
+        ),
+        (
+            "let mut b = [0]; while false { b[0] = 2; b = a; }",
+            "b[0] = 2",
+            AccessReason::ElementWrite,
+        ),
+        (
+            "let rows = [a]; rows[0][0] = 2;",
+            "rows[0][0] = 2",
+            AccessReason::ElementWrite,
+        ),
+        (
+            "let f = || a; let b = f(); b[0] = 2;",
+            "b[0] = 2",
+            AccessReason::ElementWrite,
+        ),
+        (
+            "let mut b = a; forward(&mut b);",
+            "&mut b",
+            AccessReason::MutableReference,
+        ),
+        (
+            "scalar(&mut a[0]);",
+            "&mut a[0]",
+            AccessReason::MutableReference,
+        ),
+        (
+            "let h = new Holder(a); forward(&mut h.a);",
+            "&mut h.a",
+            AccessReason::MutableReference,
+        ),
+        (
+            "let h = new Holder(a); inspect(h);",
+            "inspect(h)",
+            AccessReason::UnprovenCall,
+        ),
+        (
+            "let h = new Holder(a); Holder::inspect_static(h);",
+            "Holder::inspect_static(h)",
+            AccessReason::UnprovenCall,
+        ),
+        (
+            "let h = new Holder(a); h.inspect();",
+            "h.inspect()",
+            AccessReason::UnprovenCall,
+        ),
+        (
+            "let h = new Holder(a); h.push();",
+            "h.push()",
+            AccessReason::UnprovenCall,
+        ),
+        (
+            "let h = new Holder(a); let sink = new Sink(h);",
+            "new Sink(h)",
+            AccessReason::UnprovenCall,
+        ),
+        (
+            "callback(|| a);",
+            "callback(|| a)",
+            AccessReason::UnprovenCall,
+        ),
+        (
+            "let copy = new Copier(); copy.extend(a);",
+            "copy.extend(a)",
+            AccessReason::UnprovenCall,
+        ),
+        (
+            "let h = new Holder([0]); h.a = a;",
+            "a;",
+            AccessReason::Store,
+        ),
+        ("Globals::a = a;", "Globals::a = a", AccessReason::Store),
+        ("let m = Mutex::new(a);", "a", AccessReason::Transfer),
+    ];
+    cases.extend([
+        (
+            "a.push(2);",
+            "a.push(2)",
+            AccessReason::MutatingMethod("push"),
+        ),
+        ("a.pop();", "a.pop()", AccessReason::MutatingMethod("pop")),
+        (
+            "a.fill(2);",
+            "a.fill(2)",
+            AccessReason::MutatingMethod("fill"),
+        ),
+        (
+            "a.insert(0, 2);",
+            "a.insert(0, 2)",
+            AccessReason::MutatingMethod("insert"),
+        ),
+        (
+            "a.remove(0);",
+            "a.remove(0)",
+            AccessReason::MutatingMethod("remove"),
+        ),
+        (
+            "a.swap(0, 0);",
+            "a.swap(0, 0)",
+            AccessReason::MutatingMethod("swap"),
+        ),
+        (
+            "a.sort();",
+            "a.sort()",
+            AccessReason::MutatingMethod("sort"),
+        ),
+        (
+            "a.sort_by(|x: i64, y: i64| x < y);",
+            "a.sort_by(|x: i64, y: i64| x < y)",
+            AccessReason::MutatingMethod("sort_by"),
+        ),
+    ]);
+    for mode in ["", "&"] {
+        for (body, operation, reason) in &cases {
+            let program = format!("{definitions} fn test(a: {mode}Array<i64>) {{ {body} }}");
+            let source = format!("import std::collections::Array; {program}");
+            let errors = errors(&program);
+            assert_eq!(errors.len(), 1, "{program}: {errors:?}");
+            let diagnostic = &errors[0];
+            assert_eq!(diagnostic.code, ErrorCode::E1701);
+            let primary = diagnostic.primary_span().unwrap();
+            let origin = diagnostic
+                .labels
+                .iter()
+                .find(|l| l.kind == crate::diagnostics::label::LabelKind::Secondary)
+                .unwrap()
+                .span;
+            assert_eq!(&source[origin.start..origin.end], "a");
+            let expected_start = source.rfind(operation).unwrap();
+            // AST spans identify the operation token (the method name or
+            // index bracket), not necessarily the whole expression.
+            assert!(
+                primary.start >= expected_start && primary.start < expected_start + operation.len(),
+                "{program}: {diagnostic:?}"
+            );
+            assert!(
+                primary.end > primary.start && primary.end <= expected_start + operation.len() + 1,
+                "{program}: {diagnostic:?}"
+            );
+            let expected = reason.diagnostic(primary, origin);
+            assert_eq!(diagnostic, &expected, "{program}");
+            let json = serde_json::to_value(diagnostic.public_view()).unwrap();
+            assert_eq!(json["code"], "E1701");
+            assert_eq!(json["message"], diagnostic.message);
+            assert_eq!(
+                json["labels"],
+                serde_json::to_value(&diagnostic.labels).unwrap()
+            );
+            assert_eq!(
+                json["helps"],
+                serde_json::to_value(&diagnostic.helps).unwrap()
+            );
+            let mut output = Vec::new();
+            reporter::emit_with(
+                diagnostic,
+                &SourceMap::new("reason.wi", source),
+                &mut output,
+            )
+            .unwrap();
+            let human = String::from_utf8(output).unwrap();
+            assert!(human.contains("error[E1701]"));
+            assert!(human.contains(&diagnostic.message));
+            for label in &diagnostic.labels {
+                assert!(human.contains(&label.message));
+            }
+            assert!(human.contains(&diagnostic.helps[0]));
+            if *reason == AccessReason::UnprovenCall {
+                assert_eq!(json["undetermined"], true);
+                assert!(
+                    diagnostic
+                        .message
+                        .contains("cannot establish read-only behavior")
+                );
+                assert!(!human.contains("`&mut`"));
+                assert!(human.contains("keep the input read-only"));
+                assert!(human.contains("indexed reads"));
+            } else {
+                assert!(json.get("undetermined").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn array_argument_access_field_and_fixed_write_reasons() {
+    for (source, reason) in [
+        (
+            "fn test(a: [i64; 1]) { a[0] = 9; }",
+            AccessReason::ElementWrite,
+        ),
+        (
+            "class Item { pub n: i64; } fn test(a: Array<Item>) { a[0].n = 9; }",
+            AccessReason::FieldWrite,
+        ),
+    ] {
+        let diagnostics = errors(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let d = &diagnostics[0];
+        assert_eq!(
+            d.message,
+            reason
+                .diagnostic(d.labels[0].span, d.labels[1].span)
+                .message
+        );
+        assert_eq!(
+            d.labels[0].message,
+            reason.diagnostic(d.labels[0].span, d.labels[1].span).labels[0].message
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_mixed_reasons_scale_without_duplicate_reports() {
+    for count in [16, 64, 256] {
+        let mut source = String::from(
+            "class Holder { pub a: Array<i64>; pub fn inspect(self) {} } fn test(a: Array<i64>) { let h = new Holder(a);",
+        );
+        for _ in 0..count {
+            source.push_str("a[0] = 2; h.inspect();");
+        }
+        source.push('}');
+        EDGE_VISITS.set(0);
+        let diagnostics = errors(&source);
+        assert_eq!(diagnostics.len(), count * 2);
+        assert_eq!(diagnostics.iter().filter(|d| d.undetermined).count(), count);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.labels[0].message == "this assignment writes an array element")
+                .count(),
+            count
+        );
+        let visits = EDGE_VISITS.get();
+        assert!(visits <= count * 12 + 32, "{count}: {visits}");
+        println!(
+            "mixed_operations={} diagnostics={} propagated_edges={visits}",
+            count * 2,
+            diagnostics.len()
+        );
     }
 }

@@ -15,6 +15,68 @@ enum Key {
     CallContents(Span),
 }
 
+/// Why an operation needs a capability. Keep this on requirements, not graph
+/// edges: alias propagation needs only one read-only origin, regardless of how
+/// many operations consume it. Strings are static and allocated only on error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AccessReason {
+    ElementWrite,
+    FieldWrite,
+    MutatingMethod(&'static str),
+    MutableReference,
+    UnprovenCall,
+    Store,
+    Transfer,
+}
+
+impl AccessReason {
+    fn diagnostic(self, span: Span, origin: Span) -> Diagnostic {
+        let (message, label, help) = match self {
+            Self::ElementWrite => (
+                "cannot write through a read-only array argument",
+                "this assignment writes an array element".to_owned(),
+                "write to an independent copy, or, if modifying the caller's array is intended, declare the parameter as `&mut` and pass a mutable place with `&mut`",
+            ),
+            Self::FieldWrite => (
+                "cannot write through a read-only array argument",
+                "this assignment writes a field reached through the array".to_owned(),
+                "write to an independent copy of the affected object, or, if modifying the caller's data is intended, declare the array parameter as `&mut` and pass a mutable place with `&mut`",
+            ),
+            Self::MutatingMethod(name) => (
+                "cannot mutate a read-only array argument",
+                format!("`{name}` is a mutating array method"),
+                "use an independent array copy, or, if modifying the caller's array is intended, declare the parameter as `&mut` and pass a mutable place with `&mut`",
+            ),
+            Self::MutableReference => (
+                "cannot pass a read-only array argument through a mutable reference",
+                "this argument requires a mutable reference; the callee is allowed to write"
+                    .to_owned(),
+                "pass an independent mutable copy; if the callee only reads, use a read-only parameter there; require `&mut` on the input only when modifying the caller's data is intended",
+            ),
+            Self::UnprovenCall => (
+                "cannot establish read-only behavior for a call involving a read-only array argument",
+                "this call may expose array data; the checker cannot establish that it only reads"
+                    .to_owned(),
+                "for a copy-only operation, keep the input read-only and copy elements into fresh storage using indexed reads; otherwise pass data independent of the input, including any referenced elements",
+            ),
+            Self::Store => (
+                "cannot expose a read-only array argument through writable storage",
+                "this assignment makes array data available through writable storage".to_owned(),
+                "store data independent of the input, including any referenced elements; storing an alias does not make the input writable",
+            ),
+            Self::Transfer => (
+                "cannot transfer a read-only array argument into writable ownership",
+                "this operation transfers array data to an owner that may write".to_owned(),
+                "transfer data independent of the input, including any referenced elements; a read-only alias does not grant writable ownership",
+            ),
+        };
+        TypeChecker::error_at(ErrorCode::E1701, message, span, label)
+            .with_label(Label::secondary(origin, "array parameter is read-only"))
+            .with_help(help)
+            .with_undetermined(self == Self::UnprovenCall)
+    }
+}
+
 #[derive(Default)]
 struct Node {
     users: Vec<usize>,
@@ -26,7 +88,7 @@ pub(super) struct Access {
     active: bool,
     nodes: Vec<Node>,
     keys: HashMap<Key, usize>,
-    required: Vec<(usize, Span)>,
+    required: Vec<(usize, Span, AccessReason)>,
     recorded: IdMap<ExprId, Type>,
     sync: super::send_sync::MarkerCache,
     pub(super) lambda_depth: usize,
@@ -93,21 +155,21 @@ impl Access {
         self.edge(Key::Contents(value), Key::BindingContents(binding));
     }
 
-    pub(super) fn require_write(&mut self, value: ExprId, span: Span) {
+    pub(super) fn require_access(&mut self, value: ExprId, span: Span, reason: AccessReason) {
         if !self.active {
             return;
         }
         let id = self.node(Key::Value(value));
-        self.required.push((id, span));
+        self.required.push((id, span, reason));
     }
 
-    pub(super) fn require_deep_write(&mut self, value: ExprId, span: Span) {
+    pub(super) fn require_deep_access(&mut self, value: ExprId, span: Span, reason: AccessReason) {
         if !self.active {
             return;
         }
-        self.require_write(value, span);
+        self.require_access(value, span, reason);
         let id = self.node(Key::Contents(value));
-        self.required.push((id, span));
+        self.required.push((id, span, reason));
     }
 
     fn alias(&mut self, from: ExprId, to: ExprId) {
@@ -122,7 +184,7 @@ impl Access {
         self.edge(Key::Value(to), Key::Contents(to));
     }
 
-    fn solve(mut self) -> Vec<(Span, Span)> {
+    fn solve(mut self) -> Vec<(Span, Span, AccessReason)> {
         let mut queue: std::collections::VecDeque<_> = self
             .nodes
             .iter()
@@ -144,11 +206,11 @@ impl Access {
         let mut reported = HashSet::new();
         self.required
             .into_iter()
-            .filter_map(|(id, span)| {
+            .filter_map(|(id, span, reason)| {
                 self.nodes[id]
                     .origin
                     .filter(|_| reported.insert(span))
-                    .map(|origin| (span, origin))
+                    .map(|origin| (span, origin, reason))
             })
             .collect()
     }
@@ -192,7 +254,12 @@ impl TypeChecker {
             _ => None,
         };
         if let Some(args) = args {
-            self.record_array_arguments(&mut access, args, array_method || initializer.is_some());
+            self.record_array_arguments(
+                &mut access,
+                args,
+                array_method || initializer.is_some(),
+                expr.span(),
+            );
             self.record_array_replacements(&mut access, args, expr.span());
         }
         self.local.array_access = access;
@@ -200,18 +267,24 @@ impl TypeChecker {
 
     pub(super) fn check_array_super_arguments(&mut self, args: &[CallArg], span: Span) {
         let mut access = std::mem::take(&mut self.local.array_access);
-        self.record_array_arguments(&mut access, args, false);
+        self.record_array_arguments(&mut access, args, false, span);
         self.record_array_replacements(&mut access, args, span);
         self.local.array_access = access;
     }
 
-    fn record_array_arguments(&self, access: &mut Access, args: &[CallArg], array_storage: bool) {
+    fn record_array_arguments(
+        &self,
+        access: &mut Access,
+        args: &[CallArg],
+        array_storage: bool,
+        span: Span,
+    ) {
         if !access.active {
             return;
         }
         for arg in args {
             if self.local.sending_args.contains(&arg.expr.id()) {
-                access.require_deep_write(arg.expr.id(), arg.span);
+                access.require_deep_access(arg.expr.id(), arg.span, AccessReason::Transfer);
             }
             if self.expr_types.get(&arg.expr.id()).is_some_and(|ty| {
                 let read_callback = matches!(ty, Type::Fn(_, result) | Type::Closure(_, result)
@@ -224,7 +297,7 @@ impl TypeChecker {
                     && array_element(ty).is_none()
                     && !read_callback
             }) {
-                access.require_deep_write(arg.expr.id(), arg.span);
+                access.require_deep_access(arg.expr.id(), span, AccessReason::UnprovenCall);
             }
         }
     }
@@ -336,7 +409,11 @@ impl TypeChecker {
             ExprKind::Select { data } => {
                 for case in &data.cases {
                     if let SelectCaseKind::Send { value, .. } = &case.kind {
-                        access.require_deep_write(value.id(), value.span());
+                        access.require_deep_access(
+                            value.id(),
+                            value.span(),
+                            AccessReason::Transfer,
+                        );
                     }
                 }
             }
@@ -347,7 +424,7 @@ impl TypeChecker {
                     .and_then(array_element)
                     .is_none()
                 {
-                    access.require_deep_write(value.id(), value.span());
+                    access.require_deep_access(value.id(), expr.span(), AccessReason::UnprovenCall);
                 }
             }
             ExprKind::ArrayLiteral { elements } => {
@@ -403,7 +480,7 @@ impl TypeChecker {
                     .is_some_and(BuiltinConstructor::transfers)
                 {
                     for arg in &data.args {
-                        access.require_deep_write(arg.expr.id(), arg.span);
+                        access.require_deep_access(arg.expr.id(), arg.span, AccessReason::Transfer);
                     }
                 }
                 if let Some(value) = initializer.and_then(|index| data.args.get(index)) {
@@ -473,10 +550,29 @@ impl TypeChecker {
                         | "to_string"
                 );
         if !read {
+            // Only known array operations justify a mutation claim. An arbitrary
+            // user method (even one named `push`) remains an unproven call.
+            let mutator = match name {
+                "push" => Some("push"),
+                "pop" => Some("pop"),
+                "fill" => Some("fill"),
+                "insert" => Some("insert"),
+                "remove" => Some("remove"),
+                "swap" => Some("swap"),
+                "sort" => Some("sort"),
+                "sort_by" => Some("sort_by"),
+                _ => None,
+            };
             if array.is_some() {
-                access.require_write(data.object.id(), data.object.span());
+                let reason =
+                    mutator.map_or(AccessReason::UnprovenCall, AccessReason::MutatingMethod);
+                access.require_access(data.object.id(), expr.span(), reason);
             } else {
-                access.require_deep_write(data.object.id(), data.object.span());
+                access.require_deep_access(
+                    data.object.id(),
+                    expr.span(),
+                    AccessReason::UnprovenCall,
+                );
             }
         }
         // Shallow copies detach scalar elements, but reference elements
@@ -507,12 +603,8 @@ impl TypeChecker {
             return;
         }
         let access = std::mem::take(&mut self.local.array_access);
-        for (span, origin) in access.solve() {
-            self.push(Self::error_at(ErrorCode::E1701,
-                "cannot mutate or expose a read-only array argument", span,
-                "this operation requires writable array access")
-                .with_label(Label::secondary(origin, "array parameter is read-only"))
-                .with_help("declare the array parameter as `&mut Array<T>` and pass a mutable place with `&mut`; value and `&` array parameters allow reading only"));
+        for (span, origin, reason) in access.solve() {
+            self.push(reason.diagnostic(span, origin));
         }
     }
 }

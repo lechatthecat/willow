@@ -1,3 +1,4 @@
+use super::array_access::AccessReason;
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
@@ -660,7 +661,7 @@ impl TypeChecker {
     pub(super) fn check_static_field_assign(&mut self, s: &StaticFieldAssignStmt) {
         self.local
             .array_access
-            .require_deep_write(s.value.id(), s.span);
+            .require_deep_access(s.value.id(), s.span, AccessReason::Store);
         let Some(resolved) = self.resolve_static_call_class_name(&s.class, s.span) else {
             self.check_expr(&s.value);
             return;

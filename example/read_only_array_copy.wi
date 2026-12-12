@@ -1,0 +1,22 @@
+import std::collections::Array;
+import std::bytes::ByteBuffer;
+
+fn copy_input(values: &Array<u8>) -> ByteBuffer {
+    return ByteBuffer::from_array(values);
+}
+
+fn main() {
+    let original: Array<u8> = [1];
+    let copy = copy_input(&original);
+    copy.set(0, 9);
+    println(copy.get(0));
+    println(original[0]);
+
+    let empty: Array<u8> = [];
+    println(copy_input(&empty).len());
+    let extremes: Array<u8> = [0, 128, 255];
+    let copied = copy_input(&extremes);
+    println(copied.to_array().content_equals(extremes));
+    copied.set(1, 9);
+    println(extremes[1]);
+}

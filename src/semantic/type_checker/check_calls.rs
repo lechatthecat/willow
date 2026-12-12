@@ -1,3 +1,4 @@
+use super::array_access::AccessReason;
 use crate::diagnostics::{Diagnostic, ErrorCode, FixSuggestion, Label, Severity, Span};
 use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
@@ -1585,16 +1586,22 @@ impl TypeChecker {
         let mut place = place;
         self.record_array_access(&arg.expr, &place.ty);
         if require_mutable {
-            self.local
-                .array_access
-                .require_deep_write(arg.expr.id(), arg.span);
+            self.local.array_access.require_deep_access(
+                arg.expr.id(),
+                arg.span,
+                AccessReason::MutableReference,
+            );
             match &arg.expr.kind {
-                ExprKind::Index { array, .. } => {
-                    self.local.array_access.require_write(array.id(), arg.span)
-                }
-                ExprKind::FieldAccess { object, .. } => {
-                    self.local.array_access.require_write(object.id(), arg.span)
-                }
+                ExprKind::Index { array, .. } => self.local.array_access.require_access(
+                    array.id(),
+                    arg.span,
+                    AccessReason::MutableReference,
+                ),
+                ExprKind::FieldAccess { object, .. } => self.local.array_access.require_access(
+                    object.id(),
+                    arg.span,
+                    AccessReason::MutableReference,
+                ),
                 _ => {}
             }
         }

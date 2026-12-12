@@ -134,3 +134,101 @@ fn main() {
         );
     }
 }
+
+#[test]
+fn array_argument_access_read_only_byte_copy_runtime() {
+    for run in [
+        compile_and_run,
+        compile_and_run_release,
+        compile_and_run_gc_stress,
+    ] {
+        let (out, ok) = run(include_str!("../../example/read_only_array_copy.wi"));
+        assert!(ok, "{out}");
+        assert_eq!(out, "9\n1\n0\ntrue\n128\n");
+    }
+}
+
+#[test]
+fn array_argument_access_unproven_imported_copy_diagnostic() {
+    let error = compile_temp_project_error_stderr(
+        &[
+            (
+                "worker.wi",
+                "import std::collections::Array; class Copier { pub fn extend(self, values: Array<i64>) {} } pub fn copy(values: Array<i64>) { let buffer = new Copier(); buffer.extend(values); }",
+            ),
+            ("main.wi", "import worker; fn main() { worker::copy([1]); }"),
+        ],
+        "main.wi",
+    );
+    assert!(error.contains("error[E1701]"), "{error}");
+    assert!(error.contains("worker.wi"), "{error}");
+    assert!(error.contains("buffer.extend(values)"), "{error}");
+    assert!(
+        error.contains("cannot establish read-only behavior"),
+        "{error}"
+    );
+    assert!(error.contains("array parameter is read-only"), "{error}");
+    assert!(error.contains("keep the input read-only"), "{error}");
+    assert!(!error.contains("`&mut`"), "{error}");
+}
+
+#[test]
+fn array_argument_access_cli_structured_reasons() {
+    let source = "import std::collections::Array; class Copier { pub fn extend(self, values: Array<i64>) {} } fn bad(values: Array<i64>) { values[0] = 9; let buffer = new Copier(); buffer.extend(values); } fn main() {}";
+    let path = temp_path(format!("array_access_reasons_{}.wi", unique_test_id()));
+    fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+        .args(["check", &path, "--format", "ndjson"])
+        .test_output()
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(!output.status.success());
+    let events: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let diagnostics: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "diagnostic" && event["code"] == "E1701")
+        .collect();
+    assert_eq!(diagnostics.len(), 2, "{events:?}");
+    for (message, label, help) in [
+        (
+            "cannot write through a read-only array argument",
+            "this assignment writes an array element",
+            "if modifying the caller's array is intended",
+        ),
+        (
+            "cannot establish read-only behavior for a call involving a read-only array argument",
+            "this call may expose array data; the checker cannot establish that it only reads",
+            "keep the input read-only",
+        ),
+    ] {
+        let data = &diagnostics
+            .iter()
+            .find(|d| d["data"]["message"] == message)
+            .unwrap()["data"];
+        assert_eq!(data["severity"], "error");
+        assert_eq!(data["labels"][0]["kind"], "Primary");
+        assert_eq!(data["labels"][0]["message"], label);
+        assert_eq!(data["labels"][1]["kind"], "Secondary");
+        assert_eq!(data["labels"][1]["message"], "array parameter is read-only");
+        assert!(data["helps"][0].as_str().unwrap().contains(help));
+        let origin = &data["labels"][1]["span"];
+        assert_eq!(
+            &source[origin["start"].as_u64().unwrap() as usize
+                ..origin["end"].as_u64().unwrap() as usize],
+            "values"
+        );
+        let primary = &data["labels"][0]["span"];
+        let text = &source[primary["start"].as_u64().unwrap() as usize
+            ..primary["end"].as_u64().unwrap() as usize];
+        if message.contains("cannot establish") {
+            assert_eq!(text, "extend");
+            assert!(!data["helps"][0].as_str().unwrap().contains("&mut"));
+        } else {
+            assert!(text.contains('['));
+        }
+    }
+}

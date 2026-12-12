@@ -1,3 +1,4 @@
+use super::super::array_access::AccessReason;
 use super::*;
 use crate::parser::ast::ExprKind;
 
@@ -356,17 +357,21 @@ impl TypeChecker {
 
     pub(super) fn check_field_assign(&mut self, s: &FieldAssignStmt) {
         let obj_ty = self.check_expr(&s.object);
-        self.local
-            .array_access
-            .require_write(s.object.id(), s.target_span);
+        self.local.array_access.require_access(
+            s.object.id(),
+            s.target_span,
+            AccessReason::FieldWrite,
+        );
         if self.local.in_constructor
             && matches!(&s.object.kind, ExprKind::Var { name } if name == "self")
         {
             self.local.array_access.store(s.value.id(), s.object.id());
         } else {
-            self.local
-                .array_access
-                .require_deep_write(s.value.id(), s.value.span());
+            self.local.array_access.require_deep_access(
+                s.value.id(),
+                s.value.span(),
+                AccessReason::Store,
+            );
         }
         let field_ty = self.resolve_field(&obj_ty, &s.field, s.target_span, true, "write");
         let val_ty = if field_ty == Type::Void {
@@ -390,7 +395,9 @@ impl TypeChecker {
     pub(super) fn check_index_assign(&mut self, s: &IndexAssignStmt) {
         let reference_start = self.analysis_symbols.references.len();
         let mut arr_ty = self.check_expr(&s.array);
-        self.local.array_access.require_write(s.array.id(), s.span);
+        self.local
+            .array_access
+            .require_access(s.array.id(), s.span, AccessReason::ElementWrite);
         self.local.array_access.store(s.value.id(), s.array.id());
         self.record_element_write(&s.array, reference_start, false);
         let idx_ty = self.check_expr(&s.index);

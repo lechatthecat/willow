@@ -21,7 +21,7 @@ pub class ByteBuffer {
     // Copies packed bytes.
     pub static fn from_array(values: Array<u8>) -> ByteBuffer {
         let buffer = new ByteBuffer();
-        buffer.extend(values);
+        for index in 0..values.len() { buffer.push(values[index]); }
         return buffer;
     }
 

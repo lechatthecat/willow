@@ -375,7 +375,9 @@ import std::bytes::{ByteBuffer, Utf8Error};
 import std::collections::Array;
 
 fn decode(bytes: Array<u8>) -> String {
-    match ByteBuffer::from_array(bytes).decode_utf8() {
+    let buffer = new ByteBuffer();
+    for index in 0..bytes.len() { buffer.push(bytes[index]); }
+    match buffer.decode_utf8() {
         Ok(text) => { return "ok:" + text; }
         Err(error) => { return "err@" + error.position.to_string(); }
     }
