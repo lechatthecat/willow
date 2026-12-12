@@ -419,12 +419,12 @@ fn same_task_24_non_sync_argument_at_spawn_is_still_rejected() {
 #[test]
 fn same_task_25_spawn_loan_keeps_the_value_until_awaited() {
     let (ok, stderr) = compile_with_data_race_check(
-        "import std::collections::Array;\nfn push(xs: Array<i64>) { yield(); xs.push(3); }\nfn main() { let xs = [1, 2]; let t = spawn push(xs); xs.push(9); t.join(); }",
+        "import std::collections::Array;\nfn read(xs: Array<i64>) { yield(); let observed = xs[0]; }\nfn main() { let xs = [1, 2]; let t = spawn read(xs); xs.push(9); t.join(); }",
     );
     assert!(!ok, "{stderr}");
     assert!(stderr.contains("error[E2402]"), "{stderr}");
     let (out, ok) = compile_and_run(
-        "import std::collections::Array;\nfn push(xs: Array<i64>) { yield(); xs.push(3); }\nfn main() { let xs = [1, 2]; push(xs); xs.push(9); println(xs.len()); }",
+        "import std::collections::Array;\nfn push(xs: &mut Array<i64>) { yield(); xs.push(3); }\nfn main() { let mut xs = [1, 2]; push(&xs); xs.push(9); println(xs.len()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "4\n");

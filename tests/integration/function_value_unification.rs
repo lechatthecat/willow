@@ -29,7 +29,7 @@ fn nested(flag: bool) -> i64 {
     return __async_return_0(flag ? 1 : 2);
 }
 fn shadow(__async_return_0: fn() -> i64) -> i64 { return __async_return_0(); }
-fn store(a: Array<i64>, x: i64) { a[x - x] = x + __lir_value_2(); }
+fn store(a: &mut Array<i64>, x: i64) { a[x - x] = x + __lir_value_2(); }
 fn loop_call(__for0_i: fn() -> i64) -> i64 {
     let mut result = 0;
     for i in 0..2 { result = result + __for0_i(); }
@@ -44,8 +44,8 @@ fn main() {
     println(local(3, eleven));
     println(nested(false));
     println(shadow(eleven));
-    let a = [0];
-    store(a, 3);
+    let mut a = [0];
+    store(&a, 3);
     println(a[0]);
     println(loop_call(eleven));
     deferred(eleven);

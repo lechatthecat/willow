@@ -267,20 +267,20 @@ fn main() {
 fn string_concat_reads_before_a_conditional_array_alias_writes() {
     let source = r#"
 import std::collections::Array;
-fn change(input: Array<String>, use_input: bool) -> String {
+fn change(input: &mut Array<String>, use_input: bool) -> String {
     let mut items = ["local"];
     if use_input { items = input; }
     items[0] = "new";
     return "!";
 }
-fn render(x: &String, input: Array<String>, use_input: bool) -> String {
-    return x + ":" + change(input, use_input);
+fn render(x: &String, input: &mut Array<String>, use_input: bool) -> String {
+    return x + ":" + change(&input, use_input);
 }
 fn main() {
-    let items = ["old"];
-    println(render(&items[0], items, false));
+    let mut items = ["old"];
+    println(render(&items[0], &items, false));
     println(items[0]);
-    println(render(&items[0], items, true));
+    println(render(&items[0], &items, true));
     println(items[0]);
 }
 "#;
@@ -297,19 +297,19 @@ fn choose(input: Array<String>, use_input: bool) -> Array<String> {
     if use_input { return input; }
     return ["private"];
 }
-fn change(input: Array<String>, use_input: bool) -> String {
+fn change(input: &mut Array<String>, use_input: bool) -> String {
     let items = choose(input, use_input);
     items[0] = "new";
     return "!";
 }
-fn render(x: &String, input: Array<String>, use_input: bool) -> String {
-    return x + ":" + change(input, use_input);
+fn render(x: &String, input: &mut Array<String>, use_input: bool) -> String {
+    return x + ":" + change(&input, use_input);
 }
 fn main() {
-    let items = ["old"];
-    println(render(&items[0], items, false));
+    let mut items = ["old"];
+    println(render(&items[0], &items, false));
     println(items[0]);
-    println(render(&items[0], items, true));
+    println(render(&items[0], &items, true));
     println(items[0]);
 }
 "#;
@@ -322,20 +322,20 @@ fn main() {
 fn string_concat_reads_before_a_forwarded_argument_writes() {
     let source = r#"
 import std::collections::Array;
-fn grow(items: Array<String>, n: String) { items[0] = n; items.push(n); }
-fn forward(n: String, items: Array<String>) -> String { grow(items, n); return "!"; }
+fn grow(items: &mut Array<String>, n: String) { items[0] = n; items.push(n); }
+fn forward(n: String, items: &mut Array<String>) -> String { grow(&items, n); return "!"; }
 fn private(x: &String, n: String) -> String {
-    let items = n.split(",");
-    return x + ":" + forward(n, items);
+    let mut items = n.split(",");
+    return x + ":" + forward(n, &items);
 }
-fn shared(x: &String, items: Array<String>) -> String {
-    return x + ":" + forward("new", items);
+fn shared(x: &String, items: &mut Array<String>) -> String {
+    return x + ":" + forward("new", &items);
 }
 fn main() {
-    let items = ["old"];
+    let mut items = ["old"];
     println(private(&items[0], "new"));
     println(items[0]);
-    println(shared(&items[0], items));
+    println(shared(&items[0], &items));
     println(items[0]);
 }
 "#;
@@ -360,16 +360,16 @@ fn private(x: &String, n: String) -> String {
     change(&items[0]);
     return x + ":" + change(&tmp);
 }
-fn shared(x: &String, input: Array<String>) -> String {
+fn shared(x: &String, input: &mut Array<String>) -> String {
     let mut tmp = ["local"];
     rebind(&tmp, id(input, "12345678"));
     return x + ":" + change(&tmp[0]);
 }
 fn main() {
-    let items = ["old"];
+    let mut items = ["old"];
     println(private(&items[0], "value"));
     println(items[0]);
-    println(shared(&items[0], items));
+    println(shared(&items[0], &items));
     println(items[0]);
 }
 "#;
@@ -382,7 +382,7 @@ fn main() {
 fn string_concat_reads_before_writing_through_an_indexed_inner_array() {
     let source = r#"
 import std::collections::Array;
-fn change(input: Array<String>, use_input: bool) -> String {
+fn change(input: &mut Array<String>, use_input: bool) -> String {
     let outer = [["local"]];
     if use_input { outer[0] = input; }
     let inner = outer[0];
@@ -391,14 +391,14 @@ fn change(input: Array<String>, use_input: bool) -> String {
     println(inner[0]);
     return "!";
 }
-fn render(x: &String, input: Array<String>, use_input: bool) -> String {
-    return x + ":" + change(input, use_input);
+fn render(x: &String, input: &mut Array<String>, use_input: bool) -> String {
+    return x + ":" + change(&input, use_input);
 }
 fn main() {
-    let items = ["old"];
-    println(render(&items[0], items, false));
+    let mut items = ["old"];
+    println(render(&items[0], &items, false));
     println(items[0]);
-    println(render(&items[0], items, true));
+    println(render(&items[0], &items, true));
     println(items[0]);
 }
 "#;
@@ -412,20 +412,20 @@ fn string_concat_reads_before_writing_an_array_loaded_from_a_field() {
     let source = r#"
 import std::collections::Array;
 class Holder { pub items: Array<String>; }
-fn grow(a: Array<String>) -> String { a[0] = "new"; a.push("tail"); return "!"; }
+fn grow(a: &mut Array<String>) -> String { a[0] = "new"; a.push("tail"); return "!"; }
 fn private(x: &String) -> String {
     let h = new Holder(["local"]);
-    return x + ":" + grow(h.items);
+    return x + ":" + grow(&h.items);
 }
-fn shared(x: &String, a: Array<String>) -> String {
+fn shared(x: &String, a: &mut Array<String>) -> String {
     let h = new Holder(a);
-    return x + ":" + grow(h.items);
+    return x + ":" + grow(&h.items);
 }
 fn main() {
-    let a = ["old"];
+    let mut a = ["old"];
     println(private(&a[0]));
     println(a[0]);
-    println(shared(&a[0], a));
+    println(shared(&a[0], &a));
     println(a[0]);
     println(a.len());
 }

@@ -1465,6 +1465,7 @@ struct FuncGen<'a, 'b> {
     fn_types: &'a FunctionMap<'a, Type>,
     func_param_modes: &'a FunctionMap<'a, Vec<ParamMode>>,
     func_param_debug: &'a FunctionMap<'a, Vec<ParamDebug>>,
+    runtime_names: &'a HashMap<String, String>,
     function_may_panic: &'a FunctionMap<'a, bool>,
     known_modules: &'a ModuleSymbols<'a>,
     /// The module access names the file being compiled imports.
@@ -1847,6 +1848,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             fn_types: &unit.fn_types,
             func_param_modes: &unit.func_param_modes,
             func_param_debug: &unit.func_param_debug,
+            runtime_names: &unit.output.runtime_names,
             function_may_panic: &unit.function_may_panic,
             known_modules: &unit.known_modules,
             visible_modules: &unit.visible_modules,

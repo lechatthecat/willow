@@ -6,8 +6,8 @@ use std::collections::HashSet;
 const ALL: u8 = 0b111;
 const NAMES: [&str; 3] = ["a", "b", "c"];
 const PRELUDE: &str = "import std::collections::Array;
-    fn edit(x: Array<i64>) { x[0] = 2; }
-    fn editn(x: Array<Array<i64>>) { x[0][0] = 2; }
+    fn edit(x: Array<i64>) { let observed = x[0]; }
+    fn editn(x: Array<Array<i64>>) { let observed = x[0][0]; }
     fn consume(@sending x: Array<i64>) { x[0] = 2; }
     fn consumen(@sending x: Array<Array<i64>>) { x[0][0] = 2; }";
 
@@ -516,7 +516,7 @@ fn core_model_exclusive_loan_trace_differential() {
     for start in 0..=4 {
         for join in start..=4 {
             for aliases in 0..16 {
-                let mut source = "import std::collections::Array; fn edit(a: Array<i64>) { a[0] = 2; } fn main() { let a = [1]; let b = a;".to_owned();
+                let mut source = "import std::collections::Array; fn edit(a: Array<i64>) { let observed = a[0]; } fn main() { let a = [1]; let b = a;".to_owned();
                 let mut child_owns = false;
                 let mut conflict = false;
                 for point in 0..=4 {

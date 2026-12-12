@@ -1,7 +1,7 @@
 // Generic Array<T> calls retain packed byte storage when T = u8.
 import std::collections::Array;
 
-fn append<T>(values: Array<T>, value: T) -> Array<T> {
+fn append<T>(values: &mut Array<T>, value: T) -> Array<T> {
     values.push(value);
     return values;
 }
@@ -13,8 +13,8 @@ fn create() -> Array<u8> {
     return values;
 }
 fn main() {
-    let bytes = create();
-    append<u8>(bytes, 128);
+    let mut bytes = create();
+    append<u8>(&bytes, 128);
     bytes.push(255);
     bytes[0] = 7;
     let header: [u8; 2] = [1, 2];

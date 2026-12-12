@@ -16,7 +16,7 @@ class Square implements Shape {
 class Node { pub value: i64; }
 enum Slot { Empty, Full(Node) }
 
-fn fill(xs: Array<Node>, value: Node) {
+fn fill(xs: &mut Array<Node>, value: Node) {
     let mut i = 0;
     while i < xs.len() {
         xs[i] = value;
@@ -36,7 +36,7 @@ fn sum(xs: Array<Node>) -> i64 {
 
 fn main() {
     // Young values stored into an old buffer must survive a minor collection.
-    let nodes: Array<Node> = [new Node(0), new Node(0), new Node(0)];
+    let mut nodes: Array<Node> = [new Node(0), new Node(0), new Node(0)];
     gc_minor_collect();
     let mut i = 0;
     while i < nodes.len() {
@@ -94,7 +94,7 @@ fn main() {
     gc_minor_collect();
     let triple = fs[0];
     println(triple(14));
-    fill(nodes, new Node(4));
+    fill(&nodes, new Node(4));
     gc_minor_collect();
     println(sum(nodes));
 

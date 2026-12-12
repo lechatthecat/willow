@@ -199,18 +199,18 @@ fn source_array_method_operands_execute_once_before_body() {
 import std::collections::Array;
 class Cell { pub text: String; }
 fn receiver(xs: Array<i64>) -> Array<i64> { println("receiver"); return xs; }
-fn argument(xs: Array<i64>) -> i64 { println("argument"); xs.push(7); return 9; }
-fn cell(xs: Array<Cell>) -> Cell {
+fn argument(xs: &mut Array<i64>) -> i64 { println("argument"); xs.push(7); return 9; }
+fn cell(xs: &mut Array<Cell>) -> Cell {
     xs.push(new Cell("nested"));
     gc_collect();
     return new Cell("last");
 }
 fn main() {
-    let xs: Array<i64> = [];
-    receiver(xs).push(argument(xs));
+    let mut xs: Array<i64> = [];
+    receiver(xs).push(argument(&xs));
     println(xs.to_string());
-    let cells = [new Cell("first")];
-    cells.push(cell(cells));
+    let mut cells = [new Cell("first")];
+    cells.push(cell(&cells));
     gc_collect();
     println(cells.len());
     println(cells[0].text);

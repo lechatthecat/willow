@@ -809,6 +809,7 @@ impl TypeChecker {
             s.span,
         );
         self.check_call_args_against_param_infos(&param_infos, &s.args, false);
+        self.check_array_super_arguments(&s.args, s.span);
     }
 
     /// Whether `object` is the `super` receiver of `super.method(...)`: the
@@ -1215,6 +1216,7 @@ impl TypeChecker {
         init: &Expr,
         c: &ClassDecl,
     ) {
+        let parent_access = std::mem::take(&mut self.local.array_access);
         let previous_class = self.local.current_class.replace(c.name.clone());
         let declared = self.normalize_type(&field.ty, field.span);
 
@@ -1251,6 +1253,8 @@ impl TypeChecker {
             }
             self.push(diagnostic);
         }
+        self.check_array_access();
+        self.local.array_access = parent_access;
         self.local.current_class = previous_class;
     }
 
@@ -1968,6 +1972,11 @@ impl TypeChecker {
                     declaration_span: param.span,
                 },
             );
+        }
+        for param in &f.params {
+            if param.sending {
+                self.local.array_access.transferred(param.span);
+            }
         }
         self.check_contracts(f, &return_type);
         let sending_params: Vec<String> = f

@@ -243,7 +243,7 @@ pub fn parse(input: String) -> Result<Value, Error> {
     return new Parser(input, 0, "").run();
 }
 
-fn quote(value: String, parts: Array<String>) {
+fn quote(value: String, parts: &mut Array<String>) {
     parts.push("\"");
     let mut start = 0;
     for i in 0..value.len() {
@@ -274,7 +274,7 @@ class WriteFrame {
 // shared acyclic values are serialized once per occurrence.
 @effects(no_wait)
 pub fn serialize(value: Value) -> Result<String, Error> {
-    let parts: Array<String> = [];
+    let mut parts: Array<String> = [];
     let stack = [new WriteFrame(value, -1)];
     let mut depth = 0;
     while stack.len() > 0 {
@@ -288,7 +288,7 @@ pub fn serialize(value: Value) -> Result<String, Error> {
             } else {
                 if let Value::Null = frame.value { parts.push("null"); }
                 if let Value::Bool(b) = frame.value { if b { parts.push("true"); } else { parts.push("false"); } }
-                if let Value::String(s) = frame.value { quote(s, parts); }
+                if let Value::String(s) = frame.value { quote(s, &parts); }
                 if let Value::Number(n) = frame.value {
                     let parser = new Parser(n, 0, "");
                     parser.number();
@@ -316,7 +316,7 @@ pub fn serialize(value: Value) -> Result<String, Error> {
                 };
                 if let Value::Object(o) = frame.value {
                     let member = o[frame.index];
-                    quote(member.name, parts);
+                    quote(member.name, &parts);
                     parts.push(":");
                 }
                 frame.index = frame.index + 1;

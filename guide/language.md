@@ -49,6 +49,56 @@ their source spelling, so parsing and writing `2` yields `2`. See the
 [language example](../example/concise_surface.wi) and
 [float display example](../example/f64_integral_display.wi).
 
+## Array arguments and mutation
+
+Arrays share their storage when passed to a function. A value parameter
+`values: Array<T>` and a read-only reference parameter `values: &Array<T>`
+permit reading, but cannot modify the array or its aliases. The same rule
+applies to fixed arrays, generic functions, methods and lambda parameters.
+A writing function declares `&mut Array<T>`:
+
+```willow
+import std::collections::Array;
+
+fn update(values: &mut Array<i64>) { values[0] = 9; }
+fn first(values: Array<i64>) -> i64 { return values[0]; }
+
+fn main() {
+    let mut values = [1];
+    println(first(values));
+    update(&values);
+    println(values[0]); // 9
+}
+```
+
+Call syntax currently uses `&place` for both reference modes; the parameter's
+`&` or `&mut` determines whether the callee can write. A mutable reference to
+a local variable requires `let mut`. A plain argument cannot call an `&mut`
+parameter. Local array element writes still do not require rebinding the local.
+
+The checker follows array aliases through local bindings, branches, loops,
+containers and closures. Copying an argument into `let mut alias` does not
+grant write access. Mutable-reference forwarding and mutating methods such as
+`push`, `pop`, `fill`, `insert`, `remove`, `swap` and `sort` require write access.
+Read-only access includes indexing, iteration, `len`, search, comparison,
+formatting, `slice`, `concat` and `freeze`. Scalar-element copies from `slice`
+and `concat` have independent writable storage. Shallow copies of reference
+elements retain read-only access to those elements. Likewise, `[values]` and
+`Array::with_len(1, values)` allocate writable outer storage: replacing its
+slots is allowed, while mutation through a contained read-only array is rejected.
+
+The analysis is conservative: a binding that can receive a read-only array
+stays read-only in that body. Unknown object methods and passing a container
+that holds such an array to an arbitrary function require writable access;
+the checker does not infer a read-only contract for those operations. Storing
+a read-only argument in external object or static fields is rejected. Use an
+explicit mutable-reference parameter when these operations are needed.
+An `@sending` value parameter instead receives exclusive ownership: its caller
+must relinquish every alias, so it can mutate the transferred array. Existing
+ownership checks enforce that distinction.
+
+See the runnable [array argument example](../example/array_argument_access.wi).
+
 ## Standard function modules and user modules
 
 The function modules `text`, `time`, `env`, `fs`, `path`, `net`, and `parallel`

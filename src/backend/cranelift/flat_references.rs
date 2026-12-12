@@ -240,6 +240,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let file = self.emit_string_literal(&file);
         let line = self.builder.ins().iconst(types::I32, span.line as i64);
         let column = self.builder.ins().iconst(types::I32, span.col as i64);
+        let user_callee = super::runtime_names::render(&user_callee, self.runtime_names);
         let callee = self.emit_string_literal(&user_callee);
         let param = self.emit_string_literal(&param_name);
         let ty = self.emit_string_literal(&param_type);

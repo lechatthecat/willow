@@ -1,9 +1,9 @@
 // The executable models and their limits are described in formal/README.md.
 import std::collections::Array;
 
-fn increment(values: Array<i64>) {
+fn increment(values: Array<i64>) -> i64 {
     yield();
-    values[0] = values[0] + 1;
+    return values[0] + 1;
 }
 
 fn add_one(value: i64) -> i64 {
@@ -14,7 +14,8 @@ fn main() {
     let values = [40];
     let alias = values;
     let child = spawn increment(values);
-    child.join();
+    let result = child.join();
+    values[0] = result;
     let first = Mutex::new(alias[0]);
     let second = Mutex::new(0);
     lock first as value {

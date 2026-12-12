@@ -981,8 +981,8 @@ fn source_runtime_names_generic_pop() {
             "main.wi",
             r#"
 import std::collections::Array;
-fn a<T>(xs: Array<T>) -> T { return xs.pop(); }
-fn main() { let xs: Array<i64> = []; println(a(xs)); }
+fn a<T>(xs: &mut Array<T>) -> T { return xs.pop(); }
+fn main() { let mut xs: Array<i64> = []; println(a(&xs)); }
 "#,
         )],
         "cannot pop from an empty array",

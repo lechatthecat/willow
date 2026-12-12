@@ -68,7 +68,7 @@ fn structured_ownership_reasons_preserve_help_categories() {
 
 #[test]
 fn task_loans_accept_owned_and_reject_alias_hazards() {
-    let extra = "fn take(a: Array<i64>) { a[0] = 7; sleep(0); } fn pair(a: Array<i64>, b: Array<i64>) { a[0] = b[0]; } fn opaque(a: Array<i64>) { let retained = || a[0]; } class Holder { pub a: Array<i64>; }";
+    let extra = "fn take(a: Array<i64>) { let observed = a[0]; sleep(0); } fn pair(a: Array<i64>, b: Array<i64>) { let observed = a[0] + b[0]; } fn opaque(a: Array<i64>) { let retained = || a[0]; } class Holder { pub a: Array<i64>; }";
     for (name, body, bad) in [
         (
             "immediate",
@@ -397,7 +397,7 @@ fn ordinary_call_escape_components_scale_linearly() {
 
 #[test]
 fn task_loans_owned_classes_and_field_aliases() {
-    let extra = "class Buffer { pub a: Array<i64>; pub fn change(self) { self.a[0] = 2; sleep(0); } } class Outer { pub b: Buffer; } fn change(b: Buffer) { b.a[0] = 2; sleep(0); } fn array(a: Array<i64>) { a[0] = 3; } fn opaque(b: Buffer) { let retained = || b.a[0]; }";
+    let extra = "class Buffer { pub a: Array<i64>; pub fn change(self) { self.a[0] = 2; sleep(0); } } class Outer { pub b: Buffer; } fn change(b: Buffer) { b.a[0] = 2; sleep(0); } fn array(a: Array<i64>) { let observed = a[0]; } fn opaque(b: Buffer) { let retained = || b.a[0]; }";
     for (body, bad) in [
         (
             "let b = new Buffer([1]); (spawn change(b)).join(); println(b.a[0]);",
@@ -491,7 +491,7 @@ fn task_loans_owned_classes_and_field_aliases() {
 fn task_loans_generic_class_and_nested_collections() {
     let errors = check(
         "let b = new Generic<i64>(1); change_generic(b); println(b.v); let arrays = [[1]]; nested(arrays); println(arrays[0][0]);",
-        "class Generic<T> { pub v: T; pub fn set(self, v: T) { self.v = v; } } fn change_generic(b: Generic<i64>) { b.v = 3; } fn nested(a: Array<Array<i64>>) { a[0][0] = 2; }",
+        "class Generic<T> { pub v: T; pub fn set(self, v: T) { self.v = v; } } fn change_generic(b: Generic<i64>) { b.v = 3; } fn nested(a: Array<Array<i64>>) { let observed = a[0][0]; }",
     );
     assert!(errors.is_empty(), "{errors:?}");
 }

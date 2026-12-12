@@ -231,7 +231,7 @@ perspective!(
 );
 perspective!(
     pair_43_array_borrow_survives_pop_gc,
-    "import std::collections::Array; fn replace(value: &mut Option<i64>, values: Array<Option<i64>>) { values.pop(); gc_collect(); value = Some(103); println(value.unwrap()); } fn main() { let mut values: Array<Option<i64>> = [Some(1)]; replace(&values[0], values); println(values.len()); }",
+    "import std::collections::Array; fn replace(value: &mut Option<i64>, values: &mut Array<Option<i64>>) { values.pop(); gc_collect(); value = Some(103); println(value.unwrap()); } fn main() { let mut values: Array<Option<i64>> = [Some(1)]; replace(&values[0], &values); println(values.len()); }",
     "103\n0\n"
 );
 
@@ -362,11 +362,11 @@ fn pair_50_enum_physical_word_boundaries() {
 fn pair_51_reference_capture_keeps_original_buffer_after_resize() {
     let source = r#"
 import std::collections::Array;
-fn grow(a: Array<Option<i64>>) -> i64 { a.push(Some(2)); gc_minor_collect(); return 0; }
+fn grow(a: &mut Array<Option<i64>>) -> i64 { a.push(Some(2)); gc_minor_collect(); return 0; }
 fn write(x: &mut Option<i64>, ignored: i64) { x = Some(99); println(x.unwrap()); }
 fn main() {
-    let a: Array<Option<i64>> = [Some(1)];
-    write(&a[0], grow(a));
+    let mut a: Array<Option<i64>> = [Some(1)];
+    write(&a[0], grow(&a));
     println(a[0].unwrap());
 }
 "#;
@@ -379,12 +379,12 @@ fn main() {
 fn pair_52_reference_resize_and_await_preserve_both_buffers() {
     let source = r#"
 import std::collections::Array;
-fn grow(a: Array<Result<i64,bool>>) -> i64 { a.push(Err(false)); return 0; }
+fn grow(a: &mut Array<Result<i64,bool>>) -> i64 { a.push(Err(false)); return 0; }
 fn pause(n: i64) -> i64 { yield(); gc_minor_collect(); return n; }
 fn write(x: &mut Result<i64,bool>, ignored: i64) { gc_collect(); x = Ok(99); println(x.unwrap()); }
 fn main() {
-    let a: Array<Result<i64,bool>> = [Ok(1)];
-    write(&a[0], pause(grow(a)));
+    let mut a: Array<Result<i64,bool>> = [Ok(1)];
+    write(&a[0], pause(grow(&a)));
     println(a[0].unwrap());
     println(a[1].unwrap_err());
 }
@@ -398,12 +398,12 @@ fn main() {
 fn pair_53_reference_without_growth_stays_attached() {
     let source = r#"
 import std::collections::Array;
-fn push(a: Array<Option<i64>>) -> i64 { a.push(Some(2)); gc_minor_collect(); return 0; }
+fn push(a: &mut Array<Option<i64>>) -> i64 { a.push(Some(2)); gc_minor_collect(); return 0; }
 fn write(x: &mut Option<i64>, ignored: i64) { x = Some(99); }
 fn main() {
-    let a: Array<Option<i64>> = [];
+    let mut a: Array<Option<i64>> = [];
     a.push(Some(1));
-    write(&a[0], push(a));
+    write(&a[0], push(&a));
     println(a[0].unwrap());
 }
 "#;
@@ -418,9 +418,9 @@ fn pair_54_reference_survives_later_argument_pop() {
         let source = format!(
             r#"
 import std::collections::Array;
-fn remove(a: Array<{ty}>) -> i64 {{ let old = a.pop(); gc_collect(); return old.unwrap(); }}
+fn remove(a: &mut Array<{ty}>) -> i64 {{ let old = a.pop(); gc_collect(); return old.unwrap(); }}
 fn write(x: &mut {ty}, removed: i64) {{ x = {constructor}(99); println(removed); println(x.unwrap()); }}
-fn main() {{ let a: Array<{ty}> = [{constructor}(1)]; write(&a[0], remove(a)); println(a.len()); }}
+fn main() {{ let mut a: Array<{ty}> = [{constructor}(1)]; write(&a[0], remove(&a)); println(a.len()); }}
 "#
         );
         let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_GC_STRESS", "all")]);
@@ -435,10 +435,10 @@ fn pair_55_reference_survives_later_argument_pop_and_suspend() {
         let source = format!(
             r#"
 import std::collections::Array;
-fn remove(a: Array<{ty}>) -> i64 {{ let old = a.pop(); gc_collect(); return old.unwrap(); }}
+fn remove(a: &mut Array<{ty}>) -> i64 {{ let old = a.pop(); gc_collect(); return old.unwrap(); }}
 fn pause(n: i64) -> i64 {{ yield(); gc_minor_collect(); return n; }}
 fn write(x: &mut {ty}, removed: i64) {{ x = {constructor}(99); println(removed); println(x.unwrap()); }}
-fn main() {{ let a: Array<{ty}> = [{constructor}(1)]; write(&a[0], pause(remove(a))); println(a.len()); }}
+fn main() {{ let mut a: Array<{ty}> = [{constructor}(1)]; write(&a[0], pause(remove(&a))); println(a.len()); }}
 "#
         );
         let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_GC_STRESS", "all")]);
@@ -453,11 +453,11 @@ fn pair_56_pop_push_reuses_borrowed_slot() {
         let source = format!(
             r#"
 import std::collections::Array;
-fn write(x: &mut {ty}, a: Array<{ty}>) {{
+fn write(x: &mut {ty}, a: &mut Array<{ty}>) {{
     let old = a.pop(); gc_collect(); a.push({constructor}(2)); gc_minor_collect();
     println(x.unwrap()); x = {constructor}(99); println(old.unwrap());
 }}
-fn main() {{ let a: Array<{ty}> = [{constructor}(1)]; write(&a[0], a); println(a[0].unwrap()); }}
+fn main() {{ let mut a: Array<{ty}> = [{constructor}(1)]; write(&a[0], &a); println(a[0].unwrap()); }}
 "#
         );
         let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_GC_STRESS", "all")]);
@@ -472,13 +472,13 @@ fn pair_57_multiple_pops_preserve_borrowed_high_slot() {
         let source = format!(
             r#"
 import std::collections::Array;
-fn replace(a: Array<{ty}>) -> i64 {{
+fn replace(a: &mut Array<{ty}>) -> i64 {{
     a.pop(); a.pop(); gc_collect(); a.push({constructor}(3));
     gc_minor_collect(); a.push({constructor}(4)); return 0;
 }}
 fn pause(n: i64) -> i64 {{ yield(); gc_minor_collect(); return n; }}
 fn write(x: &mut {ty}, ignored: i64) {{ println(x.unwrap()); x = {constructor}(99); }}
-fn main() {{ let a: Array<{ty}> = [{constructor}(1), {constructor}(2)]; write(&a[1], pause(replace(a))); println(a[0].unwrap()); println(a[1].unwrap()); }}
+fn main() {{ let mut a: Array<{ty}> = [{constructor}(1), {constructor}(2)]; write(&a[1], pause(replace(&a))); println(a[0].unwrap()); println(a[1].unwrap()); }}
 "#
         );
         let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_GC_STRESS", "all")]);

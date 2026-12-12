@@ -20,6 +20,9 @@ mod completed_results;
 #[path = "integration/leaf_closure_return.rs"]
 mod leaf_closure_return;
 
+#[path = "integration/array_argument_access.rs"]
+mod array_argument_access;
+
 #[path = "integration/packed_byte_arrays.rs"]
 mod packed_byte_arrays;
 

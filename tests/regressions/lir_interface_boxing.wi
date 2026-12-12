@@ -111,7 +111,7 @@ fn reassigned(label: String, n: i64) -> Named {
 
 // Array element stores: `push` and index-assign both box, and the array handle
 // has to stay rooted across those allocations.
-fn collected(xs: Array<Named>, label: String, n: i64) -> i64 {
+fn collected(xs: &mut Array<Named>, label: String, n: i64) -> i64 {
     xs.push(new Item(label));
     xs.push(new Tag(n));
     xs[0] = new Item(label + "!");
@@ -236,8 +236,8 @@ fn main() {
     println(describe(repointed(held("beta", 8), "gamma")));
     println(describe(pairedUp("delta", 9)));
 
-    let entries: Array<Named> = [wrapped("one"), tagged(2)];
-    println(collected(entries, "three", 4));
+    let mut entries: Array<Named> = [wrapped("one"), tagged(2)];
+    println(collected(&entries, "three", 4));
     println(listed(new Roster(entries)));
 
     // `main` itself is on the LIR path, so it may not call `.name()` on a

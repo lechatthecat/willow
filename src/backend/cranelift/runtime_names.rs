@@ -20,7 +20,7 @@ thread_local! {
     static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn render(name: &str, instances: &HashMap<String, String>) -> String {
+pub(super) fn render(name: &str, instances: &HashMap<String, String>) -> String {
     let mut result = String::with_capacity(name.len());
     for (index, segment) in QualifiedName::new(name).segments().enumerate() {
         if index != 0 {

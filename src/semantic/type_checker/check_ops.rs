@@ -658,6 +658,9 @@ impl TypeChecker {
     /// property must be `static mut`, the value must match its type, and
     /// visibility must allow the write.
     pub(super) fn check_static_field_assign(&mut self, s: &StaticFieldAssignStmt) {
+        self.local
+            .array_access
+            .require_deep_write(s.value.id(), s.span);
         let Some(resolved) = self.resolve_static_call_class_name(&s.class, s.span) else {
             self.check_expr(&s.value);
             return;

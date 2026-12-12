@@ -1,9 +1,9 @@
 import std::collections::Array;
 import std::collections::Map;
 
-fn add(values: Array<i64>, amount: i64) {
-    sleep(1);
-    values[0] = values[0] + amount;
+fn add(values: Array<i64>, amount: i64) -> i64 {
+    yield();
+    return values[0] + amount;
 }
 
 fn put(values: Map<String, i64>) {
@@ -14,15 +14,17 @@ fn put(values: Map<String, i64>) {
 fn main() {
     let first = [10];
     let alias = first;
-    add(first, 1);
+    first[0] = add(first, 1);
     println(alias[0]);
 
     let second = [20];
     let left = spawn add(first, 2);
     let right = spawn add(second, 3);
-    left.join();
+    let first_result = left.join();
+    first[0] = first_result;
     println(first[0]);
-    right.join();
+    let second_result = right.join();
+    second[0] = second_result;
     println(second[0]);
 
     let values: Map<String, i64> = Map::new();

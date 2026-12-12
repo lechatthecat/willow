@@ -8,7 +8,12 @@ use super::*;
 )]
 fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
     &[
+        (
+            "example/array_argument_access.wi",
+            "1\n1\n9\n2\n100\n9\n77\n9\n",
+        ),
         ("example/array_bulk_init.wi", "bulk initialization ok\n"),
+        ("example/proof_recovery.wi", "42\n"),
         ("example/async_fault_location.wi", "located=true\n"),
         ("example/channel_handoff.wi", "10000\n42\n"),
         (

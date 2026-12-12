@@ -88,7 +88,7 @@ fn nonnegative_induction_faults_and_signed_remainders() {
     let mut expected = String::new();
     for (k, (body, output)) in cases.iter().enumerate() {
         // Recovery lives in the caller so the callee still exercises optimization.
-        source.push_str(&format!("fn case{k}(a: Array<i64>) {{ {body} }} fn recover{k}() {{ defer match recover() {{ Some(e) => println(e.message), None => {{}} }} case{k}([1,2,3]); }}"));
+        source.push_str(&format!("fn case{k}(a: &mut Array<i64>) {{ {body} }} fn recover{k}() {{ defer match recover() {{ Some(e) => println(e.message), None => {{}} }} let mut a = [1,2,3]; case{k}(&a); }}"));
         calls.push_str(&format!("recover{k}();"));
         expected.push_str(output);
         expected.push('\n');

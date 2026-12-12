@@ -1,0 +1,231 @@
+use super::*;
+
+fn errors(source: &str) -> Vec<Diagnostic> {
+    let source = format!("import std::collections::Array; {source}");
+    let (program, errors) =
+        crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap()).parse();
+    assert!(errors.is_empty(), "{source}: {errors:?}");
+    let mut checker = TypeChecker::new();
+    crate::register_prelude(&mut checker).unwrap();
+    checker.check_program(&program);
+    checker
+        .errors
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect()
+}
+
+#[test]
+fn array_argument_access_rejects_alias_writes() {
+    for body in [
+        "a[0] = 2;",
+        "let b = a; b[0] = 2;",
+        "let mut b = a; b[0] = 2;",
+        "let mut b = [0]; if true { b = a; } b[0] = 2;",
+        "let mut b = [0]; while false { b[0] = 2; b = a; }",
+        "a.push(2);",
+        "a.pop();",
+        "a.fill(2);",
+        "a.insert(0, 2);",
+        "a.remove(0);",
+        "a.swap(0, 0);",
+        "a.sort();",
+        "a.sort_by(|x: i64, y: i64| x < y);",
+        "let b = identity(a); b[0] = 2;",
+        "let b = true ? a : [0]; b[0] = 2;",
+        "let b = match true { true => a, false => [0] }; b[0] = 2;",
+        "let b = [a]; b[0][0] = 2;",
+        "let b = [a]; for row in b { row[0] = 2; }",
+        "let b: Option<Array<i64>> = Some(a); match b { Some(row) => { row[0] = 2; }, None => {} };",
+        "let f = || { a[0] = 2; }; f();",
+        "let b = a; let f = || { b[0] = 2; }; f();",
+        "let f = || a; let b = f(); b[0] = 2;",
+        "let b: Array<Array<i64>> = []; b.push(a); b[0][0] = 2;",
+        "let b = [[0]]; b[0] = a; b[0][0] = 2;",
+        "let mut b = a; change(&b);",
+        "write(&a[0]);",
+        "let b = [a]; let row = b[0]; change(&b[0]);",
+        "let b = new Holder(a); b.a[0] = 2;",
+        "let b = new Holder([0]); b.a = a;",
+    ] {
+        for mode in ["", "&"] {
+            let source = format!(
+                "fn identity(a: Array<i64>) -> Array<i64> {{ a }} fn change(a: &mut Array<i64>) {{ a[0] = 2; }} fn write(x: &mut i64) {{ x = 2; }} class Holder {{ pub a: Array<i64>; }} fn test(a: {mode}Array<i64>) {{ {body} }}"
+            );
+            let errors = errors(&source);
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.message.contains("read-only array argument")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_argument_access_accepts_reads_and_explicit_writes() {
+    for source in [
+        "fn test(a: Array<i64>) -> i64 { a[0] }",
+        "fn test(a: &Array<i64>) -> i64 { a[0] }",
+        "fn test(a: Array<i64>) -> i64 { a.len() }",
+        "fn test(a: Array<i64>) { let b = a; println(b[0]); }",
+        "fn test(a: Array<i64>) { for n in a { println(n); } }",
+        "fn read(a: Array<i64>) -> i64 { a[0] } fn test(a: Array<i64>) -> i64 { read(a) }",
+        "fn test(a: Array<i64>) { let b = a.slice(0, 1); b[0] = 2; }",
+        "fn test(a: Array<i64>) { let b = a.concat([3]); b[0] = 2; }",
+        "fn test(a: Array<i64>) { println(a.contains(2)); let index = a.index_of(2); println(a.content_equals([1])); }",
+        "fn test(a: &mut Array<i64>) { a[0] = 2; a.push(3); } fn main() { let mut a = [1]; test(&a); }",
+        "fn test(a: &mut Array<i64>) { let b = a; b[0] = 2; }",
+        "fn test(a: Array<i64>) { let b = [0]; b[0] = 2; }",
+        "fn test(a: Array<i64>) { let a = [0]; a[0] = 2; }",
+        "fn test(a: Array<i64>) { let f = || a[0]; println(f()); }",
+        "fn test(a: Array<i64>) { let b = a.freeze(); println(b[0]); }",
+        "fn test(a: Array<Array<i64>>) -> Array<Array<i64>> { a.concat(a) }",
+        "fn test(a: Array<i64>) -> i64 { let b: Option<Array<i64>> = Some(a); b.unwrap()[0] }",
+        "fn read(f: fn() -> i64) -> i64 { f() } fn test(a: Array<i64>) -> i64 { read(|| a[0]) }",
+        "fn test(a: Array<i64>) -> Array<Array<i64>> { let result: Array<Array<i64>> = []; result.push(a); result }",
+        "fn test(a: &mut [i64; 1]) { a[0] = 2; } fn main() { let mut a: [i64; 1] = [1]; test(&a); }",
+    ] {
+        let errors = errors(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn array_argument_access_graph_scales_with_alias_edges() {
+    for count in [16, 64, 256] {
+        let mut source = String::from("fn test(a: Array<i64>) { let a0 = a;");
+        for i in 1..count {
+            source.push_str(&format!("let a{i} = a{};", i - 1));
+        }
+        source.push_str(&format!("a{}[0] = 2; }}", count - 1));
+        EDGE_VISITS.set(0);
+        assert!(
+            errors(&source)
+                .iter()
+                .any(|d| d.message.contains("read-only array argument"))
+        );
+        let visits = EDGE_VISITS.get();
+        assert!(visits <= 4 * count + 8, "count={count}, edges={visits}");
+        println!("aliases={count} propagated_edges={visits}");
+    }
+}
+
+#[test]
+fn array_argument_access_escape_boundaries() {
+    for source in [
+        "class Holder { pub a: Array<i64>; } class Mutator { pub n: i64; pub init(self, h: Holder) { h.a[0] = 2; self.n = 0; } } fn bad(a: Array<i64>) { let h = new Holder(a); let m = new Mutator(h); }",
+        "class Globals { pub static mut a: Array<i64> = []; } fn bad(a: Array<i64>) { Globals::a = a; }",
+        "fn bad(a: Array<i64>) { let m = Mutex::new(a); lock m as b { b[0] = 2; } }",
+        "fn bad(a: Array<i64>, ch: Channel<Array<i64>>) { select { ch.send(a) => {} } }",
+        "fn consume(@sending a: Array<i64>) { a[0] = 2; } fn bad(a: Array<i64>) { consume(a); }",
+        "class Holder { pub static f: fn(Array<i64>) = |a: Array<i64>| { a[0] = 2; }; }",
+        "fn bad(a: [i64; 1]) { a[0] = 2; }",
+        "fn replace(slot: &mut Array<i64>, input: Array<i64>) { slot = input; } fn bad(a: Array<i64>) { let mut b = [0]; replace(&b, a); b[0] = 2; }",
+        "class Holder { pub a: Array<i64>; } fn replace(slot: &mut Holder, input: Array<i64>) { slot = new Holder(input); } fn bad(a: Array<i64>) { let mut b = new Holder([0]); replace(&b, a); b.a[0] = 2; }",
+        "fn bad(a: Array<Array<i64>>) { let copy = a.slice(0, 1); copy[0][0] = 2; }",
+        "fn bad(a: Array<i64>) { let wrapped: Option<Array<i64>> = Some(a); wrapped.unwrap()[0] = 2; }",
+    ] {
+        let errors = errors(source);
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.message.contains("read-only array argument")),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_fanout_and_reference_outputs_scale() {
+    for count in [8, 32, 128] {
+        let params = (0..count)
+            .map(|i| format!("b{i}: &mut Array<i64>,"))
+            .collect::<String>();
+        let stores = (0..count)
+            .map(|i| format!("b{i} = input;"))
+            .collect::<String>();
+        let locals = (0..count)
+            .map(|i| format!("let mut b{i} = [0];"))
+            .collect::<String>();
+        let args = (0..count).map(|i| format!("&b{i},")).collect::<String>();
+        let source = format!(
+            "fn spread({params} input: Array<i64>) {{ {stores} }} fn test(a: Array<i64>) {{ {locals} spread({args} a); b0[0] = 2; }}"
+        );
+        EDGE_VISITS.set(0);
+        assert!(
+            errors(&source)
+                .iter()
+                .any(|d| d.message.contains("read-only array argument"))
+        );
+        let visits = EDGE_VISITS.get();
+        assert!(visits <= 32 * count + 32, "count={count}, edges={visits}");
+        println!("reference_outputs={count} propagated_edges={visits}");
+    }
+}
+
+#[test]
+fn array_argument_access_fresh_outer_storage_retains_contained_access() {
+    for constructor in [
+        "[a]",
+        "Array::with_len(1, a)",
+        "Array<Array<i64>>::with_len(1, a)",
+    ] {
+        for mode in ["", "&"] {
+            let prefix = format!("fn test(a: {mode}Array<i64>) {{ let rows = {constructor};");
+            let accepted = format!("{prefix} rows[0] = [9]; }}");
+            assert!(
+                errors(&accepted).is_empty(),
+                "{accepted}: {:?}",
+                errors(&accepted)
+            );
+            for write in ["rows[0][0] = 9;", "let inner = rows[0]; inner.push(9);"] {
+                let rejected = format!("{prefix} {write} }}");
+                assert!(
+                    errors(&rejected)
+                        .iter()
+                        .any(|d| d.message.contains("read-only array argument")),
+                    "{rejected}"
+                );
+            }
+        }
+    }
+    for source in [
+        "fn test<T>(a: Array<T>, value: T) { let rows = Array<Array<T>>::with_len(1, a); rows[0] = [value]; }",
+        "import std::collections::Array as Rows; fn test(a: Array<i64>) { let rows = Rows::with_len(1, a); rows[0] = [9]; }",
+        "class Holder { pub a: Array<i64>; } fn test(a: Array<i64>) { let h = new Holder(a); let rows = Array<Holder>::with_len(1, h); rows[0] = new Holder([9]); }",
+    ] {
+        assert!(errors(source).is_empty(), "{source}: {:?}", errors(source));
+    }
+    for source in [
+        "class Holder { pub a: Array<i64>; } fn test(a: Array<i64>) { let h = new Holder(a); let rows = Array<Holder>::with_len(1, h); rows[0].a[0] = 9; }",
+        "class Other { pub static fn with_len(n: i64, a: Array<i64>) -> Array<i64> { a } } fn test(a: Array<i64>) { let alias = Other::with_len(1, a); alias[0] = 9; }",
+    ] {
+        assert!(
+            errors(source)
+                .iter()
+                .any(|d| d.message.contains("read-only array argument")),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_fresh_constructor_edges_scale() {
+    for count in [16, 64, 256] {
+        let mut source = String::from("fn test(a: Array<i64>) {");
+        for i in 0..count {
+            source.push_str(&format!(
+                "let rows{i} = Array::with_len(1, a); rows{i}[0] = [9];"
+            ));
+        }
+        source.push('}');
+        EDGE_VISITS.set(0);
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let visits = EDGE_VISITS.get();
+        assert!(visits <= 12 * count + 8, "count={count}, edges={visits}");
+        println!("fresh_constructors={count} propagated_edges={visits}");
+    }
+}

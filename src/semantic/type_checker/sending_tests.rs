@@ -1,7 +1,7 @@
 //! `@sending` ownership contracts: fresh results and consumed parameters.
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
 
-const PRELUDE: &str = "import std::collections::Array;\nclass Res { pub grads: Array<f64>; pub n: i64; }\nclass Holder { pub a: Array<i64>; }\nclass G { pub static mut SHARED: Array<i64> = []; }\nfn opaque(a: Array<i64>) { let retained = || a[0]; }\nfn plain() -> Array<i64> { return [1]; }\n@sending fn fresh() -> Array<i64> { return [1, 2]; }\n@sending fn fresh_res(n: i64) -> Result<Res, String> {\n    let g: Array<f64> = [];\n    for i in 0..n { g.push(1.0); }\n    return Ok(new Res(g, n));\n}\n@sending fn maybe() -> Option<Array<i64>> { return Some([3]); }\n@sending fn nested() -> Result<Option<Array<i64>>, String> { return Ok(Some([4])); }\nfn give(@sending a: Array<i64>, c: Channel<Array<i64>>) { c.send(a); }\nfn take(a: Array<i64>) { a[0] = 7; }\n";
+const PRELUDE: &str = "import std::collections::Array;\nclass Res { pub grads: Array<f64>; pub n: i64; }\nclass Holder { pub a: Array<i64>; }\nclass G { pub static mut SHARED: Array<i64> = []; }\nfn opaque(a: Array<i64>) { let retained = || a[0]; }\nfn plain() -> Array<i64> { return [1]; }\n@sending fn fresh() -> Array<i64> { return [1, 2]; }\n@sending fn fresh_res(n: i64) -> Result<Res, String> {\n    let g: Array<f64> = [];\n    for i in 0..n { g.push(1.0); }\n    return Ok(new Res(g, n));\n}\n@sending fn maybe() -> Option<Array<i64>> { return Some([3]); }\n@sending fn nested() -> Result<Option<Array<i64>>, String> { return Ok(Some([4])); }\nfn give(@sending a: Array<i64>, c: Channel<Array<i64>>) { c.send(a); }\nfn take(a: Array<i64>) { let observed = a[0]; }\n";
 
 fn errors(source: &str) -> Vec<Diagnostic> {
     let source = format!("{PRELUDE}\n{source}");

@@ -1,0 +1,30 @@
+import std::collections::Array;
+
+fn first(values: Array<i64>) -> i64 { return values[0]; }
+fn count(values: &Array<i64>) -> i64 { return values.len(); }
+fn update(values: &mut Array<i64>) {
+    values[0] = 9;
+    values.push(10);
+}
+fn independent(values: Array<i64>) -> Array<i64> {
+    let copy = values.slice(0, values.len());
+    copy[0] = 100;
+    return copy;
+}
+fn replace_outer<T>(values: Array<T>, value: T) -> T {
+    let rows = Array<Array<T>>::with_len(1, values);
+    rows[0] = [value];
+    return rows[0][0];
+}
+fn main() {
+    let mut values = [1];
+    println(first(values));
+    println(count(&values));
+    update(&values);
+    println(values[0]);
+    println(values.len());
+    println(independent(values)[0]);
+    println(values[0]);
+    println(replace_outer(values, 77));
+    println(values[0]);
+}

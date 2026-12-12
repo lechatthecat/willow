@@ -13,9 +13,9 @@ fn add(buffer: Buffer, amount: i64) {
     buffer.values[0] = buffer.values[0] + amount;
 }
 
-fn increment(values: Array<i64>) {
-    sleep(1);
-    values[0] = values[0] + 1;
+fn increment(values: Array<i64>) -> i64 {
+    yield();
+    return values[0] + 1;
 }
 
 fn main() {
@@ -30,6 +30,6 @@ fn main() {
     println(first.values[0]);
     right.join();
     println(second.values[0]);
-    increment(first.values);
+    first.values[0] = increment(first.values);
     println(alias[0]);
 }

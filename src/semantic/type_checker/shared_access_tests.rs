@@ -9,7 +9,7 @@ class Holder { pub cell: Cell; }
 class Immutable { pub n: i64; }
 fn change(c: Cell) { c.set(1); }
 fn nested(h: Holder) { h.cell.set(1); }
-fn array(xs: Array<i64>) { xs[0] = 1; }
+fn array(xs: Array<i64>) { let observed = xs[0]; }
 fn locked(m: Mutex<Cell>) { lock m as c { c.set(1); } }
 fn receive(ch: Channel<Cell>) { let c = ch.recv(); c.set(1); }
 fn read(c: Immutable) -> i64 { return c.n; }

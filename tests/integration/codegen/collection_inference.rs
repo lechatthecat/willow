@@ -436,21 +436,21 @@ fn main() {
 fn empty_arrays_resolution_native() {
     let source = r#"
 import std::collections::Array;
-fn value(xs: Array<i64>) -> i64 { xs.push(7); return 9; }
-fn index(xs: Array<i64>) -> i64 { xs.push(11); return 0; }
+fn value(xs: &mut Array<i64>) -> i64 { xs.push(7); return 9; }
+fn index(xs: &mut Array<i64>) -> i64 { xs.push(11); return 0; }
 fn items(xs: Array<i64>) -> Array<i64> { return [13]; }
-fn replace(xs: Array<i64>) -> Array<i64> { xs.push(2); return [3]; }
+fn replace(xs: &mut Array<i64>) -> Array<i64> { xs.push(2); return [3]; }
 fn main() {
-    let pushed = [];
-    pushed.push(value(pushed));
+    let mut pushed = [];
+    pushed.push(value(&pushed));
     println(pushed[0]); println(pushed[1]);
-    let indexed = [];
-    println(indexed[index(indexed)]);
-    let assigned = [];
-    assigned[0] = value(assigned);
+    let mut indexed = [];
+    println(indexed[index(&indexed)]);
+    let mut assigned = [];
+    assigned[0] = value(&assigned);
     println(assigned[0]);
     let mut replaced = [];
-    replaced = replace(replaced);
+    replaced = replace(&replaced);
     println(replaced[0]);
     let branch = [];
     let chosen = true ? branch : items(branch);
@@ -564,20 +564,20 @@ fn empty_arrays_boundaries_generic_native() {
     let source = r#"
 import std::collections::Array;
 import std::option::Option;
-fn val(xs: Array<i64>) -> i64 { xs.push(7); return 1; }
-fn take<T>(xs: Array<T>, x: T) { xs.push(x); }
-fn reverse<T>(x: T, xs: Array<T>) { xs.push(x); }
-fn shared<T>(xs: &Array<T>, x: T) { xs.push(x); }
-fn shared_reverse<T>(x: T, xs: &Array<T>) { xs.push(x); }
+fn val(xs: &mut Array<i64>) -> i64 { xs.push(7); return 1; }
+fn take<T>(xs: &mut Array<T>, x: T) { xs.push(x); }
+fn reverse<T>(x: T, xs: &mut Array<T>) { xs.push(x); }
+fn shared<T>(xs: &Array<T>, x: T) { println(xs.len()); }
+fn shared_reverse<T>(x: T, xs: &Array<T>) { println(xs.len()); }
 fn mutable<T>(xs: &mut Array<T>, x: T) { xs.push(x); }
 fn mutable_reverse<T>(x: T, xs: &mut Array<T>) { xs.push(x); }
 fn main() {
-    let a = []; take(a, val(a)); println(a[1]);
-    let b = []; reverse(val(b), b); println(b[1]);
-    let c = []; shared(&c, val(c)); println(c[1]);
-    let d = []; shared_reverse(val(d), &d); println(d[1]);
-    let mut e = []; mutable(&e, val(e)); println(e[1]);
-    let mut f = []; mutable_reverse(val(f), &f); println(f[1]);
+    let mut a = []; take(&a, val(&a)); println(a[1]);
+    let mut b = []; reverse(val(&b), &b); println(b[1]);
+    let mut c = []; shared(&c, val(&c)); println(c[0]);
+    let mut d = []; shared_reverse(val(&d), &d); println(d[0]);
+    let mut e = []; mutable(&e, val(&e)); println(e[1]);
+    let mut f = []; mutable_reverse(val(&f), &f); println(f[1]);
     println((true ? a : a)[0]);
     println((match true { true => a, false => a })[0]);
     for x in (true ? a : a) { println(x); }
@@ -591,7 +591,7 @@ fn main() {
     for run in [compile_and_run, compile_and_run_release] {
         let (out, ok) = run(source);
         assert!(ok, "{out}");
-        assert_eq!(out, "1\n1\n1\n1\n1\n1\n7\n7\n7\n1\n7\n1\n9\n");
+        assert_eq!(out, "1\n1\n1\n7\n1\n7\n1\n1\n7\n7\n7\n1\n7\n1\n9\n");
     }
 }
 
@@ -628,9 +628,9 @@ fn empty_arrays_boundaries_generic_conflicts() {
 fn empty_arrays_dependencies_native() {
     let source = r#"
 import std::collections::Array;
-fn val(xs: Array<i64>) -> i64 { xs.push(7); return 0; }
-fn take<T>(xs: Array<T>, x: T) { xs.push(x); }
-fn reverse<T>(x: T, xs: Array<T>) { xs.push(x); }
+fn val(xs: &mut Array<i64>) -> i64 { xs.push(7); return 0; }
+fn take<T>(xs: &mut Array<T>, x: T) { xs.push(x); }
+fn reverse<T>(x: T, xs: &mut Array<T>) { xs.push(x); }
 fn main() {
     let len_values = [];
     println(((true ? len_values : len_values).len() == 0 ? len_values : len_values).len());
@@ -641,20 +641,20 @@ fn main() {
     match true { true => xs, false => xs };
     xs.push(1);
     println(xs[0]);
-    let indexed = [];
-    println((true ? indexed : indexed)[val(indexed)]);
-    let matched = [];
-    println((match true { true => matched, false => matched })[val(matched)]);
-    let assigned = [];
-    (true ? assigned : assigned)[val(assigned)] = 2;
+    let mut indexed = [];
+    println((true ? indexed : indexed)[val(&indexed)]);
+    let mut matched = [];
+    println((match true { true => matched, false => matched })[val(&matched)]);
+    let mut assigned = [];
+    (true ? assigned : assigned)[val(&assigned)] = 2;
     println(assigned[0]);
-    let stored = [];
-    (match true { true => stored, false => stored })[0] = val(stored);
+    let mut stored = [];
+    (match true { true => stored, false => stored })[0] = val(&stored);
     println(stored[0]);
-    let a = []; take(true ? a : a, 3); println(a[0]);
-    let b = []; reverse(4, match true { true => b, false => b }); println(b[0]);
-    let c = []; take(match true { true => c, false => c }, val(c)); println(c[1]);
-    let d = []; reverse(val(d), true ? d : d); println(d[1]);
+    let a = []; let mut selected_a = true ? a : a; take(&selected_a, 3); println(a[0]);
+    let b = []; let mut selected_b = match true { true => b, false => b }; reverse(4, &selected_b); println(b[0]);
+    let mut c = []; let mut selected_c = match true { true => c, false => c }; take(&selected_c, val(&c)); println(c[1]);
+    let mut d = []; let mut selected_d = true ? d : d; reverse(val(&d), &selected_d); println(d[1]);
     let left = []; let right = [];
     true ? left : right;
     left.push(5); right.push(6);

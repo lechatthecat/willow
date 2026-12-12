@@ -803,11 +803,11 @@ fn reference_args_34_a_whole_binding_reference_in_a_branch() {
 fn reference_capture_keeps_original_array_buffer_after_later_argument_resize() {
     let source = r#"
 import std::collections::Array;
-fn grow(a: Array<i64>) -> i64 { a.push(2); gc_minor_collect(); return 0; }
+fn grow(a: &mut Array<i64>) -> i64 { a.push(2); gc_minor_collect(); return 0; }
 fn write(x: &mut i64, ignored: i64) { x = 99; }
 fn main() {
-    let a: Array<i64> = [1];
-    write(&a[0], grow(a));
+    let mut a: Array<i64> = [1];
+    write(&a[0], grow(&a));
     println(a[0]);
 }
 "#;
@@ -821,12 +821,12 @@ fn reference_capture_survives_resize_collection_and_await() {
     let source = r#"
 import std::collections::Array;
 class Point { pub n: i64; }
-fn grow(a: Array<Point>) -> i64 { a.push(new Point(23)); return 0; }
+fn grow(a: &mut Array<Point>) -> i64 { a.push(new Point(23)); return 0; }
 fn pause(n: i64) -> i64 { yield(); gc_minor_collect(); return n; }
 fn read(p: & Point, ignored: i64) -> i64 { gc_minor_collect(); return p.n; }
 fn main() {
-    let a: Array<Point> = [new Point(17)];
-    println(read(&a[0], pause(grow(a))));
+    let mut a: Array<Point> = [new Point(17)];
+    println(read(&a[0], pause(grow(&a))));
 }
 "#;
     let (out, ok) = compile_and_run_with_env(source, &[("WILLOW_GC_STRESS", "all")]);
@@ -840,7 +840,7 @@ fn reference_to_popped_array_slot_keeps_reassigned_object_alive() {
 import std::collections::Array;
 class Point { pub n: i64; }
 fn replace(p: &mut Point) { p = new Point(42); }
-fn use_slot(p: &mut Point, a: Array<Point>) {
+fn use_slot(p: &mut Point, a: &mut Array<Point>) {
     a.pop();
     replace(&p);
     gc_collect();
@@ -849,8 +849,8 @@ fn use_slot(p: &mut Point, a: Array<Point>) {
     println(other.n);
 }
 fn main() {
-    let a: Array<Point> = [new Point(17)];
-    use_slot(&a[0], a);
+    let mut a: Array<Point> = [new Point(17)];
+    use_slot(&a[0], &a);
     println(a.len());
 }
 "#;

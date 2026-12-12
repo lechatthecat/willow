@@ -398,6 +398,7 @@ impl TypeChecker {
         expected_closure: bool,
     ) -> (Type, Vec<String>) {
         let capture_errors_start = self.errors.len();
+        self.local.array_access.lambda_depth += 1;
         let previous_body = std::mem::replace(&mut self.local.current_body, lambda_body);
         if let Some(callable) = lambda_callable {
             // A lambda without call sites still owns a graph node; a missing
@@ -441,6 +442,7 @@ impl TypeChecker {
             capture_errors_start,
         );
         self.local.current_capture_declarations = capture_declarations;
+        self.local.array_access.lambda_depth -= 1;
         self.local.lexical_block_depth = saved_lexical;
         self.local.loop_depth = saved_loop;
         self.local.lock_depth = saved_lock;
@@ -955,6 +957,11 @@ impl TypeChecker {
                         self.check_pattern(Some(&step.scrutinee), &step.pattern, &ty)
                     };
                     let invalid = self.error_generation != errors_before;
+                    for binding in &bindings {
+                        self.local
+                            .array_access
+                            .extract(step.scrutinee.id(), binding.span);
+                    }
                     self.bind_checked_pattern(bindings, invalid);
                 }
             }
@@ -1010,6 +1017,11 @@ impl TypeChecker {
 
             // Check invalid arms too, but their bindings cannot constrain types.
             self.symbols.push_scope();
+            for binding in &bindings {
+                self.local
+                    .array_access
+                    .extract(m.scrutinee.id(), binding.span);
+            }
             self.bind_checked_pattern(bindings, invalid_pattern);
             self.check_match_guards(&arm.guard, checked);
             let errors_before_body = self.error_generation;

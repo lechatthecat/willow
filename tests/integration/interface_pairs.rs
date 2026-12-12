@@ -132,7 +132,7 @@ perspective!(
 
 perspective!(
     iface_pair_18_reference_array_growth,
-    r#"fn grow(a: Array<Value>) -> i64 { let v: Value = new Number(2); a.push(v); gc_minor_collect(); return 0; } fn write(v: &mut Value, ignored: i64) { v = new Number(83); println(v.get()); } fn main() { let a: Array<Value> = [new Number(1)]; write(&a[0], grow(a)); println(a[0].get()); }"#,
+    r#"fn grow(a: &mut Array<Value>) -> i64 { let v: Value = new Number(2); a.push(v); gc_minor_collect(); return 0; } fn write(v: &mut Value, ignored: i64) { v = new Number(83); println(v.get()); } fn main() { let mut a: Array<Value> = [new Number(1)]; write(&a[0], grow(&a)); println(a[0].get()); }"#,
     "83\n1\n"
 );
 
@@ -336,7 +336,7 @@ perspective!(
         pub fn get(self) -> i64 { return self.n + 100; }
         pub fn copy(self) -> Other { return new Other(self.n); }
     }
-    fn write(v: &mut Value, a: Array<Value>) {
+    fn write(v: &mut Value, a: &mut Array<Value>) {
         let old = a.pop(); gc_collect();
         let replacement: More = new Other(2);
         let wide: Value = replacement;
@@ -346,8 +346,8 @@ perspective!(
         println(old.get());
     }
     fn main() {
-        let a: Array<Value> = [new Number(1)];
-        write(&a[0], a);
+        let mut a: Array<Value> = [new Number(1)];
+        write(&a[0], &a);
         println(a[0].get());
         a[0] = new Number(7);
         gc_collect(); println(a[0].get());
@@ -381,19 +381,19 @@ fn iface_pair_owned_growth_shapes() {
         for count in [4, 16, 128] {
             let source = format!(
                 r#"
-fn grow(a: Array<{ty}>) -> i64 {{
+fn grow(a: &mut Array<{ty}>) -> i64 {{
     let mut i = 0;
     while i < {count} * 4 {{ a.push({value}); i += 1; }}
     gc_minor_collect(); return 0;
 }}
 fn replace(x: &mut {ty}, ignored: i64) {{ x = {replacement}; }}
 fn main() {{
-    let a: Array<{ty}> = [];
+    let mut a: Array<{ty}> = [];
     let mut i = 0;
     while i < {count} {{ a.push({value}); i += 1; }}
     gc_collect();
     let frozen = a.freeze();
-    replace(&a[0], grow(a));
+    replace(&a[0], grow(&a));
     gc_collect();
     println(a[0].{read}); println(frozen[0].{read});
     let popped = a.pop(); a.push({value}); gc_minor_collect();

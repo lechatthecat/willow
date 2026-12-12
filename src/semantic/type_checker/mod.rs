@@ -76,6 +76,7 @@ mod send_sync;
 #[cfg(test)]
 mod string_pattern_tests;
 pub(crate) use send_sync::suggestion_loan_types;
+mod array_access;
 mod static_sharing;
 #[cfg(test)]
 mod subclass_constructor_tests;
@@ -1251,6 +1252,7 @@ impl TypeChecker {
                 // Place checking bypasses check_expr, but the argument still
                 // needs its authoritative type when lowered as a reference.
                 self.expr_types.insert(expr.id(), var_info.ty.clone());
+                self.record_array_access(expr, &var_info.ty);
                 Some(ReferencePlaceInfo {
                     name: name.clone(),
                     ty: var_info.ty,

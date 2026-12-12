@@ -307,15 +307,16 @@ fn owned_task_loans_resolved_call_forms() {
     let source = r#"
 import std::collections::Array;
 class Worker {
-    pub fn add(self, a: Array<i64>) { a[0] = a[0] + 1; }
-    pub static fn twice(a: Array<i64>) { a[0] = a[0] * 2; }
+    pub fn add(self, a: Array<i64>) -> i64 { return a[0] + 1; }
+    pub static fn twice(a: Array<i64>) -> i64 { return a[0] * 2; }
 }
 fn main() {
     let a = [20];
     let worker = new Worker();
-    worker.add(a);
+    a[0] = worker.add(a);
     let t = spawn Worker::twice(a);
-    t.join();
+    let result = t.join();
+    a[0] = result;
     println(a[0]);
 }
 "#;
@@ -326,14 +327,13 @@ fn main() {
 
 #[test]
 fn owned_task_loans_imported_callee_and_escape_contract() {
-    let worker =
-        "import std::collections::Array; pub fn add(a: Array<i64>) { sleep(0); a[0] = a[0] + 1; }";
+    let worker = "import std::collections::Array; pub fn add(a: &mut Array<i64>) { yield(); a[0] = a[0] + 1; }";
     let (output, ok) = compile_temp_project_and_run(
         &[
             ("worker.wi", worker),
             (
                 "main.wi",
-                "import worker; fn main() { let a = [41]; worker::add(a); println(a[0]); }",
+                "import worker; fn main() { let mut a = [41]; worker::add(&a); println(a[0]); }",
             ),
         ],
         "main.wi",

@@ -412,6 +412,7 @@ impl TypeChecker {
         self.record_static_target(expr);
         self.expr_types.insert(expr.id(), ty.clone());
         self.register_empty_array_value(expr, &ty);
+        self.record_array_access(expr, &ty);
         ty
     }
 
@@ -1559,6 +1560,21 @@ impl TypeChecker {
         place: ReferencePlaceInfo,
     ) {
         let mut place = place;
+        self.record_array_access(&arg.expr, &place.ty);
+        if require_mutable {
+            self.local
+                .array_access
+                .require_deep_write(arg.expr.id(), arg.span);
+            match &arg.expr.kind {
+                ExprKind::Index { array, .. } => {
+                    self.local.array_access.require_write(array.id(), arg.span)
+                }
+                ExprKind::FieldAccess { object, .. } => {
+                    self.local.array_access.require_write(object.id(), arg.span)
+                }
+                _ => {}
+            }
+        }
         if let Expr {
             kind: ExprKind::Var { name },
             ..

@@ -39,7 +39,7 @@ fn fill_through(xs: &mut Array<i64>, n: i64) {
     }
 }
 
-fn fill_with_defer(xs: Array<i64>) {
+fn fill_with_defer(xs: &mut Array<i64>) {
     defer println("filled");
     let mut i: i64 = 0;
     while i < xs.len() {
@@ -158,8 +158,8 @@ fn sync_cases() {
     println(check(through));
 
     // 13. A store loop in a function with a defer.
-    let deferred: Array<i64> = [0, 0, 0, 0];
-    fill_with_defer(deferred);
+    let mut deferred: Array<i64> = [0, 0, 0, 0];
+    fill_with_defer(&deferred);
     println(check(deferred));
 
     // 14. A lambda that captures and stores.

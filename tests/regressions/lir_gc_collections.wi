@@ -56,7 +56,7 @@ fn snapshot(m: Map<String, i64>) -> FrozenMap<String, i64> {
     return g;
 }
 
-fn frozen_widths(words: Array<String>) -> FrozenArray<String> {
+fn frozen_widths(words: &mut Array<String>) -> FrozenArray<String> {
     words.push("tail");
     return words.freeze();
 }
@@ -108,8 +108,8 @@ fn main() {
     println(frozen.contains("added-after"));
     println(m.len());
 
-    let parts: Array<String> = ["a", "b"];
-    let joined = frozen_widths(parts);
+    let mut parts: Array<String> = ["a", "b"];
+    let joined = frozen_widths(&parts);
     println(joined.len());
     println(concat_all(joined));
 

@@ -376,8 +376,8 @@ fn array_reference_store_sites_match_scalar_store_runtime_calls() {
     let counts = |element: &str, array: &str, value: &str, sites: usize| {
         let source = format!(
             "import std::collections::Array; class Node {{ pub v: i64; }} \
-             fn work(xs: Array<{element}>, n: {element}, i: i64) {{ {} }} \
-             fn main() {{ work({array}, {value}, 0); }}",
+             fn work(xs: &mut Array<{element}>, n: {element}, i: i64) {{ {} }} \
+             fn main() {{ let mut xs = {array}; work(&xs, {value}, 0); }}",
             "xs[i] = n;".repeat(sites),
         );
         let names = compile_and_collect_panic_events_mode(&source, &[], true);

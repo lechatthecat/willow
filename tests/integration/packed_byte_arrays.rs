@@ -38,7 +38,7 @@ fn packed_byte_arrays_operations_and_generic_storage() {
 import std::collections::Array;
 fn identity<T>(a: Array<T>) -> Array<T> { return a; }
 fn make<T>(value: T) -> Array<T> { return Array<T>::with_len(3, value); }
-fn add<T>(a: Array<T>, value: T) { a.push(value); }
+fn add<T>(a: &mut Array<T>, value: T) { a.push(value); }
 class Box<T> { pub values: Array<T>; }
 fn main() {
  let empty = Array<u8>::new(); println(empty.len());
@@ -56,8 +56,8 @@ fn main() {
  let reversed: Array<u8> = [0, 128, 255]; println(a.content_equals(reversed));
  a.sort(); println(a.content_equals(reversed));
  a.fill(42); println(a.to_string());
- let grown: Array<u8> = [];
- for i in 0..257 { add<u8>(grown, i.wrapping_to_u8()); }
+ let mut grown: Array<u8> = [];
+ for i in 0..257 { add<u8>(&grown, i.wrapping_to_u8()); }
  let mut sum = 0; for v in grown { sum += v.to_i64(); }
  println(sum); println(grown.len()); println(grown.pop());
  grown.push(255); println(grown[255]); println(grown[256]);
@@ -82,18 +82,18 @@ fn packed_byte_arrays_async_and_captured_owner() {
     modes(
         r#"
 import std::collections::Array;
-fn modify(values: Array<u8>) {
+fn modify(values: &mut Array<u8>) {
  sleep(1); values.push(255); gc_minor_collect(); values[0] = 128;
 }
 fn produce() -> Array<u8> { sleep(1); return [0, 200, 255]; }
-fn growing(values: Array<u8>) -> u8 { values.push(9); gc_minor_collect(); gc_collect(); return 77; }
+fn growing(values: &mut Array<u8>) -> u8 { values.push(9); gc_minor_collect(); gc_collect(); return 77; }
 fn set(value: &mut u8, next: u8) { gc_minor_collect(); value = next; }
 fn main() {
- let fresh: Array<u8> = [0]; modify(fresh);
+ let mut fresh: Array<u8> = [0]; modify(&fresh);
  println(fresh.to_string());
  let returned = produce(); println(returned.to_string());
- let one: Array<u8> = [1];
- set(&one[0], growing(one));
+ let mut one: Array<u8> = [1];
+ set(&one[0], growing(&one));
  // An element borrow retains the captured buffer, not the grown handle.
  println(one.to_string());
  let fixed: [u8; 2] = [0, 255]; set(&fixed[0], 128);

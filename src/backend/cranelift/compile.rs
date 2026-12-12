@@ -1709,6 +1709,8 @@ impl UnitCodegenContext<'_> {
     pub(super) fn declare_reference_debug_strings(&mut self, program: &Program) -> Result<()> {
         for value in collect_reference_debug_strings_in_program(program) {
             self.declare_string_literal(&value)?;
+            let source_name = self.runtime_name(&value);
+            self.declare_string_literal(&source_name)?;
         }
         Ok(())
     }

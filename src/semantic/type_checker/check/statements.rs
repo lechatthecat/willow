@@ -315,6 +315,7 @@ impl TypeChecker {
             );
         }
         self.bind_capture_cause(s.init.span(), s.span, &ty);
+        self.local.array_access.bind(s.init.id(), s.span);
         self.define_var(
             s.name.clone(),
             VarInfo {
@@ -355,6 +356,18 @@ impl TypeChecker {
 
     pub(super) fn check_field_assign(&mut self, s: &FieldAssignStmt) {
         let obj_ty = self.check_expr(&s.object);
+        self.local
+            .array_access
+            .require_write(s.object.id(), s.target_span);
+        if self.local.in_constructor
+            && matches!(&s.object.kind, ExprKind::Var { name } if name == "self")
+        {
+            self.local.array_access.store(s.value.id(), s.object.id());
+        } else {
+            self.local
+                .array_access
+                .require_deep_write(s.value.id(), s.value.span());
+        }
         let field_ty = self.resolve_field(&obj_ty, &s.field, s.target_span, true, "write");
         let val_ty = if field_ty == Type::Void {
             self.check_expr(&s.value)
@@ -377,6 +390,8 @@ impl TypeChecker {
     pub(super) fn check_index_assign(&mut self, s: &IndexAssignStmt) {
         let reference_start = self.analysis_symbols.references.len();
         let mut arr_ty = self.check_expr(&s.array);
+        self.local.array_access.require_write(s.array.id(), s.span);
+        self.local.array_access.store(s.value.id(), s.array.id());
         self.record_element_write(&s.array, reference_start, false);
         let idx_ty = self.check_expr(&s.index);
         if !matches!(idx_ty, Type::I64) && !Self::contains_error_type(&idx_ty) {
@@ -510,6 +525,9 @@ impl TypeChecker {
                 "not found in this scope",
             ),
             Some(mut info) => {
+                self.local
+                    .array_access
+                    .bind(s.value.id(), info.declaration_span);
                 // A write to a capture was already reported against the
                 // capture; reporting the enclosing
                 // local's mutability on top of it would point at a fix
@@ -679,6 +697,9 @@ impl TypeChecker {
 
         self.symbols.push_scope();
         if s.name != "_" {
+            self.local
+                .array_access
+                .extract(s.iterable.id(), s.name_span);
             self.define_var(
                 s.name.clone(),
                 VarInfo {

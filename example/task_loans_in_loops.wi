@@ -14,7 +14,6 @@ import std::collections::Array;
 fn sum(xs: Array<i64>) -> i64 {
     let mut total = 0;
     for x in xs { total += x; }
-    xs.push(total);
     return total;
 }
 
@@ -22,13 +21,17 @@ fn main() {
     for round in 1..4 {
         let row = batch(round + 1);
         let task = spawn sum(row);
-        println(task.join());
+        let total = task.join();
+        row.push(total);
+        println(total);
         println(row.len());
     }
 
     let scores: Array<i64> = [3, 4];
     if scores.len() > 1 {
-        println(sum(scores));
+        let total = sum(scores);
+        scores.push(total);
+        println(total);
     }
     println(scores[2]);
 }

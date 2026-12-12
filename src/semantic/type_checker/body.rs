@@ -21,6 +21,7 @@ pub(super) type DeclaredTypeParams = indexmap::IndexSet<String, crate::counted_h
 /// keeps this same lexical/inference state until independent lambda inputs exist.
 /// Immutable declarations and unit orchestration are deliberately absent.
 pub(super) struct BodyState {
+    pub(super) array_access: super::array_access::Access,
     pub(super) native_captures: IdMap<ExprId, Vec<String>>,
     /// Direct child capture inputs for the enclosing ownership walk. Child
     /// output tables stay in their own artifacts; no descendant tables are
@@ -132,6 +133,7 @@ pub(super) struct BodyState {
 impl Default for BodyState {
     fn default() -> Self {
         Self {
+            array_access: Default::default(),
             callable_causes: HashMap::new(),
             capture_bindings: Default::default(),
             capture_flow: Default::default(),
@@ -450,6 +452,20 @@ impl TypeChecker {
     /// Evaluate one body against shared declarations, then aggregate its owned
     /// outputs in source order. Repeated requests replay the immutable artifact.
     pub(super) fn query_body(
+        &mut self,
+        id: BodyId,
+        syntax: &impl serde::Serialize,
+        check: impl FnOnce(&mut TypeChecker),
+    ) {
+        let parent_access = std::mem::take(&mut self.local.array_access);
+        self.query_body_with_array_access(id, syntax, |checker| {
+            check(checker);
+            checker.check_array_access();
+        });
+        self.local.array_access = parent_access;
+    }
+
+    fn query_body_with_array_access(
         &mut self,
         id: BodyId,
         syntax: &impl serde::Serialize,
@@ -1063,6 +1079,32 @@ mod tests {
                 .iter()
                 .any(|error| error.code == ErrorCode::E0838)
         );
+    }
+
+    #[test]
+    fn typed_body_array_access_diagnostics_survive_lambda_splicing_and_replay() {
+        let (checker, queries, program) =
+            compare("fn bad(a: [i64; 1]) { let alias = a; let f = || { alias[0] = 2; }; f(); }");
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|d| d.message.contains("read-only array argument"))
+        );
+        let Item::Function(function) = &program.items[0] else {
+            panic!()
+        };
+        let computations = queries.stats().computations;
+        let replayed = queries
+            .evaluate(function.body.id, || panic!("body was recomputed"))
+            .unwrap();
+        assert!(
+            replayed
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("read-only array argument"))
+        );
+        assert_eq!(queries.stats().computations, computations);
     }
 
     #[test]

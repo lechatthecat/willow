@@ -52,6 +52,7 @@ impl TypeChecker {
                 ),
             );
         }
+        self.record_array_parameter(&name, &info);
         self.symbols.define_var(name, info);
     }
 
@@ -792,6 +793,7 @@ impl TypeChecker {
         // nodes sharing a span could.
         self.expr_types.insert(expr.id(), ty.clone());
         self.register_empty_array_value(expr, &ty);
+        self.record_array_access(expr, &ty);
         self.record_resolved_call(expr);
         self.record_symbol_use(expr);
         ty
