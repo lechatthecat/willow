@@ -68,6 +68,7 @@ settings! {
     QueryLog => "WILLOW_QUERY_LOG",
     QueryStats => "WILLOW_QUERY_STATS",
     RetainProfile => "WILLOW_RETAIN_PROFILE",
+    RebuildRuntime => "WILLOW_REBUILD_RUNTIME",
     RuntimeLib => "WILLOW_RUNTIME_LIB",
     SchedTrace => "WILLOW_SCHED_TRACE",
     TaskBudget => "WILLOW_TASK_BUDGET",

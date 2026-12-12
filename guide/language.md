@@ -194,6 +194,28 @@ and the [runnable example](../example/task_stack_size.wi).
 
 For compiler and runtime settings, see the [configuration reference](../crates/willow_abi/ENVIRONMENT.md).
 
+## Runtime installation
+
+Source builds (`cargo build` or `cargo build --release`) also run plain Willow
+programs without Cargo, rustc, or rustup. Keep the resulting runtime archive
+(`libwillow_runtime.a`, or `willow_runtime.lib` on Windows) beside the `willow`
+binary. Both Willow debug and release modes use that same archive, regardless
+of `CARGO_TARGET_DIR` at invocation time. Relocated distributions can instead
+keep `bin/willow` beside `lib/<runtime>`. An explicit `--runtime-lib` or
+`WILLOW_RUNTIME_LIB` takes precedence. Missing or mismatched archives produce a
+diagnostic; rebuild the compiler and runtime together to refresh the pair.
+
+Runtime developers can explicitly request a source rebuild with
+`WILLOW_REBUILD_RUNTIME=1` (source builds only, ignored with an explicit runtime
+path). This uses the original compiler workspace and its Rust toolchain, the
+Willow program's debug/release mode, and `CARGO_TARGET_DIR` when set. Ordinary
+runs never rebuild the runtime. `willow doctor` reports the archive's path,
+origin, compatibility, and whether Cargo is required. Rust interop still uses
+Cargo and Willow's build toolchain, explicitly selected independently of the
+compiler repository's `rust-toolchain.toml`. `RUSTUP_TOOLCHAIN` or explicit Rust
+tool paths can override this selection; the chosen Rust toolchain must be
+compatible with the runtime archive.
+
 ## Rust interop
 
 Put Rust code in `src/native.rs` and write `import native;` in Willow. Public

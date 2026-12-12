@@ -172,6 +172,11 @@ unsafe extern "C" fn willow_user_main() {}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __willow_static_init() {}
 
+// Read from the archive symbol index before linking; no program runtime work.
+#[used]
+#[unsafe(export_name = concat!("willow_runtime_build_", env!("WILLOW_RUNTIME_STAMP")))]
+pub static RUNTIME_BUILD_STAMP: u8 = 0;
+
 /// Stable compiler/runtime contract fingerprint (all supported targets are 64-bit).
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]

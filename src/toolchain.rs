@@ -183,40 +183,54 @@ impl HostToolchain {
         } else {
             "debug"
         };
-        target_dir.join(profile).join(if cfg!(target_env = "msvc") {
-            "willow_runtime.lib"
-        } else {
-            "libwillow_runtime.a"
-        })
+        target_dir
+            .join(env!("WILLOW_BUILD_TARGET"))
+            .join(profile)
+            .join(if cfg!(target_env = "msvc") {
+                "willow_runtime.lib"
+            } else {
+                "libwillow_runtime.a"
+            })
+    }
+
+    fn runtime_selection(&self) -> Result<(PathBuf, &'static str)> {
+        if let Some(path) = &self.target.runtime_lib {
+            return Ok((path.clone(), "explicit"));
+        }
+        #[cfg(not(feature = "packaged"))]
+        if runtime_rebuild_requested() {
+            return Ok((self.default_runtime_library_path(), "development"));
+        }
+        let exe = std::env::current_exe().context("cannot locate Willow executable")?;
+        let bundled = bundled_runtime_path(&exe, cfg!(target_env = "msvc"))
+            .context("cannot locate bundled runtime directory")?;
+        if bundled.is_file() || cfg!(feature = "packaged") {
+            return Ok((bundled, "bundled"));
+        }
+        Ok((source_runtime_path(&exe), "sibling"))
     }
 
     /// Read-only availability probe: doctor must not build or link anything.
     pub fn runtime_library_status(&self) -> serde_json::Value {
-        let (path, available) = if let Some(path) = &self.target.runtime_lib {
-            (Some(path.clone()), path.is_file())
-        } else {
-            let path = std::env::current_exe()
-                .ok()
-                .and_then(|exe| bundled_runtime_path(&exe, cfg!(target_env = "msvc")));
-            let available = path.as_ref().is_some_and(|path| path.is_file());
-            #[cfg(not(feature = "packaged"))]
-            let (path, available) = if available {
-                (path, available)
-            } else {
-                let path = self.default_runtime_library_path();
-                let available = path.is_file();
-                (Some(path), available)
-            };
-            (path, available)
-        };
-        serde_json::json!({"required":true, "available":available, "path":path})
+        match self.runtime_selection() {
+            Ok((path, origin)) => {
+                let error = validate_runtime_library(&path)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+                serde_json::json!({"required":true, "available":error.is_none(),
+                    "path":path, "origin":origin, "cargo_required":origin == "development",
+                    "error":error})
+            }
+            Err(error) => serde_json::json!({"required":true, "available":false,
+                "path":null, "origin":null, "cargo_required":false, "error":error.to_string()}),
+        }
     }
 
     pub fn runtime_library_help(&self) -> &'static str {
         if cfg!(feature = "packaged") {
-            "restore lib/<runtime> beside bin/willow from the release archive, or pass --runtime-lib / WILLOW_RUNTIME_LIB"
+            "restore lib/<runtime> beside bin/willow from the matching release archive, or pass --runtime-lib / WILLOW_RUNTIME_LIB"
         } else {
-            "place the bundled runtime in ../lib relative to willow, build willow_runtime with Cargo, or pass --runtime-lib / WILLOW_RUNTIME_LIB"
+            "build Willow and willow_runtime together with Cargo (cargo build or cargo build --release), keep the matching archive beside willow, or pass --runtime-lib / WILLOW_RUNTIME_LIB; runtime developers can opt in with WILLOW_REBUILD_RUNTIME=1"
         }
     }
 
@@ -247,19 +261,25 @@ impl HostToolchain {
         }
 
         let mut command = Command::new("cargo");
-        command.args(args).current_dir(&manifest_dir);
-        if let Some(target_dir) = &self.target.cargo_target_dir {
-            // Cargo runs from the compiler workspace, while relative output
-            // paths belong to the invoking process. Preserve that location.
-            command.env(
-                "CARGO_TARGET_DIR",
-                if target_dir.is_absolute() {
-                    target_dir.clone()
-                } else {
-                    std::env::current_dir()?.join(target_dir)
-                },
-            );
-        }
+        command
+            .args(args)
+            .args(["--target", env!("WILLOW_BUILD_TARGET")])
+            .current_dir(&manifest_dir);
+        let path = self.default_runtime_library_path();
+        let target_dir = path
+            .parent()
+            .expect("profile")
+            .parent()
+            .expect("target triple")
+            .parent()
+            .expect("target directory");
+        command
+            .arg("--target-dir")
+            .arg(if target_dir.is_absolute() {
+                target_dir.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(target_dir)
+            });
         let status = command
             .stdout(std::process::Stdio::from(std::io::stderr()))
             .status()
@@ -280,25 +300,17 @@ impl Toolchain for HostToolchain {
     }
 
     fn resolve_runtime_library(&self) -> Result<PathBuf> {
-        if let Some(path) = &self.target.runtime_lib {
-            return validate_runtime_library(path);
-        }
-        // Relocatable installs keep bin/willow beside lib/<runtime>. Do not
-        // touch the build tree or invoke Cargo when the bundled library exists.
-        let bundled = std::env::current_exe()
-            .ok()
-            .and_then(|exe| bundled_runtime_path(&exe, cfg!(target_env = "msvc")));
-        if let Some(path) = bundled.as_ref().filter(|path| path.is_file()) {
-            return Ok(path.clone());
+        let (path, origin) = self.runtime_selection()?;
+        if origin != "development" {
+            return validate_runtime_library(&path).map_err(|error| {
+                anyhow::anyhow!(
+                    "searched {origin} runtime {}; Cargo was not invoked: {error:#}",
+                    path.display()
+                )
+            });
         }
         #[cfg(feature = "packaged")]
-        anyhow::bail!(
-            "searched bundled runtime {}; WILLOW_RUNTIME_LIB / --runtime-lib not set",
-            bundled.map_or_else(
-                || "../lib (executable location unavailable)".to_owned(),
-                |path| path.display().to_string()
-            )
-        );
+        unreachable!("packaged distributions never rebuild the runtime");
         #[cfg(not(feature = "packaged"))]
         {
             if let Some(policy) = &self.sandbox {
@@ -307,13 +319,14 @@ impl Toolchain for HostToolchain {
                         rust_bridge_build::sandbox::build_runtime(policy, self.target.build_mode)?,
                     );
                 }
-                return Ok(self
-                    .sandbox_runtime
-                    .borrow()
-                    .as_ref()
-                    .expect("built runtime")
-                    .path
-                    .clone());
+                return validate_runtime_library(
+                    self.sandbox_runtime
+                        .borrow()
+                        .as_ref()
+                        .expect("built runtime")
+                        .path
+                        .clone(),
+                );
             }
             if let Some(snapshot) = self.runtime_snapshot.borrow().as_ref() {
                 return Ok(snapshot.path.clone());
@@ -437,13 +450,67 @@ fn retain_debug_metadata_args(os: &str, environment: &str) -> &'static [&'static
     }
 }
 
+fn source_runtime_path(exe: &Path) -> PathBuf {
+    let directory = exe.parent().expect("absolute executable path");
+    // Cargo test executables live in <profile>/deps; normal Willow binaries
+    // live directly in <profile>, including custom --target-dir/--target builds.
+    let directory = if directory.file_name().is_some_and(|name| name == "deps") {
+        directory.parent().expect("Cargo profile directory")
+    } else {
+        directory
+    };
+    directory.join(if cfg!(target_env = "msvc") {
+        "willow_runtime.lib"
+    } else {
+        "libwillow_runtime.a"
+    })
+}
+
+#[cfg(not(feature = "packaged"))]
+fn runtime_rebuild_requested() -> bool {
+    willow_abi::environment::Setting::RebuildRuntime
+        .unicode()
+        .as_deref()
+        == Ok("1")
+}
+
 fn validate_runtime_library(path: impl Into<PathBuf>) -> Result<PathBuf> {
     let path = path.into();
-    if path.is_file() {
-        Ok(path)
-    } else {
-        anyhow::bail!("{} does not exist or is not a file", path.display())
+    let file = std::fs::File::open(&path).with_context(|| {
+        format!(
+            "runtime {} is missing or unreadable; restore the matching runtime archive",
+            path.display()
+        )
+    })?;
+    let compatible = runtime_archive_matches(file);
+    match compatible {
+        Ok(true) => Ok(path),
+        result => anyhow::bail!(
+            "runtime {} is stale or incompatible with this Willow binary; rebuild Willow and its runtime together or restore the matching distribution{}",
+            path.display(),
+            result.err().map(|e| format!(": {e}")).unwrap_or_default()
+        ),
     }
+}
+
+fn runtime_archive_matches(reader: impl std::io::Read + std::io::Seek) -> Result<bool> {
+    // Read only archive metadata and its symbol index, not every object or the
+    // whole (potentially large, debug-info-bearing) static library.
+    let cache = object::read::ReadCache::new(reader);
+
+    let archive = object::read::archive::ArchiveFile::parse(&cache)?;
+    anyhow::ensure!(!archive.is_thin(), "thin runtime archives are unsupported");
+    let expected = concat!("willow_runtime_build_", env!("WILLOW_RUNTIME_STAMP")).as_bytes();
+    if let Some(symbols) = archive.symbols()? {
+        for symbol in symbols {
+            let symbol = symbol?;
+            let name = symbol.name();
+            if name == expected || name.strip_prefix(b"_") == Some(expected) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn source_map_path(output: &str) -> PathBuf {
@@ -754,6 +821,89 @@ mod tests {
     }
 
     #[test]
+    fn sibling_runtime_layout_ignores_program_profile_and_cargo_target_directory() {
+        for root in [
+            "target/debug",
+            "custom/release",
+            "custom/aarch64-apple-darwin/debug",
+        ] {
+            let root = Path::new(root);
+            assert_eq!(
+                source_runtime_path(&root.join("willow")),
+                source_runtime_path(&root.join("deps/test-driver"))
+            );
+            assert_eq!(
+                source_runtime_path(&root.join("willow")).parent(),
+                Some(root)
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_stamp_validation_reads_only_index_as_archive_payload_grows() {
+        use std::cell::Cell;
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+        struct Counted<'a> {
+            data: Cursor<Vec<u8>>,
+            reads: &'a Cell<usize>,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.data.read(bytes)?;
+                self.reads.set(self.reads.get() + count);
+                Ok(count)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.data.seek(position)
+            }
+        }
+        let expected = concat!("willow_runtime_build_", env!("WILLOW_RUNTIME_STAMP"));
+        let mut baseline = None;
+        for payload in [0, 1024, 1_048_576] {
+            for (symbol, compatible) in [
+                (expected.to_owned(), true),
+                (format!("_{expected}"), true),
+                ("willow_runtime_build_stale".into(), false),
+            ] {
+                let mut data = b"!<arch>\n".to_vec();
+                let mut index = 1_u32.to_be_bytes().to_vec();
+                index.extend(0_u32.to_be_bytes());
+                index.extend(symbol.as_bytes());
+                index.push(0);
+                let header = |name: &str, size| {
+                    format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 0)
+                };
+                data.extend(header("/", index.len()).as_bytes());
+                data.extend(index);
+                if !data.len().is_multiple_of(2) {
+                    data.push(b'\n');
+                }
+                data.extend(header("object.o/", payload).as_bytes());
+                data.resize(data.len() + payload, 0);
+                let reads = Cell::new(0);
+                assert_eq!(
+                    runtime_archive_matches(Counted {
+                        data: Cursor::new(data),
+                        reads: &reads
+                    })
+                    .unwrap(),
+                    compatible
+                );
+                if symbol == expected {
+                    assert_eq!(*baseline.get_or_insert(reads.get()), reads.get());
+                }
+                assert!(
+                    reads.get() < 512,
+                    "archive payload must not be read: {}",
+                    reads.get()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn runtime_help_matches_distribution_mode() {
         let host = HostToolchain::new(&crate::CompilerOptions::debug().target);
         assert_eq!(
@@ -867,7 +1017,7 @@ mod tests {
         assert_eq!(status["path"], serde_json::json!(expected));
         assert_eq!(
             status["available"],
-            expected.is_some_and(|path| path.is_file())
+            expected.is_some_and(|path| validate_runtime_library(path).is_ok())
         );
     }
 

@@ -587,7 +587,7 @@ fn runtime_archive() -> PathBuf {
     RUNTIME
         .get_or_init(|| {
             // Explicit trusted fixture preparation for bridge-only tests. The
-            // runtime auto-build regression deliberately never uses this override.
+            // runtime development regression deliberately never uses this override.
             let root = Path::new(env!("CARGO_MANIFEST_DIR"));
             let target = root.join("target");
             let built = Command::new(env!("CARGO"))
@@ -651,11 +651,23 @@ fn sandbox_doctor_never_executes_host_path_or_environment_wrappers() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sandbox_runtime_auto_build_ignores_host_wrappers_and_writable_target() {
+fn sandbox_runtime_opt_in_rebuild_ignores_host_wrappers_and_writable_target() {
     let fixture = Fixture::new();
     if !available(&fixture) {
         return;
     }
+    let report = Command::new(env!("CARGO_BIN_EXE_willow"))
+        .arg("doctor")
+        .arg(&fixture.root)
+        .args(["--sandbox-rust", "--format=json"])
+        .env("WILLOW_REBUILD_RUNTIME", "1")
+        .env_remove("WILLOW_RUNTIME_LIB")
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(value["runtime"]["origin"], "sandbox-development");
+    assert!(value["runtime"]["path"].is_null());
+    assert_eq!(value["runtime"]["cargo_required"], true);
     let bin = hostile_tools(&fixture);
     fs::write(
         fixture.root.join("project.toml"),
@@ -680,13 +692,14 @@ fn sandbox_runtime_auto_build_ignores_host_wrappers_and_writable_target() {
         .env("RUSTC_WRAPPER", bin.join("wrapper"))
         .env("RUSTUP_TOOLCHAIN", "not-a-real-toolchain")
         .env_remove("WILLOW_RUNTIME_LIB")
+        .env("WILLOW_REBUILD_RUNTIME", "1")
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", details(&output));
     assert!(!fixture.temp.join("escaped").exists());
     assert!(
         !target.exists(),
-        "runtime auto-build wrote the host target tree"
+        "runtime opt-in rebuild wrote the host target tree"
     );
     let run = Command::new(executable).output().unwrap();
     assert!(run.status.success());

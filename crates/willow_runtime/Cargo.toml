@@ -44,3 +44,6 @@ wat = "1.245.1"
 
 [lints]
 workspace = true
+
+[build-dependencies]
+sha2 = "0.11.0"

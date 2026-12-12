@@ -3,7 +3,6 @@ use super::request::{Args, OutputFormat};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use willow_compiler::project::{self, ProjectManifest, RustDependencySpec};
 use willow_compiler::toolchain::rust_bridge_build::commands::{self, Mutation};
 use willow_compiler::toolchain::rust_bridge_build::{BridgeOptions, build_bridge, inspect_bridge};
@@ -428,12 +427,25 @@ impl RustCommand {
             }
             value
         } else if self.operation == "doctor" {
-            let host = HostToolchain::new(&CompilerOptions::debug().target);
-            let runtime = host.runtime_library_status();
+            let mut target = CompilerOptions::debug().target;
+            target.runtime_lib = willow_abi::environment::Setting::RuntimeLib
+                .os()
+                .map(PathBuf::from);
+            target.cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+            let host = HostToolchain::new(&target);
+            let mut runtime = host.runtime_library_status();
+            if self.options.sandbox.is_some() && runtime["cargo_required"] == true {
+                runtime["origin"] = json!("sandbox-development");
+                runtime["path"] = Value::Null;
+                runtime["available"] = json!(false);
+                runtime["error"] =
+                    json!("runtime will be built in a temporary sandbox on explicit request");
+            }
+            let rust_required = enabled || runtime["cargo_required"] == true;
             let (sandbox, linker, cargo, rustc) = if self.options.sandbox.is_some() {
                 let report = willow_compiler::toolchain::rust_bridge_build::sandbox::doctor(
                     &self.options,
-                    enabled,
+                    rust_required,
                 )?;
                 (
                     report["sandbox"].clone(),
@@ -445,15 +457,15 @@ impl RustCommand {
                 (
                     willow_compiler::toolchain::rust_bridge_build::sandbox::capabilities(),
                     host.native_linker_status(),
-                    probe(&self.options.cargo, "--version", &root, enabled),
-                    probe(&self.options.rustc, "-vV", &root, enabled),
+                    probe(&self.options.cargo, "--version", &root, rust_required),
+                    probe(&self.options.rustc, "-vV", &root, rust_required),
                 )
             };
             let unavailable = self.options.sandbox.is_some() && sandbox["available"] != true;
             let ok = !unavailable
                 && runtime["available"] == true
                 && linker["available"] == true
-                && (!enabled || (cargo["available"] == true && rustc["available"] == true));
+                && (!rust_required || (cargo["available"] == true && rustc["available"] == true));
             json!({"schema":1, "ok":ok, "kind":"doctor", "runtime":runtime,
                 "native_linker":linker, "rust_interop":{"enabled":enabled}, "cargo":cargo, "rustc":rustc, "rust_build_sandbox":sandbox})
         } else {
@@ -526,6 +538,14 @@ impl RustCommand {
                         }
                     );
                 }
+                println!(
+                    "runtime origin: {} ({})",
+                    value["runtime"]["origin"], value["runtime"]["path"]
+                );
+                println!("Cargo required: {}", value["cargo"]["required"]);
+                if let Some(error) = value["runtime"]["error"].as_str() {
+                    println!("runtime diagnostic: {error}");
+                }
             } else {
                 println!(
                     "Rust {}: {}",
@@ -579,7 +599,7 @@ impl RustCommand {
 }
 
 fn probe(program: &Path, argument: &str, root: &Path, required: bool) -> Value {
-    match Command::new(program)
+    match willow_compiler::toolchain::rust_bridge_build::interop_command(program)
         .arg(argument)
         .current_dir(root)
         .output()

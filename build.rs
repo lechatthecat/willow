@@ -1,3 +1,5 @@
+#[path = "build_support/runtime_stamp.rs"]
+mod runtime_stamp;
 // Shared catalogue is also compiled by the build script, which uses one input.
 #[allow(
     dead_code,
@@ -49,6 +51,14 @@ fn source_hash(roots: &[&str]) -> String {
 }
 
 fn main() {
+    println!(
+        "cargo:rustc-env=WILLOW_RUNTIME_STAMP={}",
+        runtime_stamp::fingerprint(Path::new(env!("CARGO_MANIFEST_DIR")))
+    );
+    println!(
+        "cargo:rustc-env=WILLOW_BUILD_TARGET={}",
+        std::env::var("TARGET").expect("Cargo target")
+    );
     let rustc = std::env::var_os("RUSTC").expect("Cargo provides RUSTC");
     let version = Command::new(rustc)
         .arg("-vV")

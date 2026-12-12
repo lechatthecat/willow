@@ -228,8 +228,8 @@ def main():
     parser.add_argument("--archive", type=Path)
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
-    # Archive consumers never rebuild test binaries. The compiler's runtime
-    # auto-build and fixture-specific Rust bridge builds remain unchanged.
+    # Archive consumers use the runtime archive shipped alongside test binaries.
+    # Only explicit runtime-development fixtures and Rust bridges invoke Cargo.
     reuse = ["--archive-file", str(args.archive), "--workspace-remap", os.getcwd(), "--extract-to", os.getcwd(), "--extract-overwrite"] if args.archive else ["--locked", "--workspace"]
     if args.action == "prepare":
         inventory_path = args.directory / "inventory.json"

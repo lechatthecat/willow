@@ -105,6 +105,7 @@ Read on demand at existing owner initialization, without a global cache.
 | Setting | Value and behavior |
 | --- | --- |
 | `WILLOW_HOME` | Package cache base; empty/unset falls back to `$HOME/.willow` (Windows prefers USERPROFILE) |
+| `WILLOW_REBUILD_RUNTIME` | Exactly `1` opts source-built Willow into rebuilding the runtime with Cargo; other/unset/non-Unicode values disable rebuilding. Packaged builds and explicit runtime paths never rebuild |
 | `WILLOW_RUNTIME_LIB` | Explicit runtime library path; unset uses toolchain discovery, CLI `--runtime-lib` overrides |
 | `WILLOW_CARGO_HOME` | Cargo home passed to Rust bridge builds; unset uses normal bridge build environment |
 | `WILLOW_QUERY_CACHE_DIR` | Persistent cache directory; unset uses project `target/willow-query-cache` |
@@ -113,7 +114,7 @@ Read on demand at existing owner initialization, without a global cache.
 | `WILLOW_BUILD_COMMIT` | Build-time override: 40 or 64 ASCII hex characters, otherwise `unknown`; unset tries repository HEAD |
 | `WILLOW_TEST_LIR_BLOCK_ORDER` | Regression hook: `reverse` or `index` selects alternate block emission order; other/unset/non-Unicode keeps graph order |
 
-`WILLOW_COMPILER_SCHEMA_HASH` and `WILLOW_STDLIB_SCHEMA_HASH` are Cargo-generated
+`WILLOW_RUNTIME_STAMP`, `WILLOW_BUILD_TARGET`, `WILLOW_COMPILER_SCHEMA_HASH` and `WILLOW_STDLIB_SCHEMA_HASH` are Cargo-generated
 compile-time outputs, not user inputs. The compiler consumes these stamps and
 the validated build commit. Runtime environment changes cannot alter them.
 

@@ -1,4 +1,4 @@
-//! Tool probes and runtime auto-build use the same worker boundary as bridges.
+//! Tool probes and opt-in runtime builds use the same worker boundary as bridges.
 use super::*;
 
 #[cfg(not(feature = "packaged"))]
@@ -173,7 +173,7 @@ pub(super) fn runtime_worker(request: &Request) -> Result<()> {
     let output = command.output()?;
     anyhow::ensure!(
         output.status.success(),
-        "SandboxCommandFailure: runtime auto-build failed: {}",
+        "SandboxCommandFailure: runtime opt-in rebuild failed: {}",
         safe_text(&String::from_utf8_lossy(&output.stderr))
     );
     let mut file = OpenOptions::new()

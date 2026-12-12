@@ -20,6 +20,17 @@ pub mod proposals;
 pub mod review;
 pub mod sandbox;
 
+/// Rust interop uses the compiler build toolchain unless the caller explicitly
+/// selects one. Mixing Rust standard-library versions in staticlibs is unsafe. Never inherit a compiler checkout's rust-toolchain.toml through
+/// the project working directory (examples can live inside that checkout).
+pub fn interop_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    if std::env::var_os("RUSTUP_TOOLCHAIN").is_none() {
+        command.env("RUSTUP_TOOLCHAIN", env!("WILLOW_BUILD_RUST_RELEASE"));
+    }
+    command
+}
+
 const BRIDGE_NAME: &str = "willow_generated_bridge";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +51,7 @@ impl RustToolchain {
         let cargo = cargo.into();
         let rustc = rustc.into();
         let version = |program: &Path, argument: &str, code: &str| -> Result<String> {
-            let output = Command::new(program)
+            let output = interop_command(program)
                 .arg(argument)
                 .current_dir(root)
                 .output()
@@ -398,7 +409,7 @@ struct BridgeCargo<'a> {
 
 impl BridgeCargo<'_> {
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.toolchain.cargo);
+        let mut cmd = interop_command(&self.toolchain.cargo);
         cmd.current_dir(self.root)
             .env("RUSTC", &self.toolchain.rustc);
         if let Some(home) = Setting::CargoHome.os() {
