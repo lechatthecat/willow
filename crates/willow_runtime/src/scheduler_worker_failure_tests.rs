@@ -344,6 +344,7 @@ fn private_netpoll_cleanup_and_wake_use_matching_scheduler() {
                 task_id: 1,
                 channel_waits: Vec::new(),
                 lock_wait: None,
+                frame: 0,
             });
     }
     drain_terminal_cleanups_in(&first, first.scheduler().components());

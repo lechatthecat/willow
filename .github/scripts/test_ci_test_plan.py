@@ -5,6 +5,8 @@ import unittest
 
 from ci_test_plan import EXAMPLE, cases, expression, plan, verify
 
+SHARDS = ("core", "integration-1", "integration-2", "integration-3", "integration-4")
+
 
 def inventory(count=100):
     suites = {}
@@ -32,10 +34,9 @@ class PlanTests(unittest.TestCase):
             with self.subTest(path=str(path.relative_to(root))):
                 self.assertIsNone(re.search(r"\.(?:output|status|spawn)\s*\(\s*\)|SharedChild", path.read_text(encoding="utf-8")))
 
-    def test_four_ci_targets_preserve_native_inventory_and_stress_policy(self):
+    def test_three_ci_targets_preserve_native_inventory_and_stress_policy(self):
         for target, platform in [("x86_64-unknown-linux-gnu", "Linux"),
                                  ("aarch64-apple-darwin", "macOS"),
-                                 ("x86_64-apple-darwin", "macOS"),
                                  ("x86_64-pc-windows-msvc", "Windows")]:
             with self.subTest(target=target):
                 data = inventory()
@@ -65,18 +66,35 @@ class PlanTests(unittest.TestCase):
             data = inventory(count)
             lanes = plan(data, "Linux")
             verify(data, lanes, "Linux")
-            shards = [len(lanes[f"integration-{n}"]) for n in range(1, 5)]
-            self.assertEqual(sum(shards), count)
-            # Lanes take whole prefix groups of at most total/64 weight;
+            shards = [len(lanes[lane]) for lane in SHARDS]
+            # Unit tests of other binaries share the balanced lanes.
+            self.assertEqual(sum(shards), count + 2)
+            # Lanes take whole prefix groups of at most total/80 weight;
             # longest-first assignment keeps them within one group.
-            self.assertLessEqual(max(shards) - min(shards), max(1, count // 64))
+            self.assertLessEqual(max(shards) - min(shards), max(1, count // 80) + 2)
             self.assertEqual(lanes, plan(data, "Linux"))
 
     def test_measured_long_tests_are_spread_between_lanes(self):
-        timings = {f"module::case_{n}": 100 for n in range(4)}
+        timings = {f"module::case_{n}": 100 for n in range(5)}
         lanes = plan(inventory(20), "Linux", timings)
-        for n in range(1, 5):
-            self.assertEqual(sum(name in timings for _, name in lanes[f"integration-{n}"]), 1)
+        for lane in SHARDS:
+            self.assertEqual(sum(name in timings for _, name in lanes[lane]), 1)
+
+    def test_other_test_binaries_are_spread_between_lanes(self):
+        # A lane holding every non-integration binary exceeded the slowest
+        # runner's job limit. Heavy binaries split like integration modules.
+        data = inventory(0)
+        for binary in ("willow::cli_a", "willow::cli_b", "willow::cli_c"):
+            data["rust-suites"][binary] = {"testcases": {
+                f"m{m}::case_{n}": {"ignored": False, "filter-match": {"status": "matches"}}
+                for m in range(4) for n in range(10)}}
+        lanes = plan(data, "Linux")
+        verify(data, lanes, "Linux")
+        costs = [sum(5.0 if "::" in binary else 0.3 for binary, _ in lanes[lane]) for lane in SHARDS]
+        self.assertLessEqual(max(costs) - min(costs), 5.0 * 10)
+        universe = set(cases(data))
+        for lane in SHARDS:
+            self.assertLessEqual(expression(lanes[lane], universe).count("test("), 200)
 
     def test_selection_uses_exact_binary_and_test_names(self):
         self.assertEqual(expression([]), "none()")

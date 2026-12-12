@@ -840,10 +840,29 @@ mod configuration_tests {
 }
 
 #[test]
+fn test_reset_retires_a_recycled_marker_pool() {
+    let _guard = isolated_runtime();
+    *runtime().marker_workers.lock().unwrap() = Some(Pool::new(0).unwrap());
+    // SAFETY: Exclusive runtime, no managed objects or readers survive reset.
+    unsafe { reset_internal_for_test() };
+    assert!(runtime().marker_workers.lock().unwrap().is_none());
+}
+
+#[test]
 fn initial_small_graph_uses_no_marker_jobs_within_its_work_budget() {
     let _guard = isolated_runtime();
     // SAFETY: Exclusive runtime, no managed objects or readers survive reset.
     unsafe { reset_internal_for_test() };
+    // Telemetry is cumulative per runtime, and isolated runtimes are
+    // recycled: count only jobs this test causes.
+    let completed_jobs = || {
+        crate::runtime::current()
+            .telemetry
+            .workers
+            .snapshot()
+            .completed_jobs
+    };
+    let jobs_before = completed_jobs();
     for objects in [0usize, 1, 16, 128, 256] {
         let cycle = Arc::new(ConcurrentCycle::new(
             (1..=objects).map(|address| {
@@ -868,14 +887,7 @@ fn initial_small_graph_uses_no_marker_jobs_within_its_work_budget() {
         assert!(cycle.queue.snapshot().is_drained());
         assert_eq!(cycle.objects.marked_count(), objects);
         assert!(runtime().marker_workers.lock().unwrap().is_none());
-        assert_eq!(
-            crate::runtime::current()
-                .telemetry
-                .workers
-                .snapshot()
-                .completed_jobs,
-            0
-        );
+        assert_eq!(completed_jobs(), jobs_before);
         assert_eq!(cycle.queue.end_epoch(), 0);
         eprintln!("initial drain objects={objects}: marked={objects}, marker jobs=0");
     }

@@ -325,6 +325,11 @@ fn drain_terminal_cleanups_slow(owner: &crate::runtime::Runtime, components: &Sc
         // a `Waiting` entry, and re-hands ownership that was already reserved
         // for this task (scheduler-aware mutex support, spec §12.3).
         crate::async_mutex::purge_captured_task_lock_wait(cleanup.task_id, cleanup.lock_wait);
+        // The purges above dereferenced objects this frame retains: only now
+        // may a collection's forced release unroot it.
+        if cleanup.frame != 0 {
+            retirements.retire_frame(cleanup.frame);
+        }
     }
 }
 

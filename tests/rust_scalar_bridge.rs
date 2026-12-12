@@ -390,10 +390,11 @@ fn adapter_counts_scale_once_per_declaration() {
         let source = wrappers(&symbols, Path::new("ffi.rs"), 1);
         assert_eq!(source.matches("#[unsafe(no_mangle)]").count(), count);
         assert_eq!(source.matches("let adapter:").count(), count);
-        // Three shared blocking catches and two cfg(test) poison catches are emitted once.
+        // The three shared blocking catches are emitted once. The lock-policy
+        // tests live out of line, so the embedded source carries none of theirs.
         assert_eq!(
             source.matches("std::panic::catch_unwind").count(),
-            count + 5
+            count + 3
         );
         assert_eq!(source.matches("mod willow_sync {").count(), 1);
         assert_eq!(source.matches("pub fn recover_lock<").count(), 1);

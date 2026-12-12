@@ -84,20 +84,30 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WILLOW_BUILD_COMMIT");
     // Do not accidentally identify a source archive using an enclosing repository.
     // Watching the .git directory recursively would scan the entire object store.
-    // A worktree's .git file (or a not-yet-created .git) is cheap to watch.
-    if !Path::new(".git").is_dir() {
+    // A worktree's .git file is cheap to watch.
+    if Path::new(".git").is_file() {
         println!("cargo:rerun-if-changed=.git");
     }
     let commit = if Path::new(".git").exists() {
+        // Cargo treats a missing watched path as always stale, which would
+        // rerun this script and rebuild the crate on every build. A fresh
+        // clone has no packed-refs, and a packed branch has no loose ref.
+        // A branch ref created later lands in its watched parent directory.
+        let watch = |path: String| {
+            let path = Path::new(&path);
+            if let Some(existing) = path.ancestors().find(|p| p.exists()) {
+                println!("cargo:rerun-if-changed={}", existing.display());
+            }
+        };
         for name in ["HEAD", "packed-refs"] {
             if let Some(path) = git(&["rev-parse", "--git-path", name]) {
-                println!("cargo:rerun-if-changed={path}");
+                watch(path);
             }
         }
         if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"])
             && let Some(path) = git(&["rev-parse", "--git-path", &reference])
         {
-            println!("cargo:rerun-if-changed={path}");
+            watch(path);
         }
         git(&["rev-parse", "--verify", "HEAD"])
     } else {

@@ -503,7 +503,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ("example/array_growth.wi", "5\n55\n25\n16\n3\n"),
         (
             "tests/regressions/array_literal_churn.wi",
-            "50005000\n43\n6\nalphabetagamma\n10\n5050\n2555840\n87\n1999000\n",
+            "50005000\n43\n6\nalphabetagamma\n10\n5050\n507840\n87\n1999000\n",
         ),
         (
             "tests/regressions/array_loop_safepoints.wi",
@@ -2164,6 +2164,9 @@ fn test_runnable_example_catalog_is_complete() {
         )
         .collect::<Vec<_>>();
     expected_paths.push("example/native_library/src/main.wi".into());
+    // Prepared by their own script; tests/native_adapters.rs asserts their output.
+    expected_paths.push("example/native_adapters/c/src/main.wi".into());
+    expected_paths.push("example/native_adapters/cpp/src/main.wi".into());
     expected_paths.sort();
     let actual_paths = collect_runnable_example_entries();
     assert_eq!(

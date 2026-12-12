@@ -2417,8 +2417,13 @@ pub fn header_size_for_test() -> usize {
 /// handles are later used. Registered TLAB storage must still be live during retirement.
 #[cfg(test)]
 pub unsafe fn reset_internal_for_test() {
+    // Isolated runtimes are recycled across test threads: a marker pool a
+    // previous lease created must not survive into the next test's heap.
+    marking::shutdown_mark_workers_in(crate::runtime::current());
     // SAFETY: The caller has quiesced this runtime and relinquished access to its old heap.
     unsafe { reset_internal() };
+    // Nor may its worker counters: tests bound the jobs their own heap caused.
+    crate::runtime::current().telemetry.workers.reset_for_test();
     crate::runtime::current()
         .diagnostic_ready
         .store(true, Ordering::Release);

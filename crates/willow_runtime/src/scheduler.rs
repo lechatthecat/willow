@@ -74,6 +74,10 @@ struct TerminalCleanup {
     task_id: RuntimeTaskId,
     channel_waits: Vec<ChannelOwnershipToken>,
     lock_wait: Option<LockWaitLink>,
+    /// The task's still-rooted frame, or 0. It keeps the registrations'
+    /// channels and locks reachable, so it is retired only after the purge:
+    /// a collection between termination and the drain must not free them.
+    frame: usize,
 }
 
 /// Deterministic scheduler metadata counters used by the repeated-10k
@@ -2261,6 +2265,13 @@ pub fn reset_global_scheduler_for_test() {
     crate::blocking::reset_slot_waiters_for_test();
     let frames = with_global(|sched| {
         let mut frames = sched.retirements.take_all_frames();
+        frames.extend(
+            sched
+                .retirements
+                .take_cleanups()
+                .into_iter()
+                .filter_map(|cleanup| (cleanup.frame != 0).then_some(cleanup.frame)),
+        );
         frames.extend(sched.tasks.drain().into_iter().filter_map(|mut task| {
             if task.frame_rooted && !task.frame.is_null() {
                 task.frame_rooted = false;

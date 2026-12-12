@@ -316,7 +316,6 @@ pub(crate) fn clear_channel_ownership(task_id: u64, token: ChannelOwnershipToken
         .unwrap_or(false)
 }
 
-#[cfg(test)]
 pub(crate) fn take_channel_waits(task_id: u64) -> Vec<ChannelOwnershipToken> {
     global_task_table()
         .with_mut(task_id, RuntimeTask::take_wait_channels)

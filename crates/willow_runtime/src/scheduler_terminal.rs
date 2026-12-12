@@ -232,18 +232,24 @@ impl TerminalTarget<'_> {
             wake_task_in(self.tasks, self.run_queues, waiter);
         }
 
-        if task.frame_rooted && !task.frame.is_null() {
+        let frame = if task.frame_rooted && !task.frame.is_null() {
             task.frame_rooted = false;
-            self.retirements.retire_frame(task.frame as usize);
-        }
+            task.frame as usize
+        } else {
+            0
+        };
         // Only a task holding an external registration needs cleanup. Skipping
-        // the rest keeps the netpoll lock off every ordinary completion.
+        // the rest keeps the netpoll lock off every ordinary completion. Such a
+        // task's frame stays rooted until the drain has purged it.
         if task.netpoll_registered || !channel_waits.is_empty() || lock_wait.is_some() {
             self.retirements.push_cleanup(TerminalCleanup {
                 task_id: id,
                 channel_waits,
                 lock_wait,
+                frame,
             });
+        } else if frame != 0 {
+            self.retirements.retire_frame(frame);
         }
 
         // `RuntimeTask::roots` and all diagnostic/wait metadata are active-task

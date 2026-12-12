@@ -5,71 +5,303 @@
 [![CI](https://github.com/lechatthecat/willow/actions/workflows/ci.yml/badge.svg)](https://github.com/lechatthecat/willow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Willow is a statically typed, garbage-collected language with Go-style
-lightweight tasks, compiled to native code through
-[Cranelift](https://cranelift.dev/). Its compiler rejects common concurrency
-mistakes, such as waiting while holding a lock, with no annotations.
+**Willow is a language for people who write code with coding agents.** Its compiler answers
+questions an agent can't safely guess — *may this function wait, allocate or
+panic, and where?* — as machine-readable facts, and it rejects the concurrency
+mistakes that are invisible at a call site.
+
+Underneath, Willow is a statically typed, garbage-collected language with
+Go-style lightweight tasks, compiled to native code through
+[Cranelift](https://cranelift.dev/).
 
 Willow is experimental and not ready for production use.
 
-## The compiler follows waits through your calls
+## Caught at compile time
+
+`handle` holds the lock while `audit` waits for a value, and `deposit` needs
+the same lock to send it. Code like this usually compiles and then hangs
+at run time:
 
 ```willow
-fn audit(ch: Channel<i64>) {
-    let v = ch.recv();
+fn audit(ch: Channel<i64>) { let v = ch.recv(); }
+
+fn handle(balance: Mutex<i64>, ch: Channel<i64>) {
+    lock balance as mut value {
+        audit(ch);
+    }
 }
 
-fn main() {
-    let balance = Mutex::new(100);
-    let ch = Channel<i64>::new();
+fn deposit(balance: Mutex<i64>, ch: Channel<i64>) {
     lock balance as mut value {
-        audit(ch); // E2604
+        ch.send(5);
+    }
+}
+```
+
+Willow doesn't compile it. Both waits are found, including the one hidden
+inside `audit`:
+
+```text
+error[E2604]: cannot suspend or block while holding a Willow lock
+ --> main.wi:11:12
+   |
+11 |         ch.send(5);
+   |            ^^^^ `Channel.send` suspends the task inside the critical section
+
+error[E2604]: cannot call a waiting helper while holding a Willow lock
+ --> main.wi:5:9
+  |
+1 | fn audit(ch: Channel<i64>) { let v = ch.recv(); }
+  |                                         ---- `Channel.recv` causes this transitive effect
+...
+5 |         audit(ch);
+  |         ^^^^^ `audit` may suspend the task before returning
+```
+
+An agent that moves one call into a critical section gets this error on its
+next check, not a hang in production.
+
+## What's new here
+
+Willow's parts are not new on their own. Effect systems, lock-order
+checking and compiler databases all exist in research and in tools.
+What Willow changes is where they live: in an ordinary Go-style language,
+on by default, with no annotations to write.
+
+- **Effects are inferred, then followed through every call.** You never
+  write `async`, effect rows or `throws`. The compiler still knows which
+  functions may wait, allocate or panic, and points at the line that
+  causes it, however deep it is.
+- **A lock body can't wait, even indirectly.** A wait three calls away,
+  reached through a function pointer or an interface method, is rejected
+  like one written inside the lock.
+- **Tasks can borrow your locals.** Pass `&x` to a spawned task the way
+  you'd pass it to a function. The compiler makes sure the task is joined
+  before `x` goes out of scope, and that no two tasks write to it at once.
+- **Proofs fail with an input.** When a `@verified` contract can't be
+  proved, Z3's counterexample is in the error, so an agent can fix the code
+  on the next try.
+- **The compiler's database is the agent's API.** Queries run on the same
+  frontend and cache as the build, so the answer an agent gets and the
+  result the compiler gives can't disagree.
+
+## Why an agent can trust it
+
+An agent edits code it has only partly read. Willow is designed so that a
+wrong edit fails loudly instead of compiling quietly:
+
+- **The compiler follows effects through calls.** A helper that waits three
+  calls deep is still a waiting helper.
+- **Unknown means no.** When an analysis can't prove something, Willow rejects
+  or reports `UNKNOWN` — it never reports "safe" or "proven" on a guess.
+- **One frontend for everything.** The semantic CLI runs on the same frontend
+  and query database as `willow build`, so a query answer and a compile result
+  can't disagree.
+- **Stable machine output.** Every command has a versioned JSON / NDJSON
+  schema and documented exit codes. Agents read the schema, never the human
+  text.
+
+## The loop: ask, edit, check
+
+**1. Ask before editing.** `willow effects` reports what a function may do,
+with a witness location for each effect:
+
+```text
+$ willow effects ok::handle --source ok.wi
+effects ok::handle: ok
+may-allocate: may
+  Witness: ok.wi:1:47
+may-block: none
+may-suspend: may
+  Witness: ok.wi:4:5
+may-panic: may
+  Witness: ok.wi:4:5
+may-io: none
+no_panic: UNPROVEN (unproven; runtime checks retained)
+```
+
+**2. Make the edit.** Suppose the agent moves `audit` inside the lock:
+
+```willow
+fn audit(ch: Channel<i64>) { let v = ch.recv(); }
+
+fn handle(balance: Mutex<i64>, ch: Channel<i64>) {
+    lock balance as mut value {
+        audit(ch);
         value = value + 5;
     }
 }
 ```
 
+**3. Check.** The compiler traces the wait back to its cause:
+
 ```text
 error[E2604]: cannot call a waiting helper while holding a Willow lock
- --> main.wi:9:9
+ --> main.wi:4:9
   |
-2 |     let v = ch.recv();
-  |                ---- `Channel.recv` causes this transitive effect
+1 | fn audit(ch: Channel<i64>) { let v = ch.recv(); }
+  |                                         ---- `Channel.recv` causes this transitive effect
 ...
-9 |         audit(ch); // E2604
+4 |         audit(ch);
   |         ^^^^^ `audit` may suspend the task before returning
+  |
+help: move the helper call outside the critical section
 ```
 
-`audit` looks harmless at the call site. The compiler sees that it can wait
-on a channel and points at the line that does.
+The same diagnostic as an event stream, for the agent:
 
-<a id="concurrency-checks-what-the-compiler-guarantees"></a>
+```sh
+willow check main.wi --format ndjson
+```
 
-## What the compiler checks
+```json
+{"code":"E2604","message":"cannot call a waiting helper while holding a Willow lock",
+ "labels":[{"kind":"Primary","message":"`audit` may suspend the task before returning",
+            "path":"main.wi","span":{"line":4,"col":9}},
+           {"kind":"Secondary","message":"`Channel.recv` causes this transitive effect",
+            "path":"main.wi","span":{"line":1,"col":41}}],
+ "helps":["move the helper call outside the critical section"], ...}
+```
 
-These run on all code, with no annotations:
+`willow agent sync` writes these instructions into `AGENTS.md` or
+`CLAUDE.md`. See the [semantic CLI guide](guide/semantic-cli.md).
 
-| Check | Rule |
-| --- | --- |
-| [E2402 / E2408](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A task captures only shareable values, or values lent to it until it is joined. A transferred value can't be used through old aliases. |
-| [E2604](guide/concurrency.md#e2604-a-lock-body-never-waits) | A `lock` body never waits, including inside the functions it calls. |
-| [E2605](guide/concurrency.md#e2605-nested-locks-follow-one-acyclic-order) | Nested locks follow one acyclic order and never reacquire a held lock. |
+## What the compiler rejects
 
-Where you want more, add contracts:
+None of these need annotations.
 
-- [`@effects(no_block, no_alloc, no_panic, ...)`](guide/concurrency.md#effect-contracts-declare-the-property-on-any-function):
-  the function and everything it calls lacks these effects.
-- [`requires` / `ensures`](guide/concurrency.md#pure-and-run-time-contracts):
-  checked at run time.
-- [`@verified`](guide/concurrency.md#verified-prove-a-contract-with-z3):
-  contracts proved with Z3 at compile time.
+| Code | Rule |
+|---|---|
+| [E2604](guide/concurrency.md#e2604-a-lock-body-never-waits) | A `lock` body never waits, including inside the functions it calls — direct calls, function pointers, interface methods. |
+| [E2605](guide/concurrency.md#e2605-nested-locks-follow-one-acyclic-order) | Locks that could be taken in opposite orders, or taken again while held. |
+| [E2402](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A non-`Sync` value can't be lent to a spawned task, including through a field of another object. |
+| [E2408](guide/concurrency.md#concurrency-rules) | A value protected by a `Mutex` can't be stored outside its lock scope. |
+| E1706 | A local can't be lent mutably to a task while another task still borrows it. |
+| E1708 | A task holding a borrow must be joined in the block that lent it. |
 
 At run time, if `main` and all its tasks are stuck on channels or joins, the
 program prints which tasks wait on what and exits
 ([deadlock detection](guide/concurrency.md#runtime-channeljoin-deadlock-detection)).
+Integer overflow, division overflow and out-of-bounds access panic with a
+source location.
 
-These checks don't rule out every deadlock or data race. See
-[current limits](#current-limits).
+## Lend locals to tasks
+
+A spawned task can borrow a local variable. A `TaskScope` joins its tasks
+before the block ends, so the borrow can't outlive the variable:
+
+```willow
+fn add_all(total: &mut i64, n: i64) {
+    for i in 0..n { total = total + i; }
+}
+
+fn main() {
+    let mut a = 0;
+    let mut b = 0;
+    let scope = TaskScope::new();
+    scope.add(spawn add_all(&a, 1000));
+    scope.add(spawn add_all(&b, 2000));
+    scope.finish().join();
+    println(a + b); // 2498500
+}
+```
+
+Lend `a` to both tasks instead and the program doesn't compile:
+
+```text
+error[E1706]: cannot pass `a` while it aliases a mutable reference
+ --> main.wi:9:29
+  |
+8 |     scope.add(spawn add_all(&a, 1000));
+  |                             -- task borrowing this place has not been joined
+9 |     scope.add(spawn add_all(&a, 2000));
+  |                             ^^ same place aliases an outstanding task borrow
+  |
+help: join the earlier task before borrowing this place again
+```
+
+Returning a borrowing task from the function that lent the value fails
+with E1708. See the
+[runnable example](example/async_scoped_borrow.wi).
+
+## Prove contracts with Z3
+
+Mark a function `@verified` and its contract is proved at compile time.
+`@effects(no_panic)` also proves that no overflow, division or bounds check
+can fail.
+
+```willow
+@effects(no_panic)
+@verified
+fn inc(x: i64) -> i64
+    requires x >= 0 && x < 100
+    ensures result == x + 1
+{
+    return x + 1;
+}
+```
+
+Drop the `requires` line and the proof fails with a concrete input — exactly
+what an agent needs to fix it:
+
+```text
+error[E2630]: @verified `inc`: COUNTEREXAMPLE: body safety and termination: sat;
+candidate inputs x = 9223372036854775807
+```
+
+Loops take `invariant` and `variant`. Outside the supported fragment —
+recursion, mutable arrays in contracts, calls to functions that aren't `@pure`
+— the result is `UNKNOWN` and the build fails. A proof is never accepted on
+partial evidence. See
+[`@verified`](guide/concurrency.md#verified-prove-a-contract-with-z3), and
+[`contract_repair.wi`](example/contract_repair.wi) for a small exercise in
+fixing a function from its counterexample.
+
+Other contracts:
+
+- [`@effects(no_block, no_alloc, no_panic, ...)`](guide/concurrency.md#effect-contracts-declare-the-property-on-any-function):
+  the function and everything it calls lacks these effects.
+- [`requires` / `ensures`](guide/concurrency.md#pure-and-run-time-contracts)
+  without `@verified`: checked at run time.
+
+## The semantic CLI
+
+```sh
+willow overview                # modules, types and functions, one screen
+willow effects main::handle    # may it wait, allocate, panic? and where
+willow refs    main::handle    # every reference, resolved by the compiler
+willow impact  main::handle    # callers and callees an edit can reach
+willow rename  main::total sum --dry-run --diff
+willow check   --format ndjson # diagnostics with causes and fixes
+```
+
+`rename` and `refs` work on resolved symbols, not text, so they don't confuse
+two functions that share a name.
+
+### Edits bound to a revision
+
+Commands that propose a change return a transaction tied to the source
+revision they analyzed. The agent previews, validates and applies it with
+`willow edit`. If the files changed in between, the edit is refused instead of
+being applied to code the analysis never saw.
+
+### Parallel work
+
+`willow parallel` shows the dependency graph inside a function.
+`willow suggest parallel` finds adjacent calls it can prove safe to overlap
+with `spawn` / `join`, and prepares the rewrite as a revision-bound edit.
+Only rewrites with a proof are offered. For everything else, both commands
+report what blocks the rewrite and why, so the agent can see whether a
+small change would unlock it. See
+[finding parallel work](guide/semantic-cli.md#find-work-that-can-run-in-parallel).
+
+For data-parallel loops, `std::parallel::map` splits work across the
+scheduler's workers and keeps the source order:
+
+```willow
+let squared = parallel::map(values.freeze(), |v| v * v);
+println(squared.join().to_string());
+```
 
 ## A taste of Willow
 
@@ -94,16 +326,18 @@ fn main() {
 ```
 
 There is no `async` / `await`. Any function can wait, `spawn` starts a task,
-and the compiler tracks which functions may wait. More in the
+and the compiler tracks which functions may wait. Tasks are preempted, so a
+CPU-bound loop can't starve the others. More in the
 [language reference](guide/language.md) and the
 [runnable examples](example/README.md).
 
 ## Try Willow
 
 Download a [prebuilt release](https://github.com/lechatthecat/willow/releases/latest)
-for Linux x86_64, macOS arm64/x86_64 or Windows x86_64 and keep its `bin/` and
+for Linux x86_64, macOS arm64 or Windows x86_64 and keep its `bin/` and
 `lib/` directories together. Linking needs a system C toolchain. Rust is
-needed only for Rust interop. Releases include checksums.
+needed only for Rust interop. Releases include checksums. `@verified` needs
+[Z3](https://github.com/Z3Prover/z3) 4.15.4 on `PATH`.
 
 ```sh
 willow --version
@@ -125,7 +359,7 @@ See [installation and toolchain requirements](RELEASE_README.md).
 
 ## One frontend for the build and the tools
 
-Rust and Go: the language server has its own analysis next to the compiler.
+In Rust and Go, the language server has its own analysis next to the compiler:
 
 ```mermaid
 %%{init: {'flowchart': {'subGraphTitleMargin': {'top': 4, 'bottom': 28}}}}%%
@@ -142,7 +376,7 @@ flowchart TD
     lfe --> ide[Editor or coding agent]
 ```
 
-Willow: one frontend serves both the build and the semantic CLI.
+In Willow, one frontend serves both the build and the semantic CLI:
 
 ```mermaid
 flowchart TD
@@ -157,19 +391,6 @@ flowchart TD
     fe --> cg[Code generation] --> bin[Native binary]
     fe --> cli[Semantic CLI] --> agent[Coding agent]
 ```
-
-The semantic CLI runs on the same frontend and query database as
-`willow build`: a query answer and a compile result come from the same code.
-
-```sh
-willow effects main::handle    # may it wait, allocate, panic? and where
-willow impact  main::handle    # callers and callees an edit can reach
-willow rename  main::total sum --dry-run --diff
-willow check   --format ndjson # diagnostics with causes and fixes
-```
-
-Coding agents get the same answers: `willow agent sync` writes instructions
-into `AGENTS.md` or `CLAUDE.md`. See the [semantic CLI guide](guide/semantic-cli.md).
 
 ## Rust interop
 
@@ -191,29 +412,44 @@ channel-heavy work. A few cases from the
 | ping_pong: 1,000,000 channel round trips | 721.1 | **166.4** | 778.0 |
 | server_sim_c1000: 1,000 conns × 1,000 requests | 205.4 | **79.9** | 323.8 |
 
-A parked task uses 757 bytes (Go 2,743, Java 1,348).
+A parked task uses 757 bytes (Go 2,743, Java 1,348). Programs can read their
+own GC pauses with `gc_pause_count()`, `gc_pause_total_ns()` and
+`gc_pause_max_ns()` ([example](example/gc_pause_stats.wi)).
 
-## Current limits
+## What is checked, and what is trusted
 
-- Rust code, native threads and native memory aren't analyzed; Rust effect
-  declarations are trusted.
-- The checks don't prove termination, fair scheduling, or freedom from every
-  data race or from deadlock outside locks.
-- Conservative analysis can reject correct programs.
-- A program runs on one process-wide runtime.
+Every guarantee falls in one of three groups.
+
+**Rejected at compile time.** Waiting inside a lock body, directly or
+through calls; lock orders that could cycle; lending non-`Sync` values to
+tasks; two tasks borrowing the same local mutably, or a borrowing task
+outliving its block; letting a `Mutex`'s contents escape its lock; and, under
+`@verified` or `@effects`, a contract or effect the compiler can't prove.
+
+**Rejected as `UNKNOWN`.** When an analysis can't decide, the build fails or
+the tool reports `UNKNOWN`. This covers recursion and mutable arrays in
+`@verified` contracts, calls to functions that aren't `@pure`, and rewrites
+`suggest parallel` can't prove safe. Conservative analysis can therefore
+reject correct programs.
+
+**Trusted, not checked.** Rust code, native threads and native memory
+aren't analyzed. Rust effect declarations are taken as written; a Rust call
+inside a lock needs a reviewed nonblocking declaration.
+
+Outside all three: the checks don't prove termination, fair scheduling, or
+freedom from every data race or from deadlock outside locks. Channel and
+join deadlocks are detected at run time instead.
 
 ## Documentation
 
-- [Language reference](guide/language.md): syntax, tasks, overflow checks,
-  stacks, Rust interop
-- [Concurrency, contracts and proofs](guide/concurrency.md)
 - [Semantic CLI](guide/semantic-cli.md): queries, parallelism suggestions,
   structured edits, query cache
+- [Concurrency, contracts and proofs](guide/concurrency.md)
+- [Language reference](guide/language.md): syntax, tasks, overflow checks,
+  stacks, Rust interop
 - [Benchmarks](guide/benchmarks.md)
 - [Standard library](std/README.md) · [Examples](example/README.md) ·
-  [Formal models](formal/README.md) ·
+  [Runtime model tests](formal/README.md) ·
   [Configuration](crates/willow_abi/ENVIRONMENT.md)
-
-This README describes `main`. For a released version, see the README at its tag.
 
 MIT licensed. See [LICENSE](LICENSE).

@@ -63,7 +63,23 @@ fn publish(from: &Path, to: &Path) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        fs::rename(from, to).map_err(Into::into)
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        // `fs::rename` may replace an existing empty directory on Windows.
+        // MoveFileExW without MOVEFILE_REPLACE_EXISTING fails instead.
+        let wide = |path: &Path| -> Vec<u16> {
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let (from, to) = (wide(from), wide(to));
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
