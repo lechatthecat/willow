@@ -1,6 +1,121 @@
 use super::*;
 
 #[test]
+fn async_deadlock_reports_both_mutually_waiting_tasks() {
+    let source = r#"fn inbox() -> Channel<i64> { return Channel<i64>::new(); }
+fn counterpart(request: Channel<i64>, reply: Channel<i64>) {
+    reply.send(request.recv());
+}
+fn main() {
+    let request = inbox();
+    let reply = inbox();
+    let peer = spawn counterpart(request, reply);
+    request.send(reply.recv());
+    peer.join();
+}
+"#;
+    let project = TestProject::new("mutual_channel_wait", &[("main.wi", source)]);
+    let compiled = project.compile("main.wi");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for workers in ["1", "4"] {
+        let output = project.run_with_env_timeout(
+            &[("WILLOW_WORKERS", workers)],
+            std::time::Duration::from_secs(10),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert_eq!(stderr.matches("\n  task ").count(), 2, "{stderr}");
+        for (name, line) in [("main", 9), ("counterpart", 3)] {
+            let task = stderr
+                .split("\n  task ")
+                .skip(1)
+                .find(|entry| entry.contains(&format!("({name})")))
+                .unwrap_or_else(|| panic!("missing {name}: {stderr}"));
+            let wait = task.lines().next().unwrap();
+            assert!(
+                wait.contains("blocked on channel/select at ")
+                    && wait.contains(&format!("main.wi:{line}:")),
+                "{task}"
+            );
+            assert!(task.contains("RecvWait -> channel 0x"), "{task}");
+        }
+    }
+}
+
+#[test]
+fn async_deadlock_reports_every_join_in_a_mutual_task_cycle() {
+    // The sending contracts keep spawned handles independent of borrowed
+    // inputs. Transfer each handle once; main waits for a completion message
+    // instead of trying to join a handle it has already transferred.
+    let source = r#"fn inbox() -> Channel<Task<void>> { return Channel<Task<void>>::new(); }
+@sending fn left(incoming: Channel<Task<void>>, done: Channel<i64>) {
+    incoming.recv().join();
+    done.send(1);
+}
+@sending fn right(incoming: Channel<Task<void>>) {
+    incoming.recv().join();
+}
+fn main() {
+    let a = inbox();
+    let b = inbox();
+    let done = Channel<i64>::new();
+    let x = spawn left(a, done);
+    let y = spawn right(b);
+    a.send(y);
+    b.send(x);
+    done.recv();
+}
+"#;
+    let project = TestProject::new("mutual_task_wait", &[("main.wi", source)]);
+    let compiled = project.compile("main.wi");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for workers in ["1", "4"] {
+        let output = project.run_with_env_timeout(
+            &[("WILLOW_WORKERS", workers)],
+            std::time::Duration::from_secs(10),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert_eq!(stderr.matches("\n  task ").count(), 3, "{stderr}");
+        for (id, name, line, target) in [
+            (1, "main", 17, None),
+            (2, "left", 3, Some(3)),
+            (3, "right", 7, Some(2)),
+        ] {
+            let task = stderr
+                .split("\n  task ")
+                .skip(1)
+                .find(|entry| entry.starts_with(&format!("{id} ({name})")))
+                .unwrap_or_else(|| panic!("missing {name}: {stderr}"));
+            let wait = task.lines().next().unwrap();
+            let operation = if target.is_some() {
+                "await"
+            } else {
+                "channel/select"
+            };
+            assert!(
+                wait.contains(&format!("blocked on {operation} at "))
+                    && wait.contains(&format!("main.wi:{line}:")),
+                "{task}"
+            );
+            if let Some(target) = target {
+                assert!(task.contains(&format!("await -> task {target}")), "{task}");
+            } else {
+                assert!(task.contains("RecvWait -> channel 0x"), "{task}");
+            }
+        }
+    }
+}
+
+#[test]
 fn async_deadlock_reports_unfinished_main() {
     let cases = [
         r#"
@@ -124,6 +239,10 @@ fn main() {
             if case == 7 {
                 assert_eq!(stderr.matches("await -> task ").count(), 2, "{stderr}");
                 assert_eq!(stderr.matches("\n  task ").count(), 3, "{stderr}");
+            }
+            if case == 4 {
+                assert_eq!(stderr.matches("\n  task ").count(), 3, "{stderr}");
+                assert_eq!(stderr.matches("RecvWait -> channel").count(), 2, "{stderr}");
             }
             if case == 8 {
                 assert_eq!(stderr.matches("RecvWait -> channel").count(), 2, "{stderr}");

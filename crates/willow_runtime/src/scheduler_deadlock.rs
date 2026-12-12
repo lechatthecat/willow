@@ -32,6 +32,7 @@ pub(super) fn main_witness(tasks: &ShardedTaskTable, root: RuntimeTaskId) -> Opt
     append_waits(
         root,
         |id, visit| tasks.with(id, visit).is_some(),
+        |visit| tasks.for_each(visit),
         &mut message,
     );
     Some(message)
@@ -45,6 +46,7 @@ const MAX_LINKS: usize = 256;
 fn append_waits(
     root: RuntimeTaskId,
     mut read: impl FnMut(RuntimeTaskId, &mut dyn FnMut(&RuntimeTask)) -> bool,
+    other_tasks: impl FnOnce(&mut dyn FnMut(&RuntimeTask)),
     message: &mut String,
 ) {
     let mut seen = IdSet::default();
@@ -53,7 +55,32 @@ fn append_waits(
     let mut cursor = 0;
     let mut links = 0;
     let mut truncated = false;
-    while cursor < pending.len() {
+    let mut other_tasks = Some(other_tasks);
+    loop {
+        if cursor == pending.len() {
+            let Some(visit) = other_tasks.take() else {
+                break;
+            };
+            // A channel token identifies a resource, not its future producer.
+            // After following main's explicit await edges, include the other
+            // unfinished tasks as context. One cold table scan finds peers
+            // waiting on different channels without guessing dependency edges
+            // or maintaining another index on the scheduler's hot path.
+            visit(&mut |task| {
+                if !task.state.lifecycle().is_terminal() && !seen.contains(&task.id) {
+                    if pending.len() == MAX_TASKS {
+                        truncated = true;
+                    } else {
+                        seen.insert(task.id);
+                        pending.push(task.id);
+                    }
+                }
+            });
+            if cursor == pending.len() {
+                break;
+            }
+            message.push_str("\nother unfinished tasks (channel dependencies are not inferred):");
+        }
         let id = pending[cursor];
         cursor += 1;
         let found = read(id, &mut |task| {
@@ -253,6 +280,101 @@ mod tests {
     }
 
     #[test]
+    fn deadlock_witness_includes_disconnected_waits_without_inventing_edges() {
+        let tasks = ShardedTaskTable::new();
+        for id in 1..=4 {
+            let mut task = RuntimeTask::new(id);
+            task.set_execution_site(crate::stack_trace::ExecutionSite::Panic(Box::new(
+                crate::stack_trace::RuntimeFrame {
+                    function: "wait".into(),
+                    file: "cycle.wi".into(),
+                    line: id as usize,
+                    col: 3,
+                    active: true,
+                },
+            )));
+            match id {
+                1 | 2 => {
+                    task.install_channel_ownership(ChannelOwnershipToken {
+                        channel: id as usize,
+                        role: ChannelRole::RecvWait,
+                        generation: 1,
+                    });
+                }
+                3 => {
+                    task.add_awaiting(2);
+                }
+                _ => {
+                    assert!(task.state.claim_queue_slot());
+                    assert_eq!(
+                        task.state.claim_for_poll(),
+                        crate::task_state::ClaimOutcome::Poll
+                    );
+                    assert!(task.state.finish_terminal());
+                }
+            }
+            tasks.insert(id, task);
+        }
+        let witness = main_witness(&tasks, 1).unwrap();
+        for id in 1..=3 {
+            assert_eq!(
+                witness.matches(&format!("\n  task {id} (")).count(),
+                1,
+                "{witness}"
+            );
+            assert!(
+                witness.contains(&format!("at cycle.wi:{id}:3")),
+                "{witness}"
+            );
+        }
+        assert!(!witness.contains("\n  task 4 "), "{witness}");
+        assert!(witness.contains("other unfinished tasks (channel dependencies are not inferred)"));
+        assert_eq!(witness.matches("await -> task").count(), 1);
+        assert_eq!(witness.matches("RecvWait -> channel").count(), 2);
+        assert!(!witness.contains("truncated"));
+        assert_eq!(main_witness(&tasks, 1).unwrap(), witness);
+    }
+
+    #[test]
+    fn deadlock_witness_scans_other_tasks_once_with_bounded_storage_and_output() {
+        for n in [8, 64, 512, 4096] {
+            let tasks: Vec<_> = (0..n)
+                .map(|id| {
+                    let mut task = RuntimeTask::new(id);
+                    // Disconnected components, self cycles and repeated targets.
+                    task.add_awaiting(id);
+                    task.add_awaiting(0);
+                    task
+                })
+                .collect();
+            let mut reads = 0;
+            let mut scans = 0;
+            let mut witness = String::new();
+            append_waits(
+                0,
+                |id, visit| {
+                    reads += 1;
+                    visit(&tasks[id as usize]);
+                    true
+                },
+                |visit| {
+                    for task in &tasks {
+                        scans += 1;
+                        visit(task);
+                    }
+                },
+                &mut witness,
+            );
+            assert_eq!(scans, n);
+            assert_eq!(reads, (n as usize).min(MAX_TASKS));
+            assert_eq!(witness.matches("\n  task ").count(), reads);
+            assert_eq!(witness.matches("await -> task").count(), reads * 2 - 1);
+            assert_eq!(witness.contains("truncated"), n as usize > MAX_TASKS);
+            println!("disconnected n={n} scanned={scans} task_reads={reads}");
+        }
+    }
+
+    #[test]
     fn deadlock_witness_bounds_visits_and_output_for_deep_wide_and_fragmented_graphs() {
         for n in [8, 64, 512, 4096] {
             for shape in ["chain", "fanout", "shared", "fragmented"] {
@@ -296,6 +418,7 @@ mod tests {
                         visit(&tasks[id as usize]);
                         true
                     },
+                    |_| {},
                     &mut witness,
                 );
                 let edges = witness.matches("await ->").count();
