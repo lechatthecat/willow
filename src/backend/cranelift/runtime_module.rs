@@ -16,6 +16,7 @@ pub(super) struct RuntimeObjectModule {
     inner: ObjectModule,
     runtime: Vec<bool>,
     direct: bool,
+    pub(super) debug: Option<super::debug_info::DebugInfo>,
     /// Native-callable task adapters are needed only by a spawn or an erased
     /// callable slot. Keep their IR until all code/data references are known.
     optional: std::collections::HashMap<FuncId, Function>,
@@ -65,6 +66,7 @@ impl RuntimeObjectModule {
             inner,
             runtime: Vec::new(),
             direct,
+            debug: None,
             optional: Default::default(),
             required: Vec::new(),
             pending: Vec::new(),
@@ -142,7 +144,14 @@ impl RuntimeObjectModule {
         context: &mut cranelift_codegen::Context,
     ) -> ModuleResult<()> {
         self.require_callees(&context.func);
-        self.inner.define_function(id, context)
+        if let Some(debug) = &self.debug {
+            debug.instrument(&mut context.func);
+        }
+        self.inner.define_function(id, context)?;
+        if let Some(debug) = &mut self.debug {
+            debug.collect(id, context, self.inner.isa());
+        }
+        Ok(())
     }
 
     pub(super) fn define_data(&mut self, id: DataId, data: &DataDescription) -> ModuleResult<()> {
@@ -180,11 +189,24 @@ impl RuntimeObjectModule {
                     .declare_function(&name, Linkage::Local, &function.signature)?;
                 let mut context = self.inner.make_context();
                 context.func = function;
-                self.inner.define_function(id, &mut context)?;
+                self.define_function(id, &mut context)?;
             }
         }
         self.optional.clear();
         Ok(())
+    }
+
+    pub(super) fn enable_debug_info(&mut self, enabled: bool) {
+        self.debug = enabled.then(super::debug_info::DebugInfo::default);
+    }
+
+    pub(super) fn finish_with_debug(mut self) -> anyhow::Result<ObjectProduct> {
+        let debug = self.debug.take();
+        let mut product = self.finish();
+        if let Some(debug) = debug {
+            debug.write(&mut product)?;
+        }
+        Ok(product)
     }
 
     pub(super) fn finish(self) -> ObjectProduct {

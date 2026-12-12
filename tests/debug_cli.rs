@@ -34,12 +34,38 @@ impl Fixture {
         let fixture = Self(fs::canonicalize(root).unwrap());
         fs::create_dir(fixture.0.join("temp")).unwrap();
         fs::write(fixture.0.join("main.wi"), source).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir(fixture.0.join("tools")).unwrap();
+            let adapter = fixture.0.join("tools/gdb");
+            // Exercise CLI ownership and debugger status propagation with a
+            // deterministic process adapter; real execution control is checked
+            // by the native_gdb tests in debug_dwarf.
+            fs::write(
+                &adapter,
+                "#!/bin/sh\nwhile [ \"$1\" != --args ]; do shift; done\nshift\nexec \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(adapter, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fixture
     }
 
     fn command(&self, command: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_willow"));
         cmd.arg(command).arg(self.0.join("main.wi"));
+        #[cfg(unix)]
+        if command == "debug" {
+            cmd.args(["--debugger", "gdb"]);
+            cmd.env(
+                "PATH",
+                std::env::join_paths(std::iter::once(self.0.join("tools")).chain(
+                    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+                ))
+                .unwrap(),
+            );
+        }
         // Isolate only the subprocess environment; tests can run concurrently.
         for name in ["TMPDIR", "TMP", "TEMP"] {
             cmd.env(name, self.0.join("temp"));
@@ -74,7 +100,7 @@ impl Drop for ChildGuard {
 
 #[test]
 fn debug_cli_cleans_success_child_failure_and_compile_failure() {
-    for command in ["debug", "run"] {
+    for command in ["run"].into_iter().chain(cfg!(unix).then_some("debug")) {
         for (source, code, stdout) in [
             ("fn main() { println(\"ok\"); }", 0, "ok\n"),
             ("fn main() { panic(\"child failure\"); }", 101, ""),
@@ -140,7 +166,7 @@ fn main() {
         .map(|_| {
             ChildGuard(
                 fixture
-                    .command("debug")
+                    .command(if cfg!(unix) { "debug" } else { "run" })
                     .env("TEST_ADDRESS", address.to_string())
                     .stdout(Stdio::piped())
                     .spawn()
@@ -205,7 +231,7 @@ fn main() {
 }
 
 #[test]
-fn debug_cli_help_explains_non_interactive_behavior() {
+fn debug_cli_help_explains_native_debugging() {
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .args(["debug", "--help"])
         .output()
@@ -213,7 +239,8 @@ fn debug_cli_help_explains_non_interactive_behavior() {
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(
-        help.contains("non-interactive run --debug; no debugger"),
+        help.contains("interactive native source debugger")
+            && help.contains("run --debug executes without a debugger"),
         "{help}"
     );
 }

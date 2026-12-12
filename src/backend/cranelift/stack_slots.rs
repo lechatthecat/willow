@@ -182,6 +182,7 @@ mod tests {
                 ty: Type::String,
                 storage_kind: LirStorageKind::Value,
                 source_span: None,
+                source_scope: None,
                 synthetic: true,
                 parameter: false,
             })
@@ -190,6 +191,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(id, instrs)| LirBlock {
+                terminator_span: None,
                 id: BlockId(id),
                 instrs,
                 terminator: Terminator::Return(None),

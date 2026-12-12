@@ -1361,6 +1361,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "gimli",
  "im",
  "indexmap",
  "libc",

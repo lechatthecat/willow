@@ -128,6 +128,7 @@ mod tests {
     fn parent(child: LirFunction) -> LirFunction {
         let mut function = LirFunction::empty_artifact_region();
         function.blocks.push(LirBlock {
+            terminator_span: None,
             id: BlockId(0),
             instrs: vec![LirInst::Defer {
                 id: LirDeferId(0),
@@ -153,6 +154,7 @@ mod tests {
         ] {
             let mut child = LirFunction::empty_artifact_region();
             child.blocks.push(LirBlock {
+                terminator_span: None,
                 id: BlockId(0),
                 instrs: vec![LirInst::Compute {
                     local: LirLocalId(0),

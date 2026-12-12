@@ -403,6 +403,7 @@ fn snapshot_crossing_reads(
                 unreachable!("concat nodes are computations");
             };
             locals.push(LirLocal {
+                source_scope: None,
                 id: local,
                 // '$' cannot appear in a source identifier.
                 name: format!("$concat{}", local.0),

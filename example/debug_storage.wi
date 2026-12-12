@@ -1,0 +1,21 @@
+fn replace(text: &mut String, count: &mut i64) {
+    text = text + "!";
+    count = count + 1;
+    gc_collect();
+    println(text);
+}
+
+fn main() {
+    let mut text = "hello" + " world";
+    let mut count = 4;
+    replace(&mut text, &mut count);
+    let pair = Option::Some(count);
+    let total = 7;
+    if count == 5 {
+        let total = 11;
+        println(total);
+    }
+    println(total);
+    println(text);
+    println(pair.unwrap());
+}

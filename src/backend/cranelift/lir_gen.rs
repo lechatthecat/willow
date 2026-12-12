@@ -539,6 +539,7 @@ fn lir_reference_scope_entries(
 pub(super) fn lir_inst_span(inst: &LirInst) -> Option<Span> {
     match inst {
         LirInst::Compute { span, .. }
+        | LirInst::Assign { span, .. }
         | LirInst::SelectProbe { span, .. }
         | LirInst::Let { span, .. }
         | LirInst::Defer { span, .. }
@@ -547,7 +548,7 @@ pub(super) fn lir_inst_span(inst: &LirInst) -> Option<Span> {
         | LirInst::Unsupported { span, .. } => Some(*span),
         ir_variants!(
             LirInst;
-            Assign, EnterDeferScope, LeaveDeferScope, FlushDefers, RestoreCallPreparation, ClearScopeRoots, SelectInit,
+            EnterDeferScope, LeaveDeferScope, FlushDefers, RestoreCallPreparation, ClearScopeRoots, SelectInit,
             SelectPick, SelectUnregister, SelectCommit, ReleaseLock
         ) => None,
     }
@@ -736,11 +737,24 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.emit_lir_function_inner(f, Some((suspends, frame)));
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep native CFG emission, debug storage preparation, and cleanup restoration in their required dominance order"
+    )]
     fn emit_lir_function_inner(
         &mut self,
         f: &LirFunction,
         coop: Option<(&CoopSuspendPoints, cranelift_codegen::ir::Value)>,
     ) {
+        if let Some(debug) = &mut self.module.debug {
+            debug.prepare(
+                &self.builder.func.name,
+                self.diagnostics.source_file,
+                f,
+                coop.is_some(),
+            );
+            self.builder.func.dfg.collect_debug_info();
+        }
         let proof = if coop.is_none() && self.suspension.lir_frame_offsets.is_empty() {
             super::nonnegative::analyze(f)
         } else {
@@ -795,11 +809,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             (coop.is_none() && !unpolled && loop_polls).then(|| self.emit_sync_poll_spare());
         let sync_poll = (coop.is_none() && !deferred_poll && !unpolled)
             .then(|| self.emit_sync_poll_gates(poll_spare));
-        let unrooted = if coop.is_none() {
+        let mut unrooted = if coop.is_none() {
             super::transient_roots::unrooted_transient_temps(f)
         } else {
             HashSet::new()
         };
+        if self.module.debug.is_some() {
+            unrooted.retain(|id| !f.locals[id.0 as usize].is_debug_binding());
+        }
         if coop.is_some() {
             self.bind_coop_lir_locals(f);
             // GC locals that are dead at every suspension deliberately stay
@@ -811,6 +828,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             self.bind_lir_gc_locals(f);
         }
         self.bind_lir_locals(f, &unrooted);
+        self.bind_debug_storage(f);
         let mut blocks = vec![entry];
         for _ in 1..f.blocks.len() {
             blocks.push(self.builder.create_block());
@@ -837,6 +855,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
         for i in order {
             let block = &f.blocks[i];
+            // Emission order is not execution order. Bookkeeping in a new
+            // block must not inherit a statement from an unrelated branch.
+            self.builder
+                .set_srcloc(cranelift_codegen::ir::SourceLoc::default());
             if i > 0 {
                 self.builder.switch_to_block(blocks[i]);
             }
@@ -1084,6 +1106,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .iter()
             .map(|local| {
                 (!local.parameter
+                    && (self.module.debug.is_none() || !local.is_debug_binding())
                     && !unrooted.contains(&local.id)
                     && !self.locals.vars.contains_key(local.name.as_str())
                     && !self.locals.address_taken.contains(local.name.as_str())
@@ -1194,6 +1217,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let roots: Vec<Root> = locals
             .iter()
             .filter_map(|local| function.locals.get(local.0 as usize))
+            // A debugger can observe a source binding after its last language
+            // use. Retain its real root until frame destruction in debug mode;
+            // lexical DWARF ranges still hide bindings outside their scope.
+            .filter(|local| self.module.debug.is_none() || !local.is_debug_binding())
             .filter_map(|local| match self.locals.vars.get(local.name.as_str()) {
                 Some(VarStorage::Stack { slot, ty })
                     if local.is_gc_owner() || is_gc_managed(ty, self.enum_infos) =>
@@ -1231,6 +1258,83 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn bind_debug_storage(&mut self, function: &LirFunction) {
+        if self.module.debug.is_none()
+            || !function.locals.iter().any(|local| local.is_debug_binding())
+        {
+            return;
+        }
+        let table = self
+            .module
+            .debug
+            .as_mut()
+            .expect("enabled debug metadata")
+            .storage_slot(self.builder.func);
+        let ptr_ty = reference_type(self.module.target_config());
+        for local in function
+            .locals
+            .iter()
+            .filter(|local| local.is_debug_binding())
+        {
+            let Some(mut storage) = self.locals.vars.get(&local.name).cloned() else {
+                continue;
+            };
+            if let VarStorage::Value { var } = storage {
+                // Debug builds give source scalars (including I128 pairs) an
+                // actual home. Mutations and aliases therefore cannot preserve
+                // a stale SSA assignment as the apparent source value.
+                let ty = self.clif_type(&local.ty);
+                let slot = self
+                    .module
+                    .debug
+                    .as_mut()
+                    .expect("enabled debug metadata")
+                    .scalar_home_slot(self.builder.func, local, ty);
+                // Preserve the initial reaching definition too (including the
+                // zero seed used by recovery/control-flow lowering).
+                let value = self.builder.use_var(var);
+                self.stack_store(value, slot);
+                storage = VarStorage::Stack {
+                    slot,
+                    ty: local.ty.clone(),
+                };
+                self.locals.vars.insert(local.name.clone(), storage.clone());
+            }
+            use super::debug_info::StorageAddress;
+            let (address, cell) = match storage {
+                VarStorage::Stack { slot, .. } => (Some(StorageAddress::Stack(slot)), false),
+                VarStorage::ReferencePtr { .. } => (None, true),
+                VarStorage::Frame { offset, .. } | VarStorage::FrameReference { offset, .. } => (
+                    Some(StorageAddress::Frame {
+                        base: self.suspension.async_frame.expect("async debug frame"),
+                        offset,
+                    }),
+                    matches!(storage, VarStorage::FrameReference { .. }),
+                ),
+                VarStorage::Value { .. } => unreachable!(),
+            };
+            let size = self.clif_type(&local.ty).bytes() as u64;
+            let offset = self
+                .module
+                .debug
+                .as_mut()
+                .expect("enabled debug metadata")
+                .bind_storage(&self.builder.func.name, local, cell, size);
+            if let Some(address) = address {
+                self.module
+                    .debug
+                    .as_mut()
+                    .expect("enabled debug metadata")
+                    .bind_address(&self.builder.func.name, local, address);
+            } else if let VarStorage::ReferencePtr { var, .. } = storage {
+                let address = self.builder.use_var(var);
+                self.builder
+                    .ins()
+                    .stack_store(ptr_ty, address, table, offset);
             }
         }
     }

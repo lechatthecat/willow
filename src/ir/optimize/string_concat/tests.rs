@@ -265,6 +265,7 @@ fn hand_built(sources: u32, temps: u32, instrs: Vec<SourceInst>) -> SourceFuncti
         .unwrap();
     function.locals = (0..sources + temps)
         .map(|id| LirLocal {
+            source_scope: None,
             storage_kind: LirStorageKind::GcOwner,
             id: LirLocalId(id),
             name: format!("l{id}"),

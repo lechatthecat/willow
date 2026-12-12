@@ -18,6 +18,7 @@ mod cleanup_stack;
 mod handle_debug;
 mod runtime_names;
 use cleanup_stack::Chain;
+mod debug_info;
 mod runtime_module;
 use runtime_module::RuntimeObjectModule as ObjectModule;
 pub use runtime_module::supports_direct_runtime_calls;
@@ -414,7 +415,8 @@ impl Codegen {
             ObjectBuilder::new(isa, "willow", cranelift_module::default_libcall_names())?;
         // An explicit runtime path may name a dynamic library/import library.
         // Only the built-in static-runtime link model promises direct calls.
-        let module = ObjectModule::new(obj_builder, opts.target.runtime_lib.is_none());
+        let mut module = ObjectModule::new(obj_builder, opts.target.runtime_lib.is_none());
+        module.enable_debug_info(opts.target.emit_debug_info);
 
         let type_scope = TypeScope::default();
         let function_scope = crate::semantic::ids::FunctionScope::default();
@@ -508,7 +510,7 @@ impl Codegen {
     pub fn finish(mut self) -> Result<Vec<u8>> {
         self.finish_frame_plans()?;
         self.output.module.finish_optional_functions()?;
-        let obj = self.output.module.finish();
+        let obj = self.output.module.finish_with_debug()?;
         Ok(obj.emit()?)
     }
 }

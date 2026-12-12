@@ -849,6 +849,7 @@ mod tests {
 
     fn value_local(id: u32, ty: Type) -> LirLocal {
         LirLocal {
+            source_scope: None,
             storage_kind: super::super::LirStorageKind::Value,
             id: LirLocalId(id),
             name: format!("v{id}"),
@@ -1368,6 +1369,7 @@ mod opaque_owner_tests {
             name: "owner".into(),
             ty: super::Type::Void,
             source_span: None,
+            source_scope: None,
             synthetic: true,
             parameter: false,
         };

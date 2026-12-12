@@ -624,6 +624,7 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
                 name.push('_');
             }
             function.locals.push(LirLocal {
+                source_scope: None,
                 storage_kind: LirStorageKind::Value,
                 id,
                 name,
@@ -1059,6 +1060,7 @@ pub(crate) fn inline_scalar_leaves(
                             name,
                             ty: ty.clone(),
                             source_span: None,
+                            source_scope: None,
                             synthetic: true,
                             parameter: false,
                         });
@@ -1650,6 +1652,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
             name: format!("v{id}"),
             ty,
             source_span: None,
+            source_scope: None,
             synthetic: true,
             parameter: false,
         })
@@ -2200,6 +2203,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
                 let result = LirLocalId(width + 1);
                 function.locals = (0..=result.0)
                     .map(|i| LirLocal {
+                        source_scope: None,
                         id: LirLocalId(i),
                         name: format!("f{i}"),
                         ty: if i == result.0 {

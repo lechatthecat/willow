@@ -2018,6 +2018,7 @@ impl UnitCodegenContext<'_> {
                 .iter()
                 .enumerate()
                 .map(|(index, p)| crate::ir::lowered::LirLocal {
+                    source_scope: None,
                     id: crate::ir::lowered::LirLocalId(index as u32),
                     name: p.name.clone(),
                     ty: p.ty.clone().into(),
@@ -2093,6 +2094,7 @@ impl UnitCodegenContext<'_> {
             // passes their owning environment; retain it like every other
             // argument in an initialized task frame.
             lir_fn.locals.push(crate::ir::lowered::LirLocal {
+                source_scope: None,
                 id: crate::ir::lowered::LirLocalId(lir_fn.locals.len() as u32),
                 name: env.name.clone(),
                 ty: env.ty.clone().into(),

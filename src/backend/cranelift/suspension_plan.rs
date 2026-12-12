@@ -231,6 +231,7 @@ fn continuation_slot(function: &mut LirFunction, result: Type) -> LirLocalId {
 fn scratch(function: &mut LirFunction, ty: Type) -> LirLocalId {
     let id = LirLocalId(function.locals.len().try_into().expect("local count"));
     function.locals.push(LirLocal {
+        source_scope: None,
         id,
         name: format!("$continuation.{}", id.0),
         ty,
@@ -369,6 +370,10 @@ impl UnitCodegenContext<'_> {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep suspension splitting, result transfers, and source positions in the same exhaustive lowering pass"
+    )]
     pub(super) fn prepare_suspension_lir(&self, function: &mut LirFunction) {
         let old = std::mem::take(&mut function.blocks);
         let mut blocks: Vec<Option<LirBlock>> = (0..old.len()).map(|_| None).collect();
@@ -553,6 +558,7 @@ impl UnitCodegenContext<'_> {
                         },
                     );
                     let continuation = LirBlock {
+                        terminator_span: block.terminator_span,
                         id: next,
                         instrs: Vec::new(),
                         terminator,

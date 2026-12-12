@@ -1963,6 +1963,33 @@ fn select_ref_02_sleep_reference_argument_is_rejected() {
 }
 
 #[test]
+fn select_expression_extent_includes_final_arm_and_closing_brace() {
+    let source = "fn main() { let outer = 7; select { let value = ch.recv() => { println(outer); println(value); } } }";
+    let program = parse_ok(source);
+    let Stmt::Expr(stmt) = &first_function(&program).body.stmts[1] else {
+        panic!("expected select statement");
+    };
+    let Expr {
+        kind: ExprKind::Select { data: select },
+        span,
+        ..
+    } = &stmt.expr
+    else {
+        panic!("expected select expression");
+    };
+    assert_eq!(
+        &source[span.start..span.end],
+        "select { let value = ch.recv() => { println(outer); println(value); } }"
+    );
+    assert!(span.contains(select.cases[0].body.span));
+    // Binding diagnostics deliberately keep the narrower head span.
+    assert_eq!(
+        &source[select.cases[0].span.start..select.cases[0].span.end],
+        "let value"
+    );
+}
+
+#[test]
 fn select_binding_spans_scale_with_case_count() {
     for count in [1, 8, 64, 512] {
         let mut source = "fn main() { select {".to_string();

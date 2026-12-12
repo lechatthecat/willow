@@ -42,6 +42,7 @@ thiserror = "2.0.21"
 semver = "1.0.28"
 sha2 = "0.11.0"
 object = "0.40.0"
+gimli = { version = "0.33", features = ["write"] }
 toml = "1.1.8"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.152", features = ["raw_value"] }

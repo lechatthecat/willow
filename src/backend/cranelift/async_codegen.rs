@@ -373,7 +373,8 @@ impl UnitCodegenContext<'_> {
             .locals
             .iter()
             .filter(|local| {
-                retained[local.id.0 as usize]
+                (retained[local.id.0 as usize]
+                    || (self.output.module.debug.is_some() && local.is_debug_binding()))
                     && !local.parameter
                     && (local.is_gc_owner() || !matches!(local.ty, Type::Void | Type::Never))
             })

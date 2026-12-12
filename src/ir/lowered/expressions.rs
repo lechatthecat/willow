@@ -442,6 +442,10 @@ impl<'r> Builder<'r> {
                 self.locals.len(),
                 self.scope_roots.len(),
             ));
+            self.scope_starts
+                .last_mut()
+                .expect("arm scope")
+                .source_scope = Some(arm.span);
             self.declare_match_bindings(scrutinee_local, &arm.pattern, arm.span);
             // The guard chain sees the bindings of the pattern and of earlier
             // steps. A rejected step leaves the arm scope, dropping the roots
@@ -1469,6 +1473,20 @@ impl<'r> Builder<'r> {
                 }
                 HirSelectCaseKind::Default => LirSelectOp::Default,
             };
+            if let LirSelectOp::Recv {
+                binding: Some(binding),
+                ..
+            }
+            | LirSelectOp::Join {
+                binding: Some(binding),
+                ..
+            } = &operation
+            {
+                let mut scope = case.span;
+                scope.start = scope.end;
+                self.locals[binding.0 as usize].source_scope =
+                    Some(HirStmt::body_span(&case.body).unwrap_or(scope));
+            }
             if matches!(operation, LirSelectOp::Timeout { .. }) {
                 self.push(SourceInst::SelectInit {
                     operations: vec![operation.clone()],

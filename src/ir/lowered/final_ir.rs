@@ -119,6 +119,7 @@ impl Clone for LirFunction {
                             id: block.id,
                             instrs,
                             terminator: block.terminator.clone(),
+                            terminator_span: block.terminator_span,
                             recovery: block.recovery.clone(),
                         });
                     }
@@ -144,6 +145,7 @@ pub struct LirBlock {
     pub id: BlockId,
     pub instrs: Vec<LirInst>,
     pub terminator: Terminator,
+    pub terminator_span: Option<Span>,
     pub recovery: Vec<BlockId>,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -208,6 +210,7 @@ pub enum LirInst {
         local: LirLocalId,
         name: String,
         value: LirOperand,
+        span: Span,
     },
     EnterDeferScope {
         sites: Vec<(LirDeferId, Span)>,
@@ -532,6 +535,10 @@ fn assemble_function(
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "One iterative exhaustive instruction conversion preserves cleanup ownership and source metadata without recursive walks"
+)]
 pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
     let mut pending = vec![FinishWork::Enter(0, source, Vec::new())];
     let mut finished = std::collections::HashMap::new();
@@ -602,11 +609,17 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                                 mut name,
                                 value,
                             } => {
+                                let span = value.span;
                                 let Some(value) = operand(&value, &names, &mut instrs) else {
                                     continue;
                                 };
                                 finish_local_name(&mut name, local, &collisions);
-                                LirInst::Assign { local, name, value }
+                                LirInst::Assign {
+                                    local,
+                                    name,
+                                    value,
+                                    span,
+                                }
                             }
                             I::Expr(value) => {
                                 operand(&value, &names, &mut instrs);
@@ -718,11 +731,17 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                             locals: clear.locals,
                         });
                     }
+                    let terminator_span = match &block.terminator {
+                        super::SourceTerminator::Return(Some(value)) => Some(value.span),
+                        super::SourceTerminator::Branch { cond, .. } => Some(cond.span),
+                        _ => None,
+                    };
                     let terminator = finish_terminator(block.terminator, &names, &mut instrs);
                     blocks.push(LirBlock {
                         id: block.id,
                         instrs,
                         terminator,
+                        terminator_span,
                         recovery: block.recovery,
                     });
                 }
@@ -747,6 +766,7 @@ mod tests {
                 for _ in 0..50_000 {
                     let mut parent = empty_function();
                     parent.blocks.push(LirBlock {
+                        terminator_span: None,
                         id: BlockId(0),
                         instrs: vec![LirInst::Defer {
                             id: LirDeferId(0),

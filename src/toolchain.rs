@@ -682,7 +682,19 @@ impl HostToolchain {
                     stderr: Vec::new(),
                 });
             }
-            link_diagnostics::run(&mut command).context("failed to run linker")
+            let result = link_diagnostics::run(&mut command).context("failed to run linker")?;
+            // Materialize Apple's debug map before the temporary object is removed.
+            if result.status.success()
+                && self.target.emit_debug_info
+                && cfg!(target_vendor = "apple")
+            {
+                let status = Command::new("dsymutil")
+                    .arg(output)
+                    .status()
+                    .context("failed to run dsymutil for native debug information")?;
+                anyhow::ensure!(status.success(), "dsymutil failed for {output}");
+            }
+            Ok(result)
         }
     }
 }

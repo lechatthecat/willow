@@ -446,6 +446,7 @@ mod use_def_tests {
         use crate::diagnostics::Span;
         let id = LirLocalId(0);
         let locals = [LirLocal {
+            source_scope: None,
             id,
             name: "millis".into(),
             ty: Type::I64,

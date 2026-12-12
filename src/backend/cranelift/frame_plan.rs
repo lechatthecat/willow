@@ -288,6 +288,7 @@ mod tests {
                 let mut lir = LirFunction::empty_artifact_region();
                 for index in 0..64 {
                     lir.blocks.push(LirBlock {
+                        terminator_span: None,
                         id: BlockId(index),
                         instrs: vec![LirInst::Compute {
                             local: LirLocalId(0),

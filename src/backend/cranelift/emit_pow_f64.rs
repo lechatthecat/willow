@@ -170,6 +170,7 @@ impl UnitCodegenContext<'_> {
                 .iter()
                 .enumerate()
                 .map(|(index, p)| LirLocal {
+                    source_scope: None,
                     id: LirLocalId(index as u32),
                     name: p.name.clone(),
                     ty: Type::F64,

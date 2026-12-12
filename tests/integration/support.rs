@@ -37,6 +37,7 @@ pub(super) fn object_path(bin_path: &str) -> String {
 pub(super) fn remove_output_artifacts(bin_path: &str) {
     let _ = fs::remove_file(bin_path);
     let _ = fs::remove_file(format!("{bin_path}.wsmap"));
+    let _ = fs::remove_dir_all(format!("{bin_path}.dSYM"));
 }
 
 pub(super) fn contains_path_fragment(haystack: &str, slash_fragment: &str) -> bool {

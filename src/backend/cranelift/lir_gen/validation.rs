@@ -528,7 +528,9 @@ fn instruction_rejection_reason(
                 ));
             }
         }
-        LirInst::Assign { local, name, value } => {
+        LirInst::Assign {
+            local, name, value, ..
+        } => {
             if !f.locals.get(local.0 as usize).is_some_and(|slot| {
                 slot.name == *name
                     && !slot.is_gc_owner()

@@ -5,6 +5,7 @@ use willow_compiler::{CompilerOptions, emit_hir_text, emit_lir_text, project};
 
 mod agent;
 mod analysis;
+mod debug;
 mod direct;
 mod edit;
 mod init;
@@ -56,6 +57,10 @@ struct RunCommand {
 struct DebugCommand {
     source: String,
     options: CompilerOptions,
+    debugger: Option<debug::Debugger>,
+    commands: Vec<String>,
+    batch: bool,
+    program_args: Vec<String>,
 }
 
 #[derive(Default)]
@@ -616,7 +621,36 @@ impl DebugCommand {
     fn parse(args: Args<'_, '_>) -> Result<Self> {
         let mut flags = CompilerFlags::default();
         let mut source = None;
+        let mut debugger = None;
+        let mut commands = Vec::new();
+        let mut batch = false;
+        let mut program_args = Vec::new();
         while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--" => {
+                    program_args.extend(args.cloned());
+                    break;
+                }
+                "--debugger" => {
+                    debugger = Some(debug::Debugger::parse(
+                        args.next().context("--debugger requires gdb or lldb")?,
+                    )?);
+                    continue;
+                }
+                "--command" => {
+                    commands.push(
+                        args.next()
+                            .context("--command requires a debugger command")?
+                            .clone(),
+                    );
+                    continue;
+                }
+                "--batch" => {
+                    batch = true;
+                    continue;
+                }
+                _ => {}
+            }
             if flags.parse(arg, args)? {
                 continue;
             }
@@ -636,19 +670,21 @@ impl DebugCommand {
         if flags.release || flags.debug_info {
             anyhow::bail!("debug command does not accept release-mode options");
         }
+        if flags.emit_hir || flags.emit_lir {
+            anyhow::bail!("debug command does not accept IR output options");
+        }
         Ok(Self {
             source: source.context("no source file specified")?.to_owned(),
             options: flags.finish()?,
+            debugger,
+            commands,
+            batch,
+            program_args,
         })
     }
 
     fn execute(self) -> Result<i32> {
-        RunCommand {
-            source: self.source,
-            program_args: Vec::new(),
-            options: self.options,
-        }
-        .execute()
+        Ok(child_exit_code(debug::execute(self)?))
     }
 }
 
@@ -784,7 +820,7 @@ fn is_advanced_usage(line: &str) -> bool {
 }
 
 fn detailed_usage() -> &'static str {
-    "Rust builds: --sandbox-rust uses strict Linux build isolation (bubblewrap, systemd user service, Landlock); --sandbox-rust-policy FILE selects a versioned JSON policy. Unsupported hosts fail with SandboxUnavailable. Prefetch dependencies explicitly. Build isolation does not isolate linked native code when the application runs.\n\nUsage:\n  willow version (aliases: --version, -V)\n  willow overview [PATH] [--depth 0|1] [--format human|json|ndjson] [--max-chars N] [--all] [--kind KIND] [--absolute-paths]\n  willow agent instructions <codex|claude> [--format human|json]\n  willow agent sync [--yes]\n  willow init [DIR] [--name NAME]\n  init preserves existing Git repositories and .gitignore files; outside a repository, run git init in DIR to activate ignore rules. Parent repositories need no nested git init.\n  willow doctor [project-dir] [--format human|json|ndjson]\n  willow rust <check|metadata|tree> [project-dir] [--format human|json|ndjson] [--offline|--locked|--frozen] [--cache-dir DIR]\n  willow rust propose [project-dir] --metadata FILE --alias CARGO_ALIAS --select PACKAGE::ITEM[=NAME] (--check-only|--destination DIR) [--offline] [--format json]\n  willow rust discover [project-dir] --provider-toolchain DIR --package ALIAS_OR_ID [--target TRIPLE] [--offline|--locked|--frozen] [--format json]\n  willow rust add NAME@VERSION | NAME --version REQ | NAME --git URL [--rev REV|--tag TAG] | NAME --path DIR [--project-dir DIR] [--format human|json|ndjson]\n  willow rust remove NAME [--project-dir DIR] [--format human|json|ndjson]\n  willow rust update [NAME] [--breaking] [--dry-run] [--project-dir DIR] [--format human|json|ndjson]\n  willow metadata [project-dir] [--format human|json|ndjson]\n  Package commands accept --format human|json|ndjson (default human).\n  willow edit prepare --root DIR --entry main.wi [--project] --requests edits.json [--changes full|diff]\n  willow edit preview --root DIR --transaction ID [--changes full|diff]\n  willow edit <validate|apply|recover> --root DIR --transaction ID\n  willow rename SELECTOR NEW_NAME [--kind KIND] [--module MODULE] [--dry-run [--diff] [--max-chars N]] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--verbose] [--warnings]\n  rename --dry-run reports files / edits (declarations, references) / collisions / unresolved; add --diff for unified diffs.\n  willow impact <source.wi|project-dir> (--file PATH --byte N | --function ID --revision REV) [--direction callers|callees] [--max-nodes N] [--max-depth N]\n  willow query rust-bridge [SYMBOL] [--project-dir DIR] [--format json]\n  willow query <source.wi|project-dir> --requests queries.json\n  willow refs SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  willow references SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  willow symbol SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  willow type SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  willow suggest parallel [SELECTOR] [--kind function|method] [--module MODULE] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--all] [--include-unknown] [--explain] [--prepare ID --revision REV]\n  willow parallel SELECTOR [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--explain] [--all] [--kind KIND] [--module MODULE] [--package PACKAGE] [--absolute-paths] [--show-id]\n  willow effects SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings] [--verbose]\n  effects shows allocating builtin paths (up to 50); --all removes the cap, --verbose also includes non-allocating builtins.\n  willow impact SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  Semantic --max-chars N is opt-in; counts Unicode characters including the final newline. Whole human entries, JSON fields/array elements are retained; omitted counts describe output items. Caps too small for omission metadata fail on stderr with empty stdout.\n  Semantic commands count checker warnings instead of printing them (JSON diagnostics.warnings; one human stderr note); --warnings prints them. Errors are always printed.\n  willow check <source.wi|project-dir> [--format human|ndjson]\n  willow build <source.wi|project-dir> [--format human|ndjson] [--protocol-version 1]\n  willow add [alias] --git URL [--version REQ] [--dry-run] [--project-dir DIR]\n  willow add [alias] --path DIR [--dry-run] [--project-dir DIR]\n  willow add URL [--dry-run] [--project-dir DIR]\n  willow remove alias [--dry-run] [--project-dir DIR]\n  willow update [alias] [--breaking] [--dry-run] [--project-dir DIR]\n  willow tidy [--project-dir DIR] [--format human|json|ndjson] (report only)\n  willow outdated [--project-dir DIR] [--format human|json|ndjson] (requires network)\n  willow deps tree [--project-dir DIR]\n  willow deps why <alias|package-name> [--project-dir DIR]\n  willow package verify [PATH] [--format human|json|ndjson]\n  willow build <source.wi|project-dir> [-o <output>] [--locked|--offline|--frozen] [--debug|--release] [--debug-info] [--overflow-checks true|false] [--emit-hir] [--emit-lir] [--runtime-lib <path>]\n  willow run [source.wi|project-dir] [--locked|--offline|--frozen] [--debug|--release] [--debug-info] [--overflow-checks true|false] [--runtime-lib <path>] [-- <args>...]\n  willow fetch [project-dir] [--locked|--offline|--frozen] [--format human|json|ndjson]\n  willow debug <source.wi> [--overflow-checks true|false] [--runtime-lib <path>] (non-interactive run --debug; no debugger)"
+    "Rust builds: --sandbox-rust uses strict Linux build isolation (bubblewrap, systemd user service, Landlock); --sandbox-rust-policy FILE selects a versioned JSON policy. Unsupported hosts fail with SandboxUnavailable. Prefetch dependencies explicitly. Build isolation does not isolate linked native code when the application runs.\n\nUsage:\n  willow version (aliases: --version, -V)\n  willow overview [PATH] [--depth 0|1] [--format human|json|ndjson] [--max-chars N] [--all] [--kind KIND] [--absolute-paths]\n  willow agent instructions <codex|claude> [--format human|json]\n  willow agent sync [--yes]\n  willow init [DIR] [--name NAME]\n  init preserves existing Git repositories and .gitignore files; outside a repository, run git init in DIR to activate ignore rules. Parent repositories need no nested git init.\n  willow doctor [project-dir] [--format human|json|ndjson]\n  willow rust <check|metadata|tree> [project-dir] [--format human|json|ndjson] [--offline|--locked|--frozen] [--cache-dir DIR]\n  willow rust propose [project-dir] --metadata FILE --alias CARGO_ALIAS --select PACKAGE::ITEM[=NAME] (--check-only|--destination DIR) [--offline] [--format json]\n  willow rust discover [project-dir] --provider-toolchain DIR --package ALIAS_OR_ID [--target TRIPLE] [--offline|--locked|--frozen] [--format json]\n  willow rust add NAME@VERSION | NAME --version REQ | NAME --git URL [--rev REV|--tag TAG] | NAME --path DIR [--project-dir DIR] [--format human|json|ndjson]\n  willow rust remove NAME [--project-dir DIR] [--format human|json|ndjson]\n  willow rust update [NAME] [--breaking] [--dry-run] [--project-dir DIR] [--format human|json|ndjson]\n  willow metadata [project-dir] [--format human|json|ndjson]\n  Package commands accept --format human|json|ndjson (default human).\n  willow edit prepare --root DIR --entry main.wi [--project] --requests edits.json [--changes full|diff]\n  willow edit preview --root DIR --transaction ID [--changes full|diff]\n  willow edit <validate|apply|recover> --root DIR --transaction ID\n  willow rename SELECTOR NEW_NAME [--kind KIND] [--module MODULE] [--dry-run [--diff] [--max-chars N]] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--verbose] [--warnings]\n  rename --dry-run reports files / edits (declarations, references) / collisions / unresolved; add --diff for unified diffs.\n  willow impact <source.wi|project-dir> (--file PATH --byte N | --function ID --revision REV) [--direction callers|callees] [--max-nodes N] [--max-depth N]\n  willow query rust-bridge [SYMBOL] [--project-dir DIR] [--format json]\n  willow query <source.wi|project-dir> --requests queries.json\n  willow refs SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  willow references SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  willow symbol SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  willow type SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  willow suggest parallel [SELECTOR] [--kind function|method] [--module MODULE] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--all] [--include-unknown] [--explain] [--prepare ID --revision REV]\n  willow parallel SELECTOR [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--explain] [--all] [--kind KIND] [--module MODULE] [--package PACKAGE] [--absolute-paths] [--show-id]\n  willow effects SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings] [--verbose]\n  effects shows allocating builtin paths (up to 50); --all removes the cap, --verbose also includes non-allocating builtins.\n  willow impact SELECTOR [--project-dir DIR | --source FILE] [--format human|json|ndjson] [--kind KIND] [--module MODULE] [--all] [--explain] [--show-id] [--absolute-paths] [--max-chars N] [--warnings]\n  Semantic --max-chars N is opt-in; counts Unicode characters including the final newline. Whole human entries, JSON fields/array elements are retained; omitted counts describe output items. Caps too small for omission metadata fail on stderr with empty stdout.\n  Semantic commands count checker warnings instead of printing them (JSON diagnostics.warnings; one human stderr note); --warnings prints them. Errors are always printed.\n  willow check <source.wi|project-dir> [--format human|ndjson]\n  willow build <source.wi|project-dir> [--format human|ndjson] [--protocol-version 1]\n  willow add [alias] --git URL [--version REQ] [--dry-run] [--project-dir DIR]\n  willow add [alias] --path DIR [--dry-run] [--project-dir DIR]\n  willow add URL [--dry-run] [--project-dir DIR]\n  willow remove alias [--dry-run] [--project-dir DIR]\n  willow update [alias] [--breaking] [--dry-run] [--project-dir DIR]\n  willow tidy [--project-dir DIR] [--format human|json|ndjson] (report only)\n  willow outdated [--project-dir DIR] [--format human|json|ndjson] (requires network)\n  willow deps tree [--project-dir DIR]\n  willow deps why <alias|package-name> [--project-dir DIR]\n  willow package verify [PATH] [--format human|json|ndjson]\n  willow build <source.wi|project-dir> [-o <output>] [--locked|--offline|--frozen] [--debug|--release] [--debug-info] [--overflow-checks true|false] [--emit-hir] [--emit-lir] [--runtime-lib <path>]\n  willow run [source.wi|project-dir] [--locked|--offline|--frozen] [--debug|--release] [--debug-info] [--overflow-checks true|false] [--runtime-lib <path>] [-- <args>...]\n  willow fetch [project-dir] [--locked|--offline|--frozen] [--format human|json|ndjson]\n  willow debug <source.wi> [--debugger gdb|lldb] [--batch] [--command COMMAND] [--overflow-checks true|false] [--runtime-lib <path>] [-- <args>...] (interactive native source debugger; run --debug executes without a debugger)"
 }
 
 fn stem(path: &str) -> String {

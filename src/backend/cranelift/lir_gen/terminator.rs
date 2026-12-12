@@ -591,6 +591,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             // would inherit the caller's statement.
             if let Some(span) = lir_inst_span(inst) {
                 self.diagnostics.fault_site_span = Some(span);
+                if let Some(debug) = &mut self.module.debug {
+                    let location = debug.position(&self.builder.func.name, span);
+                    self.builder.set_srcloc(location);
+                }
             }
             // A GC point ends the run of reusable loads.
             if coop.is_some()
@@ -825,6 +829,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
         if self.locals.terminated {
             return;
+        }
+        if let Some(span) = block.terminator_span {
+            self.diagnostics.fault_site_span = Some(span);
+            if let Some(debug) = &mut self.module.debug {
+                let location = debug.position(&self.builder.func.name, span);
+                self.builder.set_srcloc(location);
+            }
         }
         match &block.terminator {
             Terminator::Jump(b) => {

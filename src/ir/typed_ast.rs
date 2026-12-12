@@ -561,6 +561,34 @@ fn nested_exprs(body: &[HirStmt]) -> Vec<&HirExpr> {
 }
 
 impl HirStmt {
+    /// Full extent of a lowered statement body, without rescanning descendants.
+    pub(crate) fn body_span(stmts: &[Self]) -> Option<Span> {
+        stmts
+            .first()
+            .zip(stmts.last())
+            .map(|(first, last)| first.source_span().to(last.source_span()))
+    }
+
+    pub fn source_span(&self) -> Span {
+        match self {
+            Self::Expr(expr) => expr.span,
+            Self::Let { span, .. }
+            | Self::Assign { span, .. }
+            | Self::If { span, .. }
+            | Self::While { span, .. }
+            | Self::Return { span, .. }
+            | Self::Break { span }
+            | Self::Continue { span }
+            | Self::Defer { span, .. }
+            | Self::Lock { span, .. }
+            | Self::For { span, .. }
+            | Self::FieldAssign { span, .. }
+            | Self::IndexAssign { span, .. }
+            | Self::StaticFieldAssign { span, .. }
+            | Self::SuperInit { span, .. } => *span,
+        }
+    }
+
     pub(crate) fn conditional(
         cond: HirExpr,
         then_branch: Vec<HirStmt>,

@@ -16,6 +16,7 @@ fn leave(site: u32) -> LirInst {
 }
 fn block(id: usize, instrs: Vec<LirInst>, terminator: Terminator) -> LirBlock {
     LirBlock {
+        terminator_span: None,
         id: BlockId(id),
         instrs,
         terminator,

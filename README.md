@@ -378,6 +378,16 @@ tool paths can override this selection; the chosen Rust toolchain must be
 compatible with the runtime archive.
 
 
+Debug a source program with `willow debug src/main.wi`. This builds native debug
+information and a source map, then starts GDB (or LLDB on macOS) stopped at the
+first statement of `main`. Install GDB or LLDB and use `--debugger gdb|lldb` to
+select it. Commands include `break`, `step`, `next`, `continue`, `backtrace`,
+`locals`, and `print variable`. `willow run --debug` runs directly without a
+debugger. `--batch --command 'continue'` runs a scripted session; repeat
+`--command` for more commands and pass program arguments after `--`.
+The command returns the debugger's exit status. Native debug builds retain
+source variable storage; aggregate values expose their runtime representation.
+
 See [installation and toolchain requirements](RELEASE_README.md).
 
 ## One frontend for the build and the tools

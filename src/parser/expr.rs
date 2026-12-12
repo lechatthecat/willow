@@ -1705,12 +1705,13 @@ impl Parser {
             });
         }
 
+        let end = self.current_span();
         self.expect(TokenKind::RBrace)?;
         Ok(Expr {
             kind: ExprKind::Select {
                 data: SelectExpr { cases },
             },
-            span: start,
+            span: start.to(end),
             id: ExprId::fresh(),
         })
     }

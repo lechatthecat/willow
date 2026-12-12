@@ -244,11 +244,20 @@ pub struct LirLocal {
     pub name: String,
     pub ty: Type,
     pub source_span: Option<Span>,
+    /// Source visibility extent, after initialization and within the declaring body.
+    pub source_scope: Option<Span>,
     pub synthetic: bool,
     pub parameter: bool,
 }
 
 impl LirLocal {
+    /// Desugared source bindings (for example `for` elements) keep their
+    /// optimizer identity but carry both a declaration and a visibility extent.
+    /// Compiler-only temporaries never carry both pieces of source identity.
+    pub fn is_debug_binding(&self) -> bool {
+        !self.synthetic || (self.source_span.is_some() && self.source_scope.is_some())
+    }
+
     pub fn is_gc_owner(&self) -> bool {
         self.storage_kind == LirStorageKind::GcOwner
     }
@@ -1536,6 +1545,7 @@ struct LirScopeMark {
     /// Start in the active root stack. Popping a child truncates that stack,
     /// so ordinary exits never revisit locals belonging to closed children.
     first_root: usize,
+    source_scope: Option<Span>,
 }
 
 impl LirScopeMark {
@@ -1543,6 +1553,7 @@ impl LirScopeMark {
         Self {
             first_local,
             first_root,
+            source_scope: None,
         }
     }
 }
@@ -1837,6 +1848,10 @@ impl<'r> Builder<'r> {
             name: name.clone(),
             ty,
             source_span,
+            source_scope: self
+                .scope_starts
+                .last()
+                .and_then(|scope| scope.source_scope),
             synthetic,
             parameter,
         });

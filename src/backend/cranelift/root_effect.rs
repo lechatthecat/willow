@@ -342,6 +342,7 @@ mod tests {
         ] {
             let mut function = LirFunction::empty_artifact_region();
             function.blocks = vec![LirBlock {
+                terminator_span: None,
                 id: BlockId(0),
                 instrs: vec![LirInst::Compute {
                     local: LirLocalId(1),
@@ -374,6 +375,7 @@ mod tests {
         use crate::semantic::ids::{FunctionId, TypeId};
         let mut function = LirFunction::empty_artifact_region();
         function.blocks = vec![LirBlock {
+            terminator_span: None,
             id: BlockId(0),
             instrs: Vec::new(),
             recovery: Vec::new(),
@@ -425,6 +427,7 @@ mod tests {
             let mut function = LirFunction::empty_artifact_region();
             function.blocks = (0..n)
                 .map(|i| LirBlock {
+                    terminator_span: None,
                     id: BlockId(i),
                     instrs: Vec::new(),
                     recovery: Vec::new(),
@@ -456,6 +459,7 @@ mod tests {
         let leaf = |value: LirRvalue| {
             let mut function = LirFunction::empty_artifact_region();
             function.blocks = vec![LirBlock {
+                terminator_span: None,
                 id: BlockId(0),
                 instrs: vec![LirInst::Compute {
                     local: crate::ir::lowered::LirLocalId(0),
@@ -504,6 +508,7 @@ mod tests {
         // environment is the lambda's first parameter.
         let mut function = LirFunction::empty_artifact_region();
         function.blocks = vec![LirBlock {
+            terminator_span: None,
             id: BlockId(0),
             instrs: Vec::new(),
             recovery: Vec::new(),
@@ -528,6 +533,7 @@ mod tests {
             let mut function = LirFunction::empty_artifact_region();
             function.blocks = (0..n)
                 .map(|i| LirBlock {
+                    terminator_span: None,
                     id: BlockId(i),
                     instrs: Vec::new(),
                     recovery: Vec::new(),

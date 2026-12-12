@@ -568,6 +568,7 @@ fn reserve(
         name.push('_');
     }
     locals.push(LirLocal {
+        source_scope: None,
         storage_kind: super::super::LirStorageKind::Value,
         id: local,
         name,

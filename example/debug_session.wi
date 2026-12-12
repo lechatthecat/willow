@@ -1,0 +1,10 @@
+fn twice(value: i64) -> i64 {
+    let doubled = value * 2;
+    return doubled;
+}
+
+fn main() {
+    let mut count = 3;
+    count = twice(count);
+    println(count);
+}

@@ -62,6 +62,10 @@ impl<'r> Builder<'r> {
             self.locals.len(),
             self.scope_roots.len(),
         ));
+        self.scope_starts
+            .last_mut()
+            .expect("opened scope")
+            .source_scope = HirStmt::body_span(stmts);
         let mut scope = std::collections::HashMap::new();
         // Traversal's outer scope owns the changing lock; user defers belong
         // to the inner per-node scope and run before attempting the next node.
@@ -275,6 +279,11 @@ impl<'r> Builder<'r> {
                         parameter: false,
                     },
                 );
+                // The initializer still sees the previous binding. Source
+                // lookup may select this declaration only after it completes.
+                if let Some(scope) = &mut self.locals[local.0 as usize].source_scope {
+                    scope.start = span.end;
+                }
                 if self.lower_root_suspend(value, Some(local)).is_none() {
                     let value = self
                         .lower_nested_suspend(value)
@@ -707,6 +716,7 @@ impl<'r> Builder<'r> {
             },
         );
 
+        self.locals[binding_local.0 as usize].source_scope = Some(span);
         let handle_name = self.synthetic_name("lock_handle");
         let handle = self.declare_local(
             handle_name.clone(),
@@ -778,12 +788,14 @@ impl<'r> Builder<'r> {
         } else {
             let mut members = vec![first];
             for member in additional {
-                members.push(self.prepare_lock(
+                let slots = self.prepare_lock(
                     member.mode,
                     &member.target,
                     &member.binding,
                     member.target.span,
-                ));
+                );
+                self.locals[slots.binding.0 as usize].source_scope = Some(span);
+                members.push(slots);
             }
             let mut local = |suffix: &str| {
                 let name = self.synthetic_name(suffix);
@@ -1086,6 +1098,9 @@ impl<'r> Builder<'r> {
             self.scope_roots.len(),
         ));
         let element = self.push_synth_let(name, false, element_binding);
+        let source = &mut self.locals[element.0 as usize];
+        source.source_span = Some(span);
+        source.source_scope = HirStmt::body_span(body);
         self.scope_roots.push(element);
         self.loop_stack.push(LirLoopFrame {
             preparation_entry: header,

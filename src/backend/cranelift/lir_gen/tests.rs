@@ -6062,6 +6062,7 @@ fn r11g_three_defer_scopes_with_an_inner_return_are_eligible() {
 #[test]
 fn r11h_unbalanced_defer_scopes_across_a_join_are_rejected() {
     let block = |id: usize, instrs: Vec<LirInst>, terminator: Terminator| LirBlock {
+        terminator_span: None,
         id: BlockId(id),
         instrs,
         terminator,
@@ -6736,6 +6737,7 @@ fn backend_adt_method_validation_borrows_nested_payloads() {
                 .chain(&arg_types)
                 .enumerate()
                 .map(|(i, ty)| LirLocal {
+                    source_scope: None,
                     id: LirLocalId(i as u32),
                     storage_kind: Default::default(),
                     name: String::new(),
@@ -8982,6 +8984,7 @@ fn nonnegative_induction_rejects_suspension_capture_and_unrolled_definitions() {
         },
     );
     f.blocks.push(LirBlock {
+        terminator_span: None,
         id: resume,
         instrs: Vec::new(),
         terminator: original,

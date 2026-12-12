@@ -269,6 +269,7 @@ fn new_local(
         name.push('_');
     }
     f.locals.push(LirLocal {
+        source_scope: None,
         id,
         name,
         ty,

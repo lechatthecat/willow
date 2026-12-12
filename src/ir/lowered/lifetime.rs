@@ -381,6 +381,7 @@ mod tests {
             let chosen = LirLocalId(width + 1);
             function.locals = (0..=chosen.0)
                 .map(|i| LirLocal {
+                    source_scope: None,
                     id: LirLocalId(i),
                     name: format!("l{i}"),
                     ty: if i < width { Type::Bool } else { Type::I64 },
@@ -713,6 +714,7 @@ mod tests {
         let mut function = super::super::lower_source_program(&hir).functions.remove(0);
         function.locals = (0..2)
             .map(|id| LirLocal {
+                source_scope: None,
                 id: LirLocalId(id),
                 name: format!("root{id}"),
                 ty: Type::String,
