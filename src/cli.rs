@@ -670,8 +670,13 @@ pub(super) fn run(args: Vec<String>) -> i32 {
     request::Request::parse(&args)
         .execute()
         .unwrap_or_else(|error| {
-            // Match the standard Result termination report, including anyhow causes.
-            let _ = writeln!(std::io::stderr().lock(), "Error: {error:?}");
+            // Display includes causes without exposing anyhow's captured Rust
+            // backtrace. Debug reports require a Willow-specific opt-in.
+            if std::env::var_os("WILLOW_DEBUG_ERRORS").is_some_and(|value| value == "1") {
+                let _ = writeln!(std::io::stderr().lock(), "Error: {error:?}");
+            } else {
+                let _ = writeln!(std::io::stderr().lock(), "Error: {error:#}");
+            }
             1
         })
 }
@@ -755,7 +760,9 @@ fn usage() -> String {
         .filter(|line| !is_advanced_usage(line))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{lines}\n  willow help advanced")
+    format!(
+        "{lines}\n  willow help advanced\n\nInternal CLI error debugging: set WILLOW_DEBUG_ERRORS=1 and RUST_LIB_BACKTRACE=1 to include Rust backtraces in unhandled error reports. Normal errors omit them regardless of RUST_BACKTRACE or RUST_LIB_BACKTRACE."
+    )
 }
 
 fn advanced_usage() -> String {
