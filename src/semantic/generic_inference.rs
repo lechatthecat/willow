@@ -82,6 +82,7 @@ enum Shape<'a> {
     Named(&'a str),
     Array,
     FixedArray(u64),
+    Reference(bool),
     Generic(&'a str, usize),
     Function(usize),
     Closure(usize),
@@ -110,6 +111,7 @@ fn shape(ty: &Type) -> Shape<'_> {
         Type::Never => Shape::Never,
         Type::Named(name) => Shape::Named(name),
         Type::Array(_) => Shape::Array,
+        Type::Reference(_, mutable) => Shape::Reference(*mutable),
         Type::FixedArray(_, n) => Shape::FixedArray(*n),
         Type::Generic(name, args) => Shape::Generic(name, args.len()),
         Type::Fn(args, _) => Shape::Function(args.len()),
@@ -119,7 +121,9 @@ fn shape(ty: &Type) -> Shape<'_> {
 
 fn push_children<'a>(ty: &'a Type, pending: &mut Vec<&'a Type>) {
     match ty {
-        Type::Array(element) | Type::FixedArray(element, _) => pending.push(element),
+        Type::Array(element) | Type::FixedArray(element, _) | Type::Reference(element, _) => {
+            pending.push(element)
+        }
         Type::Generic(_, args) => pending.extend(args.iter().rev()),
         Type::Fn(args, result) | Type::Closure(args, result) => {
             pending.push(result);
@@ -287,7 +291,7 @@ fn push_children_with<'a>(
     pending: &mut Vec<(&'a Type, Variance)>,
 ) {
     match ty {
-        Type::Array(element) | Type::FixedArray(element, _) => {
+        Type::Array(element) | Type::FixedArray(element, _) | Type::Reference(element, _) => {
             pending.push((element, Variance::Inv))
         }
         Type::Generic(_, args) => pending.extend(args.iter().rev().map(|arg| (arg, Variance::Inv))),

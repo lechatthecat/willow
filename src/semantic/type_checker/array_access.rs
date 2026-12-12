@@ -512,7 +512,7 @@ impl TypeChecker {
                 "cannot mutate or expose a read-only array argument", span,
                 "this operation requires writable array access")
                 .with_label(Label::secondary(origin, "array parameter is read-only"))
-                .with_help("declare the array parameter as `&mut Array<T>` and pass a mutable place with `&`; value and `&` array parameters allow reading only"));
+                .with_help("declare the array parameter as `&mut Array<T>` and pass a mutable place with `&mut`; value and `&` array parameters allow reading only"));
         }
     }
 }

@@ -228,7 +228,7 @@ fn string_concat_reads_before_a_reference_argument_writes() {
 fn change(x: &mut String) -> String { x = "new"; return "!"; }
 fn main() {
     let mut x = "old";
-    println(x + ":" + change(&x));
+    println(x + ":" + change(&mut x));
     println(x);
 }
 "#;
@@ -246,7 +246,7 @@ class Cell { pub text: String; }
 fn change(x: &mut String) -> String { x = "new"; return "!"; }
 fn replace(c: Cell) -> String { c.text = "new"; return "!"; }
 fn through_reference(x: &String, c: Cell) -> String {
-    return x + ":" + change(&c.text);
+    return x + ":" + change(&mut c.text);
 }
 fn through_object(x: &String, c: Cell) -> String {
     return x + ":" + replace(c);
@@ -274,13 +274,13 @@ fn change(input: &mut Array<String>, use_input: bool) -> String {
     return "!";
 }
 fn render(x: &String, input: &mut Array<String>, use_input: bool) -> String {
-    return x + ":" + change(&input, use_input);
+    return x + ":" + change(&mut input, use_input);
 }
 fn main() {
     let mut items = ["old"];
-    println(render(&items[0], &items, false));
+    println(render(&items[0], &mut items, false));
     println(items[0]);
-    println(render(&items[0], &items, true));
+    println(render(&items[0], &mut items, true));
     println(items[0]);
 }
 "#;
@@ -303,13 +303,13 @@ fn change(input: &mut Array<String>, use_input: bool) -> String {
     return "!";
 }
 fn render(x: &String, input: &mut Array<String>, use_input: bool) -> String {
-    return x + ":" + change(&input, use_input);
+    return x + ":" + change(&mut input, use_input);
 }
 fn main() {
     let mut items = ["old"];
-    println(render(&items[0], &items, false));
+    println(render(&items[0], &mut items, false));
     println(items[0]);
-    println(render(&items[0], &items, true));
+    println(render(&items[0], &mut items, true));
     println(items[0]);
 }
 "#;
@@ -323,19 +323,19 @@ fn string_concat_reads_before_a_forwarded_argument_writes() {
     let source = r#"
 import std::collections::Array;
 fn grow(items: &mut Array<String>, n: String) { items[0] = n; items.push(n); }
-fn forward(n: String, items: &mut Array<String>) -> String { grow(&items, n); return "!"; }
+fn forward(n: String, items: &mut Array<String>) -> String { grow(&mut items, n); return "!"; }
 fn private(x: &String, n: String) -> String {
     let mut items = n.split(",");
-    return x + ":" + forward(n, &items);
+    return x + ":" + forward(n, &mut items);
 }
 fn shared(x: &String, items: &mut Array<String>) -> String {
-    return x + ":" + forward("new", &items);
+    return x + ":" + forward("new", &mut items);
 }
 fn main() {
     let mut items = ["old"];
     println(private(&items[0], "new"));
     println(items[0]);
-    println(shared(&items[0], &items));
+    println(shared(&items[0], &mut items));
     println(items[0]);
 }
 "#;
@@ -357,19 +357,19 @@ fn change(slot: &mut String) -> String { slot = "new"; return "!"; }
 fn private(x: &String, n: String) -> String {
     let mut tmp = n;
     let items = id([n,n], n);
-    change(&items[0]);
-    return x + ":" + change(&tmp);
+    change(&mut items[0]);
+    return x + ":" + change(&mut tmp);
 }
 fn shared(x: &String, input: &mut Array<String>) -> String {
     let mut tmp = ["local"];
-    rebind(&tmp, id(input, "12345678"));
-    return x + ":" + change(&tmp[0]);
+    rebind(&mut tmp, id(input, "12345678"));
+    return x + ":" + change(&mut tmp[0]);
 }
 fn main() {
     let mut items = ["old"];
     println(private(&items[0], "value"));
     println(items[0]);
-    println(shared(&items[0], &items));
+    println(shared(&items[0], &mut items));
     println(items[0]);
 }
 "#;
@@ -392,13 +392,13 @@ fn change(input: &mut Array<String>, use_input: bool) -> String {
     return "!";
 }
 fn render(x: &String, input: &mut Array<String>, use_input: bool) -> String {
-    return x + ":" + change(&input, use_input);
+    return x + ":" + change(&mut input, use_input);
 }
 fn main() {
     let mut items = ["old"];
-    println(render(&items[0], &items, false));
+    println(render(&items[0], &mut items, false));
     println(items[0]);
-    println(render(&items[0], &items, true));
+    println(render(&items[0], &mut items, true));
     println(items[0]);
 }
 "#;
@@ -415,17 +415,17 @@ class Holder { pub items: Array<String>; }
 fn grow(a: &mut Array<String>) -> String { a[0] = "new"; a.push("tail"); return "!"; }
 fn private(x: &String) -> String {
     let h = new Holder(["local"]);
-    return x + ":" + grow(&h.items);
+    return x + ":" + grow(&mut h.items);
 }
 fn shared(x: &String, a: &mut Array<String>) -> String {
     let h = new Holder(a);
-    return x + ":" + grow(&h.items);
+    return x + ":" + grow(&mut h.items);
 }
 fn main() {
     let mut a = ["old"];
     println(private(&a[0]));
     println(a[0]);
-    println(shared(&a[0], &a));
+    println(shared(&a[0], &mut a));
     println(a[0]);
     println(a.len());
 }

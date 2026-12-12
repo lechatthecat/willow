@@ -22,11 +22,11 @@ fn main() {
     let mut x = 0;
     let ready = Channel<i64>::new();
     let scope = TaskScope::new();
-    scope.add(spawn cancelled(&x, ready));
+    scope.add(spawn cancelled(&mut x, ready));
     ready.recv();
     scope.cancel();
     scope.finish().join();
     println(x);
-    panicked(&x);
+    panicked(&mut x);
     println(x);
 }

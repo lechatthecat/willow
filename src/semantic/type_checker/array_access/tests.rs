@@ -42,9 +42,9 @@ fn array_argument_access_rejects_alias_writes() {
         "let f = || a; let b = f(); b[0] = 2;",
         "let b: Array<Array<i64>> = []; b.push(a); b[0][0] = 2;",
         "let b = [[0]]; b[0] = a; b[0][0] = 2;",
-        "let mut b = a; change(&b);",
-        "write(&a[0]);",
-        "let b = [a]; let row = b[0]; change(&b[0]);",
+        "let mut b = a; change(&mut b);",
+        "write(&mut a[0]);",
+        "let b = [a]; let row = b[0]; change(&mut b[0]);",
         "let b = new Holder(a); b.a[0] = 2;",
         "let b = new Holder([0]); b.a = a;",
     ] {
@@ -75,7 +75,7 @@ fn array_argument_access_accepts_reads_and_explicit_writes() {
         "fn test(a: Array<i64>) { let b = a.slice(0, 1); b[0] = 2; }",
         "fn test(a: Array<i64>) { let b = a.concat([3]); b[0] = 2; }",
         "fn test(a: Array<i64>) { println(a.contains(2)); let index = a.index_of(2); println(a.content_equals([1])); }",
-        "fn test(a: &mut Array<i64>) { a[0] = 2; a.push(3); } fn main() { let mut a = [1]; test(&a); }",
+        "fn test(a: &mut Array<i64>) { a[0] = 2; a.push(3); } fn main() { let mut a = [1]; test(&mut a); }",
         "fn test(a: &mut Array<i64>) { let b = a; b[0] = 2; }",
         "fn test(a: Array<i64>) { let b = [0]; b[0] = 2; }",
         "fn test(a: Array<i64>) { let a = [0]; a[0] = 2; }",
@@ -85,7 +85,7 @@ fn array_argument_access_accepts_reads_and_explicit_writes() {
         "fn test(a: Array<i64>) -> i64 { let b: Option<Array<i64>> = Some(a); b.unwrap()[0] }",
         "fn read(f: fn() -> i64) -> i64 { f() } fn test(a: Array<i64>) -> i64 { read(|| a[0]) }",
         "fn test(a: Array<i64>) -> Array<Array<i64>> { let result: Array<Array<i64>> = []; result.push(a); result }",
-        "fn test(a: &mut [i64; 1]) { a[0] = 2; } fn main() { let mut a: [i64; 1] = [1]; test(&a); }",
+        "fn test(a: &mut [i64; 1]) { a[0] = 2; } fn main() { let mut a: [i64; 1] = [1]; test(&mut a); }",
     ] {
         let errors = errors(source);
         assert!(errors.is_empty(), "{source}: {errors:?}");
@@ -122,8 +122,8 @@ fn array_argument_access_escape_boundaries() {
         "fn consume(@sending a: Array<i64>) { a[0] = 2; } fn bad(a: Array<i64>) { consume(a); }",
         "class Holder { pub static f: fn(Array<i64>) = |a: Array<i64>| { a[0] = 2; }; }",
         "fn bad(a: [i64; 1]) { a[0] = 2; }",
-        "fn replace(slot: &mut Array<i64>, input: Array<i64>) { slot = input; } fn bad(a: Array<i64>) { let mut b = [0]; replace(&b, a); b[0] = 2; }",
-        "class Holder { pub a: Array<i64>; } fn replace(slot: &mut Holder, input: Array<i64>) { slot = new Holder(input); } fn bad(a: Array<i64>) { let mut b = new Holder([0]); replace(&b, a); b.a[0] = 2; }",
+        "fn replace(slot: &mut Array<i64>, input: Array<i64>) { slot = input; } fn bad(a: Array<i64>) { let mut b = [0]; replace(&mut b, a); b[0] = 2; }",
+        "class Holder { pub a: Array<i64>; } fn replace(slot: &mut Holder, input: Array<i64>) { slot = new Holder(input); } fn bad(a: Array<i64>) { let mut b = new Holder([0]); replace(&mut b, a); b.a[0] = 2; }",
         "fn bad(a: Array<Array<i64>>) { let copy = a.slice(0, 1); copy[0][0] = 2; }",
         "fn bad(a: Array<i64>) { let wrapped: Option<Array<i64>> = Some(a); wrapped.unwrap()[0] = 2; }",
     ] {

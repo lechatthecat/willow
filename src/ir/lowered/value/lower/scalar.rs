@@ -1084,6 +1084,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 }
             }
             HirExprKind::Invoke { name, callee, args } => {
+                self.prepare_references(node, args, true, || Some(*name));
                 let params = callable_params(&callee.ty);
                 self.work.push(Work::Finish(
                     node,

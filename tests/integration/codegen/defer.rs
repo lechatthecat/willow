@@ -192,7 +192,7 @@ fn dfr_20_runs_before_unhandled_panic_finishes() {
 #[test]
 fn dfr_21_reference_arg_rejected() {
     let (ok, stderr) = compile_with_compiler_env(
-        "fn inc(n: &mut i64) { n = n + 1; }\nfn main() { let mut n = 1; if true { defer inc(&n); } println(n); }",
+        "fn inc(n: &mut i64) { n = n + 1; }\nfn main() { let mut n = 1; if true { defer inc(&mut n); } println(n); }",
         &[],
     );
     assert!(!ok);
@@ -803,7 +803,7 @@ fn dfr_99_constructor_field_visible_to_defer() {
 #[test]
 fn dfr_100_reference_method_arg_rejected() {
     assert_dfr_compile_error(
-        "class C { pub fn set(self, n: &mut i64) {} }\nfn main() { let c = new C(); let mut n = 1; defer c.set(&n); }",
+        "class C { pub fn set(self, n: &mut i64) {} }\nfn main() { let c = new C(); let mut n = 1; defer c.set(&mut n); }",
         "reference arguments",
     );
 }

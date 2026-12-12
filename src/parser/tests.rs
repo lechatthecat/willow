@@ -762,7 +762,7 @@ fn parses_ampersand_only_as_call_argument_marker() {
     );
     assert!(matches!(
         &call.args[0].mode,
-        CallArgMode::Reference { ampersand_span } if &source[ampersand_span.start..ampersand_span.end] == "&"
+        CallArgMode::Reference { ampersand_span, .. } if &source[ampersand_span.start..ampersand_span.end] == "&"
     ));
     assert!(matches!(&call.args[0].expr, Expr { kind: ExprKind::Var { name }, .. } if name == "x"));
     assert!(matches!(&call.args[1].mode, CallArgMode::Value));
@@ -772,7 +772,7 @@ fn parses_ampersand_only_as_call_argument_marker() {
 #[test]
 fn parses_reference_argument_in_method_call() {
     let program =
-        parse_ok("class Box { fn set(self, value: &mut i64) {} } fn main() { box.set(&n); }");
+        parse_ok("class Box { fn set(self, value: &mut i64) {} } fn main() { box.set(&mut n); }");
     let function = function_named(&program, "main");
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
@@ -791,7 +791,7 @@ fn parses_reference_argument_in_method_call() {
 
 #[test]
 fn parses_reference_argument_in_static_call() {
-    let program = parse_ok("fn main() { Math::set(&n); }");
+    let program = parse_ok("fn main() { Math::set(&mut n); }");
     let function = first_function(&program);
     let call = match &function.body.stmts[0] {
         Stmt::Expr(ExprStmt {
@@ -3304,4 +3304,33 @@ fn std_function_value_paths_parse_with_linear_token_reads() {
     assert_eq!(samples[1].1 - samples[0].1, slope * 7);
     assert_eq!(samples[2].1 - samples[1].1, slope * 24);
     eprintln!("std function value token reads: {samples:?}");
+}
+
+#[test]
+fn call_reference_markers_preserve_spans_and_serialization() {
+    let source = "fn main() { f(&x, &mut x); }";
+    let program = parse_ok(source);
+    let Stmt::Expr(stmt) = &first_function(&program).body.stmts[0] else {
+        panic!("call")
+    };
+    let ExprKind::Call { data: call } = &stmt.expr.kind else {
+        panic!("call")
+    };
+    for (index, mutable) in [false, true].into_iter().enumerate() {
+        let CallArgMode::Reference {
+            ampersand_span,
+            mut_span,
+        } = call.args[index].mode
+        else {
+            panic!("reference")
+        };
+        assert_eq!(&source[ampersand_span.start..ampersand_span.end], "&");
+        assert_eq!(mut_span.is_some(), mutable);
+        if let Some(span) = mut_span {
+            assert_eq!(&source[span.start..span.end], "mut");
+        }
+        let encoded = serde_json::to_string(&call.args[index]).unwrap();
+        let decoded: CallArg = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.mode, call.args[index].mode);
+    }
 }

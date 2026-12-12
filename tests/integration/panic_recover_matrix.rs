@@ -197,7 +197,7 @@ fn prm_regression_006_panic_info_field_cannot_be_mutated_through_reference() {
     assert_compile_error_contains(
         r#"
 fn overwrite(value: &mut i64) { value = 99; }
-fn alter(info: PanicInfo) { overwrite(&info.line); }
+fn alter(info: PanicInfo) { overwrite(&mut info.line); }
 fn main() {}
 "#,
         &["PanicInfo", "read-only"],

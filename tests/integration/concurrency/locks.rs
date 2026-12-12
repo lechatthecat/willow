@@ -578,7 +578,7 @@ fn update(x: &mut fn(i64) -> i64) {
 
 fn main() {
     let mut callback = |x:i64| x;
-    let task = spawn update(&callback);
+    let task = spawn update(&mut callback);
     task.join();
 }
 "#,

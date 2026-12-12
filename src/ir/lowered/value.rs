@@ -590,7 +590,7 @@ impl LirRvalue {
                 && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| arg.ty(locals).as_ref() == Some(param)),
             Self::IndirectCall { callee, args, params, result, spawn, .. } => call_destination(*spawn, result, &destination.ty)
                 && plain_ty(callee).is_some_and(|callee| matches!(callee, Type::Fn(expected, output) | Type::Closure(expected, output) if expected == params && **output == *result))
-                && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| plain_ty(arg) == Some(param)),
+                && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| matches!(arg, LirOperand::Reference { .. }) == matches!(param, Type::Reference(..)) && arg.ty(locals).as_ref() == Some(param.parameter_value_type())),
             Self::Unary {
                 op,
                 operand,

@@ -118,9 +118,9 @@ impl UnitCodegenContext<'_> {
         self.func_return_types.insert(name, ast_ret.clone());
         self.func_param_modes.insert(
             name,
-            l.params
+            param_types
                 .iter()
-                .map(|_| ParamMode::Value)
+                .map(Type::parameter_mode)
                 .chain(std::iter::once(ParamMode::Value))
                 .collect(),
         );
@@ -132,8 +132,8 @@ impl UnitCodegenContext<'_> {
                 .zip(param_types.iter())
                 .map(|p| ParamDebug {
                     name: p.0.name.clone(),
-                    ty: p.1.clone(),
-                    mode: ParamMode::Value,
+                    ty: p.1.parameter_value_type().clone(),
+                    mode: p.1.parameter_mode(),
                 })
                 .chain(std::iter::once(ParamDebug {
                     name: CLOSURE_ENV_PARAM.to_string(),
@@ -192,8 +192,8 @@ impl UnitCodegenContext<'_> {
             .zip(param_types.iter())
             .map(|(p, ty)| Param {
                 name: p.name.clone(),
-                ty: (ty.clone()).to_source(),
-                mode: ParamMode::Value,
+                ty: ty.parameter_value_type().to_source(),
+                mode: ty.parameter_mode(),
                 sending: false,
                 span: p.span,
                 type_span: p.span,

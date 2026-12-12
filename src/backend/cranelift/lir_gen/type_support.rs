@@ -169,6 +169,7 @@ pub(super) fn assignable_repr(target: &Type, value: &Type) -> bool {
             | Type::F64
             | Type::Bool
             | Type::Void
+            | Type::Reference(_, _)
             | Type::Never => false,
             Type::Named(_) | Type::Generic(_, _) => {
                 unreachable!("nominal type reached assignable representation catch-all")
@@ -176,6 +177,10 @@ pub(super) fn assignable_repr(target: &Type, value: &Type) -> bool {
         }
     }
     match (target, value) {
+        (Type::Reference(a, am), Type::Reference(b, bm)) => {
+            am == bm && a.same_array_storage_type(b)
+        }
+        (Type::Reference(..), _) | (_, Type::Reference(..)) => false,
         (Type::Named(a), Type::Named(b)) => a == b,
         // Array handles also carry element semantics (`is_ref`), and interface
         // elements are boxed while class elements are raw object pointers.
@@ -692,10 +697,10 @@ impl LirTypeCtx<'_> {
             // pass and receive. The closure's hidden environment parameter adds
             // nothing to vet — it is the object itself.
             Type::Fn(params, ret) | Type::Closure(params, ret) => {
-                params
-                    .iter()
-                    .all(|p| !matches!(p, Type::Void) && self.supported_type_inner(p, open))
-                    && (**ret == Type::Never || self.supported_type_inner(ret, open))
+                params.iter().all(|p| {
+                    !matches!(p, Type::Void)
+                        && self.supported_type_inner(p.parameter_value_type(), open)
+                }) && (**ret == Type::Never || self.supported_type_inner(ret, open))
             }
             _ => scalar(ty) || matches!(ty, Type::Void | Type::String),
         }
@@ -976,6 +981,9 @@ impl LirTypeCtx<'_> {
         open: &mut HashSet<(TypeId, TypeId)>,
     ) -> bool {
         match (target, value) {
+            (Type::Reference(a, am), Type::Reference(b, bm)) => {
+                am == bm && self.same_repr_inner(a, b, open)
+            }
             (Type::Named(a), Type::Named(b)) => {
                 a == b
                     || self.same_class(a, b)
@@ -1166,30 +1174,36 @@ impl LirTypeCtx<'_> {
     ///
     /// Three things have to hold, and all three are about the pointer being
     /// callable later through a signature built from the type alone: the symbol
-    /// is linkable, every parameter is passed by value (a by-reference
-    /// parameter has no spelling in a `fn(...)` type, so the call site could not
-    /// reproduce it), and the whole signature is inside the subset.
+    /// is linkable, parameter modes agree with the callable type, and the whole
+    /// signature is inside the subset.
     pub(super) fn fn_value_of(&self, mangled: &FunctionId) -> Option<Type> {
         if !(self.known_fn_id)(mangled) {
             return None;
         }
-        if self
-            .func_param_modes
-            .get_id(mangled)
-            .is_some_and(|modes| modes.iter().any(|m| !matches!(m, ParamMode::Value)))
+        let ty @ (Type::Fn(params, _) | Type::Closure(params, _)) =
+            self.fn_types.get_id(mangled)?
+        else {
+            return None;
+        };
+        if let Some(modes) = self.func_param_modes.get_id(mangled)
+            && params.iter().zip(modes).any(|(ty, mode)| match (ty, mode) {
+                (Type::Reference(_, expected), ParamMode::Reference { mutable, .. }) => {
+                    expected != mutable
+                }
+                (Type::Reference(..), _) | (_, ParamMode::Reference { .. }) => true,
+                _ => false,
+            })
         {
             return None;
         }
-        let ty @ (Type::Fn(..) | Type::Closure(..)) = self.fn_types.get_id(mangled)?.clone() else {
-            return None;
-        };
+        let ty = ty.clone();
         self.supported_type(&ty).then_some(ty)
     }
 
     /// Whether a direct call to the symbol `mangled` is emittable with `args`:
     /// the symbol exists, every parameter's declared passing mode agrees with
     /// the shape of the argument in that position — a `&`/`&mut` parameter
-    /// takes a `&place` and nothing else, and a by-value parameter takes
+    /// takes a checked reference place, and a by-value parameter takes
     /// anything but one — and every declared parameter type is supported and
     /// accepts its argument, directly or by boxing it into an interface.
     /// `skip_self` drops the hidden receiver parameter that class methods and
@@ -1226,8 +1240,8 @@ impl LirTypeCtx<'_> {
                 let mode = modes.and_then(|m| m.get(idx)).unwrap_or(&ParamMode::Value);
                 let reference_shape = matches!(a.kind, HirExprKind::ReferenceArg { .. });
                 matches!(mode, ParamMode::Reference { .. }) == reference_shape
-                    && self.supported_type(p)
-                    && self.storable(p, &a.ty)
+                    && self.supported_type(p.parameter_value_type())
+                    && self.storable(p.parameter_value_type(), &a.ty)
             })
     }
 }

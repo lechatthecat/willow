@@ -94,7 +94,7 @@ fn main() {
     gc_minor_collect();
     let triple = fs[0];
     println(triple(14));
-    fill(&nodes, new Node(4));
+    fill(&mut nodes, new Node(4));
     gc_minor_collect();
     println(sum(nodes));
 

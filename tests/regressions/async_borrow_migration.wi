@@ -13,13 +13,13 @@ fn increment(marker: i64, value: &mut i64) {
 
 fn forward(marker: i64, value: &mut i64) {
     sleep(10);
-    let task = spawn increment(marker, &value);
+    let task = spawn increment(marker, &mut value);
     task.join();
 }
 
 fn main() {
     let mut value = 34;
-    let task = spawn forward(731207731, &value);
+    let task = spawn forward(731207731, &mut value);
     task.join();
     println(value);
 }

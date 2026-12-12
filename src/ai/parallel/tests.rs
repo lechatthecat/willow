@@ -1035,7 +1035,7 @@ fn extended_scoped_capture_and_output_scale_with_statements() {
                 "if true{let a=id(1);let b=id(2);}".repeat(n)
             } else if shape == "root_chain" {
                 format!(
-                    "{}{}store(&p0.left);store(&p0.right);{}",
+                    "{}{}store(&mut p0.left);store(&mut p0.right);{}",
                     (0..n)
                         .map(|i| format!("let p{i}=new Pair(1,2);"))
                         .collect::<String>(),
@@ -1182,11 +1182,11 @@ fn extended_limits_are_not_safety_evidence() {
 fn extended_assignment_receiver_identity_precedes_value_rebinding() {
     for (source, indexed) in [
         (
-            "class Cell{pub value:i64;} fn replace(slot:&mut Cell,other:Cell)->i64{slot=other;return 7;} fn subject(){let mut current=new Cell(1);let other=new Cell(2);current.value=replace(&current,other);}fn main(){}",
+            "class Cell{pub value:i64;} fn replace(slot:&mut Cell,other:Cell)->i64{slot=other;return 7;} fn subject(){let mut current=new Cell(1);let other=new Cell(2);current.value=replace(&mut current,other);}fn main(){}",
             false,
         ),
         (
-            "import std::collections::Array; fn replace(slot:&mut Array<i64>,other:Array<i64>)->i64{slot=other;return 7;} fn subject(){let mut current:Array<i64>=[1,2];let other:Array<i64>=[3,4];current[0]=replace(&current,other);}fn main(){}",
+            "import std::collections::Array; fn replace(slot:&mut Array<i64>,other:Array<i64>)->i64{slot=other;return 7;} fn subject(){let mut current:Array<i64>=[1,2];let other:Array<i64>=[3,4];current[0]=replace(&mut current,other);}fn main(){}",
             true,
         ),
     ] {

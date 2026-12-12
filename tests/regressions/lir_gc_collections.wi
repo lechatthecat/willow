@@ -109,7 +109,7 @@ fn main() {
     println(m.len());
 
     let mut parts: Array<String> = ["a", "b"];
-    let joined = frozen_widths(&parts);
+    let joined = frozen_widths(&mut parts);
     println(joined.len());
     println(concat_all(joined));
 

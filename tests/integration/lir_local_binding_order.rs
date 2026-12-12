@@ -507,7 +507,7 @@ fn doubled(m: Mutex<i64>) -> i64 {
     gc_collect();
     let mut got = 0;
     lock m as value { got = value; }
-    twice(&got);
+    twice(&mut got);
     return got;
 }
 fn main() {

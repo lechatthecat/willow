@@ -11,7 +11,7 @@ fn refmode_19_mut_reference_through_dispatch_mutates_caller_local() {
 fn main() {
     let s: Scale = new Step(5);
     let mut x = 10;
-    s.nudge(&x);
+    s.nudge(&mut x);
     println(x);
 }
 "#,
@@ -48,7 +48,7 @@ fn refmode_21_mut_reference_to_string_place() {
 fn main() {
     let s: Scale = new Step(1);
     let mut label = "name";
-    s.rename(&label);
+    s.rename(&mut label);
     println(label);
 }
 "#,
@@ -67,8 +67,8 @@ fn refmode_22_string_place_under_gc_stress() {
 fn main() {
     let s: Scale = new Jump(2);
     let mut label = "name";
-    s.rename(&label);
-    s.rename(&label);
+    s.rename(&mut label);
+    s.rename(&mut label);
     println(label);
 }
 "#,
@@ -86,7 +86,7 @@ fn refmode_23_mut_reference_to_field_place() {
 fn main() {
     let s: Scale = new Step(7);
     let c = new Cell(1);
-    s.nudge(&c.n);
+    s.nudge(&mut c.n);
     println(c.n);
 }
 "#,
@@ -104,7 +104,7 @@ fn refmode_24_mut_reference_to_array_element() {
 fn main() {
     let s: Scale = new Step(3);
     let mut xs: Array<i64> = [1, 2];
-    s.nudge(&xs[1]);
+    s.nudge(&mut xs[1]);
     println(xs[0]);
     println(xs[1]);
 }
@@ -124,7 +124,7 @@ fn refmode_25_inherited_slot_keeps_reference_mode() {
 fn main() {
     let b: Base = new Jump(3);
     let mut x = 4;
-    b.nudge(&x);
+    b.nudge(&mut x);
     println(x);
 }
 "#,
@@ -144,7 +144,7 @@ fn main() {
     let s: Scale = new Step(4);
     let mut x = 6;
     println(s.weigh(x));
-    s.nudge(&x);
+    s.nudge(&mut x);
     println(s.peek(&x));
     println(x);
 }
@@ -165,7 +165,7 @@ fn main() {
     let s: Scale = new Step(2);
     let mut lo = 10;
     let mut hi = 20;
-    s.spread(&lo, &hi);
+    s.spread(&mut lo, &mut hi);
     println(lo);
     println(hi);
 }
@@ -185,12 +185,12 @@ fn refmode_28_default_body_forwards_a_reference_parameter() {
 fn main() {
     let step: Scale = new Step(5);
     let mut a = 1;
-    step.double(&a);
+    step.double(&mut a);
     println(a);
 
     let jump: Scale = new Jump(3);
     let mut b = 2;
-    jump.double(&b);
+    jump.double(&mut b);
     println(b);
 }
 "#,
@@ -208,7 +208,7 @@ fn refmode_29_one_call_site_two_implementations() {
             r#"
 fn apply(s: Scale, start: i64) -> i64 {
     let mut x = start;
-    s.nudge(&x);
+    s.nudge(&mut x);
     return x;
 }
 fn main() {
@@ -231,7 +231,7 @@ fn refmode_30_reference_call_is_walker_owned() {
         r#"
 fn shifted(s: Scale, start: i64) -> i64 {
     let mut x = start;
-    s.nudge(&x);
+    s.nudge(&mut x);
     return x;
 }
 fn weighed(s: Scale, v: i64) -> i64 { return s.weigh(v); }

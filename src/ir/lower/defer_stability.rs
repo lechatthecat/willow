@@ -71,7 +71,7 @@ impl Callees {
             return;
         }
         // Body scopes have been popped. Reuse the parameter frame only when
-        // one of the watched slots is itself borrowed. Lambda parameters are values.
+        // one of the watched slots is itself borrowed, including lambda parameters.
         let aliases = parameters.filter(|scope| {
             self.writes
                 .keys()

@@ -3,7 +3,7 @@
 //
 // A constructor parameter can be declared `&` or `&mut` just like any other
 // parameter, and `init` has no other way to be called -- so `new C(&place)` and
-// `super.init(&place)` are the only spellings that reach it. Both pass the
+// `super.init(&mut place)` are the only spellings that reach it. Both pass the
 // ADDRESS of the place; the constructor's writes have to land in the caller's
 // own local, field or array element, and the value the caller reads back
 // afterwards is the one the constructor left behind.
@@ -64,7 +64,7 @@ class Journal extends Ledger {
     // `super.init` forwards the reference on: `balance` is already a pointer
     // here, and `&balance` hands the SAME place to the base constructor.
     pub init(self, balance: &mut i64, entries: i64) {
-        super.init(&balance);
+        super.init(&mut balance);
         self.entries = entries;
     }
 }
@@ -76,7 +76,7 @@ class Box {
 // A constructor call whose argument is an ordinary local.
 fn from_local(seed: i64) -> i64 {
     let mut n = seed;
-    let c = new Counter(&n);
+    let c = new Counter(&mut n);
     // `c.start` and `n` agree, because the write landed in this frame.
     return c.start + n;
 }
@@ -84,14 +84,14 @@ fn from_local(seed: i64) -> i64 {
 // The place is a field of another object.
 fn from_field() -> i64 {
     let b = new Box(10);
-    let c = new Counter(&b.v);
+    let c = new Counter(&mut b.v);
     return c.start + b.v;
 }
 
 // The place is an array element.
 fn from_element() -> i64 {
     let xs: Array<i64> = [1, 2, 3];
-    let c = new Counter(&xs[1]);
+    let c = new Counter(&mut xs[1]);
     return c.start + xs[1];
 }
 
@@ -101,7 +101,7 @@ fn accumulate(rounds: i64) -> i64 {
     let mut running = 0;
     let mut i = 0;
     while i < rounds {
-        let t = new Tally(&running, 5);
+        let t = new Tally(&mut running, 5);
         i = i + 1;
     }
     return running;
@@ -110,14 +110,14 @@ fn accumulate(rounds: i64) -> i64 {
 // A GC-managed reference argument.
 fn shout(word: String) -> String {
     let mut caption = word;
-    let b = new Banner(&caption);
+    let b = new Banner(&mut caption);
     return b.text + "/" + caption;
 }
 
 // The reference travels one level further, into the base constructor.
 fn open_journal(start: i64) -> i64 {
     let mut balance = start;
-    let j = new Journal(&balance, 3);
+    let j = new Journal(&mut balance, 3);
     return j.opening + j.entries + balance;
 }
 
@@ -125,7 +125,7 @@ fn open_journal(start: i64) -> i64 {
 fn in_lambda(seed: i64) -> i64 {
     let bump = |x: i64| -> i64 {
         let mut v = x;
-        let c = new Counter(&v);
+        let c = new Counter(&mut v);
         return c.start;
     };
     return bump(seed);

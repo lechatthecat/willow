@@ -2750,7 +2750,7 @@ impl super::retained::Retained for EffectCapabilities {
 fn witness_type_bytes(ty: &Type) -> usize {
     match ty {
         Type::Named(name) => name.capacity(),
-        Type::Array(child) | Type::FixedArray(child, _) => {
+        Type::Array(child) | Type::FixedArray(child, _) | Type::Reference(child, _) => {
             std::mem::size_of::<Type>() + witness_type_bytes(child)
         }
         Type::Generic(name, args) => {

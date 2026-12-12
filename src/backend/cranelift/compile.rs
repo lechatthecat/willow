@@ -1975,7 +1975,7 @@ impl UnitCodegenContext<'_> {
         let param_types = f
             .params
             .iter()
-            .map(|p| self.canonical_enum_type(&p.ty))
+            .map(|p| self.canonical_enum_type(&p.ty).with_parameter_mode(&p.mode))
             .collect();
         self.fn_types.insert(
             lookup_name,

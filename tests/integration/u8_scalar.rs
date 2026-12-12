@@ -217,7 +217,7 @@ fn main() {
  let result: Result<u8, u8> = Err(200); println(result.unwrap_err());
  let fixed: [u8; 2] = [128, 255]; println(fixed[1]);
  println(apply(pass, 200)); println(apply(|v: u8| v >> 1, 200));
- let mut mutable: u8 = 128; set(&mutable); println(mutable);
+ let mut mutable: u8 = 128; set(&mut mutable); println(mutable);
 }
 "#;
     for release in [false, true] {

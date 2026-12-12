@@ -127,7 +127,7 @@ fn assert_panic_report(source: &str, expected_parts: &[&str]) {
 fn reference_args_01_a_mutable_i64_writes_back() {
     assert_reference_args(
         "fn bump(v: &mut i64) { v = v + 1; }\n\
-         fn main() { let mut n = 41; bump(&n); println(n); }\n",
+         fn main() { let mut n = 41; bump(&mut n); println(n); }\n",
         "42\n",
         &["main", "bump"],
     );
@@ -153,7 +153,7 @@ fn reference_args_02_an_immutable_reference_only_reads() {
 fn reference_args_03_a_mutable_bool() {
     assert_reference_args(
         "fn flip(v: &mut bool) { v = !v; }\n\
-         fn main() { let mut on = false; flip(&on); println(on); }\n",
+         fn main() { let mut on = false; flip(&mut on); println(on); }\n",
         "true\n",
         &["main", "flip"],
     );
@@ -165,7 +165,7 @@ fn reference_args_03_a_mutable_bool() {
 fn reference_args_04_a_mutable_string() {
     assert_reference_args(
         "fn suffix(text: &mut String) { text = text + \"!\"; }\n\
-         fn main() { let mut s = \"hi\"; suffix(&s); println(s); }\n",
+         fn main() { let mut s = \"hi\"; suffix(&mut s); println(s); }\n",
         "hi!\n",
         &["main", "suffix"],
     );
@@ -196,7 +196,7 @@ fn reference_args_06_a_field_place() {
          fn bump(v: &mut i64) { v = v + 1; }\n\
          fn main() {\n\
         \x20   let c = new Cell(7);\n\
-        \x20   bump(&c.n);\n\
+        \x20   bump(&mut c.n);\n\
         \x20   println(c.n);\n\
          }\n",
         "8\n",
@@ -213,7 +213,7 @@ fn reference_args_07_the_whole_object_is_rebound() {
          fn replace(c: &mut Cell) { c = new Cell(99); }\n\
          fn main() {\n\
         \x20   let mut c = new Cell(7);\n\
-        \x20   replace(&c);\n\
+        \x20   replace(&mut c);\n\
         \x20   println(c.n);\n\
          }\n",
         "99\n",
@@ -229,7 +229,7 @@ fn reference_args_08_an_array_element_with_a_literal_index() {
          fn bump(v: &mut i64) { v = v + 1; }\n\
          fn main() {\n\
         \x20   let mut xs: Array<i64> = [1, 2];\n\
-        \x20   bump(&xs[1]);\n\
+        \x20   bump(&mut xs[1]);\n\
         \x20   println(xs[0]);\n\
         \x20   println(xs[1]);\n\
          }\n",
@@ -248,7 +248,7 @@ fn reference_args_09_an_array_element_with_a_variable_index() {
          fn main() {\n\
         \x20   let mut xs: Array<i64> = [1, 2, 3];\n\
         \x20   let i = 2;\n\
-        \x20   bump(&xs[i]);\n\
+        \x20   bump(&mut xs[i]);\n\
         \x20   println(xs[i]);\n\
          }\n",
         "4\n",
@@ -268,7 +268,7 @@ fn reference_args_10_two_reference_parameters() {
          fn main() {\n\
         \x20   let mut lo = 10;\n\
         \x20   let mut hi = 20;\n\
-        \x20   spread(&lo, &hi);\n\
+        \x20   spread(&mut lo, &mut hi);\n\
         \x20   println(lo);\n\
         \x20   println(hi);\n\
          }\n",
@@ -288,7 +288,7 @@ fn reference_args_11_reference_and_value_parameters_mixed() {
          }\n\
          fn main() {\n\
         \x20   let mut n = 6;\n\
-        \x20   println(scale(&n, 7, \"done\"));\n\
+        \x20   println(scale(&mut n, 7, \"done\"));\n\
         \x20   println(n);\n\
          }\n",
         "done!\n42\n",
@@ -308,7 +308,7 @@ fn reference_args_12_an_instance_method() {
          fn main() {\n\
         \x20   let a = new Adder(5);\n\
         \x20   let mut n = 10;\n\
-        \x20   a.nudge(&n);\n\
+        \x20   a.nudge(&mut n);\n\
         \x20   println(n);\n\
          }\n",
         "15\n",
@@ -325,7 +325,7 @@ fn reference_args_13_a_class_static() {
          }\n\
          fn main() {\n\
         \x20   let mut n = 10;\n\
-        \x20   Tools::bump(&n);\n\
+        \x20   Tools::bump(&mut n);\n\
         \x20   println(n);\n\
          }\n",
         "13\n",
@@ -354,9 +354,9 @@ fn reference_args_14_interface_dispatch() {
         \x20   let step: Scale = new Step(5);\n\
         \x20   let jump: Scale = new Jump(3);\n\
         \x20   let mut n = 10;\n\
-        \x20   step.nudge(&n);\n\
+        \x20   step.nudge(&mut n);\n\
         \x20   println(n);\n\
-        \x20   jump.nudge(&n);\n\
+        \x20   jump.nudge(&mut n);\n\
         \x20   println(n);\n\
          }\n",
         "15\n45\n",
@@ -380,9 +380,9 @@ fn reference_args_15_virtual_dispatch() {
         \x20   let b = new Base(5);\n\
         \x20   let c: Base = new Child(4);\n\
         \x20   let mut n = 10;\n\
-        \x20   b.nudge(&n);\n\
+        \x20   b.nudge(&mut n);\n\
         \x20   println(n);\n\
-        \x20   c.nudge(&n);\n\
+        \x20   c.nudge(&mut n);\n\
         \x20   println(n);\n\
          }\n",
         "15\n60\n",
@@ -401,7 +401,7 @@ fn reference_args_16_a_reference_call_in_a_loop() {
         \x20   let mut n = 0;\n\
         \x20   let mut i = 0;\n\
         \x20   while i < 4 {\n\
-        \x20       bump(&n);\n\
+        \x20       bump(&mut n);\n\
         \x20       i = i + 1;\n\
         \x20   }\n\
         \x20   println(n);\n\
@@ -421,10 +421,10 @@ fn reference_args_17_a_reference_call_in_one_arm() {
          fn main() {\n\
         \x20   let mut n = 1;\n\
         \x20   if n > 0 {\n\
-        \x20       bump(&n);\n\
+        \x20       bump(&mut n);\n\
         \x20   } else {\n\
-        \x20       bump(&n);\n\
-        \x20       bump(&n);\n\
+        \x20       bump(&mut n);\n\
+        \x20       bump(&mut n);\n\
         \x20   }\n\
         \x20   println(n);\n\
          }\n",
@@ -445,7 +445,7 @@ fn reference_args_18_a_string_reference_under_collection() {
          }\n\
          fn main() {\n\
         \x20   let mut s = \"value\";\n\
-        \x20   relabel(&s);\n\
+        \x20   relabel(&mut s);\n\
         \x20   gc_collect();\n\
         \x20   println(s);\n\
          }\n",
@@ -487,7 +487,7 @@ fn reference_args_20_a_panic_under_the_call_reports_the_reference() {
          }\n\
          fn main() {\n\
         \x20   let mut n = 41;\n\
-        \x20   bump(&n);\n\
+        \x20   bump(&mut n);\n\
         \x20   println(n);\n\
          }\n",
         &[
@@ -504,7 +504,7 @@ fn reference_args_21_a_panic_after_the_call_reports_no_reference() {
     let source = "fn bump(v: &mut i64) { v = v + 1; }\n\
                   fn main() {\n\
                  \x20   let mut n = 41;\n\
-                 \x20   bump(&n);\n\
+                 \x20   bump(&mut n);\n\
                  \x20   panic(\"after\");\n\
                   }\n";
     assert_panic_report(source, &["runtime panic: after"]);
@@ -526,7 +526,7 @@ fn reference_args_22_an_f64_reference_in_a_loop() {
         \x20   let mut x = 9.0;\n\
         \x20   let mut i = 0;\n\
         \x20   while i < 2 {\n\
-        \x20       halve(&x);\n\
+        \x20       halve(&mut x);\n\
         \x20       i = i + 1;\n\
         \x20   }\n\
         \x20   println(x);\n\
@@ -545,7 +545,7 @@ fn reference_args_23_a_reference_call_inside_a_lambda() {
          fn main() {\n\
         \x20   let run = || -> i64 {\n\
         \x20       let mut n = 1;\n\
-        \x20       bump(&n);\n\
+        \x20       bump(&mut n);\n\
         \x20       return n;\n\
         \x20   };\n\
         \x20   println(run());\n\
@@ -567,7 +567,7 @@ fn reference_args_24_a_nested_field_place_in_a_loop() {
         \x20   let o = new Outer(new Inner(7));\n\
         \x20   let mut i = 0;\n\
         \x20   while i < 3 {\n\
-        \x20       bump(&o.inner.n);\n\
+        \x20       bump(&mut o.inner.n);\n\
         \x20       i = i + 1;\n\
         \x20   }\n\
         \x20   println(o.inner.n);\n\
@@ -585,7 +585,7 @@ fn reference_args_25_a_reference_call_in_a_ternary() {
         "fn bump(v: &mut i64) -> i64 { v = v + 1; return v; }\n\
          fn main() {\n\
         \x20   let mut n = 5;\n\
-        \x20   let out = n > 0 ? bump(&n) : 0;\n\
+        \x20   let out = n > 0 ? bump(&mut n) : 0;\n\
         \x20   println(out);\n\
         \x20   println(n);\n\
          }\n",
@@ -603,11 +603,11 @@ fn reference_args_26_a_recursive_reference_parameter() {
         "fn countdown(v: &mut i64, steps: i64) {\n\
         \x20   if steps == 0 { return; }\n\
         \x20   v = v + steps;\n\
-        \x20   countdown(&v, steps - 1);\n\
+        \x20   countdown(&mut v, steps - 1);\n\
          }\n\
          fn main() {\n\
         \x20   let mut n = 0;\n\
-        \x20   countdown(&n, 4);\n\
+        \x20   countdown(&mut n, 4);\n\
         \x20   println(n);\n\
          }\n",
         "10\n",
@@ -626,7 +626,7 @@ fn reference_args_27_a_local_declared_in_the_loop_body() {
         \x20   let mut i = 0;\n\
         \x20   while i < 3 {\n\
         \x20       let mut local = 10;\n\
-        \x20       bump(&local);\n\
+        \x20       bump(&mut local);\n\
         \x20       total = total + local;\n\
         \x20       i = i + 1;\n\
         \x20   }\n\
@@ -647,7 +647,7 @@ fn reference_args_28_one_local_per_branch() {
         \x20   let mut a = 1;\n\
         \x20   let mut b = 2;\n\
         \x20   let flag = true;\n\
-        \x20   if flag { bump(&a); } else { bump(&b); }\n\
+        \x20   if flag { bump(&mut a); } else { bump(&mut b); }\n\
         \x20   println(a);\n\
         \x20   println(b);\n\
          }\n",
@@ -687,7 +687,7 @@ fn reference_args_30_a_panic_under_interface_dispatch_reports_the_reference() {
          fn main() {\n\
         \x20   let step: Scale = new Step(5);\n\
         \x20   let mut n = 10;\n\
-        \x20   step.nudge(&n);\n\
+        \x20   step.nudge(&mut n);\n\
         \x20   println(n);\n\
          }\n",
         &[
@@ -714,7 +714,7 @@ fn reference_args_31_a_panic_after_interface_dispatch_reports_no_reference() {
                   fn main() {\n\
                  \x20   let step: Scale = new Step(5);\n\
                  \x20   let mut n = 10;\n\
-                 \x20   step.nudge(&n);\n\
+                 \x20   step.nudge(&mut n);\n\
                  \x20   println(n);\n\
                  \x20   panic(\"after\");\n\
                   }\n";
@@ -741,7 +741,7 @@ fn reference_args_32_a_panic_after_virtual_dispatch_reports_no_reference() {
                   fn main() {\n\
                  \x20   let c: Base = new Child(3);\n\
                  \x20   let mut n = 10;\n\
-                 \x20   c.nudge(&n);\n\
+                 \x20   c.nudge(&mut n);\n\
                  \x20   println(n);\n\
                  \x20   panic(\"after\");\n\
                   }\n";
@@ -807,7 +807,7 @@ fn grow(a: &mut Array<i64>) -> i64 { a.push(2); gc_minor_collect(); return 0; }
 fn write(x: &mut i64, ignored: i64) { x = 99; }
 fn main() {
     let mut a: Array<i64> = [1];
-    write(&a[0], grow(&a));
+    write(&mut a[0], grow(&mut a));
     println(a[0]);
 }
 "#;
@@ -826,7 +826,7 @@ fn pause(n: i64) -> i64 { yield(); gc_minor_collect(); return n; }
 fn read(p: & Point, ignored: i64) -> i64 { gc_minor_collect(); return p.n; }
 fn main() {
     let mut a: Array<Point> = [new Point(17)];
-    println(read(&a[0], pause(grow(&a))));
+    println(read(&a[0], pause(grow(&mut a))));
 }
 "#;
     let (out, ok) = compile_and_run_with_env(source, &[("WILLOW_GC_STRESS", "all")]);
@@ -842,7 +842,7 @@ class Point { pub n: i64; }
 fn replace(p: &mut Point) { p = new Point(42); }
 fn use_slot(p: &mut Point, a: &mut Array<Point>) {
     a.pop();
-    replace(&p);
+    replace(&mut p);
     gc_collect();
     let other = new Point(99);
     println(p.n);
@@ -850,7 +850,7 @@ fn use_slot(p: &mut Point, a: &mut Array<Point>) {
 }
 fn main() {
     let mut a: Array<Point> = [new Point(17)];
-    use_slot(&a[0], &a);
+    use_slot(&mut a[0], &mut a);
     println(a.len());
 }
 "#;
@@ -877,8 +877,8 @@ fn nested_calls_keep_outer_values_and_captured_places_in_order() {
         fn exercise(flag: bool) {
             let a = [1, 2, 3];
             let mut x = 4;
-            let result = combine(100, &a[0],
-                new Box(&x, flag ? 6 : 0).add(&a[1], Box::twice(&a[2], flag ? 7 : 0)));
+            let result = combine(100, &mut a[0],
+                new Box(&mut x, flag ? 6 : 0).add(&mut a[1], Box::twice(&mut a[2], flag ? 7 : 0)));
             println(result); println(a[0]); println(a[1]); println(a[2]); println(x);
         }
         fn main() { exercise(true); }

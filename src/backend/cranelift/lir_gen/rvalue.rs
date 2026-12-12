@@ -1274,10 +1274,19 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // of its own, as interface dispatch does for targets that
                 // root their receiver.
                 let pointer = reference_type(self.module.target_config());
-                let mut values: Vec<_> = args
+                let has_references = args
                     .iter()
-                    .map(|argument| self.emit_lir_operand(function, argument))
-                    .collect();
+                    .any(|arg| matches!(arg, crate::ir::lowered::LirOperand::Reference { .. }));
+                let (mut values, roots) = if has_references {
+                    self.emit_flat_call_operands(function, args)
+                } else {
+                    (
+                        args.iter()
+                            .map(|argument| self.emit_lir_operand(function, argument))
+                            .collect(),
+                        0,
+                    )
+                };
                 let target = self.emit_lir_operand(function, callee);
                 let entry = self.callable_entry(*spawn);
                 let word = self.builder.ins().load(
@@ -1310,8 +1319,21 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     let depth = Some(self.emit_pre_willow_call_panic_depth());
                     let call = self.builder.ins().call_indirect(signature, word, &values);
                     let frame = self.builder.inst_results(call)[0];
+                    if has_references {
+                        self.emit_flat_reference_call_end();
+                        self.emit_pop_roots_n(roots);
+                        self.roots.gc_root_count -= roots;
+                    }
                     self.emit_post_willow_call_panic_check(depth);
                     frame
+                } else if has_references {
+                    self.emit_lir_indirect_call(
+                        signature,
+                        word,
+                        &values,
+                        (&name, span),
+                        Some(roots),
+                    )
                 } else {
                     self.emit_promoted_fn_call(
                         signature,
@@ -1445,8 +1467,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         signature: cranelift_codegen::ir::SigRef,
         word: cranelift_codegen::ir::Value,
         values: &[cranelift_codegen::ir::Value],
-        name: &str,
-        span: Span,
+        (name, span): (&str, Span),
+        reference_roots: Option<usize>,
     ) -> cranelift_codegen::ir::Value {
         let tag = willow_abi::FUNCTION_CODE_MAY_PANIC as i64;
         let depth_ty = {
@@ -1486,6 +1508,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .ins()
             .band_imm_s(word, !(willow_abi::FUNCTION_CODE_FLAGS as i64));
         let result = self.emit_lir_indirect_call_instruction(signature, code, values, name, span);
+        // End the reference preparation before a panic or cancellation can
+        // branch into cleanup. By-value calls emit no additional work.
+        if let Some(roots) = reference_roots {
+            self.emit_flat_reference_call_end();
+            self.emit_pop_roots_n(roots);
+            self.roots.gc_root_count -= roots;
+        }
         // Native task execution must propagate cancellation even from a
         // no-panic target. A proven leaf cannot poll or call anything, however,
         // and cannot leave a neutral cancellation result or a helper marker.

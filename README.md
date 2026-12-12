@@ -199,8 +199,8 @@ fn main() {
     let mut a = 0;
     let mut b = 0;
     let scope = TaskScope::new();
-    scope.add(spawn add_all(&a, 1000));
-    scope.add(spawn add_all(&b, 2000));
+    scope.add(spawn add_all(&mut a, 1000));
+    scope.add(spawn add_all(&mut b, 2000));
     scope.finish().join();
     println(a + b); // 2498500
 }
@@ -212,10 +212,10 @@ Lend `a` to both tasks instead and the program doesn't compile:
 error[E1706]: cannot pass `a` while it aliases a mutable reference
  --> main.wi:9:29
   |
-8 |     scope.add(spawn add_all(&a, 1000));
-  |                             -- task borrowing this place has not been joined
-9 |     scope.add(spawn add_all(&a, 2000));
-  |                             ^^ same place aliases an outstanding task borrow
+8 |     scope.add(spawn add_all(&mut a, 1000));
+  |                             ------ task borrowing this place has not been joined
+9 |     scope.add(spawn add_all(&mut a, 2000));
+  |                             ^^^^^^ same place aliases an outstanding task borrow
   |
 help: join the earlier task before borrowing this place again
 ```

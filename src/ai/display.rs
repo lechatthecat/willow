@@ -206,6 +206,10 @@ impl TypeNames {
             TYPE_VISITS.with(|count| count.set(count.get() + 1));
             match ty {
                 Type::I8 => out.push_str("i8"),
+                Type::Reference(element, mutable) => {
+                    out.push_str(if *mutable { "&mut " } else { "&" });
+                    work.push(Work::Type(element));
+                }
                 Type::I16 => out.push_str("i16"),
                 Type::I32 => out.push_str("i32"),
                 Type::U16 => out.push_str("u16"),

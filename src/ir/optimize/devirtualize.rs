@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::lowered::{LirLocalId, LirOperand, LirRvalue, SourceFunction, SourceInst};
 use super::super::typed_ast::HirExprKind;
-use crate::semantic::ids::FunctionId;
+use crate::semantic::ids::{FunctionId, SemanticType as Type};
 
 #[cfg(test)]
 thread_local! {
@@ -208,6 +208,14 @@ pub(crate) fn devirtualize_function_values(
                 continue;
             };
             remove_use(*callee, &mut use_counts, &mut dead);
+            // The target declaration stores modes separately. Unwrap payloads
+            // in place so devirtualizing ordinary value calls never clones
+            // their type trees or allocates a replacement parameter vector.
+            for ty in params.iter_mut() {
+                if let Type::Reference(payload, _) = ty {
+                    *ty = std::mem::replace(payload.as_mut(), Type::Void);
+                }
+            }
             *value = if *spawn {
                 LirRvalue::StartTask {
                     callee: target,

@@ -85,12 +85,12 @@ stress!(
 );
 stress!(
     reassign_during_argument,
-    "fn main() { let mut x = make(); println(x.with_arg(replace(&x))); println(x.read()); }",
+    "fn main() { let mut x = make(); println(x.with_arg(replace(&mut x))); println(x.read()); }",
     "ok7\nnew!\n"
 );
 stress!(
     reassign_during_callee,
-    "fn main() { let mut x = make(); println(x.replace(&x)); println(x.read()); }",
+    "fn main() { let mut x = make(); println(x.replace(&mut x)); println(x.read()); }",
     "ok!\nnew!\n"
 );
 stress!(

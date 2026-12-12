@@ -13,7 +13,7 @@ const PRELUDE: &str = "fn safe(x: i64) -> i64 { return x; } fn slow(x: i64) -> i
 fn function_flow_mutable_reference_write() {
     reject(
         "fn replace(f: &mut fn(i64)->i64) { f=slow; }",
-        "let mut f=safe; replace(&f);",
+        "let mut f=safe; replace(&mut f);",
         "f(1);",
     );
 }
@@ -286,7 +286,7 @@ fn function_flow_reference_places_safe_and_waiting() {
     ] {
         for target in ["safe", "slow"] {
             let helper = format!("{extra} fn replace(f:&mut fn(i64)->i64) {{ f={target}; }}");
-            let before = format!("{setup} replace(&{place});");
+            let before = format!("{setup} replace(&mut {place});");
             let body = format!("let f={read}; f(1);");
             if target == "safe" {
                 accept(&helper, &before, &body);
@@ -321,7 +321,7 @@ fn function_flow_super_constructor_safe_and_waiting() {
 #[test]
 fn function_flow_super_constructor_reference_write() {
     reject(
-        "open class Base { pub init(self, f:&mut fn(i64)->i64) { f=slow; } } class Child extends Base { pub init(self, f:&mut fn(i64)->i64) { super.init(&f); } }",
+        "open class Base { pub init(self, f:&mut fn(i64)->i64) { f=slow; } } class Child extends Base { pub init(self, f:&mut fn(i64)->i64) { super.init(&mut f); } }",
         "let a=[safe]; let b=new Child(&a[0]);",
         "let f=a[0]; f(1);",
     );

@@ -46,7 +46,7 @@ fn nonnegative_induction_faults_and_signed_remainders() {
             "array index out of bounds: the length is 3 but the index is -1",
         ),
         (
-            "let mut i = 0; while i < a.len() { change(&i); a[i] = 8; i = i + 1; }",
+            "let mut i = 0; while i < a.len() { change(&mut i); a[i] = 8; i = i + 1; }",
             "array index out of bounds: the length is 3 but the index is -1",
         ),
         (

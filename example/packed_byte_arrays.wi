@@ -14,7 +14,7 @@ fn create() -> Array<u8> {
 }
 fn main() {
     let mut bytes = create();
-    append<u8>(&bytes, 128);
+    append<u8>(&mut bytes, 128);
     bytes.push(255);
     bytes[0] = 7;
     let header: [u8; 2] = [1, 2];

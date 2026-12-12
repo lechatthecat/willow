@@ -170,8 +170,8 @@ fn store(xs: &mut Array<i64>, i: i64) { xs[i] = 7; }
 fn load(xs: Array<i64>, i: i64) -> i64 { return xs[i]; }
 fn main() {
     let mut xs = [1];
-    if true { defer match recover() { Some(_) => println("caught"), None => println("missing") } store(&xs, -1); }
-    if true { defer match recover() { Some(_) => println("caught"), None => println("missing") } store(&xs, 1); }
+    if true { defer match recover() { Some(_) => println("caught"), None => println("missing") } store(&mut xs, -1); }
+    if true { defer match recover() { Some(_) => println("caught"), None => println("missing") } store(&mut xs, 1); }
     if true { defer match recover() { Some(_) => println("caught"), None => println("missing") } println(load(xs, -1)); }
     if true { defer match recover() { Some(_) => println("caught"), None => println("missing") } println(load(xs, 1)); }
     println(xs[0]);

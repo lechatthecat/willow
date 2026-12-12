@@ -16,7 +16,7 @@ class Item implements Work {
 }
 fn run(w: Work) {
     let mut n = 10;
-    w.update(&n);
+    w.update(&mut n);
     println(n);
     println(w.value(1.5));
     println(w.label());

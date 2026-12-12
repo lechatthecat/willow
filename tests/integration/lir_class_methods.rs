@@ -467,8 +467,8 @@ fn lir_method_18_mut_reference_parameter_writes_through() {
 fn main() {
     let s = new Step(4);
     let mut n = 10;
-    s.apply(&n);
-    s.apply(&n);
+    s.apply(&mut n);
+    s.apply(&mut n);
     println(n);
 }";
     assert_project_output(src, "18\n");
@@ -506,7 +506,7 @@ fn lir_method_20_mut_reference_forwarded_through_super_init() {
 class Book extends Opening {
     pub entries: i64;
     pub init(self, balance: &mut i64, entries: i64) {
-        super.init(&balance);
+        super.init(&mut balance);
         balance = balance + 1;
         self.entries = entries;
     }
@@ -514,7 +514,7 @@ class Book extends Opening {
 
 fn main() {
     let mut money = 5;
-    let b = new Book(&money, 2);
+    let b = new Book(&mut money, 2);
     println(b.start);
     println(b.entries);
     println(money);

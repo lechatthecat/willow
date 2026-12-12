@@ -1254,7 +1254,9 @@ pub(super) fn mentions(ty: &Type, matches: impl Fn(&str) -> bool) -> bool {
     while let Some(ty) = pending.pop() {
         match ty {
             Type::Named(name) if matches(name) => return true,
-            Type::Array(element) | Type::FixedArray(element, _) => pending.push(element),
+            Type::Array(element) | Type::FixedArray(element, _) | Type::Reference(element, _) => {
+                pending.push(element)
+            }
             Type::Generic(name, args) => {
                 if matches(name) {
                     return true;
@@ -1354,7 +1356,9 @@ impl TypeChecker {
                 return false;
             }
             match ty {
-                Type::Array(element) | Type::FixedArray(element, _) => pending.push(element),
+                Type::Array(element)
+                | Type::FixedArray(element, _)
+                | Type::Reference(element, _) => pending.push(element),
                 Type::Generic(_, args) => pending.extend(args),
                 Type::Fn(args, result) | Type::Closure(args, result) => {
                     pending.extend(args);
@@ -1565,7 +1569,9 @@ impl TypeChecker {
                 }
             }
             match node {
-                Type::Array(element) | Type::FixedArray(element, _) => pending.push(element),
+                Type::Array(element)
+                | Type::FixedArray(element, _)
+                | Type::Reference(element, _) => pending.push(element),
                 Type::Generic(_, args) => pending.extend(args.iter_mut()),
                 Type::Fn(args, result) | Type::Closure(args, result) => {
                     pending.extend(args.iter_mut());

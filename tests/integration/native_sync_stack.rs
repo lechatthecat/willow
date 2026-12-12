@@ -324,7 +324,7 @@ fn native_sync_stack_boundary_value_shapes() {
             "42\n",
         ),
         (
-            "fn update(x: &mut i64) { x = x + 1; } fn main() { let mut x = 41; update(&x); println(x); }",
+            "fn update(x: &mut i64) { x = x + 1; } fn main() { let mut x = 41; update(&mut x); println(x); }",
             "42\n",
         ),
         (

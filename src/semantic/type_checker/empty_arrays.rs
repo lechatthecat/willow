@@ -645,7 +645,9 @@ fn contains_array_placeholder(ty: &Type) -> bool {
         STORAGE_TYPE_NODES.with(|count| count.set(count.get() + 1));
         match ty {
             Type::Array(element) if **element == Type::Void => return true,
-            Type::Array(element) | Type::FixedArray(element, _) => pending.push(element),
+            Type::Array(element) | Type::FixedArray(element, _) | Type::Reference(element, _) => {
+                pending.push(element)
+            }
             Type::Generic(_, args) => pending.extend(args),
             Type::Fn(params, result) | Type::Closure(params, result) => {
                 pending.extend(params);

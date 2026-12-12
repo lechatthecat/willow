@@ -614,7 +614,7 @@ impl TypeChecker {
                     self.push_unexpected_reference_arg(&param.ty, actual, arg.span)
                 }
                 (ParamMode::Reference { .. }, CallArgMode::Value) => {
-                    self.push_missing_reference_arg(arg)
+                    self.push_missing_reference_arg(param, arg)
                 }
                 (ParamMode::Reference { mutable, .. }, CallArgMode::Reference { .. }) => {
                     if let Some(place) = place {

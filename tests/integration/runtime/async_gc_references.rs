@@ -49,18 +49,18 @@ fn importer_dispatch_project(
 fn async_gc_reference_importer_dispatch_diagnostics() {
     for interface in [false, true] {
         for (body, code) in [
-            ("let task = spawn reader.read(&text);", "E1708"),
-            ("spawn reader.read(&text);", "E1708"),
+            ("let task = spawn reader.read(&mut text);", "E1708"),
+            ("spawn reader.read(&mut text);", "E1708"),
             (
-                "let task = spawn reader.read(&text); inspect(&text); task.join();",
+                "let task = spawn reader.read(&mut text); inspect(&text); task.join();",
                 "E1706",
             ),
             (
-                "let task = spawn reader.read(&text); replace(&text); task.join();",
+                "let task = spawn reader.read(&mut text); replace(&mut text); task.join();",
                 "E1706",
             ),
             (
-                "let task = spawn reader.read(&text); let other = spawn reader.read(&text); task.join(); other.join();",
+                "let task = spawn reader.read(&mut text); let other = spawn reader.read(&mut text); task.join(); other.join();",
                 "E1706",
             ),
         ] {
@@ -114,7 +114,7 @@ fn async_gc_reference_importer_dispatch_relocation() {
                 interface,
                 mode,
                 "String",
-                "let mut text = \"borrowed\" + \" string\"; let task = spawn reader.read(&text); let result = task.join(); println(result);",
+                "let mut text = \"borrowed\" + \" string\"; let task = spawn reader.read(&mut text); let result = task.join(); println(result);",
             );
             let (out, ok) = compile_temp_project_with_env_and_run_under(
                 &[("api.wi", &api), ("main.wi", &main)],
@@ -135,22 +135,22 @@ fn async_gc_reference_importer_dispatch_relocation() {
 fn async_gc_reference_dispatch_diagnostics() {
     for interface in [false, true] {
         for (body, code) in [
-            ("let task = spawn reader.read(&text);", "E1708"),
-            ("spawn reader.read(&text);", "E1708"),
+            ("let task = spawn reader.read(&mut text);", "E1708"),
+            ("spawn reader.read(&mut text);", "E1708"),
             (
-                "let task = spawn reader.read(&text); consume(task);",
+                "let task = spawn reader.read(&mut text); consume(task);",
                 "E1708",
             ),
             (
-                "let task = spawn reader.read(&text); inspect(&text); task.join();",
+                "let task = spawn reader.read(&mut text); inspect(&text); task.join();",
                 "E1706",
             ),
             (
-                "let task = spawn reader.read(&text); replace(&text); task.join();",
+                "let task = spawn reader.read(&mut text); replace(&mut text); task.join();",
                 "E1706",
             ),
             (
-                "let task = spawn reader.read(&text); let other = spawn reader.read(&text); task.join(); other.join();",
+                "let task = spawn reader.read(&mut text); let other = spawn reader.read(&mut text); task.join(); other.join();",
                 "E1706",
             ),
         ] {
@@ -168,7 +168,7 @@ fn async_gc_reference_dispatch_diagnostics() {
                 interface,
                 mode,
                 "String",
-                "let mut text = \"local\"; return spawn reader.read(&text);",
+                "let mut text = \"local\"; return spawn reader.read(&mut text);",
             )
             .replace("fn main()", "fn escape() -> Task<String>")
                 + " fn main() {}";
@@ -218,7 +218,7 @@ fn async_gc_reference_dispatch_independent_tasks() {
             interface,
             "&mut",
             "String",
-            "let mut text = \"local\"; let task = reader.read(&text); inspect(&text); replace(&text); println(text); consume(task);",
+            "let mut text = \"local\"; let task = reader.read(&mut text); inspect(&text); replace(&mut text); println(text); consume(task);",
         );
         let source = source
             .replace(
@@ -236,10 +236,10 @@ fn async_gc_reference_dispatch_independent_tasks() {
         open class Base { pub open fn read(self, text: &mut String) -> Task<String> { return spawn value(); } }
         class Child extends Base {
             pub override fn read(self, text: &mut String) -> Task<String> { return spawn value(); }
-            pub fn independent(self, text: &mut String) -> Task<String> { return super.read(&text); }
+            pub fn independent(self, text: &mut String) -> Task<String> { return super.read(&mut text); }
         }
         fn main() { let child = new Child(); let mut text = "local";
-            let task = child.independent(&text); let other = child.independent(&text);
+            let task = child.independent(&mut text); let other = child.independent(&mut text);
             println(task.join()); println(other.join());
         }
     "#;
@@ -253,21 +253,25 @@ fn async_gc_reference_method_without_later_caller_read() {
     for mode in ["&", "&mut"] {
         for shape in ["instance", "inherited", "suspending_argument", "static"] {
             let (declaration, receiver, call) = match shape {
-                "static" => ("static fn read(text", "", "spawn Reader::read(&text, 0)"),
+                "static" => (
+                    "static fn read(text",
+                    "",
+                    "spawn Reader::read(&mut text, 0)",
+                ),
                 "inherited" => (
                     "fn read(self, text",
                     "let reader = new Child();",
-                    "spawn reader.read(&text, 0)",
+                    "spawn reader.read(&mut text, 0)",
                 ),
                 "suspending_argument" => (
                     "fn read(self, text",
                     "let reader = new Reader();",
-                    "spawn reader.read(&text, token())",
+                    "spawn reader.read(&mut text, token())",
                 ),
                 _ => (
                     "fn read(self, text",
                     "let reader = new Reader();",
-                    "spawn reader.read(&text, 0)",
+                    "spawn reader.read(&mut text, 0)",
                 ),
             };
             let source = format!(
@@ -295,7 +299,7 @@ fn async_gc_reference_method_without_later_caller_read() {
             ),
             (
                 "main.wi",
-                "import reader; fn main() { let text = \"module\" + \" string\"; let task = spawn reader::read(&text); let result = task.join(); println(result); }",
+                "import reader; fn main() { let text = \"module\" + \" string\"; let task = spawn reader::read(&mut text); let result = task.join(); println(result); }",
             ),
         ],
         "main.wi",
@@ -371,14 +375,14 @@ fn async_gc_reference_paths() {
         let ty = if element { "String" } else { ty };
         for shape in 0..8 {
             let body = match shape {
-                0 => "update(&x);",
-                1 => "let t = spawn update(&x); yield(); t.join();",
-                2 => "forward(&x);",
-                3 => "sync_forward(&x);",
-                4 => "deferred(&x);",
-                5 => "let s = TaskScope::new(); s.add(spawn update(&x)); s.finish().join();",
-                6 => "let mut i = 0; while i < 3 { update(&x); i = i + 1; }",
-                _ => "update(&x); read(&x);",
+                0 => "update(&mut x);",
+                1 => "let t = spawn update(&mut x); yield(); t.join();",
+                2 => "forward(&mut x);",
+                3 => "sync_forward(&mut x);",
+                4 => "deferred(&mut x);",
+                5 => "let s = TaskScope::new(); s.add(spawn update(&mut x)); s.finish().join();",
+                6 => "let mut i = 0; while i < 3 { update(&mut x); i = i + 1; }",
+                _ => "update(&mut x); read(&mut x);",
             };
             let main = if element {
                 format!(
@@ -389,7 +393,7 @@ fn async_gc_reference_paths() {
                 format!("let mut x: {ty} = {initial}; {body} gc_collect(); println({print});")
             };
             let source = format!(
-                "import std::collections::Array;\n                class Box {{ pub value: String; }}\n                fn update(x: &mut {ty}) {{ yield(); x = {updated}; gc_collect(); yield(); }}\n                fn forward(x: &mut {ty}) {{ yield(); update(&x); }}\n                fn sync_update(x: &mut {ty}) {{ x = {updated}; gc_collect(); }}\n                fn sync_forward(x: &mut {ty}) {{ yield(); sync_update(&x); }}\n                fn deferred(x: &mut {ty}) {{ defer {{ sync_update(&x); }} yield(); }}\n                fn read(x: &{ty}) {{ yield(); gc_collect(); println({print}); }}\n                fn main() {{ {main} }}"
+                "import std::collections::Array;\n                class Box {{ pub value: String; }}\n                fn update(x: &mut {ty}) {{ yield(); x = {updated}; gc_collect(); yield(); }}\n                fn forward(x: &mut {ty}) {{ yield(); update(&mut x); }}\n                fn sync_update(x: &mut {ty}) {{ x = {updated}; gc_collect(); }}\n                fn sync_forward(x: &mut {ty}) {{ yield(); sync_update(&mut x); }}\n                fn deferred(x: &mut {ty}) {{ defer {{ sync_update(&mut x); }} yield(); }}\n                fn read(x: &{ty}) {{ yield(); gc_collect(); println({print}); }}\n                fn main() {{ {main} }}"
             );
             let (out, ok) = compile_and_run_gc_stress_mode(&source, "relocate");
             assert!(ok, "{ty}/{shape}/element={element}: {out}");
@@ -411,7 +415,7 @@ fn async_gc_reference_moving_writeback() {
             "gc_major_collections"
         };
         let source = format!(
-            "fn update(x: &mut String) {{\n            yield(); x = \"fresh\" + \" string\";\n            let before = {counter}(); {collect}();\n            println({counter}() > before); println(x);\n            yield(); println(x);\n        }} fn main() {{ let mut x = \"old\"; update(&x); println(x); }}"
+            "fn update(x: &mut String) {{\n            yield(); x = \"fresh\" + \" string\";\n            let before = {counter}(); {collect}();\n            println({counter}() > before); println(x);\n            yield(); println(x);\n        }} fn main() {{ let mut x = \"old\"; update(&mut x); println(x); }}"
         );
         let project = TestProject::new("gc_ref_writeback", &[("main.wi", &source)]);
         let compiled = project.compile("main.wi");
@@ -447,9 +451,9 @@ fn async_gc_reference_heap_places_and_aliases() {
         fn main() {
             let b = new Box("old"); let alias = b;
             mutate(b); println(alias.value);
-            update(&b.value); println(alias.value);
+            update(&mut b.value); println(alias.value);
             let values: Array<String> = ["old", "untouched"];
-            update(&values[0]); println(values[0]); println(values[1]);
+            update(&mut values[0]); println(values[0]); println(values[1]);
         }"#;
     let (out, ok) = compile_and_run_gc_stress_mode(source, "relocate");
     assert!(ok, "{out}");
@@ -459,12 +463,15 @@ fn async_gc_reference_heap_places_and_aliases() {
 #[test]
 fn async_gc_reference_diagnostics() {
     for (body, code) in [
-        ("let x = \"old\"; update(&x);", "E1701"),
+        ("let x = \"old\"; update(&mut x);", "E1701"),
         ("let mut x = \"old\"; update(x);", "E1702"),
-        ("update(&(\"old\"));", "E1704"),
-        ("let mut x = \"old\"; let t = spawn update(&x);", "E1708"),
+        ("update(&mut (\"old\"));", "E1704"),
         (
-            "let mut x = \"old\"; let t = spawn update(&x); let u = spawn update(&x); t.join(); u.join();",
+            "let mut x = \"old\"; let t = spawn update(&mut x);",
+            "E1708",
+        ),
+        (
+            "let mut x = \"old\"; let t = spawn update(&mut x); let u = spawn update(&mut x); t.join(); u.join();",
             "E1706",
         ),
     ] {
@@ -494,12 +501,12 @@ fn async_gc_reference_diagnostics() {
     let class =
         "class Box { pub value: String; } fn update(x: &mut Box) { x.value = \"changed\"; }";
     let (out, ok) = compile_and_run(&format!(
-        "{class} fn main() {{ let mut x = new Box(\"old\"); update(&x); println(x.value); }}"
+        "{class} fn main() {{ let mut x = new Box(\"old\"); update(&mut x); println(x.value); }}"
     ));
     assert!(ok, "{out}");
     assert_eq!(out, "changed\n");
     let out = compile_error_stderr(&format!(
-        "{class} fn main() {{ let mut x = new Box(\"old\"); let t = spawn update(&x); t.join(); }}"
+        "{class} fn main() {{ let mut x = new Box(\"old\"); let t = spawn update(&mut x); t.join(); }}"
     ));
     assert!(out.contains("E2402"), "{out}");
 }
@@ -514,7 +521,7 @@ fn async_gc_reference_methods_and_imports() {
             ),
             (
                 "main.wi",
-                "import model::Box; import model::replace; fn local(x: &mut Box) { replace(&x); } fn main() { let mut b = new Box(\"method\"); let mut text = \"old\"; b.update(&text); println(text); local(&b); println(b.value); }",
+                "import model::Box; import model::replace; fn local(x: &mut Box) { replace(&mut x); } fn main() { let mut b = new Box(\"method\"); let mut text = \"old\"; b.update(&mut text); println(text); local(&mut b); println(b.value); }",
             ),
         ],
         "main.wi",
@@ -529,7 +536,7 @@ fn async_gc_reference_methods_and_imports() {
             ),
             (
                 "main.wi",
-                "import model; fn replace(x: &mut model::Box) { yield(); x = new model::Box(\"qualified\"); gc_collect(); } fn main() { let mut b = new model::Box(\"old\"); replace(&b); println(b.value); }",
+                "import model; fn replace(x: &mut model::Box) { yield(); x = new model::Box(\"qualified\"); gc_collect(); } fn main() { let mut b = new model::Box(\"old\"); replace(&mut b); println(b.value); }",
             ),
         ],
         "main.wi",
@@ -548,7 +555,7 @@ fn async_gc_reference_shared_aliases() {
         fn read(x: &String) -> String { yield(); gc_collect(); return x; }
         fn main() {
             let mut b = new Box("old"); let alias = b;
-            replace(&b, alias); println(b.value); println(alias.value);
+            replace(&mut b, alias); println(b.value); println(alias.value);
             let text = "shared" + " string";
             let a = spawn read(&text); let c = spawn read(&text);
             let first = a.join(); let second = c.join(); println(first); println(second);
@@ -595,7 +602,7 @@ fn async_gc_reference_panic_and_cancel() {
             "s.finish().join();"
         };
         let source = format!(
-            "fn work(x: &mut String, ready: Channel<i64>) {{\n            defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n            defer {{ x = \"cleanup\" + \" value\"; gc_collect(); println(x); }}\n            yield(); {trigger}\n        }} fn main() {{ let mut x = \"old\"; let ready = Channel<i64>::new();\n            let s = TaskScope::new(); s.add(spawn work(&x, ready)); {join} println(x); }}"
+            "fn work(x: &mut String, ready: Channel<i64>) {{\n            defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n            defer {{ x = \"cleanup\" + \" value\"; gc_collect(); println(x); }}\n            yield(); {trigger}\n        }} fn main() {{ let mut x = \"old\"; let ready = Channel<i64>::new();\n            let s = TaskScope::new(); s.add(spawn work(&mut x, ready)); {join} println(x); }}"
         );
         let (out, ok) = compile_and_run_gc_stress_mode(&source, "relocate");
         assert!(ok, "cancel={cancel}: {out}");

@@ -356,7 +356,7 @@ import shapes;
 
 fn main() {
     let mut total = 0;
-    println(shapes::tally(3, 4, &total));
+    println(shapes::tally(3, 4, &mut total));
     println(total);
 }
 "#;

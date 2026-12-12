@@ -57,7 +57,7 @@ fn main() {
  a.sort(); println(a.content_equals(reversed));
  a.fill(42); println(a.to_string());
  let mut grown: Array<u8> = [];
- for i in 0..257 { add<u8>(&grown, i.wrapping_to_u8()); }
+ for i in 0..257 { add<u8>(&mut grown, i.wrapping_to_u8()); }
  let mut sum = 0; for v in grown { sum += v.to_i64(); }
  println(sum); println(grown.len()); println(grown.pop());
  grown.push(255); println(grown[255]); println(grown[256]);
@@ -89,14 +89,14 @@ fn produce() -> Array<u8> { sleep(1); return [0, 200, 255]; }
 fn growing(values: &mut Array<u8>) -> u8 { values.push(9); gc_minor_collect(); gc_collect(); return 77; }
 fn set(value: &mut u8, next: u8) { gc_minor_collect(); value = next; }
 fn main() {
- let mut fresh: Array<u8> = [0]; modify(&fresh);
+ let mut fresh: Array<u8> = [0]; modify(&mut fresh);
  println(fresh.to_string());
  let returned = produce(); println(returned.to_string());
  let mut one: Array<u8> = [1];
- set(&one[0], growing(&one));
+ set(&mut one[0], growing(&mut one));
  // An element borrow retains the captured buffer, not the grown handle.
  println(one.to_string());
- let fixed: [u8; 2] = [0, 255]; set(&fixed[0], 128);
+ let fixed: [u8; 2] = [0, 255]; set(&mut fixed[0], 128);
  gc_collect(); println(fixed[0]); println(fixed[1]);
 }
 "#,

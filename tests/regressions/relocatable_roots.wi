@@ -152,9 +152,9 @@ fn main() {
     // Interior references into young objects and array elements: the owner
     // moves while the callee runs, and the write lands in the moved copy.
     let holder = new Node(10, Option::None);
-    bump_after_collect(&holder.value, 5);
+    bump_after_collect(&mut holder.value, 5);
     let items: Array<Node> = [new Node(1, Option::None), new Node(2, Option::None)];
-    replace_after_collect(&items[0], 30);
+    replace_after_collect(&mut items[0], 30);
     println(holder.value + items[0].value);
 
     // Generated-code roots never leave pinned storage behind.

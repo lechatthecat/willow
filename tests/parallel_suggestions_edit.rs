@@ -902,7 +902,7 @@ fn parallel_suggestion_edit_preserves_callable_values_and_qualified_constants() 
 fn parallel_suggestion_edit_private_regions_and_scalar_loans() {
     for source in [
         "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn forward(c:Cell){put(c);} fn main(){let a=new Cell(1);let alias=a;let b=new Cell(2);forward(alias);forward(b);println(a.value);println(b.value);}",
-        "fn set(x:&mut i64){x=7;} fn main(){let mut a=1;let mut b=2;set(&a);set(&b);println(a);println(b);}",
+        "fn set(x:&mut i64){x=7;} fn main(){let mut a=1;let mut b=2;set(&mut a);set(&mut b);println(a);println(b);}",
         "fn get(x:&i64)->i64{return x;} fn main(){let a=7;let x=get(&a);let y=get(&a);println(x);println(y);}",
         "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn main(){let a=new Cell(1);let b=new Cell(2);(spawn put(a)).join();(spawn put(b)).join();println(a.value);println(b.value);}",
         "class Cell{pub value:i64;pub fn put(self){self.value=7;}} fn main(){let a=new Cell(1);let b=new Cell(2);a.put();b.put();println(a.value);println(b.value);}",
@@ -972,25 +972,25 @@ fn parallel_suggestion_edit_cost_order_restores_source_order() {
 #[test]
 fn parallel_suggestion_edit_declared_loan_conflicts() {
     for (definitions, first, second) in [
-        ("fn nop(x:&mut i64){}", "nop(&x)", "nop(&x)"),
+        ("fn nop(x:&mut i64){}", "nop(&mut x)", "nop(&mut x)"),
         (
             "fn read(x:&mut i64)->i64{return x;}",
-            "read(&x)",
-            "read(&x)",
+            "read(&mut x)",
+            "read(&mut x)",
         ),
         (
             "fn nop(x:&mut i64){} fn read(x:&i64)->i64{return x;}",
-            "nop(&x)",
-            "read(&x)",
+            "nop(&mut x)",
+            "read(&mut x)",
         ),
         (
             "fn nop(x:&mut i64){} fn read(x:&i64)->i64{return x;}",
-            "read(&x)",
-            "nop(&x)",
+            "read(&mut x)",
+            "nop(&mut x)",
         ),
         (
             "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){}",
-            "nop(&x)",
+            "nop(&mut x)",
             "id(get(&x))",
         ),
     ] {
@@ -1062,17 +1062,17 @@ fn parallel_suggestion_edit_conditional_regions() {
         ),
         (
             "fn put(x:&mut i64,flag:bool){if flag{x=7;}else{x=8;}}",
-            "let mut a=1;let mut b=2;put(&a,true);put(&b,false);println(a);println(b);",
+            "let mut a=1;let mut b=2;put(&mut a,true);put(&mut b,false);println(a);println(b);",
             "7\n8\n",
         ),
         (
             "fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;}",
-            "let mut a=1;let mut b=2;let x=read(&a);let y=read(&b);println(x);println(y);",
+            "let mut a=1;let mut b=2;let x=read(&mut a);let y=read(&mut b);println(x);println(y);",
             "1\n2\n",
         ),
         (
             "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn nop(x:&mut i64){}",
-            "let mut x=1;let a=id(get(&x));nop(&x);println(a);println(x);",
+            "let mut x=1;let a=id(get(&x));nop(&mut x);println(a);println(x);",
             "1\n1\n",
         ),
     ] {
@@ -1099,17 +1099,17 @@ fn parallel_suggestion_edit_argument_access_phases() {
     for (definitions, body, expected) in [
         (
             "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;}",
-            "let mut x=1;let a=id(get(&x));set(&x);println(a);println(x);",
+            "let mut x=1;let a=id(get(&x));set(&mut x);println(a);println(x);",
             "1\n7\n",
         ),
         (
             "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn write(x:&mut i64)->i64{x=7;return x;}",
-            "let mut x=1;let a=id(write(&x));let b=get(&x);println(a);println(b);",
+            "let mut x=1;let a=id(write(&mut x));let b=get(&x);println(a);println(b);",
             "7\n7\n",
         ),
         (
             "fn id(x:i64)->i64{return x;} fn write(x:&mut i64,n:i64)->i64{x=n;return x;}",
-            "let mut x=1;let a=id(write(&x,3));let b=id(write(&x,5));println(a);println(b);println(x);",
+            "let mut x=1;let a=id(write(&mut x,3));let b=id(write(&mut x,5));println(a);println(b);println(x);",
             "3\n5\n5\n",
         ),
         (
@@ -1119,17 +1119,17 @@ fn parallel_suggestion_edit_argument_access_phases() {
         ),
         (
             "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{if x>0{return x;}return 0;} fn set(x:&mut i64){x=7;}",
-            "let mut x=1;let a=(spawn id(get(&x))).join();(spawn set(&x)).join();println(a);println(x);",
+            "let mut x=1;let a=(spawn id(get(&x))).join();(spawn set(&mut x)).join();println(a);println(x);",
             "1\n7\n",
         ),
         (
             "class Ops{pub static fn id(x:i64)->i64{return x;}} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;}",
-            "let mut x=1;let a=Ops::id(get(&x));set(&x);println(a);println(x);",
+            "let mut x=1;let a=Ops::id(get(&x));set(&mut x);println(a);println(x);",
             "1\n7\n",
         ),
         (
             "fn id<T>(x:T)->T{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;}",
-            "let mut x=1;let a=id<i64>(get(&x));set(&x);println(a);println(x);",
+            "let mut x=1;let a=id<i64>(get(&x));set(&mut x);println(a);println(x);",
             "1\n7\n",
         ),
     ] {
@@ -1155,9 +1155,9 @@ fn parallel_suggestion_edit_argument_access_phases() {
 fn parallel_suggestion_edit_argument_access_reverse_order() {
     let defs = "fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;}";
     for (first, second) in [
-        ("set(&x)", "id(get(&x))"),
-        ("get(&x)", "id(write(&x))"),
-        ("set(&x)", "id(write(&x))"),
+        ("set(&mut x)", "id(get(&x))"),
+        ("get(&x)", "id(write(&mut x))"),
+        ("set(&mut x)", "id(write(&mut x))"),
     ] {
         let source = format!("{defs} fn main(){{let mut x=1;{first};{second};}}");
         let f = Fixture::new(&source);
@@ -1224,21 +1224,21 @@ fn parallel_suggestion_edit_generic_objects_and_fields() {
         ),
         (
             "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;}",
-            "let a=new Cell(1);let b=new Cell(2);set(&a.value);set(&b.value);println(a.value);println(b.value);",
+            "let a=new Cell(1);let b=new Cell(2);set(&mut a.value);set(&mut b.value);println(a.value);println(b.value);",
             "7\n7\n",
         ),
         (
             "class Pair{pub left:i64;pub right:i64;} fn set(x:&mut i64){x=7;}",
-            "let a=new Pair(1,2);let b=a;set(&a.left);set(&b.right);println(a.left);println(a.right);",
+            "let a=new Pair(1,2);let b=a;set(&mut a.left);set(&mut b.right);println(a.left);println(a.right);",
             "7\n7\n",
         ),
         (
             "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}",
-            "let a=new Cell(1);let copied=id(get(&a.value));set(&a.value);println(copied);println(a.value);",
+            "let a=new Cell(1);let copied=id(get(&a.value));set(&mut a.value);println(copied);println(a.value);",
             "1\n7\n",
         ),
         (
-            "class Cell<T>{pub value:T;} fn set(x:&mut i64){x=7;} fn put(c:Cell<i64>){set(&c.value);}",
+            "class Cell<T>{pub value:T;} fn set(x:&mut i64){x=7;} fn put(c:Cell<i64>){set(&mut c.value);}",
             "let a=new Cell<i64>(1);let b=new Cell<i64>(2);put(a);put(b);println(a.value);println(b.value);",
             "7\n7\n",
         ),
@@ -1269,15 +1269,15 @@ fn parallel_suggestion_edit_generic_and_field_conflicts() {
         ),
         (
             "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;}",
-            "let a=new Cell(1);let b=a;set(&a.value);set(&b.value);",
+            "let a=new Cell(1);let b=a;set(&mut a.value);set(&mut b.value);",
         ),
         (
             "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;} fn put(c:Cell){c.value=8;}",
-            "let a=new Cell(1);put(a);set(&a.value);",
+            "let a=new Cell(1);put(a);set(&mut a.value);",
         ),
         (
             "class Cell{pub value:i64;} fn set(x:&mut i64){x=7;} fn get(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;}",
-            "let a=new Cell(1);set(&a.value);id(get(&a.value));",
+            "let a=new Cell(1);set(&mut a.value);id(get(&a.value));",
         ),
     ] {
         let source = format!("{definitions} fn main(){{{body}}}");
@@ -1324,27 +1324,27 @@ fn parallel_suggestion_edit_reference_slots_and_reassignment() {
     for (defs, body, expected) in [
         (
             "class Value{pub n:i64;} fn set(x:&mut Value){x=new Value(7);}",
-            "let mut a=new Value(1);let mut b=a;set(&a);set(&b);println(a.n);println(b.n);",
+            "let mut a=new Value(1);let mut b=a;set(&mut a);set(&mut b);println(a.n);println(b.n);",
             "7\n7\n",
         ),
         (
             "class Cell{pub value:String;} fn set(x:&mut String){x=\"ok\";}",
-            "let a=new Cell(\"a\");let b=new Cell(\"b\");set(&a.value);set(&b.value);println(a.value);println(b.value);",
+            "let a=new Cell(\"a\");let b=new Cell(\"b\");set(&mut a.value);set(&mut b.value);println(a.value);println(b.value);",
             "ok\nok\n",
         ),
         (
             "class Pair{pub left:String;pub right:String;} fn set(x:&mut String){x=\"ok\";}",
-            "let a=new Pair(\"a\",\"b\");set(&a.left);set(&a.right);println(a.left);println(a.right);",
+            "let a=new Pair(\"a\",\"b\");set(&mut a.left);set(&mut a.right);println(a.left);println(a.right);",
             "ok\nok\n",
         ),
         (
             "fn set(x:&mut String){x=\"ok\";}",
-            "let mut a=\"a\";let mut b=a;set(&a);set(&b);println(a);println(b);",
+            "let mut a=\"a\";let mut b=a;set(&mut a);set(&mut b);println(a);println(b);",
             "ok\nok\n",
         ),
         (
             "class Cell<T>{pub value:T;} fn set(x:&mut String){x=\"ok\";}",
-            "let a=new Cell<String>(\"a\");let b=new Cell<String>(\"b\");set(&a.value);set(&b.value);println(a.value);println(b.value);",
+            "let a=new Cell<String>(\"a\");let b=new Cell<String>(\"b\");set(&mut a.value);set(&mut b.value);println(a.value);println(b.value);",
             "ok\nok\n",
         ),
         (
@@ -1391,8 +1391,8 @@ fn parallel_suggestion_edit_storage_alias_conflicts() {
         (
             "class Cell{pub value:String;} fn set(x:&mut String){x=\"ok\";}",
             "let a=new Cell(\"a\");",
-            "set(&a.value)",
-            "set(&a.value)",
+            "set(&mut a.value)",
+            "set(&mut a.value)",
             "E1706",
         ),
         (
@@ -1461,7 +1461,7 @@ fn parallel_suggestion_edit_checked_constructors() {
         ),
         (
             r#"class Cell{pub value:String;pub init(self,n:String){self.value=n;}} fn set(c:&mut String,n:String){c=n;}"#,
-            r#"let a=new Cell("a");let b=new Cell("b");set(&a.value,"left");set(&b.value,"right");println(a.value);println(b.value);"#,
+            r#"let a=new Cell("a");let b=new Cell("b");set(&mut a.value,"left");set(&mut b.value,"right");println(a.value);println(b.value);"#,
             "left\nright\n",
         ),
         (
@@ -1587,22 +1587,22 @@ fn parallel_suggestion_edit_evaluated_values_and_parent_reads() {
     for (defs, body, expected) in [
         (
             r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){}"#,
-            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,replace(&a,b));put(b);println(old.value);println(b.value);"#,
+            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,replace(&mut a,b));put(b);println(old.value);println(b.value);"#,
             "8\n7\n",
         ),
         (
             r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){}"#,
-            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,id(replace(&a,b)));put(b);println(old.value);println(b.value);"#,
+            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,id(replace(&mut a,b)));put(b);println(old.value);println(b.value);"#,
             "8\n7\n",
         ),
         (
             r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;}"#,
-            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,true?replace(&a,b):0);put(b);println(old.value);println(b.value);"#,
+            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;use_early(a,true?replace(&mut a,b):0);put(b);println(old.value);println(b.value);"#,
             "8\n7\n",
         ),
         (
             r#"class Cell{pub value:i64;pub fn use(self,n:i64){self.value=8;}} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_early(x:Cell,n:i64){x.value=8;} fn id(n:i64)->i64{return n;} fn hold(c:Cell){}"#,
-            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;a.use(replace(&a,b));put(b);println(old.value);println(b.value);"#,
+            r#"let mut a=new Cell(1);let b=new Cell(2);let old=a;a.use(replace(&mut a,b));put(b);println(old.value);println(b.value);"#,
             "8\n7\n",
         ),
         (
@@ -1612,12 +1612,12 @@ fn parallel_suggestion_edit_evaluated_values_and_parent_reads() {
         ),
         (
             r#"fn nop(x:&mut i64){} fn id(n:i64)->i64{return n;}"#,
-            r#"let mut a=1;nop(&a);let y=id(a);println(y);"#,
+            r#"let mut a=1;nop(&mut a);let y=id(a);println(y);"#,
             "1\n",
         ),
         (
             r#"class Cell{pub value:i64;} fn set(x:&mut i64)->i64{x=7;return 1;} fn put(c:Cell){c.value=8;}"#,
-            r#"let mut x=1;put(new Cell(set(&x)));set(&x);println(x);"#,
+            r#"let mut x=1;put(new Cell(set(&mut x)));set(&mut x);println(x);"#,
             "7\n",
         ),
     ] {
@@ -1643,7 +1643,7 @@ fn parallel_suggestion_edit_late_value_and_object_read_conflicts() {
     for (defs, prefix, first, second, observe, expected) in [
         (
             "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn id(n:i64)->i64{return n;}",
-            "let mut a=new Cell(1);let b=new Cell(2);replace(&a,b);",
+            "let mut a=new Cell(1);let b=new Cell(2);replace(&mut a,b);",
             "put(b)",
             "id(a.value)",
             "println(b.value);",
@@ -1652,7 +1652,7 @@ fn parallel_suggestion_edit_late_value_and_object_read_conflicts() {
         (
             "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_value(n:i64,x:Cell){x.value=8;}",
             "let mut a=new Cell(1);let b=new Cell(2);",
-            "use_value(replace(&a,b),a)",
+            "use_value(replace(&mut a,b),a)",
             "put(b)",
             "println(b.value);",
             "7\n",

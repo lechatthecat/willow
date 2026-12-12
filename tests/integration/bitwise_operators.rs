@@ -365,7 +365,7 @@ fn bump(x: &mut i64) {
 
 fn main() {
     let mut v = 1;
-    bump(&v);
+    bump(&mut v);
     println(v);
     println(v & 17);
 }

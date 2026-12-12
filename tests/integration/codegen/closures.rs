@@ -650,7 +650,7 @@ fn mutable_capture_reference_parameter_rejected() {
 #[test]
 fn mutable_capture_mutable_reference_deferred() {
     let (ok, stderr) = compile_with_compiler_env(
-        "fn bump(n: &mut i64) { n = n + 1; } fn main() { let mut n = 0; let f = || { bump(&n); }; f(); }",
+        "fn bump(n: &mut i64) { n = n + 1; } fn main() { let mut n = 0; let f = || { bump(&mut n); }; f(); }",
         &PLAIN,
     );
     assert!(!ok);
@@ -660,7 +660,7 @@ fn mutable_capture_mutable_reference_deferred() {
 #[test]
 fn mutable_capture_outer_reference_uses_shared_cell() {
     assert_program_output(
-        "fn bump(n: &mut i64) { n = n + 10; } fn main() { let mut n = 0; let f = || { n = n + 1; }; f(); bump(&n); f(); println(n); }",
+        "fn bump(n: &mut i64) { n = n + 10; } fn main() { let mut n = 0; let f = || { n = n + 1; }; f(); bump(&mut n); f(); println(n); }",
         "12\n",
     );
 }
@@ -742,7 +742,7 @@ fn second(n: i64) { println(20 + n); }
 fn replace(f: &mut fn(i64) -> void) -> i64 { f = second; return 9; }
 fn main() {
     let mut f: fn(i64) -> void = first;
-    defer f(replace(&f));
+    defer f(replace(&mut f));
     f(0);
 }
 "#,

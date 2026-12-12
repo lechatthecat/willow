@@ -43,28 +43,28 @@ fn replace_box(box: &mut RefBox) {
 
 fn main() {
     let mut n = 10;
-    increment(&n);
+    increment(&mut n);
     println(n);
     println(read_twice(&n));
 
     let mut enabled = false;
-    flip(&enabled);
+    flip(&mut enabled);
     println(enabled);
 
     let mut text = "hi";
     println(shout(&text));
-    replace_text(&text);
+    replace_text(&mut text);
     println(text);
 
     let mut box = new RefBox("old box");
     println(read_box(&box));
-    bump_label(&box.label);
+    bump_label(&mut box.label);
     println(box.label);
-    replace_box(&box);
+    replace_box(&mut box);
     gc_collect();
     println(box.label);
 
     let mut numbers: Array<i64> = [1, 2];
-    increment(&numbers[1]);
+    increment(&mut numbers[1]);
     println(numbers[1]);
 }

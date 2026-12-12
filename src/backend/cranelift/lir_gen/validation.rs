@@ -383,7 +383,7 @@ fn computation_rejection_reason(
         if ctx.fn_types.get_id(callee).is_some_and(|signature| {
             !matches!(signature,
         Type::Fn(declared, output) if declared.len() == params.len()
-            && declared.iter().zip(params).all(|(declared, actual)| ctx.same_repr(declared, actual))
+            && declared.iter().zip(params).all(|(declared, actual)| ctx.same_repr(declared.parameter_value_type(), actual))
             && (ctx.same_repr(output, result)
                 // A task entry called on the current task runs its body,
                 // which returns the task's result type.
@@ -815,7 +815,7 @@ pub(super) fn flat_rvalue_supported(
         V::ReferenceDebug { argument, .. } => matches!(argument, crate::ir::lowered::LirOperand::Reference { place, .. } if flat_reference_place_supported(place, locals, ctx)),
         V::StartTask { callee, args, params, output, .. } => (ctx.known_fn_id)(callee)
             && ctx.supported_type(output) && params.iter().all(|ty| ctx.supported_type(ty))
-            && ctx.fn_types.get_id(callee).is_some_and(|signature| matches!(signature, Type::Fn(declared, result) if declared.len() == params.len() && declared.iter().zip(params).all(|(expected, actual)| ctx.same_repr(expected, actual)) && ctx.same_repr(result, output)))
+            && ctx.fn_types.get_id(callee).is_some_and(|signature| matches!(signature, Type::Fn(declared, result) if declared.len() == params.len() && declared.iter().zip(params).all(|(expected, actual)| ctx.same_repr(expected.parameter_value_type(), actual)) && ctx.same_repr(result, output)))
             && flat_argument_modes_match(args, ctx.func_param_modes.get_id(callee).map(Vec::as_slice).unwrap_or(&[])),
         V::AwaitFuture { result, .. } => ctx.supported_type(result),
         V::JoinTask { result_ty, result, .. } => ctx.supported_type(result_ty) && ctx.supported_type(result),
@@ -825,7 +825,7 @@ pub(super) fn flat_rvalue_supported(
             let receiver_ty = dispatch.as_ref().unwrap_or(receiver_ty);
             flat_argument_modes_match(args, &flat_method_modes(receiver_ty, method, ctx)) && flat_method_signature(receiver_ty, method, ctx).is_some_and(|(params, ret)| params.len() == arg_types.len() && params.iter().zip(arg_types).all(|(param, arg)| ctx.same_repr(param, arg)) && call_result_matches(&ret, result, false, ctx))
         },
-        V::IndirectCall { callee, params, result, .. } => ty(callee).is_some_and(|callee| ctx.supported_type(&callee)) && params.iter().all(|param| ctx.supported_type(param)) && (*result == Type::Never || ctx.supported_type(result)),
+        V::IndirectCall { callee, params, result, .. } => ty(callee).is_some_and(|callee| ctx.supported_type(&callee)) && params.iter().all(|param| ctx.supported_type(param.parameter_value_type())) && (*result == Type::Never || ctx.supported_type(result)),
         V::RebindResultError { source, target, .. } => ctx.supported_enum_type(source) && ctx.supported_enum_type(target)
             && builtin_types::binary_args(source, B::Result).zip(builtin_types::binary_args(target, B::Result)).is_some_and(|((_, source), (_, target))| ctx.same_repr(source, target)),
         V::IntoError { source, target, .. } => {
@@ -849,7 +849,7 @@ pub(super) fn flat_rvalue_supported(
             if !(ctx.known_fn)(&symbol) || !flat_argument_modes_match(args, ctx.func_param_modes.get(&symbol).map(Vec::as_slice).unwrap_or(&[])) { return false; }
             let Some(Type::Fn(params, result)) = ctx.fn_types.get(&symbol) else { return false; };
             let Some((_, params)) = params.split_first() else { return false; };
-            **result == Type::Void && params.len() == arg_types.len() && params.iter().zip(arg_types).all(|(param, arg)| ctx.supported_type(param) && ctx.same_repr(param, arg))
+            **result == Type::Void && params.len() == arg_types.len() && params.iter().zip(arg_types).all(|(param, arg)| ctx.supported_type(param.parameter_value_type()) && ctx.same_repr(param.parameter_value_type(), arg))
         }
         V::StaticCall { class, method, args, arg_types, result, .. } => {
             if args.iter().any(|arg| matches!(arg, crate::ir::lowered::LirOperand::Reference { .. })) { flat_static_reference_call_supported(&class.to_string(), method, args, (arg_types, result, false), ctx) }
@@ -915,8 +915,11 @@ pub(super) fn flat_method_signature(
         let (_, params) = params.split_first()?;
         (params.to_vec(), (**ret).clone())
     };
-    (ctx.supported_type(&ret) && params.iter().all(|param| ctx.supported_type(param)))
-        .then_some((params, ret))
+    (ctx.supported_type(&ret)
+        && params
+            .iter()
+            .all(|param| ctx.supported_type(param.parameter_value_type())))
+    .then_some((params, ret))
 }
 
 fn flat_argument_modes_match(args: &[crate::ir::lowered::LirOperand], modes: &[ParamMode]) -> bool {
@@ -1009,9 +1012,9 @@ fn flat_static_reference_call_supported(
         params.as_slice()
     };
     params.len() == types.len()
-        && params
-            .iter()
-            .zip(types)
-            .all(|(param, arg)| ctx.supported_type(param) && ctx.same_repr(param, arg))
+        && params.iter().zip(types).all(|(param, arg)| {
+            ctx.supported_type(param.parameter_value_type())
+                && ctx.same_repr(param.parameter_value_type(), arg)
+        })
         && call_result_matches(ret, result, direct, ctx)
 }

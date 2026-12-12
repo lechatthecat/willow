@@ -288,7 +288,7 @@ pub fn serialize(value: Value) -> Result<String, Error> {
             } else {
                 if let Value::Null = frame.value { parts.push("null"); }
                 if let Value::Bool(b) = frame.value { if b { parts.push("true"); } else { parts.push("false"); } }
-                if let Value::String(s) = frame.value { quote(s, &parts); }
+                if let Value::String(s) = frame.value { quote(s, &mut parts); }
                 if let Value::Number(n) = frame.value {
                     let parser = new Parser(n, 0, "");
                     parser.number();
@@ -316,7 +316,7 @@ pub fn serialize(value: Value) -> Result<String, Error> {
                 };
                 if let Value::Object(o) = frame.value {
                     let member = o[frame.index];
-                    quote(member.name, &parts);
+                    quote(member.name, &mut parts);
                     parts.push(":");
                 }
                 frame.index = frame.index + 1;

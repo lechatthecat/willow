@@ -80,7 +80,7 @@ impl TypeChecker {
     /// not written.
     pub(super) fn reject_reference_args(&mut self, callee: &str, args: &[CallArg]) {
         for arg in args {
-            if let CallArgMode::Reference { ampersand_span } = arg.mode {
+            if let CallArgMode::Reference { ampersand_span, .. } = arg.mode {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
@@ -210,7 +210,7 @@ impl TypeChecker {
                 if !checked {
                     self.check_expr(&arg.expr);
                 }
-                self.push_missing_reference_arg(arg);
+                self.push_missing_reference_arg(param, arg);
             }
             (ParamMode::Reference { mutable, .. }, CallArgMode::Reference { .. }) => {
                 self.check_reference_argument(param, arg, *mutable, checked);
@@ -245,7 +245,12 @@ impl TypeChecker {
     }
 
     /// A `&`/`&mut` parameter given a plain value argument.
-    pub(super) fn push_missing_reference_arg(&mut self, arg: &CallArg) {
+    pub(super) fn push_missing_reference_arg(&mut self, param: &ParamInfo, arg: &CallArg) {
+        let marker = if matches!(param.mode, ParamMode::Reference { mutable: true, .. }) {
+            "&mut "
+        } else {
+            "&"
+        };
         let expr_span = arg.expr.span();
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
@@ -254,16 +259,16 @@ impl TypeChecker {
         )
         .with_label(Label::primary(
             expr_span,
-            "expected `&` before this argument",
+            format!("expected `{}` before this argument", marker.trim()),
         ))
-        .with_help("pass the mutable place by reference");
+        .with_help("`&mut` parameters require `&mut place`; `&` parameters accept `&place` or `&mut place`");
 
         if let Expr {
             kind: ExprKind::Var { name },
             ..
         } = &arg.expr
         {
-            diagnostic = diagnostic.with_help(format!("write `&{}`", name));
+            diagnostic = diagnostic.with_help(format!("write `{marker}{name}`"));
             diagnostic = diagnostic.with_fix(FixSuggestion::insertion(
                 Span::in_file(
                     expr_span.file_id,
@@ -272,7 +277,7 @@ impl TypeChecker {
                     expr_span.line,
                     expr_span.col,
                 ),
-                "&",
+                marker,
                 "pass the variable by reference",
             ));
         }
@@ -1559,6 +1564,24 @@ impl TypeChecker {
         require_mutable: bool,
         place: ReferencePlaceInfo,
     ) {
+        if require_mutable
+            && let CallArgMode::Reference {
+                ampersand_span,
+                mut_span: None,
+            } = arg.mode
+        {
+            self.push(
+                Diagnostic::new(Severity::Error, ErrorCode::E1702,
+                    "mutable reference parameter requires `&mut` at the call site")
+                    .with_label(Label::primary(ampersand_span, "`&` is a read-only argument marker"))
+                    .with_label(Label::secondary(param.span, "mutable reference parameter"))
+                    .with_help("write `&mut place` to pass a mutable reference; `&place` only permits a read-only reference")
+                    .with_fix(FixSuggestion::insertion(
+                        Span::in_file(ampersand_span.file_id, ampersand_span.end, ampersand_span.end,
+                            ampersand_span.line, ampersand_span.col + 1),
+                        "mut ", "mark the mutable reference explicitly")),
+            );
+        }
         let mut place = place;
         self.record_array_access(&arg.expr, &place.ty);
         if require_mutable {
@@ -2365,6 +2388,7 @@ mod reference_alias_index_tests {
                 } else {
                     CallArgMode::Reference {
                         ampersand_span: span,
+                        mut_span: (mode == 2).then_some(span),
                     }
                 },
                 span,

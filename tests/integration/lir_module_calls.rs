@@ -696,7 +696,7 @@ import cells;
 
 fn main() {
     let mut n = 41;
-    cells::bump(&n);
+    cells::bump(&mut n);
     println(n);
 }
 "#,

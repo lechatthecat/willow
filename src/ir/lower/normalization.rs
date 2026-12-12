@@ -61,6 +61,7 @@ enum Step<'a> {
     Generic(&'a str),
     Array,
     FixedArray(u64),
+    Reference(bool),
     Callable(bool),
     Child(usize, usize),
 }
@@ -72,6 +73,7 @@ impl<'a> Step<'a> {
             Type::Generic(name, _) => Self::Generic(name),
             Type::Array(_) => Self::Array,
             Type::FixedArray(_, n) => Self::FixedArray(*n),
+            Type::Reference(_, mutable) => Self::Reference(*mutable),
             Type::Fn(..) => Self::Callable(true),
             Type::Closure(..) => Self::Callable(false),
             _ => Self::Atom(discriminant(ty)),
@@ -184,6 +186,7 @@ enum Output<'a> {
     Copy(&'a Type),
     Named(Cow<'a, str>),
     Array,
+    Reference(bool),
     Generic(&'a str, usize),
     Callable { shared: bool, arity: usize },
 }
@@ -216,6 +219,7 @@ impl<'a> Output<'a> {
                 Self::Named(Cow::Borrowed(canonical))
             }
             Type::Array(_) | Type::FixedArray(..) => Self::Array,
+            Type::Reference(_, mutable) => Self::Reference(*mutable),
             Type::Generic(name, args) => Self::Generic(
                 interface_name(name)
                     .or_else(|| enum_name(name))
@@ -235,6 +239,7 @@ impl<'a> Output<'a> {
             Self::Copy(ty) => Step::head(ty),
             Self::Named(name) => Step::Named(name),
             Self::Array => Step::Array,
+            Self::Reference(mutable) => Step::Reference(*mutable),
             Self::Generic(name, _) => Step::Generic(name),
             Self::Callable { shared, .. } => Step::Callable(*shared),
         }
@@ -254,6 +259,9 @@ impl<'a> Output<'a> {
                 _ => Type::Named(name.into_owned()),
             },
             Self::Array => Type::Array(Box::new(values.pop().expect("element"))),
+            Self::Reference(mutable) => {
+                Type::Reference(Box::new(values.pop().expect("reference payload")), mutable)
+            }
             Self::Generic(name, arity) => {
                 Type::Generic(name.into(), values.split_off(values.len() - arity))
             }

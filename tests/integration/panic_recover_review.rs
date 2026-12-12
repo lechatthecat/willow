@@ -442,7 +442,7 @@ fn prr_18_mutable_reference_to_panic_info_field_is_rejected() {
         r#"
 fn overwrite(value: &mut i64) { value = 99; }
 
-fn alter(info: PanicInfo) { overwrite(&info.line); }
+fn alter(info: PanicInfo) { overwrite(&mut info.line); }
 
 fn main() {
     if true {
@@ -518,7 +518,7 @@ fn bump(value: &mut i64) { value = value + 1; }
 
 fn main() {
     let c = new Counter(1);
-    bump(&c.value);
+    bump(&mut c.value);
     println(c.value);
 }
 "#,

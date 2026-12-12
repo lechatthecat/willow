@@ -227,7 +227,7 @@ impl FuncGen<'_, '_> {
                 )
             })
         {
-            return self.emit_lir_indirect_call(signature, word, args, name, span);
+            return self.emit_lir_indirect_call(signature, word, args, (name, span), None);
         }
         let key = Type::Fn(params.to_vec(), Box::new(result.clone()));
         let leaf = self
@@ -237,7 +237,7 @@ impl FuncGen<'_, '_> {
             .and_then(Option::as_ref)
             .cloned();
         let Some(leaf) = leaf else {
-            return self.emit_lir_indirect_call(signature, word, args, name, span);
+            return self.emit_lir_indirect_call(signature, word, args, (name, span), None);
         };
         let fref = self
             .module
@@ -254,7 +254,7 @@ impl FuncGen<'_, '_> {
             || !(declared + 1 == call_sig.params.len() || declared == call_sig.params.len())
             || target_sig.params[..] != call_sig.params[..declared]
         {
-            return self.emit_lir_indirect_call(signature, word, args, name, span);
+            return self.emit_lir_indirect_call(signature, word, args, (name, span), None);
         }
         self.reuse.indirect_leaf_promoted = true;
         if *crate::diagnostic_settings::PANIC_DEPTH_LOAD_LOG {
@@ -336,7 +336,7 @@ impl FuncGen<'_, '_> {
         self.builder.ins().jump(merge, &[value.into()]);
         self.builder.switch_to_block(fallback);
         self.builder.seal_block(fallback);
-        let value = self.emit_lir_indirect_call(signature, word, args, name, span);
+        let value = self.emit_lir_indirect_call(signature, word, args, (name, span), None);
         self.builder.ins().jump(merge, &[value.into()]);
         self.builder.switch_to_block(merge);
         self.builder.seal_block(merge);

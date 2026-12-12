@@ -636,10 +636,10 @@ fn skipped_writes_and_read_only_borrows_keep_a_deferred_callable_in_its_slot() {
             defer f();
             inspect(&f);
             if false { f = second; }
-            while false { replace(&f); }
-            let a = false && replace(&f);
-            let b = true || replace(&f);
-            let c = flag ? true : (false ? replace(&f) : true);
+            while false { replace(&mut f); }
+            let a = false && replace(&mut f);
+            let b = true || replace(&mut f);
+            let c = flag ? true : (false ? replace(&mut f) : true);
         }";
     let program = lir_checked(source);
     let outer = func(&program, "probe");
@@ -720,7 +720,7 @@ fn deferred_callable_stability_uses_each_reference_arguments_declared_mode() {
         "fn one() {} fn two() {}
         fn inspect(read: & fn()->void, middle: i64, write: &mut fn()->void) { write = two; }
         fn probe() { let mut left: fn()->void = one; let mut right: fn()->void = one;
-            defer left(); defer right(); inspect(&left, 1, &right); }",
+            defer left(); defer right(); inspect(&left, 1, &mut right); }",
     );
     let outer = func(&program, "probe");
     let captures = outer
@@ -2294,7 +2294,7 @@ fn nested_conditionals_are_evaluated_before_eager_parents() {
         "fn g(a: i64, b: i64) -> i64 { return a + b; } fn f(c: bool, x: i64) -> i64 { return g(x, c ? 10 : 20); }",
         "fn f(c: bool, xs: Array<i64>) -> i64 { return xs[c ? 0 : 1]; }",
         "fn f(c: bool, xs: Array<i64>) { xs[c ? 0 : 1] = c ? 10 : 20; }",
-        "fn g(a: &mut i64, b: i64) { a = b; } fn f(c: bool, xs: Array<i64>) { g(&xs[c ? 0 : 1], c ? 10 : 20); }",
+        "fn g(a: &mut i64, b: i64) { a = b; } fn f(c: bool, xs: Array<i64>) { g(&mut xs[c ? 0 : 1], c ? 10 : 20); }",
     ] {
         let p = lir_checked(source);
         let f = func(&p, "f");

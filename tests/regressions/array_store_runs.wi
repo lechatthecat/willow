@@ -154,12 +154,12 @@ fn sync_cases() {
 
     // 12. A reference parameter's array.
     let mut through: Array<i64> = [0, 0, 0];
-    fill_through(&through, 5);
+    fill_through(&mut through, 5);
     println(check(through));
 
     // 13. A store loop in a function with a defer.
     let mut deferred: Array<i64> = [0, 0, 0, 0];
-    fill_with_defer(&deferred);
+    fill_with_defer(&mut deferred);
     println(check(deferred));
 
     // 14. A lambda that captures and stores.

@@ -333,7 +333,7 @@ fn owned_task_loans_imported_callee_and_escape_contract() {
             ("worker.wi", worker),
             (
                 "main.wi",
-                "import worker; fn main() { let mut a = [41]; worker::add(&a); println(a[0]); }",
+                "import worker; fn main() { let mut a = [41]; worker::add(&mut a); println(a[0]); }",
             ),
         ],
         "main.wi",

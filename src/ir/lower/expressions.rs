@@ -2197,12 +2197,14 @@ fn lower_lambda_expr(
             ctx.namespace_scope_base = outer_namespace_scope_base;
             return Err(unsupported(p.span, "unannotated lambda parameter"));
         };
-        let ty = ctx.normalize(ty);
-        let name = ctx.bind(p.name.clone(), ty.clone());
+        let borrowed = matches!(ty, Type::Reference(..));
+        let ty = ctx.normalize(ty.parameter_value_type());
+        let name =
+            ctx.bind_with_storage(p.name.clone(), ty.clone(), BindingStorage::local(borrowed));
         params.push(HirParam {
             name,
             ty: ty.into(),
-            by_reference: false,
+            by_reference: borrowed,
             span: p.span,
         });
     }
@@ -2265,7 +2267,7 @@ fn lower_lambda_expr(
         }
     };
     ctx.deferred_callees
-        .resolve(&mut body, None, ctx.tables.symbols);
+        .resolve(&mut body, Some(&ctx.scopes), ctx.tables.symbols);
     ctx.pop_scope();
     ctx.deferred_callees = outer_callees;
     ctx.binds_seen = outer_binds;

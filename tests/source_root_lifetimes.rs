@@ -233,7 +233,7 @@ fn gc_source_roots_cross_waits_mutable_borrows_and_cleanup_edges() {
         fn run(yes: bool) {
             let mut p = "kept:" + yes.to_string();
             if yes { println(read(&p)); } else { yield(); }
-            change(&p);
+            change(&mut p);
             defer { yield(); println(p); }
             let task = spawn read(&p);
             println(task.join());

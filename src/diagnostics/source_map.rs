@@ -569,7 +569,7 @@ fn collect_reference_call_args(
     let signature = reference_signatures.get(callee);
     for (idx, arg) in args.iter().enumerate() {
         let ampersand_span = match &arg.mode {
-            CallArgMode::Reference { ampersand_span } => *ampersand_span,
+            CallArgMode::Reference { ampersand_span, .. } => *ampersand_span,
             CallArgMode::Value => continue,
         };
 
@@ -647,6 +647,11 @@ fn param_mode_name(mode: &ParamMode) -> &'static str {
 fn type_name(ty: &Type) -> String {
     match ty {
         Type::I8 => "i8".to_string(),
+        Type::Reference(element, mutable) => format!(
+            "{}{}",
+            if *mutable { "&mut " } else { "&" },
+            type_name(element)
+        ),
         Type::I16 => "i16".to_string(),
         Type::I32 => "i32".to_string(),
         Type::U16 => "u16".to_string(),
@@ -841,7 +846,7 @@ fn run(limit: i64) {
     let mut n = 0;
     let mut i = 0;
     while i < limit {
-        bump(&n);
+        bump(&mut n);
         i = i + 1;
     }
 }
@@ -875,7 +880,7 @@ fn bump(x: &mut i64) { x = x + 1; }
 
 fn run() {
     let mut n = 1;
-    bump(&n);
+    bump(&mut n);
 }
 "#;
         let map = debug_map(source);

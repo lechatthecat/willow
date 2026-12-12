@@ -2203,10 +2203,10 @@ fn native_ownership_abandoned_reference_break_and_continue_drop_once() {
                 );
                 let suspend = if asynchronous { "tick();" } else { "" };
                 let body = format!(
-                    "let mut i=0; while i<2 {{ use h=native::Handle::new(i); {suspend} i=i+1; consume(&total, match i {{ 1 => {{ {jump}; }}, _ => {{}} }}); }}"
+                    "let mut i=0; while i<2 {{ use h=native::Handle::new(i); {suspend} i=i+1; consume(&mut total, match i {{ 1 => {{ {jump}; }}, _ => {{}} }}); }}"
                 );
                 let body = if outer {
-                    format!("consume(&retained, match 0 {{ _ => {{ {body} }} }});")
+                    format!("consume(&mut retained, match 0 {{ _ => {{ {body} }} }});")
                 } else {
                     body
                 };
@@ -2750,4 +2750,32 @@ fn native_enum_handle_payload_and_multiple_module_identities() {
     }"#);
     let output = fixture.success(&["run", ".", "--offline"]);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "42\nother\n");
+}
+
+#[test]
+fn call_reference_markers_rust_value_boundary() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "src/native.rs",
+        "pub fn identity(value: i64) -> i64 { value }",
+    );
+    for marker in ["&", "&mut"] {
+        fixture.write("src/main.wi", &format!("import native; fn main() {{ let mut value = 42; println(native::identity({marker} value)); }}"));
+        let output = fixture
+            .command(&["check", "src/main.wi", "--format", "ndjson"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success());
+        assert!(
+            text.contains("E1703"),
+            "{text} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fixture.write(
+        "src/main.wi",
+        "import native; fn main() { println(native::identity(42)); }",
+    );
+    fixture.success(&["check", "src/main.wi"]);
 }

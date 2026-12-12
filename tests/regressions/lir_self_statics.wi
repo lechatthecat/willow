@@ -110,7 +110,7 @@ fn main() {
     println(b.announced());
 
     let mut running = 40;
-    b.add_to(&running);
+    b.add_to(&mut running);
     println(running);
     println(b.doubled());
 

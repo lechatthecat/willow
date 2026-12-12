@@ -766,7 +766,7 @@ impl TypeChecker {
                     span,
                     mi.declaration_span,
                     args,
-                    Some((&mi.params, &mi.return_type)),
+                    Some((&mi.param_infos, &mi.return_type)),
                 );
                 if mi.is_static {
                     self.push(
@@ -887,7 +887,7 @@ impl TypeChecker {
             span,
             m.declaration_span,
             args,
-            Some((&m.params, &m.return_type)),
+            Some((&m.param_infos, &m.return_type)),
         );
         let arity = Self::method_arity_error(method_name, m.params.len(), args.len(), span);
         for (idx, arg) in args.iter().enumerate() {
@@ -1763,7 +1763,7 @@ impl TypeChecker {
             span,
             mi.declaration_span,
             args,
-            Some((&mi.params, &mi.return_type)),
+            Some((&mi.param_infos, &mi.return_type)),
         );
         if !mi.is_static {
             self.push_instance_method_static_call(call);
@@ -2163,14 +2163,6 @@ impl TypeChecker {
             if !info.public {
                 self.push_private_module_function(field, &info, span);
             }
-            if info
-                .param_infos
-                .iter()
-                .any(|param| matches!(param.mode, ParamMode::Reference { .. }))
-            {
-                self.reject_reference_function_value(&format!("{class_name}::{field}"), span);
-                return Self::error_type();
-            }
             if info.declaration_span == Span::dummy() && info.module_path.is_none() {
                 self.reject_builtin_function_value(
                     &format!("{class_name}::{field}"),
@@ -2182,7 +2174,12 @@ impl TypeChecker {
             }
             let result = info.return_type;
             let arity = info.params.len();
-            let ty = Type::Fn(info.params, Box::new(result));
+            let params = info
+                .param_infos
+                .iter()
+                .map(|param| param.ty.clone().with_parameter_mode(&param.mode))
+                .collect();
+            let ty = Type::Fn(params, Box::new(result));
             self.record_function_value(
                 Some(
                     self.symbols

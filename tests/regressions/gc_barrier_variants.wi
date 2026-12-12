@@ -34,7 +34,7 @@ fn main() {
         nodes.push(new Node(i));
         map.insert(0, new Node(i));
         Shared::node = new Node(i);
-        replace(&holder.node, new Node(i));
+        replace(&mut holder.node, new Node(i));
         cell.set(new Node(i));
         rw.write(new Node(i));
         lock mutex as mut value { value = new Node(i); }

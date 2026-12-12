@@ -20,7 +20,7 @@ fn main() {
     let mut values = [1];
     println(first(values));
     println(count(&values));
-    update(&values);
+    update(&mut values);
     println(values[0]);
     println(values.len());
     println(independent(values)[0]);

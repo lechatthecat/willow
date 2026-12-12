@@ -1189,7 +1189,7 @@ mod tests {
     #[test]
     fn typed_body_preserves_reference_modes_and_retention() {
         let (checker, queries, program) = compare(
-            "fn read(x: &i64) {} fn mutate(x: &mut i64) {} fn other() -> i64 { return 0; } fn make(x: &i64) -> Task<i64> { return spawn other(); } fn main() { let mut x = 1; let t = spawn read(&x); mutate(&x); t.join(); let independent = make(&x); }",
+            "fn read(x: &i64) {} fn mutate(x: &mut i64) {} fn other() -> i64 { return 0; } fn make(x: &i64) -> Task<i64> { return spawn other(); } fn main() { let mut x = 1; let t = spawn read(&x); mutate(&mut x); t.join(); let independent = make(&x); }",
         );
         assert!(checker.errors.is_empty(), "{:?}", checker.errors);
         assert_eq!(checker.reference_arg_modes.len(), 3);

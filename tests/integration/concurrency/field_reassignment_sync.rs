@@ -160,7 +160,7 @@ fn test_field_write_sync_reference_argument_counts_as_write() {
 class C { pub n: i64; }
 fn inc(x: &mut i64) { x = x + 1; }
 fn read(c: C) -> i64 { sleep(1); return c.n; }
-fn forward(c: C) { inc(&c.n); println((spawn read(c)).join()); }
+fn forward(c: C) { inc(&mut c.n); println((spawn read(c)).join()); }
 fn main() { forward(new C(1)); }
 "#,
         &["error[E2402]", REASSIGNED],
@@ -596,7 +596,7 @@ fn test_sync_receiver_sync_receiver_matrix() {
         ),
         (
             "reference",
-            "fn set(x: &mut i64) { x = 1; } fn mutate(b: B) { set(&b.cell); }",
+            "fn set(x: &mut i64) { x = 1; } fn mutate(b: B) { set(&mut b.cell); }",
         ),
         ("direct_new", "fn mutate() { new B(0).cell = 1; }"),
         ("defer", "fn mutate(b: B) { defer { b.cell = 1; } }"),

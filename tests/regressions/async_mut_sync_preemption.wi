@@ -7,13 +7,13 @@ fn heavy(x: &mut i64) {
     }
 }
 fn work(x: &mut i64) -> i64 {
-    heavy(&x);
+    heavy(&mut x);
     yield();
     return x;
 }
 fn main() {
     let mut x = 0;
-    let result = work(&x);
+    let result = work(&mut x);
     println(result);
     println(x);
 }

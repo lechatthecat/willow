@@ -730,11 +730,11 @@ open class Base {
     pub init(self, slot: &mut i64, ignored: i64) { slot = 99; self.value = slot; }
 }
 class Child extends Base {
-    pub init(self, values: &mut Array<i64>) { super.init(&values[0], grow(&values)); }
+    pub init(self, values: &mut Array<i64>) { super.init(&mut values[0], grow(&mut values)); }
 }
 fn main() {
     let mut values: Array<i64> = [1];
-    let child = new Child(&values);
+    let child = new Child(&mut values);
     println(child.value);
     println(values[0]);
 }

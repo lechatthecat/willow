@@ -467,9 +467,9 @@ import checks;
 
 fn main() {
     let mut n = 0;
-    checks::bump(&n);
-    checks::bump(&n);
-    checks::bump(&n);
+    checks::bump(&mut n);
+    checks::bump(&mut n);
+    checks::bump(&mut n);
     println(n);
 }
 "#,
@@ -982,7 +982,7 @@ fn source_runtime_names_generic_pop() {
             r#"
 import std::collections::Array;
 fn a<T>(xs: &mut Array<T>) -> T { return xs.pop(); }
-fn main() { let mut xs: Array<i64> = []; println(a(&xs)); }
+fn main() { let mut xs: Array<i64> = []; println(a(&mut xs)); }
 "#,
         )],
         "cannot pop from an empty array",

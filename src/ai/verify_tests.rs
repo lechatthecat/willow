@@ -1240,8 +1240,7 @@ fn semantic_verify_retained_matches_clean_across_edits_and_topology() {
 fn semantic_verify_retained_concurrency_diagnostic_relocation_matches_clean() {
     let f = Fixture::new();
     let entry = f.0.join("main.wi");
-    let source =
-        "fn borrow(x: &mut i64) {} fn main() { let mut x = 1; let pending = spawn borrow(&x); }";
+    let source = "fn borrow(x: &mut i64) {} fn main() { let mut x = 1; let pending = spawn borrow(&mut x); }";
     let mut retained = crate::compiler_db::revision::AnalysisRevision::default();
     fs::write(&entry, source).unwrap();
     let before = Baseline::capture_retained(&entry, None, &mut retained).unwrap();
@@ -2568,7 +2567,7 @@ fn semantic_verify_async_borrow_actual_dependencies_match_clean() {
     let provider = f.0.join("provider.wi");
     let asynchronous = "pub fn borrow(x: &i64) -> i64 { yield(); return x; }";
     let synchronous = "pub fn borrow(x: &i64) -> i64 { return x; }";
-    let source = "import provider; fn local(x: &i64) -> i64 { return x; } fn active() { let x = 1; local(&x); } fn dependent() { let x = 1; let t = spawn provider::borrow(&x); } fn main() {}";
+    let source = "import provider; fn local(x: &i64) -> i64 { return x; } fn active() { let x = 1; local(&x); } fn dependent() { let x = 1; let t = spawn provider::borrow(&mut x); } fn main() {}";
     fs::write(&entry, source).unwrap();
     fs::write(&provider, asynchronous).unwrap();
     let mut retained = crate::compiler_db::revision::AnalysisRevision::default();
@@ -2582,7 +2581,7 @@ fn semantic_verify_async_borrow_actual_dependencies_match_clean() {
         (
             "ordinary",
             asynchronous,
-            source.replace("spawn provider::borrow(&x)", "provider::borrow(&x)"),
+            source.replace("spawn provider::borrow(&mut x)", "provider::borrow(&mut x)"),
             false,
             0,
         ),
@@ -2590,8 +2589,8 @@ fn semantic_verify_async_borrow_actual_dependencies_match_clean() {
             "await",
             asynchronous,
             source.replace(
-                "let t = spawn provider::borrow(&x);",
-                "let t = spawn provider::borrow(&x); t.join();",
+                "let t = spawn provider::borrow(&mut x);",
+                "let t = spawn provider::borrow(&mut x); t.join();",
             ),
             false,
             1,
@@ -2600,8 +2599,8 @@ fn semantic_verify_async_borrow_actual_dependencies_match_clean() {
             "nested",
             asynchronous,
             source.replace(
-                "let t = spawn provider::borrow(&x);",
-                "let f = || { let t = spawn provider::borrow(&x); };",
+                "let t = spawn provider::borrow(&mut x);",
+                "let f = || { let t = spawn provider::borrow(&mut x); };",
             ),
             true,
             1,

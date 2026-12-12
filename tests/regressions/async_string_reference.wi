@@ -20,14 +20,14 @@ fn replace(box: &mut Box) {
 
 fn main() {
     let mut text = "original";
-    update(&text);
+    update(&mut text);
     println(text);
     let values: Array<String> = ["element"];
-    update(&values[0]);
+    update(&mut values[0]);
     println(values[0]);
     let mut box = new Box("old alias");
     let alias = box;
-    replace(&box);
+    replace(&mut box);
     println(box.value);
     println(alias.value);
 }

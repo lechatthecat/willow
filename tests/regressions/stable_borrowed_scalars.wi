@@ -8,9 +8,9 @@ fn main() {
     let mut number = 40;
     let fraction = 4.25;
     let flag = true;
-    increment(&number);
+    increment(&mut number);
     sleep(1);
-    increment(&number);
+    increment(&mut number);
     sleep(1);
     println(number);
     println(read_float(&fraction));

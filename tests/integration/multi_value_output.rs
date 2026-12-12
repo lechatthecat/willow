@@ -98,7 +98,7 @@ fn main() {
     println(value(1), value(2), value(3));
     let show = |n: i64| { println("lambda", n, true); }; show(4);
     println(text(0), (spawn text(1)).join(), "after", (spawn text(2)).join());
-    let mut n = 0; println(n, increment(&n), n);
+    let mut n = 0; println(n, increment(&mut n), n);
     let task = spawn println("task", 5, false); task.join();
     println("done");
 }

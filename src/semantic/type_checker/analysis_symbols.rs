@@ -311,7 +311,7 @@ impl TypeChecker {
         mut span: Span,
         declaration: Span,
         args: &[CallArg],
-        signature: Option<(&[Type], &Type)>,
+        signature: Option<(&[crate::semantic::symbols::ParamInfo], &Type)>,
     ) {
         if let Some(arg) = args.first() {
             span.end = arg.span.start;
@@ -333,7 +333,13 @@ impl TypeChecker {
                     .references
                     .last_mut()
                     .expect("reference recording appended the reference being annotated")
-                    .ty = Some(Type::Fn(params.to_vec(), Box::new(result.clone())));
+                    .ty = Some(Type::Fn(
+                    params
+                        .iter()
+                        .map(|p| p.ty.clone().with_parameter_mode(&p.mode))
+                        .collect(),
+                    Box::new(result.clone()),
+                ));
             }
         }
     }

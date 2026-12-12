@@ -522,8 +522,8 @@ impl TypeChecker {
             self.define_var(
                 p.name.clone(),
                 crate::semantic::symbols::VarInfo {
-                    ty: ty.clone(),
-                    mutable: false,
+                    ty: ty.parameter_value_type().clone(),
+                    mutable: matches!(ty, Type::Reference(_, true)),
                     is_param: true,
                     declaration_span: p.span,
                 },

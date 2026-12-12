@@ -418,7 +418,7 @@ fn main() {
     let generic = [];
     println(take(generic, 1));
     let mut referenced = [];
-    set(&referenced);
+    set(&mut referenced);
     println(referenced[0]);
     let mut branches = [];
     branches = true ? [] : [1];
@@ -442,15 +442,15 @@ fn items(xs: Array<i64>) -> Array<i64> { return [13]; }
 fn replace(xs: &mut Array<i64>) -> Array<i64> { xs.push(2); return [3]; }
 fn main() {
     let mut pushed = [];
-    pushed.push(value(&pushed));
+    pushed.push(value(&mut pushed));
     println(pushed[0]); println(pushed[1]);
     let mut indexed = [];
-    println(indexed[index(&indexed)]);
+    println(indexed[index(&mut indexed)]);
     let mut assigned = [];
-    assigned[0] = value(&assigned);
+    assigned[0] = value(&mut assigned);
     println(assigned[0]);
     let mut replaced = [];
-    replaced = replace(&replaced);
+    replaced = replace(&mut replaced);
     println(replaced[0]);
     let branch = [];
     let chosen = true ? branch : items(branch);
@@ -572,12 +572,12 @@ fn shared_reverse<T>(x: T, xs: &Array<T>) { println(xs.len()); }
 fn mutable<T>(xs: &mut Array<T>, x: T) { xs.push(x); }
 fn mutable_reverse<T>(x: T, xs: &mut Array<T>) { xs.push(x); }
 fn main() {
-    let mut a = []; take(&a, val(&a)); println(a[1]);
-    let mut b = []; reverse(val(&b), &b); println(b[1]);
-    let mut c = []; shared(&c, val(&c)); println(c[0]);
-    let mut d = []; shared_reverse(val(&d), &d); println(d[0]);
-    let mut e = []; mutable(&e, val(&e)); println(e[1]);
-    let mut f = []; mutable_reverse(val(&f), &f); println(f[1]);
+    let mut a = []; take(&mut a, val(&mut a)); println(a[1]);
+    let mut b = []; reverse(val(&mut b), &mut b); println(b[1]);
+    let mut c = []; shared(&c, val(&mut c)); println(c[0]);
+    let mut d = []; shared_reverse(val(&mut d), &d); println(d[0]);
+    let mut e = []; mutable(&mut e, val(&mut e)); println(e[1]);
+    let mut f = []; mutable_reverse(val(&mut f), &mut f); println(f[1]);
     println((true ? a : a)[0]);
     println((match true { true => a, false => a })[0]);
     for x in (true ? a : a) { println(x); }
@@ -642,19 +642,19 @@ fn main() {
     xs.push(1);
     println(xs[0]);
     let mut indexed = [];
-    println((true ? indexed : indexed)[val(&indexed)]);
+    println((true ? indexed : indexed)[val(&mut indexed)]);
     let mut matched = [];
-    println((match true { true => matched, false => matched })[val(&matched)]);
+    println((match true { true => matched, false => matched })[val(&mut matched)]);
     let mut assigned = [];
-    (true ? assigned : assigned)[val(&assigned)] = 2;
+    (true ? assigned : assigned)[val(&mut assigned)] = 2;
     println(assigned[0]);
     let mut stored = [];
-    (match true { true => stored, false => stored })[0] = val(&stored);
+    (match true { true => stored, false => stored })[0] = val(&mut stored);
     println(stored[0]);
-    let a = []; let mut selected_a = true ? a : a; take(&selected_a, 3); println(a[0]);
-    let b = []; let mut selected_b = match true { true => b, false => b }; reverse(4, &selected_b); println(b[0]);
-    let mut c = []; let mut selected_c = match true { true => c, false => c }; take(&selected_c, val(&c)); println(c[1]);
-    let mut d = []; let mut selected_d = true ? d : d; reverse(val(&d), &selected_d); println(d[1]);
+    let a = []; let mut selected_a = true ? a : a; take(&mut selected_a, 3); println(a[0]);
+    let b = []; let mut selected_b = match true { true => b, false => b }; reverse(4, &mut selected_b); println(b[0]);
+    let mut c = []; let mut selected_c = match true { true => c, false => c }; take(&mut selected_c, val(&mut c)); println(c[1]);
+    let mut d = []; let mut selected_d = true ? d : d; reverse(val(&mut d), &mut selected_d); println(d[1]);
     let left = []; let right = [];
     true ? left : right;
     left.push(5); right.push(6);

@@ -588,7 +588,7 @@ fn run(rounds: i64) -> i64 {{
     let mut i = 0;
     while i < rounds {{
         let mut step = i;
-        bump(&step, 10);
+        bump(&mut step, 10);
         let cell = new Cell(step);
         total = total + cell.id();
         i = i + 1;

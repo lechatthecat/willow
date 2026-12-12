@@ -82,6 +82,10 @@ pub(super) fn type_name_with<'a, N: std::fmt::Display>(
             }
             Part::Type(ty) => match ty {
                 Type::I8 => output.push_str("i8"),
+                Type::Reference(element, mutable) => {
+                    output.push_str(if *mutable { "&mut " } else { "&" });
+                    work.push(Part::Type(element));
+                }
                 Type::I16 => output.push_str("i16"),
                 Type::I32 => output.push_str("i32"),
                 Type::U16 => output.push_str("u16"),

@@ -833,14 +833,14 @@ mod tests {
 
     #[test]
     fn reference_arguments_count_as_writes() {
-        let source = "class A { pub n: i64; pub m: i64; } fn inc(x: &mut i64) { x = x + 1; } fn main() { let a = new A(1, 2); inc(&a.n); }";
+        let source = "class A { pub n: i64; pub m: i64; } fn inc(x: &mut i64) { x = x + 1; } fn main() { let a = new A(1, 2); inc(&mut a.n); }";
         assert!(reassigned(source, "A", "n"));
         assert!(!reassigned(source, "A", "m"));
     }
 
     #[test]
     fn super_init_reference_argument_counts() {
-        let source = "open class P { pub init(self, x: &mut i64) { x = 1; } } class A { pub n: i64; } class C extends P { pub init(self, a: A) { super.init(&a.n); } } fn main() {}";
+        let source = "open class P { pub init(self, x: &mut i64) { x = 1; } } class A { pub n: i64; } class C extends P { pub init(self, a: A) { super.init(&mut a.n); } } fn main() {}";
         assert!(reassigned(source, "A", "n"));
     }
 

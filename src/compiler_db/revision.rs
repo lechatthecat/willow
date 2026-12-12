@@ -1133,7 +1133,7 @@ mod tests {
                 };
                 let start = if spawned { "spawn " } else { "" };
                 let join = if joined { "task.join();" } else { "" };
-                f.write("api.wi", &format!("module api; {declaration} pub fn use_reader(reader: Reading) {{ let mut text = \"local\"; let task = {start}reader.read(&text); {join} }}"));
+                f.write("api.wi", &format!("module api; {declaration} pub fn use_reader(reader: Reading) {{ let mut text = \"local\"; let task = {start}reader.read(&mut text); {join} }}"));
                 let relation = if interface { "implements" } else { "extends" };
                 let modifier = if interface { "" } else { "override" };
                 let wait = if waiting { "yield();" } else { "" };
@@ -1162,7 +1162,7 @@ mod tests {
                 let override_kw = if interface { "" } else { "override" };
                 let start = if spawned { "spawn " } else { "" };
                 let wait = if waiting { "yield();" } else { "" };
-                f.write("main.wi", &format!("{declaration} class Child {relation} Base {{ pub {override_kw} fn read(self, x: &mut String) -> String {{ {wait} return x; }} }} fn use_base(c: Base) {{ let mut text = \"local\"; let task = {start}c.read(&text); }} fn main() {{ use_base(new Child()); }}"));
+                f.write("main.wi", &format!("{declaration} class Child {relation} Base {{ pub {override_kw} fn read(self, x: &mut String) -> String {{ {wait} return x; }} }} fn use_base(c: Base) {{ let mut text = \"local\"; let task = {start}c.read(&mut text); }} fn main() {{ use_base(new Child()); }}"));
                 assert_eq!(
                     f.compare(&mut warm),
                     !spawned,

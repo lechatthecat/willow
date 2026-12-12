@@ -508,7 +508,7 @@ fn reference_parameter_writes_do_not_prove_side_effect_absence() {
     let f = Fixture::new("fn main() {}");
     let r = risk(
         &f,
-        "fn write(x: &mut i64) { x = 2; } fn main() { let mut x = 0; while true { write(&x); } }",
+        "fn write(x: &mut i64) { x = 2; } fn main() { let mut x = 0; while true { write(&mut x); } }",
     );
     let op = r["operations"]
         .as_array()
@@ -522,7 +522,7 @@ fn reference_parameter_writes_do_not_prove_side_effect_absence() {
 
 #[test]
 fn declarations_and_references_use_checker_binding_identity() {
-    let source = "fn take(p: &mut i64) { p = p + 1; } fn main() { let mut x = 1; take(&x); if true { let x = 2; println(x); } println(x); }";
+    let source = "fn take(p: &mut i64) { p = p + 1; } fn main() { let mut x = 1; take(&mut x); if true { let x = 2; println(x); } println(x); }";
     let f = Fixture::new(source);
     let s = f.facts();
     let symbols = s["semantic"]["symbols"].as_array().unwrap();

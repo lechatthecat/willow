@@ -528,26 +528,26 @@ fn ownership_reassignment_versions_and_guards() {
 fn ownership_reference_replacement_versions_and_guards() {
     let extra = "class Holder{pub item:Box;pub fn replace(self,x:&mut Box){x=self.item;}} fn replace(x:&mut Box,y:Box)->i64{x=y;return 0;} fn early(x:Box,n:i64){x.n=8;} fn late(n:i64,x:Box){x.n=8;} fn change(x:Box){x.n=7;}";
     for body in [
-        "let mut a=new Box(1);let b=new Box(2);let t=spawn early(a,replace(&a,b));let u=spawn change(b);t.join();u.join();",
-        "let mut a=new Box(1);let b=new Box(2);let old=a;let t=spawn early(old,replace(&a,b));let u=spawn change(b);t.join();u.join();",
-        "let mut a=new Box(1);let b=new Box(2);replace(&a,b);a=new Box(3);let t=spawn change(a);let u=spawn change(b);t.join();u.join();",
-        "let mut a=new Box(1);let b=new Box(2);replace(&a,b);let t=spawn change(b);t.join();println(a.n);",
-        "let mut a=new Box(1);let b=new Box(2);let t=spawn early(a,true?replace(&a,b):0);let u=spawn change(b);t.join();u.join();",
+        "let mut a=new Box(1);let b=new Box(2);let t=spawn early(a,replace(&mut a,b));let u=spawn change(b);t.join();u.join();",
+        "let mut a=new Box(1);let b=new Box(2);let old=a;let t=spawn early(old,replace(&mut a,b));let u=spawn change(b);t.join();u.join();",
+        "let mut a=new Box(1);let b=new Box(2);replace(&mut a,b);a=new Box(3);let t=spawn change(a);let u=spawn change(b);t.join();u.join();",
+        "let mut a=new Box(1);let b=new Box(2);replace(&mut a,b);let t=spawn change(b);t.join();println(a.n);",
+        "let mut a=new Box(1);let b=new Box(2);let t=spawn early(a,true?replace(&mut a,b):0);let u=spawn change(b);t.join();u.join();",
     ] {
         let errors = check(body, extra);
         assert!(errors.is_empty(), "{body}: {errors:?}");
     }
     for body in [
-        "let mut a=new Box(1);let b=new Box(2);let t=spawn late(replace(&a,b),a);let u=spawn change(b);t.join();u.join();",
-        "let mut a=new Box(1);let b=new Box(2);replace(&a,b);let t=spawn change(b);println(a.n);t.join();",
-        "let mut a=new Box(1);let b=new Box(2);if true{replace(&a,b);}let t=spawn change(a);t.join();",
-        "let mut a=new Box(1);let f=||{a=new Box(2);};replace(&a,new Box(3));a=new Box(4);let t=spawn change(a);t.join();",
-        "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{replace(&a,b);}println(a.n);",
-        "let mut a=new Box(1);let b=new Box(2);let f=||{a.n=9;a=new Box(3);};replace(&a,b);let t=spawn change(b);f();t.join();",
-        "let mut a=new Box(1);let b=new Box(2);replace(&a,b);let m=Mutex::new(b);println(a.n);",
-        "let mut a=new Box(1);let b=new Box(2);replace(&a,b);let alias=a;let f=||{alias.n=9;};let t=spawn change(b);f();t.join();",
-        "let h=new Holder(new Box(1));let b=new Box(2);replace(&h.item,b);let t=spawn change(b);println(h.item.n);t.join();",
-        "let mut a=new Box(1);let m=Mutex::new(new Holder(new Box(2)));lock m as h{h.replace(&a);}println(a.n);",
+        "let mut a=new Box(1);let b=new Box(2);let t=spawn late(replace(&mut a,b),a);let u=spawn change(b);t.join();u.join();",
+        "let mut a=new Box(1);let b=new Box(2);replace(&mut a,b);let t=spawn change(b);println(a.n);t.join();",
+        "let mut a=new Box(1);let b=new Box(2);if true{replace(&mut a,b);}let t=spawn change(a);t.join();",
+        "let mut a=new Box(1);let f=||{a=new Box(2);};replace(&mut a,new Box(3));a=new Box(4);let t=spawn change(a);t.join();",
+        "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{replace(&mut a,b);}println(a.n);",
+        "let mut a=new Box(1);let b=new Box(2);let f=||{a.n=9;a=new Box(3);};replace(&mut a,b);let t=spawn change(b);f();t.join();",
+        "let mut a=new Box(1);let b=new Box(2);replace(&mut a,b);let m=Mutex::new(b);println(a.n);",
+        "let mut a=new Box(1);let b=new Box(2);replace(&mut a,b);let alias=a;let f=||{alias.n=9;};let t=spawn change(b);f();t.join();",
+        "let h=new Holder(new Box(1));let b=new Box(2);replace(&mut h.item,b);let t=spawn change(b);println(h.item.n);t.join();",
+        "let mut a=new Box(1);let m=Mutex::new(new Holder(new Box(2)));lock m as h{h.replace(&mut a);}println(a.n);",
     ] {
         let errors = check(body, extra);
         assert!(!errors.is_empty(), "{body}");
@@ -562,7 +562,7 @@ fn ownership_reference_replacement_versions_and_guards() {
 
 #[test]
 fn ownership_reference_replacement_witness_tracks_live_loan() {
-    let source = "class Cell{pub value:i64;} fn replace(x:&mut Cell,y:Cell){x=y;} fn put(c:Cell){c.value=7;} fn main(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);replace(&a,b);let first=spawn put(c);let second=spawn put(b);first.join();println(a.value);second.join();}";
+    let source = "class Cell{pub value:i64;} fn replace(x:&mut Cell,y:Cell){x=y;} fn put(c:Cell){c.value=7;} fn main(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);replace(&mut a,b);let first=spawn put(c);let second=spawn put(b);first.join();println(a.value);second.join();}";
     let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
     assert!(errors.is_empty(), "{errors:?}");
     let mut checker = TypeChecker::new();
@@ -591,7 +591,7 @@ fn ownership_reference_replacement_operation_counts() {
     for n in [8, 32, 128] {
         let mut body = String::new();
         for i in 0..n {
-            body.push_str(&format!("let mut a{i}=new Box(0);let b{i}=new Box(1);let t{i}=spawn early(a{i},replace(&a{i},b{i}));let task_b{i}=spawn change(b{i});t{i}.join();task_b{i}.join();"));
+            body.push_str(&format!("let mut a{i}=new Box(0);let b{i}=new Box(1);let t{i}=spawn early(a{i},replace(&mut a{i},b{i}));let task_b{i}=spawn change(b{i});t{i}.join();task_b{i}.join();"));
         }
         let errors = check(
             &body,

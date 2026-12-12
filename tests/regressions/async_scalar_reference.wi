@@ -24,7 +24,7 @@ fn update_bool(value: &mut bool) {
 }
 fn forward_i64(value: &mut i64) {
     yield();
-    update_i64(&value);
+    update_i64(&mut value);
 }
 fn main() {
     let mut number = 42;
@@ -36,9 +36,9 @@ fn main() {
     println(fraction_result);
     let flag_result = read_bool(&flag);
     println(flag_result);
-    forward_i64(&number);
-    update_f64(&fraction);
-    update_bool(&flag);
+    forward_i64(&mut number);
+    update_f64(&mut fraction);
+    update_bool(&mut flag);
     println(number);
     println(fraction);
     println(flag);

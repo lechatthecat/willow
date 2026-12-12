@@ -59,7 +59,7 @@ fn empty_arrays_later_use_perspectives() {
         ),
         (
             "mutable reference",
-            "fn take(xs: &mut Array<i64>) { xs = [1]; } fn f() { let mut xs = []; take(&xs); }",
+            "fn take(xs: &mut Array<i64>) { xs = [1]; } fn f() { let mut xs = []; take(&mut xs); }",
         ),
         (
             "generic reference",

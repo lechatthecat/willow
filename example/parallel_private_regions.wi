@@ -34,7 +34,7 @@ fn evaluate_before_task() {
     let mut value = 1;
     // The read finishes in the parent before the later task can write value.
     let copied = identity(scalar_read(&value));
-    scalar_set(&value);
+    scalar_set(&mut value);
     println(copied);
     println(value);
 }
@@ -51,8 +51,8 @@ fn generic_regions() {
 class Pair { pub left: i64; pub right: i64; }
 fn field_regions() {
     let pair = new Pair(1, 2);
-    scalar_set(&pair.left);
-    scalar_set(&pair.right);
+    scalar_set(&mut pair.left);
+    scalar_set(&mut pair.right);
     println(pair.left);
     println(pair.right);
 }
@@ -61,8 +61,8 @@ fn text_set(value: &mut String) { value = "ok"; }
 fn text_slots() {
     let left = new TextCell("left");
     let right = new TextCell("right");
-    text_set(&left.value);
-    text_set(&right.value);
+    text_set(&mut left.value);
+    text_set(&mut right.value);
     println(left.value);
     println(right.value);
 }
@@ -82,7 +82,7 @@ fn evaluated_values() {
     let original = current;
     let other = new Cell(2);
     // The first argument is copied before replace_cell changes current.
-    use_evaluated(current, replace_cell(&current, other));
+    use_evaluated(current, replace_cell(&mut current, other));
     set_private(other);
     println(original.value);
     println(other.value);

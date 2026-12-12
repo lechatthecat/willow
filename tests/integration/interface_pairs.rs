@@ -114,25 +114,25 @@ perspective!(
 
 perspective!(
     iface_pair_15_reference_local,
-    r#"fn replace(v: &mut Value) { v = new Number(71); } fn main() { let mut v: Value = new Number(1); replace(&v); gc_collect(); println(v.get()); }"#,
+    r#"fn replace(v: &mut Value) { v = new Number(71); } fn main() { let mut v: Value = new Number(1); replace(&mut v); gc_collect(); println(v.get()); }"#,
     "71\n"
 );
 
 perspective!(
     iface_pair_16_reference_field,
-    r#"class Holder { pub v: Value; pub tail: i64; } fn replace(v: &mut Value) { v = new Number(73); } fn main() { let h = new Holder(new Number(1), 9); replace(&h.v); gc_collect(); println(h.v.get()); println(h.tail); }"#,
+    r#"class Holder { pub v: Value; pub tail: i64; } fn replace(v: &mut Value) { v = new Number(73); } fn main() { let h = new Holder(new Number(1), 9); replace(&mut h.v); gc_collect(); println(h.v.get()); println(h.tail); }"#,
     "73\n9\n"
 );
 
 perspective!(
     iface_pair_17_reference_array,
-    r#"fn replace(v: &mut Value) { v = new Number(79); } fn main() { let a: Array<Value> = [new Number(1), new Number(2)]; replace(&a[0]); gc_collect(); println(a[0].get()); println(a[1].get()); }"#,
+    r#"fn replace(v: &mut Value) { v = new Number(79); } fn main() { let a: Array<Value> = [new Number(1), new Number(2)]; replace(&mut a[0]); gc_collect(); println(a[0].get()); println(a[1].get()); }"#,
     "79\n2\n"
 );
 
 perspective!(
     iface_pair_18_reference_array_growth,
-    r#"fn grow(a: &mut Array<Value>) -> i64 { let v: Value = new Number(2); a.push(v); gc_minor_collect(); return 0; } fn write(v: &mut Value, ignored: i64) { v = new Number(83); println(v.get()); } fn main() { let mut a: Array<Value> = [new Number(1)]; write(&a[0], grow(&a)); println(a[0].get()); }"#,
+    r#"fn grow(a: &mut Array<Value>) -> i64 { let v: Value = new Number(2); a.push(v); gc_minor_collect(); return 0; } fn write(v: &mut Value, ignored: i64) { v = new Number(83); println(v.get()); } fn main() { let mut a: Array<Value> = [new Number(1)]; write(&mut a[0], grow(&mut a)); println(a[0].get()); }"#,
     "83\n1\n"
 );
 
@@ -347,7 +347,7 @@ perspective!(
     }
     fn main() {
         let mut a: Array<Value> = [new Number(1)];
-        write(&a[0], &a);
+        write(&mut a[0], &mut a);
         println(a[0].get());
         a[0] = new Number(7);
         gc_collect(); println(a[0].get());
@@ -393,7 +393,7 @@ fn main() {{
     while i < {count} {{ a.push({value}); i += 1; }}
     gc_collect();
     let frozen = a.freeze();
-    replace(&a[0], grow(&a));
+    replace(&mut a[0], grow(&mut a));
     gc_collect();
     println(a[0].{read}); println(frozen[0].{read});
     let popped = a.pop(); a.push({value}); gc_minor_collect();

@@ -599,8 +599,8 @@ fn borrowed_string_stays_fused_across_read_only_direct_calls() {
             fn render(x: &String, n: i64) -> String { return x + ":" + wrapper(n); }
             fn local() -> String { let x = "old"; return x + ":" + read(&x); }
             fn change(x: &mut String) -> String { x = "new"; return "!"; }
-            fn forward(x: &mut String) -> String { return change(&x); }
-            fn write(x: &mut String) -> String { return x + ":" + forward(&x); }
+            fn forward(x: &mut String) -> String { return change(&mut x); }
+            fn write(x: &mut String) -> String { return x + ":" + forward(&mut x); }
         "#,
     );
     let render = function(&program, "render");
@@ -1504,16 +1504,16 @@ fn mutable_reference_rebinds_only_the_written_array_slot() {
     let program = lowered(
         r#"
             import std::collections::Array;
-            fn rebind(keep:&Array<String>, target:&mut Array<String>, input:Array<String>) {
+            fn rebind(keep:&Array<String>, target:&mut Array<String>, @sending input:Array<String>) {
                 target=input;
             }
-            fn kept(input:Array<String>)->Array<String> {
+            fn kept(@sending input:Array<String>)->Array<String> {
                 let keep=["private"]; let mut target=["initial"];
-                rebind(&keep,&target,input); return keep;
+                rebind(&keep,&mut target,input); return keep;
             }
-            fn changed(prior:Array<String>, input:Array<String>)->Array<String> {
+            fn changed(@sending prior:Array<String>, @sending input:Array<String>)->Array<String> {
                 let keep=["private"]; let mut target=prior;
-                rebind(&keep,&target,input); return target;
+                rebind(&keep,&mut target,input); return target;
             }
         "#,
     );
@@ -1533,23 +1533,23 @@ fn reference_slot_writes_bind_to_the_actual_place() {
         r#"
             import std::collections::Array;
             fn change(value:&mut String)->String {value="new"; return "!";}
-            fn forward(value:&mut String)->String {return change(&value);}
-            fn helper(n:String)->String {let mut tmp=n; forward(&tmp); return tmp;}
+            fn forward(value:&mut String)->String {return change(&mut value);}
+            fn helper(n:String)->String {let mut tmp=n; forward(&mut tmp); return tmp;}
             fn private(x:&String,n:String)->String {return x+":"+helper(n);}
             fn distinct(x:&String,n:String)->String {
-                let mut tmp=n; return x+":"+forward(&tmp);
+                let mut tmp=n; return x+":"+forward(&mut tmp);
             }
             fn same(n:String)->String {
-                let mut tmp=n; return tmp+":"+forward(&tmp);
+                let mut tmp=n; return tmp+":"+forward(&mut tmp);
             }
-            fn element(x:&String,items:Array<String>)->String {
-                return x+":"+forward(&items[0]);
+            fn element(x:&String,items:&mut Array<String>)->String {
+                return x+":"+forward(&mut items[0]);
             }
-            fn rebind(dst:&mut Array<String>,input:Array<String>) {dst=input;}
-            fn replace(input:Array<String>)->String {
-                let mut tmp=["local"]; rebind(&tmp,input); tmp[0]="new"; return "!";
+            fn rebind(dst:&mut Array<String>,@sending input:Array<String>) {dst=input;}
+            fn replace(@sending input:Array<String>)->String {
+                let mut tmp=["local"]; rebind(&mut tmp,input); tmp[0]="new"; return "!";
             }
-            fn rebound(x:&String,input:Array<String>)->String {
+            fn rebound(x:&String,@sending input:Array<String>)->String {
                 return x+":"+replace(input);
             }
         "#,
@@ -1648,7 +1648,7 @@ fn repeated_calls_store_and_propagate_one_write_edge() {
     let program = lowered(
         r#"
             fn change(x: &mut String) -> String { x = "new"; return "!"; }
-            fn caller(x: &mut String) -> String { return change(&x); }
+            fn caller(x: &mut String) -> String { return change(&mut x); }
         "#,
     );
     let caller = function(&program, "caller");

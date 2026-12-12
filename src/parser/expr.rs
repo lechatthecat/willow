@@ -1483,11 +1483,21 @@ impl Parser {
         if self.check(TokenKind::Ampersand) {
             let ampersand_span = self.current_span();
             self.advance();
+            let mut_span = if self.check(TokenKind::Mut) {
+                let span = self.current_span();
+                self.advance();
+                Some(span)
+            } else {
+                None
+            };
             let expr = self.parse_expr()?;
             let expr_span = expr.span();
             return Ok(CallArg {
                 expr,
-                mode: CallArgMode::Reference { ampersand_span },
+                mode: CallArgMode::Reference {
+                    ampersand_span,
+                    mut_span,
+                },
                 span: ampersand_span.to(expr_span),
             });
         }
@@ -1640,7 +1650,7 @@ impl Parser {
                         ..
                     } if m.method.kind() == MethodName::Send && m.args.len() == 1 => {
                         let arg = m.args.remove(0);
-                        if let CallArgMode::Reference { ampersand_span } = arg.mode {
+                        if let CallArgMode::Reference { ampersand_span, .. } = arg.mode {
                             return Err(Self::err_at(
                                 ErrorCode::E1703,
                                 "unexpected reference argument: `send` takes its value by value",
@@ -1657,7 +1667,7 @@ impl Parser {
                         ..
                     } if c.spawn.is_none() && c.callee == "sleep" && c.args.len() == 1 => {
                         let arg = c.args.remove(0);
-                        if let CallArgMode::Reference { ampersand_span } = arg.mode {
+                        if let CallArgMode::Reference { ampersand_span, .. } = arg.mode {
                             return Err(Self::err_at(
                                 ErrorCode::E1703,
                                 "unexpected reference argument: `sleep` takes `i64` by value",
@@ -1766,7 +1776,12 @@ impl Parser {
                 let p_span = self.current_span();
                 let name = self.expect_ident()?;
                 let ty = if self.eat(TokenKind::Colon) {
-                    Some(self.parse_type()?)
+                    if self.eat(TokenKind::Ampersand) {
+                        let mutable = self.eat(TokenKind::Mut);
+                        Some(Type::Reference(Box::new(self.parse_type()?), mutable))
+                    } else {
+                        Some(self.parse_type()?)
+                    }
                 } else {
                     None
                 };

@@ -458,7 +458,7 @@ fn lir_self_21_an_implicit_receiver_with_a_reference_parameter() {
 
 fn main() {
     let mut n = 40;
-    new Adder(2).add_to(&n);
+    new Adder(2).add_to(&mut n);
     println(n);
 }",
         "42\n",

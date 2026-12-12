@@ -173,7 +173,7 @@ fn one() -> i64 { return 1; }
         for (body, expected) in [
             ("observe(&f); let _ = spawn run(f);", "a"),
             (
-                "while true { replace(&f); break; } let _ = spawn run(f);",
+                "while true { replace(&mut f); break; } let _ = spawn run(f);",
                 "",
             ),
             (
@@ -196,7 +196,7 @@ fn one() -> i64 { return 1; }
                 "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; let wrapper = || { opaque(); opaque(); }; invoke(writer); wrapper(); let _ = spawn run(f);",
                 "",
             ),
-            ("replace(&f); let _ = spawn run(f);", ""),
+            ("replace(&mut f); let _ = spawn run(f);", ""),
             (
                 "let writer = || { f = || b.len(); }; let callbacks = [writer]; invoke_all(callbacks); let _ = spawn run(f);",
                 "",

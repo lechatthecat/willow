@@ -282,7 +282,7 @@ fn frame_stores(old: String) -> i64 {
     while i < 40 {
         text = old;
         sleep(0);
-        bump(&counts[i % 3]);
+        bump(&mut counts[i % 3]);
         text = text + "!";
         sleep(0);
         if i % 10 == 0 {

@@ -85,7 +85,7 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
                     "fn {name}(marker: i64, x: {mode} {ty}) {{ {body} }}"
                 ));
                 let call = if shape == 1 {
-                    source.push_str(&format!("fn forward_{name}(marker: i64, x: {mode} {ty}) {{ sleep(10); let t = spawn {name}(marker, &x); t.join(); }}"));
+                    source.push_str(&format!("fn forward_{name}(marker: i64, x: {mode} {ty}) {{ sleep(10); let t = spawn {name}(marker, {mode} x); t.join(); }}"));
                     format!("forward_{name}")
                 } else {
                     name.clone()
@@ -93,10 +93,12 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
                 main.push_str(&format!("if true {{ let mut x = {initial};"));
                 if shape == 3 {
                     main.push_str(&format!(
-                        "let s = TaskScope::new(); s.add(spawn {call}(731207731, &x)); s.finish().join();"
+                        "let s = TaskScope::new(); s.add(spawn {call}(731207731, {mode} x)); s.finish().join();"
                     ));
                 } else {
-                    main.push_str(&format!("let t = spawn {call}(731207731, &x); t.join();"));
+                    main.push_str(&format!(
+                        "let t = spawn {call}(731207731, {mode} x); t.join();"
+                    ));
                 }
                 main.push_str("println(x); }");
                 if !mutable {
@@ -133,7 +135,7 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
                 source.push_str("let s = TaskScope::new();");
                 for i in 0..count {
                     source.push_str(&format!(
-                        "let mut x{i} = {i}; s.add(spawn update(731207731, &x{i}));"
+                        "let mut x{i} = {i}; s.add(spawn update(731207731, &mut x{i}));"
                     ));
                 }
                 source.push_str("s.finish().join();");
@@ -144,7 +146,8 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
             } else {
                 source.push_str("let mut x = 0;");
                 for _ in 0..count {
-                    source.push_str("if true { let t = spawn update(731207731, &x); t.join(); }");
+                    source
+                        .push_str("if true { let t = spawn update(731207731, &mut x); t.join(); }");
                 }
                 source.push_str("println(x);");
                 format!("{count}\n")
@@ -162,10 +165,10 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
 
         let mut source = String::from("fn f0(marker: i64, x: &mut i64) { sleep(10); x = x + 1; }");
         for depth in 1..count {
-            source.push_str(&format!("fn f{depth}(marker: i64, x: &mut i64) {{ sleep(10); let t = spawn f{}(marker, &x); t.join(); x = x + 1; }}", depth - 1));
+            source.push_str(&format!("fn f{depth}(marker: i64, x: &mut i64) {{ sleep(10); let t = spawn f{}(marker, &mut x); t.join(); x = x + 1; }}", depth - 1));
         }
         source.push_str(&format!(
-            "fn main() {{ let mut x = 0; let t = spawn f{}(731207731, &x); t.join(); println(x); }}",
+            "fn main() {{ let mut x = 0; let t = spawn f{}(731207731, &mut x); t.join(); println(x); }}",
             count - 1
         ));
         let project = TestProject::new("borrow_migration_chain", &[("main.wi", &source)]);
@@ -187,7 +190,7 @@ fn borrowed_slots_survive_task_waits_on_two_workers() {
 
 #[test]
 fn mut_borrow_survives_sync_preemption_on_two_workers() {
-    let source = "fn heavy(x: &mut i64) { let mut i = 0; while i < 10000 { x = x + 1; i = i + 1; } }\n        fn work(marker: i64, x: &mut i64) { heavy(&x); sleep(10); heavy(&x); }\n        fn main() { let mut x = 0; let t = spawn work(731207731, &x); t.join(); println(x); }";
+    let source = "fn heavy(x: &mut i64) { let mut i = 0; while i < 10000 { x = x + 1; i = i + 1; } }\n        fn work(marker: i64, x: &mut i64) { heavy(&mut x); sleep(10); heavy(&mut x); }\n        fn main() { let mut x = 0; let t = spawn work(731207731, &mut x); t.join(); println(x); }";
     let project = TestProject::new("mut_sync_migrate", &[("main.wi", source)]);
     for release in [false, true] {
         let args: &[&str] = if release { &["--release"] } else { &[] };

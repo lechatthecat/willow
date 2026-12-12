@@ -1758,6 +1758,11 @@ fn bound_spelling(ty: &Type) -> String {
     };
     match ty {
         Type::I8 => "i8".to_string(),
+        Type::Reference(element, mutable) => format!(
+            "{}{}",
+            if *mutable { "&mut " } else { "&" },
+            bound_spelling(element)
+        ),
         Type::I16 => "i16".to_string(),
         Type::I32 => "i32".to_string(),
         Type::I64 => "i64".to_string(),

@@ -492,3 +492,6 @@ mod task_stack_size;
 
 #[path = "integration/multi_value_output.rs"]
 mod multi_value_output;
+
+#[path = "integration/call_reference_markers.rs"]
+mod call_reference_markers;

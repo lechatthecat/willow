@@ -231,6 +231,8 @@ pub enum Type<Name = String> {
     /// a `Fn` is usable wherever a [`Type::Closure`] is expected (top-level
     /// subsumption, no conversion code); the reverse is rejected.
     Fn(Vec<Type<Name>>, Box<Type<Name>>),
+    /// Reference mode in a callable parameter slot; never a first-class value.
+    Reference(Box<Type<Name>>, bool),
     /// `fn(T1, T2) -> R`, task-local kind: the captured environment may hold
     /// mutable or non-Send state, so the value is neither Send nor Sync.
     /// Written `fn(...)` annotations default to this kind outside the
@@ -684,7 +686,11 @@ impl std::ops::Deref for CallArg {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CallArgMode {
     Value,
-    Reference { ampersand_span: Span },
+    Reference {
+        ampersand_span: Span,
+        #[serde(default)]
+        mut_span: Option<Span>,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

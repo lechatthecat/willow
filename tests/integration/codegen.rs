@@ -402,7 +402,7 @@ interface Scale extends Base {
     fn weigh(self, value: i64) -> i64;
     fn rename(self, label: &mut String);
     fn spread(self, lo: &mut i64, hi: &mut i64);
-    fn double(self, value: &mut i64) { self.nudge(&value); self.nudge(&value); }
+    fn double(self, value: &mut i64) { self.nudge(&mut value); self.nudge(&mut value); }
 }
 
 class Step implements Scale {

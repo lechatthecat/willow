@@ -63,6 +63,7 @@ pub(crate) fn clif_type<N: builtin_types::TypeName>(
         | crate::parser::ast::Type::Generic(_, _)
         | crate::parser::ast::Type::Fn(_, _)
         | crate::parser::ast::Type::Closure(_, _)
+        | crate::parser::ast::Type::Reference(_, _)
         | crate::parser::ast::Type::Named(_) => reference_type,
     }
 }
@@ -70,6 +71,11 @@ pub(crate) fn clif_type<N: builtin_types::TypeName>(
 pub(crate) fn debug_type_name<N: std::fmt::Display>(ty: &crate::parser::ast::Type<N>) -> String {
     match ty {
         crate::parser::ast::Type::I8 => "i8".to_string(),
+        crate::parser::ast::Type::Reference(element, mutable) => format!(
+            "{}{}",
+            if *mutable { "&mut " } else { "&" },
+            debug_type_name(element)
+        ),
         crate::parser::ast::Type::I16 => "i16".to_string(),
         crate::parser::ast::Type::I32 => "i32".to_string(),
         crate::parser::ast::Type::U16 => "u16".to_string(),

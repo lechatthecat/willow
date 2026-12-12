@@ -14,7 +14,7 @@ fn main() {
     let mut values: Array<i64> = [];
     let mut i: i64 = 0;
     while i < 10000 { values.push(0); i = i + 1; }
-    fill(&values);
+    fill(&mut values);
     println(total(values));
     let mut k: i64 = 0;
     let mut sum: i64 = 0;

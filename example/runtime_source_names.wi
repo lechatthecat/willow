@@ -12,5 +12,5 @@ fn last<T>(values: &mut Array<T>) -> T { return values.pop(); }
 fn main(args: Array<String>) {
     println(new Box<i64>(7).get());
     let mut values: Array<i64> = args.len() == 0 ? [9] : [];
-    println(last(&values));
+    println(last(&mut values));
 }

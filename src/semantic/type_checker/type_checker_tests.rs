@@ -892,7 +892,7 @@ fn increment(x: &mut i64) {
 
 fn f() {
     let mut n = 10;
-    increment(&n);
+    increment(&mut n);
 }
 "#,
     );
@@ -907,7 +907,7 @@ fn increment(x: &mut i64) {
 
 fn f() {
     let n = 10;
-    increment(&n);
+    increment(&mut n);
 }
 "#,
         ErrorCode::E1701,
@@ -958,7 +958,7 @@ fn increment(x: &mut i64) {
 
 fn f() {
     let mut n = 10;
-    increment(&(n + 1));
+    increment(&mut (n + 1));
 }
 "#,
         ErrorCode::E1704,
@@ -975,7 +975,7 @@ fn set_bool(x: &mut bool) {
 
 fn f() {
     let mut n: i64 = 0;
-    set_bool(&n);
+    set_bool(&mut n);
 }
 "#,
         ErrorCode::E1705,
@@ -1035,7 +1035,7 @@ fn flip(x: &mut bool) {
 
 fn f() {
     let mut flag = false;
-    flip(&flag);
+    flip(&mut flag);
 }
 "#
 );
@@ -1049,7 +1049,7 @@ fn add_half(x: &mut f64) {
 
 fn f() {
     let mut value: f64 = 1.5;
-    add_half(&value);
+    add_half(&mut value);
 }
 "#
 );
@@ -1083,7 +1083,7 @@ fn set_if_positive(n: & i64, flag: &mut bool) {
 fn f() {
     let n = 1;
     let mut flag = false;
-    set_if_positive(&n, &flag);
+    set_if_positive(&n, &mut flag);
 }
 "#
 );
@@ -1100,7 +1100,7 @@ fn mix(prefix: String, n: & i64, enabled: bool, out: &mut bool) {
 fn f() {
     let n = 3;
     let mut out = false;
-    mix("ok", &n, true, &out);
+    mix("ok", &n, true, &mut out);
 }
 "#
 );
@@ -1115,7 +1115,7 @@ fn increment(x: &mut i64) {
 
 fn f() {
     let mut n = 3;
-    increment(&n);
+    increment(&mut n);
 }
 "#
 );
@@ -1130,7 +1130,7 @@ fn increment(x: &mut i64) -> i64 {
 
 fn f() {
     let mut n = 3;
-    let next = increment(&n);
+    let next = increment(&mut n);
 }
 "#
 );
@@ -1143,7 +1143,7 @@ fn increment(x: &mut i64) {
 }
 
 fn caller(x: &mut i64) {
-    increment(&x);
+    increment(&mut x);
 }
 "#
 );
@@ -1184,7 +1184,7 @@ fn replace(text: &mut String) {
 
 fn f() {
     let mut text = "old";
-    replace(&text);
+    replace(&mut text);
 }
 "#
 );
@@ -1223,7 +1223,7 @@ fn clear(node: &mut Option<Node>) {{
 
 fn f() {{
     let mut node: Option<Node> = Option::Some(new Node(1, Option::None));
-    clear(&node);
+    clear(&mut node);
 }}
 "#
     ));
@@ -1262,7 +1262,7 @@ class Counter {
 fn f() {
     let counter = new Counter(3);
     let mut total = 2;
-    counter.add_to(&total);
+    counter.add_to(&mut total);
 }
 "#
 );
@@ -1341,7 +1341,7 @@ fn mix(a: i64, b: & i64, c: bool, d: &mut bool) {
 fn f() {
     let n = 2;
     let mut out = false;
-    mix(1, &n, true, &out);
+    mix(1, &n, true, &mut out);
 }
 "#
 );
@@ -1378,7 +1378,7 @@ fn replace(user: &mut User, next: User) {
 fn f() {
     let mut user = new User(1);
     let next = new User(2);
-    replace(&user, next);
+    replace(&mut user, next);
 }
 "#
 );
@@ -1576,7 +1576,7 @@ fn increment(x: &mut i64) {
 }
 
 fn caller(x: i64) {
-    increment(&x);
+    increment(&mut x);
 }
 "#,
     ErrorCode::E1701,
@@ -1590,7 +1590,7 @@ fn increment(x: &mut i64) {
 }
 
 fn caller(x: & i64) {
-    increment(&x);
+    increment(&mut x);
 }
 "#,
     ErrorCode::E1701,
@@ -1605,7 +1605,7 @@ fn increment(x: &mut i64) {
 
 fn f() {
     let mut flag = true;
-    increment(&flag);
+    increment(&mut flag);
 }
 "#,
     ErrorCode::E1705,
@@ -1635,7 +1635,7 @@ fn replace(text: &mut String) {
 
 fn f() {
     let mut n = 1;
-    replace(&n);
+    replace(&mut n);
 }
 "#,
     ErrorCode::E1705,
@@ -1748,7 +1748,7 @@ class Box {
 fn f() {
     let box = new Box();
     let n = 1;
-    box.set(&(n + 1));
+    box.set(&mut (n + 1));
 }
 "#,
     ErrorCode::E1704,
@@ -1766,7 +1766,7 @@ class Box {
 fn f() {
     let box = new Box();
     let mut flag = true;
-    box.set(&flag);
+    box.set(&mut flag);
 }
 "#,
     ErrorCode::E1705,
@@ -1856,7 +1856,7 @@ fn f() {
     let mut n = 1;
     if true {
         let n = 2;
-        increment(&n);
+        increment(&mut n);
     }
 }
 "#,
@@ -1875,7 +1875,7 @@ fn swap_like(a: &mut i64, b: &mut i64) {
 fn f() {
     let mut a = 1;
     let mut b = 2;
-    swap_like(&a, &b);
+    swap_like(&mut a, &mut b);
 }
 "#
 );
@@ -1888,7 +1888,7 @@ fn swap_like(a: &mut i64, b: &mut i64) {
 
 fn f() {
     let mut n = 1;
-    swap_like(&n, &n);
+    swap_like(&mut n, &mut n);
 }
 "#,
     ErrorCode::E1706,
@@ -1903,7 +1903,7 @@ fn observe(a: &mut i64, b: & i64) {
 
 fn f() {
     let mut n = 1;
-    observe(&n, &n);
+    observe(&mut n, &n);
 }
 "#,
     ErrorCode::E1706,
@@ -1918,7 +1918,7 @@ fn observe(a: & i64, b: &mut i64) {
 
 fn f() {
     let mut n = 1;
-    observe(&n, &n);
+    observe(&n, &mut n);
 }
 "#,
     ErrorCode::E1706,
@@ -1933,7 +1933,7 @@ fn use_both(a: &mut i64, b: i64) {
 
 fn f() {
     let mut n = 1;
-    use_both(&n, n);
+    use_both(&mut n, n);
 }
 "#,
     ErrorCode::E1706,
@@ -1948,7 +1948,7 @@ fn use_both(a: i64, b: &mut i64) {
 
 fn f() {
     let mut n = 1;
-    use_both(n, &n);
+    use_both(n, &mut n);
 }
 "#,
     ErrorCode::E1706,
@@ -1979,7 +1979,7 @@ fn observe(a: &mut i64, b: & i64) {
 fn f() {
     let mut a = 1;
     let b = 2;
-    observe(&a, &b);
+    observe(&mut a, &b);
 }
 "#
 );
@@ -1995,7 +1995,7 @@ class Box {
 fn f() {
     let box = new Box();
     let mut n = 1;
-    box.pair(&n, &n);
+    box.pair(&mut n, &mut n);
 }
 "#,
     ErrorCode::E1706,
@@ -2013,7 +2013,7 @@ class Box {
 fn f() {
     let box = new Box();
     let mut n = 1;
-    box.use_both(&n, n);
+    box.use_both(&mut n, n);
 }
 "#,
     ErrorCode::E1706,
@@ -2032,7 +2032,7 @@ fn f() {
     let box = new Box();
     let mut a = 1;
     let mut b = 2;
-    box.pair(&a, &b);
+    box.pair(&mut a, &mut b);
 }
 "#
 );
@@ -2048,7 +2048,7 @@ fn increment(x: &mut i64) {
 
 fn f() {
     let mut xs: Array<i64> = [1, 2];
-    increment(&xs[0]);
+    increment(&mut xs[0]);
 }
 "#
 );
@@ -3836,7 +3836,7 @@ class Adder implements Mutator {{
 fn f() {{
     let m: Mutator = new Adder(1);
     let mut x = 0;
-    m.bump(&x);
+    m.bump(&mut x);
 }}
 "#
     ));
@@ -3942,7 +3942,7 @@ class Adder implements Mutator {{
 fn f() {{
     let m: Mutator = new Adder();
     let mut x = 0;
-    m.bump(&x);
+    m.bump(&mut x);
     println(x);
 }}
 "#
@@ -3979,7 +3979,7 @@ class Adder implements Mutator {{
 fn f() {{
     let m: Mutator = new Adder();
     let x = 0;
-    m.bump(&x);
+    m.bump(&mut x);
 }}
 "#
     ));
@@ -4017,7 +4017,7 @@ class Adder implements Mutator {{
 fn f() {{
     let m: Mutator = new Adder();
     let mut s = "text";
-    m.bump(&s);
+    m.bump(&mut s);
 }}
 "#
     ));
@@ -4040,7 +4040,7 @@ class Swapper implements Pair {
 fn f() {
     let p: Pair = new Swapper();
     let mut x = 1;
-    p.swap(&x, &x);
+    p.swap(&mut x, &mut x);
 }
 "#,
     );
@@ -4150,7 +4150,7 @@ class Box {{ pub n: i64; }}
 fn f() {{
     let m: Mutator = new Adder();
     let b = new Box(0);
-    m.bump(&b.n);
+    m.bump(&mut b.n);
     println(b.n);
 }}
 "#
@@ -4169,7 +4169,7 @@ class Adder implements Mutator {{
 fn f() {{
     let m: Mutator = new Adder();
     let mut xs: Array<i64> = [1, 2];
-    m.bump(&xs[1]);
+    m.bump(&mut xs[1]);
     println(xs[1]);
 }}
 "#
@@ -4521,7 +4521,7 @@ fn structuredtype_05_token_rejects_non_task_attachment() {
 #[test]
 fn structuredtype_06_scope_rejects_reference_task_argument() {
     assert_typecheck_error_contains(
-        "fn work() {}\nfn f() { let scope = TaskScope::new(); let task = spawn work(); scope.add(&task); }",
+        "fn work() {}\nfn f() { let scope = TaskScope::new(); let task = spawn work(); scope.add(&mut task); }",
         ErrorCode::E1703,
         "unexpected reference argument",
     );
@@ -6326,7 +6326,7 @@ fn main() { let b = new Box(1); println(b.recover()); }
 #[test]
 fn panic_surface_16_mutable_reference_to_panic_info_field_is_rejected() {
     assert_typecheck_error_contains(
-        "fn overwrite(value: &mut i64) { value = 1; } fn alter(info: PanicInfo) { overwrite(&info.line); } fn main() {}",
+        "fn overwrite(value: &mut i64) { value = 1; } fn alter(info: PanicInfo) { overwrite(&mut info.line); } fn main() {}",
         ErrorCode::E1701,
         "fields of `PanicInfo` are read-only",
     );
@@ -6351,7 +6351,7 @@ class Counter {
 
 fn bump(value: &mut i64) { value = value + 1; }
 
-fn main() { let c = new Counter(1); bump(&c.value); println(c.value); }
+fn main() { let c = new Counter(1); bump(&mut c.value); println(c.value); }
 "#,
     );
 }

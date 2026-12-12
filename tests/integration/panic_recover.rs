@@ -638,7 +638,7 @@ fn main() {
     let mut value = 1;
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} }
-        write(&value, bad());
+        write(&mut value, bad());
     }
     panic("second");
 }

@@ -550,6 +550,10 @@ impl SymbolTable {
 
     fn type_key_into(&self, ty: &Type, key: &mut String) -> Option<()> {
         match ty {
+            Type::Reference(element, mutable) => {
+                key.push_str(if *mutable { "&mut" } else { "&" });
+                self.type_key_into(element, key)?;
+            }
             Type::I8 => key.push_str("i8"),
             Type::I16 => key.push_str("i16"),
             Type::I32 => key.push_str("i32"),

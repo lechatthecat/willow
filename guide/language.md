@@ -66,15 +66,25 @@ fn first(values: Array<i64>) -> i64 { return values[0]; }
 fn main() {
     let mut values = [1];
     println(first(values));
-    update(&values);
+    update(&mut values);
     println(values[0]); // 9
 }
 ```
 
-Call syntax currently uses `&place` for both reference modes; the parameter's
-`&` or `&mut` determines whether the callee can write. A mutable reference to
-a local variable requires `let mut`. A plain argument cannot call an `&mut`
-parameter. Local array element writes still do not require rebinding the local.
+An `&mut T` parameter requires `&mut place` at the call site; `&place` is a
+compile error because it marks a read-only argument. An `&T` parameter accepts
+either `&place` or `&mut place` and reborrows it read-only in both cases.
+The parameter determines the callee's permissions, so the stronger marker cannot
+grant write access to an `&T` parameter. This applies to functions, methods,
+constructors, function values, closures, generics, imported functions, Rust
+interop and spawned or scoped tasks. Forwarding a mutable reference also
+requires `&mut place`. A mutable reference to a local variable requires
+`let mut`. A plain argument cannot call either reference parameter. Local array element writes still do not require rebinding the local.
+
+Callable signatures retain reference modes: `fn(&i64) -> i64` and
+`fn(&mut i64)` are distinct types. Lambdas can declare `|x: &mut i64|`,
+and inferred lambda parameters retain the expected callable mode. See the
+[runnable reference-call example](../example/explicit_reference_calls.wi).
 
 The checker follows array aliases through local bindings, branches, loops,
 containers and closures. Copying an argument into `let mut alias` does not

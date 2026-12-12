@@ -272,9 +272,9 @@ fn scaling_10_reference_parameter_calls_keep_local_cleanup() {
 fn work(n: i64) -> i64 {
     let mut total = 0;
     defer println(7);
-    bump(&total);
+    bump(&mut total);
     if n == 0 { return total; }
-    bump(&total);
+    bump(&mut total);
     return total;
 }
 fn main() { println(work(0)); println(work(1)); }
@@ -855,7 +855,7 @@ fn native_cleanup_prepared_reference_try_exits_share_actions() {
         for i in 0..bindings {
             source.push_str(&format!("defer finish_handle({i});"));
         }
-        source.push_str(&"consume(&total, maybe(n)?);".repeat(exits));
+        source.push_str(&"consume(&mut total, maybe(n)?);".repeat(exits));
         source.push_str("return Ok(total); } fn main() { match work(0) { Ok(v)=>println(v), Err(e)=>println(e) } }");
         let calls = cleanup_body_call_count(&source);
         assert_eq!(calls, 5 * bindings, "bindings={bindings} exits={exits}");
@@ -877,7 +877,7 @@ fn native_cleanup_retained_reference_break_and_continue_share_actions() {
         let mut baseline = 0;
         for (bindings, exits) in [(2, 1), (2, 4), (4, 1), (4, 4), (16, 16)] {
             let mut source = String::from(
-                "fn finish_handle(n:i64) { println(n); } fn consume(total:&mut i64,n:void) { total=total+1; } fn work(n:i64)->i64 { let mut total=0; consume(&total, match n { _ => { let mut i=0; while i<2 {",
+                "fn finish_handle(n:i64) { println(n); } fn consume(total:&mut i64,n:void) { total=total+1; } fn work(n:i64)->i64 { let mut total=0; consume(&mut total, match n { _ => { let mut i=0; while i<2 {",
             );
             for i in 0..bindings {
                 source.push_str(&format!("defer finish_handle({i});"));
@@ -972,9 +972,9 @@ fn native_cleanup_async_abandoned_method_preserves_outer_preparation() {
                 r#"
             class C {{ pub fn consume(self, total:&mut i64, n:void) {{ total=total+1; }} }}
             fn main() {{ let c=new C(); let mut total=0;
-                c.consume(&total, match 0 {{ _ => {{ let mut i=0; {loop_head} {{
+                c.consume(&mut total, match 0 {{ _ => {{ let mut i=0; {loop_head} {{
                     defer println(7); i=i+1; sleep(1);
-                    c.consume(&total, match i {{ 1 => {{ {jump}; }}, _ => {{}} }});
+                    c.consume(&mut total, match i {{ 1 => {{ {jump}; }}, _ => {{}} }});
                 }} }} }}); println(total);
             }}
         "#

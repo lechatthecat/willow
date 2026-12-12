@@ -176,7 +176,7 @@ fn async_scalar_reference_forwarding_chain() {
 fn async_scalar_reference_preserves_reference_errors() {
     for (source, code) in [
         (
-            "fn update(x: &mut i64) {} fn read(x: &i64) { yield(); update(&x); } fn main() {}",
+            "fn update(x: &mut i64) {} fn read(x: &i64) { yield(); update(&mut x); } fn main() {}",
             "E1701",
         ),
         (
@@ -200,17 +200,17 @@ fn async_mut_scalar_reference_paths() {
         for shape in 0..8 {
             let update = format!("fn update(x: &mut {ty}) {{ yield(); x = {updated}; }}");
             let body = match shape {
-                0 => "update(&x);".to_string(),
-                1 => "let task = spawn update(&x); yield(); task.join();".to_string(),
-                2 => "forward(&x);".to_string(),
-                3 => "sync_forward(&x);".to_string(),
-                4 => "deferred(&x);".to_string(),
-                5 => "let mut i = 0; while i < 3 { update(&x); i = i + 1; }".to_string(),
-                6 => "if true { update(&x); }".to_string(),
-                _ => "immediate(&x);".to_string(),
+                0 => "update(&mut x);".to_string(),
+                1 => "let task = spawn update(&mut x); yield(); task.join();".to_string(),
+                2 => "forward(&mut x);".to_string(),
+                3 => "sync_forward(&mut x);".to_string(),
+                4 => "deferred(&mut x);".to_string(),
+                5 => "let mut i = 0; while i < 3 { update(&mut x); i = i + 1; }".to_string(),
+                6 => "if true { update(&mut x); }".to_string(),
+                _ => "immediate(&mut x);".to_string(),
             };
             let source = format!(
-                "{update}\n                fn forward(x: &mut {ty}) {{ yield(); update(&x); }}\n                fn sync_update(x: &mut {ty}) {{ x = {updated}; }}\n                fn sync_forward(x: &mut {ty}) {{ yield(); sync_update(&x); }}\n                fn deferred(x: &mut {ty}) {{ defer {{ x = {updated}; }} yield(); }}\n                fn immediate(x: &mut {ty}) {{ x = {updated}; }}\n                fn main() {{ let mut x = {initial}; {body} println(x); }}"
+                "{update}\n                fn forward(x: &mut {ty}) {{ yield(); update(&mut x); }}\n                fn sync_update(x: &mut {ty}) {{ x = {updated}; }}\n                fn sync_forward(x: &mut {ty}) {{ yield(); sync_update(&mut x); }}\n                fn deferred(x: &mut {ty}) {{ defer {{ x = {updated}; }} yield(); }}\n                fn immediate(x: &mut {ty}) {{ x = {updated}; }}\n                fn main() {{ let mut x = {initial}; {body} println(x); }}"
             );
             let (out, ok) = compile_and_run(&source);
             assert!(ok, "type={ty}, shape={shape}: {out}");
@@ -244,7 +244,7 @@ fn async_mut_scalar_reference_alias_diagnostics() {
 
 #[test]
 fn async_mut_scalar_reference_heap_places_and_methods() {
-    let source = "import std::collections::Array;\n        class Box { pub value: i64; pub fn update(self, x: &mut f64) { yield(); gc_collect(); x = 4.25; } pub static fn flag(x: &mut bool) { yield(); x = true; } }\n        fn update(x: &mut i64) { yield(); gc_collect(); x = 81; }\n        fn main() { let b = new Box(42); let values: Array<i64> = [42]; let mut f = 2.5; let mut flag = false; update(&b.value); update(&values[0]); b.update(&f); Box::flag(&flag); println(b.value); println(values[0]); println(f); println(flag); }";
+    let source = "import std::collections::Array;\n        class Box { pub value: i64; pub fn update(self, x: &mut f64) { yield(); gc_collect(); x = 4.25; } pub static fn flag(x: &mut bool) { yield(); x = true; } }\n        fn update(x: &mut i64) { yield(); gc_collect(); x = 81; }\n        fn main() { let b = new Box(42); let values: Array<i64> = [42]; let mut f = 2.5; let mut flag = false; update(&mut b.value); update(&mut values[0]); b.update(&mut f); Box::flag(&mut flag); println(b.value); println(values[0]); println(f); println(flag); }";
     for mode in ["minor", "all", "relocate"] {
         let (out, ok) = compile_and_run_gc_stress_mode(source, mode);
         assert!(ok, "{mode}: {out}");
@@ -256,7 +256,7 @@ fn async_mut_scalar_reference_heap_places_and_methods() {
 fn async_mut_scalar_reference_pending_conflicts() {
     for place in ["x", "b.value", "values[0]"] {
         let source = format!(
-            "import std::collections::Array; class Box {{ pub value: i64; }} fn update(x: &mut i64) {{ yield(); x = 2; }} fn main() {{ let mut x = 1; let b = new Box(1); let values: Array<i64> = [1]; let a = spawn update(&{place}); let second = spawn update(&{place}); a.join(); second.join(); }}"
+            "import std::collections::Array; class Box {{ pub value: i64; }} fn update(x: &mut i64) {{ yield(); x = 2; }} fn main() {{ let mut x = 1; let b = new Box(1); let values: Array<i64> = [1]; let a = spawn update(&mut {place}); let second = spawn update(&mut {place}); a.join(); second.join(); }}"
         );
         let errors = compile_error_stderr(&source);
         assert!(errors.contains("E1706"), "{source}\n{errors}");
@@ -273,7 +273,7 @@ fn async_mut_scalar_reference_import_and_distinct_places() {
             ),
             (
                 "main.wi",
-                "import update::update; fn main() { let mut a = 1; let mut b = 2; update(&a, &b); println(a); println(b); }",
+                "import update::update; fn main() { let mut a = 1; let mut b = 2; update(&mut a, &mut b); println(a); println(b); }",
             ),
         ],
         "main.wi",
@@ -306,13 +306,13 @@ fn async_mut_scalar_reference_forwarding_chain() {
 fn async_mut_scalar_reference_preserves_diagnostics() {
     for (ty, initial, _, _) in SCALARS {
         for (body, code) in [
-            (format!("let x = {initial}; update(&x);"), "E1701"),
+            (format!("let x = {initial}; update(&mut x);"), "E1701"),
             (format!("let mut x = {initial}; update(x);"), "E1702"),
             (
-                format!("let mut x = {initial}; let task = spawn update(&x);"),
+                format!("let mut x = {initial}; let task = spawn update(&mut x);"),
                 "E1708",
             ),
-            (format!("update(&({initial}));"), "E1704"),
+            (format!("update(&mut ({initial}));"), "E1704"),
         ] {
             let errors = compile_error_stderr(&format!(
                 "fn update(x: &mut {ty}) {{ yield(); }} fn main() {{ {body} }}"
@@ -344,7 +344,7 @@ fn async_mut_scalar_reference_sync_overlap_diagnostics() {
 fn async_mut_scalar_reference_sync_after_discharge_and_distinct_places() {
     for (ty, initial, updated, expected) in SCALARS {
         let source = format!(
-            "fn update(x: &mut {ty}) {{ yield(); x = {updated}; }} fn sync_update(x: &mut {ty}) {{ x = {updated}; }} fn sync_read(x: &{ty}) -> {ty} {{ return x; }} fn main() {{ let mut x = {initial}; let mut y = {initial}; let task = spawn update(&x); sync_update(&y); let before = sync_read(&y); task.join(); sync_update(&x); let after = sync_read(&x); println(after); println(y); }}"
+            "fn update(x: &mut {ty}) {{ yield(); x = {updated}; }} fn sync_update(x: &mut {ty}) {{ x = {updated}; }} fn sync_read(x: &{ty}) -> {ty} {{ return x; }} fn main() {{ let mut x = {initial}; let mut y = {initial}; let task = spawn update(&mut x); sync_update(&mut y); let before = sync_read(&y); task.join(); sync_update(&mut x); let after = sync_read(&x); println(after); println(y); }}"
         );
         let (out, ok) = compile_and_run(&source);
         assert!(ok, "{source}\n{out}");
@@ -356,12 +356,12 @@ fn async_mut_scalar_reference_sync_after_discharge_and_distinct_places() {
 fn async_mut_scalar_reference_sync_import_overlap() {
     for pending in [true, false] {
         let middle = if pending {
-            "sync_update(&x); t.join();"
+            "sync_update(&mut x); t.join();"
         } else {
-            "t.join(); sync_update(&x);"
+            "t.join(); sync_update(&mut x);"
         };
         let main = format!(
-            "import writer::sync_update; fn update(x: &mut i64) {{ yield(); x = 2; }} fn main() {{ let mut x = 1; let t = spawn update(&x); {middle} println(x); }}"
+            "import writer::sync_update; fn update(x: &mut i64) {{ yield(); x = 2; }} fn main() {{ let mut x = 1; let t = spawn update(&mut x); {middle} println(x); }}"
         );
         let files = [
             (
@@ -418,7 +418,7 @@ fn async_scoped_borrow_scalar_paths() {
                 "c.finish().join();"
             };
             let source = format!(
-                "fn update(x: &mut {ty}) {{ yield(); x = {updated}; }} fn read(x: &{ty}) -> {ty} {{ yield(); return x; }} fn main() {{ let mut x = {initial}; let s = TaskScope::new(); {scope} c.add(spawn update(&x)); {finish} let y = read(&x); println(y); }}"
+                "fn update(x: &mut {ty}) {{ yield(); x = {updated}; }} fn read(x: &{ty}) -> {ty} {{ yield(); return x; }} fn main() {{ let mut x = {initial}; let s = TaskScope::new(); {scope} c.add(spawn update(&mut x)); {finish} let y = read(&x); println(y); }}"
             );
             let (out, ok) = compile_and_run(&source);
             assert!(ok, "{source}\n{out}");
@@ -443,7 +443,7 @@ fn async_scoped_borrow_return_rejected() {
 
 #[test]
 fn async_scoped_borrow_heap_and_imported_forwarding() {
-    let source = "import std::collections::Array;\n        class Box { pub value: i64; pub fn read(self, x: &i64) -> i64 { yield(); gc_collect(); return x; } }\n        fn update(x: &mut i64) { yield(); gc_collect(); x = x + 1; }\n        fn main() { let b = new Box(40); let values: Array<i64> = [41]; let s = TaskScope::new(); let c = s.child(); c.add(spawn update(&values[0])); let t = s.add(spawn b.read(&b.value)); s.finish().join(); println(t.join()); println(values[0]); }";
+    let source = "import std::collections::Array;\n        class Box { pub value: i64; pub fn read(self, x: &i64) -> i64 { yield(); gc_collect(); return x; } }\n        fn update(x: &mut i64) { yield(); gc_collect(); x = x + 1; }\n        fn main() { let b = new Box(40); let values: Array<i64> = [41]; let s = TaskScope::new(); let c = s.child(); c.add(spawn update(&mut values[0])); let t = s.add(spawn b.read(&b.value)); s.finish().join(); println(t.join()); println(values[0]); }";
     let (out, ok) = compile_and_run_gc_stress_mode(source, "relocate");
     assert!(ok, "{out}");
     assert_eq!(out, "40\n42\n");
@@ -451,11 +451,11 @@ fn async_scoped_borrow_heap_and_imported_forwarding() {
         &[
             (
                 "worker.wi",
-                "module worker; fn update(x: &mut i64) { yield(); x = x + 1; } pub fn scoped(x: &mut i64) { let s = TaskScope::new(); let c = s.child(); c.add(spawn update(&x)); s.finish().join(); }",
+                "module worker; fn update(x: &mut i64) { yield(); x = x + 1; } pub fn scoped(x: &mut i64) { let s = TaskScope::new(); let c = s.child(); c.add(spawn update(&mut x)); s.finish().join(); }",
             ),
             (
                 "main.wi",
-                "import worker::scoped; fn main() { let mut x = 41; let s = TaskScope::new(); s.add(spawn scoped(&x)); s.finish().join(); println(x); }",
+                "import worker::scoped; fn main() { let mut x = 41; let s = TaskScope::new(); s.add(spawn scoped(&mut x)); s.finish().join(); println(x); }",
             ),
         ],
         "main.wi",
@@ -489,7 +489,7 @@ fn async_borrow_unwind_scalar_matrix() {
                     "scope.finish().join();"
                 };
                 let source = format!(
-                    "fn worker(x: {mode} {ty}, ready: Channel<i64>) {{\n                        defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n                        defer {{ gc_collect(); println(x); }}\n                        defer {{ gc_collect(); {cleanup} }}\n                        {trigger}\n                    }}\n                    fn main() {{ let mut x = {initial}; let ready = Channel<i64>::new();\n                        let scope = TaskScope::new(); scope.add(spawn worker(&x, ready)); {join} println(x); }}"
+                    "fn worker(x: {mode} {ty}, ready: Channel<i64>) {{\n                        defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n                        defer {{ gc_collect(); println(x); }}\n                        defer {{ gc_collect(); {cleanup} }}\n                        {trigger}\n                    }}\n                    fn main() {{ let mut x = {initial}; let ready = Channel<i64>::new();\n                        let scope = TaskScope::new(); scope.add(spawn worker({mode} x, ready)); {join} println(x); }}"
                 );
                 let (out, ok) = compile_and_run(&source);
                 assert!(ok, "{ty}/{exit}/{mutable}: {out}");
@@ -534,7 +534,7 @@ fn async_borrow_unwind_heap_and_forwarding() {
                 "ready.recv(); s.cancel(); s.finish().join();"
             };
             let source = format!(
-                "import std::collections::Array;\n                class Box {{ pub value: i64; }}\n                fn cleanup(x: &mut i64) {{ gc_collect(); x = x + 1; }}\n                fn worker(x: &mut i64, ready: Channel<i64>) {{\n                    defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n                    defer {{ gc_collect(); println(x); }}\n                    defer {{ cleanup(&x); }}\n                    x = 40; yield(); {trigger}\n                }}\n                fn main() {{ let b = new Box(0); let values: Array<i64> = [0];\n                    let ready = Channel<i64>::new(); let s = TaskScope::new();\n                    s.add(spawn worker(&{place}, ready)); {join} println({place}); }}"
+                "import std::collections::Array;\n                class Box {{ pub value: i64; }}\n                fn cleanup(x: &mut i64) {{ gc_collect(); x = x + 1; }}\n                fn worker(x: &mut i64, ready: Channel<i64>) {{\n                    defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n                    defer {{ gc_collect(); println(x); }}\n                    defer {{ cleanup(&mut x); }}\n                    x = 40; yield(); {trigger}\n                }}\n                fn main() {{ let b = new Box(0); let values: Array<i64> = [0];\n                    let ready = Channel<i64>::new(); let s = TaskScope::new();\n                    s.add(spawn worker(&mut {place}, ready)); {join} println({place}); }}"
             );
             let (out, ok) = compile_and_run_gc_stress_mode(&source, "relocate");
             assert!(ok, "{place}/{exit}: {out}");
@@ -546,7 +546,7 @@ fn async_borrow_unwind_heap_and_forwarding() {
 #[test]
 fn async_borrow_unwind_unhandled_panic_keeps_older_defers() {
     let (out, ok) = compile_and_run_check_exit(
-        "fn worker(x: &mut i64) {\n            defer { gc_collect(); println(x); }\n            defer { x = 42; panic(\"cleanup-panic\"); }\n            yield(); panic(\"body-panic\");\n        }\n        fn main() { let mut x = 0; worker(&x); }",
+        "fn worker(x: &mut i64) {\n            defer { gc_collect(); println(x); }\n            defer { x = 42; panic(\"cleanup-panic\"); }\n            yield(); panic(\"body-panic\");\n        }\n        fn main() { let mut x = 0; worker(&mut x); }",
     );
     assert!(!ok, "{out}");
     assert!(out.lines().any(|line| line == "42"), "{out}");
@@ -622,7 +622,7 @@ fn async_mut_sync_preemption_fairness_and_storage() {
             _ => "x > 0",
         };
         let source = format!(
-            "fn heavy(x: &mut {ty}, started: AtomicBool, done: AtomicBool) {{\n            x = {update}; started.store(true);\n            while !done.load() {{ x = {update}; }}\n        }}\n        fn work(x: &mut {ty}, started: AtomicBool, done: AtomicBool) -> bool {{\n            heavy(&x, started, done); yield(); return {check};\n        }}\n        fn main() {{ let mut x = {initial}; let started = AtomicBool::new(false); let done = AtomicBool::new(false);\n            let t = spawn work(&x, started, done); while !started.load() {{ yield(); }}\n            done.store(true); let result = t.join(); println(result); println({check}); }}"
+            "fn heavy(x: &mut {ty}, started: AtomicBool, done: AtomicBool) {{\n            x = {update}; started.store(true);\n            while !done.load() {{ x = {update}; }}\n        }}\n        fn work(x: &mut {ty}, started: AtomicBool, done: AtomicBool) -> bool {{\n            heavy(&mut x, started, done); yield(); return {check};\n        }}\n        fn main() {{ let mut x = {initial}; let started = AtomicBool::new(false); let done = AtomicBool::new(false);\n            let t = spawn work(&mut x, started, done); while !started.load() {{ yield(); }}\n            done.store(true); let result = t.join(); println(result); println({check}); }}"
         );
         let project = TestProject::new("mut_sync_fair", &[("main.wi", &source)]);
         let compiled = project.compile("main.wi");
@@ -665,13 +665,13 @@ fn async_mut_sync_preemption_cancel_releases_lock_and_borrow() {
             defer { x = x + 1; println("async defer"); }
             lock m as mut value {
                 value = 7;
-                heavy(&x, started);
+                heavy(&mut x, started);
                 println("unreachable");
             }
         }
         fn main() {
             let mut x = 0; let m = Mutex::new(0); let started = AtomicBool::new(false);
-            let scope = TaskScope::new(); scope.add(spawn work(&x, started, m));
+            let scope = TaskScope::new(); scope.add(spawn work(&mut x, started, m));
             while !started.load() { yield(); }
             scope.cancel(); scope.finish().join();
             println(x); lock m as value { println(value); }
@@ -714,7 +714,7 @@ fn async_mut_sync_preemption_nested_heap_and_repeated_calls() {
     for count in [1, 8, 32] {
         for place in ["x", "b.value", "values[0]"] {
             let source = format!(
-                "import std::collections::Array;\n                class Box {{ pub value: i64; }}\n                fn heavy(x: &mut i64, depth: i64) {{\n                    if depth > 1 {{ heavy(&x, depth - 1); }}\n                    let mut i = 0; while i < 1000 {{ x = x + 1; i = i + 1; }}\n                    gc_collect();\n                }}\n                fn work(x: &mut i64) {{\n                    let mut i = 0; while i < {count} {{ heavy(&x, {count}); yield(); i = i + 1; }}\n                }}\n                fn main() {{ let mut x = 0; let b = new Box(0); let values: Array<i64> = [0];\n                    work(&{place}); println({place}); }}"
+                "import std::collections::Array;\n                class Box {{ pub value: i64; }}\n                fn heavy(x: &mut i64, depth: i64) {{\n                    if depth > 1 {{ heavy(&mut x, depth - 1); }}\n                    let mut i = 0; while i < 1000 {{ x = x + 1; i = i + 1; }}\n                    gc_collect();\n                }}\n                fn work(x: &mut i64) {{\n                    let mut i = 0; while i < {count} {{ heavy(&mut x, {count}); yield(); i = i + 1; }}\n                }}\n                fn main() {{ let mut x = 0; let b = new Box(0); let values: Array<i64> = [0];\n                    work(&mut {place}); println({place}); }}"
             );
             let (out, ok) = super::super::support::compile_and_run_with_runtime_env(
                 &source,
@@ -741,10 +741,10 @@ fn async_reference_gate_b9_example_and_unsupported_types() {
     for ty in ["Choice", "Readable", "Option<String>", "fn(i64) -> i64"] {
         for mode in ["&", "&mut"] {
             for (declaration, call) in [
-                (format!("fn read(x: {mode} {ty}) {{}}"), "read(&x)"),
+                (format!("fn read(x: {mode} {ty}) {{}}"), "read(&mut x)"),
                 (
                     format!("class Reader {{ pub fn read(self, x: {mode} {ty}) {{}} }}"),
-                    "new Reader().read(&x)",
+                    "new Reader().read(&mut x)",
                 ),
             ] {
                 let source = format!(

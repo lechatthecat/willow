@@ -3153,7 +3153,7 @@ fn e56_widening_let_annotation_ineligible() {
 fn e57_reference_param_method_eligible() {
     let src = "class Counter { pub n: i64; \
                    pub fn bump(self, v: &mut i64) { v = v + 1; } } \
-                   fn f(c: Counter) -> i64 { let mut k = 1; c.bump(&k); return k; }";
+                   fn f(c: Counter) -> i64 { let mut k = 1; c.bump(&mut k); return k; }";
     assert!(
         eligible_lenient(src, "f", &["f"]),
         "{:?}",
@@ -4047,7 +4047,7 @@ fn checked_lowering_diags(src: &str) -> Vec<crate::diagnostics::Diagnostic> {
 #[test]
 fn k24_reference_argument_reaches_the_lir() {
     let src = "fn bump(x: &mut i64) { x = x + 1; } \
-                   fn f() -> i64 { let mut x = 1; bump(&x); return x; }";
+                   fn f() -> i64 { let mut x = 1; bump(&mut x); return x; }";
     let diags = checked_lowering_diags(src);
     assert!(diags.is_empty(), "reference lowering failed: {diags:?}");
     assert!(
@@ -8836,7 +8836,7 @@ fn nonnegative_induction_proof_matrix() {
         ),
         (
             "mutable reference",
-            "let mut i = 0; while i < n { g(&i); i = i + 1; }",
+            "let mut i = 0; while i < n { g(&mut i); i = i + 1; }",
             false,
         ),
         (

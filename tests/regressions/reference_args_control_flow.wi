@@ -31,7 +31,7 @@ fn main() {
     let mut running = 0;
     let mut i = 1;
     while i <= 4 {
-        add(&running, i);
+        add(&mut running, i);
         i = i + 1;
     }
     println(running);
@@ -40,9 +40,9 @@ fn main() {
     // still name the same storage.
     let mut bonus = 5;
     if running > 5 {
-        add(&bonus, running);
+        add(&mut bonus, running);
     } else {
-        add(&bonus, 1);
+        add(&mut bonus, 1);
     }
     println(bonus);
 
@@ -50,18 +50,18 @@ fn main() {
     let basket = new Basket([2, 4, 6], 0);
     let mut slot = 0;
     while slot < 3 {
-        add(&basket.total, basket.items[slot]);
+        add(&mut basket.total, basket.items[slot]);
         slot = slot + 1;
     }
     println(basket.total);
-    restock(&basket.items[1]);
+    restock(&mut basket.items[1]);
     println(basket.items[1]);
 
     // Floats take the same path as integers.
     let mut price = 12.0;
     let mut round = 0;
     while round < 2 {
-        halve(&price);
+        halve(&mut price);
         round = round + 1;
     }
     println(price);
@@ -72,7 +72,7 @@ fn main() {
     let mut step = 1;
     while step <= 3 {
         let mut portion = 1;
-        add(&portion, step);
+        add(&mut portion, step);
         tally = tally + portion;
         step = step + 1;
     }

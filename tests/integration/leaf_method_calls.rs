@@ -144,7 +144,7 @@ class B implements Work {
     pub fn update(self, n: &mut i64) { n = n + 3; }
     pub fn value(self, x: f64) -> f64 { return x * 2.0; }
 }
-fn run(w: Work) { let mut n = 10; w.update(&n); println(n); println(w.value(1.5)); }
+fn run(w: Work) { let mut n = 10; w.update(&mut n); println(n); println(w.value(1.5)); }
 fn main() { run(new A()); run(new B()); }
 "#;
     let (out, ok) = compile_and_run_release(source);
@@ -528,7 +528,7 @@ fn replace(slot: &mut Item) -> i64 { slot = new Item("new"); gc_collect(); retur
 fn allocate() -> i64 { gc_collect(); return 8; }
 fn main() {
     let mut x = new Item("old");
-    println(x.get(replace(&x)));
+    println(x.get(replace(&mut x)));
     println(x.same().get(allocate()));
     let v: View = new Item("interface");
     println(v.get(allocate()));

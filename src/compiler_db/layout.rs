@@ -120,6 +120,7 @@ pub(crate) fn is_gc_managed(ty: &Type, named: impl FnOnce(TypeId) -> bool) -> bo
         | Type::F64
         | Type::Bool
         | Type::Void
+        | Type::Reference(_, _)
         | Type::Never => false,
     }
 }

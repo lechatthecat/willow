@@ -265,7 +265,7 @@ fn bump(x: &mut i64) {
 fn main() {
     let mut n = 1;
     println(read(&n));
-    bump(&n);
+    bump(&mut n);
 }
 "#;
     fs::write(&src_path, source).unwrap();
@@ -312,7 +312,7 @@ fn increment(x: &mut i64) {
 
 fn main() {
     let mut xs: Array<i64> = [1];
-    increment(&xs[3]);
+    increment(&mut xs[3]);
 }
 "#;
     let (out, ok) = compile_and_run_with_env(src, &[]);

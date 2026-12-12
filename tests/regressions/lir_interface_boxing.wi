@@ -237,7 +237,7 @@ fn main() {
     println(describe(pairedUp("delta", 9)));
 
     let mut entries: Array<Named> = [wrapped("one"), tagged(2)];
-    println(collected(&entries, "three", 4));
+    println(collected(&mut entries, "three", 4));
     println(listed(new Roster(entries)));
 
     // `main` itself is on the LIR path, so it may not call `.name()` on a

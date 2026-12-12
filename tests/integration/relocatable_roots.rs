@@ -663,7 +663,7 @@ class Holder {
 
     // A method passes its own (young, moving) receiver's field.
     pub fn bump_own(self) -> i64 {
-        add_after_churn(&self.count, 3);
+        add_after_churn(&mut self.count, 3);
         return self.count;
     }
 }
@@ -723,7 +723,7 @@ fn forward(x: &mut i64, depth: i64) {
         x = x + 100;
         return;
     }
-    forward(&x, depth - 1);
+    forward(&mut x, depth - 1);
     churn(1);
 }
 fn spread(lo: &mut i64, hi: &mut i64) {
@@ -759,83 +759,83 @@ fn fresh() -> Holder {
 fn main() {
     // 1. i64 field of a young object.
     let h = fresh();
-    add_after_churn(&h.count, 1);
+    add_after_churn(&mut h.count, 1);
     println(h.count);
     // 2. Managed String field rebound to a young string.
-    rename(&h.label);
+    rename(&mut h.label);
     println(h.label);
     // 3. Object field replaced through `&mut`.
-    replace_node(&h.node, 55);
+    replace_node(&mut h.node, 55);
     println(h.node.value);
     // 4. Shared object-field reference read after collections.
     println(read_node(&h.node));
     // 5. Two fields of one owner in one call.
-    spread(&h.lo, &h.hi);
+    spread(&mut h.lo, &mut h.hi);
     println(h.lo * 100 + h.hi);
     // 6. Scalar array element.
     let mut nums: Array<i64> = [1, 2, 3];
-    add_after_churn(&nums[2], 30);
+    add_after_churn(&mut nums[2], 30);
     println(nums[2]);
     // 7. Managed array element replaced.
     let mut nodes: Array<Node> = [new Node(1), new Node(2)];
-    replace_node(&nodes[1], 22);
+    replace_node(&mut nodes[1], 22);
     println(nodes[1].value);
     // 8. String array element.
     let mut names: Array<String> = ["a" + "b", "c" + "d"];
-    rename(&names[0]);
+    rename(&mut names[0]);
     println(names[0]);
     // 9. Element popped through an alias, then stored through the reference.
     let mut stack: Array<Node> = [new Node(1), new Node(2), new Node(3)];
-    println(pop_then_store(stack, &stack[2]));
+    println(pop_then_store(stack, &mut stack[2]));
     println(stack.len());
     stack.push(new Node(4));
     println(stack[2].value);
     // 10. Inline scalar pair element.
     let mut opts: Array<Option<i64>> = [Option::None, Option::Some(1)];
-    set_opt(&opts[0], 9);
+    set_opt(&mut opts[0], 9);
     println(opts[0].unwrap());
     // 11. Plain stack local.
     let mut n = 5;
-    add_after_churn(&n, 2);
+    add_after_churn(&mut n, 2);
     println(n);
     // 12. Managed stack local.
     let mut text = "lo" + "cal";
-    rename(&text);
+    rename(&mut text);
     println(text);
     // 13. Forwarding chain and recursion.
     let k = fresh();
-    forward(&k.count, 12);
+    forward(&mut k.count, 12);
     println(k.count);
     // 14. Interface (virtual) call with a field reference.
     let stepper: Stepper = new Step(6);
-    stepper.nudge(&k.lo);
+    stepper.nudge(&mut k.lo);
     println(k.lo);
     // 15. Constructor reference argument on a young field.
-    let c = new Counter(&k.hi);
+    let c = new Counter(&mut k.hi);
     println(c.start + k.hi);
     // 16. Method passing its own receiver's field.
     println(k.bump_own());
     // 17. Several references, shared and mutable, into different owners.
     let a = fresh();
     let b = fresh();
-    println(twice(&a.lo, &b.hi, &k.count));
+    println(twice(&mut a.lo, &mut b.hi, &k.count));
     println(a.lo + b.hi);
     // 18. Element of an array held in a field.
-    replace_node(&h.items[0], 77);
+    replace_node(&mut h.items[0], 77);
     println(h.items[0].value);
     // 19. Shared scalar reference read after collections.
     println(read_after_churn(&h.items[1].value));
     // 20. Same call repeated in a loop: roots stay balanced.
     let mut i = 0;
     while i < 50 {
-        add_after_churn(&h.count, 1);
+        add_after_churn(&mut h.count, 1);
         i = i + 1;
     }
     println(h.count);
     // 21. Reference into an object created in this statement's operands.
     let mut total = 0;
     let fresh_holder = fresh();
-    total = total + twice(&fresh_holder.lo, &fresh_holder.hi, &n);
+    total = total + twice(&mut fresh_holder.lo, &mut fresh_holder.hi, &n);
     println(total);
 }
 "#;
@@ -895,16 +895,16 @@ fn step(base: i64) -> i64 {
     let mut local = base;
     let holder = new Node(base);
     let mut slot = new Node(1);
-    bump(&local, 1);
+    bump(&mut local, 1);
     sleep(0);
-    bump(&holder.value, 2);
-    replace(&slot, base * 3);
+    bump(&mut holder.value, 2);
+    replace(&mut slot, base * 3);
     sleep(0);
     return local + holder.value + slot.value;
 }
 fn main() {
     let mut n = 10;
-    bump(&n, 5);
+    bump(&mut n, 5);
     sleep(0);
     println(n);
     let a = spawn step(1);
@@ -912,7 +912,7 @@ fn main() {
     println(a.join());
     println(b.join());
     let mut kept = new Node(7);
-    replace(&kept, 70);
+    replace(&mut kept, 70);
     sleep(0);
     println(kept.value);
 }

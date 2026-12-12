@@ -89,16 +89,16 @@ fn main() {
     // A reference argument through a module call reports BOTH the reference it
     // was passed and the frame it was called from.
     let mut n = 0;
-    trace::bump(&n);
+    trace::bump(&mut n);
     println(n);
-    trace::bump(&n);
+    trace::bump(&mut n);
     println(n);
     if true {
         defer match recover() {
             Some(info) => println("bump: " + info.message),
             None => {}
         }
-        trace::bump(&n);
+        trace::bump(&mut n);
         println("not reached");
     }
 

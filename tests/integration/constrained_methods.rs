@@ -207,10 +207,10 @@ fn cell(xs: &mut Array<Cell>) -> Cell {
 }
 fn main() {
     let mut xs: Array<i64> = [];
-    receiver(xs).push(argument(&xs));
+    receiver(xs).push(argument(&mut xs));
     println(xs.to_string());
     let mut cells = [new Cell("first")];
-    cells.push(cell(&cells));
+    cells.push(cell(&mut cells));
     gc_collect();
     println(cells.len());
     println(cells[0].text);

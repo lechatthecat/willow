@@ -513,7 +513,9 @@ fn suggestions_branch_and_declared_loan_work_scales() {
                 let bindings = (0..n)
                     .map(|i| format!("let mut x{i}=0;"))
                     .collect::<String>();
-                let calls = (0..n).map(|i| format!("nop(&x{i});")).collect::<String>();
+                let calls = (0..n)
+                    .map(|i| format!("nop(&mut x{i});"))
+                    .collect::<String>();
                 format!("fn nop(x:&mut i64){{}} fn subject(){{{bindings}{calls}}} fn main(){{}}")
             } else {
                 let branches = if shape == "nested" {
@@ -614,9 +616,9 @@ fn suggestions_argument_access_phase_work_scales() {
                     .map(|i| format!("get(&x{i})"))
                     .collect::<Vec<_>>()
                     .join(" & ");
-                format!("{declarations}id({reads});set(&x0);")
+                format!("{declarations}id({reads});set(&mut x0);")
             } else {
-                format!("let mut x=1;{}", "id(get(&x));set(&x);".repeat(n))
+                format!("let mut x=1;{}", "id(get(&x));set(&mut x);".repeat(n))
             };
             std::fs::write(
                 &path,
@@ -665,7 +667,7 @@ fn suggestions_generic_and_field_work_scales() {
                 let arguments = vec!["0"; n].join(",");
                 if shape == "siblings" {
                     let calls = (0..n)
-                        .map(|i| format!("set(&x.field{i});"))
+                        .map(|i| format!("set(&mut x.field{i});"))
                         .collect::<String>();
                     format!(
                         "class Wide{{{fields}}} fn set(x:&mut i64){{x=7;}} fn subject(){{let x=new Wide({arguments});{calls}}} fn main(){{}}"
@@ -714,7 +716,9 @@ fn suggestions_storage_slot_and_assignment_work_scales() {
                 let declarations = (0..n)
                     .map(|i| format!("let mut x{i}=\"a\";"))
                     .collect::<String>();
-                let calls = (0..n).map(|i| format!("set(&x{i});")).collect::<String>();
+                let calls = (0..n)
+                    .map(|i| format!("set(&mut x{i});"))
+                    .collect::<String>();
                 format!(
                     "fn set(x:&mut String){{x=\"ok\";}} fn subject(){{{declarations}{calls}}} fn main(){{}}"
                 )
@@ -825,8 +829,8 @@ fn suggestions_argument_snapshot_work_scales() {
     for shape in ["arguments", "versions", "loans"] {
         for n in [8_usize, 32, 128] {
             let body=match shape {
-                "arguments"=>format!("let mut a=new Cell(0);let b=new Cell(1);early(a,{});put(b);",(0..n).map(|_|"replace(&a,b)").collect::<Vec<_>>().join(" & ")),
-                "versions"=>(0..n).map(|i|format!("let mut a{i}=new Cell(0);let b{i}=new Cell(1);early(a{i},replace(&a{i},b{i}));put(b{i});")).collect(),
+                "arguments"=>format!("let mut a=new Cell(0);let b=new Cell(1);early(a,{});put(b);",(0..n).map(|_|"replace(&mut a,b)").collect::<Vec<_>>().join(" & ")),
+                "versions"=>(0..n).map(|i|format!("let mut a{i}=new Cell(0);let b{i}=new Cell(1);early(a{i},replace(&mut a{i},b{i}));put(b{i});")).collect(),
                 _=>(0..n).map(|i|format!("let a{i}=new Cell(0);hold(a{i});let v{i}=id(a{i}.value);")).collect(),
             };
             std::fs::write(&path,format!("class Cell{{pub value:i64;}} fn replace(x:&mut Cell,y:Cell)->i64{{x=y;return 0;}} fn early(x:Cell,n:i64){{x.value=8;}} fn put(x:Cell){{x.value=7;}} fn hold(x:Cell){{}} fn id(n:i64)->i64{{return n;}} fn subject(){{{body}}} fn main(){{}}" )).unwrap();

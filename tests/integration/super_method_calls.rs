@@ -192,13 +192,13 @@ open class A {
 }
 class B extends A {
     pub override fn add(self, a: i64, out: &mut i64) {
-        super.add(a * 2, &out);
+        super.add(a * 2, &mut out);
         out = out * 10;
     }
 }
 fn main() {
     let mut x = 1;
-    new B().add(3, &x);
+    new B().add(3, &mut x);
     println(x);
 }
 "#,

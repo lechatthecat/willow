@@ -1551,15 +1551,6 @@ impl TypeChecker {
         }
     }
 
-    pub(super) fn reject_reference_function_value(&mut self, name: &str, span: Span) {
-        self.push(Self::error_at(
-            ErrorCode::E1012,
-            format!("`{name}` has reference parameters and cannot be used as a function value"),
-            span,
-            "function value signatures accept value parameters only",
-        ).with_help("call this function directly, or use a value-parameter lambda that calls it with explicit references"));
-    }
-
     fn check_variable_value(&mut self, expr: &Expr, name: &str, span: &Span) -> Type {
         if name == "this" {
             self.push_legacy_this_error(*span);
@@ -1615,16 +1606,12 @@ impl TypeChecker {
             if info.constant.is_some() {
                 return info.return_type.clone();
             }
-            let params = info.params.clone();
             let ret = info.return_type.clone();
-            if info
+            let params: Vec<_> = info
                 .param_infos
                 .iter()
-                .any(|param| matches!(param.mode, ParamMode::Reference { .. }))
-            {
-                self.reject_reference_function_value(name, *span);
-                return Self::error_type();
-            }
+                .map(|param| param.ty.clone().with_parameter_mode(&param.mode))
+                .collect();
             // A builtin is lowered inline at each call site, so it has no
             // address to take. Builtins are the functions without a source
             // declaration; a few are defined as real functions.

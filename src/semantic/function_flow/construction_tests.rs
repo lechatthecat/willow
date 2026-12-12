@@ -13,7 +13,7 @@ fn function_flow_storage_constraint_construction_is_linear() {
     let base = FunctionId::method(TypeId::local("Base"), "init");
     let callback = Type::Fn(vec![Type::I64], Box::new(Type::I64));
     for count in [8, 32, 128, 512] {
-        let block = "if true { let a=[safe]; replace(&a[0]); a.push(slow); super.init(slow); let f=a[0]; f(1); }";
+        let block = "if true { let a=[safe]; replace(&mut a[0]); a.push(slow); super.init(slow); let f=a[0]; f(1); }";
         let source = format!("fn run() {{ {} }}", block.repeat(count));
         let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
         let (program, errors) = crate::parser::Parser::new(tokens).parse();

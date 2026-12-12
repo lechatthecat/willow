@@ -34,8 +34,8 @@ interface Scale extends Base {
     // A default body forwards its own reference parameter to another slot, so
     // the caller's address is handed on a second time.
     fn double(self, value: &mut i64) {
-        self.nudge(&value);
-        self.nudge(&value);
+        self.nudge(&mut value);
+        self.nudge(&mut value);
     }
 }
 
@@ -102,7 +102,7 @@ class Cell {
 // runs, and the write lands in this function's own local either way.
 fn shifted(s: Scale, start: i64) -> i64 {
     let mut x = start;
-    s.nudge(&x);
+    s.nudge(&mut x);
     return x;
 }
 
@@ -112,7 +112,7 @@ fn main() {
 
     // A `&mut` parameter writes back into the caller's local.
     let mut x = 10;
-    step.nudge(&x);
+    step.nudge(&mut x);
     println(x);
 
     // A `&` parameter reads through the pointer and leaves the place alone.
@@ -124,40 +124,40 @@ fn main() {
 
     // The inherited slot keeps its mode through `extends`.
     let base: Base = jump;
-    base.nudge(&x);
+    base.nudge(&mut x);
     println(x);
 
     // Two `&mut` parameters in one call, naming distinct places.
     let mut lo = 10;
     let mut hi = 20;
-    step.spread(&lo, &hi);
+    step.spread(&mut lo, &mut hi);
     println(lo);
     println(hi);
 
     // A GC-managed place: the callee stores a freshly allocated String into
     // the caller's slot.
     let mut label = "name";
-    step.rename(&label);
-    jump.rename(&label);
+    step.rename(&mut label);
+    jump.rename(&mut label);
     println(label);
 
     // A field and an array element are places too.
     let cell = new Cell(1);
-    step.nudge(&cell.n);
+    step.nudge(&mut cell.n);
     println(cell.n);
 
     let mut xs: Array<i64> = [1, 2];
-    jump.nudge(&xs[1]);
+    jump.nudge(&mut xs[1]);
     println(xs[0]);
     println(xs[1]);
 
     // The default body forwards the reference; `Jump` overrides it.
     let mut a = 1;
-    step.double(&a);
+    step.double(&mut a);
     println(a);
 
     let mut b = 2;
-    jump.double(&b);
+    jump.double(&mut b);
     println(b);
 
     // Dispatch chosen at run time, twice over the same helper.

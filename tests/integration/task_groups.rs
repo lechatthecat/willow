@@ -379,9 +379,9 @@ fn main() {
 #[test]
 fn task_groups_borrowed_callback_local_cannot_escape_or_be_released_by_alias() {
     for body in [
-        "let mut x = 0; scope.add(spawn borrow(&x));",
-        "let mut x = 0; scope.add(spawn borrow(&x)); return;",
-        "let mut x = 0; let alias = scope; alias.add(spawn borrow(&x)); scope.finish().join();",
+        "let mut x = 0; scope.add(spawn borrow(&mut x));",
+        "let mut x = 0; scope.add(spawn borrow(&mut x)); return;",
+        "let mut x = 0; let alias = scope; alias.add(spawn borrow(&mut x)); scope.finish().join();",
     ] {
         let (ok, stderr) = compile_with_compiler_env(
             &format!(
@@ -402,7 +402,7 @@ fn borrow(x: &mut i64) { x = 42; }
 fn main() {
     group(|scope: TaskScope| {
         let mut x = 0;
-        let task = spawn borrow(&x);
+        let task = spawn borrow(&mut x);
         task.join();
         scope.add(task);
         println(x);

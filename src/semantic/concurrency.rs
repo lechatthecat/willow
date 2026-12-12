@@ -1071,7 +1071,7 @@ fn run(t: Task<i64>) {
                         let body = (0..count)
                             .map(|i| {
                                 format!(
-                                    "let mut x{i} = {i}; let t{i} = spawn {callee}(&x{i}); {}",
+                                    "let mut x{i} = {i}; let t{i} = spawn {callee}({mode} x{i}); {}",
                                     if joined {
                                         format!("t{i}.join();")
                                     } else {
@@ -1110,7 +1110,7 @@ fn run(t: Task<i64>) {
 
     #[test]
     fn method_function_pointer_reference_keeps_spawn_capture_obligations() {
-        let source = "class Reader { pub fn read(self, x: &mut fn(i64) -> i64) { yield(); } } fn run(f: fn(i64) -> i64) { let mut value = f; let reader = new Reader(); let t = spawn reader.read(&value); t.join(); }";
+        let source = "class Reader { pub fn read(self, x: &mut fn(i64) -> i64) { yield(); } } fn run(f: fn(i64) -> i64) { let mut value = f; let reader = new Reader(); let t = spawn reader.read(&mut value); t.join(); }";
         let errors = checked_borrow_errors(source);
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert_eq!(errors[0].code, ErrorCode::E2402);

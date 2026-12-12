@@ -8,6 +8,7 @@ impl Parser {
     pub(super) fn parse_type(&mut self) -> Result<Type, Diagnostic> {
         enum Frame {
             Generic(String, Vec<Type>),
+            Reference(bool),
             FixedArray,
             Tuple(Vec<Type>),
             Params(bool, Vec<Type>),
@@ -67,6 +68,12 @@ impl Parser {
                 });
             }
             let mut value = match self.peek_kind().clone() {
+                TokenKind::Ampersand if matches!(frames.last(), Some(Frame::Params(..))) => {
+                    self.advance();
+                    let mutable = self.eat(TokenKind::Mut);
+                    frames.push(Frame::Reference(mutable));
+                    continue;
+                }
                 TokenKind::LBracket => {
                     self.advance();
                     frames.push(Frame::FixedArray);
@@ -195,6 +202,9 @@ impl Parser {
                 }
                 match frames.pop() {
                     None => return Ok(value),
+                    Some(Frame::Reference(mutable)) => {
+                        value = Type::Reference(Box::new(value), mutable);
+                    }
                     Some(Frame::FixedArray) => {
                         self.expect(TokenKind::Semicolon)?;
                         let TokenKind::Integer(size) = self.peek_kind().clone() else {

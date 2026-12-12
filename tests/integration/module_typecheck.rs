@@ -780,7 +780,7 @@ fn module_typecheck_27_e1701_fix_points_into_the_module() {
 
 pub fn run() {
     let n = 1;
-    increment(&n);
+    increment(&mut n);
 }
 ",
         ),

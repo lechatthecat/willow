@@ -10,7 +10,7 @@ fn main() {
     let mut xs: Array<i64> = [];
     let mut i = 0;
     while i < 100 { xs.push(i); i = i + 1; }
-    update(&xs);
+    update(&mut xs);
     println(xs[0]);
     let flags = [false];
     flags[0] = true;

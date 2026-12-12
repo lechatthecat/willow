@@ -19,6 +19,6 @@ fn main() {
     while i < 16 { a.push(new Number(7)); i += 1; }
     let snapshot = a.freeze();
     println(a[0].get()); println(snapshot[0].get());
-    replace(&a[0], grow(&a));
+    replace(&mut a[0], grow(&mut a));
     gc_collect(); println(a[0].get());
 }

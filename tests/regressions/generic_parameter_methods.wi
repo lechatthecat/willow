@@ -8,8 +8,8 @@ class Values<T> {
 }
 fn main() {
     let mut numbers = [5, 6];
-    println(last(&numbers));
+    println(last(&mut numbers));
     println(new Values<String>(["hello"]).last());
     let mut optional: Array<Option<i64>> = [Some(9)];
-    println(last<Option<i64>>(&optional).unwrap());
+    println(last<Option<i64>>(&mut optional).unwrap());
 }

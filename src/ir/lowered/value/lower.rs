@@ -462,8 +462,7 @@ fn scalar<'e>(
             plan.snapshots = true;
             matches!(&callee.ty, Type::Fn(params, result) | Type::Closure(params, result)
                 if **result == node.ty && params.len() == args.len()
-                    && !args.iter().any(|arg| matches!(arg.kind, HirExprKind::ReferenceArg { .. }))
-                    && params.iter().zip(args).all(|(ty, arg)| argument_coercible(ty, arg, callables.resolution)))
+                    && params.iter().zip(args).all(|(ty, arg)| matches!(ty, Type::Reference(..)) == matches!(arg.kind, HirExprKind::ReferenceArg { .. }) && argument_coercible(ty.parameter_value_type(), arg, callables.resolution)))
         }
         HirExprKind::Call { callee, binding, args } => {
             // The structural pass has no declaration table. A spelling such
@@ -474,9 +473,8 @@ fn scalar<'e>(
             if binding.is_local() {
                 let Some(local) = plan.local_callee(*callee, names) else { return false };
                 matches!(&locals[local.0 as usize].ty, Type::Fn(params, result) | Type::Closure(params, result)
-                    if !args.iter().any(|arg| matches!(arg.kind, HirExprKind::ReferenceArg { .. }))
-                        && **result == node.ty && params.len() == args.len()
-                        && params.iter().zip(args).all(|(ty, arg)| argument_coercible(ty, arg, callables.resolution)))
+                    if **result == node.ty && params.len() == args.len()
+                        && params.iter().zip(args).all(|(ty, arg)| matches!(ty, Type::Reference(..)) == matches!(arg.kind, HirExprKind::ReferenceArg { .. }) && argument_coercible(ty.parameter_value_type(), arg, callables.resolution)))
             } else if let Some(sig) = callables.signatures.get(callee) {
                 sig.returns(&node.ty) && plan.check_parameters(sig.params.iter().map(Cow::Borrowed), args, callables.resolution)
             } else {
@@ -1160,7 +1158,7 @@ mod tests {
     #[test]
     fn array_reference_owner_is_captured_before_later_argument_cfg() {
         let program = program(
-            "fn write(value: &mut i64, ignored: i64) { value = 9; } fn f(c: bool) { let a = [1]; write(&a[0], c ? gc_allocated_bytes() : 0); }",
+            "fn write(value: &mut i64, ignored: i64) { value = 9; } fn f(c: bool) { let a = [1]; write(&mut a[0], c ? gc_allocated_bytes() : 0); }",
         );
         let function = program
             .functions

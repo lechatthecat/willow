@@ -541,7 +541,7 @@ impl TypeChecker {
             | Type::Void
             | Type::Never
             | Type::Fn(_, _) => true,
-            Type::Closure(_, _) => false,
+            Type::Closure(_, _) | Type::Reference(_, _) => false,
 
             Type::Generic(name, args) => match Builtin::from_name(name) {
                 // Immutable: Send iff args Send, Sync iff args Sync (the frozen

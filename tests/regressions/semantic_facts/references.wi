@@ -6,8 +6,8 @@ fn main() {
     let array = [2];
     println(read(&local));
     println(read(&array[0]));
-    write(&local);
-    write(&array[0]);
+    write(&mut local);
+    write(&mut array[0]);
     println(local);
     println(array[0]);
 }

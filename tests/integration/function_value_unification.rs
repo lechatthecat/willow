@@ -45,7 +45,7 @@ fn main() {
     println(nested(false));
     println(shadow(eleven));
     let mut a = [0];
-    store(&a, 3);
+    store(&mut a, 3);
     println(a[0]);
     println(loop_call(eleven));
     deferred(eleven);

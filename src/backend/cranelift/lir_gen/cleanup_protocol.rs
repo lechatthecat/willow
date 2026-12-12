@@ -122,6 +122,7 @@ fn analyze(function: &LirFunction) -> Analysis {
                         }
                         V::DirectCall { args, .. }
                         | V::StartTask { args, .. }
+                        | V::IndirectCall { args, .. }
                         | V::StaticCall { args, .. }
                         | V::MethodCall { args, .. }
                         | V::ConstructorCall { args, .. }

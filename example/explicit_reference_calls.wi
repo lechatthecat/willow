@@ -1,0 +1,19 @@
+// Mutation is visible at every call site, including indirect and spawned calls.
+fn increment(value: &mut i64) { value = value + 1; }
+fn read(value: &i64) -> i64 { return value; }
+fn invoke(action: fn(&mut i64), value: &mut i64) { action(&mut value); }
+fn later(value: &mut i64) { yield(); increment(&mut value); }
+
+fn main() {
+    let mut value = 40;
+    let action = increment;
+    action(&mut value);
+    invoke(|slot: &mut i64| { slot = slot + 1; }, &mut value);
+    println(read(&value)); // 42
+    println(read(&mut value)); // read-only reborrow, also 42
+    let scope = TaskScope::new();
+    let work: fn(&mut i64) = later;
+    scope.add(spawn work(&mut value));
+    scope.finish().join();
+    println(value); // 43
+}

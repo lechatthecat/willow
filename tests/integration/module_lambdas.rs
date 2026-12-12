@@ -509,7 +509,7 @@ import calc;
 
 fn main() {
     let mut total = 0;
-    println(calc::deferred(21, &total));
+    println(calc::deferred(21, &mut total));
     println(total);
 }
 "#;

@@ -1094,7 +1094,7 @@ impl TypeChecker {
                         self.push_unexpected_reference_arg(&param.ty, aty, arg.span);
                     }
                     (ParamMode::Reference { .. }, CallArgMode::Value) => {
-                        self.push_missing_reference_arg(arg);
+                        self.push_missing_reference_arg(param, arg);
                     }
                     (ParamMode::Reference { mutable, .. }, CallArgMode::Reference { .. }) => {
                         // Reports the reference-specific mismatch (E1705) itself,

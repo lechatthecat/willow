@@ -5,15 +5,15 @@ fn store(x: &mut i64) { x = 7; }
 class Pair { pub left: i64; pub right: i64; }
 fn fields() {
     let pair = new Pair(1, 2);
-    store(&pair.left);
-    store(&pair.right);
+    store(&mut pair.left);
+    store(&mut pair.right);
     println(pair.left);
     println(pair.right);
 }
 fn indices() {
     let values: Array<i64> = [1, 2];
-    store(&values[0]);
-    store(&values[1]);
+    store(&mut values[0]);
+    store(&mut values[1]);
     println(values[0]);
     println(values[1]);
 }
@@ -51,19 +51,19 @@ fn collect(values: FrozenArray<i64>) -> Array<i64> {
 }
 fn entry_fields(flag: bool) {
     let pair = new Pair(1, 2);
-    if flag { store(&pair.left); store(&pair.right); }
+    if flag { store(&mut pair.left); store(&mut pair.right); }
     println(pair.left);
     println(pair.right);
 }
 fn entry_indices(flag: bool) {
     let values: Array<i64> = [1, 2];
-    if flag { store(&values[0]); store(&values[1]); }
+    if flag { store(&mut values[0]); store(&mut values[1]); }
     println(values[0]);
     println(values[1]);
 }
 fn entry_loop(values: FrozenArray<i64>) {
     let pair = new Pair(1, 2);
-    for value in values { store(&pair.left); store(&pair.right); }
+    for value in values { store(&mut pair.left); store(&mut pair.right); }
     println(pair.left);
     println(pair.right);
 }

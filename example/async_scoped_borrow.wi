@@ -20,10 +20,10 @@ fn main() {
     let pending = spawn read(&value);
     let second = child.add(pending);
     let mut counter = 1;
-    child.add(spawn increment(&counter));
+    child.add(spawn increment(&mut counter));
     scope.finish().join();
     println(first.join() + second.join());
-    increment(&counter);
+    increment(&mut counter);
     println(counter);
 
     let parent = TaskScope::new();

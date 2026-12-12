@@ -199,7 +199,7 @@ fn completed_results_type_constructor_and_send_safety_rejections() {
         "fn consume(set: Results<i64>) { set.next(); } fn main() { Results<i64>::group(|set: Results<i64>| { let task = spawn consume(set); task.join(); }); }",
         "fn consume(set: Results<i64>) { set.next(); } fn main() { Results<i64>::group(|set: Results<i64>| { let task = spawn consume(set); set.next(); task.join(); }); }",
         "fn consume(set: Results<i64>) { set.next(); } fn main() { Results<i64>::group(|set: Results<i64>| { spawn consume(set); }); }",
-        "fn borrowed(x: &mut i64) -> i64 { yield(); return x; } fn main() { Results<i64>::group(|set: Results<i64>| { let mut x = 1; set.add(spawn borrowed(&x)); }); }",
+        "fn borrowed(x: &mut i64) -> i64 { yield(); return x; } fn main() { Results<i64>::group(|set: Results<i64>| { let mut x = 1; set.add(spawn borrowed(&mut x)); }); }",
         "fn main() { let scope = TaskScope::new(); scope.track(1); }",
     ] {
         let (ok, err) =

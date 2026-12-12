@@ -560,7 +560,14 @@ pub(super) fn declarations_of<'a>(
             let ty = if constant {
                 result.clone()
             } else {
-                Type::Fn(resolved.to_vec(), Box::new(result.clone()))
+                Type::Fn(
+                    resolved
+                        .iter()
+                        .zip(params)
+                        .map(|(ty, param)| ty.clone().with_parameter_mode(&param.mode))
+                        .collect(),
+                    Box::new(result.clone()),
+                )
             };
             types.insert(span, ty);
             for (param, ty) in params.iter().zip(resolved) {
@@ -672,7 +679,10 @@ pub(super) fn declarations_of<'a>(
                         f.return_type.clone()
                     } else {
                         Type::Fn(
-                            f.params.iter().map(|p| p.ty.clone()).collect(),
+                            f.params
+                                .iter()
+                                .map(|p| p.ty.clone().with_parameter_mode(&p.mode))
+                                .collect(),
                             Box::new(f.return_type.clone()),
                         )
                     }),
@@ -707,7 +717,10 @@ pub(super) fn declarations_of<'a>(
                         "method",
                         m.span,
                         Some(Type::Fn(
-                            m.params.iter().map(|p| p.ty.clone()).collect(),
+                            m.params
+                                .iter()
+                                .map(|p| p.ty.clone().with_parameter_mode(&p.mode))
+                                .collect(),
                             Box::new(m.return_type.clone()),
                         )),
                     );
@@ -761,7 +774,10 @@ pub(super) fn declarations_of<'a>(
                         "method",
                         m.span,
                         Some(Type::Fn(
-                            m.params.iter().map(|p| p.ty.clone()).collect(),
+                            m.params
+                                .iter()
+                                .map(|p| p.ty.clone().with_parameter_mode(&p.mode))
+                                .collect(),
                             Box::new(m.return_type.clone()),
                         )),
                     );

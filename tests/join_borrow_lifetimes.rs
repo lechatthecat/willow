@@ -53,8 +53,8 @@ fn nested_joins_discharge_after_their_expression_executes() {
         "let t = spawn read(&x); let v = t.join() > 0 ? 1 : 2;",
         "let t = spawn read(&x); match t.join() { _ => {} }",
         "let t = spawn read(&x); match t.join_result() { _ => {} }",
-        "let t = spawn write(&x); after(t.join(), &x);",
-        "let t = spawn read(&x); take(t.join()); write(&x);",
+        "let t = spawn write(&mut x); after(t.join(), &mut x);",
+        "let t = spawn read(&x); take(t.join()); write(&mut x);",
         "let t = spawn read(&x); let v = flag && t.join() > 0; t.join();",
         "if flag { let t = spawn read(&x); println(t.join()); }",
         "let f = || { let y = 1; let t = spawn read(&y); println(t.join()); };",
@@ -104,12 +104,12 @@ fn conditional_or_deferred_joins_do_not_discharge_outer_tasks() {
 #[test]
 fn outstanding_loans_remain_until_the_join_runs() {
     for body in [
-        "let t = spawn write(&x); before(&x, t.join());",
-        "let t = spawn write(&x); let values = join(t, spawn write(&x));",
-        "let values = join(spawn write(&x), spawn write(&x));",
-        "let t = spawn write(&x); write(&x); t.join();",
-        "let t = spawn write(&x); let v = flag && t.join() > 0; write(&x); t.join();",
-        "let t = spawn read(&x); let v = flag ? t.join() : 0; write(&x); t.join();",
+        "let t = spawn write(&mut x); before(&mut x, t.join());",
+        "let t = spawn write(&mut x); let values = join(t, spawn write(&mut x));",
+        "let values = join(spawn write(&mut x), spawn write(&mut x));",
+        "let t = spawn write(&mut x); write(&mut x); t.join();",
+        "let t = spawn write(&mut x); let v = flag && t.join() > 0; write(&mut x); t.join();",
+        "let t = spawn read(&x); let v = flag ? t.join() : 0; write(&mut x); t.join();",
     ] {
         let errors = diagnostics(&source(body));
         assert!(
@@ -187,10 +187,10 @@ fn child_joins_and_registration_do_not_discharge_parent_reference_loans() {
 #[test]
 fn parent_argument_joins_complete_before_child_publication() {
     for body in [
-        "let t = spawn read(&x); let j = spawn take(t.join()); write(&x); j.join();",
-        "let t = spawn read(&x); let j = spawn take(join(t)); write(&x); j.join();",
-        "let s = TaskScope::new(); s.add(spawn read(&x)); s.finish().join(); write(&x);",
-        "let s = TaskScope::new(); s.add(spawn read(&x)); join(s.finish()); write(&x);",
+        "let t = spawn read(&x); let j = spawn take(t.join()); write(&mut x); j.join();",
+        "let t = spawn read(&x); let j = spawn take(join(t)); write(&mut x); j.join();",
+        "let s = TaskScope::new(); s.add(spawn read(&x)); s.finish().join(); write(&mut x);",
+        "let s = TaskScope::new(); s.add(spawn read(&x)); join(s.finish()); write(&mut x);",
     ] {
         let errors = diagnostics(&source(body));
         assert!(errors.is_empty(), "{body}: {errors:?}");

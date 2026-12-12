@@ -53,7 +53,7 @@ fn increment(x: &mut i64) {
 
 fn main() {
     let mut n = 10;
-    increment(&n);
+    increment(&mut n);
     println(n);
 }
 "#;
@@ -71,7 +71,7 @@ fn add_half(x: &mut f64) {
 
 fn main() {
     let mut n: f64 = 2.0;
-    add_half(&n);
+    add_half(&mut n);
     println(n);
 }
 "#;
@@ -89,7 +89,7 @@ fn flip(x: &mut bool) {
 
 fn main() {
     let mut enabled = false;
-    flip(&enabled);
+    flip(&mut enabled);
     println(enabled);
 }
 "#;
@@ -165,7 +165,7 @@ fn replace(text: &mut String) {
 
 fn main() {
     let mut text = "he" + "llo";
-    replace(&text);
+    replace(&mut text);
     gc_collect();
     println(text);
     println(gc_allocated_bytes() > 0);
@@ -220,7 +220,7 @@ fn replace(box: &mut Box) {
 
 fn main() {
     let mut box = new Box("before");
-    replace(&box);
+    replace(&mut box);
     gc_collect();
     println(box.value);
     println(gc_allocated_bytes() > 0);
@@ -247,7 +247,7 @@ fn increment(x: &mut i64) {
 
 fn main() {
     let counter = new Counter(10);
-    increment(&counter.value);
+    increment(&mut counter.value);
     println(counter.value);
 }
 "#;
@@ -291,7 +291,7 @@ fn replace(name: &mut String) {
 
 fn main() {
     let user = new User("Al" + "ice");
-    replace(&user.name);
+    replace(&mut user.name);
     gc_collect();
     println(user.name);
     println(gc_allocated_bytes() > 0);
@@ -323,7 +323,7 @@ fn increment(x: &mut i64) {
 
 fn main() {
     let user = User::new(10);
-    increment(&user.secret);
+    increment(&mut user.secret);
 }
 "#,
         &[
@@ -345,7 +345,7 @@ fn increment(x: &mut i64) {
 
 fn main() {
     let mut xs: Array<i64> = [10, 20];
-    increment(&xs[0]);
+    increment(&mut xs[0]);
     println(xs[0]);
     println(xs[1]);
 }
@@ -386,7 +386,7 @@ fn replace(text: &mut String) {
 
 fn main() {
     let mut names: Array<String> = ["Al" + "ice", "willow"];
-    replace(&names[0]);
+    replace(&mut names[0]);
     gc_collect();
     println(names[0]);
     println(names[1]);
@@ -412,7 +412,7 @@ fn increment(x: &mut i64) {
 
 fn main() {
     let mut xs: Array<i64> = [1];
-    increment(&xs[3]);
+    increment(&mut xs[3]);
     println(99);
 }
 "#;

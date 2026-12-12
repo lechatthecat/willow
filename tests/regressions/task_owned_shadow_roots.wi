@@ -6,7 +6,7 @@ class Token { pub value: i64; }
 fn rooted(depth: i64, total: &mut i64) {
     let token = new Token(depth);
     let label = "root-" + depth.to_string();
-    if depth > 0 { rooted(depth - 1, &total); }
+    if depth > 0 { rooted(depth - 1, &mut total); }
     let mut i = 0;
     while i < 4 {
         let scratch = new Token(i);
@@ -19,14 +19,14 @@ fn rooted(depth: i64, total: &mut i64) {
 }
 
 fn worker(marker: i64, total: &mut i64) {
-    rooted(7, &total);
+    rooted(7, &mut total);
 }
 
 fn main() {
     let mut total = 0;
     // The fixture is a spawned task: the marker enables the opt-in test
     // runtime's deterministic migration of task-owned frames.
-    let task = spawn worker(731207731, &total);
+    let task = spawn worker(731207731, &mut total);
     task.join();
     println(total);
 }

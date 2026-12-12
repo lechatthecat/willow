@@ -169,7 +169,7 @@ const STORAGE_CASES: &[(&str, &str, &str)] = &[
     (
         "array-reference",
         "fn replace(f:&mut fn(i64)->i64) { f=TARGET; }",
-        "let a=[safe]; replace(&a[0]); let f=a[0];",
+        "let a=[safe]; replace(&mut a[0]); let f=a[0];",
     ),
     (
         "super-constructor",

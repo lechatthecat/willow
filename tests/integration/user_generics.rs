@@ -916,7 +916,7 @@ fn p67_unused_generic_body_checks_reference_argument_modes() {
 #[test]
 fn p68_generic_mutable_reference_writes_back_scalar_value() {
     runs(
-        "fn replace<T>(target: &mut T, value: T) { target = value; } fn main() { let mut value = 1; replace(&value, 29); println(value); }",
+        "fn replace<T>(target: &mut T, value: T) { target = value; } fn main() { let mut value = 1; replace(&mut value, 29); println(value); }",
         "29\n",
     );
 }
@@ -924,7 +924,7 @@ fn p68_generic_mutable_reference_writes_back_scalar_value() {
 #[test]
 fn p69_generic_mutable_reference_arguments_must_not_alias() {
     rejects(
-        "fn copy<T>(target: &mut T, source: &mut T) { target = source; } fn main() { let mut value = 1; copy(&value, &value); }",
+        "fn copy<T>(target: &mut T, source: &mut T) { target = source; } fn main() { let mut value = 1; copy(&mut value, &mut value); }",
         "aliases a mutable reference",
     );
 }

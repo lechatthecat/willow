@@ -681,14 +681,18 @@ mod tests {
                 let mut checker = crate::semantic::TypeChecker::new();
                 crate::register_prelude(&mut checker).unwrap();
                 checker.check_program(&ast);
-                assert!(
-                    checker
-                        .errors
-                        .iter()
-                        .any(|error| error.code == ErrorCode::E1012),
-                    "{source}: {:?}",
-                    checker.errors
-                );
+                if argument == "p" {
+                    assert!(
+                        checker
+                            .errors
+                            .iter()
+                            .any(|error| error.code == ErrorCode::E1702),
+                        "{source}: {:?}",
+                        checker.errors
+                    );
+                } else {
+                    assert!(checker.errors.is_empty(), "{source}: {:?}", checker.errors);
+                }
             }
         }
     }

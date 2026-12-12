@@ -3,6 +3,34 @@ use super::Type;
 use std::hash::{Hash, Hasher};
 
 impl<N> Type<N> {
+    /// Encode a declaration's passing mode in a callable parameter slot.
+    pub(crate) fn with_parameter_mode(self, mode: &super::ParamMode) -> Self {
+        match mode {
+            super::ParamMode::Reference { mutable, .. } => {
+                Self::Reference(Box::new(self), *mutable)
+            }
+            super::ParamMode::Value => self,
+        }
+    }
+
+    pub fn parameter_value_type(&self) -> &Self {
+        if let Self::Reference(ty, _) = self {
+            ty
+        } else {
+            self
+        }
+    }
+    pub fn parameter_mode(&self) -> super::ParamMode {
+        match self {
+            Self::Reference(_, mutable) => super::ParamMode::Reference {
+                mutable: *mutable,
+                ampersand_span: crate::diagnostics::Span::dummy(),
+                mut_span: None,
+            },
+            _ => super::ParamMode::Value,
+        }
+    }
+
     /// Erase only the checked length constraint at the runtime representation boundary.
     pub(crate) fn array_storage_type(&self) -> Self
     where
@@ -84,6 +112,9 @@ impl<N> Type<N> {
                     pending.push((vr, tr));
                 }
                 (Type::Array(v), Type::Array(t)) => pending.push((v, t)),
+                (Type::Reference(v, vm), Type::Reference(t, tm)) if vm == tm => {
+                    pending.push((v, t))
+                }
                 (Type::FixedArray(v, vn), Type::FixedArray(t, tn)) if vn == tn => {
                     pending.push((v, t))
                 }
@@ -190,6 +221,10 @@ impl<N> Type<N> {
                                 Type::FixedArray(element, *n)
                             }
                         }
+                        Type::Reference(_, mutable) => Type::Reference(
+                            Box::new(children.pop().expect("reference has one child")),
+                            *mutable,
+                        ),
                         Type::Generic(name, _) => generic(map(name), children),
                         Type::Fn(..) | Type::Closure(..) => {
                             let result = Box::new(children.pop().expect(
@@ -220,7 +255,7 @@ impl<N> Type<N> {
     /// Arguments and the optional trailing child, in structural key order.
     pub(crate) fn child_parts(&self) -> (&[Self], Option<&Self>) {
         match self {
-            Self::Array(e) | Self::FixedArray(e, _) => (&[], Some(e)),
+            Self::Array(e) | Self::FixedArray(e, _) | Self::Reference(e, _) => (&[], Some(e)),
             Self::Generic(_, args) => (args, None),
             Self::Fn(args, ret) | Self::Closure(args, ret) => (args, Some(ret)),
             _ => (&[], None),
@@ -229,7 +264,7 @@ impl<N> Type<N> {
 
     fn take_children(&mut self, pending: &mut Vec<Self>) {
         match self {
-            Self::Array(element) | Self::FixedArray(element, _) => {
+            Self::Array(element) | Self::FixedArray(element, _) | Self::Reference(element, _) => {
                 pending.push(std::mem::replace(element.as_mut(), Self::Void))
             }
             Self::Generic(_, args) => pending.append(args),
@@ -323,6 +358,7 @@ impl<N: PartialEq> Type<N> {
             }
             match (left, right) {
                 (Self::FixedArray(_, a), Self::FixedArray(_, b)) if a != b => return false,
+                (Self::Reference(_, a), Self::Reference(_, b)) if a != b => return false,
                 (Self::Named(a), Self::Named(b)) | (Self::Generic(a, _), Self::Generic(b, _))
                     if a != b =>
                 {
@@ -359,6 +395,7 @@ impl<N: Hash> Hash for Type<N> {
             match ty {
                 Self::Named(name) | Self::Generic(name, _) => name.hash(state),
                 Self::FixedArray(_, n) => n.hash(state),
+                Self::Reference(_, mutable) => mutable.hash(state),
                 _ => {}
             }
             let (args, tail) = ty.child_parts();
@@ -387,6 +424,7 @@ enum FlatType<N> {
     Named(N),
     Array(usize),
     FixedArray(usize, u64),
+    Reference(usize, bool),
     Generic(N, Vec<usize>),
     Fn(Vec<usize>, usize),
     Closure(Vec<usize>, usize),
@@ -428,6 +466,7 @@ impl<N: serde::Serialize> serde::Serialize for Type<N> {
                 Type::Never => FlatType::Never,
                 Type::Named(name) => FlatType::Named(name),
                 Type::Array(element) => FlatType::Array(index(element)),
+                Type::Reference(element, mutable) => FlatType::Reference(index(element), *mutable),
                 Type::FixedArray(element, n) => FlatType::FixedArray(index(element), *n),
                 Type::Generic(name, args) => {
                     FlatType::Generic(name, args.iter().map(index).collect())
@@ -478,6 +517,9 @@ impl<'de, N: serde::Deserialize<'de>> serde::Deserialize<'de> for Type<N> {
                 FlatType::Never => Self::Never,
                 FlatType::Named(name) => Self::Named(name),
                 FlatType::Array(child) => Self::Array(Box::new(take(child)?)),
+                FlatType::Reference(child, mutable) => {
+                    Self::Reference(Box::new(take(child)?), mutable)
+                }
                 FlatType::FixedArray(child, n) => Self::FixedArray(Box::new(take(child)?), n),
                 FlatType::Generic(name, args) => Self::Generic(
                     name,
@@ -537,6 +579,10 @@ impl<N: std::fmt::Debug> std::fmt::Debug for Type<N> {
                     }
                     Type::Array(element) => {
                         f.write_str("Array(")?;
+                        work.extend([Work::Text(")"), Work::Type(element)]);
+                    }
+                    Type::Reference(element, mutable) => {
+                        write!(f, "Reference({mutable}, ")?;
                         work.extend([Work::Text(")"), Work::Type(element)]);
                     }
                     Type::FixedArray(element, n) => {
@@ -685,6 +731,40 @@ mod tests {
             "[\"Void\",\"I64\"]",
         ] {
             assert!(serde_json::from_str::<Type>(wire).is_err(), "{wire}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    #[test]
+    fn call_reference_markers_type_tree_linear_counts() {
+        for n in [16, 64, 256] {
+            let ty: Type = Type::Closure(
+                (0..n)
+                    .map(|i| Type::Reference(Box::new(Type::Named("T".into())), i % 2 == 0))
+                    .collect(),
+                Box::new(Type::Void),
+            );
+            super::super::SERIALIZED_TYPE_NODES.set(0);
+            let encoded = serde_json::to_string(&ty).unwrap();
+            assert_eq!(super::super::SERIALIZED_TYPE_NODES.get(), 2 * n + 2);
+            let decoded: Type = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, ty);
+            super::super::REBUILT_TYPE_NODES.set(0);
+            let replaced = ty.substitute_names(|_| Some(Type::I64));
+            assert_eq!(super::super::REBUILT_TYPE_NODES.get(), n + 2);
+            assert_ne!(replaced, ty);
+            assert_ne!(
+                Type::<String>::Reference(Box::new(Type::I64), false),
+                Type::Reference(Box::new(Type::I64), true)
+            );
+            println!(
+                "reference types n={n}: serialized_nodes={} rebuilt_nodes={}",
+                2 * n + 2,
+                n + 2
+            );
         }
     }
 }

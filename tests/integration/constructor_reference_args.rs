@@ -131,7 +131,7 @@ fn ctor_refs_01_a_mutable_i64_writes_back() {
         \x20   pub start: i64;\n\
         \x20   pub init(self, seed: &mut i64) { seed = seed + 1; self.start = seed; }\n\
          }\n\
-         fn main() { let mut n = 41; let c = new Counter(&n); println(c.start); println(n); }\n",
+         fn main() { let mut n = 41; let c = new Counter(&mut n); println(c.start); println(n); }\n",
         "42\n42\n",
         &["main"],
     );
@@ -161,7 +161,7 @@ fn ctor_refs_03_a_mutable_bool() {
         \x20   pub raised: bool;\n\
         \x20   pub init(self, ready: &mut bool) { ready = !ready; self.raised = ready; }\n\
          }\n\
-         fn main() { let mut ok = false; let f = new Flag(&ok); println(f.raised); println(ok); }\n",
+         fn main() { let mut ok = false; let f = new Flag(&mut ok); println(f.raised); println(ok); }\n",
         "true\ntrue\n",
         &["main"],
     );
@@ -175,7 +175,7 @@ fn ctor_refs_04_a_mutable_f64() {
         \x20   pub factor: f64;\n\
         \x20   pub init(self, v: &mut f64) { v = v * 2.0; self.factor = v; }\n\
          }\n\
-         fn main() { let mut x = 1.5; let s = new Scale(&x); println(s.factor); println(x); }\n",
+         fn main() { let mut x = 1.5; let s = new Scale(&mut x); println(s.factor); println(x); }\n",
         "3.0\n3.0\n",
         &["main"],
     );
@@ -190,7 +190,7 @@ fn ctor_refs_05_a_mutable_string() {
         \x20   pub text: String;\n\
         \x20   pub init(self, caption: &mut String) { caption = caption + \"!\"; self.text = caption; }\n\
          }\n\
-         fn main() { let mut c = \"hi\"; let b = new Banner(&c); println(b.text); println(c); }\n",
+         fn main() { let mut c = \"hi\"; let b = new Banner(&mut c); println(b.text); println(c); }\n",
         "hi!\nhi!\n",
         &["main"],
     );
@@ -209,7 +209,7 @@ fn ctor_refs_06_two_reference_parameters() {
          fn main() {\n\
         \x20   let mut x = 1;\n\
         \x20   let mut y = 2;\n\
-        \x20   let t = new Two(&x, &y);\n\
+        \x20   let t = new Two(&mut x, &mut y);\n\
         \x20   println(t.a + t.b);\n\
         \x20   println(x + y);\n\
          }\n",
@@ -230,7 +230,7 @@ fn ctor_refs_07_reference_and_value_mixed() {
          }\n\
          fn main() {\n\
         \x20   let mut running = 30;\n\
-        \x20   let t = new Tally(&running, 12);\n\
+        \x20   let t = new Tally(&mut running, 12);\n\
         \x20   println(t.total);\n\
         \x20   println(t.step);\n\
         \x20   println(running);\n\
@@ -250,7 +250,7 @@ fn ctor_refs_08_a_field_place() {
         \x20   pub start: i64;\n\
         \x20   pub init(self, seed: &mut i64) { seed = seed + 1; self.start = seed; }\n\
          }\n\
-         fn main() { let b = new Box(10); let c = new Counter(&b.v); println(c.start); println(b.v); }\n",
+         fn main() { let b = new Box(10); let c = new Counter(&mut b.v); println(c.start); println(b.v); }\n",
         "11\n11\n",
         &["main"],
     );
@@ -268,7 +268,7 @@ fn ctor_refs_09_an_array_element_place() {
          }\n\
          fn main() {\n\
         \x20   let xs: Array<i64> = [1, 2, 3];\n\
-        \x20   let c = new Counter(&xs[1]);\n\
+        \x20   let c = new Counter(&mut xs[1]);\n\
         \x20   println(c.start);\n\
         \x20   println(xs[1]);\n\
          }\n",
@@ -290,7 +290,7 @@ fn ctor_refs_10_a_constructor_call_in_a_loop() {
          fn accumulate(rounds: i64) -> i64 {\n\
         \x20   let mut running = 0;\n\
         \x20   let mut i = 0;\n\
-        \x20   while i < rounds { let t = new Tally(&running); i = i + 1; }\n\
+        \x20   while i < rounds { let t = new Tally(&mut running); i = i + 1; }\n\
         \x20   return running;\n\
          }\n\
          fn main() { println(accumulate(4)); }\n",
@@ -309,7 +309,7 @@ fn ctor_refs_11_a_constructor_call_in_a_lambda() {
         \x20   pub init(self, seed: &mut i64) { seed = seed + 1; self.start = seed; }\n\
          }\n\
          fn main() {\n\
-        \x20   let bump = |x: i64| -> i64 { let mut v = x; let c = new Counter(&v); return c.start + v; };\n\
+        \x20   let bump = |x: i64| -> i64 { let mut v = x; let c = new Counter(&mut v); return c.start + v; };\n\
         \x20   println(bump(20));\n\
          }\n",
         "42\n",
@@ -330,7 +330,7 @@ fn ctor_refs_12_a_constructor_call_in_a_match_arm() {
          fn from_choice(c: Choice) -> i64 {\n\
         \x20   let mut a = 40;\n\
         \x20   match c {\n\
-        \x20       Choice::First => { let h = new Counter(&a); return h.start + a; }\n\
+        \x20       Choice::First => { let h = new Counter(&mut a); return h.start + a; }\n\
         \x20       Choice::Second => { return 0; }\n\
         \x20   }\n\
          }\n\
@@ -353,8 +353,8 @@ fn ctor_refs_13_a_constructor_call_on_each_branch() {
          fn pick(flag: bool) -> i64 {\n\
         \x20   let mut a = 1;\n\
         \x20   let mut b = 10;\n\
-        \x20   if flag { let c = new Counter(&a); return c.start + a; }\n\
-        \x20   let c = new Counter(&b);\n\
+        \x20   if flag { let c = new Counter(&mut a); return c.start + a; }\n\
+        \x20   let c = new Counter(&mut b);\n\
         \x20   return c.start + b;\n\
          }\n\
          fn main() { println(pick(true)); println(pick(false)); }\n",
@@ -375,11 +375,11 @@ fn ctor_refs_14_super_init_forwards_a_reference() {
          }\n\
          class Journal extends Ledger {\n\
         \x20   pub entries: i64;\n\
-        \x20   pub init(self, balance: &mut i64, entries: i64) { super.init(&balance); self.entries = entries; }\n\
+        \x20   pub init(self, balance: &mut i64, entries: i64) { super.init(&mut balance); self.entries = entries; }\n\
          }\n\
          fn main() {\n\
         \x20   let mut balance = 7;\n\
-        \x20   let j = new Journal(&balance, 3);\n\
+        \x20   let j = new Journal(&mut balance, 3);\n\
         \x20   println(j.opening);\n\
         \x20   println(j.entries);\n\
         \x20   println(balance);\n\
@@ -400,11 +400,11 @@ fn ctor_refs_15_super_init_mixed_with_a_value() {
          }\n\
          class Journal extends Ledger {\n\
         \x20   pub entries: i64;\n\
-        \x20   pub init(self, balance: &mut i64) { super.init(&balance, 8); self.entries = 1; }\n\
+        \x20   pub init(self, balance: &mut i64) { super.init(&mut balance, 8); self.entries = 1; }\n\
          }\n\
          fn main() {\n\
         \x20   let mut balance = 34;\n\
-        \x20   let j = new Journal(&balance);\n\
+        \x20   let j = new Journal(&mut balance);\n\
         \x20   println(j.opening + j.note + j.entries);\n\
         \x20   println(balance);\n\
          }\n",
@@ -422,7 +422,7 @@ fn ctor_refs_16_two_writes_through_one_pointer() {
         \x20   pub start: i64;\n\
         \x20   pub init(self, seed: &mut i64) { seed = seed + 1; seed = seed * 2; self.start = seed; }\n\
          }\n\
-         fn main() { let mut n = 20; let c = new Counter(&n); println(c.start); println(n); }\n",
+         fn main() { let mut n = 20; let c = new Counter(&mut n); println(c.start); println(n); }\n",
         "42\n42\n",
         &["main"],
     );
@@ -436,9 +436,9 @@ fn ctor_refs_17_the_pointer_is_passed_on_again() {
         "fn bump(v: &mut i64) { v = v + 1; }\n\
          class Counter {\n\
         \x20   pub start: i64;\n\
-        \x20   pub init(self, seed: &mut i64) { bump(&seed); self.start = seed; }\n\
+        \x20   pub init(self, seed: &mut i64) { bump(&mut seed); self.start = seed; }\n\
          }\n\
-         fn main() { let mut n = 41; let c = new Counter(&n); println(c.start); println(n); }\n",
+         fn main() { let mut n = 41; let c = new Counter(&mut n); println(c.start); println(n); }\n",
         "42\n42\n",
         &["main"],
     );
@@ -468,7 +468,7 @@ fn ctor_refs_19_a_string_reference_in_a_loop() {
          fn grow(rounds: i64) -> String {\n\
         \x20   let mut caption = \"\";\n\
         \x20   let mut i = 0;\n\
-        \x20   while i < rounds { let b = new Banner(&caption); i = i + 1; }\n\
+        \x20   while i < rounds { let b = new Banner(&mut caption); i = i + 1; }\n\
         \x20   return caption;\n\
          }\n\
          fn main() { println(grow(4)); }\n",
@@ -489,9 +489,9 @@ fn ctor_refs_20_a_constructor_call_inside_another_constructor() {
          }\n\
          class Outer {\n\
         \x20   pub total: i64;\n\
-        \x20   pub init(self, seed: &mut i64) { let i = new Inner(&seed); self.total = i.v + seed; }\n\
+        \x20   pub init(self, seed: &mut i64) { let i = new Inner(&mut seed); self.total = i.v + seed; }\n\
          }\n\
-         fn main() { let mut n = 20; let o = new Outer(&n); println(o.total); println(n); }\n",
+         fn main() { let mut n = 20; let o = new Outer(&mut n); println(o.total); println(n); }\n",
         "42\n21\n",
         &["main"],
     );
@@ -508,7 +508,7 @@ fn ctor_refs_21_a_panic_inside_init_names_the_place() {
         \x20   pub start: i64;\n\
         \x20   pub init(self, seed: &mut i64) { seed = seed + 1; self.start = seed; panic(\"inside init\"); }\n\
          }\n\
-         fn main() { let mut s = 41; let c = new Counter(&s); println(c.start); }\n",
+         fn main() { let mut s = 41; let c = new Counter(&mut s); println(c.start); }\n",
         &[
             "runtime panic: inside init",
             "reference call:",
@@ -530,7 +530,7 @@ fn ctor_refs_22_a_panic_after_new_returned_is_not_a_reference_call() {
          }\n\
          fn main() {\n\
         \x20   let mut s = 41;\n\
-        \x20   let c = new Counter(&s);\n\
+        \x20   let c = new Counter(&mut s);\n\
         \x20   println(c.start);\n\
         \x20   panic(\"after the constructor\");\n\
          }\n",
@@ -550,9 +550,9 @@ fn ctor_refs_23_a_panic_inside_the_base_init() {
          }\n\
          class Journal extends Ledger {\n\
         \x20   pub entries: i64;\n\
-        \x20   pub init(self, balance: &mut i64) { super.init(&balance); self.entries = 1; }\n\
+        \x20   pub init(self, balance: &mut i64) { super.init(&mut balance); self.entries = 1; }\n\
          }\n\
-         fn main() { let mut t = 5; let j = new Journal(&t); println(j.opening); }\n",
+         fn main() { let mut t = 5; let j = new Journal(&mut t); println(j.opening); }\n",
         &[
             "runtime panic: inside base init",
             "reference call:",
@@ -574,11 +574,11 @@ fn ctor_refs_24_a_panic_after_super_init_returned() {
          }\n\
          class Journal extends Ledger {\n\
         \x20   pub entries: i64;\n\
-        \x20   pub init(self, balance: &mut i64) { super.init(&balance); self.entries = 1; }\n\
+        \x20   pub init(self, balance: &mut i64) { super.init(&mut balance); self.entries = 1; }\n\
          }\n\
          fn main() {\n\
         \x20   let mut t = 5;\n\
-        \x20   let j = new Journal(&t);\n\
+        \x20   let j = new Journal(&mut t);\n\
         \x20   println(j.opening);\n\
         \x20   panic(\"after super init\");\n\
          }\n",
@@ -634,8 +634,8 @@ fn ctor_refs_27_a_missing_ampersand_is_rejected() {
         &[
             "error[E1702]",
             "expected reference argument for reference parameter",
-            "expected `&` before this argument",
-            "write `&s`",
+            "expected `&mut` before this argument",
+            "write `&mut s`",
         ],
     );
 }
@@ -649,7 +649,7 @@ fn ctor_refs_28_an_immutable_local_cannot_be_passed_as_mut() {
         \x20   pub start: i64;\n\
         \x20   pub init(self, seed: &mut i64) { seed = seed + 1; self.start = seed; }\n\
          }\n\
-         fn main() { let s = 41; let c = new Counter(&s); println(c.start); }\n",
+         fn main() { let s = 41; let c = new Counter(&mut s); println(c.start); }\n",
         &[
             "error[E1701]",
             "cannot pass immutable variable `s` as `&mut`",
@@ -668,7 +668,7 @@ fn ctor_refs_29_two_mutable_references_to_one_place_are_rejected() {
         \x20   pub b: i64;\n\
         \x20   pub init(self, a: &mut i64, b: &mut i64) { a = a + 1; b = b + 1; self.a = a; self.b = b; }\n\
          }\n\
-         fn main() { let mut x = 1; let t = new Two(&x, &x); println(t.a); }\n",
+         fn main() { let mut x = 1; let t = new Two(&mut x, &mut x); println(t.a); }\n",
         &[
             "error[E1706]",
             "cannot pass `x` while it aliases a mutable reference",
@@ -685,7 +685,7 @@ fn ctor_refs_30_a_reference_of_the_wrong_type_is_rejected() {
         \x20   pub start: i64;\n\
         \x20   pub init(self, seed: &mut i64) { seed = seed + 1; self.start = seed; }\n\
          }\n\
-         fn main() { let mut s = 4.5; let c = new Counter(&s); println(c.start); }\n",
+         fn main() { let mut s = 4.5; let c = new Counter(&mut s); println(c.start); }\n",
         &[
             "error[E1705]",
             "reference argument type mismatch",
@@ -705,9 +705,9 @@ fn ctor_refs_31_a_reference_on_a_by_value_base_parameter_is_rejected() {
          }\n\
          class Journal extends Ledger {\n\
         \x20   pub entries: i64;\n\
-        \x20   pub init(self, balance: &mut i64) { super.init(&balance); self.entries = 1; }\n\
+        \x20   pub init(self, balance: &mut i64) { super.init(&mut balance); self.entries = 1; }\n\
          }\n\
-         fn main() { let mut t = 5; let j = new Journal(&t); println(j.opening); }\n",
+         fn main() { let mut t = 5; let j = new Journal(&mut t); println(j.opening); }\n",
         &["error[E1703]", "unexpected reference argument"],
     );
 }
@@ -757,12 +757,12 @@ fn ctor_refs_34_a_nested_reference_call_restores_the_outer_context() {
          class Outer {\n\
         \x20   pub value: i64;\n\
         \x20   pub init(self, seed: &mut i64) {\n\
-        \x20       let inner = new Inner(&seed);\n\
+        \x20       let inner = new Inner(&mut seed);\n\
         \x20       self.value = inner.value;\n\
         \x20       panic(\"outer init\");\n\
         \x20   }\n\
          }\n\
-         fn main() { let mut n = 1; let outer = new Outer(&n); println(outer.value); }\n",
+         fn main() { let mut n = 1; let outer = new Outer(&mut n); println(outer.value); }\n",
         &[
             "runtime panic: outer init",
             "reference call:",

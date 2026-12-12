@@ -494,6 +494,10 @@ fn type_str<N: std::fmt::Display>(ty: &Type<N>) -> String {
         };
         match ty {
             Type::I8 => out.push_str("i8"),
+            Type::Reference(element, mutable) => {
+                out.push_str(if *mutable { "&mut " } else { "&" });
+                pending.push(Part::Ty(element));
+            }
             Type::I16 => out.push_str("i16"),
             Type::I32 => out.push_str("i32"),
             Type::U16 => out.push_str("u16"),

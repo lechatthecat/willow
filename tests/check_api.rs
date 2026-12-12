@@ -676,3 +676,71 @@ fn generic_lambda_annotations_reject_invalid_types() {
         );
     }
 }
+
+#[test]
+fn call_reference_markers_diagnostics_and_fixes() {
+    for (argument, replacement) in [("x", "&mut "), ("&x", "mut ")] {
+        let source = format!(
+            "fn change(x: &mut i64) {{ x = 1; }} fn main() {{ let mut x = 0; change({argument}); }}"
+        );
+        let fixture = Fixture::new(&source);
+        let mut collected = Collected::default();
+        assert!(fixture.check(&mut collected).is_err());
+        let error = collected
+            .diagnostics
+            .iter()
+            .find(|d| d.code == willow_compiler::diagnostics::ErrorCode::E1702)
+            .unwrap();
+        assert!(error.helps.iter().any(|help| help.contains("&mut")));
+        assert_eq!(error.fix_suggestions[0].replacement, replacement);
+        let fix = &error.fix_suggestions[0];
+        let mut corrected = source.clone();
+        corrected.replace_range(fix.span.start..fix.span.end, &fix.replacement);
+        fs::write(fixture.0.join("main.wi"), corrected).unwrap();
+        assert!(fixture.check(&mut Collected::default()).is_ok());
+    }
+}
+
+#[test]
+fn call_reference_markers_cli_ndjson_and_semantic_types() {
+    let fixture =
+        Fixture::new("fn change(x: &mut i64) {} fn main() { let mut x = 0; change(&x); }");
+    let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+        .arg("check")
+        .arg(fixture.0.join("main.wi"))
+        .args(["--format", "ndjson"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("E1702") && text.contains("requires `&mut`"),
+        "{text}"
+    );
+    for line in text.lines() {
+        let _: serde_json::Value = serde_json::from_str(line).unwrap();
+    }
+    fs::write(
+        fixture.0.join("main.wi"),
+        "fn change(x: &mut i64) {} class C { pub fn change(self, x: &mut i64) {} } fn main() { let f = change; let mut x = 0; f(&mut x); }",
+    )
+    .unwrap();
+    for selector in ["main::f", "main::change", "C::change"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+            .args(["type", selector, "--source"])
+            .arg(fixture.0.join("main.wi"))
+            .args(["--format", "ndjson"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("fn(&mut i64)"), "{text}");
+        for line in text.lines() {
+            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+        }
+    }
+}

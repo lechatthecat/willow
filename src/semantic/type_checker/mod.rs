@@ -662,7 +662,7 @@ impl TypeChecker {
                     self.check_source_type_access(arg, span);
                 }
             }
-            Type::Array(element) | Type::FixedArray(element, _) => {
+            Type::Array(element) | Type::FixedArray(element, _) | Type::Reference(element, _) => {
                 self.check_source_type_access(element, span)
             }
             Type::Fn(params, ret) | Type::Closure(params, ret) => {
@@ -757,6 +757,9 @@ impl TypeChecker {
             return ty.clone();
         }
         match ty {
+            Type::Reference(element, mutable) => {
+                Type::Reference(Box::new(self.normalize_type(element, span)), *mutable)
+            }
             Type::FixedArray(element, n) => {
                 Type::FixedArray(Box::new(self.normalize_type(element, span)), *n)
             }
@@ -1566,7 +1569,9 @@ impl TypeChecker {
             RECOVERY_TYPE_VISITS.with(|visits| visits.set(visits.get() + 1));
             match ty {
                 Type::Named(name) if Self::is_error_name(name) => return true,
-                Type::Array(element) | Type::FixedArray(element, _) => {
+                Type::Array(element)
+                | Type::FixedArray(element, _)
+                | Type::Reference(element, _) => {
                     current = element;
                     continue;
                 }
@@ -1670,6 +1675,7 @@ impl TypeChecker {
 
     fn validate_type(&mut self, ty: &Type, span: Span) {
         match ty {
+            Type::Reference(element, _) => self.validate_type(element, span),
             // Recovery and partial-inference markers are compiler-owned, not source names.
             ty if Self::is_error_type(ty)
                 || crate::semantic::generic_inference::is_enum_hole(ty) => {}
@@ -2069,6 +2075,11 @@ impl TypeChecker {
                     || Self::is_error_type(b) => {}
                 (Type::Named(a), Type::Named(b)) if name_eq(a, b) => {}
                 (Type::FixedArray(a, n), Type::FixedArray(b, m)) if n == m => {
+                    expected = a;
+                    actual = b;
+                    continue;
+                }
+                (Type::Reference(a, am), Type::Reference(b, bm)) if am == bm => {
                     expected = a;
                     actual = b;
                     continue;
@@ -2524,8 +2535,8 @@ fn value_param_infos(params: &[Type]) -> Vec<ParamInfo> {
     params
         .iter()
         .map(|ty| ParamInfo {
-            ty: ty.clone(),
-            mode: ParamMode::Value,
+            ty: ty.parameter_value_type().clone(),
+            mode: ty.parameter_mode(),
             sending: false,
             span: Span::dummy(),
             type_span: Span::dummy(),
@@ -2978,3 +2989,6 @@ mod construction;
 use construction::Construction;
 
 mod unconditional_recursion;
+
+#[cfg(test)]
+mod call_reference_markers_tests;

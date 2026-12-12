@@ -605,7 +605,7 @@ fn rsm_27_absent_array_must_be_unwrapped_before_to_string() {
 #[test]
 fn rsm_28_absent_array_must_be_unwrapped_before_element_reference() {
     assert_unhandled_fault(
-        &absent_i64_array_program("write(&values[0]);").replacen(
+        &absent_i64_array_program("write(&mut values[0]);").replacen(
             "fn main()",
             "fn write(value: &mut i64) { value = 9; }\nfn main()",
             1,

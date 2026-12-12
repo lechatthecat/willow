@@ -424,7 +424,7 @@ fn same_task_25_spawn_loan_keeps_the_value_until_awaited() {
     assert!(!ok, "{stderr}");
     assert!(stderr.contains("error[E2402]"), "{stderr}");
     let (out, ok) = compile_and_run(
-        "import std::collections::Array;\nfn push(xs: &mut Array<i64>) { yield(); xs.push(3); }\nfn main() { let mut xs = [1, 2]; push(&xs); xs.push(9); println(xs.len()); }",
+        "import std::collections::Array;\nfn push(xs: &mut Array<i64>) { yield(); xs.push(3); }\nfn main() { let mut xs = [1, 2]; push(&mut xs); xs.push(9); println(xs.len()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "4\n");
@@ -433,7 +433,7 @@ fn same_task_25_spawn_loan_keeps_the_value_until_awaited() {
 #[test]
 fn same_task_26_outstanding_spawn_loan_blocks_a_direct_await() {
     let (ok, stderr) = compile_with_data_race_check(
-        "fn read(x: &i64) -> i64 { yield(); return x; }\nfn bump(x: &mut i64) { x = x + 1; }\nfn main() { let mut x = 1; let t = spawn read(&x); bump(&x); println(t.join()); }",
+        "fn read(x: &i64) -> i64 { yield(); return x; }\nfn bump(x: &mut i64) { x = x + 1; }\nfn main() { let mut x = 1; let t = spawn read(&x); bump(&mut x); println(t.join()); }",
     );
     assert!(!ok, "{stderr}");
     assert!(stderr.contains("error[E1706]"), "{stderr}");
@@ -442,7 +442,7 @@ fn same_task_26_outstanding_spawn_loan_blocks_a_direct_await() {
 #[test]
 fn same_task_27_direct_awaits_update_mutable_references() {
     let (out, ok) = compile_and_run(
-        "fn bump(x: &mut i64) { yield(); x = x + 1; }\nfn twice(x: &mut i64) { bump(&x); bump(&x); }\nfn main() { let mut x = 1; twice(&x); bump(&x); println(x); }",
+        "fn bump(x: &mut i64) { yield(); x = x + 1; }\nfn twice(x: &mut i64) { bump(&mut x); bump(&mut x); }\nfn main() { let mut x = 1; twice(&mut x); bump(&mut x); println(x); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "4\n");

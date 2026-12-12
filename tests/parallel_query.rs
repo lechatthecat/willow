@@ -1463,7 +1463,7 @@ fn parallel_extended_adversarial_alias_bounds_control_and_cleanup() {
         ),
         ("fn subject(a:Cell,b:Cell){set(a);set(b);}", "ALIAS_UNKNOWN"),
         (
-            "fn subject(flag:bool){if flag{let mut a=1;let mut b=2;if flag{let mutate=||{a=7;};mutate();}store(&a);store(&b);}}",
+            "fn subject(flag:bool){if flag{let mut a=1;let mut b=2;if flag{let mutate=||{a=7;};mutate();}store(&mut a);store(&mut b);}}",
             "ALIAS_UNKNOWN",
         ),
         (
@@ -1475,7 +1475,7 @@ fn parallel_extended_adversarial_alias_bounds_control_and_cleanup() {
             "LOCK_CONTEXT",
         ),
         (
-            "fn subject(){let a:Array<i64>=[1,2];a.pop();store(&a[0]);store(&a[1]);}",
+            "fn subject(){let a:Array<i64>=[1,2];a.pop();store(&mut a[0]);store(&mut a[1]);}",
             "PANIC_ORDER",
         ),
         (
@@ -1483,15 +1483,15 @@ fn parallel_extended_adversarial_alias_bounds_control_and_cleanup() {
             "DATA_DEPENDENCY",
         ),
         (
-            "fn subject(){let a:Array<i64>=[1,2];store(&a[0]);store(&a[0]);}",
+            "fn subject(){let a:Array<i64>=[1,2];store(&mut a[0]);store(&mut a[0]);}",
             "LOAN_CONFLICT",
         ),
         (
-            "fn subject(i:i64){let a:Array<i64>=[1,2];store(&a[i]);store(&a[1]);}",
+            "fn subject(i:i64){let a:Array<i64>=[1,2];store(&mut a[i]);store(&mut a[1]);}",
             "PANIC_ORDER",
         ),
         (
-            "fn subject(){let a:Array<i64>=[1,2];store(&a[2]);store(&a[1]);}",
+            "fn subject(){let a:Array<i64>=[1,2];store(&mut a[2]);store(&mut a[1]);}",
             "PANIC_ORDER",
         ),
         (
@@ -1511,7 +1511,7 @@ fn parallel_extended_adversarial_alias_bounds_control_and_cleanup() {
             "IO_ORDER",
         ),
         (
-            "fn subject(){let a:Array<i64>=[1,2];let b=a;store(&a[0]);store(&b[0]);}",
+            "fn subject(){let a:Array<i64>=[1,2];let b=a;store(&mut a[0]);store(&mut b[0]);}",
             "LOAN_CONFLICT",
         ),
     ] {
@@ -1673,7 +1673,7 @@ fn parallel_extended_named_handle_protocol_uses_checked_identity() {
 #[test]
 fn parallel_extended_reassigned_array_has_new_bounded_identity() {
     let f = Fixture::new(
-        "import std::collections::Array; fn set(x:&mut i64){x=7;} fn subject(){let mut a:Array<i64>=[1];let old=a;a=[2,3];set(&old[0]);set(&a[1]);} fn main(){}",
+        "import std::collections::Array; fn set(x:&mut i64){x=7;} fn subject(){let mut a:Array<i64>=[1];let old=a;a=[2,3];set(&mut old[0]);set(&mut a[1]);} fn main(){}",
     );
     let query = f.query("subject", &["--extended"]);
     let candidates = query["result"]["extended"]["opportunities"]
@@ -1688,59 +1688,59 @@ fn parallel_extended_entry_facts_survive_only_sound_scope_edges() {
     let prefix = "import std::collections::Array; class Pair{pub left:i64;pub right:i64;} fn store(x:&mut i64){x=7;} fn shrink(a:Array<i64>)->bool{a.pop();return true;} fn replace(x:&mut Pair,y:Pair)->bool{x=y;return true;} fn touch(p:Pair)->bool{p.left=3;return true;} ";
     for (body, proven) in [
         (
-            "let pair=new Pair(1,2);if flag{store(&pair.left);store(&pair.right);}",
+            "let pair=new Pair(1,2);if flag{store(&mut pair.left);store(&mut pair.right);}",
             true,
         ),
         (
-            "let pair=new Pair(1,2);if flag{if flag{store(&pair.left);store(&pair.right);}}",
+            "let pair=new Pair(1,2);if flag{if flag{store(&mut pair.left);store(&mut pair.right);}}",
             true,
         ),
         (
-            "let pair=new Pair(1,2);if flag{store(&pair.left);store(&pair.left);}else{store(&pair.left);store(&pair.right);}",
+            "let pair=new Pair(1,2);if flag{store(&mut pair.left);store(&mut pair.left);}else{store(&mut pair.left);store(&mut pair.right);}",
             true,
         ),
         (
-            "let a:Array<i64>=[1,2];if flag{store(&a[0]);store(&a[1]);}",
+            "let a:Array<i64>=[1,2];if flag{store(&mut a[0]);store(&mut a[1]);}",
             true,
         ),
         (
-            "let pair=new Pair(1,2);for value in values{store(&pair.left);store(&pair.right);}",
+            "let pair=new Pair(1,2);for value in values{store(&mut pair.left);store(&mut pair.right);}",
             true,
         ),
         (
-            "let a:Array<i64>=[1,2];for value in values{store(&a[0]);store(&a[1]);}",
+            "let a:Array<i64>=[1,2];for value in values{store(&mut a[0]);store(&mut a[1]);}",
             true,
         ),
         (
-            "let pair=new Pair(1,2);let mut count=0;while count<2{store(&pair.left);store(&pair.right);count=count+1;}",
+            "let pair=new Pair(1,2);let mut count=0;while count<2{store(&mut pair.left);store(&mut pair.right);count=count+1;}",
             true,
         ),
         (
-            "let a:Array<i64>=[1,2];if shrink(a){store(&a[0]);store(&a[1]);}",
+            "let a:Array<i64>=[1,2];if shrink(a){store(&mut a[0]);store(&mut a[1]);}",
             false,
         ),
         (
-            "let a:Array<i64>=[1,2];for value in values{store(&a[0]);store(&a[1]);a.pop();}",
+            "let a:Array<i64>=[1,2];for value in values{store(&mut a[0]);store(&mut a[1]);a.pop();}",
             false,
         ),
         (
-            "let a:Array<i64>=[1,2];while shrink(a){store(&a[0]);store(&a[1]);}",
+            "let a:Array<i64>=[1,2];while shrink(a){store(&mut a[0]);store(&mut a[1]);}",
             false,
         ),
         (
-            "let mut a=new Pair(1,2);let b=new Pair(3,4);for value in values{store(&a.left);store(&b.left);a=b;}",
+            "let mut a=new Pair(1,2);let b=new Pair(3,4);for value in values{store(&mut a.left);store(&mut b.left);a=b;}",
             false,
         ),
         (
-            "for value in values{let mut a=new Pair(1,2);let b=new Pair(3,4);for other in values{store(&a.left);store(&b.left);a=b;}}",
+            "for value in values{let mut a=new Pair(1,2);let b=new Pair(3,4);for other in values{store(&mut a.left);store(&mut b.left);a=b;}}",
             false,
         ),
         (
-            "let mut a=new Pair(1,2);let b=new Pair(3,4);if replace(&a,b){store(&a.left);store(&b.left);}",
+            "let mut a=new Pair(1,2);let b=new Pair(3,4);if replace(&mut a,b){store(&mut a.left);store(&mut b.left);}",
             false,
         ),
         (
-            "let pair=new Pair(1,2);if touch(pair){store(&pair.left);store(&pair.right);}",
+            "let pair=new Pair(1,2);if touch(pair){store(&mut pair.left);store(&mut pair.right);}",
             true,
         ),
     ] {

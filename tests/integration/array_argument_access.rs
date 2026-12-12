@@ -22,7 +22,7 @@ fn array_argument_access_imported_contracts() {
             ("worker.wi", worker),
             (
                 "main.wi",
-                "import worker; fn main() { let mut a = [1]; println(worker::read(a)); worker::write(&a); println(a[0]); println(worker::fresh(a, 99)[0]); }",
+                "import worker; fn main() { let mut a = [1]; println(worker::read(a)); worker::write(&mut a); println(a[0]); println(worker::fresh(a, 99)[0]); }",
             ),
         ],
         "main.wi",

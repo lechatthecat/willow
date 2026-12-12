@@ -245,12 +245,12 @@ fn semantic_facts_reference_places_twenty_four_perspectives() {
         for mode in ["&", "&mut"] {
             let local_mut = if mode == "&mut" { "mut " } else { "" };
             let sources = [
-                format!("fn f() {{ let {local_mut}v = {value}; consume(&v); }}"),
-                format!("fn f(v: {mode} {spelling}) {{ consume(&v); }}"),
+                format!("fn f() {{ let {local_mut}v = {value}; consume({mode} v); }}"),
+                format!("fn f(v: {mode} {spelling}) {{ consume({mode} v); }}"),
                 format!(
-                    "class Holder {{ pub value: {spelling}; }} fn f() {{ let h = new Holder({value}); consume(&h.value); }}"
+                    "class Holder {{ pub value: {spelling}; }} fn f() {{ let h = new Holder({value}); consume({mode} h.value); }}"
                 ),
-                format!("fn f() {{ let a = [{value}]; consume(&a[0]); }}"),
+                format!("fn f() {{ let a = [{value}]; consume({mode} a[0]); }}"),
             ];
             for caller in sources {
                 let source = format!("fn consume(v: {mode} {spelling}) {{}} {caller}");
@@ -950,7 +950,7 @@ fn declared_method_keeps_argument_coercion_and_reference_site() {
         "interface View { fn id(self) -> i64; }
         class Item implements View { pub fn id(self) -> i64 { return 1; } }
         class Sink { pub fn len(self, item: View, n: &mut i64) { n = item.id(); } }
-        fn run(s: Sink, item: Item) { let mut n = 0; s.len(item, &n); }",
+        fn run(s: Sink, item: Item) { let mut n = 0; s.len(item, &mut n); }",
     );
     let (hir, errors) = lower_program_with(&program, &SemanticFacts::from_checker(&checker));
     assert!(errors.is_empty(), "{errors:?}");
