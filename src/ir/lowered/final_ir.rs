@@ -104,7 +104,7 @@ impl Clone for LirFunction {
                                 LirInst::Defer {
                                     id: *id,
                                     body: LirDeferBody {
-                                        function: Box::new(empty_function()),
+                                        function: Box::new(empty_function_named(source.name)),
                                         captures: body.captures.clone(),
                                         recovery_capable: body.recovery_capable,
                                     },
@@ -332,8 +332,12 @@ impl From<crate::ir::typed_ast::HirPattern> for LirPattern {
 }
 
 fn empty_function() -> LirFunction {
+    empty_function_named(FunctionId::free(""))
+}
+
+fn empty_function_named(name: FunctionId) -> LirFunction {
     LirFunction {
-        name: FunctionId::free(""),
+        name,
         params: Vec::new(),
         return_type: Type::Void,
         blocks: Vec::new(),
@@ -640,7 +644,7 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                                 LirInst::Defer {
                                     id,
                                     body: LirDeferBody {
-                                        function: Box::new(empty_function()),
+                                        function: Box::new(empty_function_named(source.name)),
                                         captures: body.captures,
                                         recovery_capable: body.recovery_capable,
                                     },

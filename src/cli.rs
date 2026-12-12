@@ -672,7 +672,10 @@ pub(super) fn run(args: Vec<String>) -> i32 {
         .unwrap_or_else(|error| {
             // Display includes causes without exposing anyhow's captured Rust
             // backtrace. Debug reports require a Willow-specific opt-in.
-            if std::env::var_os("WILLOW_DEBUG_ERRORS").is_some_and(|value| value == "1") {
+            if willow_abi::environment::Setting::DebugErrors
+                .os()
+                .is_some_and(|value| value == "1")
+            {
                 let _ = writeln!(std::io::stderr().lock(), "Error: {error:?}");
             } else {
                 let _ = writeln!(std::io::stderr().lock(), "Error: {error:#}");

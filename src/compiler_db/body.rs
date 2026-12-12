@@ -15,6 +15,39 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::checks::{CheckInput, CheckKind, CheckRecord, CheckValue};
+// Workers compute query results without touching the thread-confined artifact
+// pack. The coordinator spools each result once, then the memo retains only its
+// offset. The same query cell owns computation in both serial and parallel use.
+struct BorrowRecord(std::sync::Mutex<BorrowStorage>);
+enum BorrowStorage {
+    Fresh(crate::semantic::async_borrows::BorrowReport),
+    Stored(usize),
+}
+impl BorrowRecord {
+    fn materialize(
+        &self,
+        store: &ArtifactStore,
+    ) -> Result<crate::semantic::async_borrows::BorrowReport> {
+        let mut storage = self.0.lock().expect("borrow result publication poisoned");
+        match &*storage {
+            BorrowStorage::Stored(offset) => {
+                let offset = *offset;
+                drop(storage);
+                store.read(offset)
+            }
+            BorrowStorage::Fresh(report) => {
+                let offset = store.write(report)?;
+                let BorrowStorage::Fresh(report) =
+                    std::mem::replace(&mut *storage, BorrowStorage::Stored(offset))
+                else {
+                    unreachable!()
+                };
+                Ok(report)
+            }
+        }
+    }
+}
+
 type SignatureKey = (crate::module::UnitId, SymbolRead);
 struct ReuseCandidate {
     record: usize,
@@ -141,7 +174,7 @@ pub(crate) struct BodyQueries {
     seeded: std::cell::RefCell<std::collections::HashSet<BodyId>>,
     normalized: QueryTable<BodyId, usize>,
     assignment: QueryTable<BodyId, Vec<bool>>,
-    borrows: QueryTable<BodyId, usize>,
+    borrows: QueryTable<BodyId, BorrowRecord>,
 }
 
 impl BodyQueries {
@@ -1075,11 +1108,13 @@ impl BodyQueries {
             )?;
             let record = self.store.write(&report)?;
             fresh = Some(report);
-            Ok(record)
+            Ok(BorrowRecord(std::sync::Mutex::new(BorrowStorage::Stored(
+                record,
+            ))))
         })?;
         match fresh {
             Some(report) => Ok(report),
-            None => self.store.read(*record),
+            None => record.materialize(&self.store),
         }
     }
 
@@ -1091,6 +1126,56 @@ impl BodyQueries {
         calls: &crate::semantic::intrinsics::BuiltinCalls,
     ) -> Result<Vec<crate::diagnostics::Diagnostic>> {
         use crate::semantic::async_borrows::{self, BorrowRoot};
+        // Incremental validation owns revision-local observation state. Keep its
+        // existing demand-driven path; cold independent reports use immutable
+        // checked facts and publish artifact offsets only after joining.
+        if self.tracking.borrow().is_none() && super::parallel::workers() > 1 {
+            let mut outputs = Vec::new();
+            let mut pending = Vec::new();
+            let mut seen = HashSet::new();
+            for job in async_borrows::jobs(program, modes) {
+                let id = match job.root() {
+                    BorrowRoot::Block(id) => id,
+                    BorrowRoot::Initializer(expr) => self
+                        .initializer(expr)
+                        .ok_or_else(|| anyhow::anyhow!("missing initializer identity: {expr:?}"))?,
+                };
+                // Repeated contextual defaults have the same query identity;
+                // diagnostic aggregation already keeps only their first site.
+                if !seen.insert(id) {
+                    continue;
+                }
+                let index = outputs.len();
+                if self.borrows.is_ready(&id) {
+                    outputs.push(Some(
+                        self.async_borrow_report(id, || unreachable!("cached borrow report"))?,
+                    ));
+                } else {
+                    outputs.push(None);
+                    pending.push((index, id, job));
+                }
+            }
+            let borrows = &self.borrows;
+            let before = borrows.stats().computations;
+            let reports = super::parallel::map(pending, |(index, id, job)| {
+                let report = borrows.query(id, || {
+                    Ok(BorrowRecord(std::sync::Mutex::new(BorrowStorage::Fresh(
+                        job.check(types, modes, calls),
+                    ))))
+                });
+                (index, report)
+            });
+            self.async_borrow_checks
+                .set(self.async_borrow_checks.get() + borrows.stats().computations - before);
+            for (index, report) in reports {
+                outputs[index] = Some(report?.materialize(&self.store)?);
+            }
+            let reports = outputs
+                .into_iter()
+                .flat_map(|report| report.expect("joined borrow report"))
+                .collect();
+            return Ok(async_borrows::collect_reports(reports));
+        }
         async_borrows::check_with(program, types, modes, calls, |root, compute| {
             let id = match root {
                 BorrowRoot::Block(id) => id,
@@ -1377,6 +1462,44 @@ mod tests {
         checker.finish_body_queries().unwrap();
         assert!(checker.errors.is_empty(), "{:?}", checker.errors);
         (program, queries, checker)
+    }
+
+    #[test]
+    fn parallel_borrow_queries_match_serial_diagnostics_and_linear_counts() {
+        for size in [4, 16, 64] {
+            let mut source = String::from("fn read(x: &i64) -> i64 { return x; }");
+            for index in 0..size {
+                source.push_str(&format!(
+                    "fn root{index}() {{ let x = {index}; let _task = spawn read(&x); }}"
+                ));
+            }
+            let mut expected = None;
+            for workers in [1, 2, 4] {
+                super::super::parallel::with_workers(workers, || {
+                    let (program, queries, checker) = prepare(&source, false);
+                    for _ in 0..2 {
+                        let errors = queries
+                            .check_async_borrows(
+                                &program,
+                                &checker.expr_types,
+                                &checker.reference_arg_modes,
+                                &checker.builtin_calls,
+                            )
+                            .unwrap();
+                        let wire = serde_json::to_value(&errors).unwrap();
+                        if let Some(expected) = &expected {
+                            assert_eq!(&wire, expected);
+                        } else {
+                            expected = Some(wire);
+                        }
+                        assert_eq!(errors.len(), size);
+                    }
+                    assert_eq!(queries.async_borrow_checks.get(), size);
+                    assert_eq!(queries.borrows.stats().computations, size);
+                    assert_eq!(queries.borrows.stats().hits, size);
+                });
+            }
+        }
     }
 
     #[test]

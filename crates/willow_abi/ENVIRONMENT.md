@@ -19,7 +19,7 @@ settings are specified in [TUNING.md](TUNING.md).
 
 | Setting | Purpose |
 | --- | --- |
-| `WILLOW_WORKERS` | Scheduler workers and compiler worker configuration |
+| `WILLOW_WORKERS` | Scheduler workers and compiler worker configuration. Independent compiler queries use at most 8 workers, bounded further by ready work; `1` selects serial query evaluation. Query worker configuration is sampled on first use |
 | `WILLOW_BLOCKING_THREADS` | Maximum threads per blocking pool |
 | `WILLOW_BLOCKING_QUEUE` | Blocking pool queue limit |
 | `WILLOW_TASK_STACK_BYTES` | Native task stack reservation, including main and spawn |
@@ -55,6 +55,7 @@ Unicode; OS presence accepts it.
 
 | Setting | Value and behavior |
 | --- | --- |
+| `WILLOW_DEBUG_ERRORS` | Exactly `1`: print the debug error chain when a CLI command fails; sampled at that terminal error |
 | `WILLOW_LIR_LOG` | Unicode presence: lowered IR diagnostics |
 | `WILLOW_VERIFY_DEBUG` | Unicode presence: Cranelift verifier failure details |
 | `WILLOW_PANIC_DEPTH_LOAD_LOG` | OS presence: generated panic-depth loads |

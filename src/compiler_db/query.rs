@@ -1,12 +1,38 @@
-//! Single-evaluator memoization. Neither the state map nor the evaluation stack
-//! stays borrowed while running a query, including nested evaluation.
+//! Memoized evaluation with per-key ownership and session-local wait tracking.
+//! Query bodies run without table, cell, statistics, or wait-graph locks.
 use anyhow::Result;
-use std::{cell::RefCell, collections::HashMap, fmt::Debug, hash::Hash, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    fmt::Debug,
+    hash::Hash,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::ThreadId,
+    time::Instant,
+};
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 enum State<V> {
-    Computing,
+    Empty,
+    Computing(u64),
     Ready(Arc<V>),
     Failed(String),
+}
+struct Cell<V> {
+    state: Mutex<State<V>>,
+    changed: Condvar,
+}
+impl<V> Default for Cell<V> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::Empty),
+            changed: Condvar::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,16 +57,92 @@ pub struct QueryStats {
 
 pub struct QueryTable<K, V> {
     context: QueryContext,
-    states: RefCell<HashMap<K, State<V>>>,
+    states: Mutex<HashMap<K, Arc<Cell<V>>>>,
     name: &'static str,
-    stats: RefCell<QueryStats>,
+    stats: Mutex<QueryStats>,
 }
 
-/// Evaluation history shared explicitly by related query tables. Independent
-/// databases may be interleaved on one thread without sharing depth or cycles.
+/// Related tables must share a context, including when called on different
+/// workers. Each wait references a computation generation, never just a thread:
+/// completion invalidates incoming edges before that thread can start more work.
 #[derive(Clone, Default)]
 pub struct QueryContext {
-    chain: std::rc::Rc<RefCell<Vec<String>>>,
+    graph: Arc<Mutex<WaitGraph>>,
+    #[cfg(test)]
+    wait_changed: Arc<Condvar>,
+}
+#[derive(Default)]
+struct WaitGraph {
+    next: u64,
+    owners: HashMap<u64, ThreadId>,
+    stacks: HashMap<ThreadId, Vec<(u64, String)>>,
+    waits: HashMap<ThreadId, u64>,
+}
+impl WaitGraph {
+    fn begin(&mut self, thread: ThreadId, label: String) -> (u64, usize) {
+        self.next = self
+            .next
+            .checked_add(1)
+            .expect("query generations exhausted");
+        let id = self.next;
+        self.owners.insert(id, thread);
+        let stack = self.stacks.entry(thread).or_default();
+        stack.push((id, label));
+        (id, stack.len())
+    }
+    fn cycle(&self, thread: ThreadId, mut id: u64, requested: &str) -> Option<String> {
+        let mut waits = Vec::new();
+        loop {
+            let &owner = self.owners.get(&id)?;
+            waits.push((owner, id));
+            if owner == thread {
+                break;
+            }
+            id = *self.waits.get(&owner)?;
+        }
+        let mut path = Vec::new();
+        if waits.len() == 1 {
+            if let Some(stack) = self.stacks.get(&thread) {
+                path.extend(stack.iter().map(|(_, label)| label.clone()));
+            }
+            path.push(requested.to_owned());
+        } else {
+            // Materialize a witness only after finding a cycle. Each wait
+            // targets a computation, possibly an ancestor of its owner's leaf.
+            for (owner, target) in waits {
+                if let Some(stack) = self.stacks.get(&owner) {
+                    path.extend(
+                        stack
+                            .iter()
+                            .skip_while(|(id, _)| *id != target)
+                            .map(|(_, label)| label.clone()),
+                    );
+                }
+            }
+            // The closing worker is scheduling-dependent; canonical rotation
+            // makes the diagnostic independent of which wait closes the ring.
+            let first = path
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.cmp(b))
+                .map(|(index, _)| index)
+                .expect("cycle witness");
+            path.rotate_left(first);
+            path.push(path[0].clone());
+        }
+        Some(format!(
+            "E0800: compiler query cycle: {}",
+            path.join(" -> ")
+        ))
+    }
+    fn finish(&mut self, thread: ThreadId, id: u64) {
+        self.owners.remove(&id);
+        let stack = self.stacks.get_mut(&thread).expect("active query stack");
+        assert_eq!(stack.pop().map(|frame| frame.0), Some(id));
+        if stack.is_empty() {
+            self.stacks.remove(&thread);
+        }
+    }
 }
 
 impl<K, V> Default for QueryTable<K, V> {
@@ -48,161 +150,167 @@ impl<K, V> Default for QueryTable<K, V> {
         Self::named("query")
     }
 }
-
 impl<K, V> QueryTable<K, V> {
     pub(crate) fn set_context(&mut self, context: &QueryContext) {
         self.context = context.clone();
     }
-
     pub fn named(name: &'static str) -> Self {
         Self::in_context(name, &QueryContext::default())
     }
-
     pub fn in_context(name: &'static str, context: &QueryContext) -> Self {
         Self {
             context: context.clone(),
-            states: RefCell::default(),
+            states: Mutex::default(),
             name,
-            stats: RefCell::default(),
+            stats: Mutex::default(),
         }
     }
 }
-
 impl<K: Clone + Eq + Hash + Debug, V> QueryTable<K, V> {
-    /// Import an already validated immutable value at a revision boundary.
     pub(crate) fn seed(&self, key: K, value: V) {
         self.seed_shared(key, Arc::new(value));
     }
-
     pub(crate) fn seed_shared(&self, key: K, value: Arc<V>) {
-        let mut states = self.states.borrow_mut();
+        let mut states = lock(&self.states);
         assert!(!states.contains_key(&key));
-        states.insert(key, State::Ready(value));
+        states.insert(
+            key,
+            Arc::new(Cell {
+                state: Mutex::new(State::Ready(value)),
+                changed: Condvar::new(),
+            }),
+        );
     }
-
     pub fn stats(&self) -> QueryStats {
-        *self.stats.borrow()
+        *lock(&self.stats)
     }
-
-    /// A previously computed result, without evaluating or recording a call.
-    /// Readers that must not allocate or depend on query order (backend
-    /// emission over frozen layouts) use this instead of [`Self::query`]; a
-    /// successful read counts as one `frozen_reads` reuse.
     pub fn ready(&self, key: &K) -> Option<Arc<V>> {
         super::tracked::assert_frozen_read();
-        let value = match self.states.borrow().get(key) {
-            Some(State::Ready(value)) => Arc::clone(value),
+        let cell = lock(&self.states).get(key).cloned()?;
+        let value = match &*lock(&cell.state) {
+            State::Ready(value) => Arc::clone(value),
             _ => return None,
         };
-        self.stats.borrow_mut().frozen_reads += 1;
+        lock(&self.stats).frozen_reads += 1;
         crate::query_stats::query_frozen_read(self.name);
         Some(value)
     }
-
     pub fn is_ready(&self, key: &K) -> bool {
         super::tracked::assert_frozen_read();
-        matches!(self.states.borrow().get(key), Some(State::Ready(_)))
+        lock(&self.states)
+            .get(key)
+            .is_some_and(|cell| matches!(*lock(&cell.state), State::Ready(_)))
     }
-
     pub fn query(&self, key: K, compute: impl FnOnce() -> Result<V>) -> Result<Arc<V>> {
         crate::compiler_stack::run_ready(self.query_async(key, async { compute() }))
     }
-
-    /// Keep query guards live while a compiler continuation checks nested bodies.
+    /// Compiler continuations stay on their evaluating thread. No mutex guard
+    /// is retained across an await; cancellation releases ownership and wakes
+    /// waiters, one of which can retry the cancelled computation.
     pub(crate) async fn query_async(
         &self,
         key: K,
         compute: impl std::future::Future<Output = Result<V>>,
     ) -> Result<Arc<V>> {
         super::tracked::assert_frozen_read();
-        self.stats.borrow_mut().calls += 1;
+        lock(&self.stats).calls += 1;
         crate::query_stats::query_call(self.name);
-        match self.states.borrow().get(&key) {
-            Some(State::Ready(value)) => {
-                self.stats.borrow_mut().hits += 1;
-                crate::query_stats::query_hit(self.name);
-                return Ok(Arc::clone(value));
+        let cell = lock(&self.states).entry(key.clone()).or_default().clone();
+        let thread = std::thread::current().id();
+        let (id, depth, label) = {
+            let mut state = lock(&cell.state);
+            loop {
+                match &*state {
+                    State::Ready(value) => {
+                        lock(&self.stats).hits += 1;
+                        crate::query_stats::query_hit(self.name);
+                        return Ok(Arc::clone(value));
+                    }
+                    State::Failed(error) => {
+                        lock(&self.stats).hits += 1;
+                        crate::query_stats::query_hit(self.name);
+                        anyhow::bail!("{error}");
+                    }
+                    State::Computing(id) => {
+                        let mut graph = lock(&self.context.graph);
+                        let label = format!("{}({key:?})", self.name);
+                        if let Some(error) = graph.cycle(thread, *id, &label) {
+                            anyhow::bail!("{error}");
+                        }
+                        graph.waits.insert(thread, *id);
+                        #[cfg(test)]
+                        self.context.wait_changed.notify_all();
+                        drop(graph);
+                        state = cell
+                            .changed
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        lock(&self.context.graph).waits.remove(&thread);
+                    }
+                    State::Empty => {
+                        let label = format!("{}({key:?})", self.name);
+                        let (id, depth) = lock(&self.context.graph).begin(thread, label.clone());
+                        *state = State::Computing(id);
+                        break (id, depth, label);
+                    }
+                }
             }
-            Some(State::Failed(error)) => {
-                self.stats.borrow_mut().hits += 1;
-                crate::query_stats::query_hit(self.name);
-                anyhow::bail!("{error}");
-            }
-            Some(State::Computing) => {
-                anyhow::bail!(
-                    "E0800: compiler query cycle: {} -> {}({key:?})",
-                    self.context.chain.borrow().join(" -> "),
-                    self.name
-                );
-            }
-            None => {}
-        }
-        let frame = format!("{}({key:?})", self.name);
-        self.states
-            .borrow_mut()
-            .insert(key.clone(), State::Computing);
-        let depth = {
-            let mut chain = self.context.chain.borrow_mut();
-            chain.push(frame);
-            chain.len()
         };
-        {
-            let mut stats = self.stats.borrow_mut();
-            stats.computations += 1;
-            stats.max_depth = stats.max_depth.max(depth);
-        }
-        crate::query_stats::query_enter(self.name, depth, |write| {
-            write(
-                self.context.chain.borrow().last().expect(
-                    "the query guard retains its chain entry until exit reporting finishes",
-                ),
-            );
-        });
-        // A caught panic must not leave a false cycle in a reusable table.
-        struct Guard<'a, K: Eq + Hash, V> {
-            table: &'a QueryTable<K, V>,
-            key: K,
+        struct Guard<'a, V> {
+            cell: &'a Cell<V>,
+            context: &'a QueryContext,
+            stats: &'a Mutex<QueryStats>,
+            name: &'static str,
+            label: String,
+            thread: ThreadId,
+            id: u64,
             started: Option<Instant>,
             depth: usize,
+            _thread: std::marker::PhantomData<std::rc::Rc<()>>,
         }
-        impl<K: Eq + Hash, V> Drop for Guard<'_, K, V> {
+        impl<V> Drop for Guard<'_, V> {
             fn drop(&mut self) {
                 let elapsed = self
                     .started
                     .map_or(0, |started| started.elapsed().as_nanos());
-                self.table.stats.borrow_mut().compute_ns += elapsed;
-                crate::query_stats::query_exit(self.table.name, self.depth, elapsed, |write| {
-                    write(self.table.context.chain.borrow().last().expect(
-                        "the query guard retains its chain entry until exit reporting finishes",
-                    ));
+                lock(self.stats).compute_ns += elapsed;
+                crate::query_stats::query_exit(self.name, self.depth, elapsed, |write| {
+                    write(&self.label)
                 });
-                self.table.context.chain.borrow_mut().pop();
-                if matches!(
-                    self.table.states.borrow().get(&self.key),
-                    Some(State::Computing)
-                ) {
-                    self.table.states.borrow_mut().remove(&self.key);
+                let mut state = lock(&self.cell.state);
+                lock(&self.context.graph).finish(self.thread, self.id);
+                if matches!(*state, State::Computing(_)) {
+                    *state = State::Empty;
                 }
+                self.cell.changed.notify_all();
             }
         }
-        let _guard = Guard {
-            table: self,
-            key: key.clone(),
+        let guard = Guard {
+            cell: &cell,
+            context: &self.context,
+            stats: &self.stats,
+            name: self.name,
+            label,
+            thread,
+            id,
             started: crate::query_stats::timing_enabled().then(Instant::now),
             depth,
+            _thread: std::marker::PhantomData,
         };
+        {
+            let mut stats = lock(&self.stats);
+            stats.computations += 1;
+            stats.max_depth = stats.max_depth.max(depth);
+        }
+        crate::query_stats::query_enter(self.name, depth, |write| write(&guard.label));
         match compute.await {
             Ok(value) => {
                 let value = Arc::new(value);
-                self.states
-                    .borrow_mut()
-                    .insert(key, State::Ready(Arc::clone(&value)));
+                *lock(&cell.state) = State::Ready(Arc::clone(&value));
                 Ok(value)
             }
             Err(error) => {
-                self.states
-                    .borrow_mut()
-                    .insert(key, State::Failed(format!("{error:#}")));
+                *lock(&cell.state) = State::Failed(format!("{error:#}"));
                 Err(error)
             }
         }
@@ -212,6 +320,201 @@ impl<K: Clone + Eq + Hash + Debug, V> QueryTable<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn waiters(context: &QueryContext, count: usize) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut graph = lock(&context.graph);
+        while graph.waits.len() < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "query wait registration timed out");
+            graph = context
+                .wait_changed
+                .wait_timeout(graph, remaining)
+                .unwrap()
+                .0;
+        }
+    }
+
+    #[test]
+    fn concurrent_same_key_is_computed_once_and_waiters_share_the_value() {
+        let table = Arc::new(QueryTable::named("shared"));
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let owner = {
+            let table = table.clone();
+            std::thread::spawn(move || {
+                table
+                    .query(1, || {
+                        started.send(()).unwrap();
+                        resume.recv().unwrap();
+                        Ok(42)
+                    })
+                    .unwrap()
+            })
+        };
+        ready
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(table.ready(&1).is_none());
+        assert!(!table.is_ready(&1));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let table = table.clone();
+                std::thread::spawn(move || {
+                    table.query(1, || panic!("duplicate evaluation")).unwrap()
+                })
+            })
+            .collect();
+        waiters(&table.context, readers.len());
+        release.send(()).unwrap();
+        let value = owner.join().unwrap();
+        for reader in readers {
+            assert!(Arc::ptr_eq(&value, &reader.join().unwrap()));
+        }
+        assert_eq!(table.stats().computations, 1);
+        assert_eq!(table.stats().hits, 4);
+        assert!(lock(&table.context.graph).waits.is_empty());
+    }
+
+    #[test]
+    fn concurrent_distinct_keys_overlap_without_holding_the_table_lock() {
+        let table = Arc::new(QueryTable::named("independent"));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handles: Vec<_> = (0..2)
+            .map(|key| {
+                let (table, barrier, tx) = (table.clone(), barrier.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let result = table.query(key, || {
+                        barrier.wait();
+                        Ok(key)
+                    });
+                    tx.send(result).unwrap();
+                })
+            })
+            .collect();
+        for _ in 0..2 {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(table.stats().max_depth, 1);
+    }
+
+    #[test]
+    fn concurrent_cycles_across_two_and_three_threads_and_tables_fail() {
+        for count in [2, 3] {
+            let context = QueryContext::default();
+            let tables = Arc::new(
+                (0..count)
+                    .map(|_| QueryTable::in_context("cycle", &context))
+                    .collect::<Vec<_>>(),
+            );
+            let barrier = Arc::new(std::sync::Barrier::new(count));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handles: Vec<_> = (0..count)
+                .map(|index| {
+                    let (tables, barrier, tx) = (tables.clone(), barrier.clone(), tx.clone());
+                    std::thread::spawn(move || {
+                        let result = tables[index].query(index, || {
+                            barrier.wait();
+                            tables[(index + 1) % count]
+                                .query((index + 1) % count, || Ok(0))
+                                .map(|value| *value)
+                        });
+                        tx.send(result.unwrap_err().to_string()).unwrap();
+                    })
+                })
+                .collect();
+            for _ in 0..count {
+                let error = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                assert!(error.contains("E0800"), "{error}");
+                let mut labels: Vec<_> =
+                    (0..count).map(|index| format!("cycle({index})")).collect();
+                labels.push("cycle(0)".into());
+                assert_eq!(
+                    error,
+                    format!("E0800: compiler query cycle: {}", labels.join(" -> "))
+                );
+                for index in 0..count {
+                    assert!(error.contains(&format!("cycle({index})")), "{error}");
+                }
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            let graph = lock(&context.graph);
+            assert!(graph.stacks.is_empty() && graph.waits.is_empty() && graph.owners.is_empty());
+        }
+    }
+
+    #[test]
+    fn concurrent_failure_is_memoized_and_panic_releases_waiting_retry() {
+        for panic in [false, true] {
+            let table = Arc::new(QueryTable::named("failure"));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let owner = {
+                let table = table.clone();
+                std::thread::spawn(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        table.query(0, || -> Result<i32> {
+                            tx.send(()).unwrap();
+                            resume.recv().unwrap();
+                            assert!(!panic, "cancel owner");
+                            anyhow::bail!("stable failure")
+                        })
+                    }))
+                })
+            };
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            let reader = {
+                let table = table.clone();
+                std::thread::spawn(move || table.query(0, || Ok(42)))
+            };
+            waiters(&table.context, 1);
+            release.send(()).unwrap();
+            let result = reader.join().unwrap();
+            if panic {
+                assert_eq!(*result.unwrap(), 42);
+                assert!(owner.join().unwrap().is_err());
+            } else {
+                assert!(result.unwrap_err().to_string().contains("stable failure"));
+                assert!(owner.join().unwrap().unwrap().is_err());
+            }
+            assert!(lock(&table.context.graph).waits.is_empty());
+        }
+    }
+
+    #[test]
+    fn completed_wait_generation_does_not_attach_to_reused_thread() {
+        let thread = std::thread::current().id();
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let mut graph = WaitGraph::default();
+        let (old, _) = graph.begin(other, "old".into());
+        graph.waits.insert(thread, old);
+        graph.finish(other, old);
+        let (new, _) = graph.begin(other, "new".into());
+        graph.waits.insert(other, new);
+        assert!(graph.cycle(thread, old, "completed").is_none());
+    }
+
+    #[test]
+    fn cancelled_async_query_can_be_retried_without_a_false_cycle() {
+        use std::future::Future;
+        let table = QueryTable::named("cancelled");
+        let mut future = Box::pin(table.query_async(1, std::future::pending::<Result<i32>>()));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        drop(future);
+        assert_eq!(*table.query(1, || Ok(42)).unwrap(), 42);
+        assert!(lock(&table.context.graph).stacks.is_empty());
+    }
+
     #[test]
     fn independent_query_contexts_do_not_share_depth_or_cycle_paths() {
         let outer = QueryTable::named("outer");
@@ -223,14 +526,14 @@ mod tests {
                     .unwrap_err();
                 assert!(error.to_string().contains("inner(2) -> inner(2)"));
                 assert!(!error.to_string().contains("outer"));
-                assert_eq!(outer.context.chain.borrow().len(), 1);
+                assert_eq!(lock(&outer.context.graph).stacks.len(), 1);
                 Ok(42)
             })
             .unwrap();
         assert_eq!(outer.stats().max_depth, 1);
         assert_eq!(inner.stats().max_depth, 1);
-        assert!(outer.context.chain.borrow().is_empty());
-        assert!(inner.context.chain.borrow().is_empty());
+        assert!(lock(&outer.context.graph).stacks.is_empty());
+        assert!(lock(&inner.context.graph).stacks.is_empty());
     }
 
     #[test]
@@ -255,7 +558,7 @@ mod tests {
                     );
                     assert_eq!(*table.query(1, || Ok(value + 10)).unwrap(), value + 10);
                     assert_eq!(table.stats().max_depth, 1);
-                    assert!(table.context.chain.borrow().is_empty());
+                    assert!(lock(&table.context.graph).stacks.is_empty());
                 })
             })
             .collect();
@@ -299,8 +602,12 @@ mod tests {
                         }))
                         .is_err()
                     );
-                    assert!(table.context.chain.borrow().is_empty());
-                    assert!(table.states.borrow().is_empty());
+                    assert!(lock(&table.context.graph).stacks.is_empty());
+                    assert!(
+                        lock(&table.states)
+                            .values()
+                            .all(|cell| matches!(*lock(&cell.state), State::Empty))
+                    );
                     assert_eq!(
                         *crate::compiler_stack::run(nested_query(&table, depth, false)).unwrap(),
                         depth + 1
@@ -313,7 +620,7 @@ mod tests {
                     assert_eq!(stats.computations, 2 * (depth + 1));
                     assert_eq!(stats.hits, 1);
                     assert_eq!(stats.max_depth, depth + 1);
-                    assert!(table.context.chain.borrow().is_empty());
+                    assert!(lock(&table.context.graph).stacks.is_empty());
                     println!(
                         "query depth={depth} computations={} hits={} max_depth={}",
                         stats.computations, stats.hits, stats.max_depth
@@ -357,7 +664,7 @@ mod tests {
         );
         assert_eq!(first.stats().max_depth, 1);
         assert_eq!(second.stats().max_depth, 2);
-        assert!(context.chain.borrow().is_empty());
+        assert!(lock(&context.graph).stacks.is_empty());
         assert!(first.query(7, || Ok(1)).is_err());
     }
 

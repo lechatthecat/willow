@@ -58,8 +58,51 @@ pub(crate) fn check_with(
         &mut dyn FnMut() -> BorrowReport,
     ) -> anyhow::Result<BorrowReport>,
 ) -> anyhow::Result<Vec<Diagnostic>> {
+    let mut reports = Vec::new();
+    for job in jobs(program, modes) {
+        reports.extend(evaluate(job.root(), &mut || {
+            job.check(types, modes, calls)
+        })?);
+    }
+    Ok(collect_reports(reports))
+}
+
+pub(crate) struct BorrowJob<'a> {
+    root: AstEvent<'a>,
+    boundary: Span,
+    initializer: Option<Span>,
+}
+impl BorrowJob<'_> {
+    pub(crate) fn root(&self) -> BorrowRoot {
+        match self.root {
+            AstEvent::Block(block) => BorrowRoot::Block(block.id),
+            AstEvent::Expr(expr) => BorrowRoot::Initializer(expr.id()),
+            _ => unreachable!("borrow query root"),
+        }
+    }
+    pub(crate) fn check(
+        &self,
+        types: &IdMap<ExprId, Type>,
+        modes: &IdMap<ExprId, ReferenceArgMode>,
+        calls: &BuiltinCalls,
+    ) -> BorrowReport {
+        let mut checker = Checker {
+            types,
+            modes,
+            calls,
+            errors: Vec::new(),
+            reported: Default::default(),
+        };
+        checker.walk(self.root, self.boundary, self.initializer);
+        checker.errors
+    }
+}
+pub(crate) fn jobs<'a>(
+    program: &'a Program,
+    modes: &IdMap<ExprId, ReferenceArgMode>,
+) -> Vec<BorrowJob<'a>> {
     if !modes.values().any(|mode| mode.retained) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut blocks = Vec::new();
     let mut initializers = Vec::new();
@@ -84,46 +127,27 @@ pub(crate) fn check_with(
             _ => {}
         }
     }
-    let mut checker = Checker {
-        types,
-        modes,
-        calls,
-        errors: Vec::new(),
-        reported: Default::default(),
-    };
-    let mut reports = Vec::new();
-    for (initializer, boundary) in initializers {
-        if !has_retained_argument(AstEvent::Expr(initializer), modes) {
-            continue;
-        }
-        // Field initializers report escapes at the whole initializer, as
-        // before the single-walk rewrite; bodies report at the call itself.
-        let id = initializer.id();
-        reports.extend(evaluate(BorrowRoot::Initializer(id), &mut || {
-            checker.reported = Default::default();
-            checker.walk(
-                AstEvent::Expr(initializer),
-                boundary,
-                Some(initializer.span()),
-            );
-            std::mem::take(&mut checker.errors)
-        })?);
-    }
-    for block in blocks {
-        if !has_retained_argument(AstEvent::Block(block), modes) {
-            continue;
-        }
-        reports.extend(evaluate(BorrowRoot::Block(block.id), &mut || {
-            checker.reported = Default::default();
-            checker.walk(AstEvent::Block(block), block.span, None);
-            std::mem::take(&mut checker.errors)
-        })?);
-    }
+    initializers
+        .into_iter()
+        .map(|(expr, boundary)| BorrowJob {
+            root: AstEvent::Expr(expr),
+            boundary,
+            initializer: Some(expr.span()),
+        })
+        .chain(blocks.into_iter().map(|block| BorrowJob {
+            root: AstEvent::Block(block),
+            boundary: block.span,
+            initializer: None,
+        }))
+        .filter(|job| has_retained_argument(job.root, modes))
+        .collect()
+}
+pub(crate) fn collect_reports(reports: BorrowReport) -> Vec<Diagnostic> {
     let mut reported = HashSet::new();
-    Ok(reports
+    reports
         .into_iter()
         .filter_map(|(id, diagnostic)| reported.insert(id).then_some(diagnostic))
-        .collect())
+        .collect()
 }
 
 /// Keep the query inventory local to roots containing an actual task loan.

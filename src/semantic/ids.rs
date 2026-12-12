@@ -298,8 +298,34 @@ impl Handle {
 }
 struct InternerOwner {
     id: u32,
-    table: RefCell<SymbolTable>,
+    table: RefCell<InternerTable>,
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "One table per session or worker; inline writable storage avoids a permanent hot-path indirection"
+)]
+enum InternerTable {
+    Writable(SymbolTable),
+    Frozen(Arc<SymbolTable>),
+}
+impl std::ops::Deref for InternerTable {
+    type Target = SymbolTable;
+    fn deref(&self) -> &SymbolTable {
+        match self {
+            Self::Writable(table) => table,
+            Self::Frozen(table) => table,
+        }
+    }
+}
+impl InternerTable {
+    fn writable(&mut self) -> &mut SymbolTable {
+        match self {
+            Self::Writable(table) => table,
+            Self::Frozen(_) => panic!("parallel query attempted to intern a symbol"),
+        }
+    }
+}
+
 // Copy symbol IDs resolve through standard formatting/serialization callbacks,
 // which cannot accept an interner parameter. This registry is an adapter to
 // explicitly owned SymbolInterner arenas; final-owner drop reclaims an arena.
@@ -315,8 +341,9 @@ thread_local! {
 static NEXT_OWNER: AtomicU32 = AtomicU32::new(1);
 
 /// Owns all names for a compilation (or retained incremental analysis).
-/// This owner is thread-confined, like CompilerDb. Independent threads use
-/// independent owners; no interning or resolution acquires a global lock.
+/// Mutable ownership stays on the coordinator. Scoped query workers install a
+/// frozen view of the same identities; independent sessions use independent
+/// owners. No interning or resolution acquires a global lock.
 #[derive(Clone)]
 pub struct SymbolInterner {
     inner: Rc<InternerOwner>,
@@ -353,16 +380,17 @@ impl SymbolInterner {
             .expect("symbol owner IDs exhausted");
         let inner = Rc::new(InternerOwner {
             id,
-            table: RefCell::new(SymbolTable {
+            table: RefCell::new(InternerTable::Writable(SymbolTable {
                 owner: id,
                 ..Default::default()
-            }),
+            })),
         });
         OWNERS.with(|owners| {
             owners.borrow_mut().insert(id, Rc::clone(&inner));
         });
         {
-            let mut table = inner.table.borrow_mut();
+            let mut storage = inner.table.borrow_mut();
+            let table = storage.writable();
             table.self_type = Some(table.type_id(None, None, "Self"));
             table.self_value = Some(table.type_id(None, None, "self"));
             table
@@ -418,7 +446,29 @@ impl SymbolInterner {
         }
     }
     fn with_table_mut<R>(&self, f: impl FnOnce(&mut SymbolTable) -> R) -> R {
-        f(&mut self.inner.table.borrow_mut())
+        f(self.inner.table.borrow_mut().writable())
+    }
+    /// Freeze spellings only for the duration of joined worker evaluation.
+    /// Moving the table into an Arc is O(1), with no copying or hot-path atomic
+    /// operations during ordinary single-threaded interning.
+    pub(crate) fn freeze_for_workers(&self) -> FrozenSymbols {
+        let mut storage = self.inner.table.borrow_mut();
+        assert!(
+            matches!(*storage, InternerTable::Writable(_)),
+            "nested symbol freeze"
+        );
+        let InternerTable::Writable(table) = std::mem::replace(
+            &mut *storage,
+            InternerTable::Writable(SymbolTable::default()),
+        ) else {
+            unreachable!()
+        };
+        let table = Arc::new(table);
+        *storage = InternerTable::Frozen(Arc::clone(&table));
+        FrozenSymbols {
+            owner: self.clone(),
+            symbols: Some(WorkerSymbols(table)),
+        }
     }
     /// Intern a source type spelling explicitly in this owner.
     pub fn intern_type(&self, name: &str) -> TypeId {
@@ -445,6 +495,54 @@ impl SymbolInterner {
         })
     }
 }
+pub(crate) struct FrozenSymbols {
+    owner: SymbolInterner,
+    symbols: Option<WorkerSymbols>,
+}
+impl FrozenSymbols {
+    pub(crate) fn symbols(&self) -> &WorkerSymbols {
+        self.symbols.as_ref().expect("active symbol freeze")
+    }
+}
+impl Drop for FrozenSymbols {
+    fn drop(&mut self) {
+        self.symbols.take();
+        let mut storage = self.owner.inner.table.borrow_mut();
+        let InternerTable::Frozen(table) = std::mem::replace(
+            &mut *storage,
+            InternerTable::Writable(SymbolTable::default()),
+        ) else {
+            unreachable!("frozen coordinator symbols")
+        };
+        *storage = InternerTable::Writable(
+            Arc::try_unwrap(table)
+                .unwrap_or_else(|_| panic!("symbol workers must be joined before thawing")),
+        );
+    }
+}
+
+/// Read-only symbols share storage without locks or serialization. Installing
+/// the owner is thread-local and its lifetime is bounded by the worker scope.
+#[derive(Clone)]
+pub(crate) struct WorkerSymbols(Arc<SymbolTable>);
+impl WorkerSymbols {
+    pub(crate) fn enter(&self) -> SymbolInterner {
+        let inner = Rc::new(InternerOwner {
+            id: self.0.owner,
+            table: RefCell::new(InternerTable::Frozen(Arc::clone(&self.0))),
+        });
+        OWNERS.with(|owners| {
+            let mut owners = owners.borrow_mut();
+            assert!(
+                !owners.contains_key(&inner.id),
+                "worker symbol owner already installed"
+            );
+            owners.insert(inner.id, Rc::clone(&inner));
+        });
+        SymbolInterner { inner }
+    }
+}
+
 #[must_use]
 pub struct SymbolInternerGuard {
     depth: usize,

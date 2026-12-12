@@ -1,5 +1,5 @@
-//! Opt-in, session-local operation counts. Compiler work is synchronous on the
-//! session thread; TLS avoids threading instrumentation through semantic APIs.
+//! Opt-in, session-local operation counts. Scoped query workers collect local
+//! counts and merge on join; TLS keeps instrumentation out of semantic APIs.
 //! No counters, allocations, atomics, or per-node hooks run when disabled: each
 //! coarse operation only checks the empty slot. Read the environment once per
 //! session, and restore an enclosing session on every exit (including unwind).
@@ -113,6 +113,55 @@ impl Session {
             _thread_bound: PhantomData,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerObservation {
+    enabled: bool,
+    log: bool,
+    trace: bool,
+}
+pub(crate) fn worker_observation() -> WorkerObservation {
+    WorkerObservation {
+        enabled: timing_enabled(),
+        log: LOG.with(std::cell::Cell::get),
+        trace: TRACE.with(std::cell::Cell::get),
+    }
+}
+
+pub(crate) struct WorkerStats(Option<Stats>);
+impl Session {
+    pub(crate) fn worker(observation: WorkerObservation) -> Self {
+        let session = Self::start(observation.enabled, false);
+        LOG.with(|slot| slot.set(observation.log));
+        TRACE.with(|slot| slot.set(observation.trace));
+        session
+    }
+    pub(crate) fn finish_worker(self) -> WorkerStats {
+        // Drop restores the worker's enclosing instrumentation scope.
+        let finished = ACTIVE.with(|slot| slot.borrow_mut().take());
+        drop(self);
+        WorkerStats(finished)
+    }
+}
+pub(crate) fn merge_worker(worker: WorkerStats) {
+    let Some(worker) = worker.0 else {
+        return;
+    };
+    record(|stats| {
+        for (left, right) in stats.counts.iter_mut().zip(worker.counts) {
+            *left += right;
+        }
+        for (name, worker) in worker.queries {
+            let query = stats.queries.entry(name).or_default();
+            query.calls += worker.calls;
+            query.hits += worker.hits;
+            query.computations += worker.computations;
+            query.compute_ns += worker.compute_ns;
+            query.max_depth = query.max_depth.max(worker.max_depth);
+            query.frozen_reads += worker.frozen_reads;
+        }
+    });
 }
 
 impl Drop for Session {

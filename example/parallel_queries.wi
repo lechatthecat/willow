@@ -1,0 +1,32 @@
+// Independent compiler queries preserve source-order results across worker counts.
+open class Base {
+    pub value: i64;
+    pub init(self, value: i64) { self.value = value; }
+    pub open fn get(self) -> i64 { return self.value; }
+}
+class Left extends Base {
+    pub init(self, value: i64) { super.init(value); }
+    pub override fn get(self) -> i64 { return self.value + 1; }
+}
+class Right extends Base {
+    pub init(self, value: i64) { super.init(value); }
+    pub override fn get(self) -> i64 { return self.value + 2; }
+}
+fn read(value: &i64) -> i64 { yield(); return value; }
+fn first() -> i64 {
+    let value = 19;
+    let task = spawn read(&value);
+    return task.join();
+}
+fn second() -> i64 {
+    let value = 20;
+    let task = spawn read(&value);
+    return task.join();
+}
+fn main() {
+    let left = new Left(first());
+    let right = new Right(second());
+    let add = |a: i64, b: i64| a + b;
+    defer { println("done"); }
+    println(add(left.get(), right.get()));
+}

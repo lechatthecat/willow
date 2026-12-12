@@ -6,9 +6,9 @@ use std::collections::HashMap;
 /// Reuses the compiler interner rather than maintaining a second symbol table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), derive(Hash))]
-struct MethodId(FunctionId);
+pub(crate) struct MethodId(FunctionId);
 impl MethodId {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         Self(FunctionId::free(name))
     }
 }
@@ -25,8 +25,14 @@ impl MethodSlots {
 
     /// Inherited overrides retain the first declaration's slot.
     pub fn insert(&mut self, name: &str) {
+        self.insert_id(MethodId::new(name), name);
+    }
+
+    /// Workers receive declaration-time identities; inserting a slot must not
+    /// mutate the session interner while its table is frozen.
+    pub(crate) fn insert_id(&mut self, id: MethodId, name: &str) {
         let next = self.names.len();
-        self.index.entry(MethodId::new(name)).or_insert_with(|| {
+        self.index.entry(id).or_insert_with(|| {
             self.names.push(name.to_owned());
             next
         });

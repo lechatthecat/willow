@@ -15,6 +15,7 @@ pub(crate) mod layout;
 pub(crate) mod lir;
 mod lir_artifact;
 pub(crate) mod normalize;
+pub(crate) mod parallel;
 pub(crate) mod persistent;
 pub mod query;
 pub(crate) mod references;

@@ -28,6 +28,7 @@ settings! {
     BlockingThreads => "WILLOW_BLOCKING_THREADS",
     BuildCommit => "WILLOW_BUILD_COMMIT",
     CargoHome => "WILLOW_CARGO_HOME",
+    DebugErrors => "WILLOW_DEBUG_ERRORS",
     GcAssist => "WILLOW_GC_ASSIST",
     GcConcurrentMark => "WILLOW_GC_CONCURRENT_MARK",
     GcHandshakeTimeoutSecs => "WILLOW_GC_HANDSHAKE_TIMEOUT_SECS",

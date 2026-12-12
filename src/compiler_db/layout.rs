@@ -294,6 +294,28 @@ impl ObjectLayout {
     }
 }
 
+fn compose_fields(
+    parent: Option<&[(String, Type)]>,
+    own: &[(String, Type)],
+) -> Vec<(String, Type)> {
+    let parent = parent.unwrap_or_default();
+    let mut fields = parent.to_vec();
+    let mut names: HashSet<&str> = parent.iter().map(|(name, _)| name.as_str()).collect();
+    for (name, ty) in own {
+        if names.insert(name) {
+            fields.push((name.clone(), ty.clone()));
+        }
+    }
+    fields
+}
+fn compose_slots(parent: Option<&MethodSlots>, own: &[String]) -> MethodSlots {
+    let mut slots = parent.cloned().unwrap_or_default();
+    for name in own {
+        slots.insert(name);
+    }
+    slots
+}
+
 pub(crate) struct LayoutQueries {
     tracking: RefCell<Option<std::rc::Rc<RefCell<super::incremental::SyntaxQueries>>>>,
     declarations: RefCell<HashMap<TypeId, ClassLayoutDeclaration>>,
@@ -540,6 +562,9 @@ impl LayoutQueries {
     /// Returns every requested class, in completion order; their layouts are
     /// read back through [`Self::fields`] and [`Self::slots`].
     pub(crate) fn complete_pending_classes(&self) -> Result<Vec<TypeId>> {
+        if self.tracking.borrow().is_none() && super::parallel::workers() > 1 {
+            return self.complete_parallel_classes();
+        }
         // Keep requests pending on errors so a repeated query cannot turn a
         // diagnosed cycle into a successful empty completion.
         let mut pending = self.pending.borrow().clone();
@@ -637,6 +662,105 @@ impl LayoutQueries {
         Ok(results)
     }
 
+    /// Freeze the dependency schedule before dispatch. Only declaration edges
+    /// are visited here; workers compose field/slot values exactly once and
+    /// release children after publishing both results. Already completed parents
+    /// do not enter the schedule or get traversed again.
+    fn complete_parallel_classes(&self) -> Result<Vec<TypeId>> {
+        let pending = self.pending.borrow();
+        let declarations = self.declarations.borrow();
+        let declarations = &*declarations;
+        let mut completed = self.completed.borrow_mut();
+        let mut scheduled = HashMap::new();
+        let mut work = Vec::new();
+        let mut path = Vec::new();
+        let mut visiting = HashSet::new();
+        let mut repeats = Vec::new();
+        for &start in pending.iter() {
+            if completed.contains(&start) {
+                repeats.push(start);
+                continue;
+            }
+            let mut current = start;
+            while !completed.contains(&current) && !scheduled.contains_key(&current) {
+                anyhow::ensure!(
+                    visiting.insert(current),
+                    "cyclic class layout inheritance at {current}"
+                );
+                let declaration = &declarations[&current];
+                path.push(current);
+                let Some(parent) = declaration
+                    .base
+                    .filter(|base| declarations.contains_key(base))
+                else {
+                    break;
+                };
+                current = parent;
+            }
+            while let Some(id) = path.pop() {
+                visiting.remove(&id);
+                let parent = declarations[&id]
+                    .base
+                    .filter(|base| declarations.contains_key(base));
+                let predecessor = parent.and_then(|parent| scheduled.get(&parent).copied());
+                scheduled.insert(id, work.len());
+                let methods: Vec<_> = declarations[&id]
+                    .methods
+                    .iter()
+                    .map(|name| crate::semantic::method_slots::MethodId::new(name))
+                    .collect();
+                work.push(((id, parent, methods), predecessor));
+            }
+        }
+        #[cfg(test)]
+        self.declaration_visits
+            .set(self.declaration_visits.get() + work.len());
+        let (fields, slots) = (&self.fields, &self.slots);
+        let results = super::parallel::map_after(work, |(id, parent, methods)| -> Result<_> {
+            let parent_fields = parent
+                .map(|parent| fields.query(parent, || anyhow::bail!("unfinished parent layout")))
+                .transpose()?;
+            let parent_slots = parent
+                .map(|parent| slots.query(parent, || anyhow::bail!("unfinished parent slots")))
+                .transpose()?;
+            let own = &declarations[&id];
+            fields.query(id, || {
+                Ok(compose_fields(
+                    parent_fields.as_deref().map(Vec::as_slice),
+                    &own.fields,
+                ))
+            })?;
+            slots.query(id, || {
+                let mut slots = parent_slots.as_deref().cloned().unwrap_or_default();
+                for (method, name) in methods.into_iter().zip(&own.methods) {
+                    slots.insert_id(method, name);
+                }
+                Ok(slots)
+            })?;
+            let counts = [
+                parent_fields.as_ref().map_or(0, |p| p.len()),
+                own.fields.len(),
+                parent_slots.as_ref().map_or(0, |p| p.len()),
+                own.methods.len(),
+            ];
+            Ok((id, counts))
+        });
+        let mut ids = Vec::with_capacity(results.len() + repeats.len());
+        for result in results {
+            let (id, _counts) = result?;
+            #[cfg(test)]
+            self.work.set(std::array::from_fn(|index| {
+                self.work.get()[index] + _counts[index]
+            }));
+            completed.insert(id);
+            ids.push(id);
+        }
+        ids.extend(repeats);
+        drop(pending);
+        self.pending.borrow_mut().clear();
+        Ok(ids)
+    }
+
     /// Freeze the resolved direct base with the canonical declaration. A base
     /// identity does not require its layout to have been evaluated yet.
     pub(crate) fn class_base(
@@ -712,22 +836,14 @@ impl LayoutQueries {
         own: &[(String, Type)],
     ) -> Result<Arc<Vec<(String, Type)>>> {
         self.fields.query(id, || {
-            let parent = parent.unwrap_or_default();
-            let mut fields = parent.to_vec();
-            let mut names: HashSet<&str> = HashSet::with_capacity(parent.len());
-            for (name, _) in parent {
-                names.insert(name);
-                #[cfg(test)]
-                self.count_work(0);
+            #[cfg(test)]
+            {
+                let mut work = self.work.get();
+                work[0] += parent.map_or(0, <[_]>::len);
+                work[1] += own.len();
+                self.work.set(work);
             }
-            for (name, ty) in own {
-                #[cfg(test)]
-                self.count_work(1);
-                if names.insert(name) {
-                    fields.push((name.clone(), ty.clone()));
-                }
-            }
-            Ok(fields)
+            Ok(compose_fields(parent, own))
         })
     }
 
@@ -740,19 +856,14 @@ impl LayoutQueries {
         own: &[String],
     ) -> Result<Arc<MethodSlots>> {
         self.slots.query(id, || {
-            let mut slots = parent.cloned().unwrap_or_default();
             #[cfg(test)]
             {
                 let mut work = self.work.get();
-                work[2] += slots.len();
+                work[2] += parent.map_or(0, MethodSlots::len);
+                work[3] += own.len();
                 self.work.set(work);
             }
-            for name in own {
-                #[cfg(test)]
-                self.count_work(3);
-                slots.insert(name);
-            }
-            Ok(slots)
+            Ok(compose_slots(parent, own))
         })
     }
 
@@ -767,13 +878,6 @@ impl LayoutQueries {
     #[cfg(test)]
     pub(crate) fn declaration_visits(&self) -> usize {
         self.declaration_visits.get()
-    }
-
-    #[cfg(test)]
-    fn count_work(&self, dimension: usize) {
-        let mut work = self.work.get();
-        work[dimension] += 1;
-        self.work.set(work);
     }
 }
 
@@ -795,6 +899,67 @@ impl super::retained::Retained for GcTraceLayout {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parallel_layouts_match_serial_for_wide_deep_and_repeated_declarations() {
+        for size in [8, 32, 128] {
+            let mut expected = None;
+            for workers in [1, 2, 4] {
+                super::super::parallel::with_workers(workers, || {
+                    let queries = LayoutQueries::default();
+                    let root = TypeId::local("ParallelRoot");
+                    queries.register_class(
+                        root,
+                        None,
+                        vec![("base".into(), Type::String)],
+                        vec!["base".into()],
+                    );
+                    let mut ids = vec![root];
+                    for index in 0..size {
+                        let id = TypeId::local(format!("ParallelClass{index}"));
+                        let parent = if index % 4 == 0 {
+                            *ids.last().unwrap()
+                        } else {
+                            root
+                        };
+                        queries.register_class(
+                            id,
+                            Some(parent),
+                            vec![(format!("field{index}"), Type::I64)],
+                            vec!["base".into(), format!("method{index}")],
+                        );
+                        ids.push(id);
+                    }
+                    let done = queries.complete_pending_classes().unwrap();
+                    queries.prepare_gc_layouts(&done, |_| true).unwrap();
+                    let results: Vec<_> = ids
+                        .iter()
+                        .map(|&id| {
+                            (
+                                queries.fields(id).unwrap(),
+                                queries.slots(id).unwrap(),
+                                queries
+                                    .object_layout(TargetLayoutKey::new(id, 8))
+                                    .unwrap()
+                                    .gc_trace()
+                                    .cloned(),
+                            )
+                        })
+                        .collect();
+                    if let Some(expected) = &expected {
+                        assert_eq!(&results, expected);
+                    } else {
+                        expected = Some(results);
+                    }
+                    assert_eq!(queries.declaration_visits(), size + 1);
+                    assert!(queries.complete_pending_classes().unwrap().is_empty());
+                    queries.register_class(root, None, vec![], vec![]);
+                    assert_eq!(queries.complete_pending_classes().unwrap(), [root]);
+                    assert_eq!(queries.declaration_visits(), size + 1);
+                });
+            }
+        }
+    }
+
     #[test]
     fn interface_class_fields_share_physical_offsets_and_tracing() {
         use crate::compiler_db::incremental::SyntaxQueries;

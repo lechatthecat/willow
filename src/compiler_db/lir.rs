@@ -82,6 +82,30 @@ pub(crate) struct LirQueries {
     call_trace: bool,
 }
 
+/// Whole-unit optimization runs once before dispatch. CFG finishing owns only
+/// one body at a time and uses existing symbol IDs. Ordering of ordinary,
+/// lifted, generated and foreign bodies is preserved by the ordered executor.
+fn finish_source(source: lowered::SourceProgram) -> lowered::LirProgram {
+    let function_count = source.functions.len();
+    let mut sites = Vec::with_capacity(source.lambdas.len());
+    let mut bodies = source.functions;
+    for lambda in source.lambdas {
+        sites.push((lambda.id, lambda.span));
+        bodies.push(lambda.function);
+    }
+    let mut finished = super::parallel::map(bodies, lowered::finish_body);
+    let lambdas = finished
+        .split_off(function_count)
+        .into_iter()
+        .zip(sites)
+        .map(|(function, (id, span))| lowered::LirLambda { id, span, function })
+        .collect();
+    lowered::LirProgram {
+        functions: finished,
+        lambdas,
+    }
+}
+
 /// Preserve invariant diagnostics at the compiler boundary, including unused
 /// functions. A missing fact must not degrade into a later "no lowered body".
 fn require_complete_facts(diagnostics: &[Diagnostic]) -> Result<()> {
@@ -278,18 +302,17 @@ impl LirQueries {
                     bodies: Vec::new(),
                     generated: Vec::new(),
                 };
+                let source = finish_source(source);
                 for function in source.functions {
                     let name = function.name;
                     let body = *names
                         .get(&name)
                         .with_context(|| format!("missing body identity for {name}"))?;
-                    result
-                        .bodies
-                        .push((body, FlatLir::from_function(lowered::finish_body(function))));
+                    result.bodies.push((body, FlatLir::from_function(function)));
                     result.functions.push((name, body));
                 }
                 for lambda in source.lambdas {
-                    let function = FlatLir::from_function(lowered::finish_body(lambda.function));
+                    let function = FlatLir::from_function(lambda.function);
                     if let Some(body) = lambdas.get_mut(&lambda.id).and_then(VecDeque::pop_front) {
                         result.bodies.push((body, function));
                         result.lambdas.push(LoweredLambdaSite::Source((
@@ -366,6 +389,7 @@ impl LirQueries {
             self.overflow_checks,
             self.call_trace,
         );
+        let source = finish_source(source);
         let functions = source.functions.into_iter().map(|function| {
             let body = names
                 .get(&function.name)
@@ -374,12 +398,12 @@ impl LirQueries {
             (body, function)
         });
         for (body, function) in functions {
-            let function = FlatLir::from_function(lowered::finish_body(function));
+            let function = FlatLir::from_function(function);
             self.bodies.query(body?, || self.store.write(&function))?;
         }
         let mut lifted = Vec::with_capacity(source.lambdas.len());
         for lambda in source.lambdas {
-            let function = FlatLir::from_function(lowered::finish_body(lambda.function));
+            let function = FlatLir::from_function(lambda.function);
             if let Some(body) = lambdas.get_mut(&lambda.id).and_then(VecDeque::pop_front) {
                 lifted.push((lambda.id, lambda.span, body));
                 self.bodies.query(body, || self.store.write(&function))?;
