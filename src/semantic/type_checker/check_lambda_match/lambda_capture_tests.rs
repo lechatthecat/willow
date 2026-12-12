@@ -116,6 +116,59 @@ fn nested_capture_scan_is_linear_in_syntax_and_environment_slots() {
 }
 
 #[test]
+fn capture_reference_scan_preserves_order_and_linear_work() {
+    use super::*;
+    for depth in [8, 16, 32, 64] {
+        for calls in [1, 8, 32] {
+            let source = format!(
+                "fn pair(a: i64, b: &mut i64) {{ b = b + a; }} fn main() {{ let a = 1; let mut b = 0; {}{}{} }}",
+                "let f = || { ".repeat(depth),
+                "pair(a, &mut b); ".repeat(calls),
+                "}; ".repeat(depth),
+            );
+            let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+            let (program, errors) = crate::parser::Parser::new(tokens).parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let mut checker = TypeChecker::new();
+            crate::register_prelude(&mut checker).unwrap();
+            CAPTURE_SCAN_STEPS.set(0);
+            checker.check_program(&program);
+            assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+            assert_eq!(checker.lambda_captures.len(), depth);
+            for captures in checker.lambda_captures.values() {
+                assert_eq!(captures.len(), 2);
+                assert_eq!(captures[0].name, "a");
+                assert!(!captures[0].mutable);
+                assert_eq!(captures[1].name, "b");
+                assert!(captures[1].mutable);
+            }
+            let steps = CAPTURE_SCAN_STEPS.get();
+            assert!(steps <= 32 * (depth + calls), "{depth} {calls}: {steps}");
+            eprintln!(
+                "capture reference scan: depth={depth}, calls={calls}, slots={}, steps={steps}",
+                2 * depth
+            );
+        }
+    }
+}
+
+#[test]
+fn capture_reference_scan_does_not_box_referents_or_readonly_uses() {
+    use super::*;
+    let source = "class Box { pub n: i64; } fn bump(n: &mut i64) {} fn read(n: &i64) {} fn main() { let b = new Box(1); let xs = [1]; let mut n = 1; let f = || { bump(&mut b.n); bump(&mut xs[0]); read(&n); }; }";
+    let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
+    let (program, errors) = crate::parser::Parser::new(tokens).parse();
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut checker = TypeChecker::new();
+    crate::register_prelude(&mut checker).unwrap();
+    checker.check_program(&program);
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let captures = checker.lambda_captures.values().next().unwrap();
+    assert_eq!(captures.len(), 3);
+    assert!(captures.iter().all(|capture| !capture.mutable));
+}
+
+#[test]
 fn nested_capture_writes_report_each_assignment_once() {
     let errors = check(
         "fn main() { let n = 0; let outer = || { let inner = || { n = 1; n = 2; }; inner(); }; outer(); }",
@@ -128,6 +181,29 @@ fn nested_capture_writes_report_each_assignment_once() {
         "{errors:?}"
     );
     assert_ne!(errors[0].primary_span(), errors[1].primary_span());
+}
+
+#[test]
+fn capture_reference_rejection_reports_each_write_once() {
+    for declaration in ["let n = 0;", ""] {
+        let parameter = if declaration.is_empty() {
+            "n: &mut i64"
+        } else {
+            ""
+        };
+        let source = format!(
+            "fn bump(n: &mut i64) {{}} fn bad({parameter}) {{ {declaration} let outer = || {{ let inner = || {{ bump(&mut n); bump(&mut n); }}; inner(); }}; }}",
+        );
+        let errors = check(&source);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.code == crate::diagnostics::ErrorCode::E1009),
+            "{errors:?}"
+        );
+        assert_ne!(errors[0].primary_span(), errors[1].primary_span());
+    }
 }
 
 /// Check `src`, and report both its diagnostics and what each lambda

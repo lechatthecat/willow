@@ -1257,6 +1257,23 @@ mod tests {
     }
 
     #[test]
+    fn typed_body_capture_reference_metadata_survives_splicing() {
+        let (checker, _, _) = compare(
+            "fn bump(n: &mut i64) { n = n + 1; } fn make() -> fn() -> i64 { let mut n = 0; let read = || n; let change = || { let inner = || { bump(&mut n); }; inner(); }; change(); return read; } fn main() { let f = make(); println(f()); }",
+        );
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        let mutable: Vec<_> = checker
+            .lambda_captures
+            .values()
+            .flatten()
+            .filter(|capture| capture.mutable)
+            .collect();
+        assert_eq!(mutable.len(), 2);
+        assert_eq!(mutable[0].declaration_span, mutable[1].declaration_span);
+        assert_eq!(checker.reference_arg_modes.len(), 1);
+    }
+
+    #[test]
     fn typed_body_preserves_arm_leaves_through_lambda_splices_and_replay() {
         let (checker, _, program) = compare(
             r#"

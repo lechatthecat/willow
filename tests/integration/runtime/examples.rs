@@ -822,6 +822,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         ("tests/regressions/generic_import_usage.wi", "7\n7\n7\n"),
         ("example/mutable_captures.wi", "2\n"),
+        ("example/mutable_capture_references.wi", "1\n2\n"),
         ("tests/regressions/lazy_task_stack.wi", "cleanup\n210\n"),
         (
             "tests/regressions/reference_width.wi",

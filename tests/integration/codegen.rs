@@ -650,6 +650,9 @@ mod awaiter_suspend;
 mod channels;
 #[path = "codegen/closures.rs"]
 mod closures;
+
+#[path = "codegen/capture_references.rs"]
+mod capture_references;
 #[path = "codegen/collection_display.rs"]
 mod collection_display;
 #[path = "codegen/collection_inference.rs"]

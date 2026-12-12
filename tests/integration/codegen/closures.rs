@@ -648,13 +648,11 @@ fn mutable_capture_reference_parameter_rejected() {
 }
 
 #[test]
-fn mutable_capture_mutable_reference_deferred() {
-    let (ok, stderr) = compile_with_compiler_env(
-        "fn bump(n: &mut i64) { n = n + 1; } fn main() { let mut n = 0; let f = || { bump(&mut n); }; f(); }",
-        &PLAIN,
+fn mutable_capture_mutable_reference_updates_cell() {
+    assert_program_output(
+        "fn bump(n: &mut i64) { n = n + 1; } fn main() { let mut n = 0; let f = || { bump(&mut n); }; f(); f(); println(n); }",
+        "2\n",
     );
-    assert!(!ok);
-    assert!(stderr.contains("E1009"), "{stderr}");
 }
 
 #[test]

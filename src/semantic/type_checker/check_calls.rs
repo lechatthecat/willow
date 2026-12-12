@@ -1642,33 +1642,6 @@ impl TypeChecker {
                 retained: false,
             },
         );
-        if require_mutable
-            && matches!(
-                arg.expr,
-                Expr {
-                    kind: ExprKind::Var { .. },
-                    ..
-                }
-            )
-            && self
-                .local
-                .current_capture_declarations
-                .contains(&place.declaration_span)
-        {
-            self.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E1009,
-                    format!("cannot pass captured variable `{}` as `&mut`", place.name),
-                )
-                .with_label(Label::primary(
-                    arg.span,
-                    "mutable references to captures are not supported",
-                ))
-                .with_help("assign to a `let mut` capture directly instead"),
-            );
-            return;
-        }
         if require_mutable && let Some(reason) = place.immutable_reason {
             self.push(
                 Diagnostic::new(Severity::Error, ErrorCode::E1701, reason)
@@ -1678,7 +1651,10 @@ impl TypeChecker {
                     ))
                     .with_help("copy the field into a local variable and pass that instead"),
             );
-        } else if require_mutable && !place.mutable {
+        } else if require_mutable
+            && !place.mutable
+            && !self.local.capture_writes.contains(&arg.span)
+        {
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
                 ErrorCode::E1701,

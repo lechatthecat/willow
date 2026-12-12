@@ -341,6 +341,60 @@ fn lir_checked(src: &str) -> SourceProgram {
     lower_source_program(&checked_hir(src))
 }
 
+#[test]
+fn capture_reference_lowering_shares_one_cell_without_per_call_allocation() {
+    for calls in [1, 8, 32, 128] {
+        let program = lir_checked(&format!(
+            "fn bump(n: &mut i64) {{ n = n + 1; }} fn main() {{ let mut n = 0; let f = || {{ {} }}; f(); }}",
+            "bump(&mut n);".repeat(calls),
+        ));
+        let main = func(&program, "main");
+        let allocations = main
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instrs)
+            .filter(|inst| {
+                matches!(
+                    inst,
+                    SourceInst::Compute {
+                        value: LirRvalue::ArrayAlloc { length: 1, .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(allocations, 1);
+        assert_eq!(program.lambdas.len(), 1);
+        let lambda = &program.lambdas[0].function;
+        assert_eq!(lambda.captures.len(), 1);
+        assert_eq!(lambda.captures[0].ty, Type::Array(Box::new(Type::I64)));
+        let mut references = 0;
+        for inst in lambda.blocks.iter().flat_map(|b| &b.instrs) {
+            if let SourceInst::Compute { value, .. } = inst {
+                assert!(!matches!(value, LirRvalue::ArrayAlloc { .. }));
+                if let LirRvalue::DirectCall { args, .. } = value {
+                    let [
+                        LirOperand::Reference {
+                            place: LirPlace::ArrayElement { .. },
+                            ..
+                        },
+                    ] = args.as_slice()
+                    else {
+                        panic!("capture reference must address its cell: {args:?}");
+                    };
+                    references += 1;
+                }
+            }
+        }
+        assert_eq!(references, calls);
+        let instructions: usize = lambda.blocks.iter().map(|b| b.instrs.len()).sum();
+        assert!(instructions <= 12 * calls + 4, "{calls}: {instructions}");
+        eprintln!(
+            "capture references: calls={calls}, cell_allocations={allocations}, references={references}, instructions={instructions}"
+        );
+    }
+}
+
 pub(super) fn checked_hir(src: &str) -> HirProgram {
     let source = format!("import std::collections::Array; {src}");
     let (program, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();

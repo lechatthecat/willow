@@ -2212,6 +2212,25 @@ impl<'a> CaptureScan<'a> {
         self.finished.insert(id, captures);
     }
 
+    fn note_reference_writes(&mut self, args: &[CallArg]) {
+        for arg in args {
+            #[cfg(test)]
+            CAPTURE_SCAN_STEPS.with(|steps| steps.set(steps.get() + 1));
+            if matches!(
+                arg.mode,
+                CallArgMode::Reference {
+                    mut_span: Some(_),
+                    ..
+                }
+            ) && let ExprKind::Var { name } = &arg.expr.kind
+            {
+                // Borrow the shared cell, never an environment's value copy.
+                // Field/element references mutate the referent, not the binding.
+                self.note_use(name, Some(arg.span));
+            }
+        }
+    }
+
     fn walk(&mut self, root: AstEvent<'_>) {
         for event in AstWalk::new(root) {
             #[cfg(test)]
@@ -2236,6 +2255,15 @@ impl<'a> CaptureScan<'a> {
                     kind: ExprKind::Lambda { .. },
                     ..
                 }) => self.finish_lambda(),
+                // Run after the operands so capture slots retain first-use order.
+                AstEvent::ExitExpr(expr) => match &expr.kind {
+                    ExprKind::Call { data } => self.note_reference_writes(&data.args),
+                    ExprKind::MethodCall { data } => self.note_reference_writes(&data.args),
+                    ExprKind::StaticCall { data } => self.note_reference_writes(&data.args),
+                    ExprKind::New { data } => self.note_reference_writes(&data.args),
+                    _ => {}
+                },
+                AstEvent::ExitStmt(Stmt::SuperInit(init)) => self.note_reference_writes(&init.args),
                 _ => {}
             }
         }

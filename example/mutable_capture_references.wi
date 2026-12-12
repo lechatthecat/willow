@@ -1,0 +1,18 @@
+fn bump(value: &mut i64) {
+    value = value + 1;
+}
+
+fn counter() -> fn() -> i64 {
+    let mut value = 0;
+    return || {
+        bump(&mut value);
+        return value;
+    };
+}
+
+fn main() {
+    let next = counter();
+    println(next());
+    gc_collect();
+    println(next());
+}
