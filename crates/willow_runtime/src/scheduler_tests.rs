@@ -6502,8 +6502,7 @@ fn striped_poll_counters_sum_across_threads_and_shard_wraparound() {
 }
 
 fn m2_wait_reclaimed(expected: u64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    for _ in 0..8 {
         willow_gc_collect();
         let s = crate::frame_lifetime::snapshot();
         if s.task_frames_reclaimed == expected {
@@ -6516,13 +6515,13 @@ fn m2_wait_reclaimed(expected: u64) {
             assert_eq!(willow_gc_allocated_bytes(), 0, "{s:?}");
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "expected={expected}, live_bytes={}, {s:?}",
-            willow_gc_allocated_bytes()
-        );
-        std::thread::yield_now();
     }
+    panic!(
+        "frame reclamation exceeded 8 GC cycles: expected={expected}, live_bytes={}, {:?}, events={:?}",
+        willow_gc_allocated_bytes(),
+        crate::frame_lifetime::snapshot(),
+        crate::frame_lifetime::events()
+    );
 }
 
 #[test]
@@ -6671,6 +6670,7 @@ fn m2_inflight_last_poll_and_subthreshold_release_events() {
             };
             use crate::frame_lifetime::FrameEventKind::*;
             assert!(index(Terminal) < index(Quiescent), "{events:?}");
+            assert!(index(PollExited) < index(Quiescent), "{events:?}");
             assert!(
                 index(Quiescent) < index(SchedulerRootReleased),
                 "{events:?}"
@@ -7283,3 +7283,7 @@ fn private_runtime_drop_joins_live_workers_before_reclaiming_collector_storage()
         assert_eq!(*events, expected, "count={count}");
     }
 }
+
+// Actual channel registrations exercise terminal cleanup before retirement.
+#[path = "scheduler_frame_terminal_tests.rs"]
+mod frame_terminal;

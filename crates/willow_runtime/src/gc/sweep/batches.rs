@@ -1971,18 +1971,30 @@ mod tests {
         let pointer = willow_alloc(8);
         let object = HeapObject::from_payload(GcPayload::from_raw(pointer).unwrap());
         object.begin_trace();
-        willow_alloc(8);
+        let dead = willow_alloc(8);
         let mut cursor = make_cursor();
         let epoch = cursor.plan.epoch;
         finish(&mut cursor);
         release_quarantine(epoch);
         assert!(runtime().heap.lock().unwrap().old_regions[0].sweep_quarantined);
+        // A completed sweep alone cannot make a prior instance's region
+        // reusable. Allocation must use another region until epoch activation.
+        let during_quarantine = willow_alloc(8);
+        assert_ne!(during_quarantine, dead);
+        assert_ne!(during_quarantine, pointer);
+        assert_eq!(runtime().heap.lock().unwrap().old_regions.len(), 2);
         release_quarantine(epoch + 1);
         assert!(!runtime().heap.lock().unwrap().old_regions[0].sweep_quarantined);
-        assert_eq!(
-            runtime().heap.lock().unwrap().old_region_candidates.len(),
-            1
+        assert!(
+            runtime()
+                .heap
+                .lock()
+                .unwrap()
+                .old_region_candidates
+                .iter()
+                .any(|&(_, index)| index == 0)
         );
+        assert!(!runtime().heap.lock().unwrap().old_regions[0].sweep_pending);
         // SAFETY: The test controls its isolated runtime at this reset boundary; no other
         // mutator or subsequent access relies on the discarded heap.
         unsafe { reset_internal_for_test() };

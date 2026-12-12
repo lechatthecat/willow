@@ -194,8 +194,19 @@ fn fatal_panic_pending(owner: &crate::runtime::Runtime) -> bool {
 /// unhandled-panic report and then ends the process. Waiting is the
 /// point — the woken awaiters of the panicked task must never get a turn.
 fn park_until_fatal_exit() -> ! {
-    loop {
-        std::thread::sleep(Duration::from_millis(1));
+    // The fatal worker may still collect while retiring frames or formatting
+    // diagnostics. Publish this stopped mutator's roots so it cannot hold up
+    // that collection forever. This path never resumes managed code.
+    // SAFETY: The closure only waits on native synchronization and never returns
+    // or accesses managed objects, root slots, or mutator-local buffers.
+    unsafe {
+        crate::gc::run_blocking(|| {
+            #[cfg(test)]
+            crate::test_sync::reached("fatal_worker_gc_parked");
+            loop {
+                std::thread::park();
+            }
+        })
     }
 }
 

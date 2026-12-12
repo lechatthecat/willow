@@ -1864,8 +1864,13 @@ pub(super) fn scheduler_run_loop_in(
             .map(|(_, frame)| *frame as usize)
             .or_else(|| work.poll.as_ref().map(|(_, frame, _)| *frame as usize))
             .unwrap_or(0);
-        let _poll_lifetime =
-            crate::frame_lifetime::PollLifetime::enter_in(&owner.frame_lifetime, frame_identity);
+        // End diagnostic poll ownership before publishing epoch quiescence.
+        // Keeping a separate scope guard until the loop tail misreported a live
+        // poll after reclamation, and fatal reporting never reached that tail.
+        let unit = (
+            crate::frame_lifetime::PollLifetime::enter_in(&owner.frame_lifetime, frame_identity),
+            unit,
+        );
         if let Some((cancel_fn, cancel_frame)) = cancel_work {
             HandoffScope::clear(&handoff_scope);
             #[cfg(any(

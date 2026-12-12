@@ -248,3 +248,63 @@ fn m2_int_reclamation_failure_outputs_process_local_lifecycle_fields() {
         }
     }
 }
+
+#[test]
+fn m2_int_cancelled_channel_send_recv_release_frames_within_gc_bound() {
+    let source = r#"
+fn receive(channel: Channel<i64>, entered: Channel<i64>) {
+    entered.send(test_current_task());
+    channel.recv();
+}
+fn send(channel: Channel<i64>, entered: Channel<i64>) {
+    entered.send(test_current_task());
+    channel.send(2);
+}
+fn pair() {
+    let empty = Channel<i64>::new();
+    let full = Channel<i64>::with_capacity(1);
+    full.send(1);
+    let entered = Channel<i64>::new();
+    let receiver = spawn receive(empty, entered);
+    let sender = spawn send(full, entered);
+    let first = entered.recv();
+    let second = entered.recv();
+    while !test_task_parked(first) || !test_task_parked(second) { yield(); }
+    gc_collect();
+    receiver.cancel();
+    sender.cancel();
+    receiver.join_result();
+    sender.join_result();
+}
+fn main() {
+    let mut count = 0;
+    while count < COUNT { pair(); count = count + 1; }
+    let mut cycles = 0;
+    while test_frames_reclaimed() < 2 * COUNT && cycles < 8 {
+        yield();
+        gc_collect();
+        cycles = cycles + 1;
+    }
+    if test_frames_reclaimed() != 2 * COUNT {
+        gc_task_frame_diagnostics();
+        panic("channel frame reclamation exceeded eight GC cycles");
+    }
+    println(true);
+}
+"#;
+    for workers in ["1", "4", "8"] {
+        for count in [1, 7, 65] {
+            for stress in ["off", "minor"] {
+                let (out, ok) = compile_and_run_with_virtual_time(
+                    &source.replace("COUNT", &count.to_string()),
+                    &[("WILLOW_WORKERS", workers), ("WILLOW_GC_STRESS", stress)],
+                );
+                assert!(ok, "workers={workers} count={count} stress={stress}: {out}");
+                assert_eq!(
+                    out, "true\n",
+                    "workers={workers} count={count} stress={stress}: {out}"
+                );
+            }
+        }
+    }
+}

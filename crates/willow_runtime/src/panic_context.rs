@@ -864,6 +864,115 @@ mod tests {
         panic!("unhandled task panic returned");
     }
 
+    #[test]
+    fn m2_panicked_frame_reclaims_before_fatal_report() {
+        use crate::async_frame::{
+            WILLOW_FRAME_STATUS_PANICKED, frame_terminal_status, willow_async_frame_alloc,
+        };
+        use crate::scheduler::*;
+        const CHILD: &str = "WILLOW_TEST_FRAME_PANIC_SLOTS";
+        const MARKER: &str = "panic-frame-reclaimed";
+        if std::env::var_os(CHILD).is_none() {
+            for workers in ["1", "4", "8"] {
+                for slots in ["1", "64", "4096"] {
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "panic_context::tests::m2_panicked_frame_reclaims_before_fatal_report",
+                            "--nocapture",
+                        ])
+                        .env(CHILD, slots)
+                        .env("WILLOW_WORKERS", workers)
+                        .output()
+                        .unwrap();
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert_eq!(
+                        output.status.code(),
+                        Some(crate::exit::PANIC_EXIT_CODE),
+                        "workers={workers} slots={slots}: {stderr}"
+                    );
+                    assert!(
+                        stderr.contains(MARKER),
+                        "workers={workers} slots={slots}: {stderr}"
+                    );
+                    assert!(
+                        stderr.contains("runtime panic: frame-lifetime-panic"),
+                        "{stderr}"
+                    );
+                    println!("panic workers={workers} slots={slots}: {stderr}");
+                }
+            }
+            return;
+        }
+        let _watchdog = crate::test_sync::Watchdog::new("panic frame reclamation");
+        let _guard = isolated_runtime();
+        // SAFETY: This child owns a fresh isolated runtime with no active tasks.
+        unsafe { crate::gc::reset_internal_for_test() };
+        reset_global_scheduler_for_test();
+        crate::frame_lifetime::capture_events(true);
+        unsafe extern "C" fn poll(frame: *mut std::ffi::c_void) -> i32 {
+            // Install on the worker that executes the actual final poll. The existing
+            // report observer runs after terminalization and the execution-unit exit.
+            REPORT_OBSERVER.with(|observer| {
+                *observer.borrow_mut() = Some(Box::new(move || {
+                    assert_eq!(
+                        // SAFETY: No collection has occurred since terminal publication;
+                        // the retirement root remains held until the first collection.
+                        unsafe { frame_terminal_status(frame) },
+                        WILLOW_FRAME_STATUS_PANICKED
+                    );
+                    // Force an awaiter into the fatal gate before collecting.
+                    // It must publish GC-safe idleness while ordinary code stays stopped.
+                    let parked = crate::test_sync::count("fatal_worker_gc_parked");
+                    std::thread::spawn(crate::runtime::serving(|| {
+                        let _mutator = crate::gc::MutatorRegistration::new();
+                        // SAFETY: Null selects the id-only await check; no frame is accessed.
+                        unsafe { willow_frame_await_check(std::ptr::null_mut(), 0) };
+                        panic!("fatal await gate returned");
+                    }));
+                    crate::test_sync::until(
+                        "fatal awaiter did not publish GC-safe idleness",
+                        || crate::test_sync::count("fatal_worker_gc_parked") > parked,
+                    );
+                    for cycle in 1..=8 {
+                        crate::gc::willow_gc_collect();
+                        let s = crate::frame_lifetime::snapshot();
+                        if s.task_frames_reclaimed == 1 {
+                            assert_eq!(s.allocated_frame_bytes, s.reclaimed_frame_bytes, "{s:?}");
+                            assert_eq!(s.task_frames_running, 0, "{s:?}");
+                            assert_eq!(s.task_frames_rooted, 0, "{s:?}");
+                            assert_eq!(s.task_frames_retired, 0, "{s:?}");
+                            assert_eq!(s.task_frames_terminal, 0, "{s:?}");
+                            assert_eq!(s.pending_drops, 0, "{s:?}");
+                            assert_eq!(s.quarantined_frames, 0, "{s:?}");
+                            eprintln!("{MARKER} cycles={cycle} {s:?}");
+                            return;
+                        }
+                        assert!(
+                            cycle < 8,
+                            "panic reclaim bound: {s:?} events={:?}",
+                            crate::frame_lifetime::events()
+                        );
+                    }
+                }));
+            });
+            raise("frame-lifetime-panic", "", 0, 0);
+            crate::gc::willow_gc_collect();
+            let s = crate::frame_lifetime::snapshot();
+            assert_eq!(s.task_frames_running, 1, "{s:?}");
+            assert_eq!(s.task_frames_reclaimed, 0, "active panic poll: {s:?}");
+            // SAFETY: This active poll still owns its frame after collection.
+            assert_eq!(unsafe { frame_terminal_status(frame) }, 0);
+            crate::task::RUNTIME_POLL_PANICKED
+        }
+        let slots = std::env::var(CHILD).unwrap().parse().unwrap();
+        let frame = willow_async_frame_alloc(slots, 0);
+        // SAFETY: The callback accepts this allocated frame and never unwinds.
+        unsafe { willow_sched_spawn_cooperative(poll, frame) };
+        willow_sched_run();
+        panic!("fatal panic returned");
+    }
+
     struct ContextTestGuard {
         previous: Option<Arc<PanicContext>>,
     }

@@ -1,0 +1,28 @@
+// A finished scope releases its ownership while a live Task handle retains
+// its result. Cancellation also releases a blocked channel task's frame.
+fn value() -> i64 { return 42; }
+fn blocked(channel: Channel<i64>, entered: Channel<i64>) {
+    entered.send(1);
+    channel.recv();
+}
+fn main() {
+    let scope = TaskScope::new();
+    let task = spawn value();
+    scope.add(task);
+    scope.finish().join();
+    yield();
+    gc_collect();
+    println(task.join() + task.join());
+
+    let channel = Channel<i64>::new();
+    let entered = Channel<i64>::new();
+    let stopped = spawn blocked(channel, entered);
+    entered.recv();
+    stopped.cancel();
+    match stopped.join_result() {
+        Ok(_) => { println(false); },
+        Err(Cancelled) => { println(true); },
+    }
+    yield();
+    gc_collect();
+}
