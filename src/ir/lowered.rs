@@ -740,6 +740,17 @@ pub(crate) fn lower_source_program_with(
     program: &HirProgram,
     overflow_checks: OverflowChecks,
 ) -> SourceProgram {
+    lower_source_program_with_diagnostics(program, overflow_checks, true)
+}
+
+/// Ordinary release code retains fault locations but has no source call trace.
+/// Its bounded recursive expansion may therefore copy checked operations while
+/// retaining every guard and span. Traced builds preserve the original frames.
+pub(crate) fn lower_source_program_with_diagnostics(
+    program: &HirProgram,
+    overflow_checks: OverflowChecks,
+    call_trace: bool,
+) -> SourceProgram {
     let resolution = LoweringDeclarations::new(&program.resolution);
     let mut functions = Vec::with_capacity(program.functions.len());
     let mut lambdas = Vec::new();
@@ -772,7 +783,7 @@ pub(crate) fn lower_source_program_with(
     {
         super::optimize::reduce_enum_recursion(function, overflow_checks);
         super::optimize::eliminate_tail_recursion(function);
-        super::optimize::inline_scalar_recursion(function, overflow_checks);
+        super::optimize::inline_scalar_recursion(function, overflow_checks, call_trace);
         super::optimize::unroll_scalar_loops(function);
     }
     super::optimize::fuse_program(&mut functions, &mut lambdas, &direct);

@@ -435,8 +435,7 @@ impl Codegen {
                 layout_queries: layouts,
                 build_mode: opts.target.build_mode,
                 overflow_checks: opts.target.resolved_overflow_checks(),
-                call_trace: opts.target.build_mode == BuildMode::Debug
-                    || opts.target.emit_debug_info,
+                call_trace: opts.target.call_trace_enabled(),
                 enum_infos: TypeMap::with_scope(type_scope.clone()),
                 class_descriptor_ids: TypeMap::with_scope(type_scope.clone()),
                 lir_queries: None,

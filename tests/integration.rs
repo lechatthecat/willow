@@ -269,6 +269,9 @@ mod native_stack_overflow;
 #[path = "integration/lir_constant_folding.rs"]
 mod lir_constant_folding;
 
+#[path = "integration/checked_recursion.rs"]
+mod checked_recursion;
+
 #[path = "integration/enum_recursive_sum.rs"]
 mod enum_recursive_sum;
 

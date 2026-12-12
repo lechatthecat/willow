@@ -7,9 +7,29 @@
 Measured on 2026-11-28 (commit `e0e602a7`): Ryzen 7 7800X3D, Linux, release
 builds, Go 1.27.0, OpenJDK 26.0.2, 8 workers, median of 5 runs. Some cases time
 the whole process, so their Java numbers include JVM startup. Willow builds use
-`--overflow-checks=false`, since Go and Java don't check overflow either. With
-checks on, fibonacci takes about 3.7x as long, closure_call and virtual_dispatch
-about 1.7x; the other cases are within a few percent.
+`--overflow-checks=false`, since Go and Java don't check overflow either.
+
+A targeted remeasurement on 2026-12-12, after bounded checked-recursion
+expansion, used the same CPU and OS, 8 workers, and whole-process medians of
+7 runs after one warm-up. `kernel.perf_event_paranoid` was 1 before and after
+measurement. Default checked release Fibonacci now takes about 1.7x as long
+as unchecked, compared with 3.9x on the implementation baseline measured
+in the same session:
+
+| Case | Unchecked (ms) | Checked (ms) | Checked / unchecked |
+|---|---:|---:|---:|
+| fibonacci (40) | 181.2 | 306.7 | 1.69x |
+| fibonacci (35) | 17.3 | 29.4 | 1.70x |
+| closure_call | 52.7 | 109.3 | 2.07x |
+| virtual_dispatch | 57.7 | 114.2 | 1.98x |
+
+Checked arithmetic retains recoverable overflow panics and source locations.
+Ordinary release builds can now inline bounded scalar recursion while keeping
+its overflow guards. Debug builds and `--debug-info` retain faulting source
+call frames. The closure and virtual-dispatch results above are fresh
+measurements; this recursion optimization does not change those bodies.
+
+The broader comparison below remains the 2026-11-28 measurement.
 
 | Case | Work | Willow (ms) | Go (ms) | Java (ms) | vs Go | vs Java |
 |---|---|---:|---:|---:|---|---|

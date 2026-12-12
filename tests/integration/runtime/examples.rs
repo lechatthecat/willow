@@ -632,6 +632,10 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ("example/let_bindings.wi", "50\ntrue\n"),
         ("example/fib.wi", "6765\n"),
         (
+            "example/checked_recursion.wi",
+            "6765\n3628800\ninteger overflow: `*`\ndone\n",
+        ),
+        (
             "example/i64_parse.wi",
             "42\n-9223372036854775808\nparse failed\n",
         ),

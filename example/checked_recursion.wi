@@ -1,0 +1,23 @@
+// Checked recursive arithmetic keeps its source order and recoverable faults.
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn product(n: i64) -> i64 {
+    if n < 2 { return 1; }
+    return n * product(n - 1);
+}
+
+fn main() {
+    println(fib(20));
+    println(product(10));
+    if true {
+        defer match recover() {
+            Some(info) => println(info.message),
+            None => println("wrapped"),
+        }
+        println(product(21));
+    }
+    println("done");
+}

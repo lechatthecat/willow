@@ -1436,6 +1436,89 @@ fn mid(a: i64, x: f64) -> f64 { println(d(a, a)); return f(x, x); }
     }
 
     #[test]
+    fn checked_recursion_expansion_preserves_guards_spans_and_budgets() {
+        use super::super::lowered::LirRvalue;
+        for functions in [1, 8, 32] {
+            let source: String = (0..functions)
+                .map(|i| format!("fn tree{i}(n: i64) -> i64 {{ if n < 2 {{ return n; }} return tree{i}(n-1) + tree{i}(n-2); }}\n"))
+                .collect();
+            let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+            let (ast, errors) = crate::parser::Parser::new(tokens).parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let (hir, errors) = crate::ir::lower::lower_program(&ast);
+            assert!(errors.is_empty(), "{errors:?}");
+            for trace in [true, false] {
+                let program = super::super::lowered::lower_source_program_with_diagnostics(
+                    &hir,
+                    true.into(),
+                    trace,
+                );
+                let mut total_calls = 0;
+                let mut total_checks = 0;
+                for (index, f) in program.functions.iter().enumerate() {
+                    assert!(f.blocks.len() <= 64);
+                    let mut instructions = 0;
+                    for inst in f.blocks.iter().flat_map(|b| &b.instrs) {
+                        if let SourceInst::Compute { value, span, .. } = inst {
+                            instructions += 1;
+                            if matches!(value, LirRvalue::DirectCall { callee, .. } if *callee == f.name)
+                            {
+                                total_calls += 1;
+                            }
+                            if value.has_overflow_check_with(true.into()) {
+                                total_checks += 1;
+                                assert_eq!(span.line, index + 1, "copied guard location");
+                            }
+                        }
+                    }
+                    assert!(instructions <= 256);
+                }
+                assert_eq!(total_calls, functions * if trace { 2 } else { 8 });
+                assert_eq!(total_checks, functions * if trace { 3 } else { 21 });
+            }
+        }
+    }
+
+    #[test]
+    fn checked_recursion_expansion_keeps_effects_and_unbounded_shapes_out() {
+        use super::super::lowered::LirRvalue;
+        let source = r#"
+fn fault(n: i64) -> i64 { if n < 2 { return n; } return fault(n-1) / n; }
+fn effect(n: i64) -> i64 { println(n); if n < 2 { return n; } return effect(n-1) + 1; }
+fn wide(n: i64) -> i64 { if n < 3 { return n; } return wide(n-1) + wide(n-2) + wide(n-3); }
+fn cycle(n: i64) -> i64 { let mut x = n; while x > 2 { x = x-1; } if n < 2 { return n; } return cycle(n-1) + x; }
+fn cleanup(n: i64) -> i64 { defer println(n); if n < 2 { return n; } return cleanup(n-1) + 1; }
+fn reference(n: i64, x: & i64) -> i64 { if n < 2 { return x; } return reference(n-1, &x) + 1; }
+fn managed(n: i64, s: String) -> i64 { if n < 2 { return 1; } return managed(n-1, s) + 1; }
+"#;
+        let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
+        let (ast, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let (hir, errors) = crate::ir::lower::lower_program(&ast);
+        assert!(errors.is_empty(), "{errors:?}");
+        let program =
+            super::super::lowered::lower_source_program_with_diagnostics(&hir, true.into(), false);
+        for f in &program.functions {
+            let calls = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instrs)
+                .filter(|inst| {
+                    matches!(inst, SourceInst::Compute {
+                    value: LirRvalue::DirectCall { callee, .. }, ..
+                } if *callee == f.name)
+                })
+                .count();
+            assert_eq!(
+                calls,
+                if f.name.is_free_named("wide") { 3 } else { 1 },
+                "{:?}",
+                f.name
+            );
+        }
+    }
+
+    #[test]
     fn tail_recursion_removes_only_safe_tail_calls() {
         use super::super::lowered::LirRvalue;
         // Overflow checks off: checked arithmetic would keep `fib` out of line.

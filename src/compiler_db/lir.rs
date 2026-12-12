@@ -79,6 +79,7 @@ pub(crate) struct LirQueries {
     generated: std::cell::RefCell<HashMap<UnitId, GeneratedUnit>>,
     /// Resolved arithmetic and shift checking policy.
     overflow_checks: OverflowChecks,
+    call_trace: bool,
 }
 
 /// Preserve invariant diagnostics at the compiler boundary, including unused
@@ -105,6 +106,7 @@ impl LirQueries {
             let context = super::query::QueryContext::default();
             Self {
                 overflow_checks,
+                call_trace: true,
                 tracking: Default::default(),
                 store,
                 units: QueryTable::in_context("lir_unit", &context),
@@ -112,6 +114,11 @@ impl LirQueries {
                 generated: Default::default(),
             }
         }
+    }
+
+    pub(crate) fn with_call_trace(mut self, call_trace: bool) -> Self {
+        self.call_trace = call_trace;
+        self
     }
 
     pub(crate) fn set_tracking(
@@ -259,7 +266,11 @@ impl LirQueries {
                     index.foreign_default(unit, m).is_some()
                 });
                 require_complete_facts(&diagnostics)?;
-                let source = lowered::lower_source_program_with(&hir, self.overflow_checks);
+                let source = lowered::lower_source_program_with_diagnostics(
+                    &hir,
+                    self.overflow_checks,
+                    self.call_trace,
+                );
                 let mut result = LirInventory {
                     diagnostics,
                     functions: Vec::new(),
@@ -350,7 +361,11 @@ impl LirQueries {
                 )?;
             }
         }
-        let source = lowered::lower_source_program_with(&hir, self.overflow_checks);
+        let source = lowered::lower_source_program_with_diagnostics(
+            &hir,
+            self.overflow_checks,
+            self.call_trace,
+        );
         let functions = source.functions.into_iter().map(|function| {
             let body = names
                 .get(&function.name)

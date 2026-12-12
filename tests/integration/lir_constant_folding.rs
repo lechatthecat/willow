@@ -147,8 +147,7 @@ fn main() {
 
 #[test]
 fn recursive_inlining_preserves_arguments_base_cases_and_float_order() {
-    let (out, ok) = compile_and_run(
-        r#"
+    let source = r#"
 fn fib(n: i64) -> i64 { if n < 2 { return n; } return fib(n-1) + fib(n-2); }
 fn swapped(n: i64, a: i64, b: i64) -> i64 {
     if n == 0 { return a - b; }
@@ -169,8 +168,12 @@ fn main() {
     println(swapped(7, 2, 9)); println(swapped(8, 2, 9));
     println(ordered(10)); println(multiple(10, true));
 }
-"#,
-    );
-    assert!(ok, "{out}");
-    assert_eq!(out, "-2\n0\n1\n1\n2\n3\n5\n6765\n42\n37\n1.0\n-2\n");
+"#;
+    for (out, ok) in [
+        compile_and_run(source),
+        super::support::compile_and_run_release(source),
+    ] {
+        assert!(ok, "{out}");
+        assert_eq!(out, "-2\n0\n1\n1\n2\n3\n5\n6765\n42\n37\n1.0\n-2\n");
+    }
 }

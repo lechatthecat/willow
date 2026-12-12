@@ -114,6 +114,7 @@ impl CompilerDb {
             ),
             lir: std::rc::Rc::new(
                 lir::LirQueries::new(std::rc::Rc::clone(&store), overflow_checks)
+                    .with_call_trace(inputs.options.target.call_trace_enabled())
                     .with_query_context(&query_context),
             ),
             typed_bodies: std::rc::Rc::new(

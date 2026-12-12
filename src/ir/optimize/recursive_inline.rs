@@ -10,13 +10,15 @@ use crate::ir::lowered::{
 use crate::ir::typed_ast::{HirExpr, HirExprKind};
 use crate::parser::ast::BinOp;
 
-/// With arithmetic checks enabled, checked integer arithmetic is a
-/// fault whose call stack must keep every recursive frame.
+/// Checked operations retain their guards, spans and evaluation order. Only
+/// traced builds must also keep every recursive source frame. Release builds
+/// without tracing can expand them within the same fixed code-size budget.
 pub(crate) fn inline_scalar_recursion(
     function: &mut SourceFunction,
     overflow_checks: OverflowChecks,
+    call_trace: bool,
 ) {
-    let depth = scalar_recursion_depth(function, overflow_checks);
+    let depth = scalar_recursion_depth(function, overflow_checks, call_trace);
     if depth == 0 {
         return;
     }
@@ -200,7 +202,11 @@ pub(crate) fn inline_scalar_recursion(
     }
 }
 
-fn scalar_recursion_depth(function: &SourceFunction, overflow_checks: OverflowChecks) -> u32 {
+fn scalar_recursion_depth(
+    function: &SourceFunction,
+    overflow_checks: OverflowChecks,
+    call_trace: bool,
+) -> u32 {
     const MAX_DEPTH: u32 = 3;
     const MAX_INSTRUCTIONS: usize = 256;
     const MAX_BLOCKS: usize = 64;
@@ -230,6 +236,7 @@ fn scalar_recursion_depth(function: &SourceFunction, overflow_checks: OverflowCh
     let mut calls = 0usize;
     let mut instructions = 0;
     let mut returns = 0;
+    let mut checked_operations = 0;
     let mut edges = vec![Vec::new(); function.blocks.len()];
     let mut incoming = vec![0usize; function.blocks.len()];
     for block in &function.blocks {
@@ -244,7 +251,10 @@ fn scalar_recursion_depth(function: &SourceFunction, overflow_checks: OverflowCh
                         return 0;
                     }
                     if value.has_overflow_check_with(overflow_checks) {
-                        return 0;
+                        if call_trace {
+                            return 0;
+                        }
+                        checked_operations += 1;
                     }
                     match value {
                         LirRvalue::Use(_) | LirRvalue::Unary { .. } => {}
@@ -320,6 +330,11 @@ fn scalar_recursion_depth(function: &SourceFunction, overflow_checks: OverflowCh
     if visited != function.blocks.len() {
         return 0;
     }
+    // A checked operation also emits a cold raiser and its unwind bracket.
+    // Charge that expansion against the same fixed budget instead of treating
+    // it like a single inline add. This bounds cold code as well as hot work.
+    const CHECKED_OPERATION_COST: usize = 8;
+    let instructions = instructions + checked_operations * CHECKED_OPERATION_COST;
     (1..=MAX_DEPTH)
         .take_while(|&depth| {
             let copies: usize = (1..=depth).map(|level| calls.pow(level)).sum();

@@ -1108,6 +1108,15 @@ impl TestProject {
     }
 
     pub(super) fn compile_with_args(&self, entry: &str, args: &[&str]) -> std::process::Output {
+        self.compile_with_args_and_env(entry, args, &[])
+    }
+
+    pub(super) fn compile_with_args_and_env(
+        &self,
+        entry: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_willow"))
             .args([
                 "build",
@@ -1116,6 +1125,7 @@ impl TestProject {
                 path_str(&self.bin_path),
             ])
             .args(args)
+            .envs(env.iter().copied())
             .test_output()
             .expect("failed to run compiler")
     }

@@ -50,6 +50,11 @@ impl OverflowChecks {
 }
 
 impl TargetOptions {
+    /// Source call frames must survive optimizations whenever tracing is enabled.
+    pub(crate) fn call_trace_enabled(&self) -> bool {
+        self.build_mode == BuildMode::Debug || self.emit_debug_info
+    }
+
     pub(crate) fn resolved_overflow_checks(&self) -> OverflowChecks {
         self.overflow_checks.unwrap_or(true).into()
     }
