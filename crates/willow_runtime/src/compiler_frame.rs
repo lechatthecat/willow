@@ -140,7 +140,9 @@ impl Layout<'_> {
             0,
             "task id is scalar"
         );
-        for word in async_frame::HEADER_WORDS as usize + abi::POLL_SLOT..PREFIX_WORDS {
+        for word in async_frame::HEADER_WORDS as usize + abi::POLL_SLOT
+            ..async_frame::HEADER_WORDS as usize + abi::PANIC_SLOT
+        {
             assert_eq!(
                 bits[word / 64] & (1 << (word % 64)),
                 0,
@@ -673,7 +675,7 @@ mod tests {
         // Literal words pin the existing wire format independently of the shared constants.
         assert_eq!(
             descriptor(16, 32, 17, &[RESULT_WORD, PREFIX_WORDS]),
-            &[128, 1, 8200, 256, 17]
+            &[128, 1, 16392, 256, 17]
         );
         for own in [16, 63, 64, 65, 127, 128, 129, 4096] {
             let encoded = descriptor(own, own + 16, 17, &[RESULT_WORD, own - 1]);
@@ -837,7 +839,7 @@ mod tests {
         }
         drop(leaf);
         willow_gc_collect();
-        assert_eq!(slots(outer.load()), [3, 19, 29]);
+        assert_eq!(slots(outer.load()), [3, 19, 30]);
         // SAFETY: The outer result is a traced slot, regardless of its null value.
         assert!(unsafe { result_is_reference(outer.load()) });
         // SAFETY: Child is complete, no result is consumed and no borrow remains.
@@ -887,7 +889,7 @@ mod tests {
             let header = outer.load().cast::<crate::gc::GcHeader>().sub(1);
             assert_eq!((*header).generation, willow_abi::gc_header::GENERATION_OLD);
         }
-        assert_eq!(slots(outer.load()), [29, 45]);
+        assert_eq!(slots(outer.load()), [30, 46]);
         willow_gc_collect();
         // SAFETY: Interior pointers remain stable while their old allocation is rooted.
         assert_eq!(unsafe { owner(leaf) }, outer.load());
@@ -906,7 +908,7 @@ mod tests {
         let layout = descriptor(67, 67, 2, &[RESULT_WORD, PREFIX_WORDS, 66]);
         // SAFETY: The child fills the parent's inactive 67-word suffix.
         let child = unsafe { willow_compiler_frame_prepare(outer.load(), layout.as_ptr()) };
-        assert_eq!(slots(outer.load()), [64, 74, 127]);
+        assert_eq!(slots(outer.load()), [64, 75, 127]);
         let mut children = Vec::new();
         assert!(matches!(
             // SAFETY: Both slices inspect the retained, unchanged owner.
@@ -928,7 +930,7 @@ mod tests {
             unsafe { willow_compiler_frame_prepare(outer.load(), layout.as_ptr()) },
             child
         );
-        assert_eq!(slots(outer.load()), [64, 74, 127]);
+        assert_eq!(slots(outer.load()), [64, 75, 127]);
     }
 
     #[test]
@@ -1080,7 +1082,7 @@ mod tests {
             .is_err()
         );
         assert!(state.active.is_poisoned());
-        assert_eq!(slots(frame.load()), [3, 13]);
+        assert_eq!(slots(frame.load()), [3, 14]);
         // SAFETY: The live frame has a reference result in its descriptor.
         assert!(unsafe { result_is_reference(frame.load()) });
         let mut children = Vec::new();

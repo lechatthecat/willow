@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone)]
 pub(super) struct Summary {
+    pub pure: bool,
     pub regions: regions::Footprint,
     pub nonretaining: bool,
     pub cost: Option<usize>,
@@ -52,6 +53,7 @@ fn apply_checked(summary: &mut Summary, body: &Body, fact: Option<&super::checke
     let Some(fact) = fact.filter(|fact| fact.pure) else {
         return;
     };
+    summary.pure = true;
     summary.complete = !body.exhausted;
     summary.finite = fact.finite;
     summary.scalar_result = fact.immutable_result;
@@ -86,6 +88,7 @@ fn summaries_with_facts(
     for &name in &names {
         let body = &bodies[name];
         let mut summary = Summary {
+            pure: false,
             regions: Default::default(),
             nonretaining: body.nonretaining,
             cost: None,
@@ -363,10 +366,47 @@ pub(super) fn resolved(
     summaries: &HashMap<String, Summary>,
     work: &mut Work,
 ) -> (Operation, bool) {
+    resolve(raw, summaries, work, false)
+}
+
+/// Adjacent call pairs have a concrete source-order join transformation.
+/// General graph groups may cross intervening dependencies, so they retain
+/// their stricter ordering evidence until such a schedule is established.
+pub(super) fn resolved_joined(
+    raw: &RawOperation,
+    summaries: &HashMap<String, Summary>,
+    work: &mut Work,
+) -> Operation {
+    resolve(raw, summaries, work, true).0
+}
+
+fn resolve(
+    raw: &RawOperation,
+    summaries: &HashMap<String, Summary>,
+    work: &mut Work,
+    ordered_joins: bool,
+) -> (Operation, bool) {
     let mut op = raw.value.clone();
+    let joined_sites: HashSet<_> = raw
+        .calls
+        .iter()
+        .filter(|call| {
+            ordered_joins
+                && raw.rewrite.is_some()
+                && call.task_body
+                && summaries
+                    .get(&call.target)
+                    .is_some_and(|s| s.pure && s.complete)
+        })
+        .map(|call| &call.location)
+        .collect();
     let mut reasons = BTreeMap::new();
     for reason in std::mem::take(&mut op.reasons) {
-        merge_reason(&mut reasons, reason);
+        let joined_body = matches!(reason.code, "effect.panic" | "progress.unknown")
+            && joined_sites.contains(&reason.location);
+        if !joined_body {
+            merge_reason(&mut reasons, reason);
+        }
     }
     let mut barrier = raw.barrier;
     for call in &raw.calls {
@@ -375,10 +415,19 @@ pub(super) fn resolved(
             op.footprint.complete &= summary.complete;
             op.complete &= summary.complete;
             barrier |= !summary.complete;
+            // Only the outer invocation moves into a task. Arguments still
+            // execute in the parent and retain their panic/progress obligations.
+            let joined_pure = ordered_joins
+                && raw.rewrite.is_some()
+                && call.task_body
+                && summary.pure
+                && summary.complete;
             for reason in summary.reasons.values() {
-                merge_reason(&mut reasons, transitive(reason, &call.location));
+                if !(joined_pure && matches!(reason.code, "effect.panic" | "progress.unknown")) {
+                    merge_reason(&mut reasons, transitive(reason, &call.location));
+                }
             }
-            if !summary.finite {
+            if !summary.finite && !joined_pure {
                 merge_reason(
                     &mut reasons,
                     Reason::new(
@@ -881,7 +930,7 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
             "resource_exhaustion_excluded",
             "unobservable_scheduler_gc_bookkeeping_excluded",
         ],
-        cancellation_policy: "Proven groups contain only finite computations on checked immutable values with no external effects, retained references, task observation or cleanup. Detached completion after parent cancellation has no observable result; cancellation cannot release borrowed group storage. Other cases remain blocked or unknown.",
+        cancellation_policy: "Proven graph groups contain finite computations on checked immutable values with no external effects, retained references, task observation or cleanup. Adjacent call opportunities additionally allow pure child panics and unknown termination through source-order joins. Detached completion after parent cancellation has no observable result; cancellation cannot release borrowed group storage. Other cases remain blocked or unknown.",
         segments,
         budget: Budget {
             exhausted,
@@ -891,5 +940,68 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
             expression_limit: EXPR_LIMIT,
             work,
         },
+    }
+}
+
+/// Project concrete adjacent-pair proofs into matching graph groups. Larger
+/// groups retain their original schedule obligations. Each group and edge is
+/// visited once; candidate lookup does not rescan the function.
+pub(super) fn apply_joined_opportunities(report: &mut Report, extended: &mut extended::Extended) {
+    let proven: HashSet<_> = extended
+        .opportunities
+        .iter()
+        .filter(|p| p.rewrite_safety == Proof::Proven && p.spans.len() == 2)
+        .map(|p| (p.spans[0].start, p.spans[1].start))
+        .collect();
+    if proven.is_empty() {
+        return;
+    }
+    for segment in report.segments.iter_mut().chain(
+        extended
+            .scopes
+            .iter_mut()
+            .flat_map(|scope| &mut scope.segments),
+    ) {
+        let Segment::Region {
+            operations,
+            groups,
+            event_dependencies,
+            ..
+        } = segment
+        else {
+            continue;
+        };
+        let by_id: HashMap<_, _> = operations.iter().map(|op| (op.id.as_str(), op)).collect();
+        let mut joins = HashMap::new();
+        for group in groups {
+            if group.operations.len() != 2 {
+                continue;
+            }
+            let left = by_id[group.operations[0].as_str()];
+            let right = by_id[group.operations[1].as_str()];
+            if !proven.contains(&(left.location.start, right.location.start)) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (&left.execution, &right.execution) else {
+                continue;
+            };
+            group.rewrite_safety = Proof::Proven;
+            group.recommendation = "consider_spawn_join";
+            group.reasons.clear();
+            group.complete = true;
+            group
+                .requires
+                .retain(|id| id != &left.id && id != &right.id);
+            joins.insert((a.join.as_str(), b.arguments.as_str()), b.join.as_str());
+        }
+        for edge in event_dependencies {
+            if edge.reason.code == "evaluation.order"
+                && let Some(join) = joins.get(&(edge.from.as_str(), edge.to.as_str()))
+            {
+                edge.to = (*join).to_owned();
+                edge.reason.code = "join.order";
+                edge.reason.detail = Some("Observe child failures at source-order joins.".into());
+            }
+        }
     }
 }

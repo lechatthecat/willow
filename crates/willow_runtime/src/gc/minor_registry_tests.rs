@@ -76,6 +76,7 @@ fn native_registration_groups_publish_once_under_contention() {
         NativeGcRegistration::Cancellation,
         NativeGcRegistration::Network,
         NativeGcRegistration::CompilerFrame,
+        NativeGcRegistration::JoinPanic,
     ];
     for threads in [2, 8, 32] {
         let gc = GcRuntime::default();

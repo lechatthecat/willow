@@ -335,6 +335,8 @@ pub enum FrameTerminalStatus {
 }
 
 pub mod frame_status {
+    /// Compiler task whose language panic is observed by join.
+    pub const JOIN_PANIC: i64 = 1 << 12;
     /// Frame belongs to an ordinary same-task call.
     pub const NESTED: i64 = 1 << 11;
     pub const TERMINAL_MASK: i64 = 0b111;
@@ -1148,7 +1150,9 @@ pub mod continuation_frame {
     pub const TRACE_SLOT: usize = 8;
     /// This activation's immutable [own_bytes, bitmap_words, bits...] descriptor.
     pub const LAYOUT_SLOT: usize = 9;
-    pub const PARAMETER_SLOT: usize = 10;
+    /// GC reference to a cold panic payload; null on the success path.
+    pub const PANIC_SLOT: usize = 10;
+    pub const PARAMETER_SLOT: usize = 11;
 }
 
 /// Immutable compiler-frame descriptor, separate from the async-frame header.

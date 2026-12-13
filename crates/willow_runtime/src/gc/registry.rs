@@ -524,9 +524,10 @@ pub enum NativeGcRegistration {
     Cancellation,
     Network,
     CompilerFrame,
+    JoinPanic,
 }
 
-const NATIVE_REGISTRATION_COUNT: usize = NativeGcRegistration::CompilerFrame as usize + 1;
+const NATIVE_REGISTRATION_COUNT: usize = NativeGcRegistration::JoinPanic as usize + 1;
 
 pub(super) struct NativeGcRegistrations {
     states: [NativeGcRegistrationState; NATIVE_REGISTRATION_COUNT],

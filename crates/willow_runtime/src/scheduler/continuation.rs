@@ -144,6 +144,8 @@ pub(super) unsafe fn entry_of(frame: *mut c_void) -> NestedFrame {
 pub unsafe extern "C" fn willow_frame_spawn(frame: *mut c_void) -> i64 {
     // SAFETY: Forwarded compiler frame contract.
     let entry = unsafe { entry_of(frame) };
+    // SAFETY: The initialized frame is exclusively owned before publication.
+    unsafe { crate::panic_context::joined::mark(frame) };
     // SAFETY: The initialized prefix pairs both callbacks with the live frame.
     unsafe {
         super::task_api::spawn_compiler_frame(

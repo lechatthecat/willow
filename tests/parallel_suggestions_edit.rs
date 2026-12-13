@@ -1803,3 +1803,38 @@ fn parallel_suggestion_edit_structured_loops() {
         assert_eq!(f.compile_and_observe("transformed"), original);
     }
 }
+
+#[test]
+fn parallel_suggestion_edit_joined_panics_preserve_sequential_observation() {
+    for (first, second) in [
+        ("1", "2"),
+        ("9223372036854775807", "2"),
+        ("1", "9223372036854775807"),
+    ] {
+        let source = format!(
+            r#"
+fn checked(x:i64)->i64 {{return x+1;}}
+fn subject() {{let a=checked({first});let b=checked({second});println(a);println(b);}}
+fn main() {{
+    if true {{
+        defer match recover() {{Some(info)=>println(info.message),None=>{{}}}}
+        subject();
+    }}
+    println("after");
+}}
+"#
+        );
+        let f = Fixture::new(&source);
+        let before = f.compile_and_observe("before");
+        let query = f.query("subject");
+        assert_eq!(
+            query["result"]["candidates"][0]["eligibility"], "ELIGIBLE",
+            "{query}"
+        );
+        let tx = f.prepare(&query, &[0]);
+        f.edit("validate", &tx);
+        f.edit("apply", &tx);
+        assert!(f.source().contains("spawn"));
+        assert_eq!(f.compile_and_observe("after"), before);
+    }
+}

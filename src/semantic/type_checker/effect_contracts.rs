@@ -170,14 +170,14 @@ static VOID: Type = Type::Void;
 
 /// Every source body the contract checker scans: functions with their
 /// requires/ensures, constructors, methods and interface defaults.
-struct ContractBodyRoot<'a> {
+pub(super) struct ContractBodyRoot<'a> {
     function: FunctionId,
-    body_id: crate::parser::ast::BodyId,
+    pub(super) body_id: crate::parser::ast::BodyId,
     return_type: &'a Type,
-    root: crate::parser::iter::AstEvent<'a>,
+    pub(super) root: crate::parser::iter::AstEvent<'a>,
 }
 
-fn contract_body_roots(program: &Program) -> Vec<ContractBodyRoot<'_>> {
+pub(super) fn contract_body_roots(program: &Program) -> Vec<ContractBodyRoot<'_>> {
     use crate::parser::iter::AstEvent;
     let mut pending = Vec::new();
     for item in &program.items {

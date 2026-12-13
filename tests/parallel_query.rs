@@ -151,12 +151,12 @@ fn parallel_shared_engine_verdicts_and_witnesses() {
         (
             "panic",
             "fn f(x:i64)->i64{return x+1;} fn subject(x:i64){let a=f(x);let b=f(x);}",
-            "blocked",
+            "proven",
         ),
         (
             "recursive",
             "fn f(x:i64)->i64{return f(x);} fn subject(){let a=f(1);let b=f(2);}",
-            "unknown",
+            "proven",
         ),
         (
             "immediate_join",
@@ -1708,7 +1708,7 @@ fn parallel_extended_adversarial_alias_bounds_control_and_cleanup() {
             "LIFETIME_CHANGE",
         ),
         (
-            "fn panic_value(x:i64)->i64{return 1/x;} fn subject(){let a=(spawn panic_value(0)).join();let b=(spawn id(2)).join();}",
+            "fn panic_value(x:i64)->i64{return 1/x;} fn subject(){let a=id(panic_value(0));let b=id(2);}",
             "PANIC_ORDER",
         ),
         (
@@ -2049,5 +2049,124 @@ fn parallel_human_verdicts_and_locations_for_both_commands() {
             assert!(!candidate["obligations"].as_array().unwrap().is_empty());
             assert!(!text.contains(candidate["id"].as_str().unwrap()));
         }
+    }
+}
+
+#[test]
+fn parallel_joined_panic_and_progress_perspectives() {
+    let cases = [
+        (
+            "overflow",
+            "fn work(x:i64)->i64{return x+1;}",
+            "work(x)",
+            true,
+        ),
+        (
+            "division",
+            "fn work(x:i64)->i64{return 1/x;}",
+            "work(x)",
+            true,
+        ),
+        (
+            "explicit",
+            "fn work(x:i64)->i64{panic(\"stop\");}",
+            "work(x)",
+            true,
+        ),
+        (
+            "bounded_loop",
+            "fn work(x:i64)->i64{let mut n=0;for i in 0..x {n=n+i;}return n;}",
+            "work(x)",
+            true,
+        ),
+        (
+            "while_loop",
+            "fn work(x:i64)->i64{let mut n=x;while n>0{n=n-1;}return n;}",
+            "work(x)",
+            true,
+        ),
+        (
+            "recursive",
+            "fn work(x:i64)->i64{if x==0{return 1;}return work(x-1);}",
+            "work(x)",
+            true,
+        ),
+        (
+            "divergent",
+            "fn work(x:i64)->i64{return work(x);}",
+            "work(x)",
+            true,
+        ),
+        (
+            "argument_overflow",
+            "fn work(x:i64)->i64{return x;}",
+            "work(x+1)",
+            false,
+        ),
+        (
+            "argument_call",
+            "fn fail(x:i64)->i64{return 1/x;}fn work(x:i64)->i64{return x;}",
+            "work(fail(x))",
+            false,
+        ),
+        (
+            "io",
+            "fn work(x:i64)->i64{println(x);return x+1;}",
+            "work(x)",
+            false,
+        ),
+        (
+            "transitive_io",
+            "fn noisy(x:i64){println(x);}fn work(x:i64)->i64{noisy(x);return x;}",
+            "work(x)",
+            false,
+        ),
+        (
+            "wait",
+            "fn work(x:i64)->i64{yield();return x;}",
+            "work(x)",
+            false,
+        ),
+    ];
+    for (name, declarations, call, eligible) in cases {
+        let f = Fixture::new(&format!(
+            "{declarations} fn subject(x:i64){{let a={call};let b={call};}}fn main(){{}}"
+        ));
+        let query = f.query("subject", &[]);
+        let opportunities = query["result"]["extended"]["opportunities"]
+            .as_array()
+            .unwrap();
+        assert_eq!(opportunities.len(), 1, "{name}: {query}");
+        assert_eq!(
+            opportunities[0]["rewrite_safety"] == "proven",
+            eligible,
+            "{name}: {query}"
+        );
+    }
+}
+
+#[test]
+fn parallel_joined_frozen_bounds_and_mutable_effects() {
+    for (source, eligible) in [
+        (
+            "fn work(x:FrozenArray<i64>)->i64{return x[9];}fn subject(x:FrozenArray<i64>){let a=work(x);let b=work(x);}",
+            true,
+        ),
+        (
+            "fn work(x:AtomicI64)->i64{return x.load()+1;}fn subject(x:AtomicI64){let a=work(x);let b=work(x);}",
+            false,
+        ),
+        (
+            "class C{pub n:i64;}fn work(x:C){x.n=x.n+1;}fn subject(){let x=new C(0);let y=new C(0);work(x);work(y);}",
+            false,
+        ),
+    ] {
+        let f = Fixture::new(&format!("{source}fn main(){{}}"));
+        let q = f.query("subject", &[]);
+        assert_eq!(
+            q["result"]["extended"]["opportunities"][0]["rewrite_safety"] == "proven",
+            eligible,
+            "{q}"
+        );
     }
 }

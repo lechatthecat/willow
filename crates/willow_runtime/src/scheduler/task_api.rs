@@ -944,13 +944,9 @@ pub unsafe extern "C" fn willow_frame_await_check(frame: *mut c_void, id: u64) {
         return;
     }
     if fatal_panic_pending(crate::runtime::current()) {
-        // Awaiting a task whose panic escaped is not recoverable and has no
-        // result to read: the process is ending, so this task stops here
-        // instead of running its continuation. The gate closes before the
-        // PANICKED status is published, so a woken awaiter always observes it. Frame status
-        // alone is NOT the trigger: a PANICKED
-        // frame with no fatal exit in flight (a recovered panic republished by a
-        // test harness) must still return normally.
+        // A native callback or main failure has already closed the claim
+        // gate and is ending the process. Compiler child failures instead
+        // remain join-owned and are propagated below after terminal acquire.
         park_until_fatal_exit();
     }
     // SAFETY: The frame owner retains the initialized ABI status word through this atomic
@@ -958,6 +954,9 @@ pub unsafe extern "C" fn willow_frame_await_check(frame: *mut c_void, id: u64) {
     let status = unsafe { crate::async_frame::frame_terminal_status(frame) };
     if status == crate::async_frame::WILLOW_FRAME_STATUS_CANCELLED {
         report_await_of_cancelled_task(id);
+    } else if status == crate::async_frame::WILLOW_FRAME_STATUS_PANICKED {
+        // SAFETY: The acquire terminal read observes the published panic payload.
+        unsafe { crate::panic_context::joined::propagate(frame) };
     }
 }
 

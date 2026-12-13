@@ -122,7 +122,13 @@ pub(super) fn bounded_for(loop_: &ForStmt, ty: Option<&Type>) -> bool {
         })
 }
 
-fn bounded_loops(body: AstEvent<'_>, types: &crate::id_collections::IdMap<ExprId, Type>) -> bool {
+fn local_body_facts(
+    body: AstEvent<'_>,
+    types: &crate::id_collections::IdMap<ExprId, Type>,
+    builtins: &crate::semantic::intrinsics::BuiltinCalls,
+) -> (bool, bool) {
+    let mut bounded = true;
+    let mut explicit_panic = false;
     let mut walk = AstWalk::new(body);
     while let Some(event) = walk.next() {
         match event {
@@ -130,16 +136,20 @@ fn bounded_loops(body: AstEvent<'_>, types: &crate::id_collections::IdMap<ExprId
                 kind: ExprKind::Lambda { .. },
                 ..
             }) => walk.skip_children(),
-            AstEvent::Stmt(Stmt::While(_)) => return false,
+            AstEvent::Stmt(Stmt::While(_)) => bounded = false,
             AstEvent::Stmt(Stmt::For(loop_))
                 if !bounded_for(loop_, types.get(&loop_.iterable.id)) =>
             {
-                return false;
+                bounded = false;
+            }
+            AstEvent::Expr(expr) => {
+                explicit_panic |= builtins.free(&expr.id)
+                    == Some(crate::semantic::intrinsics::FreeBuiltin::Panic);
             }
             _ => {}
         }
     }
-    true
+    (bounded, explicit_panic)
 }
 
 fn visit_return_types(program: &Program, mut visit: impl FnMut(&Type)) {
@@ -405,7 +415,10 @@ pub(super) fn capture(
                 & Effects::MAY_PANIC.union(Effects::MAY_CHECKED_PANIC).bits()
                 == 0
                 || verified_total;
+            let (bounded, explicit_panic) =
+                local_body_facts(body, &checked_types, &declarations.builtin_calls);
             let local_no_panic = pure
+                && !explicit_panic
                 && !function.unknown
                 && frontend
                     .db
@@ -433,10 +446,7 @@ pub(super) fn capture(
                     no_panic,
                     immutable_result: immutable_value(result, &immutable),
                     finite: verified_total && pure,
-                    local_finite: pure
-                        && no_wait
-                        && bounded_loops(body, &checked_types)
-                        && !function.unknown,
+                    local_finite: pure && no_wait && bounded && !function.unknown,
                     local_no_panic,
                     verified_total,
                     immutable_types: Arc::clone(&immutable),

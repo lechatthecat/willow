@@ -295,6 +295,17 @@ mod tests {
                 "@verified @effects(pure) fn f(x:i64)->i64 ensures result==x {return x;}",
                 false,
             ),
+            ("panic", "@effects(pure) fn f(){panic(\"stop\");}", false),
+            (
+                "panic argument io",
+                "fn message()->String{println(1);return \"stop\";} @effects(pure) fn f(){panic(message());}",
+                true,
+            ),
+            (
+                "panic interpolation",
+                "@effects(pure) fn f(){panic(\"{}\",1);}",
+                true,
+            ),
             ("sleep", "@effects(pure) fn f(){sleep(1);}", true),
             (
                 "clock",
@@ -889,17 +900,31 @@ impl TypeChecker {
         external: bool,
         immutable: &mut HashMap<Type, bool>,
     ) -> Node {
-        let mut node = Node::default();
+        let mut node = self.purity_root(
+            AstEvent::Block(body),
+            params.iter().map(|p| {
+                (
+                    p.name.clone(),
+                    matches!(p.mode, ParamMode::Reference { .. }),
+                )
+            }),
+            immutable,
+        );
         if external {
             node.seed(PuritySummary::UNKNOWN, body.span);
         }
-        let mut references = crate::semantic::scopes::Scopes::with_frame(params.iter().map(|p| {
-            (
-                p.name.clone(),
-                matches!(p.mode, ParamMode::Reference { .. }),
-            )
-        }));
-        let mut walk = AstWalk::new(AstEvent::Block(body));
+        node
+    }
+
+    fn purity_root(
+        &self,
+        root: AstEvent<'_>,
+        params: impl Iterator<Item = (String, bool)>,
+        immutable: &mut HashMap<Type, bool>,
+    ) -> Node {
+        let mut node = Node::default();
+        let mut references = crate::semantic::scopes::Scopes::with_frame(params);
+        let mut walk = AstWalk::new(root);
         while let Some(event) = walk.next() {
             match event {
                 AstEvent::EnterScope => references.push(),
@@ -910,6 +935,17 @@ impl TypeChecker {
                         // A spawned task runs concurrently with this body.
                         _ if expr.spawn_keyword().is_some() => {
                             Some(PuritySummary::NONDETERMINISTIC)
+                        }
+                        // Interpolated panics may perform implicit formatting.
+                        // A single checked String message only raises a language fault.
+                        Expr {
+                            kind: ExprKind::Call { data: call },
+                            ..
+                        } if call.args.len() != 1
+                            && self.builtin_calls.free(&expr.id())
+                                == Some(crate::semantic::intrinsics::FreeBuiltin::Panic) =>
+                        {
+                            Some(PuritySummary::UNKNOWN)
                         }
                         // Allocation is outside the supported purity subset.
                         // Literal allocations have no resolved call edge, and
@@ -1100,6 +1136,65 @@ impl TypeChecker {
         node
     }
 
+    /// Lambda bodies have independent call graph identities. Scan each subtree
+    /// once, retaining the parent body identity for contextual lambda lookup.
+    fn purity_lambdas(
+        &self,
+        program: &Program,
+        immutable: &mut HashMap<Type, bool>,
+    ) -> Vec<(FunctionId, Span, Node)> {
+        let mut pending: Vec<_> = super::effect_contracts::contract_body_roots(program)
+            .into_iter()
+            .map(|root| (root.body_id, root.root))
+            .collect();
+        let mut found = Vec::new();
+        while let Some((parent, root)) = pending.pop() {
+            let mut walk = AstWalk::new(root);
+            while let Some(event) = walk.next() {
+                let AstEvent::Lambda(lambda) = event else {
+                    continue;
+                };
+                walk.skip_children();
+                let id = self
+                    .body_queries
+                    .as_ref()
+                    .and_then(|queries| queries.index().lambda_in(parent, lambda.id))
+                    .or(match &lambda.body {
+                        LambdaBody::Block(body) => Some(body.id),
+                        _ => None,
+                    });
+                let Some(id) = id else {
+                    continue;
+                };
+                let root = match &lambda.body {
+                    LambdaBody::Block(body) => AstEvent::Block(body),
+                    LambdaBody::Expr(expr) => AstEvent::Expr(expr),
+                };
+                let mut node = self.purity_root(
+                    root,
+                    lambda.params.iter().map(|p| (p.name.clone(), false)),
+                    immutable,
+                );
+                if !matches!(self.expr_types.get(&lambda.id), Some(Type::Fn(..)))
+                    || !self
+                        .lambda_captures
+                        .get(&lambda.id)
+                        .is_some_and(|captures| {
+                            captures.iter().all(|capture| {
+                                !capture.mutable
+                                    && self.verification_immutable_type(&capture.ty, immutable)
+                            })
+                        })
+                {
+                    node.seed(PuritySummary::UNKNOWN, lambda.span);
+                }
+                found.push((FunctionId::lambda(id), lambda.span, node));
+                pending.push((id, root));
+            }
+        }
+        found
+    }
+
     pub(super) fn report_purity(
         &mut self,
         program: &Program,
@@ -1154,6 +1249,11 @@ impl TypeChecker {
                 _ => {}
             }
         }
+        for (id, span, node) in self.purity_lambdas(program, &mut immutable) {
+            nodes.insert(id, node);
+            spans.insert(id, span);
+            order.push(id);
+        }
         let mut reverse: HashMap<_, Vec<_>> = HashMap::new();
         let mut external_summaries = HashMap::new();
         let mut dynamic_targets = HashMap::new();
@@ -1200,6 +1300,7 @@ impl TypeChecker {
                 // array elements are outside the immutable proof-data subset.
                 if *target == crate::semantic::intrinsics::Intrinsic::FrozenArrayLen.function_id()
                     || *target == crate::semantic::intrinsics::Intrinsic::StringLen.function_id()
+                    || target.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Panic)
                 {
                     continue;
                 }

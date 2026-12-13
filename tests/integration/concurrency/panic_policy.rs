@@ -1,19 +1,7 @@
 use super::*;
 
-// ── Top-level panic policy (panic and cancellation policy, spec §18) ────────────────────────
-// Willow has no recover: the FINAL policy is abort-the-program. A panic
-// anywhere — any task, any worker thread, any depth — prints the located
-// `runtime panic:` message, the call stack, and the async chain (task id +
-// spawn site), then aborts. The Panicked task state stays RESERVED for a
-// possible future recoverable policy; nothing sets it today.
-// 10 perspectives: 1 panic in an awaited task aborts with message, 2 exit is
-// abnormal (abort), 3 panic in main task, 4 panic in a deep await chain
-// reports the full chain, 5 panic with format args interpolates, 6 panic in
-// a fire-and-forget task that is never awaited still aborts the program when
-// it runs, 7 panic inside a loop inside async, 8 panic in a class method
-// called from a task, 9 the message appears exactly once (no double
-// report from scheduler re-entry), 10 panic in one of several workers'
-// tasks aborts even while siblings are mid-sleep.
+// Unhandled main/join panics report and exit; spawned failures remain on
+// their handles until joined. Completion order never chooses the report.
 
 #[test]
 fn ppol_01_awaited_task_aborts_with_message() {
@@ -61,14 +49,13 @@ fn ppol_05_format_args() {
 }
 
 #[test]
-fn ppol_06_unawaited_task_panic_aborts() {
-    // Main parks on an unreleased channel without awaiting the panicking task.
+fn ppol_06_unjoined_task_panic_is_retained() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn t(main_task: i64) { while !test_task_parked(main_task) { yield(); } panic(\"orphan\"); }\nfn main() { let gate = Channel<i64>::new(); let h = spawn t(test_current_task()); gate.recv(); println(9); }",
+        "fn t(ready: Channel<i64>) { ready.send(test_current_task()); panic(\"orphan\"); }\nfn main() { let ready = Channel<i64>::with_capacity(1); let h = spawn t(ready); let id=ready.recv(); while !test_task_finished(id) { yield(); } println(9); }",
         &[("WILLOW_WORKERS", "5")],
     );
-    assert!(!ok);
-    assert!(out.contains("orphan"), "{out}");
+    assert!(ok, "{out}");
+    assert_eq!(out, "9\n");
 }
 
 #[test]

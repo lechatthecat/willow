@@ -1966,8 +1966,11 @@ pub(super) fn scheduler_run_loop_in(
                 crate::generated_context::invoke(cancel_fn as *const (), cancel_frame)
             };
             let cleanup_panicked = crate::panic_context::willow_panic_active() != 0;
-            let panic_chain = cleanup_panicked.then(async_chain_text);
-            if cleanup_panicked {
+            // SAFETY: Cancellation owns this registered frame until terminal publication.
+            let joined_panic =
+                cleanup_panicked && unsafe { crate::panic_context::joined::retain(cancel_frame) };
+            let panic_chain = (cleanup_panicked && !joined_panic).then(async_chain_text);
+            if cleanup_panicked && !joined_panic {
                 // Same ordering rule as the poll path: close the claim gate
                 // before the terminal publication wakes any awaiter.
                 begin_fatal_panic(owner);
@@ -1997,7 +2000,7 @@ pub(super) fn scheduler_run_loop_in(
             drop(unit);
             finish_active_poll(shared);
             owner.parking.notify_worker(0);
-            if cleanup_panicked {
+            if cleanup_panicked && !joined_panic {
                 crate::panic_context::finish_unhandled_with_async_chain(
                     panic_chain.as_deref().unwrap_or_default(),
                 );
@@ -2131,8 +2134,12 @@ pub(super) fn scheduler_run_loop_in(
             result
         };
         let outcome = classify_poll_result(result);
-        let fatal_chain = matches!(outcome, PollOutcome::Panicked | PollOutcome::Invalid(_))
-            .then(async_chain_text);
+        // SAFETY: The poll claim retains the initialized frame through publication.
+        let joined_panic = outcome == PollOutcome::Panicked
+            && unsafe { crate::panic_context::joined::retain(frame) };
+        let fatal_chain = (!joined_panic
+            && matches!(outcome, PollOutcome::Panicked | PollOutcome::Invalid(_)))
+        .then(async_chain_text);
         // A poll that returned to a live boundary holds no frame pointer any
         // more: its own frame stays rooted, and nothing of the poll remains on
         // a stack. End the unit before the boundary publishes the task, or a
@@ -2193,13 +2200,12 @@ pub(super) fn scheduler_run_loop_in(
                 finish_poll_boundary_in(components, id, GlobalPollBoundary::Pending);
             }
             PollOutcome::Panicked | PollOutcome::Invalid(_) => {
-                // Close the claim gate BEFORE the terminal publication. Spec
-                // §23 requires publishing PANICKED, detaching relationships and
-                // releasing task roots before the process ends, but that publication
-                // wakes this task's awaiters — without the gate another worker
-                // claims one and runs ordinary code past `await <panicked
-                // task>` in the window before the exit lands.
-                begin_fatal_panic(owner);
+                // Fatal native/main failures close the claim gate before
+                // waking awaiters. Retained child failures wake ordinary joins,
+                // which raise the saved panic before reading a result.
+                if !joined_panic {
+                    begin_fatal_panic(owner);
+                }
                 SchedulerServices::with_scheduler(|| services, |sched| sched.finalize_panicked(id));
             }
         }
@@ -2216,7 +2222,7 @@ pub(super) fn scheduler_run_loop_in(
         crate::observability::record(event, Some(worker), id, i64::from(result));
         // Done polling this task: drop the running marker so a later
         // out-of-poll willow_sched_sleep/await does not target a stale task.
-        if outcome != PollOutcome::Panicked {
+        if outcome != PollOutcome::Panicked || joined_panic {
             set_current_task(None);
         }
         if matches!(
@@ -2253,9 +2259,11 @@ pub(super) fn scheduler_run_loop_in(
             record_completed_task(&mut completed, shared);
         }
         match outcome {
-            PollOutcome::Panicked => crate::panic_context::finish_unhandled_with_async_chain(
-                fatal_chain.as_deref().unwrap_or_default(),
-            ),
+            PollOutcome::Panicked if !joined_panic => {
+                crate::panic_context::finish_unhandled_with_async_chain(
+                    fatal_chain.as_deref().unwrap_or_default(),
+                )
+            }
             PollOutcome::Invalid(value) => {
                 report_poll_failure(id, Some(value), fatal_chain.as_deref().unwrap_or_default())
             }

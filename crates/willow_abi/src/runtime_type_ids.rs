@@ -90,6 +90,7 @@ macro_rules! runtime_type_ids {
 }
 
 runtime_type_ids! {
+    JOIN_PANIC_TYPE_ID = 0x5041_4E01 => (OpaqueNative, Leaf, NativeFinalizer);
     ARRAY_REF_TYPE_ID = 0xA22A_0001 => (ReferenceArrayBuffer, Custom, GcOnly);
     MAP_TYPE_ID = 0xA22A_0002 => (OpaqueNative, Custom, NativeFinalizer);
     CHANNEL_TYPE_ID = 0xC4A2_0001 => (OpaqueNative, Custom, NativeFinalizer);

@@ -131,6 +131,9 @@ impl UnitCodegenContext<'_> {
         }
         let data = self.output.module.declare_anonymous_data(false, false)?;
         let bytes = (layout.slot_count() + ASYNC_FRAME_HEADER_WORDS) * 8;
+        let mut bitmap = layout.gc_payload_bitmap.clone();
+        let panic_word = ASYNC_FRAME_HEADER_WORDS + willow_abi::continuation_frame::PANIC_SLOT;
+        bitmap[panic_word / 64] |= 1 << (panic_word % 64);
         anyhow::ensure!(
             self.output
                 .frame_plans
@@ -139,7 +142,7 @@ impl UnitCodegenContext<'_> {
                     FramePlan {
                         data,
                         bytes,
-                        bitmap: layout.gc_payload_bitmap.clone(),
+                        bitmap,
                         children,
                     }
                 )

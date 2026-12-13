@@ -1536,6 +1536,26 @@ impl Builder<'_, '_> {
                 }
             }
         }
+        // Resolved unary panic has no mutable footprint. Its argument has
+        // already been visited in the parent expression's evaluation order.
+        if self.checked.is_some()
+            && args.len() == 1
+            && self
+                .index
+                .references
+                .get(&(self.path, span.start))
+                .into_iter()
+                .flatten()
+                .filter_map(|r| self.index.symbols.get(r.target.as_str()))
+                .any(|symbol| {
+                    symbol.is_builtin()
+                        && crate::semantic::intrinsics::FreeBuiltin::from_name(&symbol.name)
+                            == Some(crate::semantic::intrinsics::FreeBuiltin::Panic)
+                })
+        {
+            self.reason(op, "effect.panic", Certainty::MayConflict, span);
+            return;
+        }
         if self.checked.is_some()
             && let (
                 Expr {

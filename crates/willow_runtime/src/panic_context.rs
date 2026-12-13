@@ -6,6 +6,7 @@
 //! The scheduler installs the context belonging to the task it is polling, and
 //! synchronous `main` installs a standalone context in `runtime_start`.
 
+pub(crate) mod joined;
 mod location;
 
 use std::cell::RefCell;
@@ -53,12 +54,31 @@ struct PanicRecord {
     /// Diagnostic metadata is captured at raise time. Generated propagation
     /// balances and removes caller shadow frames before an outer boundary
     /// eventually reports the panic.
-    call_stack: String,
+    call_stack: Arc<str>,
     /// Appended only while unwinding stackless activations. Rendering once at
     /// the final boundary keeps deep panic propagation linear in frame count.
-    continuation_callers: Vec<crate::stack_trace::TraceSite>,
-    async_stack: String,
-    reference_call: Option<String>,
+    continuation_callers: Option<Arc<ContinuationCaller>>,
+    async_stack: Arc<str>,
+    reference_call: Option<Arc<str>>,
+}
+
+// Persistent diagnostic tails keep propagation through N task joins O(N),
+// including when each failed handle remains reachable for another join.
+#[derive(Debug)]
+struct ContinuationCaller {
+    site: crate::stack_trace::TraceSite,
+    previous: Option<Arc<ContinuationCaller>>,
+}
+impl Drop for ContinuationCaller {
+    fn drop(&mut self) {
+        let mut previous = self.previous.take();
+        while let Some(node) = previous {
+            match Arc::try_unwrap(node) {
+                Ok(mut node) => previous = node.previous.take(),
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -142,12 +162,13 @@ impl PanicContext {
                 // SAFETY: The retained PanicInfo keeps its initialized fields live through this
                 // read.
                 unsafe { panic_info_column(info) } as usize,
-            ),
-            continuation_callers: Vec::new(),
-            async_stack: crate::scheduler::async_chain_text(),
+            )
+            .into(),
+            continuation_callers: None,
+            async_stack: crate::scheduler::async_chain_text().into(),
             reference_call: crate::reference_debug::current_reference_call()
                 .as_ref()
-                .map(crate::reference_debug::reference_call_context_text),
+                .map(|context| crate::reference_debug::reference_call_context_text(context).into()),
         };
         let mut state = self.lock();
         let state = state.get_or_insert_with(Box::default);
@@ -295,7 +316,10 @@ pub(crate) fn append_continuation_caller(trace: Option<crate::stack_trace::Async
         && let Some(state) = context.lock().as_mut()
         && let Some(record) = state.active.last_mut()
     {
-        record.continuation_callers.push(site);
+        record.continuation_callers = Some(Arc::new(ContinuationCaller {
+            site,
+            previous: record.continuation_callers.take(),
+        }));
     }
 }
 
@@ -628,7 +652,7 @@ pub(crate) fn finish_unhandled_with_async_chain(async_chain: &str) -> ! {
     observe_unhandled_report();
     let async_chain = records
         .last()
-        .map(|record| record.async_stack.as_str())
+        .map(|record| record.async_stack.as_ref())
         .filter(|chain| !chain.is_empty())
         .unwrap_or(async_chain);
     for (index, record) in records.iter().rev().enumerate() {
@@ -657,7 +681,13 @@ pub(crate) fn finish_unhandled_with_async_chain(async_chain: &str) -> ! {
             if !record.call_stack.is_empty() {
                 eprintln!("{}", record.call_stack);
                 let base = record.call_stack.lines().count().saturating_sub(1);
-                for (index, site) in record.continuation_callers.iter().enumerate() {
+                let mut callers = Vec::new();
+                let mut next = record.continuation_callers.as_deref();
+                while let Some(caller) = next {
+                    callers.push(&caller.site);
+                    next = caller.previous.as_deref();
+                }
+                for (index, site) in callers.into_iter().rev().enumerate() {
                     eprintln!(
                         "  {}: {} at {}:{}:{}",
                         base + index,
@@ -768,6 +798,31 @@ mod tests {
         willow_gc_init,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn joined_panic_diagnostic_copies_share_storage_linearly() {
+        use crate::scheduler::scaling_measurements::counting_allocator as counter;
+        for count in [8, 64, 512] {
+            let original = PanicRecord {
+                info: 0,
+                call_stack: "trace".repeat(4096).into(),
+                continuation_callers: None,
+                async_stack: "async".repeat(4096).into(),
+                reference_call: None,
+            };
+            let mut copies = Vec::with_capacity(count);
+            let before = counter::thread_allocations();
+            for _ in 0..count {
+                copies.push(original.clone());
+            }
+            assert_eq!(counter::thread_allocations() - before, 0);
+            for copy in &copies {
+                assert!(Arc::ptr_eq(&copy.call_stack, &original.call_stack));
+                assert!(Arc::ptr_eq(&copy.async_stack, &original.async_stack));
+            }
+            println!("joined panic copies={count} metadata allocations=0");
+        }
+    }
 
     #[test]
     fn idle_contexts_keep_only_stable_flags_without_allocating_panic_records() {

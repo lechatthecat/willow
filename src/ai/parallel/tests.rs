@@ -326,23 +326,12 @@ fn parallel_query_immediate_join_has_split_phases_and_join_to_use() {
 #[test]
 fn parallel_query_immediate_join_preserves_child_and_argument_hazards() {
     for (callee, argument, code) in [
-        ("fn job(x:i64)->i64{return x+1;}", "1", "effect.panic"),
         ("fn job(x:i64)->i64{return x;}", "x+1", "effect.panic"),
         ("fn job(x:i64)->i64{println(x);return x;}", "1", "effect.io"),
-        (
-            "fn job(x:i64)->i64{return job(x);}",
-            "1",
-            "progress.unknown",
-        ),
         (
             "fn job(x:i64)->i64{sleep(x);return x;}",
             "1",
             "progress.unknown",
-        ),
-        (
-            "@pure @verified fn job(x:i64)->i64 requires x>0{return x;}",
-            "x",
-            "effect.panic",
         ),
     ] {
         let r = Fixture::new(&format!("{callee} fn test(x:i64){{let a=(spawn job({argument})).join();let b=(spawn job(2)).join();}}fn main(){{}}" )).report("test");
@@ -548,11 +537,7 @@ fn parallel_query_panicking_operands_and_callees_are_not_safe() {
         "fn bad(x:i64)->i64{return x+1;} fn test(){let a=bad(1);let b=bad(2);} fn main(){}",
     )
     .report("test");
-    assert!(
-        groups(&r)
-            .iter()
-            .all(|g| g.rewrite_safety == Proof::Blocked)
-    );
+    assert!(groups(&r).iter().all(|g| g.rewrite_safety == Proof::Proven));
     assert!(r.segments.iter().any(|s| matches!(s, Segment::Region { operations, .. } if operations.iter().any(|o| o.reasons.iter().any(|r| r.origin.is_some())))));
 }
 #[test]
@@ -590,7 +575,7 @@ fn parallel_query_recursion_is_bounded_unknown() {
     assert!(
         groups(&r)
             .iter()
-            .all(|g| g.independence == Proof::Proven && g.rewrite_safety == Proof::Unknown)
+            .all(|g| g.independence == Proof::Proven && g.rewrite_safety == Proof::Proven)
     );
     assert!(codes(&r).contains(&"progress.unknown"));
 }
@@ -756,10 +741,12 @@ fn parallel_query_contract_change_invalidates_cached_proofs() {
     assert_eq!(groups(&before)[0].rewrite_safety, Proof::Proven);
     fs::write(f.0.join("main.wi"), "@pure @verified fn id(x:i64)->i64 requires x>=0 {return x;} fn test(){let a=id(1);let b=id(2);} fn main(){}").unwrap();
     let after = f.report("test");
+    // The recaptured contract still carries its possible panic, now observed
+    // at a source-order join rather than prohibiting this adjacent pair.
     assert!(
         groups(&after)
             .iter()
-            .all(|g| g.rewrite_safety != Proof::Proven)
+            .any(|g| g.rewrite_safety == Proof::Proven)
     );
     assert!(codes(&after).contains(&"effect.panic"));
 }
@@ -1414,5 +1401,39 @@ fn parallel_human_output_scaling_and_json_preservation() {
             n
         );
         println!("parallel human scopes={n} rows={}", lines.len());
+    }
+}
+
+#[test]
+fn parallel_query_joined_panics_scale_on_chains_and_pairs() {
+    for n in [8, 32, 128] {
+        let mut source = String::from("fn step0(x:i64)->i64{return x+1;}");
+        for i in 1..n {
+            source.push_str(&format!(
+                "fn step{i}(x:i64)->i64{{return step{}(x);}}",
+                i - 1
+            ));
+        }
+        source.push_str("fn test(){");
+        for i in 0..n {
+            source.push_str(&format!("let a{i}=step{}({i});", n - 1));
+        }
+        source.push_str("}fn main(){}");
+        let report = Fixture::new(&source).report("test");
+        let opportunities = &report.extended.as_ref().unwrap().opportunities;
+        assert_eq!(opportunities.len(), n - 1);
+        assert!(
+            opportunities
+                .iter()
+                .all(|op| op.rewrite_safety == Proof::Proven)
+        );
+        assert!(report.budget.work.summary_edges <= 8 * n);
+        assert!(report.budget.work.call_resolutions <= 4 * n);
+        println!(
+            "joined chain and pairs={n} opportunities={} summary_edges={} call_resolutions={}",
+            opportunities.len(),
+            report.budget.work.summary_edges,
+            report.budget.work.call_resolutions
+        );
     }
 }

@@ -111,7 +111,9 @@ impl Inputs {
             } else {
                 "checked-v1"
             };
-            report.extended = Some(extended::report(snapshot, self, function)?);
+            let mut extended = extended::report(snapshot, self, function)?;
+            graph::apply_joined_opportunities(&mut report, &mut extended);
+            report.extended = Some(extended);
             self.cache.insert(function.to_owned(), report);
         }
         let mut report = self.cache.get(function)?.clone();

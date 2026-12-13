@@ -304,3 +304,6 @@ mod ownership_transfer;
 
 #[path = "concurrency/closed_send.rs"]
 mod closed_send;
+
+#[path = "concurrency/joined_panic.rs"]
+mod joined_panic;

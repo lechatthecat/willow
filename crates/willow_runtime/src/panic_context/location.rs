@@ -63,7 +63,7 @@ pub unsafe extern "C" fn willow_panic_locate(
         .as_mut()
         .and_then(|state| state.active.last_mut())
     {
-        record.call_stack = call_stack;
-        record.async_stack = async_stack;
+        record.call_stack = call_stack.into();
+        record.async_stack = async_stack.into();
     }
 }

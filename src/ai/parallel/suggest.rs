@@ -104,7 +104,7 @@ fn resolve_operations(
 ) -> Vec<Operation> {
     body.operations
         .iter()
-        .map(|raw| graph::resolved(raw, summaries, work).0)
+        .map(|raw| graph::resolved_joined(raw, summaries, work))
         .collect()
 }
 
@@ -181,7 +181,7 @@ fn obligations(reasons: Vec<Reason>, ops: [&Operation; 2]) -> (Eligibility, Vec<
             "lifetime",
             "contracts",
         ] {
-            obligations.push(Obligation { kind, status: "DISCHARGED", reason_code: "PROVEN", witness: ops[1].location.clone(), origin: Some(ops[0].location.clone()), detail: "Checked disjoint private loans or immutable inputs, finite nonpanicking callees, source-order joins and compatible caller context.".into() });
+            obligations.push(Obligation { kind, status: "DISCHARGED", reason_code: "PROVEN", witness: ops[1].location.clone(), origin: Some(ops[0].location.clone()), detail: "Checked disjoint private loans or immutable inputs, pure callees with panic observed at source-order joins, or finite nonpanicking private work and compatible caller context.".into() });
         }
     }
     (eligibility, obligations)
@@ -438,7 +438,7 @@ pub fn query(
         assumptions: vec![
             "wall_clock_and_scheduler_bookkeeping_excluded",
             "runtime_exhaustion_and_external_faults_excluded",
-            "finite_children_have_no_observable_detached_completion_outside_private_regions",
+            "pure_children_observe_panics_at_source_order_joins_private_effects_require_finite_work",
             "compiler_body_proofs_only_no_trusted_native",
         ],
         candidates,

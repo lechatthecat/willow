@@ -88,6 +88,10 @@ pub(super) unsafe fn publish_owner_frame(frame: *mut c_void, scope: Option<&Arc<
     let components = global_components();
     // SAFETY: the compiler initializes the full prefix before this entry.
     let entry = unsafe { continuation::entry_of(frame) };
+    if scope.is_some() {
+        // SAFETY: The initialized frame is exclusively owned before publication.
+        unsafe { crate::panic_context::joined::mark(frame) };
+    }
     let target = components.spawn_target();
     let id = target.reserve_task_id();
     drive::require_static_mut_task_start(id);

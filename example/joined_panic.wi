@@ -1,0 +1,15 @@
+// Joins observe failures in source order, independently of worker completion.
+fn checked_add(value: i64) -> i64 { return value + 1; }
+fn main() {
+    if true {
+        defer match recover() {
+            Some(info) => println(info.message),
+            None => {}
+        }
+        let first = spawn checked_add(9223372036854775807);
+        let second = spawn checked_add(41);
+        println(first.join());
+        println(second.join());
+    }
+    println("recovered at join");
+}

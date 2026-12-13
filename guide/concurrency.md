@@ -17,6 +17,33 @@ aliases have stricter rules. Tasks can't reach non-`Sync` statics, even through
 helpers. See [loans](../example/owned_task_loans.wi) and
 [ownership transfer](../example/ownership_transfer.wi).
 
+**Spawned panics and ordered joins.** A language panic escaping a spawned
+call is retained by its task handle. `join()` raises that panic in the joining
+task, with its original message, location and call stack; `join_result()` also
+raises panics and returns `Err(Cancelled)` only for cancellation. A surrounding
+`defer` can recover a joined panic. Joining the same failed task again raises
+its panic again. A failed task that is never joined does not report its panic.
+`TaskScope.finish()` waits for completion; observe failures by joining the
+individual child handles. An unhandled panic in `main` still reports the
+failure and exits.
+
+For independent computations, spawn in source order and join in that same
+order. The first failing join is then the first panic in sequential program
+order, even if a later task fails first. Later joins are skipped when that
+panic leaves the scope. Explicitly changing join order changes which failure
+is observed first. See [the ordered-panic example](../example/joined_panic.wi).
+
+The parallel queries allow pure child computations to overlap even when they
+can overflow, fail a bounds check, or have unproven termination. Both calls
+already belong to the sequential path; source-order joins preserve the point
+at which a result or panic becomes observable. A diverging first call still
+prevents observing the second result. This rule does not permit moving I/O,
+shared-state effects or synchronization across calls. Argument evaluation
+still occurs in the parent: possible argument failures or divergence remain
+barriers, as do conditional execution, cleanup and lifetime constraints that
+would change observable behavior. Parallel-map suggestions keep their own
+finite, nonpanicking mapper requirement.
+
 **Shared mutable objects.** `spawn f(args)` starts a task. An ordinary `f(args)`
 runs the call in the current task and returns its result. A mutable object
 can't be shared with another task through arguments, closures, channels or

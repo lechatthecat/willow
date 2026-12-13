@@ -2715,11 +2715,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     ///   runtime panic (`willow_frame_await_check`), and the result slot is read
     ///   only on the surviving path. `None` for a `void` task.
     /// * `cancel_aware == true` (`task.join_result()`) — the terminal status is
-    ///   mapped to a value: `Ok(result slot)` or `Err(Cancelled)`, never a
-    ///   panic, and no result-slot read happens on the cancelled path.
-    ///
-    /// A panicked task is handled by the runtime's own panic policy in both
-    /// cases, so it needs no branch here.
+    ///   mapped to `Ok(result slot)` or `Err(Cancelled)`. A child panic
+    ///   propagates before reading the result slot in either form.
     fn load_task_result(
         &mut self,
         task_frame: cranelift_codegen::ir::Value,
@@ -2814,6 +2811,25 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
         self.builder.switch_to_block(ok_b);
         self.builder.seal_block(ok_b);
+        // Cancellation-aware joins still propagate language panics. Keep
+        // the already-loaded status test cold; successful joins need no call.
+        let panicked_b = self.builder.create_block();
+        let value_b = self.builder.create_block();
+        let panicked = self.builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            terminal,
+            willow_abi::FrameTerminalStatus::Panicked as i64,
+        );
+        self.builder
+            .ins()
+            .brif(panicked, panicked_b, &[], value_b, &[]);
+        self.builder.switch_to_block(panicked_b);
+        self.builder.seal_block(panicked_b);
+        let task_id = self.builder.ins().iconst(types::I64, 0);
+        self.emit_void_runtime_call(rt::willow_frame_await_check, &[task_frame, task_id]);
+        self.builder.ins().jump(value_b, &[]);
+        self.builder.switch_to_block(value_b);
+        self.builder.seal_block(value_b);
         let payload_ty = if *result_ty == Type::Void {
             Type::I64
         } else {

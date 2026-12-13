@@ -266,14 +266,12 @@ fn main() {
 
 // --- 3. unhandled async panic ordering ---------------------------------------
 
-/// Perspective 09. An unhandled task panic aborts the process, and no awaiter of
-/// that task may run its continuation in the window between publishing the
-/// terminal state (which wakes awaiters) and the abort.
+/// Perspective 09. Each join propagates the child failure before its caller
+/// can execute the next statement; the unhandled main failure exits.
 #[test]
 fn prr_09_awaiter_never_resumes_past_a_fatally_panicked_task() {
     let source = r#"
 fn faulty() {
-    sleep(1);
     panic("task-fault");
 }
 
@@ -307,7 +305,6 @@ fn main() {
 fn prr_10_unhandled_task_panic_reports_before_aborting() {
     let source = r#"
 fn faulty() {
-    sleep(1);
     panic("reported");
 }
 

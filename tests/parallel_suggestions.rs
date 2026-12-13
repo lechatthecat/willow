@@ -139,8 +139,8 @@ fn parallel_suggestions_safety_perspectives() {
         (
             "overflow",
             "fn f(x:i64)->i64{return x+1;} fn subject(x:i64){let a=f(x);let b=id(x);}",
-            false,
-            "PANIC_ORDER",
+            true,
+            "",
         ),
         (
             "io",
@@ -181,8 +181,8 @@ fn parallel_suggestions_safety_perspectives() {
         (
             "recursive",
             "fn f(x:i64)->i64{return f(x);} fn subject(x:i64){let a=f(x);let b=id(x);}",
-            false,
-            "MAY_NOT_TERMINATE",
+            true,
+            "",
         ),
         (
             "caller_contract",
@@ -495,8 +495,8 @@ fn parallel_suggestions_typed_arguments_and_instance_dispatch() {
         (
             "panicking_instance",
             "class R{pub x:i64;pub fn get(self)->i64{return self.x+1;}} fn subject(r:R){let a=r.get();let b=r.get();}",
-            false,
-            "PANIC_ORDER",
+            true,
+            "",
         ),
         (
             "effectful_instance",
@@ -507,8 +507,8 @@ fn parallel_suggestions_typed_arguments_and_instance_dispatch() {
         (
             "recursive_instance",
             "class R{pub fn get(self)->i64{return self.get();}} fn read(r:R)->i64{return r.get();} fn subject(r:R){let a=read(r);let b=read(r);}",
-            false,
-            "MAY_NOT_TERMINATE",
+            true,
+            "",
         ),
         (
             "virtual_hazard",
@@ -979,14 +979,14 @@ fn parallel_suggestions_constants_and_resolved_function_values() {
         (
             "panicking_fn",
             "fn bump(x:i64)->i64{return x+1;} fn subject(){let f=bump;let a=f(3);let b=f(5);}",
-            false,
-            "PANIC_ORDER",
+            true,
+            "",
         ),
         (
             "recursive_fn",
             "fn cycle(x:i64)->i64{let f=cycle;return f(x);} fn subject(){let f=cycle;let a=f(3);let b=f(5);}",
-            false,
-            "MAY_NOT_TERMINATE",
+            true,
+            "",
         ),
         (
             "unknown_fn",
@@ -1017,19 +1017,6 @@ fn parallel_suggestions_constants_and_resolved_function_values() {
             "{name}: {report}"
         );
         assert_eq!(candidate["edit_available"], eligible, "{name}: {report}");
-        if name == "panicking_fn" {
-            let panic = candidate["obligations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|o| o["reason_code"] == "PANIC_ORDER")
-                .unwrap();
-            assert_eq!(
-                panic["origin"]["start"].as_u64().unwrap() as usize,
-                source.find("x+1").unwrap() + 1,
-                "{report}"
-            );
-        }
         if !eligible {
             assert!(
                 candidate["obligations"]
@@ -1067,14 +1054,26 @@ fn parallel_suggestions_resolved_lambda_body_hazards() {
         (
             "lambda_panic",
             "fn subject(){let f=|x:i64| x+1;let a=f(3);let b=f(5);}",
-            false,
-            "PANIC_ORDER",
+            true,
+            "",
+        ),
+        (
+            "lambda_explicit_panic",
+            "fn subject(){let f=|x:i64|->i64{panic(\"stop\");};let a=f(3);let b=f(5);}",
+            true,
+            "",
+        ),
+        (
+            "lambda_captured_panic",
+            "fn subject(n:i64){let f=|x:i64| x+n;let a=f(3);let b=f(5);}",
+            true,
+            "",
         ),
         (
             "lambda_loop",
             "fn subject(){let f=|x:i64|->i64{while x>0{}return x;};let a=f(3);let b=f(5);}",
-            false,
-            "MAY_NOT_TERMINATE",
+            true,
+            "",
         ),
     ] {
         let f = Fixture::new(&format!("{source} fn main(){{}}"));
@@ -1091,17 +1090,6 @@ fn parallel_suggestions_resolved_lambda_body_hazards() {
                     .any(|o| o["reason_code"] == reason),
                 "{name}: {report}"
             );
-            if name == "lambda_loop" {
-                let progress = c["obligations"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|o| o["reason_code"] == reason)
-                    .unwrap();
-                let origin = &progress["origin"];
-                assert_eq!(origin["start"], source.find("while").unwrap());
-                assert_eq!(origin["end"], source.find("{}return").unwrap() + 2);
-            }
         }
     }
 }
@@ -1232,8 +1220,8 @@ const EXECUTION_EVIDENCE_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "join_panic",
         r#"fn id(x:i64)->i64{return x;} fn noop(){} fn hazard(x:i64)->i64{return x+1;} fn subject(x:i64){(spawn hazard(x)).join();(spawn id(2)).join();} fn main(){}"#,
-        false,
-        "PANIC_ORDER",
+        true,
+        "",
     ),
     (
         "join_io",
@@ -1250,8 +1238,8 @@ const EXECUTION_EVIDENCE_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "join_recursion",
         r#"fn id(x:i64)->i64{return x;} fn noop(){} fn hazard()->i64{return hazard();} fn subject(){(spawn hazard()).join();(spawn id(2)).join();} fn main(){}"#,
-        false,
-        "MAY_NOT_TERMINATE",
+        true,
+        "",
     ),
     (
         "join_argument_panic",
@@ -3362,8 +3350,8 @@ const STRUCTURED_EFFECT_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "immutable_index_argument",
         "fn f(xs:FrozenArray<i64>)->i64{return xs[0];} fn subject(xs:FrozenArray<i64>){let a=f(xs);let b=f(xs);}",
-        false,
-        "PANIC_ORDER",
+        true,
+        "",
     ),
     (
         "immutable_branch",
@@ -3446,14 +3434,14 @@ const STRUCTURED_EFFECT_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "unbounded_while",
         "fn f(x:bool){while x{}} fn subject(){f(true);f(false);}",
-        false,
-        "MAY_NOT_TERMINATE",
+        true,
+        "",
     ),
     (
         "loop_panic",
         "fn f(x:i64)->i64{let mut v=x;for i in 0..8{v=v+1;}return v;} fn subject(){let a=f(1);let b=f(2);}",
-        false,
-        "PANIC_ORDER",
+        true,
+        "",
     ),
     (
         "loop_continue",
