@@ -237,20 +237,44 @@ fn main() {
 }
 
 #[test]
-fn completed_results_fatal_child_panic_retains_existing_task_policy() {
-    let (out, ok, timeout) = compile_and_run_with_env_timeout(
-        r#"
-import std::tasks::Results;
-fn bad() -> i64 { panic("result child failed"); return 0; }
-fn main() { Results<i64>::group(|set: Results<i64>| { set.add(spawn bad()); set.next(); }); }
-"#,
-        &[],
-        Duration::from_secs(60),
-    );
-    assert!(
-        !ok && !timeout && out.contains("runtime panic: result child failed"),
-        "{out}"
-    );
+fn completed_results_child_panic_is_raised_by_next_and_recovered_by_group() {
+    let source = r#"
+import std::tasks::{Results, GroupError};
+fn bad() -> i64 { panic("result child failed"); }
+fn main() {
+    match Results<i64>::group(|set: Results<i64>| { set.add(spawn bad()); }) {
+        Ok(_) => println("uncollected child finished"),
+        Err(_) => panic("scope completion must not raise a child panic"),
+    }
+    match Results<i64>::group(|set: Results<i64>| {
+        set.add(spawn bad());
+        set.next();
+        println("unreachable after failed next");
+    }) {
+        Err(GroupError::Panicked(info)) => println(info.message),
+        _ => panic("next must raise the child panic at the group boundary"),
+    }
+    match Results<i64>::group(|set: Results<i64>| {
+        set.add(spawn bad());
+        if true {
+            defer match recover() { Some(info) => println(info.message), None => {} }
+            set.next();
+            println("unreachable before recovery");
+        }
+        println(set.next().is_none());
+    }) {
+        Ok(_) => println("recovered callback completed"),
+        Err(_) => panic("a recovered panic must not fail the group"),
+    }
+}
+"#;
+    for workers in ["1", "5"] {
+        run(
+            source,
+            &[("WILLOW_WORKERS", workers)],
+            "uncollected child finished\nresult child failed\nresult child failed\ntrue\nrecovered callback completed\n",
+        );
+    }
 }
 
 #[test]

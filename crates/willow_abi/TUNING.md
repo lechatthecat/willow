@@ -27,7 +27,7 @@ defaults, diagnostics or sampling lifetimes changed in this consolidation.
 | Class | Variables (prefix `WILLOW_`) | Valid values | Unset / invalid override |
 | --- | --- | --- | --- |
 | Advisory positive count (trim) | `WORKERS` | Positive `usize` | Detected parallelism, or 1 |
-| Advisory positive count (trim) | `BLOCKING_THREADS`, `BLOCKING_QUEUE` | Positive `usize` | 4 threads; queue = threads × 16, saturating |
+| Advisory positive count (trim) | `BLOCKING_THREADS`, `BLOCKING_QUEUE` | Positive `usize` | 32 threads; queue = threads × 16, saturating |
 | Advisory positive duration/count (trim) | `TASK_BUDGET`, `TIME_QUANTUM_MS` | Positive `u64` | `u64::MAX` polls; 10 ms |
 | Advisory bounded count | `GC_REMARK_MAX_SLOTS` | 1–1,000,000 | 4,096 |
 | Advisory bounded count | `GC_REMARK_MAX_BYTES` | 1–16,777,216 | 1,048,576 |

@@ -208,9 +208,10 @@ task bound to a local that is never read is warning W0803. See the
 [task example](../example/spawn_await.wi) and the
 [same-task call example](../example/same_task_await.wi).
 
-`willow debug file.wi` is shorthand for `willow run file.wi --debug`: it builds
-and runs the program in debug mode. Use `run` for project directories, release
-builds or program arguments after `--`.
+`willow debug file.wi` builds native debug information and starts GDB (or LLDB
+on macOS), stopped at the first statement of `main`. `willow run file.wi --debug`
+runs a debug build directly. Both accept program arguments after `--`; use `run`
+for project directories or release builds.
 
 ## Integer overflow checks
 

@@ -1,7 +1,7 @@
 import std::collections::Array;
 
 // The callback's panic retains its original message and source location.
-// An unrecovered panic in a separately spawned task still aborts the process.
+// Child panics remain on their handles until joined; scope completion only waits.
 pub enum GroupError {
     Cancelled,
     Panicked(PanicInfo),
@@ -107,7 +107,7 @@ pub class Results<T> {
     // cancellation, after child cleanup; Some(Ok(value)) is a completed value.
     // Fallible functions return Result as T: Some(Ok(Err(error))) is then an
     // application failure, distinct from cancellation and exhaustion. As with
-    // Task.join, an unrecovered task panic remains process-fatal.
+    // Task.join, joining a failed child raises its retained panic in the caller.
     pub fn next() -> Option<Result<T, Cancelled>> {
         if self.closed { return None; }
         let pending = self.scope.next_index();

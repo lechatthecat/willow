@@ -248,23 +248,40 @@ fn main() {
 }
 
 #[test]
-fn task_groups_unrecovered_child_panic_preserves_fatal_task_policy() {
-    let (out, ok, timed_out) = compile_and_run_with_env_timeout(
-        r#"
-import std::tasks::group;
-fn bad() { panic("group child failed"); }
+fn task_groups_child_panic_is_retained_until_join_and_recovered_by_group() {
+    let source = r#"
+import std::tasks::{group, GroupError};
+fn bad(done: AtomicI64) { defer done.add(1); panic("group child failed"); }
 fn main() {
-    defer match recover() { Some(info) => println("incorrect recovery"), None => {} }
-    group(|scope: TaskScope| { scope.add(spawn bad()); });
-    println("incorrect success");
+    let done = AtomicI64::new(0);
+    let task = spawn bad(done);
+    match group(|scope: TaskScope| { scope.add(task); }) {
+        Ok(_) => println("scope finished", done.load()),
+        Err(_) => panic("scope completion must not raise a child panic"),
+    }
+    for i in 0..2 {
+        defer match recover() { Some(info) => println(info.message), None => {} }
+        task.join_result();
+        println("unreachable after failed join");
+    }
+    match group(|scope: TaskScope| {
+        let child = scope.add(spawn bad(done));
+        child.join();
+        println("unreachable in callback");
+    }) {
+        Err(GroupError::Panicked(info)) => println(info.message, done.load()),
+        _ => panic("joined child panic must reach the group boundary"),
+    }
+    println("caller continued");
 }
-"#,
-        &[("WILLOW_WORKERS", "5")],
-        Duration::from_secs(60),
-    );
-    assert!(!ok && !timed_out, "{out}");
-    assert!(out.contains("runtime panic: group child failed"), "{out}");
-    assert!(!out.contains("incorrect"), "{out}");
+"#;
+    for workers in ["1", "5"] {
+        run(
+            source,
+            &[("WILLOW_WORKERS", workers)],
+            "scope finished 1\ngroup child failed\ngroup child failed\ngroup child failed 2\ncaller continued\n",
+        );
+    }
 }
 
 #[test]

@@ -62,7 +62,7 @@ Plain `+ - *` overflow panics in every build mode. With
 
 | Call | Result | Notes |
 | --- | --- | --- |
-| `x.to_string()`, `f64::to_string(x)` | `String` | Shortest round-trip form; `1e10` prints `10000000000` |
+| `x.to_string()`, `f64::to_string(x)` | `String` | Shortest round-trip form; `1e10` prints `10000000000.0` |
 | `f64::abs`, `sqrt`, `floor`, `ceil`, `round` | `f64` | |
 | `f64::min`, `f64::max`, `f64::clamp` | `f64` | |
 | `f64::from_i64(i)` | `f64` | |
@@ -493,7 +493,7 @@ transferable.
 Every block exit, including `return`, `break`, `continue`, panic and caller
 cancellation, cancels and drains unfinished local children before releasing the
 scope. Join children explicitly to ensure their normal work completes. An
-unrecovered child panic follows the ordinary process-fatal task policy. Nested
+unrecovered child panic is retained by its handle and raised by a join. Nested
 blocks drain their own children. The calling task keeps its worker affinity
 until it terminates, including after the block, so surviving non-Send results
 stay on that owner. Local tasks can interleave; shared mutable updates that need
@@ -540,9 +540,10 @@ A panic in the callback is recovered at the group boundary, cancels the
 remaining children, and becomes `Err(GroupError::Panicked(info))` only after
 their cleanup completes. `info` retains the original message, file, line and
 column. A panic recovered inside a child does not fail the group. An unrecovered
-panic in a separately spawned child retains the existing fatal process policy:
-it is not delivered to the caller as a recoverable group result, and does not
-guarantee sibling cleanup before process termination.
+panic in a separately spawned child is retained by its handle. Scope completion
+alone does not raise it; explicitly joining that child raises it in the caller.
+If the callback does not recover that joined panic, the group boundary handles
+it like any other callback panic.
 
 Cancelling the task calling `group` runs its deferred scope cancellation and
 waits for child cleanup before the caller becomes terminal. Cancellation remains
@@ -586,7 +587,7 @@ and conservation of the total.
 | `AtomicBool` | `AtomicBool::new(b)` | `load`, `store`, `swap`, `compare_exchange` |
 | `BlockingCell<T>`, `BlockingRwCell<T>` | `::new(v)` | `get` / `set`, `read` / `write` |
 
-See the [concurrency section of the README](../README.md#concurrency-checks-what-the-compiler-guarantees)
+See the [concurrency rules](../guide/concurrency.md#concurrency-rules)
 for the rules the compiler checks around these types.
 
 ### Collecting completed task results
@@ -607,8 +608,8 @@ result has been collected.
 - `Some(Ok(value))`: one completed value.
 - `Some(Err(Cancelled))`: one cancelled task, after its cleanup has finished.
 - For fallible work, use `Result<V, E>` as `T`. An application failure is
-  `Some(Ok(Err(error)))`. As with existing Task APIs, an unrecovered child panic
-  remains fatal; a recovered child panic follows that child's normal return.
+  `Some(Ok(Err(error)))`. An unrecovered child panic is raised by `next()` when
+  it joins that child; a recovered child panic follows that child's normal return.
 
 Each distinct task is collected at most once. Duplicate `add` returns false;
 new membership returns true. Task aliases retain their ordinary repeatable

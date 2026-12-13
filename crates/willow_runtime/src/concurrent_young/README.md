@@ -148,7 +148,7 @@ plus its stable control, against the no-relocation direct control. The measureme
 are not production R2 speedup ratios. Production end-to-end GC evidence is evaluated
 separately. The measurement launcher records and validates kernel permissions
 before and after without changing them. The CI job configures its ephemeral runner
-to value 1 before measurement. Generated local evidence belongs under ignored `docs/audits/`.
+to value 1 before measurement. Generated evidence stays local and is not published.
 
 ## Complexity and limitations
 
@@ -168,7 +168,9 @@ Neither prototype is advertised as pauseless normal GC. They have blocking objec
 gates and stop mutations for mark transitions. Production retains its existing
 R2 stop-the-world young collector (`gc/minor.rs` enters `with_stw_in`) and
 concurrent normal old marking/closure/sweep (`gc.rs`). Legacy trace callbacks and
-worker failures can use stopped recovery. Task-local minor collection is not deployed. A successful
+worker failures do not enable unrestricted stopped native tracing: concurrent old
+collection requires bounded slice callbacks, as specified in
+[native tracing](../../NATIVE_TRACING.md). Task-local minor collection is not deployed. A successful
 race test or absence of crashes does not justify a default change. The current
 research decision is **do not adopt R3; retain R2**, with local end-to-end evidence
-and limitations recorded under `docs/audits/concurrent-young/`.
+and limitations recorded locally.
