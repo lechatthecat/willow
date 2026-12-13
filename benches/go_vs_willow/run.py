@@ -45,7 +45,7 @@ RESULT_METRICS = frozenset(
 def build(languages: tuple[str, ...] = DEFAULT_LANGUAGES) -> None:
     BUILD.mkdir(exist_ok=True)
     if "willow" in languages:
-        subprocess.run(["cargo", "build", "--release", "--bin", "willow"], cwd=ROOT, check=True)
+        subprocess.run(["cargo", "build", "--release", "-p", "willow", "-p", "willow_runtime"], cwd=ROOT, check=True)
         for source in (SUITE / "willow").glob("*.wi"):
             subprocess.run(
                 # Go and Java do not check integer overflow either.

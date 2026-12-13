@@ -89,7 +89,7 @@ def build(languages: tuple[str, ...] = DEFAULT_LANGUAGES) -> None:
     BUILD.mkdir(parents=True, exist_ok=True)
     if "willow" in languages:
         subprocess.run(
-            ["cargo", "build", "--release", "--bin", "willow"],
+            ["cargo", "build", "--release", "-p", "willow", "-p", "willow_runtime"],
             cwd=ROOT,
             check=True,
         )
