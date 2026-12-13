@@ -75,6 +75,8 @@ pub(super) struct RawOperation {
     pub joined_handle: Option<String>,
     pub value: Operation,
     pub regions: Regions,
+    // Potential slot replacement is diagnostic evidence even when pointee identity is unknown.
+    pub reference_writes: HashMap<String, Location>,
     pub cost: usize,
     pub calls: Vec<Call>,
     pub barrier: bool,
@@ -563,6 +565,7 @@ fn union_body(snapshot: &Snapshot, f: &crate::ai::Function, at: Location) -> Bod
             joined_handle: None,
             value,
             regions: Regions::default(),
+            reference_writes: HashMap::new(),
             cost: 0,
             calls,
             barrier: f.unknown,
@@ -813,6 +816,7 @@ impl Builder<'_, '_> {
         RawOperation {
             joined_handle: None,
             regions: Regions::default(),
+            reference_writes: HashMap::new(),
             cost: 0,
             value: Operation {
                 id: format!("o{ordinal}"),
@@ -1847,6 +1851,13 @@ impl Builder<'_, '_> {
                     && let Some(symbol) = self.symbol(argument)
                 {
                     let id = symbol.id.clone();
+                    // Only the outer call overlaps the next operation. Nested
+                    // argument calls have already completed in the parent.
+                    if retain_arguments {
+                        op.reference_writes
+                            .entry(id.clone())
+                            .or_insert_with(|| location(self.path, argument.span()));
+                    }
                     exposed_reference |= self.captured_bindings.contains(&id);
                     self.loop_writes
                         .entry(id.clone())

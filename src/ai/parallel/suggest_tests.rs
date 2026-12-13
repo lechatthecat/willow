@@ -1295,3 +1295,99 @@ fn parallel_benefit_trip_and_recursion_scaling() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn suggestions_human_hidden_unknown_and_mixed_limits() {
+    let path = std::env::temp_dir().join(format!("willow-human-flags-{}.wi", std::process::id()));
+    std::fs::write(
+        &path,
+        "fn id(x:i64)->i64{return x;} fn main(){let a=id(1);let b=id(2);}",
+    )
+    .unwrap();
+    let (snapshot, mut inputs) =
+        CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+            .suggest_parallel_with_emitter(&mut HumanEmitter)
+            .unwrap();
+    let mut report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+    let base = report.candidates[0].clone();
+    for mixed in [false, true] {
+        for all in [false, true] {
+            for unknown in [false, true] {
+                for explain in [false, true] {
+                    report.candidates = (0..60)
+                        .map(|i| {
+                            let mut c = base.clone();
+                            c.eligibility = if mixed && i % 2 == 0 {
+                                suggest::Eligibility::Blocked
+                            } else {
+                                suggest::Eligibility::Unknown
+                            };
+                            c.edit_available = false;
+                            c
+                        })
+                        .collect();
+                    report.total = 60;
+                    let flags = report.present(all, unknown, explain);
+                    assert!(!all || !flags.contains(&"--all"));
+                    assert!(!unknown || !flags.contains(&"--include-unknown"));
+                    assert!(!explain || !flags.contains(&"--explain"));
+                    assert_eq!(report.truncated, report.shown < 60);
+                    assert_eq!(flags.is_empty(), !report.truncated);
+                    assert_eq!(flags.contains(&"--explain"), mixed && !explain);
+                    assert_eq!(
+                        flags.contains(&"--include-unknown"),
+                        !mixed && !unknown && !explain
+                    );
+                    assert_eq!(
+                        flags.contains(&"--all"),
+                        !all && (explain || !mixed && unknown)
+                    );
+                }
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn suggestions_human_reference_evidence_scales_with_accesses() {
+    let path = std::env::temp_dir().join(format!(
+        "willow-human-reference-scaling-{}.wi",
+        std::process::id()
+    ));
+    for n in [8, 32, 128] {
+        let body = (0..n)
+            .map(|i| format!("bump(&mut xs);let n{i}=size(xs);"))
+            .collect::<String>();
+        std::fs::write(&path, format!("import std::collections::Array;fn bump(xs:&mut Array<i64>){{xs.push(1);}}fn size(xs:Array<i64>)->i64{{return xs.len();}}fn main(){{let mut xs=[1];{body}}}")).unwrap();
+        let (snapshot, mut inputs) =
+            CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                .suggest_parallel_with_emitter(&mut HumanEmitter)
+                .unwrap();
+        let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+        let evidence = report
+            .candidates
+            .iter()
+            .filter(|c| {
+                c.obligations
+                    .iter()
+                    .any(|o| o.detail == "data.mutable-reference")
+            })
+            .count();
+        assert_eq!(evidence, n);
+        assert!(report.work.candidate_pairs <= 2 * n + 4);
+        assert!(report.work.access_visits <= 8 * n + 8);
+        let stored = inputs
+            .bodies
+            .values()
+            .flat_map(|body| &body.operations)
+            .map(|op| op.reference_writes.len())
+            .sum::<usize>();
+        assert_eq!(stored, n);
+        eprintln!(
+            "human reference n={n} evidence={evidence} stored={stored} pairs={} access_visits={}",
+            report.work.candidate_pairs, report.work.access_visits
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}

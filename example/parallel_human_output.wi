@@ -1,0 +1,19 @@
+// Both commands show dependency origins; --explain adds facts and assumptions.
+// willow parallel scalar --source example/parallel_human_output.wi --explain
+// willow suggest parallel arrays --source example/parallel_human_output.wi --all --explain
+import std::collections::Array;
+fn sum_to(n:i64)->i64 { let mut total=0; for i in 0..n { total=total+i; } return total; }
+fn bump(xs:&mut Array<i64>) { xs.push(1); }
+fn size(xs:Array<i64>)->i64 { return xs.len(); }
+fn scalar() {
+    let a=sum_to(10);
+    let b=sum_to(20);
+    println(a+b);
+}
+fn arrays() {
+    let mut xs=[1,2];
+    bump(&mut xs);
+    let n=size(xs);
+    println(n);
+}
+fn main() { scalar(); arrays(); }

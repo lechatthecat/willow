@@ -123,7 +123,11 @@ fn parse(args: &[String]) -> Result<Options> {
     Ok(options)
 }
 
-fn execute(options: Options, warnings: &mut usize) -> Result<Value> {
+fn execute(
+    options: Options,
+    warnings: &mut usize,
+    hidden_flags: &mut Vec<&'static str>,
+) -> Result<Value> {
     let (entry, root, project) = if let Some(source) = options.source {
         let entry = std::fs::canonicalize(source)?;
         let root = entry
@@ -219,7 +223,7 @@ fn execute(options: Options, warnings: &mut usize) -> Result<Value> {
         anyhow::ensure!(bytes.len() <= 1_048_576, "profile exceeds 1 MiB");
         report.with_profile(serde_json::from_slice(&bytes)?)?;
     }
-    report.present(options.all, options.unknown, options.explain);
+    *hidden_flags = report.present(options.all, options.unknown, options.explain);
     let mut result = serde_json::to_value(report)?;
     let mut unavailable_sources = HashMap::new();
     for candidate in result["candidates"]
@@ -324,8 +328,13 @@ fn human_location(at: &Value) -> String {
     }
 }
 
-fn human_candidate(candidate: &Value) -> String {
-    use willow_compiler::ai::parallel::human::{message, single_line};
+fn human_candidate(
+    candidate: &Value,
+    explain: bool,
+    assumptions: &Value,
+    revision: &Value,
+) -> String {
+    use willow_compiler::ai::parallel::human::{priority, reason_message, single_line};
     let verdict = candidate["eligibility"]
         .as_str()
         .expect("candidate verdict");
@@ -334,16 +343,22 @@ fn human_candidate(candidate: &Value) -> String {
         .expect("candidate obligations");
     let reason = obligations
         .iter()
-        .find(|o| o["status"] == "FAILED")
-        .or_else(|| obligations.iter().find(|o| o["status"] == "UNKNOWN"));
+        .filter(|o| o["status"] != "DISCHARGED")
+        .min_by_key(|o| {
+            priority(
+                o["reason_code"].as_str().expect("obligation code"),
+                o["status"] == "FAILED",
+            )
+        });
     let reason = reason.map_or_else(
         || "independent work; can overlap with ordered joins".into(),
         |o| {
             let mut text = format!(
                 "{} at {}",
-                message(
+                reason_message(
                     o["reason_code"].as_str().expect("obligation code"),
                     o["detail"].as_str().unwrap_or_default(),
+                    o["origin"]["line"].as_u64().map(|line| line as usize),
                 ),
                 human_location(&o["witness"])
             );
@@ -367,7 +382,49 @@ fn human_candidate(candidate: &Value) -> String {
     } else {
         ""
     };
-    single_line(&format!("{locations}: {verdict} — {reason}{benefit}"))
+    let id = if verdict == "ELIGIBLE" {
+        format!(" [{}]", candidate["id"].as_str().expect("candidate ID"))
+    } else {
+        String::new()
+    };
+    let mut text = format!("{locations}: {verdict}{id} — {reason}{benefit}");
+    if verdict == "ELIGIBLE"
+        && let Some(revision) = revision.as_str()
+    {
+        text.push_str(&format!("; --revision {revision}"));
+    }
+    if explain {
+        text.push_str("; facts: ");
+        for (i, o) in obligations.iter().enumerate() {
+            if i > 0 {
+                text.push_str("; ");
+            }
+            text.push_str(&format!(
+                "{} {}: {} at {}",
+                o["kind"].as_str().unwrap_or("safety"),
+                o["status"]
+                    .as_str()
+                    .expect("obligation status")
+                    .to_ascii_lowercase(),
+                o["detail"].as_str().unwrap_or_default(),
+                human_location(&o["witness"])
+            ));
+            if !o["origin"].is_null() {
+                text.push_str(&format!("; origin {}", human_location(&o["origin"])));
+            }
+        }
+        text.push_str("; assumptions: ");
+        text.push_str(
+            &assumptions
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    single_line(&text)
 }
 
 pub(super) fn run(args: &[String]) -> Result<i32> {
@@ -383,21 +440,26 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         .and_then(OutputFormat::parse)
         .unwrap_or_default();
     let mut warnings = 0;
+    let mut hidden_flags = Vec::new();
+    let mut explain = false;
     let (mut value, exit) = match parse(args) {
         Err(error) => (
             json!({"schema":1,"kind":"suggest.parallel","status":"invalid","message":error.to_string()}),
             2,
         ),
-        Ok(options) => match execute(options, &mut warnings) {
-            Ok(value) => {
-                let exit = i32::from(value["status"] != "ok");
-                (value, exit)
+        Ok(options) => {
+            explain = options.explain;
+            match execute(options, &mut warnings, &mut hidden_flags) {
+                Ok(value) => {
+                    let exit = i32::from(value["status"] != "ok");
+                    (value, exit)
+                }
+                Err(error) => (
+                    json!({"schema":1,"kind":"suggest.parallel","status":"error","message":format!("{error:#}")}),
+                    1,
+                ),
             }
-            Err(error) => (
-                json!({"schema":1,"kind":"suggest.parallel","status":"error","message":format!("{error:#}")}),
-                1,
-            ),
-        },
+        }
     };
     value["diagnostics"] = json!({"warnings":warnings});
     if format != OutputFormat::Human {
@@ -438,10 +500,18 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             println!("No parallel candidates.");
         }
         for candidate in candidates {
-            println!("{}", human_candidate(candidate));
+            println!(
+                "{}",
+                human_candidate(
+                    candidate,
+                    explain,
+                    &value["result"]["assumptions"],
+                    &value["revision"]
+                )
+            );
         }
-        if value["result"]["truncated"] == true {
-            println!("More candidates available; use --all --include-unknown --explain.");
+        if !hidden_flags.is_empty() {
+            println!("More candidates available; use {}.", hidden_flags.join(" "));
         }
     } else {
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -475,14 +545,15 @@ mod tests {
             let candidate = json!({"spans":[at.clone(), origin.clone()], "eligibility":verdict,
                 "obligations": obligations, "id":"hidden-id", "profile":{"speedup":2.0}});
             let before = candidate.clone();
-            let line = human_candidate(&candidate);
+            let line = human_candidate(&candidate, false, &Value::Null, &Value::Null);
             assert_eq!(line.lines().count(), 1);
             assert!(
                 line.contains("猫\\n.wi:2:4") && line.contains("helper.wi:3:5"),
                 "{line}"
             );
             assert!(line.contains(verdict) && line.contains(expected), "{line}");
-            assert!(!line.contains("hidden-id") && !line.contains("speedup"));
+            assert_eq!(line.contains("hidden-id"), verdict == "ELIGIBLE");
+            assert!(!line.contains("speedup"));
             if verdict != "ELIGIBLE" {
                 assert!(line.contains("origin helper.wi:3:5"));
             }

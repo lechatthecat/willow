@@ -1373,12 +1373,12 @@ fn assert_human_rows(text: &str) {
         assert!(!text.contains(internal), "{internal}: {text}");
     }
     for line in text.lines() {
-        if line == "More candidates available; use --all --include-unknown --explain." {
+        if line.starts_with("More candidates available; use ") {
             continue;
         }
         assert!(line.contains("main.wi:") && line.contains(" — "), "{text}");
         assert!(
-            ["ELIGIBLE", "BLOCKED", "UNKNOWN"]
+            ["ELIGIBLE", "BLOCKED", "UNKNOWN", "GRAPH GROUP"]
                 .iter()
                 .any(|v| line.contains(v)),
             "{line}"
@@ -1403,6 +1403,8 @@ fn parallel_query_human_concise_reasons_preserve_json_evidence() {
             let human = String::from_utf8(output.stdout).unwrap();
             assert_human_rows(&human);
             assert_eq!(human.lines().count(), 1);
+            assert_eq!(human.contains("; facts:"), explain);
+            assert_eq!(human.contains("; assumptions:"), explain);
             assert!(
                 human.contains(if body.contains("println") {
                     "move I/O after the independent computation"
@@ -2051,7 +2053,10 @@ fn parallel_human_verdicts_and_locations_for_both_commands() {
             };
             assert!(candidate["id"].is_string());
             assert!(!candidate["obligations"].as_array().unwrap().is_empty());
-            assert!(!text.contains(candidate["id"].as_str().unwrap()));
+            assert_eq!(
+                text.contains(candidate["id"].as_str().unwrap()),
+                verdict == "ELIGIBLE"
+            );
         }
     }
 }
@@ -2853,5 +2858,111 @@ fn parallel_readonly_array_whole_body_provenance_matches_edit_validation() {
                 String::from_utf8_lossy(&checked.stderr)
             );
         }
+    }
+}
+
+#[test]
+fn parallel_human_graph_groups_are_analysis_only_and_all_eligible_ids_prepare() {
+    for (body, expected_eligible) in [
+        ("let a=id(1);let b=id(2);let c=id(3);", 2),
+        ("let a=x&1;let b=y&1;let c=x^y;", 0),
+    ] {
+        let source = format!(
+            "fn id(x:i64)->i64{{return x;}} fn subject(x:i64,y:i64){{{body}}} fn main(){{}}"
+        );
+        let f = Fixture::new(&source);
+        let machine = f.query("subject", &[]);
+        assert_eq!(groups(&machine).len(), 1);
+        assert_eq!(groups(&machine)[0]["rewrite_safety"], "proven");
+        for all in [false, true] {
+            for explain in [false, true] {
+                for show_id in [false, true] {
+                    let mut args = vec!["parallel", "subject", "--source", "main.wi"];
+                    if all {
+                        args.push("--all");
+                    }
+                    if explain {
+                        args.push("--explain");
+                    }
+                    if show_id {
+                        args.push("--show-id");
+                    }
+                    let output = f.run(&args);
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let text = String::from_utf8(output.stdout).unwrap();
+                    assert_human_rows(&text);
+                    let graph_rows: Vec<_> = text
+                        .lines()
+                        .filter(|row| row.contains("GRAPH GROUP"))
+                        .collect();
+                    assert_eq!(graph_rows.len(), 1, "{text}");
+                    let graph_row = graph_rows[0];
+                    assert!(
+                        graph_row.contains("analysis only; no prepared edit"),
+                        "{text}"
+                    );
+                    assert!(
+                        !graph_row.contains("ELIGIBLE") && !graph_row.contains("--revision"),
+                        "{text}"
+                    );
+                    let graph_id = groups(&machine)[0]["id"].as_str().unwrap();
+                    assert_eq!(
+                        graph_row.contains(&format!("[graph {graph_id}]")),
+                        show_id,
+                        "{text}"
+                    );
+                    assert_eq!(graph_row.contains("; facts:"), explain, "{text}");
+                    let eligible: Vec<_> = text
+                        .lines()
+                        .filter(|row| row.contains("ELIGIBLE"))
+                        .collect();
+                    assert_eq!(eligible.len(), expected_eligible, "{text}");
+                    let mut ids = std::collections::HashSet::new();
+                    for row in eligible {
+                        let id = row
+                            .split("ELIGIBLE [")
+                            .nth(1)
+                            .unwrap()
+                            .split(']')
+                            .next()
+                            .unwrap();
+                        assert!(ids.insert(id), "duplicate edit candidate: {text}");
+                        let revision = row
+                            .split("--revision ")
+                            .nth(1)
+                            .unwrap()
+                            .split(';')
+                            .next()
+                            .unwrap();
+                        let prepared = f.run(&[
+                            "suggest",
+                            "parallel",
+                            "--source",
+                            "main.wi",
+                            "--prepare",
+                            id,
+                            "--revision",
+                            revision,
+                            "--format",
+                            "json",
+                        ]);
+                        assert!(
+                            prepared.status.success(),
+                            "{row}\n{}\n{}",
+                            String::from_utf8_lossy(&prepared.stdout),
+                            String::from_utf8_lossy(&prepared.stderr)
+                        );
+                        let prepared: Value = serde_json::from_slice(&prepared.stdout).unwrap();
+                        assert_eq!(prepared["result"]["state"], "prepared");
+                    }
+                    assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
+                }
+            }
+        }
+        assert_eq!(machine, f.query("subject", &[]));
     }
 }

@@ -25,7 +25,7 @@ pub fn message(code: &str, detail: &str) -> &'static str {
     };
     match code {
         "data.raw" | "data.war" | "data.waw" | "DATA_DEPENDENCY" => {
-            "shared data depends on source order; split the inputs or keep these operations sequential"
+            "data dependence requires source order; keep these operations sequential"
         }
         "effect.io" | "IO_ORDER" => {
             "I/O order is observable; move I/O after the independent computation"
@@ -101,6 +101,86 @@ pub fn message(code: &str, detail: &str) -> &'static str {
     }
 }
 
+/// Prefer a concrete dependency over secondary effect or unknown barriers.
+pub fn priority(code: &str, failed: bool) -> u8 {
+    if !failed {
+        2
+    } else if matches!(
+        code,
+        "data.raw" | "data.war" | "data.waw" | "DATA_DEPENDENCY"
+    ) {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn reason_message(code: &str, detail: &str, origin_line: Option<usize>) -> String {
+    let dependency =
+        if code == "DATA_DEPENDENCY" || code == "data.raw" && detail == "data.mutable-reference" {
+            detail
+        } else {
+            code
+        };
+    if let Some(line) = origin_line {
+        let action = match dependency {
+            "data.raw" => Some("uses the result of"),
+            "data.mutable-reference" => Some("uses data passed by mutable reference on"),
+            "data.war" => Some("writes data read on"),
+            "data.waw" => Some("writes data written on"),
+            _ => None,
+        };
+        if let Some(action) = action {
+            return format!(
+                "data dependence: {action} line {line}; keep these operations sequential"
+            );
+        }
+    }
+    message(code, detail).into()
+}
+
+fn obligation_detail(obligations: &[Obligation], assumptions: &[&str]) -> String {
+    let facts = obligations
+        .iter()
+        .map(|o| {
+            evidence(
+                &format!("{} {}: {}", o.kind, o.status.to_ascii_lowercase(), o.detail),
+                &o.witness,
+                o.origin.as_ref(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("; facts: {facts}; assumptions: {}", assumptions.join(", "))
+}
+
+fn reason_detail(reasons: &[Reason], assumptions: &[&str]) -> String {
+    let facts = reasons
+        .iter()
+        .map(|r| {
+            evidence(
+                &format!(
+                    "{}: {}",
+                    r.code,
+                    r.detail.as_deref().unwrap_or(message(r.code, ""))
+                ),
+                &r.location,
+                r.origin.as_ref(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "; facts: {}; assumptions: {}",
+        if facts.is_empty() {
+            "no barrier facts recorded"
+        } else {
+            &facts
+        },
+        assumptions.join(", ")
+    )
+}
+
 fn at(location: &Location) -> String {
     match &location.display {
         Some(p) => format!("{}:{}:{}", location.path, p.line, p.column),
@@ -117,13 +197,19 @@ fn evidence(message: &str, location: &Location, origin: Option<&Location>) -> St
 fn obligation(obligations: &[Obligation]) -> String {
     obligations
         .iter()
-        .find(|o| o.status == "FAILED")
-        .or_else(|| obligations.iter().find(|o| o.status == "UNKNOWN"))
+        .filter(|o| o.status != "DISCHARGED")
+        .min_by_key(|o| priority(o.reason_code, o.status == "FAILED"))
         .map_or_else(
             || "independent work; can overlap with ordered joins".into(),
             |o| {
                 evidence(
-                    message(o.reason_code, &o.detail),
+                    &reason_message(
+                        o.reason_code,
+                        &o.detail,
+                        o.origin
+                            .as_ref()
+                            .and_then(|at| at.display.as_ref().map(|p| p.line)),
+                    ),
                     &o.witness,
                     o.origin.as_ref(),
                 )
@@ -133,12 +219,18 @@ fn obligation(obligations: &[Obligation]) -> String {
 fn reason(reasons: &[Reason]) -> Option<&Reason> {
     reasons
         .iter()
-        .find(|r| r.certainty != Certainty::Unknown)
-        .or_else(|| reasons.first())
+        .min_by_key(|r| priority(r.code, r.certainty != Certainty::Unknown))
 }
 fn reason_text(reason: &Reason) -> String {
     evidence(
-        message(reason.code, reason.detail.as_deref().unwrap_or("")),
+        &reason_message(
+            reason.code,
+            reason.detail.as_deref().unwrap_or(""),
+            reason
+                .origin
+                .as_ref()
+                .and_then(|at| at.display.as_ref().map(|p| p.line)),
+        ),
         &reason.location,
         reason.origin.as_ref(),
     )
@@ -164,7 +256,7 @@ fn span_key(location: &Location) -> (&str, usize, usize) {
     (&location.path, location.start, location.end)
 }
 
-pub(super) fn report(report: &Report, show_id: bool) -> Vec<String> {
+pub(super) fn report(report: &Report, explain: bool, show_id: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let mut pairs = std::collections::HashSet::new();
     let mut covered = std::collections::HashSet::new();
@@ -180,20 +272,30 @@ pub(super) fn report(report: &Report, show_id: bool) -> Vec<String> {
                 .map(at)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let id = if show_id {
+            let id = if show_id || candidate.edit_available {
                 format!(" [{}]", candidate.id)
             } else {
                 String::new()
             };
             lines.push(single_line(&format!(
-                "{locations}: {}{id} — {}{}",
+                "{locations}: {}{id} — {}{}{}{}",
                 verdict(candidate.rewrite_safety),
                 obligation(&candidate.obligations),
                 if candidate.rewrite_safety == Proof::Proven {
                     benefit(candidate.profitability)
                 } else {
                     ""
-                }
+                },
+                if candidate.edit_available {
+                    format!("; --revision {}", extended.revision)
+                } else {
+                    String::new()
+                },
+                if explain {
+                    obligation_detail(&candidate.obligations, &extended.assumptions)
+                } else {
+                    String::new()
+                },
             )));
         }
     }
@@ -233,7 +335,15 @@ pub(super) fn report(report: &Report, show_id: bool) -> Vec<String> {
                         )
                     },
                 );
-                lines.push(single_line(&format!("{}: {status} — {text}", at(location))));
+                lines.push(single_line(&format!(
+                    "{}: {status} — {text}{}",
+                    at(location),
+                    if explain {
+                        reason_detail(reasons, &report.assumptions)
+                    } else {
+                        String::new()
+                    }
+                )));
             }
             Segment::Region {
                 operations, groups, ..
@@ -265,14 +375,25 @@ pub(super) fn report(report: &Report, show_id: bool) -> Vec<String> {
                                 .into()
                         }
                     });
+                    // Graph groups describe a schedule, but preparation accepts
+                    // only the checked edit candidates printed above.
+                    let status = match group.rewrite_safety {
+                        Proof::Proven => "GRAPH GROUP",
+                        Proof::Blocked => "BLOCKED GRAPH GROUP",
+                        Proof::Unknown => "UNKNOWN GRAPH GROUP",
+                    };
                     let id = if show_id {
-                        format!(" [{}]", group.id)
+                        format!(" [graph {}]", group.id)
                     } else {
                         String::new()
                     };
                     lines.push(single_line(&format!(
-                        "{locations}: {}{id} — {text}",
-                        verdict(group.rewrite_safety)
+                        "{locations}: {status}{id} — {text}; analysis only; no prepared edit{}",
+                        if explain {
+                            reason_detail(&group.reasons, &report.assumptions)
+                        } else {
+                            String::new()
+                        }
                     )));
                 }
             }
@@ -299,9 +420,9 @@ mod tests {
     #[test]
     fn parallel_human_actionable_reason_perspectives() {
         let cases = [
-            ("data.raw", "split the inputs"),
-            ("data.war", "split the inputs"),
-            ("data.waw", "split the inputs"),
+            ("data.raw", "uses the result of line 3"),
+            ("data.war", "writes data read on line 3"),
+            ("data.waw", "writes data written on line 3"),
             ("effect.io", "move I/O"),
             ("effect.panic", "validate inputs"),
             ("progress.unknown", "use bounded work"),

@@ -1370,12 +1370,31 @@ fn parallel_human_output_scaling_and_json_preservation() {
         let lines = r.human(false, false);
         // n-1 adjacent-call candidates and one whole-region graph group.
         assert_eq!(lines.len(), n);
-        assert!(
+        assert!(lines.iter().all(|line| !line.contains('\n')));
+        assert_eq!(
             lines
                 .iter()
-                .all(|line| !line.contains('\n') && line.contains("ELIGIBLE"))
+                .filter(|line| line.contains("ELIGIBLE ["))
+                .count(),
+            n - 1
         );
-        assert_eq!(lines, r.human(true, false));
+        let graph_rows: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("GRAPH GROUP"))
+            .collect();
+        assert_eq!(graph_rows.len(), 1);
+        assert!(graph_rows[0].contains("analysis only; no prepared edit"));
+        assert!(!graph_rows[0].contains("ELIGIBLE"));
+        let explained = r.human(true, false);
+        assert_eq!(explained.len(), n);
+        assert!(
+            explained
+                .iter()
+                .all(|line| line.contains("; facts:") && line.contains("; assumptions:"))
+        );
+        assert_ne!(lines, explained);
+        let explained_bytes: usize = explained.iter().map(String::len).sum();
+        assert!(explained_bytes < 8192 * n);
         assert_eq!(before, serde_json::to_value(&r).unwrap());
         let identified = r.human(true, true);
         assert_eq!(identified.len(), n);

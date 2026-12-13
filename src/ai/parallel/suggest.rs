@@ -358,6 +358,12 @@ pub fn query(
                     let mut r = Reason::new("data.raw", Certainty::Known, access.location.clone());
                     r.origin = Some((*origin).clone());
                     reasons.push(r);
+                } else if let Some(origin) = pair[0].reference_writes.get(&access.memory) {
+                    let mut r =
+                        Reason::new("data.raw", Certainty::MayConflict, access.location.clone());
+                    r.origin = Some(origin.clone());
+                    r.detail = Some("data.mutable-reference".into());
+                    reasons.push(r);
                 }
             }
             let external_io = external_review(&mut reasons, &ops[0].location);
@@ -548,15 +554,38 @@ fn map_candidate(
 }
 
 impl Suggestions {
-    pub fn present(&mut self, all: bool, include_unknown: bool, explain: bool) {
+    /// Return only switches that reveal candidates hidden by this presentation.
+    pub fn present(
+        &mut self,
+        all: bool,
+        include_unknown: bool,
+        explain: bool,
+    ) -> Vec<&'static str> {
+        let mut hidden_unknown = false;
+        let mut hidden_blocked = false;
         self.candidates.retain(|c| {
-            c.edit_available || explain || include_unknown && c.eligibility == Eligibility::Unknown
+            let keep = c.edit_available
+                || explain
+                || include_unknown && c.eligibility == Eligibility::Unknown;
+            if !keep {
+                hidden_unknown |= c.eligibility == Eligibility::Unknown;
+                hidden_blocked |= c.eligibility == Eligibility::Blocked;
+            }
+            keep
         });
-        if !all {
+        let mut flags = Vec::new();
+        if !all && self.candidates.len() > 50 {
+            flags.push("--all");
             self.candidates.truncate(50);
+        }
+        if hidden_blocked {
+            flags.push("--explain");
+        } else if hidden_unknown {
+            flags.push("--include-unknown");
         }
         self.shown = self.candidates.len();
         self.truncated = self.shown < self.total;
+        flags
     }
 }
 

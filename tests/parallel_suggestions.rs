@@ -3305,25 +3305,12 @@ fn parallel_suggestions_stdlib_origin_positions() {
                 assert_eq!(at["line"], line, "{label}: {at}");
                 assert_eq!(at["column"], column, "{label}: {at}");
                 assert!(at.get("unavailable_reason").is_none());
-                // Human output selects one primary blocker; JSON retains every origin.
-                let primary = c["obligations"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|o| o["status"] == "FAILED")
-                    .or_else(|| {
-                        c["obligations"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .find(|o| o["status"] == "UNKNOWN")
-                    });
-                if primary == Some(o) {
-                    assert!(
-                        human.contains(&format!("origin {virtual_path}:{line}:{column}")),
-                        "{human}"
-                    );
-                }
+                // --explain must retain every genuine library cause, even when
+                // the primary reason is a dependency in the user's source.
+                assert!(
+                    human.contains(&format!("origin {virtual_path}:{line}:{column}")),
+                    "{human}"
+                );
                 assert!(
                     absolute["result"]["candidates"]
                         .as_array()
@@ -3334,11 +3321,20 @@ fn parallel_suggestions_stdlib_origin_positions() {
                 );
             }
         }
-        assert!(reasons.contains("CONTROL_FLOW"), "{label}: {report}");
+        // Checked callees can discharge control flow and modeled native calls. The
+        // fallible library operation still supplies a concrete origin.
         assert!(reasons.contains("PANIC_ORDER"), "{label}: {report}");
-        if label != "registered" {
-            assert!(reasons.contains("NATIVE_UNKNOWN"), "{label}: {report}");
-        }
+        assert!(
+            candidates
+                .iter()
+                .flat_map(|c| c["obligations"].as_array().unwrap())
+                .any(|o| o["reason_code"] == "DATA_DEPENDENCY" && o["origin"]["path"] == "main.wi"),
+            "{label}: {report}"
+        );
+        assert!(
+            human.contains("data dependence: uses the result of line"),
+            "{label}: {human}"
+        );
         assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
         assert!(!f.0.join(".willow-edits").exists());
     }
@@ -3579,5 +3575,281 @@ fn parallel_suggestions_structured_effects_and_value_aliases() {
             safe,
             "{name}: {graph}"
         );
+    }
+}
+
+fn human_dogfood(f: &Fixture, suggest: bool, selector: &str, flags: &[&str]) -> String {
+    let mut args = if suggest {
+        vec!["suggest", "parallel"]
+    } else {
+        vec!["parallel"]
+    };
+    args.extend([selector, "--source", "main.wi"]);
+    args.extend(flags);
+    let output = f.run(&args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn parallel_human_dogfood_hidden_flags() {
+    for (name, source, limit, blocked) in [
+        (
+            "empty",
+            "fn subject(){} fn main(){}".to_owned(),
+            false,
+            false,
+        ),
+        (
+            "eligible",
+            "fn id(x:i64)->i64{return x;} fn subject(){let a=id(1);let b=id(2);} fn main(){}"
+                .into(),
+            false,
+            false,
+        ),
+        (
+            "blocked",
+            "fn id(x:i64)->i64{return x;} fn subject(){let a=id(1);let b=id(a);} fn main(){}"
+                .into(),
+            false,
+            true,
+        ),
+        (
+            "limited",
+            format!(
+                "fn id(x:i64)->i64{{return x;}} fn subject(){{{}}} fn main(){{}}",
+                (0..53)
+                    .map(|i| format!("let a{i}=id({i});"))
+                    .collect::<String>()
+            ),
+            true,
+            false,
+        ),
+    ] {
+        let f = Fixture::new(&source);
+        for all in [false, true] {
+            for unknown in [false, true] {
+                for explain in [false, true] {
+                    let mut flags = Vec::new();
+                    if all {
+                        flags.push("--all");
+                    }
+                    if unknown {
+                        flags.push("--include-unknown");
+                    }
+                    if explain {
+                        flags.push("--explain");
+                    }
+                    let text = human_dogfood(&f, true, "subject", &flags);
+                    let hint = text
+                        .lines()
+                        .find(|line| line.starts_with("More candidates"));
+                    let expected = if limit && !all {
+                        Some("More candidates available; use --all.")
+                    } else if blocked && !explain {
+                        Some("More candidates available; use --explain.")
+                    } else {
+                        None
+                    };
+                    assert_eq!(hint, expected, "{name}: {flags:?}: {text}");
+                    if let Some(hint) = hint {
+                        for given in &flags {
+                            assert!(!hint.contains(given), "{text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_human_dogfood_explain_and_prepare_ids() {
+    let source =
+        "fn id(x:i64)->i64{return x;} fn subject(){let a=id(1);let b=id(2);} fn main(){subject();}";
+    for suggest in [false, true] {
+        let f = Fixture::new(source);
+        let plain = human_dogfood(&f, suggest, "subject", &["--all"]);
+        let explained = human_dogfood(&f, suggest, "subject", &["--all", "--explain"]);
+        assert!(!plain.contains("; facts:"), "{plain}");
+        assert!(
+            explained.contains("; facts: independence discharged:"),
+            "{explained}"
+        );
+        assert!(
+            explained.contains("; assumptions: wall_clock"),
+            "{explained}"
+        );
+        assert_ne!(plain, explained);
+        for text in [&plain, &explained] {
+            let row = text
+                .lines()
+                .find(|line| line.contains("ELIGIBLE ["))
+                .unwrap();
+            let id = row
+                .split("ELIGIBLE [")
+                .nth(1)
+                .unwrap()
+                .split(']')
+                .next()
+                .unwrap();
+            let revision = row
+                .split("--revision ")
+                .nth(1)
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let output = f.run(&[
+                "suggest",
+                "parallel",
+                "--source",
+                "main.wi",
+                "--prepare",
+                id,
+                "--revision",
+                revision,
+                "--format",
+                "json",
+            ]);
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let prepared: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(prepared["result"]["state"], "prepared");
+            assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
+        }
+    }
+}
+
+#[test]
+fn parallel_human_dogfood_dependency_origins() {
+    let prefix = "import std::collections::Array;\nfn id(x:i64)->i64{return x;}\nfn bump(xs:&mut Array<i64>){xs.push(1);}\nfn size(xs:Array<i64>)->i64{return xs.len();}\nfn main(){}\n";
+    for (name, setup, producer, consumer, message) in [
+        (
+            "scalar",
+            "",
+            "let a=id(1);",
+            "let b=id(a);",
+            "uses the result of",
+        ),
+        (
+            "arithmetic_print",
+            "let a=id(1);",
+            "let b=id(2);",
+            "println(a+b);",
+            "uses the result of",
+        ),
+        (
+            "nested_argument",
+            "",
+            "let a=id(1);",
+            "let b=id(id(a));",
+            "uses the result of",
+        ),
+        (
+            "mutable_array",
+            "let mut xs=[1,2];",
+            "bump(&mut xs);",
+            "let n=size(xs);",
+            "uses data passed by mutable reference on",
+        ),
+        (
+            "mutable_array_method",
+            "let mut xs=[1,2];",
+            "bump(&mut xs);",
+            "let n=xs.len();",
+            "uses data passed by mutable reference on",
+        ),
+        (
+            "array_binding",
+            "",
+            "let xs=make();",
+            "let n=size(xs);",
+            "uses the result of",
+        ),
+    ] {
+        let source = format!(
+            "{prefix}fn make()->Array<i64>{{return [1,2];}}\nfn subject(){{\n{setup}\n{producer}\n{consumer}\n}}\n"
+        );
+        let f = Fixture::new(&source);
+        let producer_line = source.lines().position(|line| line == producer).unwrap() + 1;
+        let consumer_line = producer_line + 1;
+        let report = f.query(Some("subject"), &["--all", "--explain"]);
+        let candidate = report["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["spans"][0]["line"] == producer_line)
+            .unwrap();
+        let dep = candidate["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["reason_code"] == "DATA_DEPENDENCY")
+            .unwrap_or_else(|| panic!("{name}: {candidate}"));
+        assert_eq!(dep["origin"]["path"], "main.wi", "{name}: {candidate}");
+        assert_eq!(dep["origin"]["line"], producer_line, "{name}: {candidate}");
+        assert_eq!(dep["witness"]["line"], consumer_line, "{name}: {candidate}");
+        for suggest in [false, true] {
+            // Suggestions need --explain to include blocked candidates.
+            let text = human_dogfood(&f, suggest, "subject", &["--all", "--explain"]);
+            let row = text
+                .lines()
+                .find(|line| {
+                    line.starts_with(&format!("main.wi:{producer_line}:"))
+                        && line.contains(&format!(", main.wi:{consumer_line}:"))
+                })
+                .unwrap_or_else(|| panic!("{name}: {text}"));
+            let primary = row.split("; facts:").next().unwrap();
+            assert!(
+                primary.contains(&format!("data dependence: {message} line {producer_line}")),
+                "{name}: {row}"
+            );
+            assert!(
+                !primary.contains("<std>") && !primary.contains("failure order"),
+                "{name}: {row}"
+            );
+            assert!(
+                row.contains("; facts:") && row.contains("; assumptions:"),
+                "{row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_human_dogfood_reference_evaluation_is_not_a_task_write() {
+    let prefix = "import std::collections::Array; fn mutate(xs:&mut Array<i64>)->i64{xs.push(1);return 0;} fn size(xs:Array<i64>)->i64{return xs.len();} fn id(x:i64)->i64{return x;} fn main(){}";
+    for (name, body) in [
+        (
+            "different_bindings",
+            "let mut xs=[1];let ys=[2];mutate(&mut xs);let n=size(ys);",
+        ),
+        (
+            "nested_completed_mutation",
+            "let mut xs=[1];let a=id(mutate(&mut xs));let n=size(xs);",
+        ),
+        ("readonly", "let xs=[1];let a=size(xs);let b=size(xs);"),
+    ] {
+        let f = Fixture::new(&format!("{prefix} fn subject(){{{body}}}"));
+        let report = f.query(Some("subject"), &["--all", "--explain"]);
+        for candidate in report["result"]["candidates"].as_array().unwrap() {
+            assert!(
+                !candidate["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["detail"] == "data.mutable-reference"),
+                "{name}: {candidate}"
+            );
+        }
     }
 }
