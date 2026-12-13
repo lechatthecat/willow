@@ -31,7 +31,7 @@ def module(name, path):
 
 STOP = module('stop_check', 'scripts/gc_stop_trace_check.py')
 OBS = module('observation_check', 'benches/gc_acceptance/observation_check.py')
-PLATFORMS = ('Linux-x86_64', 'Darwin-arm64', 'Darwin-x86_64', 'Windows-AMD64')
+PLATFORMS = ('Linux-x86_64', 'Darwin-arm64', 'Windows-AMD64')
 
 
 def quantiles(values):
@@ -243,8 +243,9 @@ def parse_run(stdout, trace, case):
                         gc_intervals.append((begin, end))
             elif e.get('event') == 'gc_observation':
                 timestamp = e.get('timestamp_ns')
+                captured = before['observation']['sequence'] < e.get('sequence', -1) <= after['observation']['sequence']
                 if (type(timestamp) is not int or not 0 <= timestamp < 2**64-1
-                        or not capture_start <= timestamp <= capture_end):
+                        or (captured and not capture_start <= timestamp <= capture_end)):
                     raise ValueError('observation timestamp outside capture or invalid')
                 if e['op'] == 3 and e['role'] == 0:
                     registrations[e['thread']] = e['timestamp_ns']

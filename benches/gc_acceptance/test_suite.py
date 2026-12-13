@@ -235,6 +235,33 @@ class Consumer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'observation timestamp'):
             parse(records, events, case)
 
+    def test_observations_outside_sequence_capture_allow_external_timestamps(self):
+        records, events, case = fixture()
+        # Complete lifetimes before/after the captured sequence must not be
+        # rejected merely because their timestamps are outside its boundaries.
+        for record in records:
+            record['timestamp_ns'] += 1
+        for event in events:
+            if 'timestamp_ns' in event:
+                event['timestamp_ns'] += 1
+            if event.get('version') == 4:
+                event['sequence'] += 2
+                if event.get('identity', 0):
+                    event['identity'] += 2
+        for record in (records[0], records[-1]):
+            record['observation']['sequence'] += 2
+        before = dict(events[0], sequence=1, thread=3, timestamp_ns=0)
+        before_end = dict(before, sequence=2, op=4, progress=1)
+        after = dict(before, sequence=13, thread=4, timestamp_ns=60)
+        after_end = dict(after, sequence=14, op=4, progress=1)
+        events = [before, before_end, *events, after, after_end]
+        self.assertTrue(parse(records, events, case)['measurement_complete'])
+        for index in (0, -1):
+            invalid = copy.deepcopy(events)
+            invalid[index]['timestamp_ns'] = -1
+            with self.assertRaisesRegex(ValueError, 'observation timestamp'):
+                parse(records, invalid, case)
+
     def test_valid_observation_measurement_boundary_clipping(self):
         records, events, case = fixture()
         records[1]['timestamp_ns'] = 22

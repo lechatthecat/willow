@@ -38,15 +38,21 @@ fn snapshot() -> t::WillowGcStatsV4 {
     value
 }
 fn endpoint(label: &str) {
+    let entered = t::timestamp_ns();
     t::flush_observations();
     let s = snapshot();
     t::flush_observations();
     let o = t::observations::snapshot();
     let b = s.baseline.baseline.baseline;
     let stop = t::stops::snapshot_stops();
+    let timestamp = if label == "before" {
+        entered
+    } else {
+        t::timestamp_ns()
+    };
     output!(
         "{{\"schema\":1,\"event\":\"endpoint\",\"label\":\"{label}\",\"timestamp_ns\":{},\"observation\":{{\"sequence\":{},\"flags\":{},\"dropped\":{},\"active\":{},\"registered\":{},\"unregistered\":{},\"progress\":{},\"trace_errors\":{},\"reset_generation\":{}}},\"stop\":{{\"version\":2,\"flags\":{},\"reset_generation\":{},\"last_sequence\":{},\"active_sequence\":{},\"events_dropped\":{},\"events_pending\":{},\"requests\":{:?},\"completed\":{:?},\"aborted\":{:?},\"trace_errors\":{},\"completed_cycles\":{}}}}}",
-        s.timestamp_ns,
+        timestamp,
         o.sequence,
         o.flags,
         o.dropped,

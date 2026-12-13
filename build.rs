@@ -51,9 +51,12 @@ fn source_hash(roots: &[&str]) -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
     println!(
         "cargo:rustc-env=WILLOW_RUNTIME_STAMP={}",
-        runtime_stamp::fingerprint(Path::new(env!("CARGO_MANIFEST_DIR")))
+        runtime_stamp::fingerprint(Path::new(
+            &std::env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"),
+        ))
     );
     println!(
         "cargo:rustc-env=WILLOW_BUILD_TARGET={}",
