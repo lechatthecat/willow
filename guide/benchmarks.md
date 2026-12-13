@@ -1,6 +1,6 @@
 # Benchmarks
 
-[README](../README.md) · [Language](language.md) · [Concurrency](concurrency.md) · [Semantic CLI](semantic-cli.md) · [Benchmarks](benchmarks.md)
+[README](../README.md) · [Language](language.md) · [Concurrency](concurrency.md) · [Runtime and Rust interop](runtime.md) · [Semantic CLI](semantic-cli.md) · [Benchmarks](benchmarks.md)
 
 <a id="runtime-performance-strengths-and-gaps"></a>
 

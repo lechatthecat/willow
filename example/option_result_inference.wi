@@ -32,7 +32,7 @@ fn pipeline(n: i64) -> Result<i64, String> {
 
 fn main() {
     // Annotated constructors — the type parameters that could not be inferred
-    // are supplied by the annotation (the E1001 / E1001 fix).
+    // are supplied by the annotation (the E1001 fix).
     let none_val: Option<i64> = Option::None;
     println(none_val.is_none()); // true
 

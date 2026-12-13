@@ -1,4 +1,4 @@
-//! Uses of a partially initialized `self` in constructors (E0842/E0842, and
+//! Uses of a partially initialized `self` in constructors (E0842, and
 //! E0848 for a skipped `super.init(...)`).
 //!
 //! Perspectives: reads before assignment (direct, nested receiver, String,

@@ -430,7 +430,7 @@ flowchart TD
 Put Rust code in `src/native.rs`, write `import native;`, and call
 `native::add(20, 22)`. Cargo crates go under `[rust-dependencies]`. The
 standard library is still small, so this is how Willow reaches existing
-crates. See [Rust interop](guide/language.md#rust-interop).
+crates. See [Rust interop](guide/runtime.md#rust-interop).
 
 ### HTTP and JSON API server examples
 
@@ -493,7 +493,7 @@ join deadlocks are detected at run time instead.
   runtime. See [embedding](crates/willow_runtime/EMBEDDING.md).
 - **Rust interop:** Rust cannot call back into Willow. Classes, closures and raw
   pointers cannot cross the generated bridge; use its supported value types and
-  opaque handles. See [Rust interop](guide/language.md#rust-interop).
+  opaque handles. See [Rust interop](guide/runtime.md#rust-interop).
 - **Proof coverage:** `@verified` cannot prove recursive calls or mutable-array
   reasoning. Unsupported obligations report `UNKNOWN`; conservative checks can
   reject valid programs. See [contracts and proofs](guide/concurrency.md#contracts-and-proofs).
@@ -503,8 +503,9 @@ join deadlocks are detected at run time instead.
 - [Semantic CLI](guide/semantic-cli.md): queries, parallelism suggestions,
   structured edits, query cache
 - [Concurrency, contracts and proofs](guide/concurrency.md)
-- [Language reference](guide/language.md): syntax, tasks, overflow checks,
-  stacks, Rust interop
+- [Language reference](guide/language.md): syntax, tasks, overflow checks
+- [Runtime and Rust interop](guide/runtime.md): runtime installation, task
+  stacks, calling Rust
 - [Benchmarks](guide/benchmarks.md)
 - [Standard library](std/README.md) · [Examples](example/README.md) ·
   [Runtime model tests](formal/README.md) ·

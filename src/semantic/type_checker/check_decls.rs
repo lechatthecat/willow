@@ -378,7 +378,7 @@ impl TypeChecker {
         self.warn_unused_spawned_tasks(&ctor.body);
 
         // E0842: every successful exit must initialize every instance field;
-        // E0842/E0842: no use of `self` may observe an unassigned part.
+        // E0842: no use of `self` may observe an unassigned part.
         // This cached pass treats every call as panicking; a constructor it
         // flags is decided with the unit's effect facts.
         // The cached summary does not depend on the base chain, which is
@@ -484,7 +484,7 @@ impl TypeChecker {
                 .is_none_or(|writes| writes.base_init_escapes(c.span))
     }
 
-    /// E0848/E0842/E0842 from one refined constructor analysis.
+    /// E0848/E0842 from one refined constructor analysis.
     fn constructor_use_diagnostics(
         &self,
         c: &ClassDecl,
