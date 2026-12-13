@@ -5233,9 +5233,9 @@ fn lock_check_27_method_with_self_target() {
     );
 }
 
-// Perspective 28: a malformed lock does NOT raise the staged gate — the
-// type error is the useful message, and the gate would bury it. The Mutex
-// form never gates at all now that it is lowered.
+// Perspective 28: malformed and well-formed locks never raise the retired
+// backend-staging diagnostic. Invalid forms retain their actual type/effect
+// errors; valid Mutex and RwLock forms have lowering.
 #[test]
 fn lock_check_28_gate_only_fires_for_well_formed_locks() {
     for source in [
@@ -5244,7 +5244,7 @@ fn lock_check_28_gate_only_fires_for_well_formed_locks() {
         "fn helper(m: Mutex<i64>) { lock m as value { } }",
         "fn main() { let m = Mutex::new(0); lock m as value { sleep(1); } }",
         "fn main() { let n = 1; lock read n as value { } }",
-        // Well formed AND lowered: the Mutex form is past the gate.
+        // Well formed and lowered: no staging diagnostic.
         "fn main() { let m = Mutex::new(0); lock m as value { println(value); } }",
     ] {
         let gates = check_source(source)
@@ -5253,8 +5253,8 @@ fn lock_check_28_gate_only_fires_for_well_formed_locks() {
             .count();
         assert_eq!(gates, 0, "gate should stay quiet for `{source}`");
     }
-    // Nesting rejects the INNER lock only. Both are Mutex sections, so no
-    // gate survives — but the RwLock equivalent still gates its outer lock.
+    // Nested Mutex and RwLock forms also never emit the retired gate.
+    // Identity/order diagnostics, if any, are independent of lowering support.
     let nested = check_source(
         "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); \
              lock a as x { lock b as y { } } }",

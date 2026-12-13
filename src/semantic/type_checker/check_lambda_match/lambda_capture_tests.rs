@@ -3,8 +3,8 @@
 //! These regression tests were first written when a capture was an error
 //! (it used to silently read 0). Closure conversion gave lambdas a real
 //! environment, so the same 30 shapes now pin the OPPOSITE answer: the
-//! capture is accepted, recorded in slot order, and turns the lambda into a
-//! `closure` value. The scan itself is the same code, so a container the
+//! capture is accepted, recorded in slot order, and carried by the callable
+//! environment. The scan itself is the same code, so a container the
 //! shared walk misses is still a silent wrong answer —
 //! now a capture the environment never carries rather than a missed error.
 //!
@@ -20,9 +20,9 @@
 //!
 //! Then the rules the environment brought with it:
 //! 29 `self` is a reference capture, 30 immutable capture writes are E1009, 31 `let mut`
-//! permits sharing, 32 the write is reported once, 33 a capturing lambda
-//! is not a `fn` value (E1011), 34 but is a `closure` one, 35 a
-//! non-capturing lambda stays a `fn` value, 36 calling a captured function
+//! permits sharing, 32 the write is reported once, 33 a mutable capture
+//! cannot cross an ordinary task boundary, 34 captures work in `fn` values,
+//! 35 non-capturing lambdas also use `fn`, 36 calling a captured function
 //! value captures it, 37 repeated mentions share one slot, 38 slots follow
 //! first-mention order, 39 a field write THROUGH a capture is not a write
 //! to it, 40 a capture two frames up rides both environments.

@@ -48,14 +48,14 @@ impl TypeChecker {
 
     /// Type-check `lock <target> as [mut] <binding> { .. }`.
     ///
-    /// V1 rules, in the order they are reported:
+    /// Rules, in the order they are reported:
     ///   * the target must be the lock type the mode requires (E2602),
     ///   * no user-visible suspension inside the critical section (E2604),
     ///   * nested acquisitions must be provably distinct and ordered (E2605).
     ///
-    /// A statement that breaks none of those lowers through
-    /// `emit_coop_lock`. Only `lock read` / `lock write` on an
-    /// `RwLock<T>` remain behind the staged gate (E2502) until Stage 5.
+    /// Mutex, RwLock read/write, group and walk forms have backend lowering.
+    /// E2502 is retired; valid lock forms do not pass through a staging gate.
+    /// Acquisition mode determines the runtime lock protocol.
     pub(in crate::semantic::type_checker) fn check_lock_stmt(&mut self, s: &LockStmt) {
         if s.walk
             && (s.mode != LockMode::Mutex

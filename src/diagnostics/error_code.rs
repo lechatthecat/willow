@@ -31,7 +31,7 @@ error_codes! {
     // Lexer E005x
     E0050,
     E0051,
-    E0052, // integer literal out of range for i64
+    E0052, // integer literal magnitude out of range for u64
     E0053, // unterminated block comment
     E0054, // malformed numeric literal (bad digit, prefix, `_` or exponent)
     E0055, // float literal out of range for f64
@@ -76,7 +76,7 @@ error_codes! {
     E0418, // unknown method on an interface-typed value
     E0419, // private module type accessed from another module
     // Interface E042x (parser stage)
-    E0420, // interface method must not have a body
+    E0420, // default interface method body requires self
     E0421, // interface fields are not allowed
     E0422, // wrong number of generic type arguments for an interface
     E0423, // cyclic interface inheritance (`extends` cycle)
@@ -113,13 +113,13 @@ error_codes! {
     E0806,
     E0807,
     E0808, // reserved: async loop backedges are now preemptible
-    E0809, // async fn return type must be the awaited value, not a task handle
+    E0809, // retired async return-type restriction; async syntax uses E0816
     E0810,
-    E0811, // looping synchronous helper is not preemptible in task context
+    E0811, // retired synchronous-helper preemptibility restriction
     E0816, // removed `async` syntax (function modifier or call-site prefix)
     E0817, // removed `await` syntax
     E0818, // `spawn` applied to something other than a call
-    W0801, // async frame exceeds the large-frame warning threshold
+    W0801, // task frame exceeds the large-frame warning threshold
     W0802, // discarded task/future expression statement
     W0803, // spawned task bound to a local that is never used
     W0906, // owned native handle neither closed nor escaped
@@ -128,7 +128,7 @@ error_codes! {
     E0830, // static property requires an initializer
     E0831, // `self` not available in static method (or explicit self on static)
     E0832, // cannot assign to immutable static property
-    E0833, // cannot call mutating method on immutable static property
+    E0833, // inactive slot for mutation through an immutable static property
     E0834, // static member accessed through an instance
     E0835, // instance member accessed through a type
     E0836, // static interface members are not supported
@@ -144,7 +144,7 @@ error_codes! {
     E0845, // constructor argument count mismatch
     E0846, // constructor is not visible
     E0847, // object literal is deprecated/rejected — use `new`
-    E0848, // subclass constructor requires unsupported base initialization
+    E0848, // missing or invalid subclass/base constructor initialization
     E0849, // constructor `init` must declare explicit self
     E0850, // constructor `init` cannot use `static`/`fn` method syntax
     E0851, // invalid `super` use: no receiver, no base class, or not `super.method(...)`
@@ -161,8 +161,8 @@ error_codes! {
     E1002,
     // E1009: assignment to an immutable outer capture. Mutable outer bindings
     // assigned by a lambda share GC-managed cells.
-    // E1011: a capturing lambda where a plain function pointer is required.
-    // E1012: an async or builtin function named as a function value.
+    // E1011: retired capture restriction; callable values now support captures.
+    // E1012: builtin without an address or output without a concrete signature.
     E1009,
     E1011,
     E1012,
@@ -204,14 +204,14 @@ error_codes! {
     E1211,
     E1212,
     E1213,
-    // Match warnings W12xx (stored as Error severity with W prefix conceptually — use E code)
+    // Match warnings W12xx
     W1201,
     // Standard library imports E20xx
     E2001, // cannot find type (needs import from std)
     E2002, // cannot find type (needs import from std) — Map variant
     E2003, // name defined multiple times (import vs local declaration)
     E2004, // import alias defined multiple times
-    E2005, // package name `std` is reserved
+    E2005, // reserved std package name or direct import of the std root
     E2006, // no such item in a known std module
     E2007, // unknown std module
     // User module declarations E20xx
@@ -224,11 +224,11 @@ error_codes! {
     E2013, // invalid dependency alias
     E2014, // unsupported manifest version
     // Rust dependency / bridge manifest configuration
-    E2015, // invalid `[rust-dependencies]` entry or `[rust]` bridge path
+    E2015, // invalid Rust dependency or bridge build configuration
     // E2016 retired with manifest bridge paths.
     // Send / Sync marker interfaces & data-race policy E24xx
     E2401, // `Send`/`Sync` are compiler-known markers and cannot be implemented manually
-    E2402, // cannot pass a non-Sync GC reference (or non-Send value) to an async call
+    E2402, // task boundary violates structural Send/Sync or capture requirements
     E2403, // channel item type must be Send (it crosses task/worker boundaries)
     E2404, // interface value crossing a task boundary is not Send
     E2405, // interface value crossing a task boundary is not Sync
@@ -238,10 +238,10 @@ error_codes! {
     // Standard library import warnings W20xx
     W2002, // duplicate import
     W2003, // unused import
-    // Staged language features that parse and type-check but have no code
-    // generation yet E25xx
+    // Retired backend-staging diagnostics E25xx. Implemented features must
+    // not regain these rejection gates.
     E2501, // retired exponentiation staging gate (reserved; exponentiation)
-    E2502, // the `lock` statement has no backend lowering yet
+    E2502, // retired lock backend staging gate; locks have backend lowering
     // Scheduler-aware `lock` statement E26xx
     E2601, // malformed `lock` statement (e.g. a `mut` binding on `lock read`)
     E2602, // `lock` target is not the lock type the statement's mode requires
@@ -258,7 +258,7 @@ error_codes! {
     E2632, // solver UNKNOWN/failure, invalid budget, internal or artifact I/O failure
     E2612, // effect contract cannot be proven
     W2613, // effect contract depends on a reviewed external assumption
-    E2606, // `lock` inside a `match` arm has no frame-backed resume shape
+    E2606, // retired lock-in-match resume-shape rejection
 }
 
 #[cfg(test)]
