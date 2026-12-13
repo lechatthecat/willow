@@ -32,7 +32,7 @@ pub(super) fn immutable_value(ty: &Type, types: &HashMap<Type, bool>) -> bool {
             ty,
             crate::semantic::builtin_types::BuiltinTypeId::Option,
         ).is_some_and(super::capture::scalar)
-        || matches!(ty, Type::Fn(..))
+        || matches!(ty, Type::Fn(..) | Type::String)
         || crate::semantic::builtin_types::unary_arg(
             ty,
             crate::semantic::builtin_types::BuiltinTypeId::Range,
@@ -64,6 +64,8 @@ pub(super) struct Checked {
     pub builtin_calls:
         Arc<crate::id_collections::IdMap<ExprId, crate::semantic::intrinsics::Intrinsic>>,
     pub expression_types: Arc<crate::id_collections::IdMap<ExprId, Type>>,
+    /// None means proven provenance; Some(span) identifies a whole-body blocker.
+    pub array_loans: Arc<crate::id_collections::IdMap<ExprId, Option<crate::diagnostics::Span>>>,
     pub reference_arg_modes:
         Arc<crate::id_collections::IdMap<ExprId, crate::semantic::async_borrows::ReferenceArgMode>>,
     pub lambda_captures: Arc<
@@ -291,7 +293,20 @@ fn constructor_nonretaining(
     unit: UnitId,
     name: &str,
 ) -> bool {
-    let id = FunctionId::method(TypeId::from_source_name(name), "init");
+    target_nonretaining(
+        frontend,
+        retention,
+        unit,
+        FunctionId::method(TypeId::from_source_name(name), "init"),
+    )
+}
+
+fn target_nonretaining(
+    frontend: &Frontend,
+    retention: &HashMap<UnitId, HashMap<FunctionId, Option<crate::diagnostics::Span>>>,
+    unit: UnitId,
+    id: FunctionId,
+) -> bool {
     let local = retention.get(&unit).and_then(|facts| facts.get(&id));
     let fact = local.or_else(|| {
         let (provider, target) = frontend
@@ -301,6 +316,40 @@ fn constructor_nonretaining(
         retention.get(&provider)?.get(&target)
     });
     fact.is_some_and(Option::is_none)
+}
+
+/// Resolve each shared ownership component once, then index its expressions.
+/// This uses the checker's whole-body alias/escape graph, not query source order.
+fn array_loan_facts(
+    frontend: &Frontend,
+    retention: &HashMap<UnitId, HashMap<FunctionId, Option<crate::diagnostics::Span>>>,
+    unit: UnitId,
+    declarations: &crate::compiler_db::CheckedUnit,
+) -> crate::id_collections::IdMap<ExprId, Option<crate::diagnostics::Span>> {
+    let mut targets = HashMap::new();
+    let mut facts = crate::id_collections::IdMap::default();
+    for group in &declarations.array_loan_provenance {
+        let retained = group
+            .retainers
+            .iter()
+            .find(|(callee, _)| {
+                !*targets
+                    .entry(*callee)
+                    .or_insert_with(|| target_nonretaining(frontend, retention, unit, *callee))
+            })
+            .map(|(_, at)| *at);
+        for &(expr, at) in &group.expressions {
+            facts.insert(
+                expr,
+                if group.blocked {
+                    Some(group.witness.unwrap_or(at))
+                } else {
+                    retained
+                },
+            );
+        }
+    }
+    facts
 }
 
 /// Reuse the type-cache walk to project resolved builtin identities once per
@@ -397,6 +446,7 @@ pub(super) fn capture(
         let declarations = frontend.db.checked_unit(unit, artifacts)?;
         let lambdas = lambda_bodies(&program, &artifacts.bodies);
         let captures = Arc::new(declarations.lambda_captures.clone());
+        let array_loans = Arc::new(array_loan_facts(frontend, &retention, unit, &declarations));
         let reference_arg_modes = Arc::new(declarations.reference_arg_modes.clone());
         let checked_types = Arc::new(declarations.expr_types.clone());
         let mut immutable = HashMap::new();
@@ -480,6 +530,7 @@ pub(super) fn capture(
                     verified_total,
                     immutable_types: Arc::clone(&immutable),
                     lambda_captures: Arc::clone(&captures),
+                    array_loans: Arc::clone(&array_loans),
                     reference_arg_modes: Arc::clone(&reference_arg_modes),
                     expression_types: Arc::clone(&checked_types),
                     builtin_calls: Arc::clone(&builtin_calls),
@@ -615,6 +666,7 @@ fn finish_facts(
                     verified_total: false,
                     immutable_types: Arc::clone(&empty_types),
                     lambda_captures: Default::default(),
+                    array_loans: Default::default(),
                     reference_arg_modes: Default::default(),
                     expression_types: Default::default(),
                     builtin_calls: Default::default(),

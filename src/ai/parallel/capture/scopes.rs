@@ -210,6 +210,7 @@ impl Builder<'_, '_> {
                     body: Body {
                         maps,
                         operations,
+                        read_array_parameters: !self.read_array_parameters.is_empty(),
                         nonretaining: false,
                         location: location(self.path, item.block.span),
                         scalar_result: false,

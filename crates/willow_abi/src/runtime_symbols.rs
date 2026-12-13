@@ -497,6 +497,7 @@ runtime_abi_schema! {
     NONE; willow_sched_run_until_deadline => ([I64] -> Some(I64));
     // Park/wake waits of a task on its native stack (synchronous fallback
     // outside one).
+    SUSPEND_ALLOC; willow_shared_array_finish => ([Ptr] -> None);
     TASK_WAIT; willow_task_join => ([Ptr, I64] -> Some(I32));
     TASK_WAIT; willow_rust_bridge_async_join => ([Ptr, I64] -> Some(I32));
     TASK_WAIT; willow_task_sleep => ([I64] -> None);

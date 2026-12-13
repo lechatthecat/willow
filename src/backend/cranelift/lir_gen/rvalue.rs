@@ -358,8 +358,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 .is_some()
             });
         self.suspension.local_spawn = local_spawn;
+        self.suspension.publishing_task = starts;
         let result = self.emit_lir_rvalue(function, value, span);
         self.suspension.local_spawn = false;
+        self.suspension.publishing_task = false;
         if local_spawn && !self.locals.terminated {
             self.emit_value_runtime_call(rt::willow_frame_spawn_local, &[result]);
         }

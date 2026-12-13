@@ -217,6 +217,10 @@ fn builtin_call(
         }
         FreeBuiltin::Recover => args.is_empty() && *result == builtin.result().into(),
         FreeBuiltin::Sleep => matches!(args, [arg] if arg.ty == Type::I64) && *result == Type::Void,
+        FreeBuiltin::SharedArrayFinish => {
+            matches!(args, [arg] if builtin_types::unary_arg(&arg.ty, Builtin::Task).is_some())
+                && *result == Type::Void
+        }
         FreeBuiltin::Yield => args.is_empty() && *result == Type::Void,
         _ => builtin.runtime().is_some() && args.is_empty() && *result == builtin.result().into(),
     }

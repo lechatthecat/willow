@@ -42,8 +42,19 @@ pub fn message(code: &str, detail: &str) -> &'static str {
         "memory.alias-unknown" | "ALIAS_UNKNOWN" => {
             "inputs may share mutable storage; use separate owned inputs or immutable values"
         }
+        "ownership.loan" | "LOAN_CONFLICT" if detail.contains("&mut") => {
+            "conflicting &mut array borrow at this site; keep these calls sequential until the write borrow ends"
+        }
         "ownership.loan" | "LOAN_CONFLICT" => {
-            "borrows may overlap; end the conflicting borrow or use disjoint fields"
+            "exclusive borrow conflicts at the shown access sites; keep these accesses sequential until the borrow ends"
+        }
+        "ownership.capture" | "TASK_ESCAPE" if detail.contains("direct variable argument") => {
+            "this task loan needs a direct array argument; bind the array first and call a reader function"
+        }
+        "ownership.capture" | "TASK_ESCAPE"
+            if detail.contains("Shared array task loan conflicts") =>
+        {
+            "shared array loan conflicts with the shown borrowed input or capture; keep these calls sequential"
         }
         "ownership.capture" | "TASK_ESCAPE" => {
             "a task may retain borrowed data; pass owned data and join within its lifetime"
@@ -127,7 +138,7 @@ fn reason(reasons: &[Reason]) -> Option<&Reason> {
 }
 fn reason_text(reason: &Reason) -> String {
     evidence(
-        message(reason.code, ""),
+        message(reason.code, reason.detail.as_deref().unwrap_or("")),
         &reason.location,
         reason.origin.as_ref(),
     )
@@ -296,7 +307,7 @@ mod tests {
             ("progress.unknown", "use bounded work"),
             ("analysis.budget", "smaller helpers"),
             ("memory.alias-unknown", "separate owned inputs"),
-            ("ownership.loan", "end the conflicting borrow"),
+            ("ownership.loan", "exclusive borrow conflicts"),
             ("ownership.capture", "pass owned data"),
             ("rewrite.contract", "keep this call sequential"),
             ("sync.lock", "outside the locked section"),

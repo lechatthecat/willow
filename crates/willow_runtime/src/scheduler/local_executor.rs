@@ -154,7 +154,7 @@ pub extern "C" fn willow_local_executor_exit() {
         std::thread::current().id(),
         "local executor cleanup changed OS thread"
     );
-    let _cleanup = crate::panic_context::LocalExecutorCleanup::enter();
+    let _cleanup = crate::panic_context::StructuredTaskCleanup::enter();
     let children = std::mem::take(&mut *willow_abi::sync::recover_lock(scope.children.lock()));
     for &id in children.keys() {
         willow_sched_cancel(id);

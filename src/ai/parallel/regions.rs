@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Root {
     Parameter(usize),
+    /// Checked value-array parameter: no caller-visible writes through aliases.
+    ReadOnlyParameter(usize),
     Fresh(String),
     Stack(String),
     Field(Box<Root>, String),
@@ -16,7 +18,9 @@ pub(super) enum Root {
 impl Root {
     pub fn instantiate(&self, arguments: &[Self]) -> Self {
         match self {
-            Self::Parameter(i) => arguments.get(*i).cloned().unwrap_or(Self::Unknown),
+            Self::Parameter(i) | Self::ReadOnlyParameter(i) => {
+                arguments.get(*i).cloned().unwrap_or(Self::Unknown)
+            }
             Self::Field(owner, field) => owner.instantiate(arguments).field(field),
             Self::Index(owner, index) => owner.instantiate(arguments).index(*index),
             other => other.clone(),
@@ -29,7 +33,7 @@ impl Root {
     /// identities require their own proof, never an invented path identity.
     pub fn field(self, field: &str) -> Self {
         match self {
-            Self::Parameter(_) | Self::Fresh(_) | Self::Stack(_) => {
+            Self::Parameter(_) | Self::ReadOnlyParameter(_) | Self::Fresh(_) | Self::Stack(_) => {
                 Self::Field(Box::new(self), field.into())
             }
             Self::Immutable => Self::Immutable,
@@ -38,7 +42,7 @@ impl Root {
     }
     pub fn index(self, index: Option<i128>) -> Self {
         match self {
-            Self::Parameter(_) | Self::Fresh(_) | Self::Stack(_) => {
+            Self::Parameter(_) | Self::ReadOnlyParameter(_) | Self::Fresh(_) | Self::Stack(_) => {
                 Self::Index(Box::new(self), index)
             }
             Self::Immutable => Self::Immutable,
@@ -157,10 +161,18 @@ impl Footprint {
         }
     }
     pub fn parameters(&mut self) {
-        self.reads
-            .retain(|r, _| matches!(r.owner(), Root::Parameter(_) | Root::Unknown));
-        self.writes
-            .retain(|r, _| matches!(r.owner(), Root::Parameter(_) | Root::Unknown));
+        self.reads.retain(|r, _| {
+            matches!(
+                r.owner(),
+                Root::Parameter(_) | Root::ReadOnlyParameter(_) | Root::Unknown
+            )
+        });
+        self.writes.retain(|r, _| {
+            matches!(
+                r.owner(),
+                Root::Parameter(_) | Root::ReadOnlyParameter(_) | Root::Unknown
+            )
+        });
         self.evaluation_reads.clear();
         self.evaluation_writes.clear();
         self.loans.clear();
@@ -248,7 +260,9 @@ pub(super) fn reasons(
             )
         {
             work.region_access_visits += 1;
-            if !root.private() && !matches!(root, Root::Immutable) || escaped.contains(root.owner())
+            if !root.private()
+                && !matches!(root.owner(), Root::Immutable | Root::ReadOnlyParameter(_))
+                || escaped.contains(root.owner())
             {
                 let mut reason =
                     Reason::new("memory.alias-unknown", Certainty::Unknown, at.clone());

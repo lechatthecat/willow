@@ -1,0 +1,30 @@
+// Shared read-only array calls; both parallel commands can prepare ordered joins.
+import std::collections::Array;
+fn total(xs: Array<i64>) -> i64 {
+    let mut n = 0;
+    for i in 0..xs.len() { n = n + xs[i]; }
+    return n;
+}
+fn largest(xs: Array<i64>) -> i64 {
+    let mut n = 0;
+    for i in 0..xs.len() { if xs[i] > n { n = xs[i]; } }
+    return n;
+}
+fn count_even(xs: Array<i64>) -> i64 {
+    let mut n = 0;
+    for i in 0..xs.len() { if xs[i] % 2 == 0 { n = n + 1; } }
+    return n;
+}
+fn report(xs: Array<i64>) {
+    let t = total(xs);
+    let m = largest(xs);
+    let e = count_even(xs);
+    println(t); println(m); println(e);
+}
+fn overlapping(xs: Array<i64>) {
+    let t = spawn total(xs);
+    let m = spawn largest(xs);
+    let e = spawn count_even(xs);
+    println(t.join()); println(m.join()); println(e.join());
+}
+fn main() { let xs = [1, 2, 3, 4]; report(xs); overlapping(xs); }

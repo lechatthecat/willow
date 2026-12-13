@@ -26,6 +26,7 @@ macro_rules! free_builtins {
 
 free_builtins! {
     LocalExecutorEnter => ("$local_executor_enter", Some(rt::willow_local_executor_enter), Bool),
+    SharedArrayFinish => ("$shared_array_finish", Some(rt::willow_shared_array_finish), Void),
     LocalExecutorExit => ("$local_executor_exit", Some(rt::willow_local_executor_exit), Void),
     Format => ("format", None, String),
     Panic => ("panic", None, Never),

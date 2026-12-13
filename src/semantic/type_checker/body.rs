@@ -214,6 +214,8 @@ pub(super) struct BodyOutputs {
     errors: Vec<Diagnostic>,
     expr_types: IdMap<ExprId, Type>,
     reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
+    shared_array_spawns: crate::id_collections::IdSet<ExprId>,
+    array_loan_provenance: Vec<super::ArrayLoanProvenance>,
     enum_variant_resolutions: IdMap<ExprId, String>,
     pattern_resolutions: IdMap<PatternId, Pattern>,
     arm_leaves: HashMap<BodyId, bool>,
@@ -247,6 +249,8 @@ pub(crate) struct TypedBody {
     diagnostics: Vec<Diagnostic>,
     expr_types: IdMap<ExprId, Type>,
     reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
+    shared_array_spawns: crate::id_collections::IdSet<ExprId>,
+    array_loan_provenance: Vec<super::ArrayLoanProvenance>,
     enum_variant_resolutions: IdMap<ExprId, String>,
     pattern_resolutions: IdMap<PatternId, Pattern>,
     arm_leaves: HashMap<BodyId, bool>,
@@ -296,6 +300,8 @@ impl TypedBody {
             diagnostics: outputs.errors,
             expr_types: outputs.expr_types,
             reference_arg_modes: outputs.reference_arg_modes,
+            shared_array_spawns: outputs.shared_array_spawns,
+            array_loan_provenance: outputs.array_loan_provenance,
             enum_variant_resolutions: outputs.enum_variant_resolutions,
             pattern_resolutions: outputs.pattern_resolutions,
             arm_leaves: outputs.arm_leaves,
@@ -352,6 +358,9 @@ impl TypedBody {
     ) -> anyhow::Result<()> {
         unit.expr_types.extend(self.expr_types);
         unit.reference_arg_modes.extend(self.reference_arg_modes);
+        unit.shared_array_spawns.extend(self.shared_array_spawns);
+        unit.array_loan_provenance
+            .extend(self.array_loan_provenance);
         unit.enum_variant_resolutions
             .extend(self.enum_variant_resolutions);
         unit.pattern_resolutions.extend(self.pattern_resolutions);
@@ -569,6 +578,9 @@ impl TypeChecker {
             None => body.analysis_symbols,
         });
         self.reference_arg_modes.extend(body.reference_arg_modes);
+        self.shared_array_spawns.extend(body.shared_array_spawns);
+        self.array_loan_provenance
+            .extend(body.array_loan_provenance);
         self.enum_variant_resolutions
             .extend(body.enum_variant_resolutions);
         self.pattern_resolutions.extend(body.pattern_resolutions);
@@ -628,6 +640,14 @@ impl TypeChecker {
         use std::mem::swap;
         swap(&mut self.errors, &mut outputs.errors);
         swap(&mut self.expr_types, &mut outputs.expr_types);
+        swap(
+            &mut self.shared_array_spawns,
+            &mut outputs.shared_array_spawns,
+        );
+        swap(
+            &mut self.array_loan_provenance,
+            &mut outputs.array_loan_provenance,
+        );
         swap(&mut self.arm_leaves, &mut outputs.arm_leaves);
         swap(
             &mut self.reference_arg_modes,
@@ -938,11 +958,20 @@ mod tests {
         checker.expand_generics(program, &mut generics::FreshIds::default());
     }
 
-    fn compare_program(mut program: Program) -> (TypeChecker, Rc<BodyQueries>, Program) {
+    fn compare_program(program: Program) -> (TypeChecker, Rc<BodyQueries>, Program) {
+        compare_program_with_concurrency(program, false)
+    }
+
+    fn compare_program_with_concurrency(
+        mut program: Program,
+        enforce: bool,
+    ) -> (TypeChecker, Rc<BodyQueries>, Program) {
         let queries = queries(&mut program);
         let mut standalone = TypeChecker::new();
+        standalone.set_enforce_send_sync(enforce);
         standalone.check_program(&program);
         let mut cached = TypeChecker::new();
+        cached.set_enforce_send_sync(enforce);
         cached.set_body_queries(Rc::clone(&queries));
         cached.check_program(&program);
         cached.finish_body_queries().unwrap();
@@ -952,6 +981,11 @@ mod tests {
             "ordered diagnostics"
         );
         assert_map_eq(&cached.expr_types, &standalone.expr_types, "expr_types");
+        assert_eq!(cached.shared_array_spawns, standalone.shared_array_spawns);
+        assert_array_loan_provenance_equal(
+            &cached.array_loan_provenance,
+            &standalone.array_loan_provenance,
+        );
         assert_eq!(cached.arm_leaves, standalone.arm_leaves);
         assert_map_eq(
             &cached.reference_arg_modes,
@@ -1041,6 +1075,11 @@ mod tests {
             &unit.expr_types,
             &standalone.expr_types,
             "stored expr_types",
+        );
+        assert_eq!(unit.shared_array_spawns, standalone.shared_array_spawns);
+        assert_array_loan_provenance_equal(
+            &unit.array_loan_provenance,
+            &standalone.array_loan_provenance,
         );
         assert_map_eq(
             &unit.lambda_captures,
@@ -1568,6 +1607,64 @@ mod tests {
                 );
                 assert!(queries.stats().hits > 0);
             }
+        }
+    }
+
+    fn assert_array_loan_provenance_equal(
+        actual: &[super::super::ArrayLoanProvenance],
+        expected: &[super::super::ArrayLoanProvenance],
+    ) {
+        // Lambda artifacts are spliced in source order; standalone checking
+        // completes children before their parent. Group order carries no meaning.
+        let mut actual: Vec<_> = actual.iter().collect();
+        let mut expected: Vec<_> = expected.iter().collect();
+        actual.sort_unstable_by_key(|group| group.expressions[0].0);
+        expected.sort_unstable_by_key(|group| group.expressions[0].0);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn shared_array_cleanup_facts_survive_body_cache_replay() {
+        let (checker, _, _) = compare_program_with_concurrency(
+            parse(
+                "import std::collections::Array; fn read(xs:Array<i64>)->i64{return xs.len();} fn report(xs:Array<i64>){let a=spawn read(xs);let b=spawn read(xs);a.join();b.join();}",
+            ),
+            true,
+        );
+        assert!(
+            checker
+                .errors
+                .iter()
+                .all(|d| d.severity != crate::diagnostics::Severity::Error),
+            "{:?}",
+            checker.errors
+        );
+        assert_eq!(checker.shared_array_spawns.len(), 2);
+    }
+
+    #[test]
+    fn shared_array_whole_body_provenance_survives_cache_replay() {
+        for tail in ["ys[0]=2;", "let keep=||xs.len();"] {
+            let (checker, _, _) = compare_program_with_concurrency(
+                parse(&format!(
+                    "import std::collections::Array;fn read(xs:Array<i64>)->i64{{return xs.len();}}fn report(xs:Array<i64>,ys:&mut Array<i64>){{let a=read(xs);let b=read(xs);{tail}}}"
+                )),
+                true,
+            );
+            assert!(
+                checker
+                    .errors
+                    .iter()
+                    .all(|d| d.severity != crate::diagnostics::Severity::Error),
+                "{:?}",
+                checker.errors
+            );
+            assert!(
+                checker
+                    .array_loan_provenance
+                    .iter()
+                    .any(|g| g.blocked && g.expressions.len() >= 2)
+            );
         }
     }
 

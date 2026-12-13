@@ -120,7 +120,7 @@ fn parallel_shared_engine_verdicts_and_witnesses() {
         (
             "same_array",
             "fn f(a:Array<i64>){let n=a.len();} fn subject(){let a=[0];f(a);f(a);}",
-            "blocked",
+            "proven",
         ),
         ("println", "fn subject(){println(1);println(2);}", "blocked"),
         (
@@ -214,7 +214,6 @@ fn parallel_shared_engine_verdicts_and_witnesses() {
                 assert_eq!(verdict, expected, "{name}: {candidate}");
                 let required_reason = match name {
                     "shared_mutex" => Some("LOCK_CONTEXT"),
-                    "same_array" => Some("LOAN_CONFLICT"),
                     "println" => Some("IO_ORDER"),
                     "data_dependence" => Some("DATA_DEPENDENCY"),
                     _ => None,
@@ -2381,5 +2380,444 @@ fn parallel_std_builtin_returned_optional_scalars() {
             .unwrap();
         assert_eq!(pairs.len(), 1, "{report}");
         assert_eq!(pairs[0]["rewrite_safety"], "proven", "{report}");
+    }
+}
+
+#[test]
+fn parallel_readonly_array_verdicts_and_write_witnesses() {
+    let readers = "fn read(xs:Array<i64>)->i64{return xs.len();} fn forward(xs:Array<i64>)->i64{return read(xs);} fn write(xs:&mut Array<i64>){xs[0]=2;}";
+    let cases = [
+        (
+            "parameter",
+            "fn subject(xs:Array<i64>){let a=read(xs);let b=read(xs);}",
+            true,
+        ),
+        (
+            "local",
+            "fn subject(){let xs=[1];let a=read(xs);let b=read(xs);}",
+            true,
+        ),
+        (
+            "empty",
+            "fn subject(){let xs:Array<i64>=[];let a=read(xs);let b=read(xs);}",
+            true,
+        ),
+        (
+            "alias",
+            "fn subject(){let xs=[1];let ys=xs;let a=read(xs);let b=read(ys);}",
+            true,
+        ),
+        (
+            "parameter_alias",
+            "fn subject(xs:Array<i64>){let ys=xs;let a=read(xs);let b=read(ys);}",
+            true,
+        ),
+        (
+            "three",
+            "fn subject(xs:Array<i64>){let a=read(xs);let b=read(xs);let c=read(xs);}",
+            true,
+        ),
+        (
+            "forward",
+            "fn subject(xs:Array<i64>){let a=forward(xs);let b=read(xs);}",
+            true,
+        ),
+        (
+            "different_parameters",
+            "fn subject(xs:Array<i64>,ys:Array<i64>){let a=read(xs);let b=read(ys);}",
+            true,
+        ),
+        (
+            "mutable_binding_readers",
+            "fn subject(){let mut xs=[1];let a=read(xs);let b=read(xs);}",
+            true,
+        ),
+        (
+            "duplicate_argument",
+            "fn both(xs:Array<i64>,ys:Array<i64>)->i64{return xs.len()+ys.len();} fn subject(xs:Array<i64>){let a=both(xs,xs);let b=read(xs);}",
+            true,
+        ),
+        (
+            "strings",
+            "fn text(xs:Array<String>)->i64{return xs.len();} fn subject(xs:Array<String>){let a=text(xs);let b=text(xs);}",
+            true,
+        ),
+        (
+            "generic",
+            "fn size<T>(xs:Array<T>)->i64{return xs.len();} fn subject(xs:Array<i64>){let a=size(xs);let b=size(xs);}",
+            true,
+        ),
+        (
+            "write_left",
+            "fn subject(){let mut xs=[1];write(&mut xs);let b=read(xs);}",
+            false,
+        ),
+        (
+            "write_right",
+            "fn subject(){let mut xs=[1];let a=read(xs);write(&mut xs);}",
+            false,
+        ),
+        (
+            "both_write",
+            "fn subject(){let mut xs=[1];write(&mut xs);write(&mut xs);}",
+            false,
+        ),
+        (
+            "unused_mut_loan",
+            "fn loan(xs:&mut Array<i64>){} fn subject(){let mut xs=[1];loan(&mut xs);let b=read(xs);}",
+            false,
+        ),
+        (
+            "mutating_method",
+            "fn subject(){let xs=[1];xs.push(2);let b=read(xs);}",
+            false,
+        ),
+        (
+            "field",
+            "class Holder{pub xs:Array<i64>;} fn subject(h:Holder){let a=read(h.xs);let b=read(h.xs);}",
+            false,
+        ),
+        (
+            "field_alias",
+            "class Holder{pub xs:Array<i64>;} fn subject(h:Holder){let xs=h.xs;let a=read(xs);let b=read(xs);}",
+            false,
+        ),
+        (
+            "nested_mutable",
+            "fn rows(xs:Array<Array<i64>>)->i64{return xs.len();} fn subject(xs:Array<Array<i64>>){let a=rows(xs);let b=rows(xs);}",
+            false,
+        ),
+        (
+            "returned_alias",
+            "fn same(xs:Array<i64>)->Array<i64>{return xs;} fn subject(){let xs=same([1]);let a=read(xs);let b=read(xs);}",
+            false,
+        ),
+        (
+            "escaped_capture",
+            "fn subject(){let xs=[1];let keep=||xs.len();let a=read(xs);let b=read(xs);}",
+            false,
+        ),
+        (
+            "io",
+            "fn noisy(xs:Array<i64>)->i64{println(1);return xs.len();} fn subject(xs:Array<i64>){let a=noisy(xs);let b=read(xs);}",
+            false,
+        ),
+        (
+            "mutable_parameter",
+            "fn subject(xs:&mut Array<i64>){let a=read(xs);let b=read(xs);}",
+            false,
+        ),
+        (
+            "conditional_parameter_operand",
+            "fn subject(xs:Array<i64>){let a=read(true?xs:xs);let b=read(xs);}",
+            false,
+        ),
+        (
+            "unused_readonly_parameter",
+            "fn ignore(xs:Array<i64>)->i64{return 1;} fn subject(xs:Array<i64>){let a=ignore(xs);let b=ignore(xs);}",
+            true,
+        ),
+    ];
+    for (name, body, eligible) in cases {
+        let source = format!("import std::collections::Array; {readers} {body} fn main(){{}}");
+        let fixture = Fixture::new(&source);
+        let out = fixture.run(&[
+            "suggest",
+            "parallel",
+            "subject",
+            "--source",
+            "main.wi",
+            "--format",
+            "json",
+            "--all",
+            "--explain",
+            "--include-unknown",
+        ]);
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let candidates = report["result"]["candidates"].as_array().unwrap();
+        let candidate = candidates.last().expect(name);
+        assert_eq!(
+            candidate["eligibility"],
+            if eligible { "ELIGIBLE" } else { "BLOCKED" },
+            "{name}: {candidate}"
+        );
+        let graph = fixture.query("subject", &[]);
+        let pair = graph["result"]["extended"]["opportunities"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            pair["rewrite_safety"],
+            if eligible { "proven" } else { "blocked" },
+            "{name}: {pair}"
+        );
+        assert_eq!(pair["edit_available"], eligible, "{name}");
+        if eligible {
+            validate_readonly_candidate(&fixture, &report, candidate, name);
+        }
+        if name.starts_with("write_") || name == "unused_mut_loan" {
+            let obligation = candidate["obligations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["reason_code"] == "LOAN_CONFLICT")
+                .unwrap();
+            let start = obligation["witness"]["start"].as_u64().unwrap() as usize;
+            assert!(source[..start].ends_with("&mut "), "{name}: {obligation}");
+            for command in [
+                vec!["parallel", "subject"],
+                vec!["suggest", "parallel", "subject"],
+            ] {
+                let mut args = command;
+                args.extend(["--source", "main.wi", "--all", "--explain"]);
+                let out = fixture.run(&args);
+                let human = String::from_utf8(out.stdout).unwrap();
+                assert!(
+                    human.contains("&mut") && !human.contains("disjoint fields"),
+                    "{name}: {human}"
+                );
+            }
+        }
+    }
+}
+
+fn validate_readonly_candidate(fixture: &Fixture, report: &Value, candidate: &Value, name: &str) {
+    let prepared = fixture.run(&[
+        "suggest",
+        "parallel",
+        "--source",
+        "main.wi",
+        "--format",
+        "json",
+        "--revision",
+        report["revision"].as_str().unwrap(),
+        "--prepare",
+        candidate["id"].as_str().unwrap(),
+    ]);
+    assert!(
+        prepared.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    let prepared: Value = serde_json::from_slice(&prepared.stdout).unwrap();
+    let transaction = prepared["result"]["transaction"].as_str().unwrap();
+    let validated = fixture.run(&["edit", "validate", "--transaction", transaction]);
+    assert!(
+        validated.status.success(),
+        "{name}: {} {}",
+        String::from_utf8_lossy(&validated.stdout),
+        String::from_utf8_lossy(&validated.stderr)
+    );
+}
+
+#[test]
+fn parallel_readonly_array_whole_body_provenance_matches_edit_validation() {
+    let reads = "let a=read(xs);let b=read(xs);";
+    for (name, signature, prefix, suffix, eligible) in [
+        (
+            "mutable_input_after",
+            "xs:Array<i64>,ys:&mut Array<i64>",
+            "",
+            "ys[0]=2;",
+            false,
+        ),
+        (
+            "mutable_input_before",
+            "xs:Array<i64>,ys:&mut Array<i64>",
+            "ys[0]=2;",
+            "",
+            false,
+        ),
+        (
+            "unused_mutable_input",
+            "xs:Array<i64>,ys:&mut Array<i64>",
+            "",
+            "",
+            true,
+        ),
+        (
+            "object_input_after",
+            "xs:Array<i64>,holder:Holder",
+            "",
+            "println(holder.xs.len());",
+            false,
+        ),
+        (
+            "object_input_before",
+            "xs:Array<i64>,holder:Holder",
+            "println(holder.xs.len());",
+            "",
+            false,
+        ),
+        (
+            "unused_object_input",
+            "xs:Array<i64>,holder:Holder",
+            "",
+            "",
+            true,
+        ),
+        (
+            "parameter_capture_before",
+            "xs:Array<i64>",
+            "let keep=||xs.len();",
+            "",
+            false,
+        ),
+        (
+            "parameter_capture_after",
+            "xs:Array<i64>",
+            "",
+            "let keep=||xs.len();",
+            false,
+        ),
+        (
+            "local_capture_before",
+            "",
+            "let xs=[1];let keep=||xs.len();",
+            "",
+            false,
+        ),
+        (
+            "local_capture_after",
+            "",
+            "let xs=[1];",
+            "let keep=||xs.len();",
+            false,
+        ),
+        (
+            "parameter_alias_capture",
+            "xs:Array<i64>",
+            "let ys=xs;",
+            "let keep=||ys.len();",
+            false,
+        ),
+        (
+            "local_alias_capture",
+            "",
+            "let xs=[1];let ys=xs;",
+            "let keep=||ys.len();",
+            false,
+        ),
+        (
+            "conditional_parameter_capture",
+            "xs:Array<i64>",
+            "",
+            "if true {let keep=||xs.len();}",
+            false,
+        ),
+        (
+            "conditional_local_capture",
+            "",
+            "let xs=[1];",
+            "if true {let keep=||xs.len();}",
+            false,
+        ),
+        (
+            "retaining_call_after",
+            "xs:Array<i64>",
+            "",
+            "let alias=retain(xs);",
+            false,
+        ),
+        (
+            "nonretaining_call_after",
+            "xs:Array<i64>",
+            "",
+            "let c=read(xs);",
+            true,
+        ),
+        (
+            "local_unrelated_object_after",
+            "holder:Holder",
+            "let xs=[1];",
+            "println(holder.xs.len());",
+            true,
+        ),
+        (
+            "local_capture_new_value",
+            "",
+            "let mut xs=[1];",
+            "xs=[2];let keep=||xs.len();",
+            true,
+        ),
+    ] {
+        let source = format!(
+            "import std::collections::Array;class Holder{{pub xs:Array<i64>;}}fn read(xs:Array<i64>)->i64{{return xs.len();}}fn retain(xs:Array<i64>)->Array<i64>{{return xs;}}fn subject({signature}){{{prefix}{reads}{suffix}}}fn main(){{}}"
+        );
+        let fixture = Fixture::new(&source);
+        let out = fixture.run(&[
+            "suggest",
+            "parallel",
+            "subject",
+            "--source",
+            "main.wi",
+            "--format",
+            "json",
+            "--all",
+            "--explain",
+        ]);
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let candidate = &report["result"]["candidates"][0];
+        assert_eq!(
+            candidate["eligibility"],
+            if eligible { "ELIGIBLE" } else { "BLOCKED" },
+            "{name}: {report}"
+        );
+        let graph = fixture.query("subject", &[]);
+        let pair = &graph["result"]["extended"]["opportunities"][0];
+        assert_eq!(
+            pair["rewrite_safety"],
+            if eligible { "proven" } else { "blocked" },
+            "{name}: {graph}"
+        );
+        assert_eq!(pair["edit_available"], eligible, "{name}");
+        if eligible {
+            validate_readonly_candidate(&fixture, &report, candidate, name);
+        } else {
+            let prepared = fixture.run(&[
+                "suggest",
+                "parallel",
+                "--source",
+                "main.wi",
+                "--format",
+                "json",
+                "--revision",
+                report["revision"].as_str().unwrap(),
+                "--prepare",
+                candidate["id"].as_str().unwrap(),
+            ]);
+            assert!(
+                !prepared.status.success(),
+                "blocked edit must not prepare: {name}"
+            );
+            // Independently check the overlapping shape rejected by provenance.
+            // This exercises edit/checker agreement without bypassing edit policy.
+            fs::write(
+                fixture.0.join("main.wi"),
+                source.replace(
+                    reads,
+                    "let ta=spawn read(xs);let tb=spawn read(xs);let a=ta.join();let b=tb.join();",
+                ),
+            )
+            .unwrap();
+            let checked = fixture.run(&["check", "main.wi"]);
+            assert!(
+                !checked.status.success()
+                    && String::from_utf8_lossy(&checked.stderr).contains("E2402"),
+                "{name}: {}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
     }
 }

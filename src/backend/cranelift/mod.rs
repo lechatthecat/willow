@@ -1670,6 +1670,9 @@ struct SuspensionState {
     /// Set while initializing an explicit same-task callee frame instead of
     /// publishing a spawned task.
     initializing_callee: bool,
+    /// Publishing a frame must finish registering its lexical loan cleanup
+    /// before a pending cancellation can unwind the parent.
+    publishing_task: bool,
     local_spawn: bool,
 }
 

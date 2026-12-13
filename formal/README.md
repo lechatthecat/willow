@@ -33,13 +33,13 @@ for permission to share it concurrently. These are structural judgments:
 
 These rules describe capabilities, not Rust trait implementations. A scalar
 capture copies its value and requires S. A shared GC-reference capture requires
-Y, unless an exclusive transfer or loan is established. Send alone does not
+Y, unless an exclusive transfer or loan, or the restricted read-only array loan below, is established. Send alone does not
 authorize concurrent use of an Array. Mutex/Channel assume exclusive payload
 access or ownership transfer; RwLock assumes reader sharing, hence its stronger
 payload condition. FrozenArray assumes its contents cannot be replaced through
 a mutable alias; nested elements must themselves satisfy the predicate.
 
-For loans, each heap object `o` has independent permissions
+For exclusive loans, each heap object `o` has independent permissions
 `(P_o, C_o,1, C_o,2)` for the parent and two child tasks. Variables map to
 object identities; directed containment edges describe references stored in
 objects. `R(v)` is the reflexive transitive reachable set of variable `v`.
@@ -87,8 +87,10 @@ The independent oracle uses directed graph traversal and permission bitsets,
 without production ownership structures, union-find or loan-interval helpers.
 A source differential checks `rejected iff conflict` for 10,024 two-task
 straight-line programs. The ten binding shapes use `a = [1]`, `b = a | [2]`,
-and `c = a | b | [3] | [a] | [b]`, with `edit(Array<i64>)` and
-`editn(Array<Array<i64>>)` children. All 9 pairs of loan variables and all 100
+and `c = a | b | [3] | [a] | [b]`, with `edit(Array<i64>)` and `editn(Array<Array<i64>>)` children. These
+exclusive-loan cases pass each argument as `true ? a : a`: both branches
+retain the same modeled identity, while sharing requires a direct variable
+operand. Shared direct-variable loans have their own differential below. All 9 pairs of loan variables and all 100
 pairs of start/join intervals around three parent accesses are enumerated:
 `10 * 9 * 100 = 9,000` cases. Access variables and read/write choices use a
 fixed xorshift seed; 1,024 further samples have five accesses. Events at the
@@ -108,7 +110,7 @@ rejection and excess rejection counts are pinned separately for each corpus.
 
 | Conservative corpus | Accepted | Conflicting/rejected | Excess rejection |
 | --- | ---: | ---: | ---: |
-| Branch/rebinding | 216 | 64 | 8 |
+| Branch/rebinding | 220 | 64 | 4 |
 | Loop | 116 | 128 | 116 |
 | Sending | 232 | 128 | 0 |
 
@@ -147,6 +149,47 @@ interprocedural escapes, cancellation/scopes, or infinite loops. Their
 implementation remains a refinement assumption, with focused tests providing
 additional evidence. Conditional on these assumptions, the inductive
 capability argument extends object by object; it does not prove the assumptions.
+
+## Shared read-only array task loans
+
+An ordinary by-value `Array<T>` parameter is a read capability when `Y(T)`
+holds. This does not make `Array<T>` Sync: replacement, resize and mutation
+through an alias still require exclusive access. A direct local task binding
+may lend an unescaped private array, or such a read-only parameter, to a known
+nonretaining callee. Explicit references, mutable parameters, field-derived
+arrays, escaped aliases and mutable element graphs do not gain this permission.
+Receiver loans keep the exclusive rules above.
+
+For each array identity `o`, extend the machine with a set `R_o` of live reader
+tasks. Starting a read loan adds one task to that set; aliases name the same
+set. Another read loan may coexist. A parent write or exclusive transfer
+requires `R_o` empty. A reader has no write capability. Completing one reader
+removes only its entry. Cancellation requests do not change the set. Thus no
+writer can overlap any reader, by induction on start, request and completion.
+The compiler conservatively also excludes ordinary parent accesses while the
+loan is live; only checked read-loan arguments may overlap. This strengthens
+the model's write exclusion without granting new access.
+
+A compiler-owned lexical cleanup captures each task handle when it is created.
+The task publication operation completes capture registration before observing
+pending parent cancellation. An unconditional join can discharge the loan early;
+otherwise every scope exit (including return, break, continue, panic and parent
+cancellation) requests child cancellation and waits for terminal completion.
+The handle remains rooted until then. Cleanup suppresses parent cancellation
+while draining and preserves an active parent panic; it does not observe or
+replace it with the child's result. A later join still observes that result.
+A rebound user handle cannot replace the cleanup's captured handle. This is a
+lifetime guarantee, not a termination guarantee for native noncooperative work.
+Implicit cleanup contributes a suspension effect, including to lock checks.
+
+`core_model_shared_array_readers_and_terminal_release` checks 160 generated
+programs against an independent two-reader identity model: disjoint/aliased
+arrays, both reader selections, both completion orders, five write positions
+and both write targets. Every cancellation request preserves permissions;
+only completion restores writes. Native tests in `tests/shared_array_loans.rs`
+exercise scope exit, early return, loop exits, panic, cancellation and GC with
+one and four workers. They are refinement evidence for the lowering/runtime
+assumptions, not an exhaustive proof of arbitrary scheduling or heap graphs.
 
 ## E2604: absence of modeled waits while holding a lexical lock
 
@@ -371,8 +414,8 @@ arbitrary inputs: each source comparison additionally runs the production
 semantic checker once on the stated bounded program. No backend or runtime
 work is added to production.
 
-The loan checks invoke the compiler 11,272 times (10,024 two-task traces,
-240 retained traces, and 1,008 conservative traces), below a fixed 20,000
+The loan checks invoke the compiler 11,432 times (10,024 exclusive two-task traces,
+240 retained traces, 1,008 conservative traces and 160 shared-reader traces), below a fixed 20,000
 budget. For N objects, V variables, E containment edges, T child slots and
 S reachable permission states, caching each variable's reachability costs
 O(V(N+E)) time. The fixed-point traversal checks V*T lends and T joins per

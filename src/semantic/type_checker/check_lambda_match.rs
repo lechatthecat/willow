@@ -426,10 +426,6 @@ impl TypeChecker {
             LambdaBody::Expr(expr) => crate::parser::iter::AstEvent::Expr(expr),
             LambdaBody::Block(block) => crate::parser::iter::AstEvent::Block(block),
         });
-        self.check_transfer_ownership(match &l.body {
-            LambdaBody::Expr(expr) => crate::parser::iter::AstEvent::Expr(expr),
-            LambdaBody::Block(block) => crate::parser::iter::AstEvent::Block(block),
-        });
         let capture_declarations = std::mem::replace(
             &mut self.local.current_capture_declarations,
             self.lambda_captures
@@ -611,6 +607,12 @@ impl TypeChecker {
                 }
             }
         };
+        // Keep parameter capabilities visible to the ownership audit. In
+        // particular, a lambda's read-only array parameter can lend to readers.
+        self.check_transfer_ownership(match &l.body {
+            LambdaBody::Expr(expr) => crate::parser::iter::AstEvent::Expr(expr),
+            LambdaBody::Block(block) => crate::parser::iter::AstEvent::Block(block),
+        });
         self.local.current_capture_declarations = saved_capture_declarations;
         self.local.lexical_block_depth = saved_block_depth;
         self.local.current_return_type = saved_ret_ty;

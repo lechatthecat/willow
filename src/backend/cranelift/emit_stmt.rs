@@ -1449,7 +1449,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
         // Cancellation is sticky even through functions whose panic summary
         // is empty, and is intentionally independent of recoverable panics.
-        self.emit_sync_cancel_check();
+        // A task constructor executes no user body and cannot suspend. Leave
+        // cancellation pending until its handle/cleanup is registered; the next
+        // call, loop poll or scope cleanup observes it. Argument evaluation has
+        // already finished outside this publication bracket.
+        if !self.suspension.publishing_task {
+            self.emit_sync_cancel_check();
+        }
         if let Some(depth_before) = depth_before {
             self.emit_panic_depth_check(depth_before);
         }

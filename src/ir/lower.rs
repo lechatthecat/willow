@@ -76,6 +76,7 @@ pub struct SemanticFacts<'a> {
     pub static_call_classes: &'a IdMap<ExprId, crate::semantic::ids::TypeId>,
     pub builtin_calls: &'a crate::semantic::intrinsics::BuiltinCalls,
     pub lambda_captures: &'a IdMap<ExprId, Vec<LambdaCapture>>,
+    pub shared_array_spawns: &'a crate::id_collections::IdSet<ExprId>,
 }
 
 impl<'a> SemanticFacts<'a> {
@@ -92,6 +93,7 @@ impl<'a> SemanticFacts<'a> {
             static_call_classes: &checker.static_call_classes,
             builtin_calls: &checker.builtin_calls,
             lambda_captures: &checker.lambda_captures,
+            shared_array_spawns: &checker.shared_array_spawns,
         }
     }
 
@@ -111,6 +113,7 @@ impl<'a> SemanticFacts<'a> {
             static_call_classes: Some(self.static_call_classes),
             builtin_calls: Some(self.builtin_calls),
             lambda_captures: Some(self.lambda_captures),
+            shared_array_spawns: Some(self.shared_array_spawns),
         }
     }
 
@@ -213,6 +216,7 @@ pub struct PartialCheckerTables<'a> {
     /// checker knows this: capture is decided by
     /// name resolution, which the AST does not record.
     pub lambda_captures: Option<&'a IdMap<ExprId, Vec<LambdaCapture>>>,
+    pub shared_array_spawns: Option<&'a crate::id_collections::IdSet<ExprId>>,
 }
 
 #[willow_continuations::methods(normalize)]
@@ -411,6 +415,7 @@ pub fn lower_program_with_partial(
                 normalized_types: tables.normalized_types.reborrow(),
                 static_call_classes: tables.static_call_classes,
                 lambda_captures: tables.lambda_captures,
+                shared_array_spawns: tables.shared_array_spawns,
             },
             &|_| false,
         );
@@ -1384,11 +1389,54 @@ fn lower_block(
             });
             continue;
         }
-        out.push(lower_stmt(stmt, ctx)?);
+        let lowered = lower_stmt(stmt, ctx)?;
+        let cleanup = shared_array_cleanup(stmt, &lowered, ctx);
+        out.push(lowered);
+        out.extend(cleanup);
     }
     ctx.pop_scope();
     ctx.deferred_callees.skipped = enclosing_skipped;
     Ok(out)
+}
+
+/// Capture the task handle at registration, so later rebinding cannot lose the
+/// loan's cleanup. Existing lexical defer lowering covers return, panic and cancel.
+fn shared_array_cleanup(stmt: &Stmt, lowered: &HirStmt, ctx: &mut LowerCtx) -> Option<HirStmt> {
+    let Stmt::Let(binding) = stmt else {
+        return None;
+    };
+    if !ctx
+        .tables
+        .shared_array_spawns
+        .is_some_and(|sites| sites.contains(&binding.init.id()))
+    {
+        return None;
+    }
+    let HirStmt::Let { name, ty, span, .. } = lowered else {
+        unreachable!("checked loan binding");
+    };
+    let id = HirDeferId(ctx.next_defer_id);
+    ctx.next_defer_id = ctx
+        .next_defer_id
+        .checked_add(1)
+        .expect("too many defer sites");
+    Some(HirStmt::Defer {
+        id,
+        body: HirDeferBody::Expr(HirExpr {
+            kind: HirExprKind::Call {
+                callee: crate::semantic::intrinsics::FreeBuiltin::SharedArrayFinish.function_id(),
+                binding: HirCallBinding::Function,
+                args: vec![HirExpr {
+                    kind: HirExprKind::Var(name.clone()),
+                    ty: ty.clone(),
+                    span: *span,
+                }],
+            },
+            ty: Type::Void,
+            span: *span,
+        }),
+        span: *span,
+    })
 }
 
 #[willow_continuations::function(
@@ -1569,7 +1617,10 @@ fn lower_stmt(stmt: &Stmt, ctx: &mut LowerCtx) -> Result<HirStmt, Diagnostic> {
             let enclosing_skipped = ctx.deferred_callees.skipped;
             let mut body = Vec::with_capacity(l.body.stmts.len());
             for stmt in &l.body.stmts {
-                body.push(lower_stmt(stmt, ctx)?);
+                let lowered = lower_stmt(stmt, ctx)?;
+                let cleanup = shared_array_cleanup(stmt, &lowered, ctx);
+                body.push(lowered);
+                body.extend(cleanup);
             }
             ctx.deferred_callees.skipped = enclosing_skipped;
             ctx.pop_scope();

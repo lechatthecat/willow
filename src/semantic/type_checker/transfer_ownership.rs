@@ -18,6 +18,17 @@ use crate::compiler_db::effects::{ConditionalOwnership, LoanRetention, TaskMetho
 use crate::semantic::builtin_constructors::BuiltinConstructor;
 use crate::semantic::ids::FunctionId;
 
+/// Whole-body provenance for prospective shared-array task arguments. Queries
+/// resolve conditional retention with the same interprocedural facts as loans.
+/// Expressions share a component record instead of copying its callee set.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArrayLoanProvenance {
+    pub expressions: Vec<(ExprId, Span)>,
+    pub blocked: bool,
+    pub witness: Option<Span>,
+    pub retainers: Vec<(FunctionId, Span)>,
+}
+
 /// Semantic identity for ownership findings, independent of diagnostic prose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum OwnershipReason {
@@ -121,6 +132,8 @@ struct Graph {
     scope_value: Vec<bool>,
     ranks: Vec<u8>,
     borrowed: Vec<bool>,
+    /// Borrowed storage that is not a checked read-only array parameter.
+    unshareable_borrow: Vec<bool>,
     /// A reference call replaced this value without a checked points-to identity.
     reference_unknown: Vec<bool>,
     escaped: Vec<bool>,
@@ -169,7 +182,13 @@ struct LoanScope {
 #[derive(Default)]
 struct OwnershipState {
     graph: Graph,
+    array_loan_values: Vec<(ExprId, usize, Span)>,
     pending_bindings: HashMap<usize, ExprId>,
+    shared_spawn_bindings: IdSet<ExprId>,
+    lock_depth: u32,
+    match_scrutinees: IdSet<ExprId>,
+    shared_reads: HashSet<Span>,
+    region_ends: HashMap<usize, usize>,
     /// Captured mutable slots cannot be replaced by a new local value version.
     captured_bindings: HashSet<usize>,
     /// Possible sources of object-slot replacement values, retained for escape checks.
@@ -224,9 +243,188 @@ struct Loan {
     /// Innermost loop when the loan started; the value must belong to it.
     loop_id: usize,
     region: Option<usize>,
+    shared: bool,
 }
 
 impl OwnershipState {
+    fn array_loan_provenance(&mut self) -> Vec<ArrayLoanProvenance> {
+        if self.array_loan_values.is_empty() {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        ARRAY_PROVENANCE_VISITS.with(|count| {
+            count.set(
+                count.get()
+                    + self.graph.parents.len()
+                    + self.graph.values.len()
+                    + self.graph.uses.len()
+                    + self.graph.escapes.len()
+                    + self.array_loan_values.len(),
+            )
+        });
+        // A future borrowed shared loan consolidates all expression-backed
+        // borrowed components, including inputs used after the proposed pair.
+        // Project this without changing ordinary-call ownership or diagnostics.
+        let roots: Vec<_> = (0..self.graph.parents.len())
+            .map(|id| self.graph.root(id))
+            .collect();
+        let key = |value: usize| {
+            let root = roots[value];
+            if self.graph.borrowed[root] {
+                usize::MAX
+            } else {
+                root
+            }
+        };
+        let mut indices = HashMap::new();
+        let mut result = Vec::<ArrayLoanProvenance>::new();
+        for &(expr, value, span) in &self.array_loan_values {
+            let index = *indices.entry(key(value)).or_insert_with(|| {
+                result.push(ArrayLoanProvenance::default());
+                result.len() - 1
+            });
+            result[index].expressions.push((expr, span));
+        }
+        for &value in self.graph.values.values() {
+            let Some(&index) = indices.get(&key(value)) else {
+                continue;
+            };
+            let root = roots[value];
+            result[index].blocked |= self.graph.unshareable_borrow[root]
+                || self.graph.unconditional_escaped[root]
+                || self.graph.loan_unsupported[root]
+                || self.graph.locks[root].is_some();
+        }
+        for &(value, _, span) in &self.graph.uses {
+            let root = roots[value];
+            if (self.graph.unshareable_borrow[root] || self.graph.locks[root].is_some())
+                && let Some(&index) = indices.get(&key(value))
+            {
+                result[index].witness.get_or_insert(span);
+            }
+        }
+        let mut retained = HashSet::new();
+        for escape in &self.graph.escapes {
+            let Some(&index) = indices.get(&key(escape.value)) else {
+                continue;
+            };
+            if let Some(callee) = escape.callee {
+                if retained.insert((index, callee)) {
+                    result[index].retainers.push((callee, escape.span));
+                }
+            } else {
+                result[index].witness = Some(escape.span);
+            }
+        }
+        result
+    }
+
+    fn enter_control(&mut self, event: AstEvent<'_>) {
+        if let AstEvent::Expr(Expr {
+            kind: ExprKind::Match { data },
+            ..
+        }) = event
+        {
+            self.match_scrutinees.insert(data.scrutinee.id());
+        }
+        match event {
+            AstEvent::Expr(expr) if self.match_scrutinees.contains(&expr.id()) => {
+                self.conditional -= 1
+            }
+            _ => {}
+        }
+        match event {
+            AstEvent::Stmt(Stmt::If(_) | Stmt::While(_) | Stmt::For(_))
+            | AstEvent::Expr(
+                Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Select { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Ternary { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Binary { .. },
+                    ..
+                },
+            ) => self.conditional += 1,
+            AstEvent::ExitStmt(Stmt::If(_) | Stmt::While(_) | Stmt::For(_))
+            | AstEvent::ExitExpr(
+                Expr {
+                    kind: ExprKind::Match { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Select { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Ternary { .. },
+                    ..
+                }
+                | Expr {
+                    kind: ExprKind::Binary { .. },
+                    ..
+                },
+            ) => self.conditional -= 1,
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn record_counts(&self) {
+        COUNTS.with(|counts| {
+            counts.set((
+                self.graph.ticks,
+                self.graph.parents.len(),
+                self.graph.root_steps,
+            ))
+        });
+        TOTAL_COUNTS.with(|counts| {
+            let (ticks, nodes, roots) = counts.get();
+            counts.set((
+                ticks + self.graph.ticks,
+                nodes + self.graph.parents.len(),
+                roots + self.graph.root_steps,
+            ));
+        });
+    }
+
+    fn merge_borrowed_inputs(&mut self) {
+        // Borrowed inputs can name the same externally owned storage. A
+        // read-only parameter is safe to share only if every possibly aliased
+        // capability used by this body is also read-only. Resolve this once,
+        // rather than compare each access with every external loan.
+        if self.loans.iter().any(|loan| {
+            loan.shared && {
+                let root = self.graph.root(loan.value);
+                self.graph.borrowed[root]
+            }
+        }) {
+            let mut external = None;
+            // Scalar bindings also have bookkeeping nodes, but cannot alias
+            // array storage. Only expression-backed ownership values qualify.
+            // Temporarily move the index to avoid copying it during reduction.
+            let values = std::mem::take(&mut self.graph.values);
+            for &value in values.values() {
+                let root = self.graph.root(value);
+                if self.graph.borrowed[root] {
+                    if let Some(previous) = external {
+                        self.graph.join(previous, root);
+                    } else {
+                        external = Some(root);
+                    }
+                }
+            }
+            self.graph.values = values;
+        }
+    }
+
     fn expose_reference_inputs(&mut self) {
         // Capturing an uncertain replacement can retain any input of a reference
         // call. Collapse that uncertainty once per body; never rescan every
@@ -319,6 +517,7 @@ impl Graph {
         self.scope_identity.push(ScopeIdentity::Unknown);
         self.scope_value.push(false);
         self.borrowed.push(borrowed);
+        self.unshareable_borrow.push(borrowed);
         self.reference_unknown.push(false);
         self.escaped.push(false);
         self.unconditional_escaped.push(false);
@@ -359,6 +558,7 @@ impl Graph {
             _ => ScopeIdentity::Ambiguous,
         };
         self.borrowed[a] |= self.borrowed[b];
+        self.unshareable_borrow[a] |= self.unshareable_borrow[b];
         self.reference_unknown[a] |= self.reference_unknown[b];
         self.escaped[a] |= self.escaped[b];
         self.unconditional_escaped[a] |= self.unconditional_escaped[b];
@@ -526,54 +726,16 @@ impl TypeChecker {
         let mut walk = AstWalk::new(root);
         while let Some(event) = walk.next() {
             state.graph.ticks += 1;
-            match event {
-                AstEvent::Stmt(Stmt::If(_) | Stmt::While(_) | Stmt::For(_))
-                | AstEvent::Expr(
-                    Expr {
-                        kind: ExprKind::Match { .. },
-                        ..
-                    }
-                    | Expr {
-                        kind: ExprKind::Select { .. },
-                        ..
-                    }
-                    | Expr {
-                        kind: ExprKind::Ternary { .. },
-                        ..
-                    }
-                    | Expr {
-                        kind: ExprKind::Binary { .. },
-                        ..
-                    },
-                ) => state.conditional += 1,
-                AstEvent::ExitStmt(Stmt::If(_) | Stmt::While(_) | Stmt::For(_))
-                | AstEvent::ExitExpr(
-                    Expr {
-                        kind: ExprKind::Match { .. },
-                        ..
-                    }
-                    | Expr {
-                        kind: ExprKind::Select { .. },
-                        ..
-                    }
-                    | Expr {
-                        kind: ExprKind::Ternary { .. },
-                        ..
-                    }
-                    | Expr {
-                        kind: ExprKind::Binary { .. },
-                        ..
-                    },
-                ) => state.conditional -= 1,
-                _ => {}
-            }
+            state.enter_control(event);
             match event {
                 AstEvent::EnterScope => {
                     state.graph.scopes.push(Vec::new());
                     state.regions.push((state.graph.ticks, state.conditional));
                 }
                 AstEvent::ExitScope => {
-                    state.regions.pop();
+                    if let Some((region, _)) = state.regions.pop() {
+                        state.region_ends.insert(region, state.graph.ticks);
+                    }
                     for name in state
                         .graph
                         .scopes
@@ -607,6 +769,7 @@ impl TypeChecker {
                         .expect("loop exit matches an entered ownership loop");
                 }
                 AstEvent::Stmt(Stmt::Lock(lock)) => {
+                    state.lock_depth += 1;
                     let start = state.graph.ticks;
                     state
                         .lock_bindings
@@ -618,10 +781,14 @@ impl TypeChecker {
                     }
                 }
                 AstEvent::ExitStmt(Stmt::Lock(lock)) => {
+                    state.lock_depth -= 1;
                     let start = state.lock_bindings[&(lock.binding.as_ptr() as usize)];
                     state.graph.lock_ends.insert(start, state.graph.ticks);
                 }
                 AstEvent::Stmt(Stmt::Let(binding)) => {
+                    if binding.init.spawn_keyword().is_some() {
+                        state.shared_spawn_bindings.insert(binding.init.id());
+                    }
                     state
                         .pending_bindings
                         .insert(binding.name.as_ptr() as usize, binding.init.id());
@@ -687,7 +854,13 @@ impl TypeChecker {
                 }
                 _ => {}
             }
+            if let AstEvent::ExitExpr(expr) = event
+                && state.match_scrutinees.contains(&expr.id())
+            {
+                state.conditional += 1;
+            }
         }
+        state.merge_borrowed_inputs();
         self.finish_transfer_ownership(&mut state);
     }
 
@@ -726,6 +899,8 @@ impl TypeChecker {
 
     fn finish_transfer_ownership(&mut self, state: &mut OwnershipState) {
         state.expose_reference_inputs();
+        self.array_loan_provenance
+            .extend(state.array_loan_provenance());
         // Reduce permanent transfers first: a payload can be read as an early
         // argument, then moved by a later argument before its task is scheduled.
         // Reuse this component index for both loan starts and later value uses.
@@ -824,9 +999,10 @@ impl TypeChecker {
                 while *pos < ranges.len() && ranges[*pos].1 <= tick {
                     *pos += 1;
                 }
-                if let Some((start, end, elsewhere)) = ranges.get(*pos)
+                if let Some((start, end, elsewhere, shared)) = ranges.get(*pos)
                     && *start < tick
                     && tick < *end
+                    && !(*shared && state.shared_reads.contains(&span))
                 {
                     state
                         .witnesses
@@ -906,23 +1082,7 @@ impl TypeChecker {
         }
         self.report_loan_errors(state);
         #[cfg(test)]
-        {
-            COUNTS.with(|counts| {
-                counts.set((
-                    state.graph.ticks,
-                    state.graph.parents.len(),
-                    state.graph.root_steps,
-                ))
-            });
-            TOTAL_COUNTS.with(|counts| {
-                let (ticks, nodes, roots) = counts.get();
-                counts.set((
-                    ticks + state.graph.ticks,
-                    nodes + state.graph.parents.len(),
-                    roots + state.graph.root_steps,
-                ));
-            });
-        }
+        state.record_counts();
         self.report_transfer_errors(state, diagnostics, lock_escapes);
         retention.pending_escapes = std::mem::take(&mut state.pending_escapes);
         if let Some(callable) = self.local.current_effect_callable
@@ -1117,6 +1277,7 @@ impl TypeChecker {
         {
             let root = state.graph.root(id);
             state.graph.borrowed[root] = true;
+            state.graph.unshareable_borrow[root] = true;
         }
     }
 
@@ -1185,7 +1346,14 @@ impl TypeChecker {
             if let Some(id) = result {
                 let root = state.graph.root(id);
                 state.graph.borrowed[root] = true;
+                state.graph.unshareable_borrow[root] = true;
             }
+            return;
+        }
+        if call.spawn.is_none()
+            && matches!(id, Some(Intrinsic::TaskCancel | Intrinsic::TaskIsCancelled))
+        {
+            // Control operations retain no handle and do not complete a loan.
             return;
         }
         let builtin = self
@@ -1257,6 +1425,7 @@ impl TypeChecker {
             {
                 let root = state.graph.root(id);
                 state.graph.borrowed[root] = true;
+                state.graph.unshareable_borrow[root] = true;
             }
         }
         let local_builtin = matches!(builtin, Some(B::Array | B::Map)) || option_action.is_some();
@@ -1285,6 +1454,7 @@ impl TypeChecker {
         {
             let root = state.graph.root(id);
             state.graph.borrowed[root] = true;
+            state.graph.unshareable_borrow[root] = true;
         }
     }
 
@@ -1387,6 +1557,11 @@ impl TypeChecker {
             state.graph.loan_payload[id] = self.task_loan_type(ty, &mut state.sync);
             state.graph.loan_unsupported[id] = !state.graph.loan_payload[id];
             state.graph.values.insert(expr.id(), id);
+            if builtin_types::unary_arg(ty, B::Array)
+                .is_some_and(|element| self.is_sync_cached(element, &mut state.sync))
+            {
+                state.array_loan_values.push((expr.id(), id, expr.span()));
+            }
         }
         if let Expr {
             kind: ExprKind::Lambda { data: _lambda },
@@ -1578,6 +1753,7 @@ impl TypeChecker {
                 exposed_storage = true;
                 let root = state.graph.root(value);
                 state.graph.borrowed[root] = true;
+                state.graph.unshareable_borrow[root] = true;
                 state.graph.reference_unknown[root] = true;
                 state.graph.loan_borrowed[root] |= borrowed_input;
                 state.graph.locks[root] = locks;
@@ -1627,11 +1803,11 @@ impl TypeChecker {
                 state.graph.transfer(&arg.expr);
             }
         }
-        let mut loan_values: Vec<&Expr> = args
+        let mut loan_values: Vec<(&Expr, bool)> = args
             .into_iter()
             .flatten()
             .filter(|arg| self.local.task_loan_args.contains(&arg.expr.id()))
-            .map(|arg| &arg.expr)
+            .map(|arg| (&arg.expr, true))
             .collect();
         if let Expr {
             kind: ExprKind::MethodCall { data: call },
@@ -1640,14 +1816,37 @@ impl TypeChecker {
             && self.local.task_loan_args.contains(&call.object.id())
             && state.graph.values.contains_key(&call.object.id())
         {
-            loan_values.push(&call.object);
+            loan_values.push((&call.object, false));
         }
         if !loan_values.is_empty() {
             // Only a spawned call lends: the callee must be statically known
             // so its argument retention can be checked once the unit's
             // bodies are all summarized.
             let callee = self.known_callee(state, expr);
-            for value in loan_values {
+            for (value, is_argument) in loan_values {
+                let shared = state.shared_spawn_bindings.contains(&expr.id())
+                    && is_argument
+                    && matches!(value.kind, ExprKind::Var { .. })
+                    && !self.reference_arg_modes.contains_key(&value.id())
+                    && !self.local.sending_args.contains(&value.id())
+                    && self
+                        .expr_types
+                        .get(&value.id())
+                        .and_then(|ty| builtin_types::unary_arg(ty, B::Array))
+                        .is_some_and(|element| self.is_sync_cached(element, &mut state.sync));
+                if shared {
+                    state.shared_reads.insert(value.span());
+                    if self.shared_array_spawns.insert(expr.id()) {
+                        let depth = self.local.lock_depth;
+                        self.local.lock_depth = state.lock_depth;
+                        self.record_direct_lock_effect(
+                            expr.span(),
+                            "shared array task cleanup",
+                            super::LockEffectKind::Suspend,
+                        );
+                        self.local.lock_depth = depth;
+                    }
+                }
                 state.loan_exprs.insert(value.span(), value.id());
                 // Each operand has its own loan origin, even when the whole
                 // call is indirect. Later alias uses refer to these origins.
@@ -1675,6 +1874,7 @@ impl TypeChecker {
                         span: value.span(),
                         loop_id: state.graph.loop_id,
                         region: state.region(),
+                        shared,
                     });
                     if state.deferred > 0 {
                         state
@@ -1703,6 +1903,26 @@ impl TypeChecker {
                 ..
             } => {
                 if let Some(result) = result {
+                    // Parameters are read-only capabilities, not fresh ownership.
+                    // Keep the ordinary transfer prohibition while allowing readers.
+                    if state
+                        .graph
+                        .names
+                        .get(name)
+                        .is_none_or(|values| values.is_empty())
+                        && self
+                            .symbols
+                            .lookup_var(name)
+                            .is_some_and(|info| info.is_param && !info.mutable)
+                        && self
+                            .expr_types
+                            .get(&expr.id())
+                            .and_then(|ty| builtin_types::unary_arg(ty, B::Array))
+                            .is_some_and(|element| self.is_sync_cached(element, &mut state.sync))
+                    {
+                        let id = state.graph.lookup(name);
+                        state.graph.unshareable_borrow[id] = false;
+                    }
                     let binding = state.graph.lookup(name);
                     state.graph.loan_borrowed[result] |=
                         state.graph.external[binding] && state.graph.loan_payload[result];
@@ -1736,6 +1956,10 @@ impl TypeChecker {
                 ..
             } => {
                 state.graph.alias(result, object);
+                if let Some(result) = result {
+                    let root = state.graph.root(result);
+                    state.graph.unshareable_borrow[root] = true;
+                }
             }
             Expr {
                 kind: ExprKind::TryPropagate { expr: operand },
@@ -1826,6 +2050,7 @@ impl TypeChecker {
                 if let Some(id) = result {
                     let root = state.graph.root(id);
                     state.graph.borrowed[root] = true;
+                    state.graph.unshareable_borrow[root] = true;
                 }
             }
             Expr {
@@ -1865,6 +2090,7 @@ impl TypeChecker {
                 if let Some(id) = result {
                     let root = state.graph.root(id);
                     state.graph.borrowed[root] = true;
+                    state.graph.unshareable_borrow[root] = true;
                 }
             }
             _ => {}
@@ -1883,7 +2109,7 @@ impl TypeChecker {
 fn loan_intervals(
     state: &mut OwnershipState,
     moved: &HashMap<usize, usize>,
-) -> HashMap<usize, Vec<(usize, usize, bool)>> {
+) -> HashMap<usize, Vec<(usize, usize, bool, bool)>> {
     // Resolve aliases once, then scan each payload's ordered loan intervals.
     // No per-use scan over all tasks or all aliases is needed.
     let mut task_counts = HashMap::new();
@@ -1910,7 +2136,7 @@ fn loan_intervals(
         }
     }
     complete_scope_loans(state, &mut completed);
-    let mut intervals: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
+    let mut intervals: HashMap<usize, Vec<(usize, usize, bool, bool)>> = HashMap::new();
     for loan in std::mem::take(&mut state.loans) {
         let (start, span) = (loan.start, loan.span);
         let value = state.graph.root(loan.value);
@@ -1924,10 +2150,20 @@ fn loan_intervals(
             .region
             .and_then(|region| completed.get(&(task, region)).copied())
             .filter(|end| *end > start && task_counts[&task] == 1)
+            .or_else(|| {
+                loan.shared
+                    .then(|| {
+                        loan.region
+                            .and_then(|region| state.region_ends.get(&region).copied())
+                    })
+                    .flatten()
+            })
             .unwrap_or(usize::MAX);
         let reason = if state.graph.locks[value].is_some() {
             Some(OwnershipReason::LoanProtected)
-        } else if state.graph.borrowed[value] {
+        } else if (state.graph.borrowed[value] && !loan.shared)
+            || (loan.shared && state.graph.unshareable_borrow[value])
+        {
             Some(OwnershipReason::LoanBorrowed)
         } else if state.graph.unconditional_escaped[value] {
             Some(OwnershipReason::LoanEscaped)
@@ -1949,13 +2185,24 @@ fn loan_intervals(
             state.loan_errors.push((span, reason));
         }
         // The task is joined, but on a path that may not follow the loan.
-        let elsewhere = end == usize::MAX && awaited.contains(&task);
+        let elsewhere = awaited.contains(&task)
+            && !loan
+                .region
+                .is_some_and(|region| completed.contains_key(&(task, region)));
         let ranges = intervals.entry(value).or_default();
         // Multiple aliases captured by this one task share a single loan.
-        if ranges.last().map(|r| (r.0, r.1)) == Some((start, end)) {
+        if let Some(previous) = ranges.last_mut().filter(|r| (r.0, r.1) == (start, end)) {
+            previous.3 &= loan.shared;
             continue;
         }
-        if let Some((previous, _, _)) = ranges.last().filter(|(_, end, _)| start < *end) {
+        if loan.shared
+            && let Some(previous) = ranges.last_mut().filter(|r| r.3 && start < r.1)
+        {
+            previous.1 = previous.1.max(end);
+            previous.2 |= elsewhere;
+            continue;
+        }
+        if let Some((previous, _, _, _)) = ranges.last().filter(|(_, end, _, _)| start < *end) {
             state
                 .witnesses
                 .entry(span)
@@ -1964,7 +2211,7 @@ fn loan_intervals(
                 .loan_errors
                 .push((span, OwnershipReason::LoanOutstanding));
         }
-        ranges.push((start, end, elsewhere));
+        ranges.push((start, end, elsewhere, loan.shared));
     }
     intervals
 }
@@ -1974,7 +2221,7 @@ fn loan_intervals(
 /// component intervals, so already-evaluated operands remain independent.
 fn reference_boundary_intervals(
     state: &OwnershipState,
-    intervals: &HashMap<usize, Vec<(usize, usize, bool)>>,
+    intervals: &HashMap<usize, Vec<(usize, usize, bool, bool)>>,
     moved: &HashMap<usize, usize>,
 ) -> Vec<(usize, usize, Span)> {
     if !state.graph.reference_unknown.iter().any(|unknown| *unknown) {
@@ -1985,7 +2232,7 @@ fn reference_boundary_intervals(
         .flat_map(|(root, ranges)| {
             ranges
                 .iter()
-                .map(|&(start, end, _)| (start, end, state.boundary_spans[&(*root, start)]))
+                .map(|&(start, end, _, _)| (start, end, state.boundary_spans[&(*root, start)]))
         })
         .chain(
             moved
@@ -2104,6 +2351,9 @@ fn loan_help(reason: OwnershipReason) -> &'static str {
 
 #[cfg(test)]
 thread_local! { pub(super) static TOTAL_COUNTS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) }; }
+
+#[cfg(test)]
+thread_local! { static ARRAY_PROVENANCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 thread_local! { static COUNTS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) }; }

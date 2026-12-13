@@ -1502,8 +1502,10 @@ pub(super) fn task_stack_boundary(value: &crate::ir::lowered::LirRvalue) -> bool
     // nominal heads now have builtin identities.
     match value {
         R::BuiltinCall { callee, .. } => {
-            callee.builtin() == Some(FreeBuiltin::LocalExecutorExit)
-                || callee.builtin() == Some(FreeBuiltin::Sleep)
+            matches!(
+                callee.builtin(),
+                Some(FreeBuiltin::LocalExecutorExit | FreeBuiltin::SharedArrayFinish)
+            ) || callee.builtin() == Some(FreeBuiltin::Sleep)
                 || callee.builtin() == Some(FreeBuiltin::Yield)
         }
         R::IntrinsicCall { intrinsic, .. } => intrinsic.is_suspension_point(),

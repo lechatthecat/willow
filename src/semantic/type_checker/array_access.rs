@@ -241,7 +241,14 @@ impl TypeChecker {
             .recorded
             .insert(expr.id(), ty.clone());
         let mut access = std::mem::take(&mut self.local.array_access);
-        let aliases = !self.is_sync_cached(ty, &mut access.sync);
+        // A task returning shareable data retains its inputs privately; its
+        // handle cannot expose those inputs as writable aliases.
+        let value_ty = if expr.spawn_keyword().is_some() {
+            builtin_types::unary_arg(ty, builtin_types::BuiltinTypeId::Task).unwrap_or(ty)
+        } else {
+            ty
+        };
+        let aliases = !self.is_sync_cached(value_ty, &mut access.sync);
         let initializer = self.array_initializer_argument(expr);
         self.record_array_value(&mut access, expr, aliases, initializer);
         let array_method = matches!(&expr.kind, ExprKind::MethodCall { data }

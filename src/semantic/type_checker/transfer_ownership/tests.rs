@@ -1124,3 +1124,230 @@ fn ownership_transfer_callback_escape_counts() {
         assert!(steps <= 6 * size + 16, "{steps}");
     }
 }
+
+#[test]
+fn shared_array_task_loans_preserve_write_exclusion() {
+    let extra = "fn read(xs:Array<i64>)->i64{return xs.len();} fn write(xs:&mut Array<i64>){xs[0]=2;} class Holder{pub xs:Array<i64>;}";
+    for (name, body, valid) in [
+        (
+            "readers",
+            "let xs=[1];let a=spawn read(xs);let b=spawn read(xs);a.join();b.join();",
+            true,
+        ),
+        (
+            "aliases",
+            "let xs=[1];let ys=xs;let a=spawn read(xs);let b=spawn read(ys);a.join();b.join();",
+            true,
+        ),
+        (
+            "reverse_joins",
+            "let xs=[1];let a=spawn read(xs);let b=spawn read(xs);b.join();a.join();",
+            true,
+        ),
+        (
+            "write_after_all",
+            "let mut xs=[1];let a=spawn read(xs);let b=spawn read(xs);a.join();b.join();write(&mut xs);",
+            true,
+        ),
+        (
+            "scope_discharge",
+            "let mut xs=[1];if true{let a=spawn read(xs);let b=spawn read(xs);}write(&mut xs);",
+            true,
+        ),
+        (
+            "write_while_live",
+            "let mut xs=[1];let a=spawn read(xs);write(&mut xs);a.join();",
+            false,
+        ),
+        (
+            "alias_write",
+            "let xs=[1];let ys=xs;let a=spawn read(xs);ys[0]=2;a.join();",
+            false,
+        ),
+        (
+            "method_write",
+            "let xs=[1];let a=spawn read(xs);xs.push(2);a.join();",
+            false,
+        ),
+        (
+            "one_reader_remains",
+            "let xs=[1];let a=spawn read(xs);let b=spawn read(xs);a.join();xs[0]=2;b.join();",
+            false,
+        ),
+        (
+            "reverse_one_remains",
+            "let xs=[1];let a=spawn read(xs);let b=spawn read(xs);b.join();xs[0]=2;a.join();",
+            false,
+        ),
+        (
+            "mutating_task_receiver",
+            "let xs=[1];let a=spawn read(xs);let b=spawn xs.push(2);a.join();b.join();",
+            false,
+        ),
+        ("mutable_source", "let mut xs=[1];bad(&mut xs);", false),
+        (
+            "field_source",
+            "let h=new Holder([1]);let xs=h.xs;let a=spawn read(xs);let b=spawn read(xs);a.join();b.join();",
+            false,
+        ),
+        (
+            "retained_capture",
+            "let xs=[1];let f=||xs.len();let a=spawn read(xs);let b=spawn read(xs);a.join();b.join();",
+            false,
+        ),
+        (
+            "rebound_handle",
+            "let xs=[1];let ys=[2];let mut a=spawn read(xs);a=spawn read(ys);a.join();xs[0]=2;",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "{extra} fn bad(xs:&mut Array<i64>){{let a=spawn read(xs);let b=spawn read(xs);a.join();b.join();}}"
+        );
+        // Only the mutable-source perspective includes its intentionally invalid helper.
+        let declarations = if name == "mutable_source" {
+            source.as_str()
+        } else {
+            extra
+        };
+        let found = check(body, declarations);
+        assert_eq!(found.is_empty(), valid, "{name}: {found:?}");
+    }
+}
+
+#[test]
+fn shared_array_task_loans_reject_external_writers_and_locked_cleanup() {
+    for source in [
+        "fn bad(xs:Array<i64>,h:Holder){let a=spawn read(xs);h.xs[0]=2;a.join();}",
+        "fn bad(xs:Array<i64>,ys:&mut Array<i64>){let a=spawn read(xs);ys[0]=2;a.join();}",
+        "fn bad(xs:Array<i64>,h:Holder){let a=spawn read(xs);let b=spawn read(h.xs);a.join();b.join();}",
+    ] {
+        let errors = check(
+            "",
+            &format!(
+                "class Holder{{pub xs:Array<i64>;}}fn read(xs:Array<i64>)->i64{{return xs.len();}}{source}"
+            ),
+        );
+        assert!(
+            errors.iter().any(|d| d.code == ErrorCode::E2402),
+            "{source}: {errors:?}"
+        );
+    }
+    for body in [
+        "let m=Mutex::new(0);lock m as n {let xs=[1];let a=spawn read(xs);}",
+        "let m=Mutex::new(0);lock m as n {hidden();}",
+    ] {
+        let errors = check(
+            body,
+            "fn read(xs:Array<i64>)->i64{return xs.len();}fn hidden(){let xs=[1];let a=spawn read(xs);}",
+        );
+        assert!(
+            errors.iter().any(|d| d.code == ErrorCode::E2604),
+            "{body}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn shared_array_task_loan_operation_counts() {
+    for size in [8, 32, 128] {
+        let mut body = "let xs=[1];".to_owned();
+        for i in 0..size {
+            body.push_str(&format!("let t{i}=spawn read(xs);"));
+        }
+        for i in (0..size).rev() {
+            body.push_str(&format!("t{i}.join();"));
+        }
+        body.push_str("xs[0]=2;");
+        let errors = check(&body, "fn read(xs:Array<i64>)->i64{return xs.len();}");
+        assert!(errors.is_empty(), "{errors:?}");
+        let (events, nodes, steps) = COUNTS.with(|counts| counts.get());
+        eprintln!("shared loans n={size}: events={events}, nodes={nodes}, root_steps={steps}");
+        assert!(events <= 50 * size + 32);
+        assert!(nodes <= 8 * size + 8);
+        assert!(steps <= 30 * size + 32);
+    }
+}
+
+#[test]
+fn shared_array_parameter_and_scalar_bookkeeping_scales() {
+    for size in [8, 32, 128] {
+        let parameters = (0..size)
+            .map(|i| format!("xs{i}:Array<i64>"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut body = String::new();
+        for i in 0..size {
+            body.push_str(&format!("let scalar{i}={i};let t{i}=spawn read(xs{i});"));
+        }
+        for i in 0..size {
+            body.push_str(&format!("let n{i}=t{i}.join();println(n{i}+scalar{i});"));
+        }
+        TOTAL_COUNTS.with(|counts| counts.set((0, 0, 0)));
+        let errors = check(
+            "",
+            &format!(
+                "fn read(xs:Array<i64>)->i64{{return xs.len();}}fn scenario({parameters}){{{body}}}"
+            ),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let counts = TOTAL_COUNTS.with(std::cell::Cell::get);
+        eprintln!("shared parameter loans n={size}: {counts:?}");
+        assert!(counts.0 <= 100 * size + 100);
+        assert!(counts.1 <= 12 * size + 32);
+        assert!(counts.2 <= 60 * size + 100);
+    }
+}
+
+#[test]
+fn shared_array_query_provenance_shares_component_retention_and_scales() {
+    for size in [8, 32, 128] {
+        for borrowed in [false, true] {
+            let mut body = if borrowed {
+                String::new()
+            } else {
+                "let xs=[1];".into()
+            };
+            for i in 0..size {
+                body.push_str(&format!("let alias{i}=xs;let n{i}=read(alias{i});"));
+            }
+            body.push_str("let keep=||xs.len();");
+            let parameter = if borrowed { "xs:Array<i64>" } else { "" };
+            let source = format!(
+                "import std::collections::Array;fn read(xs:Array<i64>)->i64{{return xs.len();}}fn subject({parameter}){{{body}}}fn main(){{}}"
+            );
+            let (program, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let mut checker = TypeChecker::new();
+            checker.set_enforce_send_sync(true);
+            ARRAY_PROVENANCE_VISITS.with(|count| count.set(0));
+            checker.check_program(&program);
+            assert!(
+                checker.errors.iter().all(|d| d.severity != Severity::Error),
+                "{:?}",
+                checker.errors
+            );
+            let groups = &checker.array_loan_provenance;
+            // The lambda has its own independently checked component. Inspect
+            // the parent component containing all generated aliases.
+            let blocked: Vec<_> = groups
+                .iter()
+                .filter(|g| g.blocked && g.expressions.len() >= 2 * size)
+                .collect();
+            assert_eq!(blocked.len(), 1, "{groups:?}");
+            assert_eq!(
+                blocked[0].retainers.len(),
+                1,
+                "one shared callee entry, not one per expression"
+            );
+            assert!(blocked[0].expressions.len() >= 2 * size);
+            let work = ARRAY_PROVENANCE_VISITS.with(std::cell::Cell::get);
+            assert!(work <= 30 * size + 100, "{work}");
+            eprintln!(
+                "array provenance borrowed={borrowed} n={size}: visits={work} expressions={} retainers={}",
+                blocked[0].expressions.len(),
+                blocked[0].retainers.len()
+            );
+        }
+    }
+}

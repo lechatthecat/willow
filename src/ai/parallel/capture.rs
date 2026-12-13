@@ -94,6 +94,7 @@ pub(super) struct Body {
     pub maps: Vec<MapSite>,
     pub operations: Vec<RawOperation>,
     pub nonretaining: bool,
+    pub read_array_parameters: bool,
     pub location: Location,
     pub scalar_result: bool,
     pub exhausted: bool,
@@ -376,6 +377,13 @@ pub(super) fn capture_mode(
                 .filter(|p| !matches!(p.mode, ParamMode::Value))
                 .map(|p| p.name.as_str())
                 .collect();
+            builder.read_array_parameters = params
+                .iter()
+                .filter(|p| {
+                    matches!(p.mode, ParamMode::Value) && !p.sending && builder.read_array(&p.ty)
+                })
+                .map(|p| p.name.as_str())
+                .collect();
             builder.parameters = params
                 .iter()
                 .enumerate()
@@ -410,6 +418,7 @@ pub(super) fn capture_mode(
                 Body {
                     maps,
                     nonretaining: builder.checked.is_some_and(|f| f.nonretaining),
+                    read_array_parameters: !builder.read_array_parameters.is_empty(),
                     operations,
                     location: location(&function.module, block.span),
                     scalar_result: builder
@@ -465,6 +474,7 @@ pub(super) fn capture_mode(
                     Body {
                         maps: Vec::new(),
                         nonretaining: fact.nonretaining,
+                        read_array_parameters: !builder.read_array_parameters.is_empty(),
                         operations,
                         location: location(&function.module, span),
                         scalar_result: fact.immutable_result,
@@ -548,6 +558,7 @@ fn union_body(snapshot: &Snapshot, f: &crate::ai::Function, at: Location) -> Bod
     Body {
         maps: Vec::new(),
         nonretaining: false,
+        read_array_parameters: false,
         operations: vec![RawOperation {
             joined_handle: None,
             value,
@@ -748,6 +759,7 @@ struct Builder<'a, 'b> {
     owner: &'a str,
     path: &'a str,
     reference_params: std::collections::HashSet<&'a str>,
+    read_array_parameters: std::collections::HashSet<&'a str>,
     roots: im::HashMap<String, Root>,
     array_lengths: im::HashMap<Root, usize>,
     escaped_roots: im::HashSet<Root>,
@@ -777,6 +789,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             owner: &function.id,
             path: &function.module,
             reference_params: Default::default(),
+            read_array_parameters: Default::default(),
             roots: im::HashMap::new(),
             array_lengths: im::HashMap::new(),
             escaped_roots: Default::default(),
@@ -1036,7 +1049,13 @@ impl Builder<'_, '_> {
                 return self
                     .parameters
                     .get(symbol.name.as_str())
-                    .map_or(Root::Unknown, |i| Root::Parameter(*i));
+                    .map_or(Root::Unknown, |i| {
+                        if self.read_array_parameters.contains(symbol.name.as_str()) {
+                            Root::ReadOnlyParameter(*i)
+                        } else {
+                            Root::Parameter(*i)
+                        }
+                    });
             }
         }
         if !reference && self.ty(expression).is_some_and(|ty| self.immutable(ty)) {
@@ -1238,6 +1257,32 @@ impl Builder<'_, '_> {
             self.array_lengths.insert(root.clone(), elements.len());
         }
         self.roots.insert(symbol.id.clone(), root);
+    }
+    fn shared_array_provenance(&self, op: &mut RawOperation, argument: &Expr) {
+        let fact = self.checked.and_then(|f| f.array_loans.get(&argument.id()));
+        if fact == Some(&None) {
+            return;
+        }
+        let witness = fact.copied().flatten().unwrap_or(argument.span());
+        // This restricts a proposed task, not the effects of the ordinary call.
+        self.reason(op, "ownership.capture", Certainty::Policy, witness);
+        if let Some(reason) = op
+            .value
+            .reasons
+            .iter_mut()
+            .find(|reason| reason.code == "ownership.capture")
+        {
+            reason.detail = Some("Shared array task loan conflicts with borrowed or retained storage in this function.".into());
+            reason.origin = Some(location(self.path, argument.span()));
+        }
+    }
+
+    fn read_array(&self, ty: &Type) -> bool {
+        crate::semantic::builtin_types::unary_arg(
+            ty,
+            crate::semantic::builtin_types::BuiltinTypeId::Array,
+        )
+        .is_some_and(|element| self.immutable(element))
     }
     fn immutable(&self, ty: &Type) -> bool {
         self.checked.map_or_else(
@@ -1767,6 +1812,24 @@ impl Builder<'_, '_> {
                 .and_then(|f| f.reference_arg_modes.get(&argument.id()))
             {
                 let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
+                if self.ty(argument).is_some_and(|ty| self.read_array(ty)) {
+                    self.reason(op, "ownership.loan", Certainty::Policy, argument.span());
+                    if let Some(reason) = op
+                        .value
+                        .reasons
+                        .iter_mut()
+                        .find(|r| r.code == "ownership.loan")
+                    {
+                        reason.detail = Some(
+                            if mode.mutable {
+                                "Conflicting &mut array borrow at this argument."
+                            } else {
+                                "Array reference argument needs a supported task representation."
+                            }
+                            .into(),
+                        );
+                    }
+                }
                 let loans = match (retain_arguments, mode.mutable) {
                     (true, true) => &mut op.regions.loans,
                     (true, false) => &mut op.regions.shared_loans,
@@ -1798,7 +1861,49 @@ impl Builder<'_, '_> {
                     self.reason(op, "ownership.capture", Certainty::Policy, argument.span())
                 }
                 Some(ty) if self.immutable(ty) => {}
+                Some(ty)
+                    if self.read_array(ty)
+                        && matches!(argument.kind, ExprKind::Var { .. })
+                        && receiver.is_none_or(|object| object.id() != argument.id()) =>
+                {
+                    if retain_arguments {
+                        self.shared_array_provenance(op, argument);
+                    }
+                    let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
+                    if !root.private() && !matches!(root, Root::ReadOnlyParameter(_)) {
+                        self.reason(op, "ownership.loan", Certainty::Policy, argument.span());
+                        if let Some(reason) = op
+                            .value
+                            .reasons
+                            .iter_mut()
+                            .find(|r| r.code == "ownership.loan")
+                        {
+                            reason.detail = Some("This array may be reached through shared mutable or escaped storage at this site.".into());
+                        }
+                    }
+                    let loans = if retain_arguments {
+                        &mut op.regions.shared_loans
+                    } else {
+                        &mut op.regions.evaluation_shared_loans
+                    };
+                    loans
+                        .entry(root)
+                        .or_insert_with(|| location(self.path, argument.span()));
+                }
                 Some(ty) if self.checked.is_some_and(|f| f.loan_types.contains(ty)) => {
+                    if self.read_array(ty) && retain_arguments {
+                        // This is a task-rewrite restriction, not an effect of
+                        // executing an ordinary callee's internal array reads.
+                        self.reason(op, "ownership.capture", Certainty::Policy, argument.span());
+                        if let Some(reason) = op
+                            .value
+                            .reasons
+                            .iter_mut()
+                            .find(|r| r.code == "ownership.capture")
+                        {
+                            reason.detail = Some("Shared array task loans require a direct variable argument at this site.".into());
+                        }
+                    }
                     let loans = if retain_arguments {
                         &mut op.regions.loans
                     } else {

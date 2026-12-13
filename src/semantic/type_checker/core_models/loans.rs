@@ -226,6 +226,9 @@ fn access(variable: usize, nested_c: bool, write: bool) -> String {
 }
 
 fn call(variable: usize, nested_c: bool, sending: bool) -> String {
+    // A conditional identity expression retains the exclusive loan path;
+    // shared loans require a direct variable operand. The two branches name
+    // exactly the same object, preserving this oracle's heap identity.
     let name = match (sending, variable == 2 && nested_c) {
         (false, false) => "edit",
         (false, true) => "editn",
@@ -234,7 +237,11 @@ fn call(variable: usize, nested_c: bool, sending: bool) -> String {
     };
     // The async editors start a task; the `@sending` consumers are plain calls.
     let start = if sending { "" } else { "spawn " };
-    format!("{start}{name}({})", NAMES[variable])
+    if sending {
+        format!("{start}{name}({})", NAMES[variable])
+    } else {
+        format!("{start}{name}(true ? {0} : {0})", NAMES[variable])
+    }
 }
 
 fn rejected(source: &str) -> bool {
@@ -521,7 +528,7 @@ fn core_model_exclusive_loan_trace_differential() {
                 let mut conflict = false;
                 for point in 0..=4 {
                     if point == start {
-                        source.push_str("let t = spawn edit(a);");
+                        source.push_str("let t = spawn edit(true ? a : a);");
                         child_owns = true;
                     }
                     if point == join {
@@ -548,4 +555,88 @@ fn core_model_exclusive_loan_trace_differential() {
         }
     }
     assert_eq!(cases, 240);
+}
+
+/// A read loan carries only a read bit; cancellation requests preserve it.
+/// The parent's write capability returns only when every child is terminal.
+#[derive(Clone, Copy, Debug, Default)]
+struct Readers {
+    live: [u8; 2],
+    cancelled: u8,
+}
+impl Readers {
+    fn lend(&mut self, task: usize, objects: u8) {
+        assert_eq!(self.live[task], 0);
+        self.live[task] = objects;
+    }
+    fn can_write(self, objects: u8) -> bool {
+        self.live.iter().all(|read| read & objects == 0)
+    }
+    fn cancel(&mut self, task: usize) {
+        self.cancelled |= 1 << task;
+    }
+    fn complete(&mut self, task: usize) {
+        self.live[task] = 0;
+    }
+}
+
+#[test]
+fn core_model_shared_array_readers_and_terminal_release() {
+    // Aliases are modeled by object identity, independently of the compiler's
+    // components and interval union. Both join orders and every write position
+    // are checked against generated source, with scalar-only element graphs.
+    let mut accepted = 0;
+    let mut rejected_count = 0;
+    for alias in [false, true] {
+        for first in 0..2 {
+            for second in 0..2 {
+                for reverse in [false, true] {
+                    for write_point in 0..=4 {
+                        for written in 0..2 {
+                            let objects = [1, if alias { 1 } else { 2 }];
+                            let mut model = Readers::default();
+                            let mut conflict = false;
+                            let mut source = format!(
+                                "{PRELUDE} fn main(){{let a=[1];let b={};",
+                                if alias { "a" } else { "[2]" }
+                            );
+                            for point in 0..=4 {
+                                if point == write_point {
+                                    source.push_str(&format!("{}[0]=3;", NAMES[written]));
+                                    conflict |= !model.can_write(objects[written]);
+                                }
+                                if point < 2 {
+                                    let variable = if point == 0 { first } else { second };
+                                    model.lend(point, objects[variable]);
+                                    source.push_str(&format!(
+                                        "let t{point}=spawn edit({});",
+                                        NAMES[variable]
+                                    ));
+                                } else if point < 4 {
+                                    let task = if reverse { 3 - point } else { point - 2 };
+                                    let before = model.live;
+                                    model.cancel(task);
+                                    assert_eq!(model.live, before, "request must retain reads");
+                                    source.push_str(&format!(
+                                        "t{task}.cancel();t{task}.join_result();"
+                                    ));
+                                    model.complete(task);
+                                }
+                            }
+                            source.push('}');
+                            assert_eq!(rejected(&source), conflict, "{source}");
+                            if conflict {
+                                rejected_count += 1;
+                            } else {
+                                accepted += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(accepted + rejected_count, 160);
+    assert!(accepted > 0 && rejected_count > 0);
+    eprintln!("shared reader differential: {accepted} accepted, {rejected_count} rejected");
 }

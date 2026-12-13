@@ -1895,3 +1895,21 @@ fn parallel_benefit_end_to_end() {
     assert_eq!(edited.matches(".join()").count(), 2);
     assert_eq!(f.compile_and_observe("parallel"), original);
 }
+
+#[test]
+fn parallel_readonly_array_edits_validate_and_run() {
+    for source in [
+        include_str!("../example/parallel_readonly_arrays.wi").to_owned(),
+        "import std::collections::Array; fn read(xs:Array<i64>)->i64{return xs.len();} fn report(){let xs=[1,2,3];let a=read(xs);let b=read(xs);println(a);println(b);} fn main(){report();}".into(),
+    ] {
+        let fixture=Fixture::new(&source);
+        let original=fixture.compile_and_observe("readonly_original");
+        let query=fixture.query("report");
+        assert_eq!(query["result"]["candidates"][0]["eligibility"],"ELIGIBLE","{query}");
+        let transaction=fixture.prepare(&query,&[0]);
+        let validated=fixture.edit("validate",&transaction);
+        assert_eq!(validated["verification"]["complete"],true,"{validated}");
+        fixture.edit("apply",&transaction);
+        assert_eq!(fixture.compile_and_observe("readonly_parallel"),original);
+    }
+}

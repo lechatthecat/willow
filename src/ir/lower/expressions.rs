@@ -1968,7 +1968,10 @@ fn lower_select_expr(
                 let enclosing_skipped = ctx.deferred_callees.skipped;
                 let mut body = Vec::with_capacity(case.body.stmts.len());
                 for stmt in &case.body.stmts {
-                    body.push(lower_stmt(stmt, ctx)?);
+                    let lowered = lower_stmt(stmt, ctx)?;
+                    let cleanup = shared_array_cleanup(stmt, &lowered, ctx);
+                    body.push(lowered);
+                    body.extend(cleanup);
                 }
                 ctx.deferred_callees.skipped = enclosing_skipped;
                 ctx.pop_scope();
@@ -2013,7 +2016,10 @@ fn lower_select_expr(
                 let enclosing_skipped = ctx.deferred_callees.skipped;
                 let mut body = Vec::with_capacity(case.body.stmts.len());
                 for stmt in &case.body.stmts {
-                    body.push(lower_stmt(stmt, ctx)?);
+                    let lowered = lower_stmt(stmt, ctx)?;
+                    let cleanup = shared_array_cleanup(stmt, &lowered, ctx);
+                    body.push(lowered);
+                    body.extend(cleanup);
                 }
                 ctx.deferred_callees.skipped = enclosing_skipped;
                 ctx.pop_scope();

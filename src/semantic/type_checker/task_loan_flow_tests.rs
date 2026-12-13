@@ -35,6 +35,7 @@ fn errors(body: &str) -> Vec<Diagnostic> {
 #[test]
 fn task_loans_block_lambdas_audit_whole_body_once() {
     for body in [
+        "let f = |c: Array<i64>| { let t = spawn take(c); t.join(); };",
         "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); t.join(); println(c.len()); }; f();",
         "let f = || { let c: Array<i64> = [1]; if true { println(c.len()); } let t = spawn take(c); t.join(); }; f();",
         "let f = || { for i in 0..2 { let c: Array<i64> = [i]; let t = spawn take(c); t.join(); } }; f();",
@@ -42,7 +43,6 @@ fn task_loans_block_lambdas_audit_whole_body_once() {
         assert!(errors(body).is_empty(), "{body}: {:?}", errors(body));
     }
     for body in [
-        "let f = |c: Array<i64>| { let t = spawn take(c); t.join(); };",
         "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); println(c.len()); t.join(); };",
         "let f = || { let c: Array<i64> = [1]; spawn take(c); println(c.len()); };",
         "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); if true { t.join(); } println(c.len()); };",
@@ -179,8 +179,8 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
             "join the task",
         ),
         (
-            "second loan in iteration",
-            "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(c); t.join(); u.join(); }",
+            "conflicting exclusive loan in iteration",
+            "for i in 0..2 { let c = [i]; let t = spawn take(true ? c : c); let u = spawn take(true ? c : c); t.join(); u.join(); }",
             "outstanding task loan",
             "join the task",
         ),
@@ -224,7 +224,7 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
 fn task_loans_report_one_primary_error_per_value() {
     for body in [
         "let a = [1]; for i in 0..2 { (spawn take(a)).join(); }",
-        "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(c); t.join(); u.join(); }",
+        "for i in 0..2 { let c = [i]; let t = spawn take(c); let u = spawn take(true ? c : c); t.join(); u.join(); }",
         "let d = plain(); for i in 0..2 { (spawn take(d)).join(); }",
     ] {
         let found = errors(body);

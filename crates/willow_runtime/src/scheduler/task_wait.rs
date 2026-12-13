@@ -144,6 +144,39 @@ pub unsafe extern "C" fn willow_task_join(frame: *mut c_void, id: u64) -> i32 {
     }
 }
 
+/// End a compiler-generated shared array loan without observing the child's
+/// result or replacing the parent's panic. Cancellation cannot release the loan
+/// until the child is terminal. The normal joined path is one status probe.
+///
+/// # Safety
+/// `frame` is a live, initialized, nonmoving task frame retained by the generated
+/// cleanup capture through completion.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_shared_array_finish(frame: *mut c_void) {
+    // SAFETY: the generated capture owns this initialized frame.
+    let id = unsafe {
+        *frame
+            .cast::<u8>()
+            .add(crate::async_frame::async_frame_slot_offset(
+                willow_abi::continuation_frame::TASK_ID_SLOT,
+            ))
+            .cast::<u64>()
+    };
+    // Avoid allocating panic-cleanup state for the ordinary completed case.
+    // SAFETY: caller retains the frame; this only probes/registers completion.
+    if unsafe { willow_frame_await(frame, id) } != 0 {
+        return;
+    }
+    let _cleanup = crate::panic_context::StructuredTaskCleanup::enter();
+    // Scope exit ends unjoined work, including CPU loops and parked readers.
+    // Cancellation is only a request: retain the loan through terminal cleanup.
+    willow_sched_cancel(id);
+    // SAFETY: the cleanup capture remains live until the child is terminal.
+    let done = unsafe { willow_task_join(frame, id) };
+    assert_ne!(done, 0, "shared array cleanup must await completion");
+}
+
 /// `sleep(ms)`: park the running task on a monotonic timer. A non-positive
 /// duration is a cooperative yield. Cancellation ends the wait early; the
 /// caller's unwind check then takes the cancellation edge.

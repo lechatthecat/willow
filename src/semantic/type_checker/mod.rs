@@ -83,6 +83,7 @@ mod subclass_constructor_tests;
 #[cfg(test)]
 mod super_call_tests;
 mod transfer_ownership;
+pub use transfer_ownership::ArrayLoanProvenance;
 #[cfg(test)]
 mod type_arity_tests;
 pub(crate) mod types;
@@ -251,6 +252,8 @@ pub struct TypeChecker {
     prechecked_array_args: IdMap<ExprId, Type>,
     /// Reference modes and async retention of resolved calls, keyed by argument identity.
     pub reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
+    pub shared_array_spawns: crate::id_collections::IdSet<ExprId>,
+    pub array_loan_provenance: Vec<ArrayLoanProvenance>,
     /// What every type ANNOTATION the checker normalized became: the written
     /// spelling (`Arr<i64>`, `std::result::Result<i64, String>`, a module's own
     /// `Level`) mapped to the type the rest of the compiler uses for it. HIR lowering takes
@@ -483,6 +486,8 @@ impl TypeChecker {
             expr_types: Default::default(),
             prechecked_array_args: Default::default(),
             reference_arg_modes: Default::default(),
+            shared_array_spawns: Default::default(),
+            array_loan_provenance: Default::default(),
             normalized_types: HashMap::new(),
             signatures: Default::default(),
             static_call_classes: Default::default(),

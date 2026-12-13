@@ -17,6 +17,21 @@ aliases have stricter rules. Tasks can't reach non-`Sync` statics, even through
 helpers. See [loans](../example/owned_task_loans.wi) and
 [ownership transfer](../example/ownership_transfer.wi).
 
+**Shared array readers.** A read-only `Array<T>` parameter, or an unescaped
+local array with `Sync` elements, can be lent to several known reader functions
+using `let task = spawn reader(array)`. Join every reader before using the array
+in the parent again. Aliases refer to the same loan; joining one reader does not
+permit writes while another remains active. `&mut` arguments, mutable element
+graphs and arrays obtained from mutable shared objects retain their restrictions.
+See [the array reduction example](../example/parallel_readonly_arrays.wi).
+
+Each such local task binding has lexical cleanup. If it is still unfinished
+when the block exits, cleanup cancels it and waits until it has stopped, including
+its deferred work. This also happens on return, loop exit, panic and cancellation
+of the parent. Cleanup preserves the parent's panic; explicit source-order joins
+observe child results and failures. A cancellation request alone does not release
+the array. Cleanup may suspend, so these loans cannot be created inside a lock.
+
 **Spawned panics and ordered joins.** A language panic escaping a spawned
 call is retained by its task handle. `join()` raises that panic in the joining
 task, with its original message, location and call stack; `join_result()` also

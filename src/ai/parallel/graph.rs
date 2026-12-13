@@ -349,6 +349,23 @@ fn finish_regions(
         if let Some(nonretaining) = union_retention {
             summary.nonretaining = nonretaining;
         }
+        // Read-only array capabilities admit the same ordered-panic observation
+        // as pure values. Caller-region checks still reject mutable provenance;
+        // generated shared-loan cleanup discharges readers on every exit.
+        summary.pure |= bodies[name].read_array_parameters
+            && summary.complete
+            && summary.nonretaining
+            && footprint.writes.is_empty()
+            && footprint.reads.keys().all(|root| {
+                matches!(
+                    root.owner(),
+                    regions::Root::ReadOnlyParameter(_) | regions::Root::Immutable
+                )
+            })
+            && summary
+                .reasons
+                .keys()
+                .all(|code| matches!(*code, "effect.panic" | "progress.unknown"));
         summary.regions = footprint;
         summary.cost = cost;
     }
@@ -387,6 +404,10 @@ fn resolve(
     ordered_joins: bool,
 ) -> (Operation, bool) {
     let mut op = raw.value.clone();
+    // Exclusive task loans have no shared-reader cleanup guarantee. Their
+    // private work must still terminate before source-order failure can exit.
+    let ordered_joins =
+        ordered_joins && raw.regions.object_loans.is_empty() && raw.regions.loans.is_empty();
     let joined_sites: HashSet<_> = raw
         .calls
         .iter()

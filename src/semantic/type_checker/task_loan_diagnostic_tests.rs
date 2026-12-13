@@ -46,6 +46,7 @@ fn task_loan_diagnostics_borrowed_sources_payloads_loops_and_joins() {
                     } else {
                         spawn
                     };
+                    let readonly_parameter = ty == "Array<i64>" && source == "input";
                     let source = format!(
                         r#"
 import std::collections::{{Array, Map}};
@@ -69,13 +70,28 @@ fn main() {{}}
                     let lent = loans(&found);
                     assert_eq!(lent.len(), 1, "{source}: {found:?}");
                     assert!(reason(lent[0], "may keep this value"), "{found:?}");
-                    assert!(reason(lent[0], "cannot lend a borrowed"), "{found:?}");
+                    assert_eq!(
+                        reason(lent[0], "cannot lend a borrowed"),
+                        !readonly_parameter,
+                        "{source}: {found:?}"
+                    );
                     assert_eq!(
                         found.iter().filter(|d| d.code == ErrorCode::E2408).count(),
                         1,
                         "{found:?}"
                     );
-                    assert_eq!(found.len(), 2, "{source}: {found:?}");
+                    // Read-only array capabilities also reject the transfer
+                    // inside retain; that independent error must survive.
+                    assert_eq!(
+                        found.iter().filter(|d| d.code == ErrorCode::E1701).count(),
+                        usize::from(ty == "Array<i64>"),
+                        "{source}: {found:?}"
+                    );
+                    assert_eq!(
+                        found.len(),
+                        if ty == "Array<i64>" { 3 } else { 2 },
+                        "{source}: {found:?}"
+                    );
                     assert_eq!(
                         lent[0]
                             .notes
@@ -133,7 +149,7 @@ fn task_loan_diagnostics_preserve_independent_errors() {
             1,
         ),
         (
-            "let a = [1]; let t = spawn take(a); let u = spawn take(a); t.join(); u.join();",
+            "let a = [1]; let t = spawn take(true ? a : a); let u = spawn take(a); t.join(); u.join();",
             1,
         ),
         ("let a = [1]; spawn retain(a); let b = a; println(b[0]);", 1),

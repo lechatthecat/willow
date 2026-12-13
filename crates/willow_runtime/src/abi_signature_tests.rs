@@ -60,6 +60,7 @@ fn scheduler_callbacks_and_frame_handles_are_native_pointers() {
     let _: extern "C" fn() -> u64 = scheduler::willow_sched_active_workers;
     let _: unsafe extern "C" fn(*mut c_void, u64) -> i32 = scheduler::willow_frame_await;
     let _: unsafe extern "C" fn(*mut c_void, u64) -> i32 = scheduler::willow_task_join;
+    let _: unsafe extern "C" fn(*mut c_void) = scheduler::willow_shared_array_finish;
     let _: extern "C" fn(i64) = scheduler::willow_task_sleep;
     let _: extern "C" fn() = scheduler::willow_task_yield;
     let _: extern "C" fn(i64, i8) -> i8 = scheduler::willow_select_park;
@@ -435,6 +436,7 @@ fn flags_ids_and_sizes_are_i64_next_to_native_pointers() {
     );
     assert_schema("willow_frame_await", &[Ptr, I64], Some(I32));
     assert_schema("willow_task_join", &[Ptr, I64], Some(I32));
+    assert_schema("willow_shared_array_finish", &[Ptr], None);
     assert_schema("willow_task_sleep", &[I64], None);
     assert_schema("willow_task_yield", &[], None);
     assert_schema("willow_select_park", &[I64, I8], Some(I8));

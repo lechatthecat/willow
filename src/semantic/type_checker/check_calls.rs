@@ -2687,6 +2687,8 @@ impl TypeChecker {
                 .with_label(Label::primary(stmt.span, "task bound here and never read"))
                 .with_help(if self.local.local_spawned_calls.contains(&stmt.init.id()) {
                     format!("join it with `{}.join()` to await its result; unfinished local tasks are cancelled and drained at block exit", stmt.name)
+                } else if self.shared_array_spawns.contains(&stmt.init.id()) {
+                    format!("join it with `{}.join()` to await its result; unfinished array readers are cancelled and drained at block exit", stmt.name)
                 } else {
                     format!("join it with `{}.join()`, or write `spawn f(args);` without `let` to detach it on purpose", stmt.name)
                 }),

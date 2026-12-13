@@ -21,6 +21,8 @@ pub struct CheckedUnit {
     pub symbols: SymbolTable,
     pub expr_types: IdMap<ExprId, Type>,
     pub reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
+    pub shared_array_spawns: crate::id_collections::IdSet<ExprId>,
+    pub array_loan_provenance: Vec<crate::semantic::type_checker::ArrayLoanProvenance>,
     pub enum_variant_resolutions: IdMap<ExprId, String>,
     pub pattern_resolutions: IdMap<PatternId, Pattern>,
     pub arm_leaves: HashMap<BodyId, bool>,
@@ -42,6 +44,8 @@ impl From<TypeChecker> for CheckedUnit {
             symbols: checker.symbols,
             expr_types: checker.expr_types,
             reference_arg_modes: checker.reference_arg_modes,
+            shared_array_spawns: checker.shared_array_spawns,
+            array_loan_provenance: checker.array_loan_provenance,
             enum_variant_resolutions: checker.enum_variant_resolutions,
             pattern_resolutions: checker.pattern_resolutions,
             arm_leaves: checker.arm_leaves,
@@ -67,6 +71,7 @@ impl CheckedUnit {
             static_call_classes: &self.static_call_classes,
             builtin_calls: &self.builtin_calls,
             lambda_captures: &self.lambda_captures,
+            shared_array_spawns: &self.shared_array_spawns,
         }
     }
 }
@@ -105,6 +110,8 @@ impl CheckedDeclarations {
             normalized_types: self.normalized_types,
             expr_types: Default::default(),
             reference_arg_modes: Default::default(),
+            shared_array_spawns: Default::default(),
+            array_loan_provenance: Default::default(),
             enum_variant_resolutions: Default::default(),
             pattern_resolutions: Default::default(),
             arm_leaves: HashMap::new(),
