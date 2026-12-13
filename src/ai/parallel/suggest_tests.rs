@@ -986,3 +986,312 @@ fn suggestions_structured_loop_work_scales_without_unrolling() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep the named estimator perspective table together"
+)]
+fn parallel_benefit_estimation_perspectives() {
+    let path = std::env::temp_dir().join(format!(
+        "willow-benefit-perspectives-{}.wi",
+        std::process::id()
+    ));
+    let cases = [
+        (
+            "tiny",
+            "fn f(n:i64)->i64{return n;}",
+            "f(1)",
+            "f(2)",
+            "LIKELY_NOT_BENEFICIAL",
+        ),
+        (
+            "large_range",
+            "fn f(n:i64)->i64{let mut s=0;for i in 0..n{s=s+i;}return s;}",
+            "f(1000000)",
+            "f(1000000)",
+            "LIKELY_BENEFICIAL",
+        ),
+        (
+            "empty_range",
+            "fn f(n:i64)->i64{let mut s=0;for i in 0..n{s=s+i;}return s;}",
+            "f(0)",
+            "f(0)",
+            "LIKELY_NOT_BENEFICIAL",
+        ),
+        (
+            "reversed_range",
+            "fn f(n:i64)->i64{let mut s=0;for i in 5..n{s=s+i;}return s;}",
+            "f(2)",
+            "f(-1)",
+            "LIKELY_NOT_BENEFICIAL",
+        ),
+        (
+            "unknown_range",
+            "fn f(n:i64)->i64{let mut s=0;for i in 0..n{s=s+i;}return s;}",
+            "f(x)",
+            "f(x)",
+            "UNKNOWN",
+        ),
+        (
+            "nested_range",
+            "fn f(n:i64)->i64{let mut s=0;for i in 0..n{for j in 0..n{s=s+j;}}return s;}",
+            "f(100)",
+            "f(100)",
+            "LIKELY_BENEFICIAL",
+        ),
+        (
+            "dependent_range",
+            "fn f(n:i64)->i64{let mut s=0;for i in 0..n{for j in 0..i{s=s+j;}}return s;}",
+            "f(100)",
+            "f(100)",
+            "UNKNOWN",
+        ),
+        (
+            "fibonacci",
+            "fn f(n:i64)->i64{if n<=1{return n;}return f(n-1)+f(n-2);}",
+            "f(30)",
+            "f(30)",
+            "LIKELY_BENEFICIAL",
+        ),
+        (
+            "base_case",
+            "fn f(n:i64)->i64{if n<=1{return n;}return f(n-1)+f(n-2);}",
+            "f(0)",
+            "f(1)",
+            "LIKELY_NOT_BENEFICIAL",
+        ),
+        (
+            "unknown_recursion",
+            "fn f(n:i64)->i64{if n<=1{return n;}return f(n-1)+f(n-2);}",
+            "f(x)",
+            "f(x)",
+            "UNKNOWN",
+        ),
+        (
+            "cycle",
+            "fn f(n:i64)->i64{return f(n);}",
+            "f(1)",
+            "f(1)",
+            "UNKNOWN",
+        ),
+        (
+            "mutual_cycle",
+            "fn f(n:i64)->i64{return g(n);}fn g(n:i64)->i64{return f(n);}",
+            "f(1)",
+            "f(1)",
+            "UNKNOWN",
+        ),
+        (
+            "growing_recursion",
+            "fn f(n:i64)->i64{return f(n+1);}",
+            "f(1)",
+            "f(1)",
+            "UNKNOWN",
+        ),
+        (
+            "branch_selected",
+            "fn f(n:i64)->i64{if n==0{return 0;}let mut s=0;for i in 0..n{s=s+i;}return s;}",
+            "f(1000)",
+            "f(1000)",
+            "LIKELY_BENEFICIAL",
+        ),
+        (
+            "branch_skipped",
+            "fn f(n:i64)->i64{if n==0{return 0;}let mut s=0;for i in 0..n{s=s+i;}return s;}",
+            "f(0)",
+            "f(0)",
+            "LIKELY_NOT_BENEFICIAL",
+        ),
+        (
+            "unknown_branch",
+            "fn f(n:i64)->i64{if n>0{return 0;}return 1;}",
+            "f(x)",
+            "f(x)",
+            "UNKNOWN",
+        ),
+        (
+            "unbalanced",
+            "fn f(n:i64)->i64{let mut s=0;for i in 0..n{s=s+i;}return s;}",
+            "f(1000000)",
+            "f(0)",
+            "UNKNOWN",
+        ),
+        (
+            "argument_work",
+            "fn f(n:i64)->i64{return n;}fn expensive(n:i64)->i64{let mut s=0;for i in 0..n{s=s+i;}return s;}",
+            "f(expensive(1000000))",
+            "f(expensive(1000000))",
+            "LIKELY_NOT_BENEFICIAL",
+        ),
+        (
+            "bounded_helper",
+            "fn f(n:i64)->i64{return g(n);}fn g(n:i64)->i64{let mut s=0;for i in 0..n{s=s+i;}return s;}",
+            "f(1000)",
+            "f(1000)",
+            "LIKELY_BENEFICIAL",
+        ),
+        (
+            "early_loop_exit",
+            "fn f(n:i64)->i64{for i in 0..n{return i;}return 0;}",
+            "f(1000)",
+            "f(1000)",
+            "UNKNOWN",
+        ),
+        (
+            "break_loop",
+            "fn f(n:i64)->i64{for i in 0..n{break;}return 0;}",
+            "f(1000)",
+            "f(1000)",
+            "UNKNOWN",
+        ),
+        (
+            "while_unknown",
+            "fn f(n:i64)->i64{let mut i=0;while i<n{i=i+1;}return i;}",
+            "f(1000)",
+            "f(1000)",
+            "UNKNOWN",
+        ),
+        (
+            "immutable_local",
+            "fn f(n:i64)->i64{let end=n+1;let mut s=0;for i in 0..end{s=s+i;}return s;}",
+            "f(1000)",
+            "f(1000)",
+            "LIKELY_BENEFICIAL",
+        ),
+        (
+            "mutable_bound",
+            "fn f(n:i64)->i64{let mut end=n;end=0;let mut s=0;for i in 0..end{s=s+i;}return s;}",
+            "f(1000)",
+            "f(1000)",
+            "UNKNOWN",
+        ),
+        (
+            "overflow_bound",
+            "fn f(n:i64)->i64{let end=n+1;let mut s=0;for i in 0..end{s=s+i;}return s;}",
+            "f(9223372036854775807)",
+            "f(9223372036854775807)",
+            "UNKNOWN",
+        ),
+        (
+            "short_circuit",
+            "fn f(n:i64)->bool{return false && g(n);}fn g(n:i64)->bool{let mut s=0;for i in 0..n{s=s+i;}return s>0;}",
+            "f(1000000)",
+            "f(1000000)",
+            "LIKELY_NOT_BENEFICIAL",
+        ),
+    ];
+    for (name, definitions, a, b, expected) in cases {
+        std::fs::write(
+            &path,
+            format!("{definitions} fn subject(x:i64){{let a={a};let b={b};}} fn main(){{}}"),
+        )
+        .unwrap();
+        let (snapshot, mut inputs) =
+            CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                .suggest_parallel_with_emitter(&mut HumanEmitter)
+                .unwrap();
+        let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+        let candidate = report
+            .candidates
+            .iter()
+            .find(|c| c.selector == "subject")
+            .unwrap();
+        assert_eq!(
+            candidate.profitability, expected,
+            "{name}: {:?}",
+            candidate.estimated_work
+        );
+        let query = inputs.report(&snapshot, &candidate.function, true).unwrap();
+        let opportunity = &query.extended.unwrap().opportunities[0];
+        assert_eq!(opportunity.profitability, candidate.profitability, "{name}");
+        assert_eq!(
+            opportunity.estimated_work, candidate.estimated_work,
+            "{name}"
+        );
+        assert!(report.work.cost_states <= 4096, "{name}");
+        eprintln!(
+            "{name}: {expected} work={:?} states={} steps={}",
+            candidate.estimated_work, report.work.cost_states, report.work.cost_steps
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn parallel_benefit_scaling_reuses_specializations() {
+    let path =
+        std::env::temp_dir().join(format!("willow-benefit-scaling-{}.wi", std::process::id()));
+    for n in [8, 32, 128] {
+        let calls = (0..n)
+            .map(|i| format!("let v{i}=fib(30);"))
+            .collect::<String>();
+        std::fs::write(&path,format!("fn fib(n:i64)->i64{{if n<=1{{return n;}}return fib(n-1)+fib(n-2);}} fn subject(){{{calls}}} fn main(){{}}")).unwrap();
+        let (snapshot, mut inputs) =
+            CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                .suggest_parallel_with_emitter(&mut HumanEmitter)
+                .unwrap();
+        let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+        assert_eq!(report.total, n - 1);
+        assert!(
+            report
+                .candidates
+                .iter()
+                .all(|c| c.profitability == "LIKELY_BENEFICIAL")
+        );
+        // 31 integer arguments plus one unknown-argument specialization.
+        assert_eq!(report.work.cost_states, 32);
+        assert!(report.work.cost_nodes <= 4 * n + 40);
+        assert!(report.work.cost_steps <= 4 * n + 1200);
+        eprintln!(
+            "calls={n} cost_nodes={} cost_states={} cost_steps={}",
+            report.work.cost_nodes, report.work.cost_states, report.work.cost_steps
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn parallel_benefit_trip_and_recursion_scaling() {
+    let path = std::env::temp_dir().join(format!("willow-benefit-trips-{}.wi", std::process::id()));
+    let mut loop_steps = None;
+    for (shape, n) in [
+        ("loop", 100),
+        ("loop", 10000),
+        ("loop", 1000000),
+        ("recursion", 8),
+        ("recursion", 16),
+        ("recursion", 30),
+    ] {
+        let body = if shape == "loop" {
+            "let mut s=0;for i in 0..n{s=s+i;}return s;"
+        } else {
+            "if n<=1{return n;}return f(n-1)+f(n-2);"
+        };
+        std::fs::write(&path,format!("fn f(n:i64)->i64{{{body}}} fn subject(){{let a=f({n});let b=f({n});}} fn main(){{}}")).unwrap();
+        let (snapshot, mut inputs) =
+            CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                .suggest_parallel_with_emitter(&mut HumanEmitter)
+                .unwrap();
+        let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+        let candidate = &report.candidates[0];
+        assert_eq!(candidate.profitability, "LIKELY_BENEFICIAL");
+        let work = candidate.estimated_work.unwrap();
+        if shape == "loop" {
+            assert_eq!(work, 2 * (4 * n + 4));
+            if let Some(steps) = loop_steps {
+                assert_eq!(report.work.cost_steps, steps);
+            }
+            loop_steps = Some(report.work.cost_steps);
+            assert_eq!(report.work.cost_states, 1);
+        } else {
+            assert_eq!(report.work.cost_states, n + 2);
+            assert!(report.work.cost_steps <= 16 * n + 32);
+        }
+        eprintln!(
+            "{shape} input={n} estimated_work={work} states={} steps={}",
+            report.work.cost_states, report.work.cost_steps
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}

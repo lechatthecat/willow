@@ -97,16 +97,15 @@ scan a project. Add `--explain` to see why a pair was ruled out. Both commands
 leave the source unchanged; suggestions can be turned into an edit for preview
 and validation. See the [parallel suggestions guide](../protocol/ai_toolchain/PARALLEL_SUGGESTIONS.md).
 
-The commands prove different things: `parallel` uses a conservative,
-scalar-oriented proof over the whole function; `suggest parallel` checks exact
-adjacent-call rewrites with additional private-region and loan proofs. A graph
-result of `unknown` means that proof is missing in its scope, so a suggestion of
-`ELIGIBLE` for disjoint private objects can still be valid. `blocked` identifies
-a dependency, hazard or policy; neither `unknown` nor `blocked` permits a rewrite.
-Proven independence alone is also insufficient: check rewrite safety, then use
-`suggest parallel` and the explicit edit workflow. Compare both commands on
-[`example/parallel_proof_scopes.wi`](../example/parallel_proof_scopes.wi) with `main`
-as the selector; see the guide's [proof-scope comparison](../protocol/ai_toolchain/PARALLEL_SUGGESTIONS.md#choosing-a-proof-scope).
+Both commands use the same checked analysis for adjacent-call verdicts and
+benefit estimates. `parallel` also shows the whole-function dependency graph;
+`suggest parallel` prepares explicit edits. Proven independence alone does not
+permit a rewrite: the pair must be `ELIGIBLE`. Compare both commands on
+[`example/parallel_benefit.wi`](../example/parallel_benefit.wi) with `main` as the
+selector. Its recursive Fibonacci and counted sum calls are eligible and likely
+beneficial. The example includes the prepare/validate/apply commands; sequential
+and generated spawn/join versions print the same result. Benefit is a static work
+estimate, not a measured speedup.
 
 ## Semantic tooling
 

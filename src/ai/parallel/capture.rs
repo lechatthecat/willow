@@ -301,6 +301,7 @@ pub(super) struct Scope {
 }
 
 pub(super) struct Captured {
+    pub costs: super::cost::Estimates,
     pub scopes: HashMap<String, Vec<Scope>>,
     pub bodies: HashMap<String, Body>,
     pub work: Work,
@@ -325,6 +326,7 @@ pub(super) fn capture_mode(
         .filter_map(|f| Some((f.body_id?, f)))
         .collect();
     let mut bodies = HashMap::new();
+    let mut cost_program = super::cost::Program::default();
     let mut nested_scopes = HashMap::new();
     let mut work = Work::default();
     let mut scopes = super::contracts::ScopeCalls::new(snapshot);
@@ -354,6 +356,15 @@ pub(super) fn capture_mode(
             if bodies.contains_key(&function.id) {
                 return;
             }
+            cost_program.add(&function.id, block, params, receiver, |span| {
+                let calls = index
+                    .calls
+                    .get(&(function.id.as_str(), span.start, span.end))?;
+                let [call] = calls.as_slice() else {
+                    return None;
+                };
+                (call.fallback.is_empty() && call.indirect.is_none()).then(|| call.target.clone())
+            });
             let mut builder = Builder::new(
                 &index,
                 function,
@@ -489,6 +500,7 @@ pub(super) fn capture_mode(
     }
     let scoped = scopes.finish(&mut work);
     Ok(Captured {
+        costs: cost_program.estimate(),
         scopes: nested_scopes,
         bodies,
         work,

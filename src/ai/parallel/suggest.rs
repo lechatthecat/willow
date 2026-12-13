@@ -363,13 +363,7 @@ pub fn query(
             let external_io = external_review(&mut reasons, &ops[0].location);
             let independence = dependency_proof(&reasons);
             let (eligibility, obligations) = obligations(reasons, ops);
-            let estimated_work = pair.iter().try_fold(0usize, |total, op| {
-                op.calls
-                    .iter()
-                    .try_fold(total.saturating_add(op.cost), |n, call| {
-                        Some(n.saturating_add(inputs.summaries.get(&call.target)?.cost?))
-                    })
-            });
+            let (estimated_work, profitability) = estimate_pair(inputs, function, pair);
             candidates.push(Candidate {
                 id: crate::ai::hash(format!(
                     "{}:{function}:{}:{}",
@@ -389,11 +383,7 @@ pub fn query(
                 eligibility,
                 independence,
                 estimated_work,
-                profitability: match estimated_work {
-                    Some(0..=32) => "LIKELY_NOT_BENEFICIAL",
-                    Some(256..) => "LIKELY_BENEFICIAL",
-                    _ => "UNKNOWN",
-                },
+                profitability,
                 spans: ops.iter().map(|op| op.location.clone()).collect(),
                 obligations,
                 edit_available: eligibility == Eligibility::Eligible,
@@ -437,6 +427,7 @@ pub fn query(
         truncated: false,
         assumptions: vec![
             "wall_clock_and_scheduler_bookkeeping_excluded",
+            "static_expression_work_heuristic_not_measured_speedup",
             "runtime_exhaustion_and_external_faults_excluded",
             "pure_children_observe_panics_at_source_order_joins_private_effects_require_finite_work",
             "compiler_body_proofs_only_no_trusted_native",
@@ -444,6 +435,43 @@ pub fn query(
         candidates,
         work,
     })
+}
+
+fn estimate_pair(
+    inputs: &Inputs,
+    function: &str,
+    pair: &[capture::RawOperation],
+) -> (Option<usize>, &'static str) {
+    let task_costs = [&pair[0], &pair[1]].map(|op| {
+        // Literal/immutable argument specialization is shared by both
+        // commands. Unknown specialized control must stay unknown.
+        inputs
+            .costs
+            .sites
+            .get(function)
+            .and_then(|sites| sites.get(&op.value.location.start))
+            .copied()
+            .unwrap_or_else(|| {
+                op.calls
+                    .iter()
+                    .filter(|c| c.task_body)
+                    .try_fold(0usize, |n, call| {
+                        Some(n.saturating_add(inputs.summaries.get(&call.target)?.cost?))
+                    })
+            })
+    });
+    let estimated_work = task_costs
+        .iter()
+        .try_fold(0usize, |n, cost| Some(n.saturating_add((*cost)?)));
+    // Only work actually moved into BOTH tasks can hide scheduling cost.
+    // Large argument evaluation or one heavy child cannot justify overlap.
+    let overlap_work = task_costs[0].zip(task_costs[1]).map(|(a, b)| a.min(b));
+    let profitability = match estimated_work {
+        Some(0..=32) => "LIKELY_NOT_BENEFICIAL",
+        Some(256..) if overlap_work.is_some_and(|n| n >= 128) => "LIKELY_BENEFICIAL",
+        _ => "UNKNOWN",
+    };
+    (estimated_work, profitability)
 }
 
 fn cost_rank(candidate: &Candidate) -> (usize, usize) {

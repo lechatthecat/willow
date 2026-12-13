@@ -1408,7 +1408,7 @@ fn parallel_query_human_concise_reasons_preserve_json_evidence() {
                 human.contains(if body.contains("println") {
                     "move I/O after the independent computation"
                 } else {
-                    "validate inputs before starting independent work"
+                    "independent work; can overlap with ordered joins"
                 }),
                 "{human}"
             );
@@ -2011,17 +2011,22 @@ fn parallel_human_verdicts_and_locations_for_both_commands() {
         ("let a=id(1);let b=id(2);", "ELIGIBLE", "independent work"),
         (
             "let a=risky(1);let b=risky(2);",
-            "BLOCKED",
-            "validate inputs",
+            "ELIGIBLE",
+            "independent work",
         ),
         (
             "let a=spin(1);let b=spin(2);",
-            "UNKNOWN",
-            "use bounded work",
+            "ELIGIBLE",
+            "independent work",
+        ),
+        (
+            "let a=noisy(1);let b=noisy(2);",
+            "BLOCKED",
+            "I/O order is observable",
         ),
     ] {
         let f = Fixture::new(&format!(
-            "fn id(x:i64)->i64{{return x;}}fn risky(x:i64)->i64{{return x+1;}}fn spin(x:i64)->i64{{return spin(x);}}fn subject(){{{body}}}fn main(){{}}"
+            "fn noisy(x:i64)->i64{{println(x);return x;}}fn id(x:i64)->i64{{return x;}}fn risky(x:i64)->i64{{return x+1;}}fn spin(x:i64)->i64{{return spin(x);}}fn subject(){{{body}}}fn main(){{}}"
         ));
         for prefix in [vec!["parallel"], vec!["suggest", "parallel"]] {
             let mut args = prefix;

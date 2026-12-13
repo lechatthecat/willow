@@ -54,8 +54,8 @@ The result uses `willow.suggest.parallel.v1`; the versioned
 Exit codes: 0 completed query (including zero candidates), 1 resolution/analysis
 or preparation failure, 2 invalid arguments. Consumers must reject unknown schema
 versions, never parse the human explanation to determine eligibility.
-Both commands include `result.guidance` in JSON/NDJSON and the same explanation
-in human reports and command help. This additive explanatory field describes
+Both commands include `result.guidance` in JSON/NDJSON and explanation in
+command help. Human reports use one line per candidate. This additive explanatory field describes
 scope and next steps; machine consumers must still use structured proof,
 certainty, eligibility and edit-availability fields for decisions. Older schema-1
 reports may omit `guidance`.
@@ -71,15 +71,28 @@ project root unless `--absolute-paths` is requested.
 demonstrated dependency or incompatible policy; `UNKNOWN` lacks a required fact.
 Both forbid automatic preparation. Effect MAY is a conservative possibility,
 not a claim that every execution exhibits the effect. Profitability is separate;
-`estimated_work` counts checked expression visits plus transitive callee work,
-using saturating arithmetic. It is a static heuristic, not a time or speedup
-measurement. Small straight-line pairs (at most 32 units) rank
-`LIKELY_NOT_BENEFICIAL`; pairs with at least 256 units rank
-`LIKELY_BENEFICIAL`; the middle range and unresolved costs remain `UNKNOWN`.
-Unresolved costs rank above tiny pairs but below larger known costs. Stable source
-order breaks ties. Allocation, worker availability, bandwidth, optimizer removal
-and spawn/join overhead can dominate these estimates; benchmark explicitly before
-claiming a speedup.
+`estimated_work` counts expression units in the proposed task bodies, using
+saturating arithmetic. Parent-side argument evaluation is excluded from the
+benefit decision. Small pairs (at most 32 units) rank `LIKELY_NOT_BENEFICIAL`;
+pairs with at least 128 units in **each** child rank `LIKELY_BENEFICIAL`.
+The middle range, unequal pairs with little overlap, and unresolved costs remain
+`UNKNOWN`. Both commands share these estimates, independently of safety.
+
+Known integer arguments and immutable local constants specialize direct callees.
+Counted half-open ranges multiply body work without visiting every iteration;
+recursive calls reuse estimates by resolved function and argument values. This
+makes `fib(30)` and `sum_to(1000000)` useful estimates without evaluating either
+program. Unknown branch conditions, mutable/induction-dependent bounds, arbitrary
+while loops, early loop exits, unsupported calls and exhausted analysis budgets
+remain unknown. Budgets bound syntax depth, recursive depth, specialization count
+and analysis steps. `work.cost_nodes`, `work.cost_states` and `work.cost_steps`
+report deterministic analysis counts; they are not estimates of runtime work.
+
+Estimates rank candidates; stable source order breaks ties. Allocation, worker
+availability, bandwidth, optimizer removal and spawn/join overhead can dominate
+these units. Benchmark explicitly before claiming a speedup. The runnable
+[benefit example](../../example/parallel_benefit.wi) demonstrates both commands
+and the prepare/validate/apply workflow, preserving output `500000332040`.
 
 Default presentation retains eligible candidates, up to 50. `--include-unknown`
 also exposes uncertainty; `--explain` includes blocked candidates and evidence.
@@ -104,8 +117,9 @@ operators use the same panic classification as compiler body effects: floating
 addition/negation are allowed, while guarded integer operations retain their
 panic obligations. Resolved instance methods on immutable closed receivers are
 supported, including finite chains through wrappers and self calls. Complete
-dispatch target sets must prove every required property; missing targets and
-recursive progress remain uncertain. Boolean `&&`/`||` inside an argument
+dispatch target sets must prove every required property; missing targets remain
+uncertain. Pure children use source-order joins to preserve panic observation;
+unproven recursive progress alone does not reject these joined pure calls. Boolean `&&`/`||` inside an argument
 retain their original short-circuit structure; both operands must still pass
 the safety checks. This does not allow crossing an enclosing statement branch.
 Inherited-contract uncertainty follows resolved override/conformance declaration
@@ -118,8 +132,9 @@ establish absence of panic, termination, allocation or caller compatibility.
 
 Unresolved mutable aliases, task handles from callers, unresolved function values or
 dispatch, external native bodies, time, random/task identity, I/O, synchronization,
-unknown recursion, failing arithmetic/contracts, unproven borrowed capture and cleanup
-contexts fail closed. The analyzer does not turn Sync into immutability. It does
+unproven borrowed capture and cleanup contexts fail closed. Panic/progress
+uncertainty is discharged only by the joined pure-child policy; private mutations
+still require finite, nonpanicking child work. The analyzer does not turn Sync into immutability. It does
 not cross branches or lock/defer boundaries, introduce
 public wrappers, alter signatures, or restore removed async/await syntax. E0816/E0817
 remain normal diagnostics. Known contracts on the selected body and callers are
@@ -128,10 +143,11 @@ checked against introduced task creation/join effects.
 The equivalence model preserves values, source-order result bindings, output,
 shared state, language panic, synchronization, cleanup and progress. It excludes
 wall-clock timing, unobserved scheduling/GC bookkeeping, runtime exhaustion and
-external faults. Both tasks and their argument expressions must be nonpanicking
-and finite. All created tasks are joined in source order on ordinary completion.
-If external cancellation interrupts the parent, finite children have no modeled observable detached completion outside their
-private regions. Escaped mutable storage and cleanup-sensitive work are refused;
+external faults. Arguments retain their sequential evaluation before task starts.
+Pure children may panic or have unproven progress, with failures observed at
+source-order joins. Children with private effects must be finite and nonpanicking.
+All created tasks are joined in source order on ordinary completion. Cancellation
+and cleanup obligations remain part of the rewrite proof. Escaped mutable storage and cleanup-sensitive work are refused;
 lexical reference loans remain subject to compiler lifetime checks. No runtime instrumentation is added.
 
 ## Explicit edits

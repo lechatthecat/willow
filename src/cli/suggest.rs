@@ -360,7 +360,14 @@ fn human_candidate(candidate: &Value) -> String {
         .map(human_location)
         .collect::<Vec<_>>()
         .join(", ");
-    single_line(&format!("{locations}: {verdict} — {reason}"))
+    let benefit = if verdict == "ELIGIBLE" {
+        willow_compiler::ai::parallel::human::benefit(
+            candidate["profitability"].as_str().unwrap_or("UNKNOWN"),
+        )
+    } else {
+        ""
+    };
+    single_line(&format!("{locations}: {verdict} — {reason}{benefit}"))
 }
 
 pub(super) fn run(args: &[String]) -> Result<i32> {

@@ -1827,14 +1827,71 @@ fn main() {{
         let f = Fixture::new(&source);
         let before = f.compile_and_observe("before");
         let query = f.query("subject");
+        // Ranking reflects estimated work, so select the intended source pair.
+        let index = query["result"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|candidate| {
+                candidate["spans"][0]["start"].as_u64()
+                    == Some(source.find("let a=").unwrap() as u64)
+            })
+            .unwrap();
         assert_eq!(
-            query["result"]["candidates"][0]["eligibility"], "ELIGIBLE",
+            query["result"]["candidates"][index]["eligibility"], "ELIGIBLE",
             "{query}"
         );
-        let tx = f.prepare(&query, &[0]);
+        let tx = f.prepare(&query, &[index]);
         f.edit("validate", &tx);
         f.edit("apply", &tx);
         assert!(f.source().contains("spawn"));
         assert_eq!(f.compile_and_observe("after"), before);
     }
+}
+
+#[test]
+fn parallel_benefit_end_to_end() {
+    let source = include_str!("../example/parallel_benefit.wi");
+    let f = Fixture::new(source);
+    let query = f.query("main");
+    let candidate = &query["result"]["candidates"][0];
+    assert_eq!(candidate["eligibility"], "ELIGIBLE");
+    assert_eq!(candidate["profitability"], "LIKELY_BENEFICIAL");
+    assert!(candidate["estimated_work"].as_u64().unwrap() > 1_000_000);
+    let output = f.run(&[
+        "parallel", "main", "--source", "main.wi", "--format", "json", "--all",
+    ]);
+    success(&output);
+    let parallel: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let opportunity = &parallel["result"]["extended"]["opportunities"][0];
+    assert_eq!(opportunity["rewrite_safety"], "proven");
+    assert_eq!(opportunity["profitability"], candidate["profitability"]);
+    assert_eq!(opportunity["estimated_work"], candidate["estimated_work"]);
+    for command in [
+        vec!["parallel", "main"],
+        vec!["suggest", "parallel", "main"],
+    ] {
+        let mut args = command;
+        args.extend(["--source", "main.wi", "--all"]);
+        let output = f.run(&args);
+        success(&output);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("ELIGIBLE"), "{text}");
+        assert!(
+            text.contains("likely beneficial (static work estimate)"),
+            "{text}"
+        );
+    }
+    let original = f.compile_and_observe("sequential");
+    assert_eq!(original, ["500000332040\n", "500000332040\n"]);
+    let transaction = f.prepare(&query, &[0]);
+    f.edit("preview", &transaction);
+    assert_eq!(f.source(), source);
+    let validated = f.edit("validate", &transaction);
+    assert_eq!(validated["verification"]["complete"], true);
+    f.edit("apply", &transaction);
+    let edited = f.source();
+    assert_eq!(edited.matches(" = spawn ").count(), 2);
+    assert_eq!(edited.matches(".join()").count(), 2);
+    assert_eq!(f.compile_and_observe("parallel"), original);
 }

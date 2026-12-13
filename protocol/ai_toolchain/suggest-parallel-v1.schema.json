@@ -235,7 +235,8 @@
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "description": "Saturating static expression units in the proposed task bodies; excludes parent-side argument evaluation. Null means unresolved. Not elapsed time or measured speedup."
         },
         "profile": {
           "$ref": "#/$defs/profile_evidence"

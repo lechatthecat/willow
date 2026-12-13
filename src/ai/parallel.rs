@@ -4,6 +4,7 @@ mod builtins;
 mod capture;
 mod checked;
 mod contracts;
+mod cost;
 pub mod extended;
 mod graph;
 pub mod human;
@@ -30,6 +31,7 @@ pub struct Inputs {
     cache: HashMap<String, Report>,
     summaries: HashMap<String, graph::Summary>,
     work: Work,
+    costs: cost::Estimates,
     restrictions: HashMap<String, Vec<Reason>>,
 }
 impl Inputs {
@@ -40,8 +42,12 @@ impl Inputs {
             work,
             scoped,
             scopes,
+            costs,
         } = capture::capture_mode(frontend, snapshot, Some(&facts), true)?;
         let (summaries, mut work) = graph::summaries_checked(&bodies, work, &facts);
+        work.cost_nodes = costs.nodes;
+        work.cost_states = costs.states;
+        work.cost_steps = costs.steps;
         let restrictions = contracts::capture(snapshot, &bodies, scoped, &mut work);
         Ok(Self {
             revision: snapshot.revision.clone(),
@@ -56,6 +62,7 @@ impl Inputs {
             bodies,
             cache: HashMap::new(),
             summaries,
+            costs,
             work,
             restrictions,
         })

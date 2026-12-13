@@ -140,6 +140,15 @@ fn verdict(proof: Proof) -> &'static str {
     }
 }
 
+/// Benefit is independent of eligibility; static estimates are not measurements.
+pub fn benefit(profitability: &str) -> &'static str {
+    match profitability {
+        "LIKELY_BENEFICIAL" => "; likely beneficial (static work estimate)",
+        "LIKELY_NOT_BENEFICIAL" => "; likely not beneficial (static work estimate)",
+        _ => "",
+    }
+}
+
 fn span_key(location: &Location) -> (&str, usize, usize) {
     (&location.path, location.start, location.end)
 }
@@ -166,9 +175,14 @@ pub(super) fn report(report: &Report, show_id: bool) -> Vec<String> {
                 String::new()
             };
             lines.push(single_line(&format!(
-                "{locations}: {}{id} — {}",
+                "{locations}: {}{id} — {}{}",
                 verdict(candidate.rewrite_safety),
-                obligation(&candidate.obligations)
+                obligation(&candidate.obligations),
+                if candidate.rewrite_safety == Proof::Proven {
+                    benefit(candidate.profitability)
+                } else {
+                    ""
+                }
             )));
         }
     }

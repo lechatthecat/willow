@@ -1,0 +1,30 @@
+// Run: willow run example/parallel_benefit.wi
+// Inspect either shared analysis:
+//   willow parallel main --source example/parallel_benefit.wi --all
+//   willow suggest parallel main --source example/parallel_benefit.wi --all
+// Use the candidate ID and revision from --format json to prepare a transaction:
+//   willow suggest parallel --source example/parallel_benefit.wi --prepare <id> --revision <revision> --format json
+//   willow edit validate --transaction <transaction>
+//   willow edit apply --transaction <transaction>
+// Run again: both versions print 500000332040. Static benefit is a heuristic;
+// use workload measurements to establish actual speedup on a particular machine.
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn sum_to(n: i64) -> i64 {
+    let mut total = 0;
+    for i in 0..n {
+        total = total + i;
+    }
+    return total;
+}
+
+fn main() {
+    let first = fib(30);
+    let second = sum_to(1000000);
+    println(first + second);
+}
