@@ -141,7 +141,7 @@ def run_suites(args: argparse.Namespace) -> list[Row]:
     rows: list[Row] = []
     cases: list[tuple[str, list[int]]] = []
     if not args.no_build and "willow" in args.languages:
-        subprocess.run(["cargo", "build", "--release", "--bin", "willow"], cwd=ROOT, check=True)
+        subprocess.run(["cargo", "build", "--release", "-p", "willow", "-p", "willow_runtime"], cwd=ROOT, check=True)
     common = [
         "--trials", str(args.trials), "--workers", str(args.workers), "--languages", ",".join(args.languages),
     ]
